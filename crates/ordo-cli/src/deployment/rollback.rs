@@ -1,12 +1,14 @@
 //! `ordo rollback` and `ordo deploys`.
 
 use super::connect::connect;
-use super::door::door_unless_direct;
+use super::door::{door_only, door_unless_direct, DOOR_FLAGS};
 use super::flags::Flags;
 use super::outcome::Outcome;
 use super::version_changes::UNATTRIBUTED_OWNER;
-use super::version_lines::{numbered, provenance_inline};
+use super::version_lines::numbered;
+use super::versions::{history_row, provenance_json};
 use ordo_host::environments::{ActsOn, Environments};
+use serde_json::Value;
 
 /// `ordo rollback` — re-point the registry at a version it already holds.
 ///
@@ -238,47 +240,53 @@ fn reverted_lines(to: &str, reverted: &ordo_host::apply_op::Reverted) -> String 
 /// The activation log is printed rather than only the pointer, because the
 /// question a deployment owner actually has during an incident is *what was
 /// serving at the time*, and a pointer cannot answer it.
+///
+/// Read from `std.deployment.versions`, as `ordo versions list` is.
 pub(super) async fn deploys(flags: Flags) -> Outcome {
-    if let Err(e) = flags.only(&["--db", "--limit"]) {
+    let mut allowed = vec!["--limit"];
+    allowed.extend(DOOR_FLAGS);
+    if let Err(e) = flags.only(&allowed) {
         return Outcome::usage(e);
     }
-    let limit: usize = match flags.named.get("--limit").map(|s| s.parse::<usize>()) {
+    // The op's own bounds, checked here so a limit out of them is not cut
+    // short in silence.
+    let most = ordo_host::deploy_ops::MAX_LIMIT as u64;
+    let limit = match flags.named_value("--limit").map(str::parse::<u64>) {
         None => 20,
-        Some(Ok(n)) => n,
-        Some(Err(_)) => return Outcome::usage("`--limit` must be a number".into()),
+        Some(Ok(n)) if (1..=most).contains(&n) => n,
+        Some(_) => return Outcome::usage(format!("`--limit` must be a number from 1 to {most}\n")),
     };
-    let pool = match connect(&flags).await {
-        Ok(p) => p,
+    let host = match door_only(&flags) {
+        Ok(h) => h,
         Err(o) => return o,
     };
-    // The one body, which `std.deployment.versions` answers from too.
-    let ordo_host::apply_op::History {
-        active,
-        ordinals,
-        provenance,
-        stored,
-        activations: log,
-        linked,
-        ..
-    } = match ordo_host::apply_op::history(&pool, limit).await {
-        Ok(h) => h,
-        Err(e) => return Outcome::failed(format!("database: {e}\n")),
+    let row = match history_row(&host, &flags, limit).await {
+        Ok(r) => r,
+        Err(o) => return o,
     };
-    let named = |v: &str| numbered(ordinals.get(v).copied(), v);
+    let list = |k: &str| row[k].as_array().cloned().unwrap_or_default();
+    let (stored, log) = (list("stored"), list("activations"));
+    let named = |v: &Value| numbered(v["ordinal"].as_u64(), v["version"].as_str().unwrap_or("?"));
+    let active = match row["active"].as_str() {
+        None => "nothing has ever been activated".to_string(),
+        Some(v) => stored
+            .iter()
+            .chain(&log)
+            .find(|s| s["version"] == v)
+            .map_or_else(|| v.to_string(), named),
+    };
     let mut out = format!(
-        "active     {}\n\nSTORED ({}, #n is the order each was first stored in)\n",
-        active
-            .as_deref()
-            .map(named)
-            .unwrap_or_else(|| "nothing has ever been activated".into()),
+        "active     {active}\n\nSTORED ({}, #n is the order each was first stored in)\n",
         stored.len()
     );
-    for (v, at, actor) in &stored {
+    for v in &stored {
         out.push_str(&format!(
-            "  {}  applied {at} by {actor}{}{}\n",
+            "  {}  applied {} by {}{}{}\n",
             named(v),
-            provenance_inline(provenance.get(v)),
-            if Some(v.as_str()) == active.as_deref() {
+            v["appliedAt"].as_u64().unwrap_or(0),
+            v["actor"].as_str().unwrap_or("?"),
+            provenance_json(v),
+            if v["serving"] == true {
                 "  <- active"
             } else {
                 ""
@@ -292,19 +300,22 @@ pub(super) async fn deploys(flags: Flags) -> Outcome {
     for a in &log {
         out.push_str(&format!(
             "  {}.  {}  at {} by {}\n",
-            a.seq,
-            named(&a.version),
-            a.at.0,
-            a.actor
+            a["seq"].as_u64().unwrap_or(0),
+            named(a),
+            a["at"].as_u64().unwrap_or(0),
+            a["actor"].as_str().unwrap_or("?")
         ));
     }
-    let linked = linked.lines();
+    let linked = row["linked"]["lines"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if !linked.is_empty() {
         out.push_str(
             "\nLINKED DEPLOYMENTS (each granter as last heard, each grant of the active version)\n",
         );
-        for line in linked {
-            out.push_str(&line);
+        for line in &linked {
+            out.push_str(line.as_str().unwrap_or("?"));
             out.push('\n');
         }
     }

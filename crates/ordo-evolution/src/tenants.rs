@@ -806,6 +806,13 @@ pub async fn lookup(pool: &Pool, id: &str) -> Result<Option<Tenant>, PoolError> 
     Ok(rows.first().map(|r| parse_row(r)))
 }
 
+/// [`lookup`], and `None` for one that was reaped or deleted: its row stays
+/// and nothing of it does.
+pub async fn present(pool: &Pool, id: &str) -> Result<Option<Tenant>, PoolError> {
+    let found = lookup(pool, id).await?;
+    Ok(found.filter(|t| !matches!(t.state, State::Reaped | State::Deleted)))
+}
+
 /// The principal's own tenant as their provisioning status reads it: the
 /// held one ([`own_of`]) when there is one, else the newest `failed` or
 /// `reaped` one, else `None`.

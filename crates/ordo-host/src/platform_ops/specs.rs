@@ -906,6 +906,7 @@ pub(super) fn of_family(family: Family) -> Vec<OpSpec> {
         Family::GrantKeys => crate::grant_keys::specs(),
         Family::Secrets => crate::secrets::specs(),
         Family::FnRuns => crate::fn_runs::specs(),
+        Family::CommandLog => crate::command_log_ops::specs(),
         Family::TenantList => crate::fleet::specs(),
         Family::Settings => crate::settings::specs(),
         Family::Quotas => crate::quotas::specs(),

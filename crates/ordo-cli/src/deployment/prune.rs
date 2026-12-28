@@ -1,32 +1,32 @@
 //! `ordo prune`.
 
-use super::checkpoint_keys::{now, verifier};
-use super::connect::connect;
+use super::door::tenant_door;
 use super::flags::Flags;
 use super::outcome::Outcome;
-use ordo_commandlog::SpaceId;
+use ordo_host::command_log_ops::{PRUNE_FLOOR, PRUNE_LOG};
+use serde_json::{json, Value};
 
 // ── prune ────────────────────────────────────────────────────────────────
 
 /// `ordo prune` — cut a space's chain back to its floor, or show where the
-/// floor is and what is holding it.
+/// floor is and what is holding it, through `std.deployment.pruneLog` and
+/// `std.deployment.pruneFloor`. The server finds the space's database.
 ///
 /// # `--dry-run` is not a courtesy, it is the normal reading
 ///
 /// This is the only command in the tool that **destroys audit evidence**, so
 /// the useful mode is the one that answers "where would you cut, and who is
-/// stopping you". `ordo_exec::prune::floor` computes that without touching
-/// anything, and the report names the holder — a deployment owner told only that
-/// the log is not shrinking cannot act, and the report that names
+/// stopping you". The report names the holder — a deployment owner told only
+/// that the log is not shrinking cannot act, and the report that names
 /// `routine:digest` at position 4,102 is the one that gets fixed.
 ///
-/// # The verifying key is required, and there is no default
+/// # The verifying key
 ///
-/// A prune must verify the checkpoint it is cutting to and the prefix it is
-/// about to remove. Both need the key, so an unset key is a refusal rather
-/// than a prune that skips the checks — which would be a prune with its two
-/// safety properties silently off. `--dry-run` does not need it, and does
-/// not ask for it.
+/// A prune verifies the checkpoint it is cutting to and the prefix it is
+/// about to remove. Both need the key: the deployment's own
+/// (`ORDO_CHECKPOINT_KEY_ID` and `ORDO_CHECKPOINT_PUBKEY` on it), or the one
+/// `--key-id` and `--public-key` give. With neither the deployment refuses.
+/// `--dry-run` needs no key.
 ///
 /// # The policy is `LogPolicy::DEFAULT`, but for the undo horizon
 ///
@@ -35,65 +35,65 @@ use ordo_commandlog::SpaceId;
 /// `ORDO_LOG_UNDO_HORIZON_SECS`; the rest are the specification's defaults.
 /// The report prints what produced the floor.
 pub(super) async fn prune(flags: Flags) -> Outcome {
-    if let Err(e) = flags.only(&["--space", "--db", "--key-id", "--public-key", "--dry-run"]) {
+    if let Err(e) = flags.only(&[
+        "--space",
+        "--key-id",
+        "--public-key",
+        "--dry-run",
+        "--host",
+        "--token",
+        "--home",
+    ]) {
         return Outcome::usage(e);
     }
     let space = match flags.require("--space") {
-        Ok(s) => SpaceId(s.to_string()),
+        Ok(s) => s.to_string(),
         Err(e) => return Outcome::usage(e),
     };
-    let verifier = match verifier(&flags) {
+    let (host, home) = match tenant_door(&flags) {
         Ok(v) => v,
-        Err(e) => return Outcome::usage(e),
-    };
-    let policy = match ordo_exec::cadence::LogPolicy::for_pruning() {
-        Ok(p) => p,
-        Err(e) => return Outcome::usage(e.to_string()),
-    };
-    let pool = match connect(&flags).await {
-        Ok(p) => p,
         Err(o) => return o,
     };
-    if let Err(e) = ordo_exec::prune::ensure_tables(&pool).await {
-        return Outcome::failed(format!("consumer table: {e}\n"));
+    let dry = flags.has("--dry-run");
+    let mut params = json!({ "tenant": space });
+    if !dry {
+        for (flag, name) in [("--key-id", "keyId"), ("--public-key", "publicKey")] {
+            if let Some(v) = flags.named_value(flag) {
+                params[name] = json!(v);
+            }
+        }
     }
-
-    if flags.has("--dry-run") {
-        return match ordo_exec::prune::floor(&pool, &space, &policy, now().0).await {
-            Ok(f) => Outcome::ok(floor_report(&f, &policy)),
-            Err(e) => Outcome::failed(format!("space   {space}\ndatabase: {e}\n")),
-        };
-    }
-    let Some(verifier) = verifier else {
-        return Outcome::usage(
-            "`--key-id` and `--public-key` are required to prune: the cut point's signature \
-             and the prefix about to be destroyed are both checked, and a prune that skipped \
-             them would be a prune with both of its safety properties off. \
-             `--dry-run` needs no key."
-                .into(),
-        );
+    let op = if dry { PRUNE_FLOOR } else { PRUNE_LOG };
+    let row = match crate::wire::door_op_in(&host, &flags, &home, op, params, !dry).await {
+        Ok(r) => r,
+        Err(o) => return o,
     };
-    match ordo_exec::prune::prune(&pool, &space, &verifier, &policy, now().0).await {
-        Ok(ordo_exec::prune::Pruned::Removed {
-            floor,
-            entries,
-            payloads,
-            verifiable_from,
-        }) => Outcome::ok(format!(
-            "{}PRUNED  {entries} entr{} and {payloads} sealed payload{} below position {}\n\
-             clients recomputation now starts at {verifiable_from} \
-             (served as `x-ordo-verifiable-from`)\n",
-            floor_report(&floor, &policy),
+    let mut out = floor_report(&row);
+    if dry {
+        return Outcome::ok(out);
+    }
+    if row["pruned"].as_bool() == Some(true) {
+        let (entries, payloads) = (number(&row["entries"]), number(&row["payloads"]));
+        out.push_str(&format!(
+            "PRUNED  {entries} entr{} and {payloads} sealed payload{} below position {}\n\
+             clients recomputation now starts at {} (served as `x-ordo-verifiable-from`)\n",
             if entries == 1 { "y" } else { "ies" },
             if payloads == 1 { "" } else { "s" },
-            floor.position,
-        )),
-        Ok(ordo_exec::prune::Pruned::NothingToPrune { floor, reason }) => Outcome::ok(format!(
-            "{}UNCHANGED  {reason}\n",
-            floor_report(&floor, &policy)
-        )),
-        Err(e) => Outcome::failed(format!("space   {space}\nREFUSED {e}\n")),
+            number(&row["floor"]["position"]),
+            number(&row["verifiableFrom"]),
+        ));
+    } else {
+        out.push_str(&format!("UNCHANGED  {}\n", text(&row["reason"])));
     }
+    Outcome::ok(out)
+}
+
+fn number(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("?")
 }
 
 /// The horizon in days when it is whole days, else in seconds.
@@ -111,34 +111,38 @@ fn horizon_text(secs: u64) -> String {
 /// eviction is a deployment owner alert in its own right: a mirror that stalled
 /// past `consumerStall` stopped protecting its own cursor, and the deployment owner
 /// finds that out here or not at all.
-fn floor_report(f: &ordo_exec::prune::Floor, policy: &ordo_exec::cadence::LogPolicy) -> String {
+fn floor_report(f: &Value) -> String {
     let mut out = format!(
         "space   {}\npolicy  undoHorizon {} · consumerStall {}d (`policy commandlog` is not yet \
          parsed from source)\nretained from {}\nhorizon at position {}\n\
          bound   {} — held by {}\n",
-        f.space,
-        horizon_text(policy.undo_horizon.as_secs()),
-        policy.consumer_stall.as_secs() / 86_400,
-        f.first_stored,
-        f.horizon_position,
-        f.live_bound,
-        f.holder,
+        text(&f["tenant"]),
+        horizon_text(number(&f["undoHorizonSecs"])),
+        number(&f["consumerStallSecs"]) / 86_400,
+        number(&f["retainedFrom"]),
+        number(&f["horizonPosition"]),
+        number(&f["bound"]),
+        text(&f["heldBy"]),
     );
-    match &f.anchor {
-        Some(cp) => out.push_str(&format!(
-            "floor   {} — the checkpoint at or below the bound, signed by {}\n",
-            cp.upto, cp.key_id
-        )),
-        None => out.push_str(
+    if f["floor"].is_null() {
+        out.push_str(
             "floor   none — no checkpoint sits at or below the bound, and a checkpoint is the \
              only legal cut point\n",
-        ),
+        );
+    } else {
+        out.push_str(&format!(
+            "floor   {} — the checkpoint at or below the bound, signed by {}\n",
+            number(&f["floor"]["position"]),
+            text(&f["floor"]["keyId"])
+        ));
     }
-    for e in &f.evicted {
+    for e in f["evicted"].as_array().into_iter().flatten() {
         out.push_str(&format!(
             "EVICTED mirror `{}` at position {} — idle {}s, past consumerStall. It no longer \
              holds the floor; re-registering it will not recover what is pruned.\n",
-            e.name, e.position, e.idle_for
+            text(&e["name"]),
+            number(&e["position"]),
+            number(&e["idleSecs"])
         ));
     }
     out

@@ -250,8 +250,10 @@ nodes      nudged on `ordo.deploy`
 `ordo deploys` lists every stored version and the order in which they were activated.
 
 ```
-ordo deploys --limit 30
+ordo deploys --limit 30 --host https://ordo.example.com --space system
 ```
+
+It goes through the door, from `std.deployment.versions`. `--limit` is how many activations to show, 1 to 200, 20 by default.
 
 Output shows the artifact registry and the activation log in order, so you can see which version was serving at a given time.
 
@@ -599,12 +601,11 @@ deny list.
 
 ## Usage
 
-17n M3, the read surface over M1's two tables. Two ways to read the same
-records, and they say byte-identical things about the same closed period
-because both render through `ordo_exec::usage::render`:
+17n M3, the read surface over M1's two tables. The command prints what the
+route answers, one JSON record a line:
 
 ```
-ordo usage --space <s> --from <secs> --to <secs> [--db <name>]
+ordo usage --space <s> --from <secs> --to <secs> --host <h>
 ```
 
 ```
@@ -1410,15 +1411,21 @@ The supervisor never removes one on its own. During a rolling deploy a replica o
 
 **To see the cursors:**
 ```
-ordo triggers ls --space myspace --host https://ordo.example.com --token $ORDO_TOKEN
+ordo triggers ls --space myspace --home system --host https://ordo.example.com
 ```
 
-Each line shows the consumer name, its kind, its position, how long since it moved, and its standing. The standing is `orphaned`, `live` or `unknown`. It comes from the running deployment's own census, so `--host` and `--token` are needed to get one. Without them every listener reads `unknown`.
+The `triggers` commands go through the door, as the deployment owner. `--space` names the tenant. `--home` (or `ORDO_SPACE`) names the deployment's own space.
+
+Each line shows the consumer name, its kind, its position, how long since it moved, and its standing:
+
+- `live`: the version serving the space declares the listener.
+- `orphaned`: it does not.
+- `unknown`: the replica that answered has not loaded that version.
 
 **To retire an orphaned listener:**
 ```
 ordo triggers deregister --space myspace --listener 'digest:*.tasks.created' \
-  --as usr_adam --host https://ordo.example.com --token $ORDO_TOKEN
+  --home system --host https://ordo.example.com
 ```
 
 The command refuses in three cases. Nothing is changed in any of them.
@@ -1427,7 +1434,7 @@ The command refuses in three cases. Nothing is changed in any of them.
 - The cursor is not a listener. Mirrors and archives have their own way out.
 - The deployment still serves the listener, or its standing is `unknown`. Removing that cursor would reset the at-least-once guarantee for it. If you are sure the rollout is finished, add `--force`.
 
-**The record.** The delete and the record commit in one transaction. The record is a `CustodyAction` in the space's security stream. Its op is `ordo.triggers.deregister` and its action reads `listener_deregistered position=<n> forced=<true|false> listener=<name>`. It carries the time, the space, the listener, the position the cursor held, and `--as`. `--as` is attribution and not authentication. Unset, it is recorded as `deployment-owner:unattributed`. `ordo verify` walks the record like any other entry.
+**The record.** The delete and the record commit in one transaction. The record is a `CustodyAction` in the space's security stream. Its op is `ordo.triggers.deregister` and its action reads `listener_deregistered position=<n> forced=<true|false> listener=<name>`. It carries the time, the space, the listener, the position the cursor held, and the person signed in at the door. `ordo verify` walks the record like any other entry.
 
 After it runs, `ordo prune --space myspace --dry-run` shows the floor moving to the next holder.
 
@@ -1436,7 +1443,8 @@ After it runs, `ordo prune --space myspace --dry-run` shows the floor moving to 
 `ordo triggers show` answers whether a routine run committed. It reads the space's command log by the run's key.
 
 ```
-ordo triggers show --space myspace --run 'clock-1766700000:sweep@4f1c2a'
+ordo triggers show --space myspace --run 'clock-1766700000:sweep@4f1c2a' \
+  --home system --host https://ordo.example.com
 ```
 
 ```
@@ -1454,7 +1462,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 | `QUEUED` and `ROUNDS LOST` | The same, and it could not finish beside other writes of its space that many times. After `ORDO_TRIGGERS_MAX_ROUNDS` it is dead-lettered | 1 |
 | `DEAD-LETTERED` | It gave up, with the time and the reason | 1 |
 | `NOT FOUND` | No entry carries this run, and it is not waiting | 1 |
-| `CANNOT TELL` | A database did not answer, the log was pruned, or the key may name 2 runs | 5 |
+| `CANNOT TELL` | The door or a database did not answer, the door refused, the log was pruned, or the key may name 2 runs | 5 |
 
 - **A script that runs work again must do so on 1 only, never on 5.**
 - Read `NOT FOUND` before you act on it: a run that changed nothing reads the same.
@@ -1464,6 +1472,5 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
 - A key an older version made, `b-<listener>-<second>:...` with no uuid, can name 2 runs. Its entry does not carry it, and the answer is `CANNOT TELL`.
-- Leave `--db` out and the command finds the space's database through the deployment's own, which `--control-db` names. A database of the space's own needs the credentials the deployment uses for it (`ORDO_TENANT_CREDENTIALS`).
-- To name the databases by hand: `--db` for the space's, `--control-db` for the one its runs are queued in. A `--db` that is not where the space is is refused.
-- The command reads only. It takes database credentials, as `ordo revert` does.
+- The server finds the space's database, and the one its runs are queued in.
+- The command reads only.

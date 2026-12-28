@@ -33,9 +33,9 @@ use crate::fn_runs::op_names as fn_runs;
 use crate::secrets::op_names as secrets;
 use crate::tenant_touches::op_names as tenant_touches;
 use crate::{
-    admission, contact_email, credential_ops, fleet, grant_keys, guess_limits, invite_ops,
-    observed_cost, quotas, security_record, self_serve, session_policy, settings, share_links,
-    share_ops, space_grantees, tenant_origins,
+    admission, command_log_ops, contact_email, credential_ops, fleet, grant_keys, guess_limits,
+    invite_ops, observed_cost, quotas, security_record, self_serve, session_policy, settings,
+    share_links, share_ops, space_grantees, tenant_origins,
 };
 use ordo_signin::recovery_ops as identity_ops;
 use ordo_signin::security_level::{SecurityLevel, Situation};
@@ -133,6 +133,7 @@ pub enum Family {
     GrantKeys,
     Secrets,
     FnRuns,
+    CommandLog,
     TenantList,
     Settings,
     Quotas,
@@ -142,7 +143,7 @@ pub enum Family {
 impl Family {
     /// Every family. One left out is never constructed, which the compiler
     /// reports.
-    pub const ALL: [Family; 22] = [
+    pub const ALL: [Family; 23] = [
         Family::Admission,
         Family::Origins,
         Family::Grantees,
@@ -161,6 +162,7 @@ impl Family {
         Family::GrantKeys,
         Family::Secrets,
         Family::FnRuns,
+        Family::CommandLog,
         Family::TenantList,
         Family::Settings,
         Family::Quotas,
@@ -169,7 +171,9 @@ impl Family {
 
     /// The family's ops.
     pub fn ops(self) -> &'static [OpDecl] {
-        use Situation::{AccountSecurity, ApiKeys, Deploying, Membership, Recovery};
+        use Situation::{
+            AccountSecurity, ApiKeys, DeletingTenant, Deploying, Membership, Recovery,
+        };
         use Who::{Manager, Owner, OwnerOrAllowedManager};
         match self {
             // E4. How open a space is, is the owner's to decide, and to read.
@@ -367,6 +371,19 @@ impl Family {
             // Backend functions: every function run, and its log.
             Family::FnRuns => {
                 const OPS: &[OpDecl] = &[read(fn_runs::RUNS, Owner), read(fn_runs::RUN, Owner)];
+                OPS
+            }
+            // One tenant's command log. A prune destroys part of a tenant's
+            // audit record for good, so it asks where destroying a tenant
+            // does.
+            Family::CommandLog => {
+                const OPS: &[OpDecl] = &[
+                    read(command_log_ops::PRUNE_FLOOR, Owner),
+                    write(command_log_ops::PRUNE_LOG, Owner, DeletingTenant),
+                    read(command_log_ops::LOG_CONSUMERS, Owner),
+                    write(command_log_ops::RETIRE_LISTENER, Owner, Deploying),
+                    read(command_log_ops::ROUTINE_RUN, Owner),
+                ];
                 OPS
             }
             // G4. The list of every tenant.

@@ -947,14 +947,14 @@ fn a_version_carries_its_label_and_commit_and_two_compare() {
     .trim()
     .to_string();
 
-    // `apply` and `deploys` open the database named; `versions` goes
+    // `apply` opens the database named; `versions` and `deploys` go
     // through a host over the same one.
     let rt = runtime();
     let addr = rt.block_on(serve(db));
     let owner = token(DEP_OWNER);
     let run = |args: &[&str]| {
         let mut argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        if args[0] == "versions" {
+        if matches!(args[0], "versions" | "deploys") {
             argv.extend(door(addr, &owner));
         } else {
             argv.extend(["--db".to_string(), db.to_string()]);
@@ -1028,6 +1028,24 @@ fn a_version_carries_its_label_and_commit_and_two_compare() {
         "{}",
         deploys.report
     );
+    assert!(
+        deploys.report.starts_with("active     #2 · ")
+            && deploys.report.contains("\"second cut\"  <- active")
+            && deploys
+                .report
+                .contains("ACTIVATIONS (newest first, 2 shown)\n  2.  #2 · "),
+        "{}",
+        deploys.report
+    );
+    let one_back = run(&["deploys", "--limit", "1"]);
+    assert!(
+        one_back.report.contains("(newest first, 1 shown)"),
+        "{}",
+        one_back.report
+    );
+    let over = run(&["deploys", "--limit", "201"]);
+    assert_eq!(over.code, 2, "{}", over.report);
+    assert!(over.report.contains("1 to 200"), "{}", over.report);
     let cleared = run(&["versions", "label", "#1", "--clear"]);
     assert!(
         cleared.report.starts_with("unlabelled #1 · "),

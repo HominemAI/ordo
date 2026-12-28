@@ -575,6 +575,8 @@ impl Linked {
     /// The field `std.deployment.versions` answers.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
+            // As `ordo deploys` prints them.
+            "lines": self.lines(),
             "granters": self.granters.iter().map(|h| serde_json::json!({
                 "peer": h.peer,
                 "handle": h.handle,

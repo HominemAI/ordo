@@ -11,9 +11,7 @@
 import { expect, test } from '@playwright/test';
 import { acceptInvitation, invitationFor, owner, sharedList } from '../people.js';
 import { passkeyDevice, signUp } from '../support.js';
-import { matches, NOTES, onlyWhereThePicturesAreMade, writeNotes } from './steady.js';
-
-onlyWhereThePicturesAreMade();
+import { matches, NOTES, writeNotes } from './steady.js';
 
 test('screen: sign-in', async ({ page }) => {
   await page.goto('/');

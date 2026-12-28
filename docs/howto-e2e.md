@@ -237,8 +237,12 @@ pictures are in `examples/notes/e2e/screenshots/<project>/`.
 ### How false flags are kept out
 
 - **One place makes the pictures.** The CI runner's container makes and checks
-  them. Fonts and text drawing differ on a Mac, so locally the specs skip unless
-  `E2E_SCREENSHOTS=1` is set. Pictures made on a Mac must not be committed.
+  them. Text drawing differs on a Mac, so the two screenshot projects exist only
+  when `E2E_SCREENSHOTS=1` is set. No other run lists their specs as skipped.
+  Pictures made on a Mac must not be committed.
+- **One font.** The page asks for `system-ui`, which is a different font on a
+  different runner image. `tests/screenshots/steady.ts` sets one font that
+  travels with the tests (`@fontsource/dejavu-sans`) before each picture.
 - **A fixed window.** Desktop is 1280 by 720 at scale 1. The phone is a Pixel 7.
   The locale is `en-US`, the time zone UTC, the colours light, and motion is
   reduced.

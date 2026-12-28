@@ -5818,6 +5818,8 @@ impl<'a> Binder<'a> {
     ) -> Result<(), SemaError> {
         let mut gkeys = Vec::new();
         let mut outs = Vec::new();
+        // Where each output name was taken: (name, line, by a key).
+        let mut named: Vec<(String, u32, bool)> = Vec::new();
         for k in keys {
             let e = self.expr(k, scope, q, env)?;
             refuse_json(&e, k.span(), "a group key")?;
@@ -5833,6 +5835,7 @@ impl<'a> Binder<'a> {
                 }
             };
             gkeys.push(e.clone());
+            named.push((name.clone(), k.span().line, true));
             outs.push(OutField { name, expr: e });
         }
 
@@ -5863,6 +5866,27 @@ impl<'a> Binder<'a> {
         }
 
         for a in aggs {
+            // One output name, one column, as for two projecting sources.
+            // A row is read by name, so the later value would replace the
+            // earlier one and say nothing.
+            let name = &a.out.name;
+            let line = a.out.span.line;
+            if let Some((_, first, key)) = named.iter().find(|(n, _, _)| n == name) {
+                let message = if *key {
+                    format!(
+                        "`{name}` names a group key at line {first} and an aggregate at \
+                         line {line}. A row has one value for each name. Rename the \
+                         aggregate."
+                    )
+                } else {
+                    format!(
+                        "two aggregates are named `{name}`: at line {first} and at line \
+                         {line}. A row has one value for each name. Rename one."
+                    )
+                };
+                return Err(err("duplicate_output_name", a.out.span, message));
+            }
+            named.push((name.clone(), line, false));
             let arg = match &a.arg {
                 Some(x) => {
                     let b = self.expr(x, scope, q, env)?;

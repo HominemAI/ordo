@@ -29,7 +29,10 @@
 //!   deployment's own admin while it holds none, never by another
 //!   deployment's; once held, only the service's own admin or a rotation
 //!   signed with the key registered now replaces it (G9), and registering
-//!   the deployment again keeps it.
+//!   the deployment again keeps it;
+//! - a program that runs no Ordo deployment registers its own key and no
+//!   web address, gets a token as itself, rotates and ends, and no person
+//!   can sign in to it.
 //!
 //! A regression looks like a token for a grantee that did not sign, an
 //! assertion that works twice, a token that names a person the grantee
@@ -54,6 +57,7 @@ use ordo_identity::software_authenticator::TestAuthenticator;
 use ordo_identity::webauthn::b64url_encode;
 use ordo_identity::Timestamp;
 use ordo_identity_service::audit;
+use ordo_identity_service::commands;
 use ordo_identity_service::config::{CLIENT_ASSERTION_SECS_ENV, PEER_TOKEN_SECS_ENV};
 use ordo_identity_service::deployments::{Registration, SignUp};
 use ordo_identity_service::people::Actor;
@@ -1678,33 +1682,16 @@ fn hand_made_assertion(typ: &str, client: &str, key: &SigningKey, now: u64, jti:
     format!("{input}.{}", b64url_encode(&sig.to_bytes()))
 }
 
-/// The service checks a name, an address and a key; it never asks whether
-/// an Ordo deployment stands behind them. `nightly-report` is a program
-/// that runs none: its key comes from no master key, and nothing listens
-/// at its address. What a granter's door does with its token is
-/// `ordo-host/tests/peer_door.rs`.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_program_that_is_no_ordo_deployment_registers_its_own_key_and_gets_a_token_as_itself() {
-    const PROGRAM: &str = "nightly-report";
-    let h = three("fed-outside-program", &[]).await;
+const PROGRAM: &str = "nightly-report";
+
+/// [`three`], a token for the service's own admin, and `nightly-report`: a
+/// program that runs no Ordo deployment, registered over HTTP with its own
+/// key and no web address.
+async fn with_program(name: &str) -> (H, String, SigningKey) {
+    let h = three(name, &[]).await;
     let (_, s) = h.person("Adam").await;
     let own = h.svc.token(&s.secret, AUD).await.unwrap().token;
     let key = SigningKey::from_bytes(&[77; 32]);
-    let public = b64url_encode(key.verifying_key().as_bytes());
-
-    // It must name an address, though a script has none to give.
-    let (st, v) = h
-        .bearer(
-            "POST",
-            "/deployments",
-            &own,
-            json!({ "handle": PROGRAM, "granteeKey": public }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v.to_string().contains("at least 1 client origin"), "{v}");
-
-    // Any https address does. Nothing is fetched from it.
     let (st, v) = h
         .bearer(
             "POST",
@@ -1712,29 +1699,41 @@ async fn a_program_that_is_no_ordo_deployment_registers_its_own_key_and_gets_a_t
             &own,
             json!({
                 "handle": PROGRAM,
-                "clientOrigins": ["https://nightly-report.invalid"],
-                "granteeKey": public,
+                "granteeKey": peer_token::public_text(&key.verifying_key()),
             }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["clientOrigins"], json!([]), "{v}");
+    assert_eq!(v["returnUrls"], json!([]), "{v}");
+    (h, own, key)
+}
 
-    // The `typ` a JWT library writes by default is refused; the program
-    // has to set Ordo's own.
+/// `nightly-report`'s assertion, built with no Ordo code.
+fn program_assertion(h: &H, key: &SigningKey, jti: &str) -> String {
+    hand_made_assertion("ordo-client-assertion+jwt", PROGRAM, key, h.now(), jti)
+}
+
+/// A program that runs no Ordo deployment and has no page registers its
+/// name and its own key (owner, 2026-12-27: "Having a non public system
+/// calling ordo ops behind closed doors is valid"). What a granter's door
+/// does with its token is `ordo-host/tests/peer_door.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_with_a_key_and_no_web_address_registers_and_gets_a_token_as_itself() {
+    let (h, own, key) = with_program("fed-outside-program").await;
+
+    // The `typ` a JWT library writes by default is refused, and the
+    // refusal names the one to set.
     let got = as_itself(
         &h,
         &hand_made_assertion("JWT", PROGRAM, &key, h.now(), "p-1"),
         "viewer",
     )
     .await;
+    assert!(got.1.to_string().contains("ordo-client-assertion+jwt"));
     refused(got, StatusCode::UNAUTHORIZED, "invalid_client");
 
-    let (st, v) = as_itself(
-        &h,
-        &hand_made_assertion("ordo-client-assertion+jwt", PROGRAM, &key, h.now(), "p-2"),
-        "viewer",
-    )
-    .await;
+    let (st, v) = as_itself(&h, &program_assertion(&h, &key, "p-2"), "viewer").await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let t = v["access_token"].as_str().unwrap();
     assert_eq!(header_of(t)["typ"], "ordo-client+jwt");
@@ -1743,4 +1742,174 @@ async fn a_program_that_is_no_ordo_deployment_registers_its_own_key_and_gets_a_t
     assert_eq!(c["client_id"], PROGRAM);
     assert_eq!(c["aud"], "ordo-peer:viewer");
     assert_eq!(c["kind"], "client");
+
+    // Listed as what it is: over HTTP by its empty lists and its key, on
+    // the command line in words.
+    let (st, v) = h.bearer("GET", "/deployments", &own, Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let row = v["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["handle"] == PROGRAM)
+        .expect("listed");
+    assert_eq!(row["clientOrigins"], json!([]));
+    assert_eq!(row["returnUrls"], json!([]));
+    assert!(row["granteeKey"].is_string(), "{row}");
+    let args = ["deployment".to_string(), "list".to_string()];
+    let (code, out) = commands::run(&h.svc, &args, "test").await;
+    assert_eq!(code, 0, "{out}");
+    let line = |handle: &str| {
+        out.lines()
+            .find(|l| l.starts_with(handle))
+            .unwrap_or_else(|| panic!("no {handle} in {out}"))
+            .to_string()
+    };
+    assert!(line(PROGRAM).contains("calls only"), "{out}");
+    assert!(line(PROGRAM).contains("grantee key: set"), "{out}");
+    assert!(!line("viewer").contains("calls only"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_with_neither_a_key_nor_a_web_address_is_refused_naming_both() {
+    let h = three("fed-neither", &[]).await;
+    let (_, s) = h.person("Adam").await;
+    let own = h.svc.token(&s.secret, AUD).await.unwrap().token;
+    let (st, v) = h
+        .bearer("POST", "/deployments", &own, json!({ "handle": PROGRAM }))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    let why = v["message"].as_str().unwrap_or_default();
+    for way in ["clientOrigins", "returnUrls", "granteeKey"] {
+        assert!(why.contains(way), "names `{way}`: {why}");
+    }
+    assert!(h.svc.deployment(PROGRAM).await.unwrap().is_none());
+}
+
+/// An empty list of addresses means none, never any: no member, no invite,
+/// no open sign-up, no browser origin, no sign-in return.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_person_can_sign_in_to_a_program_with_no_web_address() {
+    let (h, own, _) = with_program("fed-program-no-people").await;
+    let (ann, s) = h.person("Ann").await;
+    let says_why = |got: (StatusCode, Value)| {
+        assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+        assert!(got.1.to_string().contains("nobody signs in"), "{}", got.1);
+    };
+
+    // No way in: a member, an invite, open sign-up.
+    says_why(
+        h.bearer(
+            "POST",
+            &format!("/deployments/{PROGRAM}/members"),
+            &own,
+            json!({ "person": ann }),
+        )
+        .await,
+    );
+    assert!(h.svc.invite_into(HOST, "Ann", Some(PROGRAM)).await.is_err());
+    says_why(
+        h.bearer(
+            "POST",
+            &format!("/deployments/{PROGRAM}/sign-up"),
+            &own,
+            json!({ "signUp": "open" }),
+        )
+        .await,
+    );
+    let (st, v, _) = h
+        .post_from(
+            "198.51.100.9",
+            "/sign-up/begin",
+            json!({ "deployment": PROGRAM }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+
+    // No token for it, from the service's own page or from any other.
+    let cookie = format!("ordo-identity={}", s.secret);
+    for origin in [ORIGIN, "https://nightly-report.invalid"] {
+        let (st, v, _) = h
+            .call(
+                "POST",
+                "/token",
+                &[("origin", origin), ("cookie", &cookie)],
+                json!({ "aud": format!("ordo-deployment:{PROGRAM}") }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{origin}: {v}");
+    }
+
+    // Sign-in sends no browser anywhere for it.
+    let there = "https://nightly-report.invalid/";
+    assert!(h.svc.return_to(Some(PROGRAM), there).is_err());
+    let query = form_encode(&[
+        ("response_type", "code"),
+        ("client_id", PROGRAM),
+        ("redirect_uri", there),
+        ("scope", "openid"),
+    ]);
+    let (st, _, headers) = h
+        .call(
+            "GET",
+            &format!("/oidc/authorize?{query}"),
+            &[("cookie", &cookie)],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(headers.get("location").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_with_no_web_address_rotates_its_key_and_ends() {
+    let (h, own, v1) = with_program("fed-program-rotate").await;
+    let v2 = SigningKey::from_bytes(&[78; 32]);
+
+    // It rotates with a statement signed by its key, and no token.
+    let statement = rotation(&h, PROGRAM, &v1, &v2, "pr-1");
+    let (st, v) = rotate(&h, PROGRAM, json!({ "rotation": statement })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = as_itself(&h, &program_assertion(&h, &v2, "pr-2"), "viewer").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, v) = h
+        .bearer(
+            "POST",
+            &format!("/deployments/{PROGRAM}/end"),
+            &own,
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    refused(
+        as_itself(&h, &program_assertion(&h, &v2, "pr-3"), "viewer").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+    );
+}
+
+/// Why `JWT` is not taken as an assertion's `typ`: a rotation statement
+/// carries the same `iss`, `sub` and `aud` under the same key, so only the
+/// `typ` tells the 2 apart. A regression looks like a rotation statement
+/// that buys a token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_rotation_statement_never_buys_a_token_though_every_other_check_passes() {
+    let (h, _, key) = with_program("fed-rotation-no-assertion").await;
+    let next = SigningKey::from_bytes(&[78; 32]);
+    let statement = rotation(&h, PROGRAM, &key, &next, "rs-1");
+    refused(
+        as_itself(&h, &statement, "viewer").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+    );
+    // The same claims under the assertion's own type are taken.
+    let claims: Value = serde_json::from_str(&segments(&statement).1).unwrap();
+    let typed = peer_token::sign_jwt(
+        &json!({ "alg": "EdDSA", "typ": peer_token::TYP_CLIENT_ASSERTION }),
+        &claims,
+        &key,
+    );
+    let (st, v) = as_itself(&h, &typed, "viewer").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }

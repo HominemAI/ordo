@@ -4,7 +4,7 @@
 //! | Command | What |
 //! |---|---|
 //! | `invite [--label <text>] [--role admin] [--deployment <handle>]` | a new admin's invite link; also recovery when every passkey is lost. With `--deployment`, the joiner is a member of that registered deployment only |
-//! | `deployment add <handle> [--origin <origin>]... [--return <url>]... [--sign-up invite\|open]` | register a deployment that signs in here (`crate::deployments`): a console's origin with `--origin`, an app's callback with `--return` alone; sign-up is by invite unless `open` |
+//! | `deployment add <handle> [--origin <origin>]... [--return <url>]... [--sign-up invite\|open]` | register a deployment that signs in here (`crate::deployments`): a console's origin with `--origin`, an app's callback with `--return` alone, a program that only calls with `--grantee-key <key>` alone; sign-up is by invite unless `open` |
 //! | `deployment set <handle> [--origin <origin>]... [--no-origins] [--return <url>]...` | replace its client origins, its return URLs, or both |
 //! | `deployment sign-up <handle> invite\|open` | change how people join it |
 //! | `deployment grantee-key <handle> <key>\|--none [--overlap-secs <n>]` | set, replace or remove the public half of its grantee key (a replaced key stops at once unless `--overlap-secs` keeps it), which lets it call another deployment (`crate::exchange`); `deployment add` takes it too, as `--grantee-key <key>` |
@@ -133,13 +133,6 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
             Some("add") => {
                 let handle = word(args, 2, "the deployment's handle")?;
                 let origins = flags(args, "--origin")?;
-                if origins.is_empty() && flags(args, "--return")?.is_empty() {
-                    return Err(format!(
-                        "--origin or --return is required: a console's origin, such as \
-                         https://console.example.com, or an app's callback, such as \
-                         https://notes.example.com/auth/callback/accounts. {USAGE}"
-                    ));
-                }
                 let asked = crate::deployments::Registration {
                     handle: handle.to_string(),
                     client_origins: origins.iter().map(|s| s.to_string()).collect(),
@@ -165,6 +158,16 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                     .register_deployment(actor, &asked)
                     .await
                     .map_err(|e| e.to_string())?;
+                if made.calls_only() {
+                    return Ok(format!(
+                        "Registered `{}`. It only calls: it has no pages, and nobody signs in \
+                         to it.\nIt asks for its tokens at {}{}, with a client assertion signed \
+                         with its grantee key.\n",
+                        made.handle,
+                        svc.config().public_url(),
+                        crate::oidc::TOKEN_PATH,
+                    ));
+                }
                 let mut out = format!(
                     "Registered `{}`. Its tokens say aud `{}`.\nClient origins: {}\nReturn URLs: \
                      {}\nSign-up: {}\nAs an OIDC client: ORDO_AUTH_<NAME>_ISSUER={}, \
@@ -233,6 +236,18 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                     .map_err(|e| e.to_string())?;
                 let mut out = format!("{} (this service's own)\n", svc.handle());
                 for d in list {
+                    if d.calls_only() {
+                        out.push_str(&format!(
+                            "{}  calls only: no pages, nobody signs in  grantee key: {}\n",
+                            d.handle,
+                            if d.grantee_key.is_some() {
+                                "set"
+                            } else {
+                                "none"
+                            }
+                        ));
+                        continue;
+                    }
                     out.push_str(&format!(
                         "{}  clients: {}  returns: {}  sign-up: {}  grantee key: {}\n",
                         d.handle,

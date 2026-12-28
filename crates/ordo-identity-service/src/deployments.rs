@@ -20,6 +20,11 @@
 //! - its grantee key's public half, when it calls another deployment
 //!   ([`crate::exchange`], `plan-federation-grants.md` 5).
 //!
+//! **A program that only calls** registers its handle and its grantee key,
+//! with no client origin and no return URL (owner, 2026-12-27). It need not
+//! run Ordo. It has no page, so no browser is trusted for it and no person
+//! can join it or sign in to it ([`Registered::calls_only`]).
+//!
 //! **Who may have a token for which deployment.** A person holds the
 //! home's tokens while their account has home access (`people.home`, true
 //! for everyone before this slice). A person holds another deployment's
@@ -162,6 +167,20 @@ impl Registered {
         })
     }
 
+    /// It has no client origin and no return URL: a program that calls and
+    /// has no pages. Nobody signs in to it, so it takes no member.
+    pub fn calls_only(&self) -> bool {
+        self.client_origins.is_empty() && self.return_urls.is_empty()
+    }
+
+    /// Refuse a way in for people to a registration nobody can sign in to.
+    pub fn takes_people(&self) -> Result<(), IdentityError> {
+        if self.calls_only() {
+            return Err(no_people(&self.handle));
+        }
+        Ok(())
+    }
+
     /// Client origins that also hold an app's OIDC callback
     /// (`/auth/callback/`), as registrations made before 2026-11-19 did. A
     /// client origin may spend the session cookie, which an app's page
@@ -255,9 +274,11 @@ impl Registration {
         })
     }
 
-    /// Checked: a handle that is not the home's, at least 1 client origin
-    /// or 1 return URL, each https unless loopback. A return URL may sit on
-    /// any origin. No return URL given means each client origin's root.
+    /// Checked: a handle that is not the home's, and at least 1 client
+    /// origin or 1 return URL, each https unless loopback, or a grantee key
+    /// alone, for a program that only calls ([`Registered::calls_only`]). A
+    /// return URL may sit on any origin. No return URL given means each
+    /// client origin's root.
     pub fn check(&self, home: &str) -> Result<Registered, IdentityError> {
         let handle = self.handle.trim();
         if !valid_handle(handle) {
@@ -310,19 +331,28 @@ impl Registration {
         if returns.is_empty() {
             returns = origins.iter().map(|o| format!("{o}/")).collect();
         }
-        if returns.is_empty() {
-            return Err(IdentityError::BadRequest(
-                "a deployment needs at least 1 client origin, its console's (such as \
-                 https://console.example.com), or 1 return URL, an app's callback (such as \
-                 https://notes.example.com/auth/callback/accounts)"
-                    .into(),
-            ));
-        }
         let grantee_key = self
             .grantee_key
             .as_deref()
             .map(parse_grantee_key)
             .transpose()?;
+        if returns.is_empty() {
+            if grantee_key.is_none() {
+                return Err(IdentityError::BadRequest(
+                    "a deployment people sign in to needs at least 1 client origin, its \
+                     console's (`clientOrigins`, `--origin`, such as \
+                     https://console.example.com), or 1 return URL, an app's callback \
+                     (`returnUrls`, `--return`, such as \
+                     https://notes.example.com/auth/callback/accounts). A program that only \
+                     calls has no pages: register it with its grantee key instead \
+                     (`granteeKey`, `--grantee-key`)"
+                        .into(),
+                ));
+            }
+            if self.sign_up == SignUp::Open {
+                return Err(no_people(handle));
+            }
+        }
         Ok(Registered {
             handle: handle.to_string(),
             client_origins: origins,
@@ -334,6 +364,15 @@ impl Registration {
             created_at: 0,
         })
     }
+}
+
+/// The refusal of any way in for people to a registration with no pages.
+fn no_people(handle: &str) -> IdentityError {
+    IdentityError::BadRequest(format!(
+        "`{handle}` has no client origin and no return URL: it only calls, so nobody signs in \
+         to it. To let people in, register it with an address (`--origin` or `--return`), or \
+         give it one: `ordo-identity-service deployment set {handle} --return <url>`"
+    ))
 }
 
 /// A grantee key's public half as registered: 43 base64url characters,
@@ -595,6 +634,11 @@ pub async fn set_sign_up(
     if handle == home {
         return Err(IdentityError::HomeInviteOnly(home.to_string()));
     }
+    if mode == SignUp::Open {
+        if let Some(d) = get(pool, home, handle).await? {
+            d.takes_people()?;
+        }
+    }
     let tx = pool.begin().await?;
     let done = tx
         .rows(&format!(
@@ -694,6 +738,8 @@ pub async fn set_addresses(
             .clone()
             .unwrap_or_else(|| was.return_urls.clone()),
         sign_up: was.sign_up,
+        // Left out, so the last address cannot be dropped: a deployment may
+        // have members, and a program that only calls has none.
         grantee_key: None,
     };
     let mut reg = next.check(home)?;
@@ -1026,7 +1072,8 @@ pub async fn mark_signed_in(
 /// Make `person` a member of `target` with `role` ([`ROLE_ADMIN`] or
 /// [`ROLE_MEMBER`]), inside `tx`. For the home, it gives the account home
 /// access. An admin asked of an app member makes them an admin; a member
-/// asked of an admin changes nothing. Recorded.
+/// asked of an admin changes nothing. A program that only calls takes no
+/// member, whichever way in was used. Recorded.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_member(
     tx: &TxConn,
@@ -1057,16 +1104,18 @@ pub async fn add_member(
         ))
         .await?;
     } else {
-        let registered = !tx
+        let registered = tx
             .rows(&format!(
-                "SELECT 1 FROM deployments WHERE {} AND handle = {} AND ended_at IS NULL",
+                "SELECT {COLUMNS} FROM deployments WHERE {} AND handle = {} AND ended_at IS NULL",
                 dep(home),
                 sql_lit(target)
             ))
             .await?
-            .is_empty();
-        if !registered {
-            return Err(IdentityError::UnknownDeployment(target.to_string()));
+            .first()
+            .map(row);
+        match registered {
+            None => return Err(IdentityError::UnknownDeployment(target.to_string())),
+            Some(d) => d.takes_people()?,
         }
         let held = tx
             .rows(&format!(
@@ -1306,6 +1355,30 @@ mod tests {
         .unwrap();
         assert_eq!(both.client_origins.len(), 1);
         assert_eq!(both.return_urls, vec!["https://app.hal.example.com/cb"]);
+    }
+
+    /// A program that only calls names its key and no address. An empty
+    /// list allows nothing: no return, no redirect, no member.
+    #[test]
+    fn a_grantee_key_alone_registers_a_program_that_allows_no_address() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[77; 32]).verifying_key();
+        let mut asked = reg("nightly-report", &[], &[]);
+        let why = asked.check("hominem").unwrap_err().to_string();
+        assert!(why.contains("client origin"), "{why}");
+        assert!(why.contains("grantee key"), "{why}");
+        asked.grantee_key = Some(b64url_encode(key.as_bytes()));
+        let made = asked.check("hominem").unwrap();
+        assert!(made.calls_only());
+        assert!(made.takes_people().is_err());
+        for url in ["https://nightly-report.invalid/", "http://localhost/", "/"] {
+            assert!(!made.allows_return(url), "{url}");
+            assert!(!made.allows_redirect(url), "{url}");
+        }
+        asked.sign_up = SignUp::Open;
+        assert!(asked.check("hominem").is_err(), "nobody can sign up to it");
+        asked.sign_up = SignUp::Invite;
+        asked.grantee_key = Some("not a key".into());
+        assert!(asked.check("hominem").is_err());
     }
 
     #[test]

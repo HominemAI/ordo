@@ -26,6 +26,12 @@
   flex-basis: 100%;
 }
 
+/* A long tenant line is cut in the box, never wider than the page. */
+.picker select {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
 .log-filters > div {
   display: flex;
   flex-direction: column;

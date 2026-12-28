@@ -42,16 +42,13 @@ fn main() {
     };
     let fake = |k: &str| var(&format!("{prefix}{k}"));
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("check-config") => {
-            if fake("CHECK").as_deref() == Some("refuse") {
-                eprintln!("{prefix}CHECK is `refuse`, which boot refuses. Unset it.");
-                std::process::exit(1);
-            }
-            println!("settings ok");
-            return;
+    if let Some("check-config") = args.get(1).map(String::as_str) {
+        if fake("CHECK").as_deref() == Some("refuse") {
+            eprintln!("{prefix}CHECK is `refuse`, which boot refuses. Unset it.");
+            std::process::exit(1);
         }
-        _ => {}
+        println!("settings ok");
+        return;
     }
     if let Some(path) = fake("ENV_OUT") {
         let mut text = String::new();

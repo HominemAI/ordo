@@ -545,6 +545,36 @@ async fn two_applies_serialize_rather_than_interleave() {
     assert_eq!(applied_tables(&h), 2);
 }
 
+/// A first apply that waited for the lock while another one made `members` is
+/// refused under it, and writes nothing (`ordo_host::first_program`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_apply_is_refused_under_the_lock_once_members_exists() {
+    let h = harness("ordo_dapply_first").await;
+    let program = ordo_host::schema_apply::Program::compile(V1).expect("compile");
+    h.target
+        .rows("CREATE TABLE \"members\" (\"id\" text)")
+        .await
+        .expect("another first apply's table");
+    let refused = apply_op::run_program(
+        &h.target,
+        &single(&h.target),
+        &program,
+        vec![],
+        "a",
+        apply_op::FIRST_APPLY_OP_LABEL,
+        true,
+    )
+    .await
+    .expect_err("no longer the first apply");
+    assert_eq!(refused.code(), ordo_api::ErrorCode::ServerBusy, "{refused}");
+    let stored = h
+        .target
+        .rows("SELECT to_regclass('\"$migrations\"') IS NULL")
+        .await
+        .expect("reads");
+    assert_eq!(stored[0][0].as_deref(), Some("t"), "nothing was written");
+}
+
 /// While one apply holds the lock, a second one that is not willing to wait
 /// sees it held.
 ///

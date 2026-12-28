@@ -210,21 +210,31 @@ From a terminal, sign in once with
 does the same, with no token to copy (`howto-identity.md`, section 7;
 `deploying.md`, section 7).
 
-**Without the identity service** (no `ORDO_IDENTITY_URL` at the door), the
-first program does not go through the door. An owner named in
-`ORDO_DEPLOYMENT_OWNERS` is a row in the `members` table, and the first
-program makes that table. Until then the door refuses everyone with a 403,
-and no console key can be made. Do this once:
+**Without the identity service** (no `ORDO_IDENTITY_URL` at the door), an
+owner named in `ORDO_DEPLOYMENT_OWNERS` applies the first program through the
+door. This needs no database settings. Do it once:
 
-1. On a machine with the deployment's `ORDO_PG_*` settings, run
-   `ordo apply <dir> --as <you> --direct`. The running deployment picks the
-   program up with no restart.
-2. Register on the app's sign-in page. Read your account id (`usr_...`), set
-   `ORDO_DEPLOYMENT_OWNERS` to it and restart. If it was already set, the
-   first apply wrote the owner row.
-3. Link the console, if you run one. This makes its console key.
+1. Set `ORDO_AUTH_PROVISIONING=auto-onboard`, or nobody can register yet.
+2. Register a passkey on the app's sign-in page. Read your account id
+   (`usr_...`).
+3. Set `ORDO_DEPLOYMENT_OWNERS` to it and restart.
+4. Sign in again with the passkey, and copy the token. `ordo login` needs the
+   identity service, so it does not work here.
+5. Within 5 minutes of signing in, run
+   `ordo apply <dir> --host <door> --space system --token <your token>`.
+   An apply asks for reauth at `ORDO_SECURITY_LEVEL=high`, and the sign-in
+   counts as one. The running deployment picks the program up with no restart.
+6. Link the console, if you run one. This makes its console key.
 
-Every later apply goes through the door (`--host`) and asks for reauth.
+Until that apply, a named owner can apply the first program and do nothing
+else, and the door answers 403 to everyone else. The apply writes the owner
+row, and from then on the row decides.
+
+**With no server up, or no sign-in page yet,** apply it from a machine with the
+deployment's `ORDO_PG_*` settings: `ordo apply <dir> --as <you> --direct`. A
+deployment that is running picks it up with no restart.
+
+Every later apply goes through the door (`--host`).
 [`deploying.md`](deploying.md), section 4c, has the detail.
 
 You should see: a report like

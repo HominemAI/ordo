@@ -59,6 +59,7 @@ pub mod directory;
 mod engine;
 pub mod evolution_ops;
 mod executor;
+pub mod first_program;
 pub mod fleet;
 pub mod fn_runs;
 pub mod functions;

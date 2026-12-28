@@ -2987,43 +2987,83 @@ async fn a_run_s_last_try_beside_pages_on_the_same_row_commits() {
     assert_eq!(tries, rt.pool.write_attempts(), "it lost until its last");
 }
 
-/// People who change 1 row all the time beside a run whose write takes 8 s.
-/// They lose to each other, and beside the run none can have the tenant's
-/// gate for itself. Each still goes ahead of the others before its tries are
-/// used up, so none is refused.
-#[tokio::test(flavor = "multi_thread")]
-async fn pages_on_1_row_beside_a_slow_run_are_all_written() {
-    const DB: &str = "ordo_rt_pages_slow_run";
+/// 6 people change 1 row all the time beside a run of 8 s that has first made
+/// `run_writes`, with `also` 1 more person beside them. Nobody is refused, and
+/// each write is in the log once.
+async fn pages_beside_a_slow_run(db: &str, run_writes: Option<&str>, also: Option<&str>) {
     let changes = "op changeShared($d: int) =
-  set counters(n == 5) { d: $d }";
-    let _pool = deploy(DB, changes).await;
-    let mut cfg = config(DB);
-    cfg.pg.size = 8;
+  set counters(n == 5) { d: $d }
+op changeOther($d: int) =
+  set counters(n == 6) { d: $d }";
+    let pool = deploy(db, changes).await;
+    let mut cfg = config(db);
+    cfg.pg.size = 10;
     let rt = Arc::new(runtime::assemble(cfg).await.expect("assembles"));
-    write_op_in(&rt, SPACE, "addCounter($n: 5, $d: 1)")
-        .await
-        .unwrap();
-    let over = Arc::default();
-    let often = Duration::from_millis(1);
-    let people = [0; 6].map(|_| person(&rt, SPACE, "changeShared($d: 2)", often, &over));
+    for op in ["addCounter($n: 5, $d: 1)", "addCounter($n: 6, $d: 1)"] {
+        write_op_in(&rt, SPACE, op).await.unwrap();
+    }
+    let logged = format!("\"$commandlog\" WHERE \"space\" = '{SPACE}'");
+    let before = count_of(&pool, &logged).await;
+    let has_written = Arc::new(tokio::sync::Notify::new());
     let bound = rt.spaces.resolve(SPACE).await.expect("resolves");
-    let run = bound
-        .view
-        .exec
-        .platform_write_served(bound.log.clone(), None, None, |db, _| {
+    let (f, wrote) = (bound.view.fixture.clone(), has_written.clone());
+    let writes = run_writes.map(String::from);
+    let run = tokio::spawn(async move {
+        let log = bound.log.clone();
+        let exec = &bound.view.exec;
+        exec.platform_write_served(log, None, None, move |db, log| {
+            if let Some(op) = &writes {
+                f.run_write_on(db, log, op, Some("mem_1"))?;
+            }
+            wrote.notify_one();
             db.rows("SELECT pg_sleep(8)")?;
             Err("the run ends here and writes nothing".to_string().into())
-        });
-    assert!(run.await.is_err());
+        })
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+    });
+    has_written.notified().await;
+    let over = Arc::default();
+    let often = Duration::from_millis(1);
+    let mut people = Vec::new();
+    if let Some(op) = also {
+        people.push(person(&rt, SPACE, op, often, &over));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    people.extend([0; 6].map(|_| person(&rt, SPACE, "changeShared($d: 2)", often, &over)));
+    let ended = run.await.unwrap();
+    assert!(ended.is_err_and(|why| why.contains("the run ends here")));
     over.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut landed = 0;
     let mut pages = Vec::new();
     for p in people {
         pages.push(p.await.unwrap());
     }
     for page in &pages {
         println!("MEASURED 1 row beside a slow run: a person {page}");
+        landed += page.took.len();
+    }
+    for page in &pages {
         assert!(page.refused.is_empty(), "{page}");
     }
+    assert_eq!(count_of(&pool, &logged).await - before, landed);
+}
+
+/// People who change 1 row lose to each other, and beside the run none can
+/// have the tenant's gate for itself. Each still goes ahead of the others
+/// before its tries are used up.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_on_1_row_beside_a_slow_run_are_all_written() {
+    pages_beside_a_slow_run("ordo_rt_pages_slow_run", None, None).await;
+}
+
+/// And while 1 more person waits for a row the run has changed. That page is
+/// not in the way of the ones that want to go ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_waits_for_a_run_s_row_is_in_nobody_s_way() {
+    let other = "changeOther($d: 7)";
+    pages_beside_a_slow_run("ordo_rt_pages_run_s_row", Some(other), Some(other)).await;
 }
 
 /// What a run's write has in hand from its first statement.

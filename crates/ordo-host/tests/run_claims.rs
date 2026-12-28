@@ -221,6 +221,8 @@ struct With {
     lease: Duration,
     /// Whether its claims are renewed. A frozen process renews nothing.
     renews: bool,
+    /// How often it looks for due runs, when not as often as it does by itself.
+    looks_every: Option<Duration>,
     /// How long it leaves runs an older version claimed.
     adopts: Option<u64>,
     listeners: Vec<Listener>,
@@ -240,6 +242,7 @@ impl With {
             settings: ClaimSettings::default(),
             lease: Duration::from_secs(lease_secs),
             renews: true,
+            looks_every: None,
             adopts: None,
             listeners: Vec::new(),
             others: Vec::new(),
@@ -323,10 +326,12 @@ impl Replica {
                 }
                 // A replica that renews nothing is slow to claim again too, as
                 // a frozen one is, so the other replica gets the run.
-                let ticks = [("triggers.runner".to_string(), Duration::from_secs(4))];
+                let frozen = (!with.renews).then_some(Duration::from_secs(4));
+                let ticks = with.looks_every.or(frozen);
+                let ticks = ticks.map(|every| ("triggers.runner".to_string(), every));
                 let plan = Plan {
                     workers,
-                    ticks: ticks.into_iter().filter(|_| !with.renews).collect(),
+                    ticks: ticks.into_iter().collect(),
                     timing: with.timing,
                     ..Plan::default()
                 };
@@ -1029,6 +1034,33 @@ async fn a_replica_with_no_room_leaves_the_rest_to_one_that_has() {
     let free = Replica::start(DB, With::new(finishes(), LEASE)).await;
     drains(&pool, SOON).await;
     assert_eq!(free.began().len(), 200);
+    assert_eq!(full.began(), []);
+}
+
+/// 2 replicas: the one with no room looks for due runs 25 times as often as
+/// the one with room, and so comes first to every run it put back that is due
+/// while it looks. It leaves them alone until the other has looked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_with_no_room_does_not_take_back_the_runs_it_gave_up() {
+    const DB: &str = "ordo_claims_taken_back";
+    let pool = database(DB).await;
+    enqueue_many(&pool, SPACE, "r", 400).await;
+    let full = Replica::start(
+        DB,
+        With {
+            gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+            looks_every: Some(Duration::from_millis(10)),
+            ..With::new(finishes(), LEASE)
+        },
+    )
+    .await;
+    until(SOON, "the full one has a claim's worth", || async {
+        full.leases.waiting(Duration::from_secs(60)) >= 192
+    })
+    .await;
+    let free = Replica::start(DB, With::new(finishes(), LEASE)).await;
+    drains(&pool, SOON).await;
+    assert_eq!(free.began().len(), 400);
     assert_eq!(full.began(), []);
 }
 

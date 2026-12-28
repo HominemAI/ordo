@@ -96,9 +96,15 @@ pub const REQUESTS_LOCK_NS: i32 = 0x4F52_5251;
 /// they cannot make it lose. See [`open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Alone {
-    /// None: a request that goes through its tenant's gate beside others.
+    /// None: a request that goes through its tenant's gate beside others. It
+    /// is in the way of one that wants the requests held up
+    /// ([`ahead_within`]), so it waits for a row for
+    /// `ORDO_WRITE_ALONE_WAIT_MS` at most and is then made again as
+    /// [`Alone::GivesWay`].
     No,
-    /// None, and it does not hold up a request that does: a run.
+    /// None, and it is not in the way of a request that does hold them up, so
+    /// it may wait for a row for as long as that takes: a run, a request made
+    /// again ([`made_again`]), and a write that has only 1 try.
     GivesWay,
     /// Those of its own tenant, if its turn at the gate comes within
     /// `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise the tenant's other requests
@@ -261,6 +267,9 @@ pub(crate) async fn open_within(
             &format!("pg_try_advisory_xact_lock_shared({requests})"),
         ),
     };
+    // One in the way of a request that wants the others held up must not stay
+    // there behind a run's row.
+    let rows = (alone != Alone::GivesWay).then_some(soon);
     let mut ahead = matches!(alone, Alone::InTenantSoon | Alone::InDatabaseSoon);
     let give_up = Instant::now() + bound;
     let mut longest = LOOK_AGAIN_MS;
@@ -274,7 +283,7 @@ pub(crate) async fn open_within(
                 }
                 Ahead::Shut => {}
             }
-        } else if let Look::Through(tx, read) = look(pool, &share, "false").await? {
+        } else if let Look::Through(tx, read) = look(pool, &share, "false", rows).await? {
             return Ok(Opened::beside(*tx, read));
         }
         if Instant::now() >= give_up {
@@ -312,8 +321,9 @@ enum Ahead {
 /// every request shares.
 ///
 /// The others must not wait behind it for a row that a run in flight has
-/// changed, so its statements wait for a lock for `soon` at most. Past that
-/// the try is made again beside the others ([`crate::Executor`]'s retry loop).
+/// changed, so it waits for a row for `soon` at most, and it holds them up for
+/// `ORDO_WRITE_ALONE_MAX_SECS` at most, as a run does. Past either the try is
+/// made again and gives way ([`made_again`]).
 async fn ahead_within(
     pool: &Pool,
     space: &ordo_commandlog::SpaceId,
@@ -328,12 +338,8 @@ async fn ahead_within(
     };
     let take = both(gate, &format!("pg_try_advisory_xact_lock({requests})"));
     loop {
-        match look(pool, &take, gate).await? {
+        match look(pool, &take, gate, Some(soon)).await? {
             Look::Through(tx, read) => {
-                let read = match read {
-                    Ok(()) => tx.rows(&lock_timeout(soon)).await.map(drop),
-                    err => err,
-                };
                 return Ok(Ahead::Got(Box::new(Opened {
                     tx: *tx,
                     read,
@@ -357,11 +363,36 @@ fn lock_timeout(wait: Duration) -> String {
     format!("SET LOCAL lock_timeout = {}", wait.as_millis().max(1))
 }
 
-/// Whether a statement waited for a lock for longer than [`ahead_within`]
-/// lets it. A wait at the gate itself has no database error under it.
-pub(crate) fn met_a_held_row(e: &PoolError) -> bool {
+/// Whether a request was in the way of its tenant's others for too long: it
+/// waited for a row ([`Alone::No`]), or its body was slow while it held them
+/// up. The same try is then made again as [`Alone::GivesWay`]. A wait at the
+/// gate itself, which the caller is told of, has no cause under it.
+pub(crate) fn made_again(e: &PoolError) -> bool {
     matches!(e, PoolError::LockTimeout(d) if d.cause().is_some())
 }
+
+/// The answer of a request that held up the others for all of `most`. See
+/// [`made_again`].
+pub(crate) fn held_too_long(most: Duration) -> PoolError {
+    PoolError::LockTimeout(crate::DbDetail::caused_by(
+        format!(
+            "it held up its tenant's other requests for {} s",
+            most.as_secs()
+        ),
+        HeldTooLong,
+    ))
+}
+
+#[derive(Debug)]
+struct HeldTooLong;
+
+impl std::fmt::Display for HeldTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "past {}", crate::WRITE_ALONE_MAX_ENV)
+    }
+}
+
+impl std::error::Error for HeldTooLong {}
 
 /// [`open`], for one that wants the gate for itself. `None` when it did not
 /// get it within `wait`. One that `lets_in` leaves it to the others for a
@@ -384,7 +415,7 @@ async fn alone_within(
     let mut was_shut = lets_in;
     loop {
         if was_shut {
-            match look(pool, &share, "false").await? {
+            match look(pool, &share, "false", None).await? {
                 // Open. An error is met again below, and handled by the caller.
                 Look::Through(tx, read) => {
                     if read.is_ok() {
@@ -400,7 +431,7 @@ async fn alone_within(
                 }
             }
         }
-        match look(pool, &take, &share).await? {
+        match look(pool, &take, &share, None).await? {
             Look::Through(tx, read) => {
                 return Ok(Some(Opened {
                     tx: *tx,
@@ -461,12 +492,19 @@ enum Look {
 }
 
 /// Begin, and `take` the gate if that can be done now. If not, `open` says
-/// whether others could share it, and nothing is held.
-async fn look(pool: &Pool, take: &str, open: &str) -> Result<Look, PoolError> {
+/// whether others could share it, and nothing is held. A statement after it
+/// waits for a lock for `rows` at most, until the append ends that.
+async fn look(
+    pool: &Pool,
+    take: &str,
+    open: &str,
+    rows: Option<Duration>,
+) -> Result<Look, PoolError> {
     let tx = begin(pool).await?;
+    let bound = rows.map_or_else(String::new, |r| format!("{}; ", lock_timeout(r)));
     let took = tx
         .rows(&format!(
-            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; SELECT {take}, {open}"
+            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; {bound}SELECT {take}, {open}"
         ))
         .await;
     let is = |rows: &[Vec<Option<String>>], n: usize| {

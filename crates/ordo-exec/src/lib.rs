@@ -822,7 +822,7 @@ impl BlockingTx {
             return Err(STOPPED.to_string().into());
         }
         self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
-            if e.is_retryable() || turn::met_a_held_row(&e) {
+            if e.is_retryable() || turn::made_again(&e) {
                 self.conflict
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1016,10 +1016,10 @@ impl Executor {
         let mut last = None;
         for n in 1..=attempts {
             let mut made = attempt(alone(n, attempts)).await;
-            if matches!(&made, Err(ExecFail::Pool(e)) if turn::met_a_held_row(e)) {
-                // It held up others while it waited for a run. Beside them it
-                // may wait for as long as the run takes.
-                made = attempt(Alone::No).await;
+            if matches!(&made, Err(ExecFail::Pool(e)) if turn::made_again(e)) {
+                // It was in the way of others while it waited for a run's row,
+                // or was slow. Out of their way it may take as long as it does.
+                made = attempt(Alone::GivesWay).await;
             }
             match made {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
@@ -1372,15 +1372,18 @@ impl Executor {
             }),
             alone: gate.is_some(),
         };
-        // What holds up the tenant's writes for a body of any length is a
-        // run (`Alone::for_run`). Its limit is on that and not on the run: a
-        // try beside the others may take longer.
+        // A body may take any time: a run's, a guard's reads of a peer, an
+        // import's batch. The limit is on holding up the tenant's writes and
+        // not on the body: a try beside the others may take longer.
         let most = self.pool.limits().write_alone_max;
-        let ended = match (&gate, alone) {
-            (Some(_), Alone::InTenant) => body.within(most).await,
-            _ => body.ended().await,
+        let ended = match &gate {
+            Some(_) => body.within(most).await,
+            None => body.ended().await,
         };
         let Some(ended) = ended else {
+            if alone != Alone::InTenant {
+                return Err(ExecFail::Pool(turn::held_too_long(most)));
+            }
             return Err(ExecFail::Pool(PoolError::Serialization(
                 format!(
                     "it held up its tenant's other writes for {} s, the most \
@@ -1406,20 +1409,12 @@ impl Executor {
                 return Err(match e {
                     ordo_write::write::WriteFail::Store(f)
                         if pool_cause(f)
-                            .is_some_and(|e| e.is_retryable() || turn::met_a_held_row(e)) =>
+                            .is_some_and(|e| e.is_retryable() || turn::made_again(e)) =>
                     {
                         ExecFail::of_write(e)
                     }
                     other => ExecFail::Pool(PoolError::Serialization(other.to_string().into())),
                 });
-            }
-        }
-        if result.is_ok() && gate.is_some() && alone != Alone::InTenant {
-            // The rows are its own now. What is left waits for the append
-            // lock, which nobody has for longer than its last statements.
-            if let Err(e) = tx.rows("SET LOCAL lock_timeout TO DEFAULT").await {
-                let _ = tx.rollback().await;
-                return Err(ExecFail::Pool(e));
             }
         }
         match result {
@@ -1804,7 +1799,7 @@ impl Executor {
             log,
             None,
             Some(self.chain_space()),
-            Alone::No,
+            Alone::GivesWay,
             None,
             move |db, log| {
                 log.act_for(agent);
@@ -1851,7 +1846,7 @@ impl Executor {
             log,
             None,
             Some(self.chain_space()),
-            Alone::No,
+            Alone::GivesWay,
             None,
             move |db, log| work(db, log),
         )

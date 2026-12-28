@@ -53,18 +53,18 @@ fn raw(subject_tag: u8, actor: &str, kind: &[u8], trailer: &[u8]) -> Vec<u8> {
     b
 }
 
-const FUNCTION: &str = "function:nightlyDigest@1.2.0";
+const LATER: &str = "later:nightlyDigest@1.2.0";
 const STEP_UP: &[u8] = &[3];
 
 /// Every fixture with the form it is reported under.
 fn fixtures() -> Vec<(&'static str, Vec<u8>, UnknownForm)> {
     let cause = UnknownForm::Encoding;
-    let function = raw(1, FUNCTION, STEP_UP, &[]);
-    let Ok(ordo_commandlog::Actor::Unknown(actor)) = ordo_commandlog::Actor::read(FUNCTION) else {
-        panic!("`{FUNCTION}` is this Ordo's future");
+    let actor_tag = raw(1, LATER, STEP_UP, &[]);
+    let Ok(ordo_commandlog::Actor::Unknown(actor)) = ordo_commandlog::Actor::read(LATER) else {
+        panic!("`{LATER}` is this Ordo's future");
     };
     vec![
-        ("a function actor", function, UnknownForm::Actor(actor)),
+        ("an actor tag", actor_tag, UnknownForm::Actor(actor)),
         (
             "an event kind",
             raw(1, "user:usr_1", &[200, 1, 2], &[]),
@@ -137,7 +137,7 @@ fn an_unknown_actor_is_shown_as_written() {
     let StoredEntry::Known(e) = read_entry(&fixtures()[0].1).expect("reads") else {
         panic!("the rest of the entry is understood");
     };
-    assert_eq!(e.subject.render(), FUNCTION);
+    assert_eq!(e.subject.render(), LATER);
 }
 
 #[test]

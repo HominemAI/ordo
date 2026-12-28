@@ -627,8 +627,10 @@ Each ships alone and is useful alone.
   `call`, and `unguarded: true`. The round trip is `fixture-function`.
 - **Decided while building, for the owner to confirm.** (a) `unguarded` is
   a clause of the function; the op's own `unguarded` lifts nothing. (b) A
-  new actor form, `function:`, is in the chain, so an Ordo from before it
-  cannot read a tenant's chain that holds one. (c) A delete op in `uses`
+  new actor form, `function:`, is in the chain. An Ordo from 2026-12-26 on
+  that does not know it verifies the chain, shows the actor as written and
+  refuses an undo of that entry; an earlier one cannot read a chain that
+  holds one. (c) A delete op in `uses`
   needs no `ORDO_DELEGABLE_OPS`, and no quota gate is met, as for a
   routine.
 - **On the run queue** (merged 2026-12-27, `plan-run-claims.md`). Runs go in

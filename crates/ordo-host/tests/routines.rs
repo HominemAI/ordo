@@ -3660,6 +3660,12 @@ async fn a_triggered_function_runs_on_its_schedule_and_on_a_change() {
         1,
         "the function's listener is wired"
     );
+    // `ordo triggers` reads it as live, so it is not retired unforced.
+    let live = rt.deployment.current();
+    assert_eq!(
+        ordo_host::routines::listener_keys(&live.fixture.schema, &live.version),
+        std::collections::HashSet::from([rt.triggers.listeners[0].key()])
+    );
     // The startup line names them, though the program has no routine.
     assert_eq!(
         ordo_host::routines::describe(&rt.deployment.current().fixture.schema),

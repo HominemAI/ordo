@@ -2966,6 +2966,9 @@ and a tenant only through this list (below, "What the list admits").
   a person lets in only the space they call from. Another is refused,
   naming the value to send. A token with no calling space (an identity
   service older than this release) is refused, naming the upgrade.
+- An API key (`design-public-path.md` §7) is let in with the same op:
+  `$grantee` is the key's name (`key-…`) and `$from` is `key`, the same for
+  every key. Another `$from` is refused, naming the value to send.
 - `std.space.grantees`: the space's list, `grantee`, `from`, `on`, `by`
   and `at` per row. Its owners and managers.
 - It asks no reauth at the default security level and asks one at

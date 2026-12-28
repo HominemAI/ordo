@@ -33,14 +33,13 @@
  * Locally, `--project=seal --no-deps`. Chromium only.
  */
 
-import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { door, developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, noteInList, servingVersion, signIn, signedIn, stack, unique, OFF_THE_GRANT } from '../support.js';
+import { addNote, applyProgram, ensureServing, noteInList, servingVersion, signIn, signedIn, sql, stack, unique, OFF_THE_GRANT } from '../support.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -61,20 +60,6 @@ function v3As(version: string, sealed: boolean, offGrant: boolean): string {
   writeFileSync(join(dir, 'notes.ordo'), src);
   cpSync(join(stack().programV3, 'fn'), join(dir, 'fn'), { recursive: true });
   return dir;
-}
-
-/** SQL as the stack's own database user, in database `db`, answered as text. */
-function sql(db: string, statement: string): string {
-  const brew = '/opt/homebrew/opt/postgresql@17/bin/psql';
-  const psql = process.env['ORDO_PSQL'] ?? (existsSync(brew) ? brew : 'psql');
-  const s = stack();
-  return execFileSync(psql, ['-h', s.pg.host, '-p', s.pg.port, '-U', s.pg.user, '-d', db, '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-c', statement], {
-    // CI's Postgres takes a password (ORDO_PG_PASSWORD); stack.sh sets
-    // PGPASSWORD for itself, not for the tests.
-    env: { ...process.env, PGPASSWORD: process.env['PGPASSWORD'] ?? process.env['ORDO_PG_PASSWORD'] ?? '' },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
 }
 
 async function openV2(page: Page): Promise<void> {

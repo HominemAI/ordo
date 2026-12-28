@@ -873,6 +873,17 @@ fn triggered(schema: &ordo_schema::Schema) -> impl Iterator<Item = (&str, &Routi
 /// fails and is retried.
 pub type FunctionSlot = Arc<std::sync::OnceLock<Arc<crate::functions::HostFunctions>>>;
 
+/// The cursor names of the listeners `schema` declares: its routines' and
+/// its triggered functions'. One missing here reads as orphaned, and
+/// `std.deployment.retireListener` would retire it unforced.
+pub fn listener_keys(schema: &ordo_schema::Schema, version: &str) -> HashSet<String> {
+    let domain = schema.domain.as_deref().unwrap_or_default();
+    triggered(schema)
+        .filter(|(_, trigger)| matches!(trigger, RoutineTrigger::Change { .. }))
+        .map(|(name, trigger)| trigger_key(name, trigger, domain, version))
+        .collect()
+}
+
 /// The trigger wiring the live program declares.
 ///
 /// Empty for a program with no routines, so the census keeps saying the

@@ -1,6 +1,6 @@
 //! `ordo quota`.
 
-use super::door::door_only;
+use super::door::tenant_door;
 use super::flags::Flags;
 use super::outcome::Outcome;
 
@@ -68,7 +68,7 @@ async fn quota_set(flags: Flags) -> Outcome {
         Ok(n) => n,
         Err(e) => return Outcome::usage(e),
     };
-    let (host, home) = match quota_door(&flags) {
+    let (host, home) = match tenant_door(&flags) {
         Ok(v) => v,
         Err(o) => return o,
     };
@@ -94,29 +94,6 @@ async fn quota_set(flags: Flags) -> Outcome {
     }
 }
 
-/// The door and the deployment's own space for `ordo quota`, whose
-/// `--space` names the tenant the quota is about. The deployment's space is
-/// `--home`, or ORDO_SPACE.
-fn quota_door(flags: &Flags) -> Result<(crate::wire::Host, String), Outcome> {
-    let host = door_only(flags)?;
-    let home = flags
-        .named_value("--home")
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var(crate::wire::SPACE_ENV)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .ok_or_else(|| {
-            Outcome::usage(
-                "`--space` names the tenant. Name the deployment's own space with \
-                 `--home <s>` (or ORDO_SPACE)\n"
-                    .into(),
-            )
-        })?;
-    Ok((host, home))
-}
-
 /// `ordo quota show --space <s>` — what is configured, and what the space
 /// has used of it this period, through `std.deployment.quotas`.
 async fn quota_show(flags: Flags) -> Outcome {
@@ -127,7 +104,7 @@ async fn quota_show(flags: Flags) -> Outcome {
         Ok(s) => s.to_string(),
         Err(e) => return Outcome::usage(e),
     };
-    let (host, home) = match quota_door(&flags) {
+    let (host, home) = match tenant_door(&flags) {
         Ok(v) => v,
         Err(o) => return o,
     };

@@ -48,6 +48,7 @@ impl PlatformOps {
             Family::GrantKeys => Box::pin(self.grant_keys_family(call)),
             Family::Secrets => Box::pin(self.secrets_family(call)),
             Family::FnRuns => Box::pin(self.fn_runs_family(call)),
+            Family::CommandLog => Box::pin(self.command_log_family(call)),
             Family::TenantList => Box::pin(self.tenant_list_family(call)),
             Family::Settings => Box::pin(self.settings_family(call)),
             Family::Quotas => Box::pin(self.quotas_family(call)),
@@ -256,6 +257,13 @@ impl PlatformOps {
         wired(&self.fn_runs, "the function-run ops", "for them")?
             .execute(c.name, c.space, c.bound)
             .await
+    }
+
+    async fn command_log_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let ops = wired(&self.command_log, "the command log ops", "for them")?;
+        // The record names the principal, as console keys do.
+        let principal = person(&self.engine(), c.space, c.caller).0;
+        ops.execute(c.name, c.space, c.bound, &principal).await
     }
 
     async fn tenant_list_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {

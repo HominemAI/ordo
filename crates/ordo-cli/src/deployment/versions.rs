@@ -163,7 +163,7 @@ async fn versions_list(flags: Flags) -> Outcome {
 }
 
 /// `std.deployment.versions`: the program history, with `limit` activations.
-async fn history_row(
+pub(super) async fn history_row(
     host: &crate::wire::Host,
     flags: &Flags,
     limit: u64,
@@ -178,9 +178,10 @@ async fn history_row(
     .await
 }
 
-/// `  commit abc1234  "label"`, from a `versions` row: the same words
-/// [`provenance_inline`] prints.
-fn provenance_json(v: &serde_json::Value) -> String {
+/// A version's label and commit on one line, after its name, as `ordo
+/// deploys` and `ordo versions list` print them: `  commit abc1234  "label"`,
+/// from a `versions` row.
+pub(super) fn provenance_json(v: &serde_json::Value) -> String {
     let mut out = String::new();
     if let Some(c) = v["gitCommit"].as_str() {
         out.push_str(&format!(

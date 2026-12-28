@@ -16,25 +16,6 @@ pub(crate) fn provenance_lines(p: &ordo_host::versions::Provenance) -> String {
     out
 }
 
-/// A version's label and commit on one line, after its name, as `ordo
-/// deploys` and `ordo versions list` print them.
-pub(super) fn provenance_inline(p: Option<&ordo_host::versions::Provenance>) -> String {
-    let Some(p) = p else {
-        return String::new();
-    };
-    let mut out = String::new();
-    if let Some(c) = &p.git_commit {
-        out.push_str(&format!(
-            "  commit {}",
-            ordo_host::versions::short_commit(c)
-        ));
-    }
-    if let Some(l) = &p.label {
-        out.push_str(&format!("  \"{l}\""));
-    }
-    out
-}
-
 /// A version as a person reads it: its order number, then its name,
 /// `#4 · 0.2.1` (owner, 2026-11-03, ask 8). The name alone when the number
 /// is not known, from a host older than that.

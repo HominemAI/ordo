@@ -553,7 +553,8 @@ impl PlatformOps {
         // (`plan-federation-service-spaces.md` I3), read where the door
         // reads them.
         if let Some(door) = self.peer.as_ref().and_then(|p| p.door.get()) {
-            for (grantee, from) in door.let_in_callers(&space.0, target) {
+            let reads = engine.reads_in(&space, target);
+            for (grantee, from) in door.let_in_callers(&space.0, target, reads) {
                 rows.push(json!({
                     "principal": crate::peer_door::agent(&grantee),
                     "via": "let-in",

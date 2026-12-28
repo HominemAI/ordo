@@ -155,9 +155,8 @@ A call to the door has no time limit unless one is set:
 call on any command that takes `--host`. An answer is read up to 4 MiB;
 `--door-max-answer-bytes <n>`, or ORDO_DOOR_MAX_ANSWER_BYTES, sets it
 (64 KiB to 1 GiB).
-`deploys`, `usage`, `triggers`, `prune`, `revert` and `checkpoint`
-still open the database (`--db <name>`, no `--direct`);
-         they move to the door next.
+`revert` and `checkpoint` still open the database (`--db <name>`, no
+`--direct`).
   ordo apply     <dir|file.ordo> --host <h> | --direct [--as <actor>] [--no-activate]
                 [--bump] [--remove-landed-prev] [--label "<text>"]
       compile the program, store its artifact under its `@` version,
@@ -275,8 +274,9 @@ still open the database (`--db <name>`, no `--direct`);
       will not boot; `--as` goes with it. It names the deployment it acts
       on, and in production `--confirm-deployment <name>` types that name.
       `--dry-run` says what the return would find and changes nothing.
-  ordo deploys   [--limit <n>] [--db <name>]  (database, no --direct yet)
-      what is stored, what is serving, and every re-point in order.
+  ordo deploys   [--limit <n>] --host <h>
+      what is stored, what is serving, and every re-point, newest first
+      (`--limit`, 1 to 200, 20 unless given).
   ordo versions  list [--tenant <id>] --host <h>
       each stored version, newest first: its order number, name, declared
       version, how many tenants it serves, its commit and label, and which
@@ -468,26 +468,30 @@ still open the database (`--db <name>`, no `--direct`);
       entries have already been removed from the end of, or extend a
       retained tail nothing signed vouches for.
   ordo prune      --space <spc> [--key-id <id> --public-key <hex>] [--dry-run]
+                  --host <h> --home <s>
       cut the chain back to its floor: the greatest CHECKPOINT at or
       below both the undo horizon and the slowest registered consumer.
       `--dry-run` needs no key and shows where the floor is and who is
       holding it; a real prune verifies the cut point and the prefix it
-      is about to destroy, so it requires the key. This is the one
-      command that destroys audit evidence.
-  ordo triggers ls --space <spc> [--host <h> --token <t>]
-  ordo triggers deregister --space <spc> --listener <name> [--as <who>]
-                          [--force] [--host <h> --token <t>]
+      is about to destroy, with the deployment's published key
+      (ORDO_CHECKPOINT_KEY_ID and ORDO_CHECKPOINT_PUBKEY on it) or the
+      one given here. This is the one command that destroys audit
+      evidence, so it asks for a reauth and is recorded. `--space` names
+      the tenant; `--home` or ORDO_SPACE is the deployment's own space.
+  ordo triggers ls --space <spc> --host <h> --home <s>
+  ordo triggers deregister --space <spc> --listener <name> [--force]
+                          --host <h> --home <s>
       list a space's consumer cursors, or retire a dead listener's so it
-      stops pinning the log floor. With --host the running deployment says
-      which listeners it no longer serves; without it, or if the listener
-      is still served, deregister refuses unless --force. The act and the
-      position it released are recorded in the space's security stream.
-  ordo triggers show --space <spc> --run <key> [--control-db <name>]
+      stops pinning the log floor. The deployment says which listeners the
+      space's version no longer serves. If the listener is still served,
+      or that is unknown, deregister refuses unless --force. The act, who
+      is signed in and the position it released are recorded in the
+      space's security stream.
+  ordo triggers show --space <spc> --run <key> --host <h> --home <s>
       did this routine run commit? Read from the space's command log, with
       the entry's index, time and actor, and its revert if it had one.
       Exit 0 when it committed, 1 when it is queued, dead-lettered or not
-      found, 5 when that cannot be told. The space's database is found
-      through the deployment's own (--control-db); --db names it by hand.
+      found, 5 when that cannot be told.
   ordo restore   --direct --record --space <spc> --as <who>
                   (--source pitr --at <secs> | --source bundle --digest <hex>)
                   [--pre-restore-head <idx>:<hex> | --unattested] [--again]
@@ -533,7 +537,7 @@ limits and metering:
       alone warns; over limit plus grace refuses with quota_exceeded.
   ordo quota show --space <spc> --host <h> --home <s>
       the quotas set on a space, and what it has used this period.
-  ordo usage --space <spc> --from <secs> --to <secs> [--db <name>]
+  ordo usage --space <spc> --from <secs> --to <secs> --host <h>
       a space's usage over [from, to) as JSONL, one record per period.
 
 key ceremony — custody that only a running server can create is

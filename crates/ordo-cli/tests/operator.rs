@@ -3018,18 +3018,17 @@ fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
 }
 
 /// `ordo prune` — 5f's deployment surface for the one command that destroys
-/// audit evidence.
+/// audit evidence, through the door (`std.deployment.pruneFloor`,
+/// `std.deployment.pruneLog`).
 ///
 /// Three things it has to get right, and none of them is the delete:
 ///
 /// - **`--dry-run` needs no key and answers the question a deployment owner has**:
 ///   where would you cut, and what is stopping you. It names the floor, the
 ///   bound, and the holder.
-/// - **A real prune without a verifying key is refused as usage**, not run
-///   with its checks skipped. Both of the prune's safety properties — the
-///   cut point verifies, and the prefix about to be destroyed verifies —
-///   need the key, so a keyless prune would be a prune with both of them
-///   silently off.
+/// - **A real prune with no verifying key is refused**, not run with its
+///   checks skipped. Both of the prune's safety properties — the cut point
+///   verifies, and the prefix about to be destroyed verifies — need the key.
 /// - **A deployment that has never checkpointed has nothing to prune, and
 ///   says so.** A checkpoint is the only legal cut point, so with none
 ///   signed there is nowhere lawful to cut; that is the ordinary state of a
@@ -3041,26 +3040,43 @@ fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
 /// bound exists for: without it the floor would sit past the last entry.
 #[test]
 fn prune_shows_the_floor_before_it_would_destroy_anything() {
+    use support::door::{serve, tenant_door, token, DEP_MANAGER, DEP_OWNER};
     let db = "ordo_5f_cli_prune";
     let rt = tokio::runtime::Runtime::new().unwrap();
+    // One log for every write: it mints their correlations.
+    let log = Arc::new(Mutex::new(WriteLog::new()));
+    let write = |pool: &Pool, f: &Arc<Fixture>, title: &str| {
+        let x = logged(pool, f);
+        rt.block_on(x.write_as(
+            f.clone(),
+            log.clone(),
+            format!(r#"renameTask($task: "task_1", $title: "{title}")"#),
+            "mem_1".into(),
+        ))
+        .unwrap();
+    };
+    let (pool, _pg, f, _schema) = rt.block_on(seeded(db));
+    for title in ["one", "two", "three"] {
+        write(&pool, &f, title);
+    }
     rt.block_on(async {
-        let (pool, _pg, f, _schema) = seeded(db).await;
-        let x = logged(&pool, &f);
-        let log = Arc::new(Mutex::new(WriteLog::new()));
-        for title in ["one", "two", "three"] {
-            x.write_as(
-                f.clone(),
-                log.clone(),
-                format!(r#"renameTask($task: "task_1", $title: "{title}")"#),
-                "mem_1".into(),
-            )
+        ordo_host::tenants::ensure_table(&pool).await.unwrap();
+        ordo_host::tenants::reserve(&pool, "conformance", "Conformance", "mem_1", 1, None)
             .await
             .unwrap();
-        }
     });
-    drop(rt);
+    let addr = rt.block_on(serve(db));
+    let prune = |who: &str, more: &[&str]| {
+        let mut args: Vec<String> = ["prune", "--space", "conformance"]
+            .iter()
+            .chain(more)
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(tenant_door(addr, &token(who)));
+        ordo(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
 
-    let (out, err, code) = ordo(&["prune", "--space", "conformance", "--db", db, "--dry-run"]);
+    let (out, err, code) = prune(DEP_OWNER, &["--dry-run"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("space   conformance"), "{out}");
     assert!(
@@ -3081,32 +3097,59 @@ fn prune_shows_the_floor_before_it_would_destroy_anything() {
     );
 
     // The same state, pruned for real: unchanged, with the reason.
-    let (out, err, code) = ordo(&[
-        "prune",
-        "--space",
-        "conformance",
-        "--db",
-        db,
-        "--key-id",
-        "chk-nobody",
-        "--public-key",
-        &"00".repeat(32),
-    ]);
+    let signer = Ed25519Signer::from_seed("chk-prune-cli", &[52u8; 32]);
+    let public = signer.verifier().public_hex();
+    let key = ["--key-id", "chk-prune-cli", "--public-key", &public];
+    let (out, err, code) = prune(DEP_OWNER, &key);
     assert_eq!(code, 0, "{err}");
     assert!(
         out.contains("UNCHANGED  no checkpoint at or below the live bound"),
         "{out}"
     );
 
-    // No key, and not a dry run: usage, and the message says which of the
-    // two the deployment owner wanted.
+    // No key here and none on the deployment: refused, with every way out.
+    let (_, err, code) = prune(DEP_OWNER, &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("ORDO_CHECKPOINT_PUBKEY") && err.contains("--dry-run`) needs no key"),
+        "{err}"
+    );
+
+    rt.block_on(async {
+        Witness::new(pool.clone()).ensure_table().await.unwrap();
+        pool.rows("DELETE FROM \"$chainwitness\"").await.unwrap();
+    });
+    // Signed at 3, then one more entry for the tail: the first 3 go, and a
+    // manager may not do it.
+    rt.block_on(undo::sign_checkpoint(
+        &pool,
+        &space(),
+        &signer,
+        Timestamp(2_000_000_000),
+        &Witness::new(pool.clone()),
+    ))
+    .expect("signed");
+    write(&pool, &f, "four");
+    let (_, err, code) = prune(DEP_MANAGER, &key);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("[access_denied]"), "{err}");
+    assert_eq!(rt.block_on(chain_len(&pool, &space())), 4);
+    let (out, err, code) = prune(DEP_OWNER, &key);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("signed by chk-prune-cli"), "{out}");
+    assert!(
+        out.contains("PRUNED  3 entries") && out.contains("below position 3"),
+        "{out}"
+    );
+    assert_eq!(rt.block_on(chain_len(&pool, &space())), 1);
+
+    // A typo'd flag is usage, never a prune of something else, and the
+    // database is no longer the way in.
+    let (_, err, code) = prune(DEP_OWNER, &["--spce", "conformance"]);
+    assert_eq!(code, 2, "{err}");
     let (_, err, code) = ordo(&["prune", "--space", "conformance", "--db", db]);
     assert_eq!(code, 2, "{err}");
-    assert!(err.contains("--dry-run` needs no key"), "{err}");
-
-    // A typo'd flag is usage, never a prune of something else.
-    let (_, err, code) = ordo(&["prune", "--spce", "conformance", "--db", db]);
-    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--host <url>"), "{err}");
 }
 
 // ── R2d-iv: the verifier reads the witness and the receivers' heads ─────
@@ -3452,148 +3495,6 @@ async fn verify_without_the_new_flags_prints_what_it_printed_before() {
         !out.contains("receiver"),
         "no receiver was supplied, so no receiver line: {out}"
     );
-}
-
-// ── usage (17n M3) ───────────────────────────────────────────────────────
-
-/// A closed period read twice through `ordo usage`, as two separate
-/// process runs, prints byte-identical stdout both times — `render`'s
-/// determinism (`ordo_exec::usage::render`), proved at the CLI rather than
-/// only as a unit test.
-#[test]
-fn two_usage_runs_over_a_closed_period_are_byte_identical() {
-    const DB: &str = "ordo_cli_usage_byte_identical";
-    const SPACE: &str = "spc_cli_usage_byte_identical";
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let pool = fresh(DB).await;
-        pool.rows(&format!(
-            "DELETE FROM \"$usage_replica\" WHERE \"space\" = {}",
-            ordo_exec::sql_lit(SPACE)
-        ))
-        .await
-        .unwrap();
-        let (period_start, period_end) = ordo_exec::usage::period_of(1_700_000_000, 3_600);
-        let row = ordo_exec::usage::ReplicaRow {
-            space: SpaceId(SPACE.to_string()),
-            period_start,
-            period_end,
-            replica: "r1".to_string(),
-            requests: [("sql".to_string(), 3u64)].into_iter().collect(),
-            rows_returned: 5,
-            worker_runs: 1,
-            state: ordo_exec::usage::ReplicaState::Closed,
-            method_version: ordo_exec::usage::METHOD_VERSION.to_string(),
-        };
-        ordo_exec::usage::add_replica(&pool, &row).await.unwrap();
-    });
-    drop(rt);
-
-    let args = [
-        "usage",
-        "--space",
-        SPACE,
-        "--db",
-        DB,
-        "--from",
-        "1699990000",
-        "--to",
-        "1700003600",
-    ];
-    let (out_a, err_a, code_a) = ordo(&args);
-    let (out_b, err_b, code_b) = ordo(&args);
-    assert_eq!(code_a, 0, "{err_a}");
-    assert_eq!(code_b, 0, "{err_b}");
-    assert_eq!(out_a, out_b);
-    assert!(out_a.contains(SPACE), "{out_a}");
-}
-
-/// `ordo usage` reconstructs exactly what was written to `$usage` and
-/// `$usage_replica`: every space-row column, and the `totals` `render`
-/// computes by summing the replica rows.
-#[test]
-fn usage_output_reconstructs_the_tables_exactly() {
-    const DB: &str = "ordo_cli_usage_reconstruct";
-    const SPACE: &str = "spc_cli_usage_reconstruct";
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let period_start = rt.block_on(async {
-        let pool = fresh(DB).await;
-        for table in ["$usage_replica", "$usage"] {
-            pool.rows(&format!(
-                "DELETE FROM \"{table}\" WHERE \"space\" = {}",
-                ordo_exec::sql_lit(SPACE)
-            ))
-            .await
-            .unwrap();
-        }
-        let (period_start, period_end) = ordo_exec::usage::period_of(1_700_000_000, 3_600);
-        let space_row = ordo_exec::usage::SpaceRow {
-            space: SpaceId(SPACE.to_string()),
-            period_start,
-            period_end,
-            chain_from: 1,
-            chain_to: 9,
-            writes: 4,
-            rows_written: 10,
-            bytes_sealed: 111,
-            bytes_chain: 222,
-            bytes_blob: 333,
-            bytes_rows_estimated: 444,
-            method_version: ordo_exec::usage::METHOD_VERSION.to_string(),
-        };
-        ordo_exec::usage::upsert_space(&pool, &space_row)
-            .await
-            .unwrap();
-        for (replica, sql, rows) in [("r1", 2u64, 3u64), ("r2", 5u64, 7u64)] {
-            let row = ordo_exec::usage::ReplicaRow {
-                space: SpaceId(SPACE.to_string()),
-                period_start,
-                period_end,
-                replica: replica.to_string(),
-                requests: [("sql".to_string(), sql)].into_iter().collect(),
-                rows_returned: rows,
-                worker_runs: 1,
-                state: ordo_exec::usage::ReplicaState::Closed,
-                method_version: ordo_exec::usage::METHOD_VERSION.to_string(),
-            };
-            ordo_exec::usage::add_replica(&pool, &row).await.unwrap();
-        }
-        period_start
-    });
-    drop(rt);
-
-    let (out, err, code) = ordo(&[
-        "usage",
-        "--space",
-        SPACE,
-        "--db",
-        DB,
-        "--from",
-        "1699990000",
-        "--to",
-        "1700003600",
-    ]);
-    assert_eq!(code, 0, "{err}");
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 1, "{out}");
-    let v: serde_json::Value = serde_json::from_str(lines[0]).expect("one JSON record");
-    assert_eq!(v["space"], SPACE);
-    assert_eq!(v["period_start"], period_start);
-    assert_eq!(v["chain_from"], 1);
-    assert_eq!(v["chain_to"], 9);
-    assert_eq!(v["writes"], 4);
-    assert_eq!(v["rows_written"], 10);
-    assert_eq!(v["bytes_sealed"], 111);
-    assert_eq!(v["bytes_chain"], 222);
-    assert_eq!(v["bytes_blob"], 333);
-    assert_eq!(v["bytes_rows_estimated"], 444);
-    assert_eq!(v["totals"]["requests"]["sql"], 7); // 2 + 5
-    assert_eq!(v["totals"]["rows_returned"], 10); // 3 + 7
-    assert_eq!(v["totals"]["worker_runs"], 2);
-    let replicas = v["replicas"].as_array().expect("replicas array");
-    assert_eq!(replicas.len(), 2, "{out}");
-    assert_eq!(replicas[0]["replica"], "r1");
-    assert_eq!(replicas[1]["replica"], "r2");
 }
 
 // ── 7d: the security stream gets a front door ────────────────────────────

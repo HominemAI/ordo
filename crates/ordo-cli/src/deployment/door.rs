@@ -18,6 +18,25 @@ pub(crate) fn door_only(flags: &Flags) -> Result<crate::wire::Host, Outcome> {
     }
 }
 
+/// The door and the deployment's own space, for a command whose `--space`
+/// names the tenant it is about. The deployment's space is `--home`, or
+/// ORDO_SPACE.
+pub(crate) fn tenant_door(flags: &Flags) -> Result<(crate::wire::Host, String), Outcome> {
+    let host = door_only(flags)?;
+    let home = flags
+        .named_value("--home")
+        .map(str::to_string)
+        .or_else(crate::wire::home_from_env)
+        .ok_or_else(|| {
+            Outcome::usage(
+                "`--space` names the tenant. Name the deployment's own space with \
+                 `--home <s>` (or ORDO_SPACE)\n"
+                    .into(),
+            )
+        })?;
+    Ok((host, home))
+}
+
 /// The door for a command that also has a `--direct` path: `None` when
 /// `--direct` was typed, whatever `ORDO_HOST` says.
 pub(super) fn door_unless_direct(flags: &Flags) -> Option<Result<crate::wire::Host, String>> {

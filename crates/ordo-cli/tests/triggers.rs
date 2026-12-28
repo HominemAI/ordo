@@ -1,12 +1,10 @@
-//! `ordo triggers ls` and `ordo triggers deregister`, against a real
+//! `ordo triggers ls`, `deregister` and `show` through the door, over a real
 //! Postgres (`scripts/conformance-pg.sh start`).
 //!
-//! Each test owns its database. The running deployment's orphan census is a
-//! canned `/health/deep` answer served from a loopback socket, because the
-//! census is the deployment's to give and the command only reads it.
+//! Each test owns its database, and a door over it (`support/door.rs`) that
+//! serves the listener [`LIVE`] and not [`DEAD`].
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 mod support;
@@ -17,6 +15,7 @@ use ordo_exec::secevent::PgSecurityStore;
 use ordo_exec::{Pool, PoolConfig};
 use ordo_secevent::{EventKind, Scope};
 use support::deployment;
+use support::door::{runtime, serve_listening, tenant_door, token, DEP_MANAGER, DEP_OWNER};
 
 const SPACE: &str = "spc_triggers_dereg";
 const LIVE: &str = "digest:*.tasks.created";
@@ -47,6 +46,10 @@ fn seed(db: &str) -> Pool {
         })
         .await
         .expect("boot");
+        ordo_host::tenants::ensure_table(&pool).await.unwrap();
+        ordo_host::tenants::reserve(&pool, SPACE, "Triggers", "usr_ada", 1, None)
+            .await
+            .unwrap();
         prune::ensure_tables(&pool).await.unwrap();
         pool.rows("DELETE FROM \"$logconsumers\"").await.unwrap();
         pool.rows("DELETE FROM \"$secevents\"").await.unwrap();
@@ -103,48 +106,44 @@ fn records(pool: &Pool) -> Vec<(String, String, String)> {
     })
 }
 
-/// A one-shot deployment: answers one `GET /health/deep` with a census
-/// naming `orphans`, then stops. Returns its `--host` value.
-fn deployment(orphans: &[&str]) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let body = serde_json::json!({
-        "space": SPACE,
-        "supervisor": {
-            "orphaned_listeners": orphans.iter()
-                .map(|o| serde_json::json!({ "consumer": o, "position": 0 }))
-                .collect::<Vec<_>>()
-        }
-    })
-    .to_string();
-    std::thread::spawn(move || {
-        if let Ok((mut s, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    format!("http://{addr}")
+/// A door over one database, for as long as the test holds it.
+struct Door {
+    addr: SocketAddr,
+    _server: tokio::runtime::Runtime,
 }
 
-fn args(db: &str, rest: &[&str]) -> Vec<String> {
-    let mut v: Vec<String> = ["--space", SPACE, "--db", db]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    v.extend(rest.iter().map(|s| s.to_string()));
-    v
+/// The door of a deployment that serves `served` ([`serve_listening`]).
+fn open_serving(db: &str, served: Option<&[&str]>) -> Door {
+    let server = runtime();
+    Door {
+        addr: server.block_on(serve_listening(db, served)),
+        _server: server,
+    }
 }
 
-fn run(sub: &str, a: Vec<String>) -> deployment::Outcome {
-    let mut all = vec![sub.to_string()];
-    all.extend(a);
-    deployment::run("triggers", &all)
+fn open(db: &str) -> Door {
+    open_serving(db, Some(&[LIVE]))
+}
+
+impl Door {
+    /// `ordo triggers <sub> --space <SPACE> <rest>` as `who`.
+    fn run_as(&self, who: &str, sub: &str, rest: &[&str]) -> deployment::Outcome {
+        let mut all: Vec<String> = [sub, "--space", SPACE]
+            .iter()
+            .chain(rest)
+            .map(|s| s.to_string())
+            .collect();
+        all.extend(tenant_door(self.addr, &token(who)));
+        deployment::run("triggers", &all)
+    }
+
+    fn run(&self, sub: &str, rest: &[&str]) -> deployment::Outcome {
+        self.run_as(DEP_OWNER, sub, rest)
+    }
+
+    fn show(&self, key: &str) -> deployment::Outcome {
+        self.run("show", &["--run", key])
+    }
 }
 
 /// The command's whole point: an orphan is retired, its cursor is gone, the
@@ -153,29 +152,20 @@ fn run(sub: &str, a: Vec<String>) -> deployment::Outcome {
 fn an_orphaned_listener_is_deregistered_and_the_act_is_recorded() {
     let db = "ordo_triggers_dereg_orphan";
     let pool = seed(db);
-    let host = deployment(&[DEAD]);
-    let out = run(
-        "deregister",
-        args(
-            db,
-            &[
-                "--listener",
-                DEAD,
-                "--as",
-                "usr_adam",
-                "--host",
-                &host,
-                "--token",
-                "t",
-            ],
-        ),
-    );
+    let door = open(db);
+    // The record names who is signed in, so a name given is refused.
+    let out = door.run("deregister", &["--listener", DEAD, "--as", "usr_adam"]);
+    assert_eq!(out.code, 2, "{}", out.report);
+    assert!(out.report.contains("signed in"), "{}", out.report);
+    assert_eq!(names(&pool).len(), 3);
+
+    let out = door.run("deregister", &["--listener", DEAD]);
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(out.report.contains("position 7"), "{}", out.report);
     assert_eq!(names(&pool), vec![LIVE.to_string(), "mirror:phone".into()]);
     let rec = records(&pool);
     assert_eq!(rec.len(), 1, "{rec:?}");
-    assert_eq!(rec[0].0, "user:usr_adam");
+    assert_eq!(rec[0].0, format!("user:{DEP_OWNER}"));
     assert_eq!(rec[0].1, "ordo.triggers.deregister");
     assert_eq!(
         rec[0].2,
@@ -183,21 +173,27 @@ fn an_orphaned_listener_is_deregistered_and_the_act_is_recorded() {
     );
 }
 
-/// A deregistration with no `--as` is recorded as the deployment owner's.
+/// Only the deployment owner, and only for a tenant that is there.
 #[test]
-fn a_deregistration_with_no_name_is_recorded_as_the_deployment_owners() {
-    let db = "ordo_triggers_dereg_unnamed";
+fn a_manager_and_an_unknown_tenant_are_refused() {
+    let db = "ordo_triggers_dereg_refused";
     let pool = seed(db);
-    let host = deployment(&[DEAD]);
-    let out = run(
-        "deregister",
-        args(db, &["--listener", DEAD, "--host", &host, "--token", "t"]),
-    );
-    assert_eq!(out.code, 0, "{}", out.report);
-    let rec = records(&pool);
+    let door = open(db);
+    for (sub, rest) in [("ls", &[][..]), ("deregister", &["--listener", DEAD][..])] {
+        let out = door.run_as(DEP_MANAGER, sub, rest);
+        assert_eq!(out.code, 1, "{}", out.report);
+        assert!(out.report.contains("[access_denied]"), "{}", out.report);
+    }
+    assert_eq!(names(&pool).len(), 3);
+
+    let mut args: Vec<String> = ["ls", "--space", "spc_nobody"].map(String::from).to_vec();
+    args.extend(tenant_door(door.addr, &token(DEP_OWNER)));
+    let out = deployment::run("triggers", &args);
+    assert_eq!(out.code, 1, "{}", out.report);
     assert!(
-        rec[0].0.ends_with("deployment-owner:unattributed"),
-        "{rec:?}"
+        out.report.contains("no tenant `spc_nobody`"),
+        "{}",
+        out.report
     );
 }
 
@@ -206,14 +202,7 @@ fn a_deregistration_with_no_name_is_recorded_as_the_deployment_owners() {
 fn an_unknown_listener_is_an_error_and_nothing_is_recorded() {
     let db = "ordo_triggers_dereg_unknown";
     let pool = seed(db);
-    let host = deployment(&[DEAD]);
-    let out = run(
-        "deregister",
-        args(
-            db,
-            &["--listener", "typo:*.*.*", "--host", &host, "--token", "t"],
-        ),
-    );
+    let out = open(db).run("deregister", &["--listener", "typo:*.*.*"]);
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(
         out.report.contains("no consumer is registered"),
@@ -230,37 +219,19 @@ fn an_unknown_listener_is_an_error_and_nothing_is_recorded() {
 fn a_live_listener_is_refused_without_force_and_goes_with_it() {
     let db = "ordo_triggers_dereg_live";
     let pool = seed(db);
+    let door = open(db);
 
-    let host = deployment(&[DEAD]);
-    let out = run(
-        "deregister",
-        args(db, &["--listener", LIVE, "--host", &host, "--token", "t"]),
-    );
+    let out = door.run("deregister", &["--listener", LIVE]);
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(out.report.contains("still serves"), "{}", out.report);
     assert!(out.report.contains("at-least-once"), "{}", out.report);
+    assert!(out.report.contains("--force"), "{}", out.report);
     assert!(names(&pool).contains(&LIVE.to_string()));
     assert!(records(&pool).is_empty());
 
-    let host = deployment(&[DEAD]);
-    let out = run(
-        "deregister",
-        args(
-            db,
-            &[
-                "--listener",
-                LIVE,
-                "--force",
-                "--as",
-                "usr_adam",
-                "--host",
-                &host,
-                "--token",
-                "t",
-            ],
-        ),
-    );
+    let out = door.run("deregister", &["--listener", LIVE, "--force"]);
     assert_eq!(out.code, 0, "{}", out.report);
+    assert!(out.report.contains("(forced)"), "{}", out.report);
     assert!(!names(&pool).contains(&LIVE.to_string()));
     let rec = records(&pool);
     assert_eq!(rec.len(), 1, "{rec:?}");
@@ -268,18 +239,20 @@ fn a_live_listener_is_refused_without_force_and_goes_with_it() {
     assert!(rec[0].2.contains("position=12"), "{rec:?}");
 }
 
-/// With no deployment asked, standing is unknown and that is refused like a
-/// live listener. A non-listener cursor is refused outright.
+/// A replica that has not loaded the tenant's version cannot say what it
+/// serves, and that is refused like a live listener. A non-listener cursor
+/// is refused outright, forced or not.
 #[test]
-fn without_a_census_it_refuses_and_a_mirror_is_not_a_listener() {
+fn an_unknown_standing_is_refused_and_a_mirror_is_not_a_listener() {
     let db = "ordo_triggers_dereg_nocensus";
     let pool = seed(db);
-    // `ORDO_HOST` would make this ask a deployment; the test means none.
-    std::env::remove_var("ORDO_HOST");
-    let out = run("deregister", args(db, &["--listener", DEAD]));
+    let door = open_serving(db, None);
+    let out = door.run("ls", &[]);
+    assert!(out.report.contains("standing is unknown"), "{}", out.report);
+    let out = door.run("deregister", &["--listener", DEAD]);
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(out.report.contains("unknown"), "{}", out.report);
-    let out = run("deregister", args(db, &["--listener", "mirror:phone"]));
+    let out = door.run("deregister", &["--listener", "mirror:phone", "--force"]);
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(
         out.report.contains("not a trigger listener"),
@@ -295,8 +268,7 @@ fn without_a_census_it_refuses_and_a_mirror_is_not_a_listener() {
 fn ls_lists_each_cursor_with_its_standing() {
     let db = "ordo_triggers_dereg_ls";
     let _pool = seed(db);
-    let host = deployment(&[DEAD]);
-    let out = run("ls", args(db, &["--host", &host, "--token", "t"]));
+    let out = open(db).run("ls", &[]);
     assert_eq!(out.code, 0, "{}", out.report);
     let line = |name: &str| {
         out.report
@@ -314,8 +286,14 @@ fn ls_lists_each_cursor_with_its_standing() {
 /// The action name is what alerting keys off, so it does not drift.
 #[test]
 fn the_recorded_action_name_is_stable() {
-    assert_eq!(ordo_cli::triggers::ACTION, "listener_deregistered");
-    assert_eq!(ordo_cli::triggers::OP, "ordo.triggers.deregister");
+    assert_eq!(
+        ordo_exec::triggers::DEREGISTERED_ACTION,
+        "listener_deregistered"
+    );
+    assert_eq!(
+        ordo_host::command_log_ops::RETIRE_RECORD,
+        "ordo.triggers.deregister"
+    );
 }
 
 // ── show: did a run commit ───────────────────────────────────────────────
@@ -390,16 +368,13 @@ fn sql(pool: &Pool, statement: &str) {
         .unwrap();
 }
 
-fn show(db: &str, key: &str) -> ordo_cli::deployment::Outcome {
-    run("show", args(db, &["--run", key]))
-}
-
 #[test]
 fn show_answers_a_committed_run_with_its_entry() {
     let db = "ordo_triggers_show_done";
     let pool = seed_runs(db);
+    let door = open(db);
     let committed = "COMMITTED  at index 1, 2027-01-15 08:00:00Z, by routine:tally@v1";
-    let out = show(db, "clock-1:tally@v1");
+    let out = door.show("clock-1:tally@v1");
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(out.report.contains(committed), "{}", out.report);
     // Its settle was lost, so it is still queued. The log is the proof.
@@ -410,7 +385,7 @@ fn show_answers_a_committed_run_with_its_entry() {
              VALUES ('{SPACE}', 'clock-1:tally@v1', 'l', 'b')"
         ),
     );
-    let out = show(db, "clock-1:tally@v1");
+    let out = door.show("clock-1:tally@v1");
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(out.report.contains(committed), "{}", out.report);
 }
@@ -419,6 +394,7 @@ fn show_answers_a_committed_run_with_its_entry() {
 fn show_answers_a_queued_and_a_dead_lettered_run() {
     let db = "ordo_triggers_show_waiting";
     let pool = seed_runs(db);
+    let door = open(db);
     sql(
         &pool,
         &format!(
@@ -436,7 +412,7 @@ fn show_answers_a_queued_and_a_dead_lettered_run() {
                ('{SPACE}', 'another', 'l', 'b', 5, 1, 'not this one')"
         ),
     );
-    let out = show(db, "clock-2:tally@v1");
+    let out = door.show("clock-2:tally@v1");
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(out.report.contains("QUEUED"), "{}", out.report);
     assert!(out.report.contains("Attempts begun: 2"), "{}", out.report);
@@ -446,7 +422,7 @@ fn show_answers_a_queued_and_a_dead_lettered_run() {
         &pool,
         "UPDATE \"$triggerruns\" SET \"attempts\" = 5, \"spared\" = 3, \"rounds\" = 3",
     );
-    let out = show(db, "clock-2:tally@v1");
+    let out = door.show("clock-2:tally@v1");
     assert!(out.report.contains("Attempts begun: 2"), "{}", out.report);
     assert!(out.report.contains("ROUNDS LOST  3"), "{}", out.report);
     assert!(
@@ -454,7 +430,7 @@ fn show_answers_a_queued_and_a_dead_lettered_run() {
         "{}",
         out.report
     );
-    let out = show(db, "clock-3:tally@v1");
+    let out = door.show("clock-3:tally@v1");
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(
         out.report.contains("DEAD-LETTERED") && out.report.contains("division by zero"),
@@ -463,13 +439,52 @@ fn show_answers_a_queued_and_a_dead_lettered_run() {
     );
 }
 
+/// A triggered function's run has no entry under its key. It ran, and its
+/// ops may have written, so a script must not take it for a run to repeat.
+#[test]
+fn show_names_a_functions_run_and_does_not_say_it_did_not_run() {
+    let db = "ordo_triggers_show_function";
+    let pool = seed_runs(db);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(ordo_host::functions::ensure_tables(&pool))
+        .unwrap();
+    sql(
+        &pool,
+        &format!(
+            "INSERT INTO \"$fnruns\" (\"function\", \"version\", \"space\", \"wake\", \
+               \"principal\", \"started_at\", \"wall_ms\", \"cpu_ms\", \"peak_memory\", \
+               \"fetches\", \"hosts\", \"bytes_out\", \"bytes_in\", \"outcome\", \
+               \"message\", \"logs\", \"run_key\", \"attempt\") \
+             SELECT 'digest', 'v1', '{SPACE}', 'trigger', 'function:digest@v1', 1, 1, 1, 1, 0, \
+               '', 0, 0, o, '', '[]', 'clock-9:digest@v1', n \
+             FROM (VALUES ('function_error', 1), ('ok', 2)) AS a(o, n) ORDER BY n"
+        ),
+    );
+    let door = open(db);
+    let out = door.show("clock-9:digest@v1");
+    assert_eq!(out.code, 5, "{}", out.report);
+    assert!(
+        out.report.contains("FUNCTION RAN  digest@v1, outcome ok."),
+        "{}",
+        out.report
+    );
+    // Another run of it has no row, so nothing is known of it.
+    let out = door.show("clock-10:digest@v1");
+    assert_eq!(out.code, 1, "{}", out.report);
+    assert!(out.report.contains("NOT FOUND"), "{}", out.report);
+}
+
 /// The log holds the old run's entry, under a correlation that is not made
 /// from its key.
 #[test]
 fn show_does_not_find_a_run_from_before_the_upgrade_and_says_why() {
     let db = "ordo_triggers_show_old";
     let _pool = seed_runs(db);
-    let out = show(db, "clock-4:tally@v1");
+    let door = open(db);
+    let out = door.show("clock-4:tally@v1");
     assert_eq!(out.code, 1, "{}", out.report);
     assert!(out.report.contains("NOT FOUND"), "{}", out.report);
     assert!(
@@ -477,31 +492,8 @@ fn show_does_not_find_a_run_from_before_the_upgrade_and_says_why() {
         "{}",
         out.report
     );
-    let out = run("show", args(db, &[]));
+    let out = door.run("show", &[]);
     assert_eq!(out.code, 2, "a run key is asked for: {}", out.report);
-}
-
-/// A space with a database of its own: its log is there, and its runs are
-/// queued in the control database.
-#[test]
-fn show_reads_the_queue_from_the_control_database() {
-    let (db, control) = ("ordo_triggers_show_own", "ordo_triggers_show_control");
-    let _own = seed_runs(db);
-    let pool = seed_runs(control);
-    sql(
-        &pool,
-        &format!(
-            "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
-             VALUES ('{SPACE}', 'clock-2:tally@v1', 'l', 'b')"
-        ),
-    );
-    let out = show(db, "clock-2:tally@v1");
-    assert!(out.report.contains("--control-db"), "{}", out.report);
-    let out = run(
-        "show",
-        args(db, &["--run", "clock-2:tally@v1", "--control-db", control]),
-    );
-    assert!(out.report.contains("QUEUED"), "{}", out.report);
 }
 
 /// Attach the test's space to `own` in `control`'s directory.
@@ -533,50 +525,65 @@ fn attach(control: &Pool, own: &str) {
         });
 }
 
-/// The control database's log knows nothing of a space with a database of
-/// its own, and its silence is not "it did not commit".
+/// A space with a database of its own: its log is there, and its runs are
+/// queued in the control database. The server finds both.
 #[test]
-fn show_finds_the_space_s_own_database_and_refuses_another() {
+fn show_and_ls_find_the_space_s_own_database() {
     let (own, control) = ("ordo_triggers_show_far", "ordo_triggers_show_near");
-    let _far = seed_runs(own);
+    let far = seed_runs(own);
     let near = seed_runs(control);
     sql(&near, "DELETE FROM \"$commandlog\"");
+    sql(&near, "DELETE FROM \"$logconsumers\"");
+    sql(
+        &near,
+        &format!(
+            "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+             VALUES ('{SPACE}', 'clock-2:tally@v1', 'l', 'b')"
+        ),
+    );
     attach(&near, own);
-    let ask = |rest: &[&str]| {
-        let mut a = vec!["--space", SPACE, "--run", "clock-1:tally@v1"];
-        a.extend(rest);
-        run("show", a.iter().map(|s| s.to_string()).collect())
-    };
-    let out = ask(&["--control-db", control]);
+    let door = open(control);
+    let out = door.show("clock-1:tally@v1");
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(out.report.contains("COMMITTED"), "{}", out.report);
-    let out = ask(&["--db", control]);
-    assert_eq!(out.code, 5, "{}", out.report);
-    assert!(
-        out.report.contains(own) && out.report.contains("--db"),
-        "{}",
-        out.report
-    );
-    assert!(!out.report.contains("did not commit"), "{}", out.report);
-    let out = ask(&["--db", own, "--control-db", control]);
+    let out = door.show("clock-2:tally@v1");
+    assert_eq!(out.code, 1, "{}", out.report);
+    assert!(out.report.contains("QUEUED"), "{}", out.report);
+    let out = door.run("ls", &[]);
+    assert!(out.report.contains(DEAD), "{}", out.report);
+
+    // The cursor and the record are both the tenant's database's.
+    let out = door.run("deregister", &["--listener", DEAD]);
     assert_eq!(out.code, 0, "{}", out.report);
+    assert!(!names(&far).contains(&DEAD.to_string()));
+    assert_eq!(records(&far).len(), 1);
+    assert!(records(&near).is_empty());
 }
 
 /// A script that replays a run on exit 1 must not replay one because the
-/// database did not answer.
+/// deployment or its database did not answer.
 #[test]
-fn show_with_the_database_down_cannot_tell() {
-    let out = show("ordo_triggers_show_no_such_database", "clock-1:tally@v1");
+fn show_that_was_not_answered_cannot_tell() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut args: Vec<String> = ["show", "--space", SPACE, "--run", "clock-1:tally@v1"]
+        .map(String::from)
+        .to_vec();
+    args.extend(tenant_door(closed, &token(DEP_OWNER)));
+    let out = deployment::run("triggers", &args);
     assert_eq!(out.code, 5, "{}", out.report);
     assert!(out.report.contains("CANNOT TELL"), "{}", out.report);
-    // It answers the connection and not the read.
+    // The door answers and its database cannot.
     let db = "ordo_triggers_show_unreadable";
     let pool = seed_runs(db);
+    let door = open(db);
     sql(
         &pool,
         "ALTER TABLE \"$deadletters\" RENAME COLUMN \"reason\" TO \"gone\"",
     );
-    let out = show(db, "clock-2:tally@v1");
+    let out = door.show("clock-2:tally@v1");
     sql(
         &pool,
         "ALTER TABLE \"$deadletters\" RENAME COLUMN \"gone\" TO \"reason\"",
@@ -589,14 +596,15 @@ fn show_with_the_database_down_cannot_tell() {
 fn show_cannot_tell_where_the_record_cannot_say() {
     let db = "ordo_triggers_show_pruned";
     let pool = seed_runs(db);
-    let out = show(db, "b-tally:market.orders.created-100:tally@v1");
+    let door = open(db);
+    let out = door.show("b-tally:market.orders.created-100:tally@v1");
     assert_eq!(out.code, 5, "{}", out.report);
     assert!(out.report.contains("2 runs"), "{}", out.report);
     sql(&pool, "DELETE FROM \"$commandlog\" WHERE \"idx\" = 0");
-    let out = show(db, "clock-9:tally@v1");
+    let out = door.show("clock-9:tally@v1");
     assert_eq!(out.code, 5, "{}", out.report);
     assert!(out.report.contains("pruned"), "{}", out.report);
-    assert_eq!(show(db, "clock-1:tally@v1").code, 0);
+    assert_eq!(door.show("clock-1:tally@v1").code, 0);
 }
 
 /// A run's entry stays when it is reverted, and `show` says both. A revert
@@ -605,12 +613,13 @@ fn show_cannot_tell_where_the_record_cannot_say() {
 fn show_says_a_committed_run_was_reverted() {
     let db = "ordo_triggers_show_reverted";
     let pool = seed_runs(db);
+    let door = open(db);
     let c = ordo_exec::triggers::run_correlation(&space(), "clock-1:tally@v1").unwrap();
     let mut undo = c;
     for (reverted, index) in [(true, "2"), (false, "3")] {
         undo = ordo_commandlog::revert_correlation(&undo);
         append_entry(&pool, undo.clone());
-        let out = show(db, "clock-1:tally@v1");
+        let out = door.show("clock-1:tally@v1");
         assert_eq!(out.code, 0, "{}", out.report);
         assert!(
             out.report.contains("COMMITTED  at index 1"),
@@ -632,11 +641,12 @@ fn show_says_a_committed_run_was_reverted() {
 fn show_finds_an_entry_a_newer_ordo_wrote() {
     let db = "ordo_triggers_show_newer";
     let pool = seed_runs(db);
+    let door = open(db);
     sql(
         &pool,
         &ordo_conformance::newer_entry_sql("$commandlog", SPACE, 1),
     );
-    let out = show(db, "clock-1:tally@v1");
+    let out = door.show("clock-1:tally@v1");
     assert_eq!(out.code, 0, "{}", out.report);
     assert!(
         out.report

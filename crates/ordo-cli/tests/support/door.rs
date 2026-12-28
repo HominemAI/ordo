@@ -45,6 +45,14 @@ pub fn token(principal: &str) -> String {
 /// prove nothing about the request it builds, the headers it sends or the
 /// body it reads back off the wire.
 pub async fn serve(target_db: &str) -> std::net::SocketAddr {
+    serve_listening(target_db, None).await
+}
+
+/// [`serve`], on a version that declares the listeners `served` names.
+/// `None` is a replica that has not loaded the tenant's version.
+pub async fn serve_listening(target_db: &str, served: Option<&[&str]>) -> std::net::SocketAddr {
+    let served: Option<std::collections::HashSet<String>> =
+        served.map(|all| all.iter().map(|l| l.to_string()).collect());
     let f = Arc::new(Fixture::load().expect("fixture"));
 
     let dir_db = format!("{target_db}_dir");
@@ -78,6 +86,32 @@ pub async fn serve(target_db: &str) -> std::net::SocketAddr {
         )
         .await
         .expect("rollout.strategy all");
+
+    // The command log ops find a tenant's database as the server does.
+    ordo_host::tenants::ensure_table(&target)
+        .await
+        .expect("tenants");
+    ordo_exec::spacedb::ensure_table(&target)
+        .await
+        .expect("attachments");
+    let logs = ordo_host::command_log_ops::CommandLogOps {
+        control: target.clone(),
+        pools: Arc::new(ordo_exec::route::AttachedPools::new(
+            target.clone(),
+            target.clone(),
+            ordo_exec::PoolConfig {
+                size: 2,
+                ..ordo_exec::PoolConfig::from_env()
+            },
+            Arc::new(ordo_exec::route::Installed::new().as_configured("$deployment")),
+        )),
+        home: HOME.to_string(),
+        served: Arc::new(move |_: &str| served.clone()),
+        verifier: None,
+        stream: None,
+        // The logs these tests write are dated by the real clock.
+        now: Arc::new(ordo_host::runtime::now_secs),
+    };
 
     let grants = Arc::new(PgGrantRegistry::new(dir_pool.clone()));
     grants.ensure_table().await.expect("platform table");
@@ -122,6 +156,7 @@ pub async fn serve(target_db: &str) -> std::net::SocketAddr {
     let ops = Arc::new(
         PlatformOps::new(engine.clone(), grants, Arc::new(|| NOW))
             .with_apply(apply.clone())
+            .with_command_log(Arc::new(logs))
             .with_clones(Arc::new(ordo_host::clones::CloneOps {
                 apply,
                 keys: clone_keys,
@@ -185,6 +220,14 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("runtime")
+}
+
+/// The door flags of a command whose `--space` names a tenant.
+pub fn tenant_door(addr: std::net::SocketAddr, tok: &str) -> Vec<String> {
+    let mut flags = door(addr, tok);
+    let at = flags.iter().position(|f| f == "--space").expect("--space");
+    flags[at] = "--home".into();
+    flags
 }
 
 /// The door flags every `--host` command here takes.

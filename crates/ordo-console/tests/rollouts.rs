@@ -3,20 +3,23 @@
 //! and what it shows of the door's own refusal.
 //!
 //! The door's check is the real one; the ops behind it are a recording
-//! stand-in (`support/deployment_door.rs`). The rollout controls ask for the
-//! console's touch only; a soak ends only with both touches (owner,
-//! 2026-11-05).
+//! stand-in (`support/deployment_door.rs`). The rollout controls ask for a
+//! touch at the console only; a soak ends only with one the deployment takes
+//! as fresh too (owner, 2026-11-05).
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 mod support {
     pub mod deployment_door;
-    pub mod link_owner;
+    pub mod identity;
 }
+
+use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
-use support::deployment_door::{boot, Answer, H};
+use support::deployment_door::{boot, H};
+use support::identity::Answer;
 
 const STATUS: &str = "std.deployment.rollout.status";
 const START: &str = "std.deployment.rollout.start";
@@ -50,8 +53,8 @@ async fn the_status_is_the_first_row_the_door_answers_and_needs_a_session() {
     assert_eq!(a.body["open"]["state"], "running");
     assert_eq!(h.door.ops.calls_to(STATUS).len(), 1);
 
-    let mut signed_out = boot("roll_status_out").await;
-    signed_out.cookie.clear();
+    let signed_out = boot("roll_status_out").await;
+    signed_out.sign_out();
     let a = signed_out.get("rollouts").await;
     assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
     assert_eq!(a.body["error"], "not_signed_in");
@@ -89,7 +92,7 @@ async fn a_rollback_check_passes_the_trimmed_version_and_refuses_one_that_is_not
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_sends_only_the_options_given() {
     let h = boot("roll_start").await;
-    h.touch_deployment().await;
+    h.touch();
     let a = h
         .post(
             "rollouts/start",
@@ -133,10 +136,14 @@ async fn a_start_sends_only_the_options_given() {
 /// `rollouts.rs` says a rollout control asks "the console's touch; no touch
 /// at the deployment" (owner, 2026-11-05), and the door here asks for none.
 /// Until 2026-12-05 the routes called `op_present`, which refused without
-/// the deployment touch. A regression is `deployment_touch_required` here.
+/// the deployment touch. The deployment's clock is ahead here, so the touch
+/// is stale there and fresh at the console: a regression is
+/// `step_up_required`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollout_control_asks_no_touch_at_the_deployment() {
     let h = boot("roll_no_dep_touch").await;
+    h.touch();
+    h.door.gate.clock.fetch_add(400, Ordering::SeqCst);
     for (path, body) in [
         ("rollouts/start", json!({"version": "v3"})),
         ("rollouts/resume", json!({})),
@@ -151,6 +158,7 @@ async fn a_rollout_control_asks_no_touch_at_the_deployment() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_is_refused_at_the_console_without_a_version_or_a_fresh_touch() {
     let h = boot("roll_start_refused").await;
+    h.touch();
     bad(
         &h,
         "rollouts/start",
@@ -168,7 +176,7 @@ async fn a_start_is_refused_at_the_console_without_a_version_or_a_fresh_touch() 
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     assert!(h.door.ops.calls_to(START).is_empty());
 
-    // The console owner's touch runs out: the door is not reached.
+    // The person's touch runs out: the door is not reached.
     h.console.clock().advance(400);
     let stale = h.post("rollouts/start", json!({"version": "v3"})).await;
     assert_eq!(stale.body["error"], "step_up_required", "{}", stale.body);
@@ -178,7 +186,7 @@ async fn a_start_is_refused_at_the_console_without_a_version_or_a_fresh_touch() 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_doors_refusal_of_a_start_reaches_the_screen_as_given() {
     let h = boot("roll_start_door").await;
-    h.touch_deployment().await;
+    h.touch();
     let said = "a rollout is open; abort it or finish it first";
     h.door.ops.refuse(START, "rollout_open", said);
     let a = h.post("rollouts/start", json!({"version": "v3"})).await;
@@ -198,7 +206,7 @@ async fn the_doors_refusal_of_a_start_reaches_the_screen_as_given() {
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_abort_and_finish_pass_a_reason_within_the_doors_bound() {
     let h = boot("roll_controls").await;
-    h.touch_deployment().await;
+    h.touch();
     let a = h.post("rollouts/resume", json!({})).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     assert_eq!(h.door.ops.calls_to(RESUME), vec![json!({})]);
@@ -250,7 +258,7 @@ async fn resume_abort_and_finish_pass_a_reason_within_the_doors_bound() {
 #[tokio::test(flavor = "multi_thread")]
 async fn skip_retry_and_hold_name_a_tenant_and_pass_a_reason() {
     let h = boot("roll_tenant").await;
-    h.touch_deployment().await;
+    h.touch();
     let a = h
         .post(
             "rollouts/skip",
@@ -307,7 +315,7 @@ async fn skip_retry_and_hold_name_a_tenant_and_pass_a_reason() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tenant_the_door_would_not_take_never_leaves_the_console() {
     let h = boot("roll_tenant_bad").await;
-    h.touch_deployment().await;
+    h.touch();
     let long = "t".repeat(129);
     for path in [
         "rollouts/skip",
@@ -352,8 +360,11 @@ async fn a_tenant_the_door_would_not_take_never_leaves_the_console() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ending_a_soak_needs_the_deployment_owners_touch_as_well() {
+async fn ending_a_soak_needs_a_touch_the_deployment_takes_as_fresh() {
     let h = boot("roll_soak").await;
+    // Fresh at the console, stale by the deployment's own clock.
+    h.touch();
+    h.door.gate.clock.fetch_add(400, Ordering::SeqCst);
     let both = [
         ("moves/close-soak", CLOSE_SOAK),
         ("moves/revert-soak", REVERT_SOAK),
@@ -361,10 +372,10 @@ async fn ending_a_soak_needs_the_deployment_owners_touch_as_well() {
     for (path, op) in both {
         let a = h.post(path, json!({"tenant": "spc_a"})).await;
         assert_eq!(a.status, StatusCode::FORBIDDEN, "{path}: {}", a.body);
-        assert_eq!(a.body["error"], "deployment_touch_required", "{path}");
+        assert_eq!(a.body["error"], "step_up_required", "{path}");
         assert!(h.door.ops.calls_to(op).is_empty(), "{path}");
     }
-    h.touch_deployment().await;
+    h.door.gate.clock.fetch_sub(400, Ordering::SeqCst);
     for (path, op) in both {
         let a = h.post(path, json!({"tenant": " spc_a "})).await;
         assert_eq!(a.status, StatusCode::OK, "{path}: {}", a.body);

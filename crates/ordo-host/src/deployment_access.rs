@@ -31,7 +31,78 @@
 use ordo_identity::deployment_token::{DeploymentClaims, DeploymentTokenError, Kind};
 use ordo_secevent::{RecordedDecision, Subject, TokenFacts};
 
-pub use crate::console_keys::{TENANT_OPS_OPEN, TENANT_REACH_SECS};
+/// How recent a person's touch must be to reach a tenant's space at all, a
+/// token's here and a console key session's alike: the 300 seconds a touch
+/// keeps a session present.
+pub const TENANT_REACH_SECS: u64 = 300;
+
+/// The ops a deployment person may call in a tenant's own space, outside
+/// the deployment's. The one list, for a person's token here and for a
+/// console key session (`console_keys::console_may`); nothing else lets
+/// either leave the home space.
+///
+/// - Step 5 (`plan-console.md` 4.4): the tenant's exit and bucket ops,
+///   owner-only there.
+/// - Step 9 (4.7, 4.8): the tenant's links, shares and security record.
+/// - Step 8 (4.5, People): the G5 reads, the groups and `callersOf`, and
+///   the writes the People screen makes: invite, list and revoke
+///   invitations; change a role, suspend, reinstate, remove; make and
+///   delete a group, add to and take out of one; read and change the
+///   access profile and a member's own access; read and set admission; a
+///   tenant's recovery of a member it created, its approval, and its
+///   recovery settings.
+/// - Federation I8 (owner, 2026-12-24, ask 13): the tenant's list of the
+///   calling spaces it let in, and turning a row on or off. The list is
+///   the same at every deployment; with no grant marked `as itself` it is
+///   empty.
+///
+/// For a console key session the door still asks whether the deployment
+/// owner holds a role there that may call the op: the owner role for the exit, bucket, membership
+/// and admission ops, manager or owner for the rest. A tenant where the
+/// owner holds no role answers nothing. Owner succession
+/// (`std.space.succeedOwner`) answers in the deployment's own space, so it
+/// is not listed here.
+pub const TENANT_OPS_OPEN: [&str; 37] = [
+    crate::exit_ops::EXPORT,
+    crate::exit_ops::DELETE,
+    crate::bucket_ops::ATTACH_BUCKET,
+    crate::bucket_ops::DETACH_BUCKET,
+    crate::people_ops::MEMBERS,
+    crate::people_ops::GRANTS,
+    crate::people_ops::GROUP_MEMBERS,
+    crate::people_ops::CALLABLE_BY,
+    crate::profile_ops::GROUPS,
+    crate::platform_ops::CALLERS_OF,
+    crate::invite_ops::INVITE,
+    crate::member_ops::SET_ROLE,
+    crate::member_ops::REMOVE,
+    crate::profile_ops::ADD_TO_GROUP,
+    crate::share_links::LINKS,
+    crate::share_links::REVOKE_LINK,
+    crate::share_ops::SHARES,
+    crate::share_ops::REVOKE_SHARE,
+    crate::serve::SECEVENTS_OP,
+    // Step 8, session 2: the rest of People.
+    crate::member_ops::SUSPEND,
+    crate::member_ops::REINSTATE,
+    crate::profile_ops::CREATE_GROUP,
+    crate::profile_ops::DELETE_GROUP,
+    crate::profile_ops::REMOVE_FROM_GROUP,
+    crate::profile_ops::PROFILE,
+    crate::profile_ops::SET_OP_ACCESS,
+    crate::profile_ops::RESET_OP_ACCESS,
+    crate::profile_ops::SET_MEMBER_ACCESS,
+    crate::invite_ops::INVITATIONS,
+    crate::invite_ops::REVOKE_INVITATION,
+    crate::admission::ADMISSION,
+    crate::admission::SET_ADMISSION,
+    crate::identity_ops::RECOVER_MEMBER,
+    crate::identity_ops::APPROVE_MEMBER_RECOVERY,
+    crate::identity_ops::SET_RECOVERY_POLICY,
+    // Federation I8: the Grantees screen.
+    crate::space_grantees::GRANTEES,
+    crate::space_grantees::SET_GRANTEE,
+];
 
 /// How far a token's `touched_at` may sit ahead of the door's clock.
 const TOUCH_LEEWAY_SECS: u64 = ordo_identity::deployment_token::DEFAULT_LEEWAY_SECS;

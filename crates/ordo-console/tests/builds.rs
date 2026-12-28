@@ -3,19 +3,20 @@
 //! what it shows of the door's own refusal.
 //!
 //! The door's check is the real one; the ops behind it are a recording
-//! stand-in (`support/deployment_door.rs`). Every write asks for both
-//! touches.
+//! stand-in (`support/deployment_door.rs`). Every write asks for a
+//! fresh touch.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 mod support {
     pub mod deployment_door;
-    pub mod link_owner;
+    pub mod identity;
 }
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
-use support::deployment_door::{boot, Answer, H};
+use support::deployment_door::{boot, H};
+use support::identity::Answer;
 
 const BUILDS: &str = "std.deployment.tenantBuilds";
 const SET: &str = "std.deployment.setTenantBuild";
@@ -43,15 +44,15 @@ async fn the_list_is_the_door_answer_and_needs_a_session() {
     assert_eq!(a.body["builds"][0]["tenants"], json!(["spc_a"]));
     assert_eq!(h.door.ops.calls_to(BUILDS).len(), 1);
 
-    let mut out = boot("builds_list_out").await;
-    out.cookie.clear();
+    let out = boot("builds_list_out").await;
+    out.sign_out();
     let a = out.get("builds").await;
     assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
     assert_eq!(a.body["error"], "not_signed_in");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_write_asks_for_both_touches_and_leaves_an_audit_row() {
+async fn every_write_asks_for_a_fresh_touch_and_leaves_an_audit_row() {
     let h = boot("builds_writes").await;
     let writes = [
         (
@@ -74,10 +75,10 @@ async fn every_write_asks_for_both_touches_and_leaves_an_audit_row() {
     for (path, body, op) in &writes {
         let a = h.post(path, body.clone()).await;
         assert_eq!(a.status, StatusCode::FORBIDDEN, "{path}: {}", a.body);
-        assert_eq!(a.body["error"], "deployment_touch_required", "{path}");
+        assert_eq!(a.body["error"], "step_up_required", "{path}");
         assert!(h.door.ops.calls_to(op).is_empty(), "{path}");
     }
-    h.touch_deployment().await;
+    h.touch();
     for (path, body, op) in &writes {
         let a = h.post(path, body.clone()).await;
         assert_eq!(a.status, StatusCode::OK, "{path}: {}", a.body);
@@ -95,7 +96,7 @@ async fn every_write_asks_for_both_touches_and_leaves_an_audit_row() {
 #[tokio::test(flavor = "multi_thread")]
 async fn set_and_remove_pass_trimmed_fields_and_a_reason_within_the_bound() {
     let h = boot("builds_set").await;
-    h.touch_deployment().await;
+    h.touch();
     let a = h
         .post(
             "builds/set",
@@ -181,7 +182,7 @@ async fn set_and_remove_pass_trimmed_fields_and_a_reason_within_the_bound() {
 #[tokio::test(flavor = "multi_thread")]
 async fn join_and_leave_name_a_tenant_and_join_a_build() {
     let h = boot("builds_members").await;
-    h.touch_deployment().await;
+    h.touch();
     let a = h
         .post(
             "builds/join",
@@ -239,7 +240,7 @@ async fn join_and_leave_name_a_tenant_and_join_a_build() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_doors_refusal_of_a_build_write_reaches_the_screen_as_given() {
     let h = boot("builds_refused").await;
-    h.touch_deployment().await;
+    h.touch();
     let cases = [
         (
             "builds/set",

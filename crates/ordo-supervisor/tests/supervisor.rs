@@ -662,6 +662,37 @@ async fn the_old_console_key_is_forgotten_before_the_console_starts() {
     );
 }
 
+/// **An identity service the supervisor does not run** is one too: at an
+/// address elsewhere, or on this machine with no database named here. The
+/// console is on it either way and refuses to boot holding a console key,
+/// so the key is forgotten first and the upgrade needs no step by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_console_key_is_forgotten_when_the_identity_service_is_elsewhere() {
+    for (name, url) in [
+        ("forget-elsewhere", "https://auth.example.com"),
+        ("forget-beside", "http://127.0.0.1:9"),
+    ] {
+        let h = start_with(name, |e| {
+            e.remove("ORDO_IDENTITY_DATABASE_URL");
+            e.insert("ORDO_IDENTITY_URL".into(), url.into());
+            e.insert(
+                "ORDO_IDENTITY_ORIGIN".into(),
+                "https://auth.example.com".into(),
+            );
+        })
+        .await;
+        h.wait_ready(ChildName::Console).await;
+        let id = h.client.status(ChildName::Identity).await.unwrap();
+        assert_eq!((id.state, id.pid), (ChildState::Stopped, None), "{name}");
+        assert_eq!(h.env_of("console")["ORDO_IDENTITY_URL"], url, "{name}");
+        assert_eq!(
+            std::fs::read_to_string(h.dir.join("forget.log")).unwrap_or_default(),
+            "USER=ordo-supervisor\n",
+            "{name}"
+        );
+    }
+}
+
 /// Review, step 7: a child of another unix user is stopped through its
 /// relay, a byte on a pipe, so the supervisor needs no CAP_KILL and a
 /// compose file that grants none still restarts and stops cleanly. Users

@@ -1064,7 +1064,7 @@ async fn a_console_session_reaches_a_tenants_exit_ops_only_with_a_fresh_touch() 
     );
     // The list is the one the console offers.
     assert_eq!(
-        ordo_host::console_keys::TENANT_OPS_OPEN,
+        ordo_host::deployment_access::TENANT_OPS_OPEN,
         [
             ordo_host::exit_ops::EXPORT,
             ordo_host::exit_ops::DELETE,

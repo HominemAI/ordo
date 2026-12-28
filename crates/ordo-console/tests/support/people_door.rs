@@ -4,7 +4,7 @@
 //! (`examples/e2e_door.rs` includes this file).
 //!
 //! The door's check stays the real one (`ordo_host::IdentityAccess`, with
-//! its home space and `console_keys::TENANT_OPS_OPEN`): this only answers
+//! its home space and `deployment_access::TENANT_OPS_OPEN`): this only answers
 //! the ops once the door allowed them, over people in memory, in the
 //! shapes `ordo-host` answers. `ordo-host/tests/people_reads.rs` covers the
 //! real ones against Postgres.

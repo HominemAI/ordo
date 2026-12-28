@@ -619,6 +619,13 @@ export class Q {
   group(keys: Value | Value[], aggs: Record<string, AggNode>): Q {
     const ks = (Array.isArray(keys) ? keys : [keys]).map((k) => k.node);
     if (ks.length === 0) throw new Error('`group` needs keys — a keyless aggregation is `reduce`');
+    // Object keys keep the aggregates apart; a key's name can still collide.
+    for (const k of ks) {
+      const name = k.k === 'path' ? k.segments.at(-1) : k.k === 'call' ? k.name : undefined;
+      if (name !== undefined && Object.hasOwn(aggs, name)) {
+        throw new Error(`\`${name}\` names both a group key and an aggregate. Rename the aggregate`);
+      }
+    }
     return this.#with({ k: 'group', keys: ks, aggs: namedAggs(aggs) });
   }
 

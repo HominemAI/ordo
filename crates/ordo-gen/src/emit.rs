@@ -1548,9 +1548,10 @@ impl Emitter {
             if !seen.insert(a.out.name.clone()) {
                 // The builder keys aggregates by their output name, exactly
                 // as `group customer { … }` does, so two aggregates with one
-                // name are not representable. The language does not refuse
-                // them at parse time; sema is where that belongs. Reported by
-                // name rather than silently dropping the second.
+                // name are not representable. The checker refuses them
+                // (`duplicate_output_name`), and this emitter reads the tree
+                // before the checker does, so it still says so by name
+                // rather than silently dropping the second.
                 return Err(format!(
                     "two aggregates share the output name `{}`; the builder keys them \
                      by that name, so the pair is not representable",

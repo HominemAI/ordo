@@ -267,7 +267,7 @@ pub(crate) async fn open_within(
     loop {
         if ahead {
             match ahead_within(pool, space, &gate, &requests, soon).await? {
-                Ahead::Got(opened) => return Ok(opened),
+                Ahead::Got(opened) => return Ok(*opened),
                 Ahead::Late => {
                     ahead = false;
                     continue;
@@ -300,7 +300,7 @@ fn both(first: &str, then: &str) -> String {
 
 /// What came of asking to go ahead of the tenant's other requests.
 enum Ahead {
-    Got(Opened),
+    Got(Box<Opened>),
     /// Not within the wait: a request in flight is slow, or many ask.
     Late,
     /// A run has the gate for itself.
@@ -334,11 +334,11 @@ async fn ahead_within(
                     Ok(()) => tx.rows(&lock_timeout(soon)).await.map(drop),
                     err => err,
                 };
-                return Ok(Ahead::Got(Opened {
+                return Ok(Ahead::Got(Box::new(Opened {
                     tx: *tx,
                     read,
                     alone: Some(Held { _place: place }),
-                }));
+                })));
             }
             Look::Shut => return Ok(Ahead::Shut),
             Look::Open if left().is_zero() => return Ok(Ahead::Late),

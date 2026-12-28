@@ -3003,18 +3003,23 @@ async fn pages_on_1_row_beside_a_slow_run_are_all_written() {
     write_op_in(&rt, SPACE, "addCounter($n: 5, $d: 1)")
         .await
         .unwrap();
-    let slow = rt.pool.begin().await.unwrap();
-    slow.rows(&shares_the_gate()).await.unwrap();
     let over = Arc::default();
     let often = Duration::from_millis(1);
     let people = [0; 6].map(|_| person(&rt, SPACE, "changeShared($d: 2)", often, &over));
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    let bound = rt.spaces.resolve(SPACE).await.expect("resolves");
+    let run = bound
+        .view
+        .exec
+        .platform_write_served(bound.log.clone(), None, None, |db, _| {
+            db.rows("SELECT pg_sleep(8)")?;
+            Err("the run ends here and writes nothing".to_string().into())
+        });
+    assert!(run.await.is_err());
     over.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut pages = Vec::new();
     for p in people {
         pages.push(p.await.unwrap());
     }
-    slow.rollback().await.unwrap();
     for page in &pages {
         println!("MEASURED 1 row beside a slow run: a person {page}");
         assert!(page.refused.is_empty(), "{page}");

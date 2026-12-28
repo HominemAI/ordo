@@ -623,6 +623,14 @@
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
  },
+ "console-key-apply-403-on-fresh-deployment:1": {
+  "mark": "done",
+  "at": "2026-12-28T00:20:26+00:00"
+ },
+ "console-key-apply-403-on-fresh-deployment:2": {
+  "mark": "done",
+  "at": "2026-12-28T00:20:31+00:00"
+ },
  "console-operator:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"

@@ -2245,3 +2245,5 @@
 {"seq": 2248, "item": "console-key-apply-403-on-fresh-deployment", "ask": 0, "at": "2026-12-28T00:20:40Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2249, "item": "console-key-apply-403-on-fresh-deployment", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "yes,", "source": "record", "read": true}
 {"seq": 2250, "item": "console-key-apply-403-on-fresh-deployment", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 2251, "item": "api-keys-a-key-under-a", "ask": 19, "at": "2026-12-28T00:21:33Z", "status": "open", "text": "yes", "source": "page", "read": false}
+{"seq": 2252, "item": "api-keys-a-key-under-a", "ask": 20, "at": "2026-12-28T00:22:00Z", "status": "open", "text": "third party service?", "source": "page", "read": false}

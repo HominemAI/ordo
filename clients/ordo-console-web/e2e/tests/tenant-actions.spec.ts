@@ -27,9 +27,10 @@ test('an admin who is a member of no tenant acts in one from every screen', asyn
   await expect(table.getByRole('button', { name: /(Export|File bucket for|Delete) Half built/ })).toHaveCount(0);
 
   await open(page, 'People');
-  await page.getByLabel('Tenant').selectOption({ label: 'Globex (you: deployment person)' });
+  // The stand-in holds people for Acme alone.
+  await page.getByLabel('Tenant').selectOption({ label: 'Acme (you: deployment person)' });
   await page.getByRole('button', { name: 'Show people' }).click();
-  await expect(page.getByRole('region', { name: /members$/ })).toBeVisible();
+  await expect(page.getByRole('region', { name: '4 members' })).toBeVisible();
 
   await open(page, 'Shares and security');
   await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Globex (spc_theirs), you: deployment person' });

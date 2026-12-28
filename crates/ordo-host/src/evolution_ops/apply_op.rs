@@ -115,11 +115,6 @@ pub const APPLY: &str = "std.deployment.apply";
 /// password.
 pub const APPLY_OP_LABEL: &str = "std.deployment.apply";
 
-/// The same, for the apply a named owner makes before `members` exists
-/// (`crate::first_program`). An apply under this name is refused once
-/// `members` is there, asked under the apply lock.
-pub const FIRST_APPLY_OP_LABEL: &str = "std.deployment.apply (first program)";
-
 // ── function code over the door ─────────────────────────────────────────
 
 /// The most characters the door's apply takes as function code, all files
@@ -534,13 +529,6 @@ async fn sequence(
     provenance: &versions::Provenance,
     peers: Option<&crate::peer_client::PeerClient>,
 ) -> Result<Report, ApplyRefused> {
-    // Another first apply may have finished while this one waited for the
-    // lock. What let this caller in ended with it.
-    if op == FIRST_APPLY_OP_LABEL && pool.table_exists("members").await? {
-        return Err(ApplyRefused::Busy(
-            "`members` exists, so this is no longer the first apply; send it again".into(),
-        ));
-    }
     Versions::on(pool)
         .ensure()
         .await
@@ -2000,29 +1988,6 @@ pub async fn apply(
     bound: &BoundParams,
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
-    apply_as(ops, peers, space, bound, caller, APPLY_OP_LABEL).await
-}
-
-/// [`apply`] for a named owner before `members` exists
-/// ([`FIRST_APPLY_OP_LABEL`]).
-pub async fn apply_first(
-    ops: &DeploymentOps,
-    peers: Option<&crate::peer_client::PeerClient>,
-    space: &str,
-    bound: &BoundParams,
-    caller: &str,
-) -> Result<ExecResult, ExecError> {
-    apply_as(ops, peers, space, bound, caller, FIRST_APPLY_OP_LABEL).await
-}
-
-async fn apply_as(
-    ops: &DeploymentOps,
-    peers: Option<&crate::peer_client::PeerClient>,
-    space: &str,
-    bound: &BoundParams,
-    caller: &str,
-    label: &str,
-) -> Result<ExecResult, ExecError> {
     // Check 3 of the gate. See the module doc for why the profile and
     // the step-up requirement cannot express this one: they are
     // deployment-wide policy installed in every space, so a tenant
@@ -2061,7 +2026,7 @@ async fn apply_as(
         source,
         &code,
         caller,
-        label,
+        APPLY_OP_LABEL,
         activate,
         &provenance,
         peers,

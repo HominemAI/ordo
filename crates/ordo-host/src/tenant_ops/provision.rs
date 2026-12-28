@@ -277,13 +277,12 @@ fn identity_service_set(get: &dyn Fn(&str) -> Option<String>) -> bool {
     get(crate::identity_keys::URL_ENV).is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Why a named owner is not written on a deployment with no program, and
-/// what they may do until then ([`crate::first_program`]). Said in the boot
-/// log.
+/// Why a named owner is not written on a deployment with no program. Said
+/// in the boot log, beside what [`crate::identity_keys::HOW_TO_TURN_ON`]
+/// says of the first apply.
 const FIRST_PROGRAM_FIRST: &str = "the members directory does not exist until a program is \
-     applied. Until then this owner may apply the first program through the door \
-     (`ordo apply <dir> --host <this deployment>`) and do nothing else, and the row is written \
-     without a restart";
+     applied, so the door refuses this owner until then. The first apply writes the row, with \
+     no restart";
 
 /// What [`ensure_deployment_owners`] did for one named principal.
 #[derive(Debug, Clone, PartialEq, Eq)]

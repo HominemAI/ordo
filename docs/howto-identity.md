@@ -75,6 +75,11 @@ before, with nothing to run by hand:
   is not started: …`) and from the console (`people sign in at this
   console, as before the one image: …`).
 - The door keeps reading `ORDO_DEPLOYMENT_OWNERS`.
+- With no program applied yet, nobody can apply the first one through the
+  door. The boot log and `ordo apply` name the 2 settings.
+
+The console's own sign-in and its console key are being removed (owner,
+2026-12-27). They still work in this release.
 
 Set one of the 2 settings when you are ready. At its next start the
 service moves the console's owners in (section 10).

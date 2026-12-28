@@ -274,7 +274,7 @@ credential is not on the wire.
 | `ORDO_SHUTDOWN_GRACE_SECS` | default `30` | see below |
 | `ORDO_WORKER_SHUTDOWN_GRACE_SECS` | default `10`, `1` to `3600` | how long routine runs in hand get after the requests have finished; see below |
 | `ORDO_SPACE` | **refuse** | a deployment whose tenant is named `conformance` is not a deployment. Set it to `system` for a first deployment that has no tenant yet; set it to a tenant only once that tenant has custody, or the boot refuses (§4c). |
-| `ORDO_DEPLOYMENT_OWNERS` | default unset | **Read only by a door without the identity service.** With `ORDO_IDENTITY_URL` set it is ignored, never parsed and never a refusal, and the boot log names it: deployment people live in the identity service (`ordo-identity-service invite`), and an owner row it wrote before stays as an owner of the home space, with no platform rights. Without the identity service: comma-separated **principal ids made owners of the deployment's own space** (`ORDO_SPACE`) at boot. This is how a deployment gets an owner without anybody arriving first: first-comer enrolment is off by default, and setup belongs on the server. **It adds and never removes**: an owner already there is left alone, so a restart writes nothing, and removing a deployment owner is `std.space.remove`, after which you edit the variable to match (a removed owner the variable still names is added again on the next boot). **Naming someone who has not signed in yet:** a principal id is minted when a person registers, so it cannot be known ahead. The person registers on your app's page like anyone, you read their id from the page or the principal directory, set this variable to it and restart. The row is written whether or not the principal exists yet, and it waits for the person. A principal that already holds a lower role or a suspended row keeps it and the boot log says so; a role or a suspension is somebody's act, and changing it is `std.space.setRole` or `std.space.reinstate`. On `ORDO_SPACE=system` before the first `ordo apply`, the `members` table does not exist. Until it does, a named owner may apply the first program through the door and do nothing else, and that apply writes the rows (§4c). Each row written is recorded on the deployment's stream as `Enrolment { act: "deployment-owner" }`, and the startup log names it. An id the door cannot address (letters, digits, `_` and `-` only) refuses the boot. |
+| `ORDO_DEPLOYMENT_OWNERS` | default unset | **Read only by a door without the identity service.** With `ORDO_IDENTITY_URL` set it is ignored, never parsed and never a refusal, and the boot log names it: deployment people live in the identity service (`ordo-identity-service invite`), and an owner row it wrote before stays as an owner of the home space, with no platform rights. Without the identity service: comma-separated **principal ids made owners of the deployment's own space** (`ORDO_SPACE`) at boot. This is how a deployment gets an owner without anybody arriving first: first-comer enrolment is off by default, and setup belongs on the server. **It adds and never removes**: an owner already there is left alone, so a restart writes nothing, and removing a deployment owner is `std.space.remove`, after which you edit the variable to match (a removed owner the variable still names is added again on the next boot). **Naming someone who has not signed in yet:** a principal id is minted when a person registers, so it cannot be known ahead. The person registers on your app's page like anyone, you read their id from the page or the principal directory, set this variable to it and restart. The row is written whether or not the principal exists yet, and it waits for the person. A principal that already holds a lower role or a suspended row keeps it and the boot log says so; a role or a suspension is somebody's act, and changing it is `std.space.setRole` or `std.space.reinstate`. On `ORDO_SPACE=system` before the first `ordo apply`, the `members` table does not exist and the rows are written by the first deploy the running node sees, or by the next boot. Each row written is recorded on the deployment's stream as `Enrolment { act: "deployment-owner" }`, and the startup log names it. An id the door cannot address (letters, digits, `_` and `-` only) refuses the boot. |
 | `ORDO_KEY_PROVIDER` | **refuse** | `sealed-master` \| `local` \| `test`. Explicit, never inferred from which other variables are set. A deployment uses `sealed-master`. `local` and `test` are development only. |
 | `ORDO_MASTER_KEY_FILE`, `ORDO_MASTER_KEY_PASSPHRASE_FILE` | required by `sealed-master` | the file `ordo keys seal-master` wrote, and its passphrase file (keep the passphrase in the secret store) |
 | `ORDO_MASTER_KEY` | required by `local` | development only. One HMAC is the whole stretch, so a short secret can be guessed offline from a database backup. |
@@ -856,43 +856,30 @@ tables, mints custody for the system space, and serves with no program:
 `system      system  (created at boot)`. No `ordo keys init` and no
 `ordo apply` run before this.
 
-Then, in either order:
+Then turn the identity service on (`howto-identity.md`, section 2) and apply
+the first program through the door, in the console's **Deploys** or from a
+terminal:
 
 ```
+ordo login <identity service>                            # once
 ordo apply <dir> --host <door> --space system            # the first program
 ordo keys init --space <tenant> --as <you> --direct      # the first tenant's custody
 ```
 
-**The first program goes through the door**, and needs no database settings.
-With the identity service, one of its people applies it. Without it, an owner
-named in `ORDO_DEPLOYMENT_OWNERS` does, signed in with their passkey on the
-app's sign-in page (`first-deployment.md`, step 7).
-
-Without the identity service, an owner is a row in `members`, and the first
-program creates that table. Until it exists:
-
-- A named owner may call `std.deployment.apply` and the read
-  `std.deployment.environments`, and nothing else. The door checks their
-  sign-in and their reauth as it does for any owner.
-- Everyone else is answered 403. `ordo apply --host` prints both ways in under
-  that refusal, and the boot log prints them while no program is applied.
-- A dev branch (`--branch`) is refused: it starts from a program.
-
-This ends when `members` exists, whether or not the program was activated. The
-running node then writes the owner rows, with no restart. A call that arrives in
-between is answered `server_busy` and can be sent again.
-
-`--direct` opens the database from your machine. Use it for the first program
-when no server is up or nobody can sign in yet:
-`ordo apply <dir> --as <you> --direct`. `ordo keys init` always names it: the
-host refuses to serve a tenant with no custody. Without `--direct` and without
+`ordo keys init` opens the database from your machine, so it names
+`--direct`: the host refuses to serve a tenant with no custody.
+`ordo apply --direct` is break-glass: it applies a program when no host will
+boot, or on a development host nobody signs in to. Without `--direct` and without
 `--host` they refuse and name both flags. Each `--direct` use is written to
 `$direct_uses` before it runs. The next boot writes it to the security log as
 a `deploy` event with the act `direct-cli`, naming the command, the unix user
 and the machine. The row is deleted once that event is stored, so a node that
-stops first carries it again at its next boot. Once the deployment has an owner who
-can sign in, the next `ordo apply` goes through the door (`--host`) like
-every other command, and `--direct` stays for a host that will not boot.
+stops first carries it again at its next boot.
+
+Without the identity service, the door answers 403 to a first apply, whoever
+sends it. An owner that `ORDO_DEPLOYMENT_OWNERS` names is a row in `members`,
+and the first program creates that table. The boot log and `ordo apply --host`
+name the settings that turn the identity service on.
 
 The system space's founding member row needs `members`, which a program's
 DDL creates, so on a database with no program the boot mints custody and the

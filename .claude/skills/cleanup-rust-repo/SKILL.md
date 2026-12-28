@@ -20,7 +20,7 @@ tiers, cheapest first.
 | `./clean-build-artifacts.sh` | the incremental cache, usually half the tree | one slower build of whatever you edit next |
 | `./clean-build-artifacts.sh --stale` | that, plus artifacts older than 3 days (`--days N` to change) | a rebuild of whatever was swept |
 | `./clean-build-artifacts.sh --current` | that, plus every copy the current build does not use | nothing: the next build, test build and lint are warm. The run itself takes 1 to 3 minutes |
-| `./clean-build-artifacts.sh --deep` | everything, via `cargo clean` | a **cold** rebuild, tens of minutes here |
+| `./clean-build-artifacts.sh --deep` | everything, via `cargo clean`, and the builders' shared check folder | a **cold** rebuild, tens of minutes here, and one slow first check for the next builder |
 
 `--dry-run` measures and deletes nothing. Start there when you are not
 sure which tier is wanted.
@@ -49,6 +49,13 @@ Checked when it was written: after a run, `cargo build --workspace`,
 `cargo test --workspace --no-run` and the lint each rebuilt 0 crates.
 Artifacts of another branch, another profile (`--release`) or another
 feature set are not "current" and go; they come back on their next build.
+
+**The builders' shared check folder** (owner, 2026-12-27) is
+`~/.cache/ordo-check-target` (`ORDO_CHECK_TARGET` to move it). Builders in
+agent worktrees run `cargo check` into it and nowhere else, so it sits
+outside every worktree. Every run of the script measures and prints it.
+Only `--deep` clears it. It holds compiled outside crates and nothing a
+person made, so clearing it costs one slow first check.
 
 **`--deep` is the user's call, not Claude's.** A cold rebuild here is tens
 of minutes, and the person who asked for disk back may have a suite

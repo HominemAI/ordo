@@ -77,8 +77,10 @@ one thing: "Is the door reachable?". If not, check `ORDO_CONSOLE_DOOR_URL`
 and that the deployment is running.
 
 Without the identity service, the console keeps its old link step: it
-links to the door once with your deployment passkey, and then signs in
-with a console key of its own. Your browser runs that passkey from the
+links to the door once with the passkey of an owner that
+`ORDO_DEPLOYMENT_OWNERS` names, and then signs in with a console key of its
+own. This path is being removed (owner, 2026-12-27); set one of the 2
+settings in `howto-identity.md`, section 2, to leave it. Your browser runs that passkey from the
 console's page, so the deployment must list the console's address, in
 `ORDO_AUTH_ORIGINS` when the console shares the deployment's domain, or
 `ORDO_AUTH_RELATED_ORIGINS` when it does not. The screen names the address
@@ -158,8 +160,8 @@ Settings the console no longer reads:
   `ORDO_CONSOLE_CHILD_READY_SECS` and `ORDO_CONSOLE_HOST_BIN`: the
   supervisor reads them as defaults of its own `ORDO_SUPERVISOR_*`
   settings.
-- `ORDO_CONSOLE_KEY_ROTATE_DAYS`: there is no console key at the deployment
-  to rotate.
+- `ORDO_CONSOLE_KEY_ROTATE_DAYS`: with the identity service there is no
+  console key to rotate. Without it, the setting is still read.
 
 The identity service's settings are `ORDO_IDENTITY_*`. Two matter here:
 `ORDO_IDENTITY_BASE_PATH` is the path it is served under (`/identity` by

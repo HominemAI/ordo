@@ -62,6 +62,12 @@ pub const DEPLOYMENT_ENV: &str = "ORDO_IDENTITY_DEPLOYMENT";
 /// `on` lets `ORDO_IDENTITY_URL` be plain `http://` to a host that is not
 /// loopback.
 pub const PLAIN_HTTP_ENV: &str = "ORDO_IDENTITY_PLAIN_HTTP";
+/// How a deployment owner turns the identity service on: the one image's
+/// settings, then the host's own. Said wherever a deployment without it
+/// refuses a deployment person.
+pub const HOW_TO_TURN_ON: &str = "set ORDO_IDENTITY_DATABASE_URL (or \
+     ORDO_IDENTITY_DATABASE_URL_FILE), or set ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true, and \
+     restart. A host run outside the image names a running service in ORDO_IDENTITY_URL";
 /// The handle when [`DEPLOYMENT_ENV`] is unset: the console's and the
 /// service's `main`.
 pub const DEFAULT_DEPLOYMENT: &str = "main";

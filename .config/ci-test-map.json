@@ -183,7 +183,6 @@
     "crates/ordo-host/src/executor.rs": "all",
     "crates/ordo-host/src/signin_ops/people_ops/op_names.rs": "all",
     "crates/ordo-host/src/tenant_ops/exit_ops.rs": "all",
-    "crates/ordo-host/src/first_program.rs": "all",
     "crates/ordo-host/src/fleet.rs": [
       "apply_everywhere",
       "deploy_apply",

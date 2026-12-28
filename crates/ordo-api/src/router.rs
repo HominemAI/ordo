@@ -1637,7 +1637,8 @@ pub(crate) fn named_space(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+/// The bearer token a request carries.
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())

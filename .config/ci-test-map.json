@@ -261,8 +261,13 @@
     ],
     "crates/ordo-host/src/pause.rs": "all",
     "crates/ordo-host/src/peer_door.rs": "all",
+    "crates/ordo-host/src/grant_key_browsers.rs": [
+      "peer_keys",
+      "runtime"
+    ],
     "crates/ordo-host/src/grant_key_ops.rs": [
       "grant_keys",
+      "peer_keys",
       "presence",
       "runtime"
     ],
@@ -327,6 +332,7 @@
     "crates/ordo-host/src/share_links.rs": "all",
     "crates/ordo-host/src/share_ops.rs": "all",
     "crates/ordo-host/src/sinks.rs": "all",
+    "crates/ordo-host/src/stale_grace.rs": "all",
     "crates/ordo-host/src/supervisor.rs": "all",
     "crates/ordo-host/src/tenant_erased_ops.rs": [
       "peer_door_check",

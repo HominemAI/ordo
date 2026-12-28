@@ -532,6 +532,11 @@ pub struct AccessEngine {
     /// (`plan-versions.md` §1.7). Empty for an engine that serves one
     /// version, which then answers every tenant from `deployed`.
     by_version: BTreeMap<String, BTreeMap<String, OpPin>>,
+    /// The program ops that only read, of the version `deployed` holds
+    /// ([`AccessEngine::reads_in`]).
+    reads: BTreeSet<String>,
+    /// The same, of each version in `by_version`.
+    reads_by_version: BTreeMap<String, BTreeSet<String>>,
     /// Which version serves a tenant. Set once, after the engine is shared,
     /// by the node that knows the pins. Unset, every tenant is answered from
     /// `deployed`.
@@ -557,6 +562,8 @@ impl Default for AccessEngine {
             member_ids: BTreeMap::new(),
             profiles: BTreeMap::new(),
             by_version: BTreeMap::new(),
+            reads: BTreeSet::new(),
+            reads_by_version: BTreeMap::new(),
             tenant_versions: std::sync::OnceLock::new(),
             killed_grants: std::sync::OnceLock::new(),
             restate: None,
@@ -806,6 +813,32 @@ impl AccessEngine {
             .entry(version.to_string())
             .or_default()
             .insert(op.to_string(), pin);
+    }
+
+    /// Record that a program op only reads: in `version`, or in what
+    /// [`AccessEngine::deployed`] holds when `None`.
+    pub fn note_read(&mut self, version: Option<&str>, op: &str) {
+        let ops = match version {
+            Some(v) => self.reads_by_version.entry(v.to_string()).or_default(),
+            None => &mut self.reads,
+        };
+        ops.insert(op.to_string());
+    }
+
+    /// Does `op` only read **in `space`**, as the version serving it declares
+    /// the op? `false` for an op nothing here knows to be a read, so a
+    /// read-only API key is refused it.
+    pub fn reads_in(&self, space: &SpaceId, op: &str) -> bool {
+        match self
+            .version_of(space)
+            .filter(|v| self.by_version.contains_key(v))
+        {
+            Some(v) => self
+                .reads_by_version
+                .get(&v)
+                .is_some_and(|ops| ops.contains(op)),
+            None => self.reads.contains(op),
+        }
     }
 
     /// Give every served version the ops no program version declares: the

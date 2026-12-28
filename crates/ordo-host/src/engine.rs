@@ -524,6 +524,9 @@ fn served_specs<'f>(
                 if let Some(pin) = op_pin(fx, &s.name) {
                     engine.deploy_op_in(version, &s.name, pin);
                 }
+                if s.kind == OpKind::Read {
+                    engine.note_read(Some(version), &s.name);
+                }
             }
             schemas.push((version.clone(), &fx.schema));
         }
@@ -565,6 +568,9 @@ fn grant_program_ops(
         // catalog publishes.
         if let Some(pin) = op_pin(declared_by, &s.name) {
             engine.deploy_op(&s.name, pin);
+        }
+        if !writes {
+            engine.note_read(None, &s.name);
         }
     }
     profile

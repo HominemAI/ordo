@@ -316,12 +316,10 @@ async fn assemble_program(
     // A grantee's live read of `std.peer.grant` on this node reads again
     // whenever the door's grants change (step G10), on every path that
     // changes them (`PeerDoor::on_grants_changed`).
-    if let Some(door) = &peer_door {
-        let bus = pg_bus.clone();
-        door.on_grants_changed(Arc::new(move || {
-            bus.signal_local(crate::peer_ops::GRANT);
-        }));
-    }
+    let grant_bus = pg_bus.clone();
+    peer_door.on_grants_changed(Arc::new(move || {
+        grant_bus.signal_local(crate::peer_ops::GRANT);
+    }));
     // Kept as the concrete bus as well: a tenant created after boot lives in
     // a database this bus was not listening to, and the two places that
     // learn of one (the members notification and the access refresh tick)
@@ -1929,20 +1927,35 @@ async fn wire_identity_service(
     boot: &Boot<'_>,
     access: &Arc<SwappableAccess>,
     auth: &Option<Signin>,
-) -> Result<Option<Arc<crate::peer_door::PeerDoor>>, BootRefusal> {
+) -> Result<Arc<crate::peer_door::PeerDoor>, BootRefusal> {
     let pool = boot.pool;
     // Step 3 of `plan-identity-service.md`: the identity service's keys,
     // from `$identitykeys` first so a restart with the service down still
     // verifies, then fetched. Unset, the door accepts no deployment token.
     // The door for other deployments, kept for the ops that answer them.
-    let mut peer_door: Option<Arc<crate::peer_door::PeerDoor>> = None;
+    let peer_door: Arc<crate::peer_door::PeerDoor>;
+    let var: crate::peer_settings::Settings = Arc::new(|k: &str| std::env::var(k).ok());
     match crate::identity_keys::IdentitySettings::from_env()
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     {
-        None => eprintln!(
-            "  {} is unset: the door accepts no deployment token",
-            crate::identity_keys::URL_ENV
-        ),
+        None => {
+            eprintln!(
+                "  {} is unset: the door accepts no deployment token",
+                crate::identity_keys::URL_ENV
+            );
+            // API keys need no identity service, and the same door proves
+            // them.
+            let peer = Arc::new(crate::peer_door::PeerDoor::new(
+                None::<Arc<crate::identity_keys::IdentityKeys>>,
+                None,
+                Some(pool.clone()),
+                var.clone(),
+                Arc::new(now_secs),
+            ));
+            peer.reload_held().await;
+            peer_door = peer.clone();
+            access.wire_peer(peer);
+        }
         Some(settings) => {
             let store = crate::identity_keys::IdentityKeyStore::pg(pool.clone());
             store
@@ -1971,17 +1984,18 @@ async fn wire_identity_service(
                 keys.clone(),
                 auth.as_ref().map(|(a, _)| a.clone()),
                 Some(pool.clone()),
-                Arc::new(|k: &str| std::env::var(k).ok()),
+                var.clone(),
                 Arc::new(now_secs),
             );
             if let Err(why) = peer.settings() {
                 eprintln!("  {why}");
             }
             let peer = Arc::new(peer);
-            // The calling spaces each tenant let in (I3), before the door
-            // serves; read again with every access rebuild.
-            peer.reload_let_in().await;
-            peer_door = Some(peer.clone());
+            // The calling spaces each tenant let in (I3), the API keys and
+            // the serving grants, before the door serves; read again with
+            // every access rebuild.
+            peer.reload_held().await;
+            peer_door = peer.clone();
             access.wire_peer(peer);
             access.wire_identity_keys(keys);
             if let Some(note) =
@@ -1990,6 +2004,14 @@ async fn wire_identity_service(
                 eprintln!("  {note}");
             }
         }
+    }
+    // A deployment tied to a grant before API keys took the names that begin
+    // `key-` would find its every call refused.
+    if let Some(detail) = peer_door.grant_tied_to_a_key_name() {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_GRANTEE_<NAME>_CLIENT",
+            detail,
+        });
     }
     Ok(peer_door)
 }
@@ -2477,7 +2499,7 @@ fn split_platform_ops(
 /// there is a client.
 async fn wire_peer_ops(
     platform_ops: &crate::platform_ops::PlatformOps,
-    peer_door: &Option<Arc<crate::peer_door::PeerDoor>>,
+    peer_door: &Arc<crate::peer_door::PeerDoor>,
     boot: &Boot<'_>,
     space: &SpaceId,
 ) -> Option<Arc<crate::peer_watch::PeerWatch>> {
@@ -2489,9 +2511,7 @@ async fn wire_peer_ops(
     // with a key derived from this deployment's custody. The deploy ops
     // are handed it from the platform ops (`PlatformOps::peers`).
     if let Some(peer_ops) = &platform_ops.peer {
-        if let Some(door) = &peer_door {
-            let _ = peer_ops.door.set(door.clone());
-        }
+        let _ = peer_ops.door.set(peer_door.clone());
         // The one construction, which `ordo apply --direct` calls too
         // (owner, 2026-11-30, ask 28).
         match crate::peer_client::for_deployment(

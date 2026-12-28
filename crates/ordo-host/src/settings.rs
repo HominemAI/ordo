@@ -1488,6 +1488,30 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 1000"#,
     ),
     s(
+        "ORDO_GRANT_KEY_OPS_MAX_LINES",
+        "Databases and pools",
+        r#"100"#,
+        r#"1 to 1000"#,
+    ),
+    s(
+        "ORDO_GRANT_KEY_OPS_MAX_BYTES",
+        "Databases and pools",
+        r#"8192 bytes"#,
+        r#"256 to 65536"#,
+    ),
+    s(
+        "ORDO_GRANT_KEYS_PASS_REAUTH",
+        "Databases and pools",
+        r#"off"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_GRANT_KEYS_FROM_BROWSERS",
+        "Databases and pools",
+        r#"off"#,
+        r#""#,
+    ),
+    s(
         "ORDO_EXTERNAL_<NAME>_SCHEMA",
         "Databases and pools",
         r#"as written"#,
@@ -2075,7 +2099,7 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_ACCESS_REFRESH_SECS",
         "Workers and periods",
         r#"30 s"#,
-        r#""#,
+        r#"1 to 86400"#,
     ),
     s(
         "ORDO_DOOR_STALE_GRACE_SECS",

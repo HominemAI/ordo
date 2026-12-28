@@ -59,19 +59,13 @@ use serde_json::{json, Value};
 
 use crate::security_level::{SecurityLevel, Situation};
 
-mod op_names;
-pub use op_names::{EXPOSE, OPS, SET_TOUCH, SPACE_TOUCHES, TOUCHES};
+pub(crate) mod op_names;
+pub use op_names::{EXPOSE, SET_TOUCH, SPACE_TOUCHES, TOUCHES};
 
 /// Ops a tenant's choice never reaches, though their situation is
 /// choosable: the op that changes the choice follows the level, so a stolen
 /// session cannot lower the touch on lowering touches.
 pub const NEVER_CHOSEN: [&str; 1] = [SET_TOUCH];
-
-/// The ops only an owner reaches: the deployment's two (the deployment
-/// owner, in its own space) and the tenant's setter.
-pub fn owner_only(name: &str) -> bool {
-    name == TOUCHES || name == EXPOSE || name == SET_TOUCH
-}
 
 /// The most history `tenantTouches` answers.
 pub const MAX_HISTORY: u64 = 200;

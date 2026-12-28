@@ -4,6 +4,7 @@ use ordo_api::{
     FieldSpec, NotSyncable, OpCost, OpKind, OpSpec, ParamSpec, ParamTy, RefineTier, Syncability,
 };
 
+use super::families::Family;
 use super::{CALLERS_OF, MY_TENANTS};
 use crate::deployment_ops::PLATFORM_VERSION;
 
@@ -865,30 +866,12 @@ pub fn specs() -> Vec<OpSpec> {
     ]
     .into_iter()
     .chain(member_specs())
-    .chain(admission_specs())
-    .chain(origins_specs())
-    .chain(grantee_specs())
-    .chain(credential_specs())
-    .chain(identity_specs())
     .chain(person_specs())
-    .chain(share_specs())
-    .chain(invite_specs())
-    .chain(self_serve_specs())
-    .chain(guest_specs())
-    .chain(session_policy_specs())
-    .chain(crate::guess_limits::specs())
-    .chain(crate::tenant_touches::specs())
-    .chain(email_policy_specs())
-    .chain(crate::share_links::specs())
     .chain(crate::pause::specs())
     .chain(crate::tenant_providers::specs())
     .chain(crate::consent::specs())
     .chain(crate::profile_ops::specs())
-    .chain(crate::observed_cost::specs())
     .chain(crate::console_keys::specs())
-    .chain(crate::grant_keys::specs())
-    .chain(crate::secrets::specs())
-    .chain(crate::fn_runs::specs())
     .chain(crate::deploy_ops::specs())
     .chain(crate::peer_ops::specs())
     .chain(crate::clones::specs())
@@ -897,12 +880,37 @@ pub fn specs() -> Vec<OpSpec> {
     .chain(crate::window_ops::specs())
     .chain(crate::tenant_builds::specs())
     .chain(crate::revoked_moves::specs())
-    .chain(crate::fleet::specs())
-    .chain(crate::settings::specs())
-    .chain(crate::quotas::specs())
     .chain(crate::people_ops::specs())
-    .chain(crate::security_record::specs())
+    .chain(Family::ALL.into_iter().flat_map(of_family))
     .collect()
+}
+
+/// The specs of one declared family ([`super::families`]).
+pub(super) fn of_family(family: Family) -> Vec<OpSpec> {
+    match family {
+        Family::Admission => admission_specs(),
+        Family::Origins => origins_specs(),
+        Family::Grantees => grantee_specs(),
+        Family::Credentials => credential_specs(),
+        Family::Identity => identity_specs(),
+        Family::Shares => share_specs(),
+        Family::Invites => invite_specs(),
+        Family::SelfServe => self_serve_specs(),
+        Family::Guest => guest_specs(),
+        Family::SessionPolicy => session_policy_specs(),
+        Family::GuessLimits => crate::guess_limits::specs(),
+        Family::Touches => crate::tenant_touches::specs(),
+        Family::EmailPolicy => email_policy_specs(),
+        Family::ShareLinks => crate::share_links::specs(),
+        Family::ObservedCost => crate::observed_cost::specs(),
+        Family::GrantKeys => crate::grant_keys::specs(),
+        Family::Secrets => crate::secrets::specs(),
+        Family::FnRuns => crate::fn_runs::specs(),
+        Family::TenantList => crate::fleet::specs(),
+        Family::Settings => crate::settings::specs(),
+        Family::Quotas => crate::quotas::specs(),
+        Family::SecurityRecord => crate::security_record::specs(),
+    }
 }
 
 /// `std.deployment.setSelfServe` (`plan-provisioning-on-signup.md` P2). Every

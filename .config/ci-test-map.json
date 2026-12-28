@@ -204,6 +204,7 @@
       "usage",
       "no_program"
     ],
+    "crates/ordo-host/src/fn_runs/op_names.rs": "all",
     "crates/ordo-host/src/fn_runs.rs": [
       "functions",
       "marketing_site_app",
@@ -279,10 +280,12 @@
     "crates/ordo-host/src/platform_ops/all_names.rs": "all",
     "crates/ordo-host/src/platform_ops/dispatch.rs": "all",
     "crates/ordo-host/src/platform_ops/executor.rs": "all",
+    "crates/ordo-host/src/platform_ops/families.rs": "all",
     "crates/ordo-host/src/platform_ops/gates.rs": "all",
     "crates/ordo-host/src/platform_ops/handles.rs": "all",
     "crates/ordo-host/src/platform_ops/manifest.rs": "all",
     "crates/ordo-host/src/platform_ops/names.rs": "all",
+    "crates/ordo-host/src/platform_ops/run_family.rs": "all",
     "crates/ordo-host/src/platform_ops/specs.rs": "all",
     "crates/ordo-host/src/person_seats.rs": "all",
     "crates/ordo-host/src/presence.rs": "all",
@@ -323,6 +326,7 @@
     "crates/ordo-host/src/runtime/door.rs": "all",
     "crates/ordo-host/src/runtime/serving.rs": "all",
     "crates/ordo-host/src/runtime/supervisor.rs": "all",
+    "crates/ordo-host/src/secrets/op_names.rs": "all",
     "crates/ordo-host/src/secrets.rs": "all",
     "crates/ordo-host/src/security_key.rs": "all",
     "crates/ordo-host/src/serve.rs": "all",

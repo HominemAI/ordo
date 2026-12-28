@@ -10,6 +10,3 @@ pub const SPACE_TOUCHES: &str = "std.space.touches";
 /// A tenant's owner turns one exposed touch on or off, or back to the
 /// deployment's.
 pub const SET_TOUCH: &str = "std.space.setTouch";
-
-/// Every op of this module.
-pub const OPS: [&str; 4] = [TOUCHES, EXPOSE, SPACE_TOUCHES, SET_TOUCH];

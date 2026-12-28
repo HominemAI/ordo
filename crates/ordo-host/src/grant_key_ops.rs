@@ -22,82 +22,115 @@ use ordo_peer::grant_keys::{
 use ordo_signin::console_keys::MAX_NAME;
 use serde_json::{json, Map, Value};
 
+/// The three ops. [`KeyOp::spec`] and `execute` match on it with no
+/// catch-all, and a test holds [`KeyOp::ALL`] equal to the family's rows
+/// (`platform_ops::families`), so an op with no spec or no arm is caught.
+#[derive(Clone, Copy)]
+enum KeyOp {
+    Issue,
+    List,
+    Revoke,
+}
+
+impl KeyOp {
+    const ALL: [KeyOp; 3] = [KeyOp::Issue, KeyOp::List, KeyOp::Revoke];
+
+    fn name(self) -> &'static str {
+        match self {
+            KeyOp::Issue => ISSUE,
+            KeyOp::List => KEYS,
+            KeyOp::Revoke => REVOKE,
+        }
+    }
+
+    fn named(name: &str) -> Result<KeyOp, ExecError> {
+        KeyOp::ALL
+            .into_iter()
+            .find(|op| op.name() == name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a key op")))
+    }
+
+    fn spec(self) -> OpSpec {
+        let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
+            name: name.to_string(),
+            ty,
+            required,
+            bounds: None,
+        };
+        let text = |max: u32| ParamTy::Text { max_len: Some(max) };
+        let listed = [
+            "id",
+            "name",
+            "grant",
+            "label",
+            "credential",
+            "tenant",
+            "readOnly",
+            "ops",
+            "metadata",
+            "createdBy",
+            "createdAt",
+            "expiresAt",
+            "state",
+            "revokedAt",
+            "revokedBy",
+        ];
+        let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, more: &[&str]| OpSpec {
+            name: name.to_string(),
+            version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+            kind,
+            params,
+            output_fields: listed
+                .iter()
+                .chain(more)
+                .map(|f| FieldSpec::new(*f))
+                .collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(if kind == OpKind::Read {
+                NotSyncable::NoAnchor
+            } else {
+                NotSyncable::NotARead
+            }),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        };
+        match self {
+            KeyOp::Issue => spec(
+                self.name(),
+                OpKind::Write,
+                vec![
+                    param("grant", text(64), true),
+                    param("name", text(63), true),
+                    param("label", text(MAX_NAME as u32), false),
+                    param("tenant", text(64), false),
+                    param("readOnly", ParamTy::Bool, false),
+                    // A grant block's lines, one per line or comma-separated.
+                    param("ops", ParamTy::Text { max_len: None }, false),
+                    param("expires", text(16), false),
+                    param("metadata", ParamTy::Json, false),
+                ],
+                // The key, in this answer and no other.
+                &["key"],
+            ),
+            KeyOp::List => spec(self.name(), OpKind::Read, vec![], &[]),
+            KeyOp::Revoke => spec(
+                self.name(),
+                OpKind::Write,
+                vec![param("key", text(64), true)],
+                &[],
+            ),
+        }
+    }
+}
+
 /// The three ops' specs.
 pub fn specs() -> Vec<OpSpec> {
-    let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
-        name: name.to_string(),
-        ty,
-        required,
-        bounds: None,
-    };
-    let text = |max: u32| ParamTy::Text { max_len: Some(max) };
-    let listed = [
-        "id",
-        "name",
-        "grant",
-        "label",
-        "credential",
-        "tenant",
-        "readOnly",
-        "ops",
-        "metadata",
-        "createdBy",
-        "createdAt",
-        "expiresAt",
-        "state",
-        "revokedAt",
-        "revokedBy",
-    ];
-    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, more: &[&str]| OpSpec {
-        name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
-        kind,
-        params,
-        output_fields: listed
-            .iter()
-            .chain(more)
-            .map(|f| FieldSpec::new(*f))
-            .collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(if kind == OpKind::Read {
-            NotSyncable::NoAnchor
-        } else {
-            NotSyncable::NotARead
-        }),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    vec![
-        spec(
-            ISSUE,
-            OpKind::Write,
-            vec![
-                param("grant", text(64), true),
-                param("name", text(63), true),
-                param("label", text(MAX_NAME as u32), false),
-                param("tenant", text(64), false),
-                param("readOnly", ParamTy::Bool, false),
-                // A grant block's lines, one per line or comma-separated.
-                param("ops", ParamTy::Text { max_len: None }, false),
-                param("expires", text(16), false),
-                param("metadata", ParamTy::Json, false),
-            ],
-            // The key, in this answer and no other.
-            &["key"],
-        ),
-        spec(KEYS, OpKind::Read, vec![], &[]),
-        spec(
-            REVOKE,
-            OpKind::Write,
-            vec![param("key", text(64), true)],
-            &[],
-        ),
-    ]
+    KeyOp::ALL.into_iter().map(KeyOp::spec).collect()
 }
 
 /// What the three ops need.
@@ -177,9 +210,10 @@ impl GrantKeyOps {
                  space",
             ));
         }
+        let op = KeyOp::named(name)?;
         let now = (self.now)();
-        let rows = match name {
-            ISSUE => {
+        let rows = match op {
+            KeyOp::Issue => {
                 let issued = self
                     .keys
                     .issue(asked(bound)?, &self.home, caller, now)
@@ -188,18 +222,17 @@ impl GrantKeyOps {
                 row["key"] = json!(issued.key);
                 vec![row]
             }
-            KEYS => self
+            KeyOp::List => self
                 .keys
                 .list()
                 .await?
                 .iter()
                 .map(|k| k.json(now))
                 .collect(),
-            REVOKE => {
+            KeyOp::Revoke => {
                 let id = given(bound, "key").unwrap_or_default();
                 vec![self.keys.revoke(id, caller, now).await?.json(now)]
             }
-            other => return Err(ExecError::internal(format!("`{other}` is not a key op"))),
         };
         Ok(ExecResult {
             position: None,

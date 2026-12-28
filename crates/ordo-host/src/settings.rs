@@ -54,8 +54,6 @@ use serde_json::{json, Value};
 
 /// `std.deployment.settings`.
 pub const SETTINGS: &str = "std.deployment.settings";
-/// Every op this module serves.
-pub const OPS: [&str; 1] = [SETTINGS];
 
 /// The group a variable falls in when the registry does not name it.
 pub const UNLISTED: &str = "Not in the registry";

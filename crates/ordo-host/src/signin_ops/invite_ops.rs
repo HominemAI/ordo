@@ -52,9 +52,6 @@ pub const INVITE: &str = "std.space.invite";
 pub const INVITATIONS: &str = "std.space.invitations";
 pub const REVOKE_INVITATION: &str = "std.space.revokeInvitation";
 
-/// Every op of this module, for registration.
-pub const OPS: [&str; 3] = [INVITE, INVITATIONS, REVOKE_INVITATION];
-
 fn refused(why: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, why.into())
 }

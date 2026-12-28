@@ -20,8 +20,6 @@ pub const SETTING: &str = "ORDO_AUTH_GUEST";
 pub const TTL_SETTING: &str = "ORDO_AUTH_GUEST_TTL_SECS";
 /// The op that changes the stored setting.
 pub const SET_GUEST: &str = "std.deployment.setGuest";
-/// Every op of this module, for registration.
-pub const OPS: [&str; 1] = [SET_GUEST];
 
 pub(crate) const KEY: &str = "auth_guest";
 

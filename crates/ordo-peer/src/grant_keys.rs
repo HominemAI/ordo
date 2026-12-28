@@ -41,7 +41,6 @@ pub const ISSUE: &str = "std.deployment.issueKey";
 pub const KEYS: &str = "std.deployment.keys";
 /// `std.deployment.revokeKey($key)`.
 pub const REVOKE: &str = "std.deployment.revokeKey";
-pub const OPS: [&str; 3] = [ISSUE, KEYS, REVOKE];
 
 /// The audit act for a key issued.
 pub const ISSUED: &str = "grant-key-issued";

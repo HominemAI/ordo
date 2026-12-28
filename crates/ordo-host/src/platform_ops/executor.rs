@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecOutcome, OpExecutor, OpSpec, ReplayLease};
 
+use super::families::{declared, ShownOnce};
 use super::gates::is_platform_op;
 use super::PlatformOps;
 
@@ -101,23 +102,25 @@ impl OpExecutor for PlatformExecutor {
 /// Refuse an `Idempotency-Key` on a write whose answer holds a secret shown
 /// once: the replay cache keeps a write's whole answer, and nothing may keep
 /// that. Both SDK clients mint no key for these ops (`mintsIdempotencyKey`).
+/// Which ops, and the words, are on the op's row ([`super::families`]).
 fn refuse_replay(op: &str, keyed: bool) -> Result<(), ExecError> {
     if !keyed {
         return Ok(());
     }
-    let (secret, nothing, lost) = match op {
-        crate::grant_keys::ISSUE => ("key's", "was issued", "revoke that key and issue another"),
-        crate::share_links::SHARE_LINK => {
-            ("link's", "was shared", "revoke that link and make another")
-        }
-        _ => return Ok(()),
+    let Some(ShownOnce {
+        whose,
+        undone,
+        if_lost,
+    }) = declared(op).and_then(|(_, d)| d.shown_once)
+    else {
+        return Ok(());
     };
     Err(ExecError::new(
         ErrorCode::InvalidParam,
         format!(
-            "{op} takes no `Idempotency-Key` header: the answer holds the {secret} secret, \
-             and the header would keep a copy of it for a retry. Nothing {nothing}. Fix: \
-             send the call without it; if an answer is lost, {lost}"
+            "{op} takes no `Idempotency-Key` header: the answer holds the {whose} secret, \
+             and the header would keep a copy of it for a retry. Nothing {undone}. Fix: \
+             send the call without it; if an answer is lost, {if_lost}"
         ),
     ))
 }

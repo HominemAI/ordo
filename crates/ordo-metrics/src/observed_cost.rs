@@ -47,8 +47,6 @@ use serde_json::{json, Value};
 
 /// `std.deployment.observedCost($space?, $bySpace?)`.
 pub const OBSERVED_COST: &str = "std.deployment.observedCost";
-/// Every op this module serves.
-pub const OPS: [&str; 1] = [OBSERVED_COST];
 
 /// The setting for the per-op cap.
 pub const MAX_OPS_ENV: &str = "ORDO_OBSERVED_COST_MAX_OPS";

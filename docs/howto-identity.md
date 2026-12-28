@@ -257,8 +257,9 @@ docker compose -f docker/compose.one.yml exec -u 65531 \
 ```
 
 Behind a proxy, use your HTTPS console origin and its host instead. With
-the opt-in of section 2, name the console's URL instead of the database
-URL: `-e ORDO_IDENTITY_IMPORT_CONSOLE_URL_FILE=/run/ordo/identity/ORDO_IDENTITY_IMPORT_CONSOLE_URL`.
+the opt-in of section 2 you have no URL of your own for this database. Pass
+`-e ORDO_IDENTITY_DATABASE_URL=<url>` instead of the `_FILE` line, where
+the URL is the console's with the database name `ordo_identity`.
 
 Open the link it prints and make a passkey.
 
@@ -352,9 +353,8 @@ naming the setting.
 | `ORDO_PROXY_HEADER`, `ORDO_PROXY_TRUSTED` | none | Read the visitor's address from a trusted proxy, as the door does |
 
 The supervisor also fills `ORDO_IDENTITY_CLIENT_ORIGINS` (the console's
-origin) and `ORDO_IDENTITY_IMPORT_CONSOLE_URL` (the console's database,
-for section 10) when you leave them unset. A value you set always wins,
-and the boot log names each value it filled.
+origin) when you leave it unset. A value you set always wins, and the boot
+log names each value it filled.
 
 ## 14. One service for many deployments
 

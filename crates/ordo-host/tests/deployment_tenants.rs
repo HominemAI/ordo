@@ -168,6 +168,7 @@ async fn harness(db: &str, owner_there: bool) -> Harness {
                 control: pool.clone(),
                 home: HOME.into(),
                 spaces: Some(spaces.clone()),
+                deployment_ops: ordo_host::deployment_access::tenant_ops_of,
             })),
     );
     let state = ApiState {

@@ -167,6 +167,7 @@ pub async fn serve_listening(target_db: &str, served: Option<&[&str]>) -> std::n
                 control: target.clone(),
                 home: HOME.to_string(),
                 spaces: None,
+                deployment_ops: ordo_host::deployment_access::tenant_ops_of,
             }))
             .with_quotas(Arc::new(ordo_host::quotas::QuotaOps {
                 control: target,

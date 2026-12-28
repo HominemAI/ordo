@@ -21,7 +21,7 @@
 //! principal is named. `yourRole` is the role the caller holds in that
 //! tenant as a member, if any. `yourDeploymentOps` is the other way in: the
 //! ops the door opens there to a deployment person, who holds no role
-//! (`crate::deployment_access::tenant_ops_of`), each asking a fresh touch.
+//! ([`TenantListOps::deployment_ops`]), each asking a fresh touch.
 //! The console offers a tenant's own ops where either says so.
 //!
 //! # Per node
@@ -268,6 +268,10 @@ pub struct TenantListOps {
     pub home: String,
     /// This node's quarantine register. `None`: no resolver, nothing held.
     pub spaces: Option<Arc<crate::spaces::Spaces>>,
+    /// The ops the door opens in a tenant to a deployment token's holder,
+    /// by its `sub`: the realm table's `tenant_ops_of`, handed in where the
+    /// door is wired, since the realm table reads the ops' own files.
+    pub deployment_ops: fn(&str) -> &'static [&'static str],
 }
 
 impl TenantListOps {
@@ -369,7 +373,7 @@ impl TenantListOps {
         let deployment_ops: &[&str] = if roles.contains_key(space) {
             &[]
         } else {
-            crate::deployment_access::tenant_ops_of(caller)
+            (self.deployment_ops)(caller)
         };
 
         let rows = fleet

@@ -42,7 +42,7 @@ pub const NEAR_END_MONTHS: u32 = 3;
 
 /// The date of this Ordo release. The release procedure sets it with the
 /// version pins. A stale date only keeps old editions loadable for longer.
-pub const RELEASE_DATE: &str = "2026-11-23";
+pub const RELEASE_DATE: &str = "2026-12-27";
 
 /// A debug build's flag: the date edition 2 became current. Unset, this
 /// build knows edition 1 alone, as a release build does.

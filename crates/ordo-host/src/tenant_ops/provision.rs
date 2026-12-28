@@ -277,6 +277,12 @@ fn identity_service_set(get: &dyn Fn(&str) -> Option<String>) -> bool {
     get(crate::identity_keys::URL_ENV).is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Why a named owner is not written on a deployment with no program, and
+/// what the deployment owner runs. Said in the boot log.
+const FIRST_PROGRAM_FIRST: &str = "the members directory does not exist until a program is \
+     applied, so the door refuses this owner until then. Apply the first program with \
+     `ordo apply <dir> --as <you> --direct`, and the row is written without a restart";
+
 /// What [`ensure_deployment_owners`] did for one named principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerOutcome {
@@ -321,7 +327,7 @@ pub async fn ensure_deployment_owners(
         return Ok(Vec::new());
     }
     let waiting = if !directory_exists(pool).await? {
-        Some("the members directory does not exist yet (no `ordo apply` has reached it)")
+        Some(FIRST_PROGRAM_FIRST)
     } else if keys.current_epoch(&SpaceId(home.to_string())).is_err() {
         Some("the deployment's own space has no key custody")
     } else {

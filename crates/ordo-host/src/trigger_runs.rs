@@ -269,7 +269,9 @@ pub fn workers(
 ///
 /// A run that ends as busy is put back and spared. One refused at its
 /// tenant's share of the connections, or by a database of the tenant's own,
-/// has that tenant left alone for a busy wait; one refused by the pool
+/// has that tenant left alone for a busy wait. So has one that waited for a
+/// function slot and got none: the replica gives those out itself, fewest
+/// running first (`ordo_fn::slots`). One refused by the pool
 /// everyone shares stops the claiming for as long. One that could not reach its
 /// tenant's database has not begun, and is spared too, for longer each time.
 ///

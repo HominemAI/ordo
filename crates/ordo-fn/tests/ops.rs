@@ -93,6 +93,7 @@ fn call(code: &str, uses: &[&str], d: &Doubles) -> FnCall {
         function: "faceChat".into(),
         version: "v1".into(),
         run_id: "run-1".into(),
+        wake: ordo_fn::Wake::Call,
         code: Arc::from(code.as_bytes()),
         input: json!({ "message": "how are you" }),
         egress: vec!["www.googleapis.com".into()],

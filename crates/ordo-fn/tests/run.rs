@@ -63,6 +63,7 @@ fn call(code: &str, input: Value, fetch: Arc<dyn FnFetch>) -> FnCall {
         function: "f".into(),
         version: "v1".into(),
         run_id: "run-1".into(),
+        wake: ordo_fn::Wake::Call,
         code: Arc::from(code.as_bytes()),
         input,
         egress: vec!["api.example.com".into()],
@@ -412,7 +413,7 @@ async fn an_allocation_past_the_memory_limit_is_function_oom() {
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_over_the_tenant_cap_are_busy() {
     let h = FnHost::new(HostConfig {
-        per_space: 1,
+        per_space: Some(1),
         ..HostConfig::default()
     })
     .await
@@ -426,7 +427,25 @@ async fn calls_over_the_tenant_cap_are_busy() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let run = h.call(call(code, json!(null), Arc::new(Hang))).await;
     assert_eq!(run.class(), "function_busy");
+    let said = run.outcome.unwrap_err().to_string();
+    assert!(said.contains("ORDO_FN_PER_TENANT is 1;"), "{said}");
     first.await.unwrap();
+}
+
+/// The replica's own limit names its own setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_over_the_replica_cap_name_its_setting() {
+    let h = FnHost::new(HostConfig {
+        per_process: 0,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let code = "export default { call(i) { return i; } }";
+    let run = h.call(call(code, json!(null), Arc::new(Hang))).await;
+    assert_eq!(run.class(), "function_busy");
+    let said = run.outcome.unwrap_err().to_string();
+    assert!(said.contains("ORDO_FN_PER_REPLICA is 0;"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -476,4 +495,21 @@ async fn fuel_rate_is_measured() {
         el,
         run.report.fuel / (el.as_millis().max(1) as u64)
     );
+}
+
+/// `ctx.trigger` says how the run was started.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_trigger_names_what_started_the_run() {
+    use ordo_fn::Wake;
+    let h = host().await;
+    for (wake, word) in [
+        (Wake::Call, "call"),
+        (Wake::Schedule, "schedule"),
+        (Wake::Change, "change"),
+    ] {
+        let code = "export default { call(input, ctx) { return ctx.trigger; } };";
+        let mut c = call(code, json!(null), Double::new(json!({})));
+        c.wake = wake;
+        assert_eq!(h.call(c).await.outcome.unwrap(), json!(word));
+    }
 }

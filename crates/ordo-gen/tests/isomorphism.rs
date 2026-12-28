@@ -210,7 +210,8 @@ fn candidates() -> Vec<Candidate> {
             name: "fixture-grant".into(),
             source: GRANT.to_string(),
         },
-        // And backend functions, both `secret` forms and `text(n)`
+        // And backend functions, called and triggered, both `secret` forms
+        // and `text(n)`
         // (`plan-backend-functions.md` §4.1, §5).
         Candidate {
             name: "fixture-function".into(),
@@ -298,6 +299,12 @@ fn strip_spans(program: &Program) -> String {
             .iter()
             .any(|k| t.starts_with(&format!("{k}: Span {{")))
         {
+            skip_until = Some(indent);
+            continue;
+        }
+        // A `Span` with no field name: the second half of a function's
+        // `trigger: Some((clause, span))`.
+        if t.starts_with("Span {") {
             skip_until = Some(indent);
             continue;
         }

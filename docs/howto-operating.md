@@ -1462,6 +1462,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 | `QUEUED` and `ROUNDS LOST` | The same, and it could not finish beside other writes of its space that many times. After `ORDO_TRIGGERS_MAX_ROUNDS` it is dead-lettered | 1 |
 | `DEAD-LETTERED` | It gave up, with the time and the reason | 1 |
 | `NOT FOUND` | No entry carries this run, and it is not waiting | 1 |
+| `FUNCTION RAN` | A backend function's run, with its outcome. Each op it called has its own entry, and none carries the run's key. `std.deployment.functionRun` has its log | 5 |
 | `CANNOT TELL` | The door or a database did not answer, the door refused, the log was pruned, or the key may name 2 runs | 5 |
 
 - **A script that runs work again must do so on 1 only, never on 5.**
@@ -1471,6 +1472,8 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - `group` is the correlation of the run's entry. `ordo revert --group` takes it.
 - A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
+- A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.
+- A function's run that reads `DEAD-LETTERED` keeps what its ops wrote before it failed.
 - A key an older version made, `b-<listener>-<second>:...` with no uuid, can name 2 runs. Its entry does not carry it, and the answer is `CANNOT TELL`.
 - The server finds the space's database, and the one its runs are queued in.
 - The command reads only.

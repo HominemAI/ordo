@@ -42,8 +42,9 @@ pub enum FnError {
     Blob(crate::blob::BlobError),
     /// `ctx.op` was refused, and the function let it end the call.
     Op(crate::ops::OpError),
-    /// Too many calls are running for this tenant or this process.
-    Busy { scope: BusyScope },
+    /// `limit` calls are running already for this tenant or this process,
+    /// the most its setting allows ([`BusyScope::setting`]).
+    Busy { scope: BusyScope, limit: usize },
     /// The input could not be read as JSON, or was over the size limit.
     BadInput { reason: String },
     /// The function returned something that is not JSON, or too much of it.
@@ -57,6 +58,16 @@ pub enum FnError {
 pub enum BusyScope {
     Tenant,
     Process,
+}
+
+impl BusyScope {
+    /// The setting that holds this limit.
+    pub fn setting(self) -> &'static ordo_env::Number {
+        match self {
+            BusyScope::Tenant => &crate::PER_TENANT,
+            BusyScope::Process => &crate::PER_REPLICA,
+        }
+    }
 }
 
 impl FnError {
@@ -116,12 +127,19 @@ impl std::fmt::Display for FnError {
             FnError::Fetch { code, message } => write!(f, "{code}: {message}"),
             FnError::Blob(e) => write!(f, "{}: {e}", e.kind()),
             FnError::Op(e) => write!(f, "{}: {e}", e.kind()),
-            FnError::Busy {
-                scope: BusyScope::Tenant,
-            } => f.write_str("too many calls are running for this tenant; try again shortly"),
-            FnError::Busy {
-                scope: BusyScope::Process,
-            } => f.write_str("too many calls are running on this server; try again shortly"),
+            FnError::Busy { scope, limit } => {
+                let whose = match scope {
+                    BusyScope::Tenant => "for this tenant on this server",
+                    BusyScope::Process => "on this server",
+                };
+                let setting = scope.setting();
+                write!(
+                    f,
+                    "too many calls are running {whose}: {} is {limit}; try again shortly, or \
+                     set {} higher, up to {}",
+                    setting.name, setting.name, setting.cap
+                )
+            }
             FnError::BadInput { reason } => write!(f, "the input was refused: {reason}"),
             FnError::BadOutput { reason } => {
                 write!(f, "the function's answer was refused: {reason}")

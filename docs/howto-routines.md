@@ -145,6 +145,23 @@ routine rebuildAll {
 
 - The refusal is `routine_out_of_bound`.
 
+## A routine that wakes itself
+
+A routine's writes are changes like any other. One that writes the entity it listens to, with a kind it listens to, wakes itself again. Nothing stops the loop: `debounce` and `coalesce` only slow it down.
+
+`ordo check` warns about it, for routines and for triggered functions. The program still checks and applies.
+
+```
+warning: shop.ordo:21:3: routine `touch` is woken by `shop.orders.written`, and its body converges `orders`: a run can wake it again. Give the write a condition that is false once it has run, or listen to a narrower change: `created` or `deleted`.
+```
+
+- A `set` on a row that exists raises `converged`, even when no value changes. So a `created` routine that only updates the row does not wake itself.
+- A `del` raises `deleted` on the row and on every row it owns.
+- The warning goes away when the write makes its own condition false: `set orders(reviewed == false) { reviewed: true }`. In an `each` body, the pipeline's filter is that condition.
+- The check compares literals, `null` and parameters. A condition on another field, on a ref's field, or with `<` and `>` is still warned about.
+- A bounded routine on `deleted` is not warned about. The rows it may touch are gone.
+- Two routines that wake each other are not looked for.
+
 ## Parameters
 
 - Only `$now: datetime` and `$today: date` exist.
@@ -224,6 +241,7 @@ See `howto-pause.md` for what a pause is.
 
 - **The body itself.** A run whose write did not land executes again. So does a run that found nothing to change: it left no entry, and a repeat reads the rows again.
 - **Mail.** A notice is queued once and delivered at least once.
+- **A triggered function.** Each op it calls is a write of its own, so a repeated run writes again (`howto-functions.md`).
 - **Anything outside the tenant's rows.** A call to another service is not undone when the write is refused.
 - **Around a rollout.** While servers of a version from before 2026-12-26 run beside new ones, 1 change can make 2 runs, and a run an old server executes can write twice.
 - **When a routine's trigger changes**, a server that stops while it hands the log over can wake the routine again for the last changes it read.

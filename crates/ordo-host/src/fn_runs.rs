@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
 pub(crate) mod op_names;
+pub(crate) mod tables;
 pub use op_names::{RUN, RUNS};
 
 /// Runs one page answers when `limit` is not given.

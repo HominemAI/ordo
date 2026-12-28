@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { domain, entity, f, fn, lit, op, secret, src, synth, t } from '../../src/index.js';
+import { daily, domain, entity, every, f, fn, lit, op, secret, src, synth, t, when } from '../../src/index.js';
 
 const notes = entity('notes', {
   title: t.text(200),
@@ -51,6 +51,38 @@ const ping = fn('ping', {
   limit: { memory: '1 gb' },
 });
 
+const nightlyDigest = fn('nightlyDigest', {
+  in: 'notes',
+  trigger: daily('07:00Z'),
+  code: 'fn/digest.js',
+  egress: ['api.anthropic.com'],
+  secrets: ['llmKey'],
+  uses: ['oneNote'],
+});
+
+const sweep = fn('sweep', {
+  trigger: every('15m'),
+  code: 'fn/sweep.js',
+  limit: { wall: '5m' },
+  nopause: true,
+});
+
+const onNote = fn('onNote', {
+  in: 'notes',
+  trigger: when('notes.notes.created'),
+  code: 'fn/on-note.js',
+  uses: ['retitleNote'],
+});
+
+const onNoteWide = fn('onNoteWide', {
+  in: 'notes',
+  trigger: when('notes.notes.written', { debounce: '90s', coalesce: true }),
+  code: 'fn/on-note-wide.js',
+  uses: ['retitleNote'],
+  nopause: true,
+  unguarded: true,
+});
+
 export const ordo: string = synth(
   domain('notes'),
   notes,
@@ -62,4 +94,8 @@ export const ordo: string = synth(
   suggestTitle,
   scan,
   ping,
+  nightlyDigest,
+  sweep,
+  onNote,
+  onNoteWide,
 );

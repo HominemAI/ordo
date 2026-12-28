@@ -466,14 +466,17 @@ export interface FunctionLimitsNode {
 }
 
 /**
- * `function name [in domain] { call(...) -> json  code "fn/x.js" … }`
- * (`plan-backend-functions.md` §4.1). It answers `json` and is called by a
- * member, the only forms built.
+ * `function name [in domain] { call(...) -> json  code "fn/x.js" … }`, or
+ * `trigger …` in place of `call` (`plan-backend-functions.md` §4.1). A call
+ * answers `json` and is made by a member, the only forms built.
  */
 export interface FunctionNode {
   readonly kind: 'function';
   readonly name: string;
   readonly domain: string | null;
+  /** What wakes it. `null` is `call(...)`, from the page. */
+  readonly trigger: RoutineTriggerNode | null;
+  /** The `call(...)` parameters. A triggered function has none. */
   readonly params: readonly ParamNode[];
   readonly code: string;
   /** Exact hosts, `*.example.com` or `*`, lowercased. */
@@ -482,6 +485,8 @@ export interface FunctionNode {
   readonly uses: readonly string[];
   readonly limits: FunctionLimitsNode;
   readonly nopause: boolean;
+  /** Lifts a change run's bound to the changed rows. */
+  readonly unguarded: boolean;
 }
 
 /** Anything `synth()` accepts, in written order. */

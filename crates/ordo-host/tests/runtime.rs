@@ -3082,6 +3082,8 @@ fn a_bad_number_or_a_zero_refuses_the_boot_with_the_default_to_use() {
         ("ORDO_ROUTINE_EACH_MAX_ROWS", "0"),
         ("ORDO_DENY_ALERT_THRESHOLD", "many"),
         ("ORDO_WRITE_RETRIES", "21"),
+        ("ORDO_FN_PER_TENANT", "0"),
+        ("ORDO_FN_PER_REPLICA", "10001"),
     ] {
         let mut c = host("ordo_rt_never_dialled", free_port());
         c.env("ORDO_PG_HOST", "203.0.113.1")

@@ -136,8 +136,18 @@ impl LogOp {
             LogOp::RoutineRun => {
                 params.push(param("run", text(512), true));
                 fields.extend([
-                    "tenant", "run", "group", "standing", "entry", "reverted", "attempts",
-                    "rounds", "at", "reason", "logFrom",
+                    "tenant",
+                    "run",
+                    "group",
+                    "standing",
+                    "entry",
+                    "reverted",
+                    "attempts",
+                    "rounds",
+                    "at",
+                    "reason",
+                    "logFrom",
+                    "functionRun",
                 ]);
                 OpKind::Read
             }
@@ -506,10 +516,17 @@ impl CommandLogOps {
                 "at": d.at,
                 "reason": d.reason,
             }),
-            RunStanding::NotFound { log_from } => json!({
-                "standing": "not-found",
-                "logFrom": log_from,
-            }),
+            // A function's run writes 1 entry for each op it called, each
+            // under a correlation of its own, so its record is `$fnruns`.
+            RunStanding::NotFound { log_from } => {
+                match crate::fn_runs::tables::of_run_key(&self.control, &tenant.0, run)
+                    .await
+                    .map_err(crate::op_store_unavailable)?
+                {
+                    Some(ran) => json!({ "standing": "function-ran", "functionRun": ran }),
+                    None => json!({ "standing": "not-found", "logFrom": log_from }),
+                }
+            }
             RunStanding::KeyMayBeShared => json!({ "standing": "key-may-be-shared" }),
         };
         row["tenant"] = json!(tenant.0);

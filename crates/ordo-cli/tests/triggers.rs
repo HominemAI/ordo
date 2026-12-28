@@ -439,6 +439,44 @@ fn show_answers_a_queued_and_a_dead_lettered_run() {
     );
 }
 
+/// A triggered function's run has no entry under its key. It ran, and its
+/// ops may have written, so a script must not take it for a run to repeat.
+#[test]
+fn show_names_a_functions_run_and_does_not_say_it_did_not_run() {
+    let db = "ordo_triggers_show_function";
+    let pool = seed_runs(db);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(ordo_host::functions::ensure_tables(&pool))
+        .unwrap();
+    sql(
+        &pool,
+        &format!(
+            "INSERT INTO \"$fnruns\" (\"function\", \"version\", \"space\", \"wake\", \
+               \"principal\", \"started_at\", \"wall_ms\", \"cpu_ms\", \"peak_memory\", \
+               \"fetches\", \"hosts\", \"bytes_out\", \"bytes_in\", \"outcome\", \
+               \"message\", \"logs\", \"run_key\", \"attempt\") \
+             SELECT 'digest', 'v1', '{SPACE}', 'trigger', 'function:digest@v1', 1, 1, 1, 1, 0, \
+               '', 0, 0, o, '', '[]', 'clock-9:digest@v1', n \
+             FROM (VALUES ('function_error', 1), ('ok', 2)) AS a(o, n) ORDER BY n"
+        ),
+    );
+    let door = open(db);
+    let out = door.show("clock-9:digest@v1");
+    assert_eq!(out.code, 5, "{}", out.report);
+    assert!(
+        out.report.contains("FUNCTION RAN  digest@v1, outcome ok."),
+        "{}",
+        out.report
+    );
+    // Another run of it has no row, so nothing is known of it.
+    let out = door.show("clock-10:digest@v1");
+    assert_eq!(out.code, 1, "{}", out.report);
+    assert!(out.report.contains("NOT FOUND"), "{}", out.report);
+}
+
 /// The log holds the old run's entry, under a correlation that is not made
 /// from its key.
 #[test]

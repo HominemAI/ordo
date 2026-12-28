@@ -7,7 +7,8 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { fn, op, secret, synth, t } from '../src/index.js';
+import { daily, every, fn, op, secret, synth, t, when } from '../src/index.js';
+import type { RoutineTrigger } from '../src/index.js';
 
 const base = { call: {}, code: 'fn/f.js' } as const;
 
@@ -72,6 +73,35 @@ describe('fn', () => {
     );
   });
 
+  it('prints `trigger` in place of `call`, and `unguarded` last', () => {
+    const text = (trigger: RoutineTrigger, more: { nopause?: boolean; unguarded?: boolean } = {}) =>
+      synth(fn('f', { trigger, code: 'fn/f.js', ...more }));
+    const body = (...lines: string[]) =>
+      ['function f {', ...lines.map((l) => `  ${l}`), '}', ''].join('\n');
+    expect(text(every('5m'))).toBe(body('trigger every 5m', 'code "fn/f.js"'));
+    expect(text(daily('07:00Z'))).toBe(body('trigger every day 07:00Z', 'code "fn/f.js"'));
+    expect(
+      text(when('notes.notes.created', { debounce: '90s', coalesce: true }), {
+        nopause: true,
+        unguarded: true,
+      }),
+    ).toBe(
+      body(
+        'trigger when notes.notes.created debounce 90s coalesce',
+        'code "fn/f.js"',
+        'nopause',
+        'unguarded',
+      ),
+    );
+  });
+
+  it('has one wake-up, and `unguarded` only with `trigger`', () => {
+    // @ts-expect-error: `call` and `trigger` exclude each other.
+    expect(() => fn('f', { ...base, trigger: every('5m') })).toThrow(/has one wake-up/);
+    // @ts-expect-error: `unguarded` goes with `trigger`.
+    expect(() => fn('f', { ...base, unguarded: true })).toThrow(/called from the page/);
+  });
+
   it('takes a blob in `call`, while an op still refuses one', () => {
     expect(() => fn('f', { ...base, call: { file: t.blob() } })).not.toThrow();
     expect(() => op('o', { file: t.blob() }, (b) => b.source('notes'))).toThrow(
@@ -100,8 +130,8 @@ describe('fn', () => {
     expect(l({ memory: '99999999999999 gb' })).toThrow(/too large/);
   });
 
-  it('needs `call` and `code`', () => {
-    expect(() => fn('f', { code: 'fn/f.js' } as never)).toThrow(/no `call/);
+  it('needs a wake-up and `code`', () => {
+    expect(() => fn('f', { code: 'fn/f.js' } as never)).toThrow(/no wake-up/);
     expect(() => fn('f', { call: {} } as never)).toThrow(/no `code/);
   });
 

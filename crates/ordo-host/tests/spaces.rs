@@ -1766,6 +1766,7 @@ async fn a_recovering_target_lifts_its_own_quarantine() {
         spaces: h.spaces.clone(),
         each_max: 1,
         mail: false,
+        functions: Default::default(),
     };
     let run = ordo_exec::triggers::Run {
         space: ordo_commandlog::SpaceId(TWIN.into()),

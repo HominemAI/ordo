@@ -171,6 +171,18 @@ async fn show(flags: Flags) -> Result<Outcome, Outcome> {
             utc(number(&row["at"])),
             text(&row["reason"])
         )),
+        "function-ran" => {
+            let ran = &row["functionRun"];
+            Outcome::cannot_tell(format!(
+                "{head}FUNCTION RAN  {}@{}, outcome {}. Each op it called has its own entry, and \
+                 none carries the run's key, so what it wrote is not told here. \
+                 std.deployment.functionRun($seq: {}) has its log.\n",
+                text(&ran["function"]),
+                text(&ran["version"]),
+                text(&ran["outcome"]),
+                number(&ran["seq"])
+            ))
+        }
         "not-found" if number(&row["logFrom"]) == 0 => Outcome::failed(format!(
             "{head}NOT FOUND  no entry of the command log carries this run, and it is not queued \
              or dead-lettered.\n\

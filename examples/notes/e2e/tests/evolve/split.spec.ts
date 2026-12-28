@@ -73,7 +73,7 @@ test('notes v3 splits a field: the mapping is asked for, every note reads, and a
   testInfo.setTimeout(420_000);
   // After `fill`, production serves 0.3.4. Run alone, v3 is applied.
   if (!['0.3.0', '0.3.4'].includes(servingVersion() ?? '')) {
-    ensureServing(stack().programV2, '0.2.1');
+    ensureServing(stack().programV2, '0.2.2');
     applyProgram(stack().programV3);
   }
   const from = servingVersion() ?? '';

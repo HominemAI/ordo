@@ -87,7 +87,7 @@ test('2 branches are served side by side in dev, each on its own version', async
   // The stack serves 0.3.4 after `seal`. Run alone, v2 then v3 are applied.
   let serving = servingVersion();
   if (serving !== '0.3.4' && serving !== '0.3.0') {
-    ensureServing(stack().programV2, '0.2.1');
+    ensureServing(stack().programV2, '0.2.2');
     applyProgram(stack().programV3);
     serving = '0.3.0';
   }

@@ -63,6 +63,7 @@ const GRANT: &str = include_str!("fixtures/grant.ordo");
 const FUNCTION: &str = include_str!("fixtures/function.ordo");
 const MODIFIERS: &str = include_str!("fixtures/modifiers.ordo");
 const ROUTINE: &str = include_str!("fixtures/routine.ordo");
+const LANGUAGE: &str = include_str!("fixtures/language.ordo");
 const WIDE: &str = include_str!("../../../crates/ordo-conformance/fixtures/wide.ordo");
 
 /// The `auth` block, every clause written
@@ -88,6 +89,10 @@ entity notes {
   body: text
 }
 "#;
+
+/// `release member locked`: a program holds one release rule, and
+/// `fixtures/language.ordo` writes `open`.
+const LOCKED: &str = "entity members {\n  name: text\n}\n\nrelease member locked\n";
 
 /// Where the emitted fixtures live: inside the package that runs leg B.
 fn corpus_dir() -> PathBuf {
@@ -228,6 +233,15 @@ fn candidates() -> Vec<Candidate> {
         Candidate {
             name: "fixture-routine".into(),
             source: ROUTINE.to_string(),
+        },
+        // And the forms no other program writes.
+        Candidate {
+            name: "fixture-language".into(),
+            source: LANGUAGE.to_string(),
+        },
+        Candidate {
+            name: "release-locked".into(),
+            source: LOCKED.to_string(),
         },
     ];
     for (line, text) in blocks(SYNTAX) {
@@ -370,10 +384,16 @@ fn the_corpus_round_trips_through_the_builder() {
     let mut failures: Vec<String> = Vec::new();
 
     for c in candidates() {
-        let Ok(original) = parse_program(&c.source) else {
-            // A block `parse_program` refuses is not a corpus member: it is
-            // `docs_parse.rs`'s allow-list, which owns the reason.
-            continue;
+        let original = match parse_program(&c.source) {
+            Ok(p) => p,
+            // A doc block `parse_program` refuses is not a corpus member: it
+            // is `docs_parse.rs`'s allow-list, which owns the reason.
+            Err(_) if c.name.starts_with("syntax-") => continue,
+            // A fixture that stops parsing must not leave the corpus quietly.
+            Err(e) => {
+                failures.push(format!("{}: does not parse: {e}", c.name));
+                continue;
+            }
         };
         attempted += 1;
 

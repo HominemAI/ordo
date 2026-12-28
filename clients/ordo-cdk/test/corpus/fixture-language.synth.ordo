@@ -1,0 +1,119 @@
+domain lab @ 2.1
+
+entity members {
+  name: text
+  handle: text unique
+}
+
+entity teams {
+  name: text
+  parent -> teams? tree
+  public*
+}
+
+entity teamMembers {
+  team -> teams owned
+  member -> members
+}
+
+entity samples {
+  team -> teams
+  owner -> members
+  label: text refinable
+  price: money(2)
+  rate: decimal(4) = 0.0500
+  weight: decimal(3)?
+  count: int = -1
+  cost: money = 0
+  home: uri?
+  taken: datetime = 2026-01-02T03:04:05Z
+  day: date?
+  wait: duration(w) = 2w
+  note: text? = "a \"quoted\" \\ line"
+  flag: bool = false
+  tags: json = "[]"
+  extra: json? = null
+  meta: json = "{}"
+  access read team
+  access write team.teamMembers(member == $caller) or owner
+}
+
+entity words {
+  eq: int
+  neg: int
+  node: int
+  add: int
+  value: text
+}
+
+op filters($id: id, $cap: money(2) <= 10.50, $from: date <= 2030-01-01, $q: text(10)) reproducible =
+  samples(price < $cap and day since 90d)[id, label]
+    | label matches "a.*"
+    | team under $id or team above $id
+    | label in ("x", "y", $q)
+    | not (flag == true or count < -($cap))
+    | taken >= 2026-03-04T05:06:07Z
+    | wait < 3mo and wait > 10ms and wait != 1y
+    distinct
+    sort -price, label
+    take 5
+
+op exported download =
+  samples[*, -note]
+
+op computed =
+  samples[team.name, span: (price + cost) * 2 - price / (count - 1), low: -(count), a: year(day) + month(day) + week(day) + day(day) + hour(taken) + dow(day), b: abs(count) + round(rate) + round(rate, 2) + floor(rate) + ceil(rate), c: mod(count, 2) + least(count, 2) + greatest(count, 2) + hash(label), d: coalesce(note, "") + lower(label) + trim(label), e: length(label), f: before(label, "-") + after(label, "-") + text(count), g: int(label), h: bool(label), i: date(label), j: date(label, "DD/MM/YYYY"), k: datetime(label)]
+
+op totals =
+  samples
+    group team, owner { n: count, flagged: count(flag == true), total: sum price, mean: avg price, low: min price, high: max price, mid: median price, owners: distinct owner, tail: percentile(price, 0.95), names: joined(label, ", ") }
+    take[team] 3
+
+op split($total: money(2)) =
+  samples[id, share: allocate($total, price), first: allocate($total, price, first), last: allocate($total, price, last), big: allocate($total, price, largestShare)]
+
+op joinedBack =
+  samples[id, team]
+    match on team
+
+op byRef =
+  samples[id]
+    match team.parent
+
+op grouped($a: int, $b: int, $c: int) =
+  samples[p: $a + ($b + $c), q: $a * ($b / $c), r: $a + ($b - $c), s: $a - ($b - $c), t: $a * ($b * $c), u: ($a + $b) * $c, v: -($a + $b), w: cond($a > 0 -> "it's", $a < 0 -> "tab\t", "é")]
+
+op chained =
+  samples
+    | flag and (flag and not flag)
+    | (flag or (count > 0 or count < 0)) and true
+
+op operators =
+  words(eq == 1 and neg == 2 and node == 3 and add == 4 and value starts "a")[eq, neg, node, add]
+
+op shapes($id: id, $label: text) =
+  let made = set samples { id: $id, label: $label, day: null }
+  set samples(team == made.team) { note: made.label }
+  del samples(true)
+
+op inside =
+  samples(tags.theme == "dark" and tags["font size"] > 3 and tags[0] == "x")
+    | tags["a.b"] is null and tags.eq == 1 and tags.deep["c.d"][2] contains "y"
+
+op negated =
+  samples((price + cost) * 2 > 0)
+    sort (-(count)), --(cost), (-(count) + 1), -count - 1
+
+op everyType($t: text = "x", $i: int <= 9 = 1, $m: money, $r: decimal(4) <= 1.5, $b: bool = true, $d: date, $at: datetime, $w: duration(ms), $k: id, $u: uri, $j: json) =
+  samples(label == $t and count < $i and cost < $m and rate < $r and flag == $b and day == $d and taken > $at and wait > $w and id == $k and home == $u and tags == $j)[id]
+
+routine tidy {
+  trigger every 1d
+  run unbounded unguarded reproducible nopause:
+    del samples(flag == true)
+}
+
+release member open {
+  remove teamMembers.member
+  reassign samples.owner to owner
+}

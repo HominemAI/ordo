@@ -1,0 +1,5 @@
+entity members {
+  name: text
+}
+
+release member locked

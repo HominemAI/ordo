@@ -35,6 +35,10 @@ const STRANGER: &str = "usr_stranger";
 const SECRET: [u8; 32] = [7; 32];
 const PASSPHRASE: &str = "the first-apply suite's passphrase";
 
+/// What the deployment's own space answers any signed-in person, about
+/// themselves alone (`AccessEngine::open_to_any_person`).
+const ANYONE_SIGNED_IN: [&str; 1] = ["std.person.tenants"];
+
 const PROGRAM: &str = r#"
 entity note {
   title: text
@@ -400,10 +404,7 @@ fn before_the_first_program_only_a_named_owner_who_just_reauthed_may_apply_and_n
     let mut expected = OPENED.map(String::from).to_vec();
     expected.sort();
     assert_eq!(opened, expected);
-    assert_eq!(
-        at.open_to(&session(STRANGER, Some(0))),
-        Vec::<String>::new()
-    );
+    assert_eq!(at.open_to(&session(STRANGER, Some(0))), ANYONE_SIGNED_IN);
 
     refused_with(
         &fresh.apply(&at, &session(STRANGER, Some(0)), &["--no-wait"]),
@@ -491,7 +492,7 @@ fn with_no_owner_named_the_refusal_names_both_ways_and_the_direct_one_works() {
     let fresh = Fresh::new("unset");
     let at = fresh.boot(&[]);
     let owner = session(OWNER, Some(0));
-    assert_eq!(at.open_to(&owner), Vec::<String>::new());
+    assert_eq!(at.open_to(&owner), ANYONE_SIGNED_IN);
 
     let refused = fresh.apply(&at, &owner, &["--no-wait"]);
     refused_with(&refused, "[access_denied]");

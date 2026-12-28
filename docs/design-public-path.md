@@ -1,7 +1,7 @@
 # The public path at runtime: anonymous reads, the cache, API keys
 
 Status: **ruled 2026-10-03; phase 1 (steps 1, 3, 4) built 2026-10-10**
-(`public-path-design`, all 12 asks). Steps 1, 3, 4, 7 and 9 are built; 2, 5, 6, 8 and 10 are not, and 11 is optional (audit 2026-11-06). **2026-12-27:** §7 (API keys) and step 8 of §11 were rewritten against today's code; step 8 is built as increments K1 to K12. K1 (PR 251), K1a and K2 (PR 259) are built. The same day the owner ruled on keys inside a tenant; §7 "Keys inside a tenant" and increments K3, K7, K8 and K10 to K12 follow those rulings. The
+(`public-path-design`, all 12 asks). Steps 1, 3, 4, 7 and 9 are built; 2, 5, 6, 8 and 10 are not, and 11 is optional (audit 2026-11-06). **2026-12-27:** §7 (API keys) and step 8 of §11 were rewritten against today's code; step 8 is built as increments K1 to K12. K1 (PR 251), K1a and K2 (PR 259) and K3 (PR 265) are built. The same day the owner ruled on keys inside a tenant; §7 "Keys inside a tenant" and increments K3, K7, K8 and K10 to K12 follow those rulings. The
 departures are listed under §11. The human check: Turnstile, reCAPTCHA and hCaptcha, verified by the
 server, off until a key is set. It follows `plan-public-data.md` and designs what
 happens when a request arrives. The spelling of
@@ -601,7 +601,8 @@ door branch before `verify`) are withdrawn. Its 2 kinds of key inside a
 tenant, personal and service, stay (ruled 2026-10-03, confirmed
 2026-12-27). What went and why is under "What changed from the 2026-10-03
 design". Increment K1 is built and merged (PR 251): the key record and the
-ops to issue, list and revoke. K2 is built (PR 259): the door admits a key. The
+ops to issue, list and revoke. K2 is built (PR 259): the door admits a key. K3
+is built (PR 265): a tenant lets a key in. The
 owner's answers of that day are under "Decisions".
 
 **Lead:** a key is a credential the granter issues under one
@@ -799,7 +800,10 @@ calls are under "Keys inside a tenant".
   has: `std.space.setGrantee("key-billing", "key", true)`, its owner only.
   The Grantees screen shows the row. Turning the row off ends the key's
   reach into that tenant. A key made inside a tenant needs no such row: its
-  subject's seat is its admission.
+  subject's seat is its admission. Built (K3). For a key's name the op takes
+  `$from` `key` and no other: another would let nothing in, and is refused,
+  naming the value to send. The row is on the key's name, so a later key of
+  that name, which is always under the same grant, is let in too.
 
 ### At the door
 
@@ -816,7 +820,10 @@ calls are under "Keys inside a tenant".
    of that one key. First its narrowing: the tenant, reads only, `ops`.
    Then the decision a grantee deployment gets: the op must be in a grant
    marked `as itself` that the caller is tied to; the deployment's own space
-   is reached; a tenant only where its list has let `(name, key)` in.
+   is reached; a tenant only where its list has let `(name, key)` in. Whether
+   an op reads is the tenant's version's to say, so it is asked only of a
+   space that let the key in: the refusal would else show an outsider that a
+   tenant is there, on another version.
 4. **`IdentityAccess::peer_decision`**: an erased space gets the one
    not-let-in answer. An op that asks a reauth is refused to a key by
    default, naming the op, in the deployment's own space and in a tenant.
@@ -846,13 +853,16 @@ in memory, as `LetIn` holds a tenant's rows: read with the memberships
 when `ordo.members` is announced and on the access refresh tick, and at
 once on the replica that wrote. A revoked key stops on the next call there
 and within the tick elsewhere. A read that began before a revocation is
-older than it, and is read again, so it brings no key back.
+older than it, and is read again, so it brings no key back. A tenant's list is
+held the same way (K3): a row turned off stops the key at once on the replica
+that wrote it, and within the tick elsewhere.
 
 **When the keys cannot be read.** A failure that passes (a full pool, a
 restart) is waited out for `ORDO_DOOR_STALE_GRACE_SECS`, the setting a
 space's member list follows. Then no key is admitted: the caller is answered
 `server_busy`, and the log names the setting. A failure that does not pass
-has no grace. The grants a key is under follow the same rule. So a key
+has no grace. The grants a key is under, and the tenants' lists, follow the
+same rule. So a key
 revoked on another replica is served for one refresh period and the grace,
 at the most.
 
@@ -1266,6 +1276,10 @@ refuses the boot by name.
   `crates/ordo-peer/src/grant_keys.rs`.
 - **Built with K2**: `crates/ordo-host/tests/peer_keys.rs` runs a key through
   the door, `/blob`, `/download`, `/fn` and `/live`.
+- **Built with K3**: the same file, in a tenant: let in and taken out, on 2
+  replicas; narrowed to it and to another space; read only in a tenant on
+  another version; revoked, expired and guessed; the reauth rule and its
+  setting.
 - **Unit**, `ordo-peer`: the key form parses and refuses; the hash compare;
   issue, list, rotate with overlap, revoke, expiry; the in-memory copy
   after a reload; the name rule.
@@ -1592,7 +1606,7 @@ list, and any change to an existing type or check said plainly.
 | K1 | M, 1 to 2 CI rounds | **The key record and its ops.** | `ordo-peer` (service), `ordo-host` (host) | secret minting and SHA-256 as `share_links.rs` does; the platform op table, owner-only gate and reauth gate (`crates/ordo-host/src/platform_ops/`); `ordo_secevent::Recorder`; `grantee_grants::serving` to check the grant; `ordo_env::Number` and `NUMBERS` | `crates/ordo-peer/src/grant_keys.rs`: `$grantkeys`, one store with one typed fault, issue, list, revoke; `std.deployment.issueKey`, `keys`, `revokeKey`; 3 stream acts; 2 settings | none. **Built** (2026-12-27), with the narrowing, the `credential` column and the default life setting. `$grantkeys` records 2 acts; the third comes with K5. `share_links.rs` now takes its minting and hash from `crates/ordo-identity/src/hashed_secret.rs`, which keys use too |
 | K1a | S | **A key's ops are narrowed by the grant block's patterns.** Owed by K1 (owner, 2026-12-27). | `ordo-peer` (service) | `GrantPattern` (`crates/ordo-syntax/src/decl.rs`), `Matcher` (`crates/ordo-schema/src/grant_reach.rs`), the `!` lines, the grant's expanded op list | pattern text in `$ops` and in the `ops` column; the refusal for a pattern that matches nothing in the type | **Built** (2026-12-27, PR 259). `Narrowing` (`crates/ordo-peer/src/grant_keys.rs`) takes patterns where it takes exact names. A stored list of exact names still reads |
 | K2 | M, 1 to 2 CI rounds | **The door admits a key.** First end to end: `curl` with a key reads and writes in the deployment's own space. | `ordo-host` (host), `ordo-identity` (service) for the key's form | `PeerDoor::decide`, `remember`, `remembered`; `IdentityAccess::check_peer`, `peer_decision`; `AccessChecker::peer_refused`; `peer_door::agent`; the `LetIn` reload call for the in-memory keys; the `peer_support` test kit | the key proof; the in-memory live keys; `crates/ordo-host/tests/peer_keys.rs` | **Built** (2026-12-27, PR 259), with the fixes of its security review. `decide_call` asks the narrowing before the decision, and a key is never remembered. **seam 1**: `PeerDoor::admit` takes its caller from 1 of 2 proofs, and no longer needs `PeerSettings` for a key. **seam 2**: `grants_of` asks the proof for the tie. The 2 `is_peer_shape` calls in `access.rs` use a predicate that knows a key. `tied_client` refuses a value beginning `key-` |
-| K3 | S | **A tenant lets a deployment owner's key in.** First end to end for a tenant's data. Not for a key made inside a tenant: its subject's seat admits it (finding c). | `ordo-host` (host) tests only | `std.space.setGrantee`, `std.space.grantees`, `$spacegrantees`, `LetIn::admits`, the Grantees screen, `LET_IN_PASSES_REAUTH` | door tests; the reserved `from` value `key` | none, if `key` passes `parse_space` and a `key-` name passes `valid_handle` (both read as passing; the tests confirm). Seam 3's wart stays |
+| K3 | S | **A tenant lets a deployment owner's key in.** First end to end for a tenant's data. Not for a key made inside a tenant: its subject's seat admits it (finding c). | `ordo-host` (host) tests only | `std.space.setGrantee`, `std.space.grantees`, `$spacegrantees`, `LetIn::admits`, the Grantees screen, `LET_IN_PASSES_REAUTH` | door tests; the reserved `from` value `key` | **Built** (2026-12-27, PR 265). The op, the table and `LetIn::admits` admit a key as planned, and no op was added. What differs is under "What K3 changed" below. Seam 3's wart stays |
 | K4 | M, 1 to 2 CI rounds | **CLI and the e2e script.** The use case runs in CI. | `ordo-cli` (tool); `examples/note-viewer/e2e` | the CLI's one door client (`crates/ordo-cli/src/deployment/door.rs`), `dispatch.rs`; the federation e2e stack and workflow; `examples/notes-v3`'s `grant note_viewer as itself` | `crates/ordo-cli/src/deployment/grant_keys.rs`, so the deployment owner makes a key from the CLI; one Node script with `fetch`; a how-to page that leads with the signed key, shows the pasted secret prominently as the easy path, and gives the CLI command | `PEER_PATHS` in `scripts/ci-affected.mjs` gains the new paths |
 | K5 | M | **Rotation, expiry, and the plan's warning.** | `ordo-peer` (service), `ordo-host` (host), `ordo-cli` (tool) | the overlap idea of `deployments::set_grantee_key`; the plan's "stops granting" lines (`grantee_grants::plan`) | `std.deployment.rotateKey`; `retire_at`; a plan line naming live keys under a grant a change removes | `grantee_grants::plan` reads `$grantkeys` to name keys |
 | K6 | M | **Per-key quota and usage.** | `ordo-api` (service), `ordo-host` (host), `ordo-metrics` (service), `ordo-cli` (tool) | `PgQuotas::check`, its refresh and its refusal; `ordo quota` | a `subject` column on `$quotas`; the counter by grant | **changes `PgQuotas`**: its key becomes `(space, subject, quantity)`. **Changes `QuotaGate::check`** (`crates/ordo-api/src/spec.rs`): it takes `(space, op)` today and must be given the caller |
@@ -1624,6 +1638,27 @@ list, and any change to an existing type or check said plainly.
   all reuse (the on-behalf path and the access engine). The new code is
   the exposure table, the 2 columns, the service account's row and ops,
   and the marks in lists and screens.
+
+### What K3 changed
+
+The plan said tests only. The let-in mechanism did admit a key unchanged.
+Five gaps were closed in it, with no new setting, op or table:
+
+1. `std.space.setGrantee` refuses a key's name with a `$from` other than
+   `key`.
+2. A read of the lists that began before a row was turned off here no longer
+   brings it back. Turning off a row another replica already turned off stops
+   it here at once too. Both hold for a grantee deployment as well.
+3. When the lists cannot be read again, no key is admitted past
+   `ORDO_DOOR_STALE_GRACE_SECS`, in any space, as when the keys cannot be.
+4. A read-only key learns nothing of a tenant's version before that tenant
+   lets it in.
+5. `std.space.callersOf` leaves out a key whose narrowing keeps it from the
+   space, or from an op that writes.
+
+The Grantees screen shows and turns off a key's row. It has no form to let a
+new caller in, for a key or a deployment, and its words speak of deployments
+only. K9 owns that.
 
 ### What changed on 2026-12-27
 

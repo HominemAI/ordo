@@ -198,6 +198,7 @@ pub struct PeerDoor {
     grace: Duration,
     keys_read: LastRead,
     grants_read: LastRead,
+    let_in_read: LastRead,
     /// Held while a new version's grants are read and installed, so an
     /// older read never replaces a newer one.
     reading_grants: tokio::sync::Mutex<()>,
@@ -232,6 +233,7 @@ impl PeerDoor {
             grace,
             keys_read: LastRead::default(),
             grants_read: LastRead::default(),
+            let_in_read: LastRead::default(),
             reading_grants: tokio::sync::Mutex::new(()),
             skew: Mutex::new(Duration::ZERO),
         }
@@ -246,11 +248,14 @@ impl PeerDoor {
         Instant::now() + *self.skew.lock().expect("skew")
     }
 
-    /// Have the keys or the grants gone unread for longer than the grace?
-    /// No key is admitted then: one may be revoked, or its grant gone.
+    /// Have the keys, the grants or the tenants' lists gone unread for longer
+    /// than the grace? No key is admitted then: one may be revoked, its grant
+    /// gone, or a tenant may have turned it off.
     fn keys_too_old(&self) -> bool {
         let now = self.grace_now();
-        self.keys_read.too_old(now, self.grace) || self.grants_read.too_old(now, self.grace)
+        [&self.keys_read, &self.grants_read, &self.let_in_read]
+            .iter()
+            .any(|r| r.too_old(now, self.grace))
     }
 
     /// The key `token` proves, from what this replica holds.
@@ -311,11 +316,19 @@ impl PeerDoor {
         let Some(pool) = &self.pool else {
             return;
         };
-        if let Err(e) = self.let_in.reload(pool).await {
-            eprintln!(
-                "peer door: the calling spaces let in could not be read again ({e}); the \
-                 next access refresh tries again"
-            );
+        match self.let_in.reload(pool).await {
+            Ok(_) => self.let_in_read.worked(),
+            Err(e) => {
+                let e = ordo_exec::store_fault(e);
+                self.let_in_read
+                    .failed(e.class().may_retry(), self.grace_now());
+                eprintln!(
+                    "peer door: the calling spaces let in could not be read again ({}): {e}; \
+                     {}",
+                    e.class(),
+                    self.let_in_read.meanwhile(self.grace_now(), self.grace)
+                );
+            }
         }
         match self.grant_keys.reload(pool, (self.now)()).await {
             Ok(_) => self.keys_read.worked(),
@@ -338,11 +351,21 @@ impl PeerDoor {
     }
 
     /// The grantees a tenant let in that may call `op` in `space`, each
-    /// with its calling space: what `std.space.callersOf` adds.
-    pub fn let_in_callers(&self, space: &str, op: &str) -> Vec<(String, String)> {
+    /// with its calling space: what `std.space.callersOf` adds. An API key's
+    /// narrowing counts too; `reads` says whether the op only reads there.
+    pub fn let_in_callers(&self, space: &str, op: &str, reads: bool) -> Vec<(String, String)> {
+        let narrowed_away = |name: &str| {
+            self.grant_keys
+                .live_named(name, (self.now)())
+                .is_some_and(|k| {
+                    let narrowing = &k.row().narrowing;
+                    !narrowing.reaches(space) || (narrowing.read_only && !reads)
+                })
+        };
         self.let_in
             .of(space)
             .into_iter()
+            .filter(|(grantee, _)| !narrowed_away(grantee))
             .filter(|(grantee, _)| {
                 self.grants_of(grantee, false)
                     .iter()
@@ -504,6 +527,7 @@ impl PeerDoor {
         key: &HeldKey,
         space: &str,
         op: &str,
+        home: Option<&str>,
         reads: impl FnOnce() -> bool,
     ) -> Option<PeerDecision> {
         let row = key.row();
@@ -529,9 +553,10 @@ impl PeerDoor {
                 )),
             })
         };
-        if let Some(tenant) = row.narrowing.tenant.as_ref().filter(|t| *t != space) {
+        if !row.narrowing.reaches(space) {
             return refuse(format!(
-                "the key reaches space `{tenant}` only, and this call named `{space}`"
+                "the key reaches space `{}` only, and this call named `{space}`",
+                row.narrowing.tenant.as_deref().unwrap_or_default()
             ));
         }
         let held = self.grants.read().expect("peer grants").1.clone();
@@ -550,6 +575,14 @@ impl PeerDoor {
                 row.grant,
                 row.narrowing.ops.as_deref().unwrap_or_default().join(", ")
             ));
+        }
+        // Whether an op reads is the named space's version's to say, so a space
+        // that has not let the key in is refused before it is asked: the
+        // answer would tell a tenant on another version from no such space.
+        let from = grant_keys::CALLING_SPACE;
+        if home != Some(space) && !self.let_in.admits(space, &row.name, from) {
+            let subject = subject_from(&key_claims(row), from);
+            return Some(not_let_in(&row.name, op, from, subject));
         }
         if row.narrowing.read_only && !reads() {
             return refuse("the key is read only, and this op writes".into());
@@ -977,7 +1010,7 @@ impl PeerDoor {
             };
             let admission = self.by_key(&key, now);
             if matches!(admission, Admission::Caller { .. }) {
-                if let Some(refused) = self.outside_its_narrowing(&key, space, op, reads) {
+                if let Some(refused) = self.outside_its_narrowing(&key, space, op, home, reads) {
                     return refused;
                 }
             }

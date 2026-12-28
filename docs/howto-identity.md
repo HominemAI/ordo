@@ -889,6 +889,41 @@ admin sets a new one, and the old one stops at once:
 `POST /deployments/nightly-report/end` with a token of the home. It gets
 no new token. One it already holds works until it expires.
 
+### Let an API key in to a tenant
+
+A deployment owner can also give an external service an API key, made under
+a `grant <name> as itself` block with `std.deployment.issueKey`. It needs no
+identity service. It reaches a tenant only once an owner of that tenant lets
+it in.
+
+**Let it in**, signed in as an owner of the tenant, in the tenant's space:
+
+```
+curl -s https://notes.example.com/op/std.space.setGrantee \
+  -H "Authorization: Bearer $OWNER_TOKEN" -H 'X-Ordo-Space: <tenant>' \
+  -H 'Content-Type: application/json' \
+  -d '{"grantee": "key-billing", "from": "key", "on": true}'
+```
+
+- `grantee` is the key's name. The deployment owner tells you it. Never ask
+  for the key itself.
+- `from` is always the word `key`.
+
+**What it can then do** in your tenant: the ops its grant names, less what the
+key was narrowed to. An op that asks a reauth is refused to it unless the
+deployment owner set `ORDO_GRANT_KEYS_PASS_REAUTH=on`.
+
+**See who is in**: `GET /op/std.space.grantees`, or the console's Grantees
+screen. A manager can read the list too.
+
+**Take it out**: the same call with `"on": false`, or Turn off on the Grantees
+screen. It is refused at its next call on the server that took the change, and
+on the others at their next access refresh.
+
+The row is for the name. If the deployment owner ends the key and issues
+another with the same name, the new one is in as well. Take the row out if you
+do not want that.
+
 ## What it does not do
 
 - Roles beyond `admin`, and `member` for open sign-up, which holds no

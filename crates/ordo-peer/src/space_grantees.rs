@@ -23,6 +23,9 @@
 //!   replica holds the rows that are on, read again with the memberships
 //!   whenever `ordo.members` is announced and on the access refresh tick.
 //!   The replica that wrote a row holds it at once.
+//! - **An API key is let in the same way** (`design-public-path.md` §7, K3).
+//!   Its row's grantee is the key's name and its `from` is
+//!   [`CALLING_SPACE`], the same for every key.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
@@ -30,6 +33,8 @@ use std::sync::{Arc, RwLock};
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::{json, Value};
+
+use crate::grant_keys::{is_key_name, CALLING_SPACE};
 
 /// Let a calling space in, or turn it off: `($grantee, $from, $on)`.
 pub const SET_GRANTEE: &str = "std.space.setGrantee";
@@ -98,8 +103,18 @@ pub enum Outcome {
 /// deployment, shared by the door and the op that writes the list.
 #[derive(Debug, Default)]
 pub struct LetIn {
+    held: RwLock<Held>,
+    /// One read at a time, from the query to the install, so an older read
+    /// never replaces a newer one.
+    reading: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
     /// (space, grantee, calling space), each on.
-    on: RwLock<BTreeSet<(String, String, String)>>,
+    on: BTreeSet<(String, String, String)>,
+    /// How many rows were written on this replica.
+    written: u64,
 }
 
 impl LetIn {
@@ -109,7 +124,7 @@ impl LetIn {
 
     /// Has `space` let `grantee`'s calling space `from` in, and is it on?
     pub fn admits(&self, space: &str, grantee: &str, from: &str) -> bool {
-        self.on.read().expect("let-in set").contains(&(
+        self.held.read().expect("let-in set").on.contains(&(
             space.to_string(),
             grantee.to_string(),
             from.to_string(),
@@ -118,9 +133,10 @@ impl LetIn {
 
     /// `space`'s rows that are on: (grantee, calling space).
     pub fn of(&self, space: &str) -> Vec<(String, String)> {
-        self.on
+        self.held
             .read()
             .expect("let-in set")
+            .on
             .iter()
             .filter(|(s, _, _)| s == space)
             .map(|(_, g, f)| (g.clone(), f.clone()))
@@ -130,11 +146,12 @@ impl LetIn {
     /// Hold one row as written on this replica.
     fn put(&self, space: &str, grantee: &str, from: &str, on: bool) {
         let key = (space.to_string(), grantee.to_string(), from.to_string());
-        let mut held = self.on.write().expect("let-in set");
+        let mut held = self.held.write().expect("let-in set");
+        held.written += 1;
         if on {
-            held.insert(key);
+            held.on.insert(key);
         } else {
-            held.remove(&key);
+            held.on.remove(&key);
         }
     }
 
@@ -142,24 +159,42 @@ impl LetIn {
     /// never made the table holds none. A failed read keeps what is held,
     /// as a failed read of the memberships keeps them, and says so.
     pub async fn reload(&self, pool: &Pool) -> Result<usize, PoolError> {
-        let rows = match pool
-            .rows(r#"SELECT "space", "grantee", "from" FROM "$spacegrantees" WHERE "on""#)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(e) if e.is_missing_table() => Vec::new(),
-            Err(e) => return Err(e),
-        };
-        let fresh: BTreeSet<(String, String, String)> = rows
-            .into_iter()
-            .filter_map(|r| {
-                let col = |i: usize| r.get(i).cloned().flatten();
-                Some((col(0)?, col(1)?, col(2)?))
-            })
-            .collect();
-        let n = fresh.len();
-        *self.on.write().expect("let-in set") = fresh;
-        Ok(n)
+        self.reload_from(|| {
+            pool.rows(r#"SELECT "space", "grantee", "from" FROM "$spacegrantees" WHERE "on""#)
+        })
+        .await
+    }
+
+    /// [`LetIn::reload`], with the rows from `read`. Rows read before one was
+    /// written here are older than that write, so they are read again and
+    /// never installed: a row turned off does not come back
+    /// (`crate::grant_keys::HeldKeys` keeps the keys the same way).
+    async fn reload_from<F>(&self, read: impl Fn() -> F) -> Result<usize, PoolError>
+    where
+        F: std::future::Future<Output = Result<Vec<Vec<Option<String>>>, PoolError>>,
+    {
+        let _one = self.reading.lock().await;
+        loop {
+            let written = self.held.read().expect("let-in set").written;
+            let rows = match read().await {
+                Ok(rows) => rows,
+                Err(e) if e.is_missing_table() => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            let on: BTreeSet<(String, String, String)> = rows
+                .into_iter()
+                .filter_map(|r| {
+                    let col = |i: usize| r.get(i).cloned().flatten();
+                    Some((col(0)?, col(1)?, col(2)?))
+                })
+                .collect();
+            let n = on.len();
+            let mut held = self.held.write().expect("let-in set");
+            if held.written == written {
+                held.on = on;
+                return Ok(n);
+            }
+        }
     }
 }
 
@@ -252,7 +287,14 @@ impl SpaceGrantees {
             .into_iter()
             .find(|r| &r.grantee == grantee && &r.from == from);
         match &was {
-            Some(w) if w.on == on => return Ok((w.clone(), Outcome::Unchanged)),
+            Some(w) if w.on == on => {
+                // Another replica may have written it, and this one not read
+                // it yet.
+                if let Some(let_in) = &self.let_in {
+                    let_in.put(space, grantee, from, on);
+                }
+                return Ok((w.clone(), Outcome::Unchanged));
+            }
             None if !on => return Ok((row, Outcome::Unchanged)),
             _ => {}
         }
@@ -386,6 +428,15 @@ fn params(bound: &BoundParams, via: Option<Via<'_>>) -> Result<Params, ExecError
             ordo_identity::principal::MAX_SPACE_LEN
         )));
     }
+    // Such a row would admit nothing. One written before this check can still
+    // be turned off.
+    if on && is_key_name(&grantee) && from != CALLING_SPACE {
+        return Err(refuse(format!(
+            "`$grantee` `{grantee}` is an API key's name, and an API key calls from no space \
+             of its own, so `$from` `{from}` would let nothing in. Fix: set `$from` to \
+             `{CALLING_SPACE}`"
+        )));
+    }
     if let Some(v) = via {
         if grantee != v.grantee {
             return Err(refuse(format!(
@@ -460,6 +511,42 @@ mod tests {
         assert!(refused(&bound("Not A Handle", "spc_x"), None).contains("`$grantee`"));
         assert!(refused(&bound("viewer", "spc x;"), None).contains("`$from`"));
         assert!(refused(&bound("viewer", ""), None).contains("`$from`"));
+    }
+
+    #[test]
+    fn an_api_key_is_let_in_from_its_one_calling_space() {
+        assert!(params(&bound("key-billing", CALLING_SPACE), None).is_ok());
+        let why = refused(&bound("key-billing", "spc_x"), None);
+        assert!(why.contains("set `$from` to `key`"), "{why}");
+        // A row of the wrong shape can still be turned off.
+        let mut off = bound("key-billing", "spc_x");
+        off.0.insert("on".into(), json!(false));
+        assert!(params(&off, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rows_read_before_one_was_turned_off_here_are_read_again() {
+        let let_in = LetIn::new();
+        let_in.put("spc_a", "key-a", CALLING_SPACE, true);
+        let reads = std::cell::Cell::new(0);
+        let n = let_in
+            .reload_from(|| {
+                reads.set(reads.get() + 1);
+                // Turned off here while the first read was on its way.
+                let rows = if reads.get() == 1 {
+                    let_in.put("spc_a", "key-a", CALLING_SPACE, false);
+                    vec![["spc_a", "key-a", CALLING_SPACE]
+                        .map(|c| Some(c.to_string()))
+                        .to_vec()]
+                } else {
+                    Vec::new()
+                };
+                async move { Ok(rows) }
+            })
+            .await
+            .expect("read");
+        assert_eq!((n, reads.get()), (0, 2), "the older rows are read again");
+        assert!(!let_in.admits("spc_a", "key-a", CALLING_SPACE));
     }
 
     #[test]

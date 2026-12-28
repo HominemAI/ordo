@@ -19,10 +19,15 @@
 //! - a key opens no download, no file and no function its grant does not
 //!   name, and its open live read ends when it is revoked;
 //! - an op, or a grant, a new version leaves out is refused;
-//! - no call with a key reads the database to decide.
+//! - no call with a key reads the database to decide;
+//! - a tenant's owner lets a key in with `std.space.setGrantee` and takes it
+//!   out with the same op (increment K3). In the tenant the key keeps its
+//!   narrowing, its end and the reauth rule, whichever version the tenant is
+//!   on, and a tenant that did not let it in answers as no such space.
 //!
 //! A regression looks like a key past its grant, a revoked key still
-//! answered after a refresh, or a guess told apart from a bad token.
+//! answered after a refresh, a guess told apart from a bad token, or a key
+//! in a tenant that turned it off.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
@@ -46,6 +51,7 @@ use ordo_host::grantee_grants as cg;
 use ordo_host::peer_door::PeerDecision;
 use ordo_host::peer_ops::{PeerOps, GRANT, RECORD_USE};
 use ordo_host::presence::PresencePolicy;
+use ordo_host::space_grantees::SET_GRANTEE;
 use serde_json::{json, Value};
 use tower::util::ServiceExt;
 
@@ -491,6 +497,261 @@ async fn a_grant_tied_to_a_name_only_a_key_may_have_is_found_at_boot() {
         why.contains("ORDO_GRANTEE_BILLING_CLIENT=key-report") && why.contains("another handle"),
         "{why}"
     );
+}
+
+/// A call into a tenant that has not let the key in.
+async fn not_let_in(h: &Harness, key: &str, space: &str, op: &str) -> Value {
+    let (s, v) = call(h, key, space, op).await;
+    assert_eq!(
+        (s, &v["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("tenant_not_let_in")),
+        "{v}"
+    );
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_owner_lets_a_key_in_and_takes_it_out_again() {
+    let h = harness("ordo_pk_let_in").await;
+    let (_, k) = key(&h, json!({ "grant": "billing", "name": "key-a" })).await;
+    let (_, b) = key(&h, json!({ "grant": "billing", "name": "key-b" })).await;
+    // Another replica, which reads what is written here at its refresh.
+    let other = peer_door(&h.pool, &h.clock, &h.vars);
+    other.reload_held().await;
+    let other_admits = || {
+        matches!(
+            other.decide(&k, &h.tenant, LIST, Some(HOME)),
+            PeerDecision::LetIn { .. }
+        )
+    };
+    not_let_in(&h, &k, &h.tenant, LIST).await;
+
+    // The owner's alone, and from the one calling space every key has.
+    let row = |from: &str| json!({ "grantee": "key-a", "from": from, "on": true });
+    let (s, v) = write(&h, &h.tenant, TENANT_MANAGER, true, SET_GRANTEE, row("key")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v) = write(&h, &h.tenant, TENANT_OWNER, true, SET_GRANTEE, row("spc_x")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("set `$from` to `key`"), "{v}");
+    not_let_in(&h, &k, &h.tenant, LIST).await;
+
+    lets_in(&h, "key-a", true).await;
+    for op in [ADD, LIST] {
+        let (s, v) = call(&h, &k, &h.tenant, op).await;
+        assert_eq!(s, StatusCode::OK, "{op}: {v}");
+    }
+    let record = records(&h);
+    assert!(
+        record.contains("grantee-let-in") && record.contains("peer-key"),
+        "{record}"
+    );
+    // Its grant still bounds it, and no other key came with it.
+    denied(&h, &k, &h.tenant, GET).await;
+    not_let_in(&h, &b, &h.tenant, LIST).await;
+    assert!(!other_admits(), "not read there yet");
+    other.reload_held().await;
+    assert!(other_admits());
+
+    lets_in(&h, "key-a", false).await;
+    not_let_in(&h, &k, &h.tenant, LIST).await;
+    other.reload_held().await;
+    assert!(!other_admits(), "refused there from the refresh on");
+    // The deployment's own space is not the tenant's to close.
+    let (s, v) = call(&h, &k, HOME, LIST).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // The list that cannot be read again may have lost the key: it is
+    // admitted nowhere until it is read.
+    lets_in(&h, "key-a", true).await;
+    let rename = |from: &str, to: &str| {
+        format!(r#"ALTER TABLE "$spacegrantees" RENAME COLUMN "{from}" TO "{to}""#)
+    };
+    h.pool.rows(&rename("on", "gone")).await.expect("renamed");
+    h.peer.reload_held().await;
+    assert!(matches!(
+        h.access.token_gate(&k, LIST).await,
+        TokenGate::Busy
+    ));
+    h.pool.rows(&rename("gone", "on")).await.expect("renamed");
+    h.peer.reload_held().await;
+    let (s, v) = call(&h, &k, &h.tenant, LIST).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_turned_off_on_another_replica_stops_when_it_is_turned_off_here_again() {
+    let h = harness("ordo_pk_off_twice").await;
+    let (_, k) = key(&h, json!({ "grant": "billing", "name": "key-a" })).await;
+    lets_in(&h, "key-a", true).await;
+    // As another replica writes it, before this one has read it.
+    h.pool
+        .rows(r#"UPDATE "$spacegrantees" SET "on" = false"#)
+        .await
+        .expect("turned off");
+    lets_in(&h, "key-a", false).await;
+    not_let_in(&h, &k, &h.tenant, LIST).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_narrowed_to_a_tenant_is_admitted_there_alone_once_let_in() {
+    let h = harness("ordo_pk_narrow_in").await;
+    let (_, k) = key(
+        &h,
+        json!({ "grant": "billing", "name": "key-a", "tenant": h.tenant }),
+    )
+    .await;
+    // The narrowing opens nothing: the tenant still decides.
+    not_let_in(&h, &k, &h.tenant, LIST).await;
+    lets_in(&h, "key-a", true).await;
+    let (s, v) = call(&h, &k, &h.tenant, ADD).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for space in [HOME, "spc_other"] {
+        let why = denied(&h, &k, space, LIST).await;
+        assert!(why.contains(&format!("space `{}` only", h.tenant)), "{why}");
+    }
+
+    // A key narrowed to another space gains nothing from the tenant's row,
+    // and `callersOf` does not name it.
+    let (_, home) = key(
+        &h,
+        json!({ "grant": "billing", "name": "key-home", "tenant": HOME }),
+    )
+    .await;
+    lets_in(&h, "key-home", true).await;
+    let why = denied(&h, &home, &h.tenant, LIST).await;
+    assert!(why.contains("space `home` only"), "{why}");
+    let callers = callers_of(&h, LIST).await;
+    assert!(callers.contains("grantee:key-a"), "{callers}");
+    assert!(!callers.contains("grantee:key-home"), "{callers}");
+}
+
+/// `std.space.callersOf` for `op`, as the tenant's owner reads it.
+async fn callers_of(h: &Harness, op: &str) -> String {
+    let uri = format!("/op/{}?op={op}", ordo_host::platform_ops::CALLERS_OF);
+    let (s, v) = send(
+        h,
+        Request::get(uri)
+            .header("x-ordo-space", &h.tenant)
+            .header(
+                "authorization",
+                format!("Bearer {}", token(TENANT_OWNER, false)),
+            )
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["rows"].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_key_stays_read_only_in_a_tenant_on_another_version() {
+    // `recent` reads in 1.0.0, which serves, and writes in 0.9.0.
+    const MIXED: &str = "grant mixed as itself {\n  std.journal.list\n  addEntry\n  recent\n}\n";
+    let h = harness_serving(
+        "ordo_pk_versions",
+        PresencePolicy::standard(),
+        SETTINGS,
+        &[],
+        &format!("op recent unbounded =\n  journal[title]\n\n{MIXED}"),
+        Some(&format!(
+            "op recent($title: text) =\n  set journal {{ title: $title }}\n\n{MIXED}"
+        )),
+    )
+    .await;
+    let (_, k) = key(
+        &h,
+        json!({ "grant": "mixed", "name": "key-a", "readOnly": true }),
+    )
+    .await;
+    h.pins
+        .lock()
+        .unwrap()
+        .insert(h.tenant.clone(), "0.9.0".into());
+
+    // Before it is let in, the tenant's version shows in no answer.
+    for op in ["recent", ADD, LIST] {
+        let here = not_let_in(&h, &k, &h.tenant, op).await;
+        let nowhere = not_let_in(&h, &k, "spc_nowhere", op).await;
+        assert_eq!(here["error"]["message"], nowhere["error"]["message"]);
+    }
+
+    lets_in(&h, "key-a", true).await;
+    let (s, v) = call(&h, &k, &h.tenant, LIST).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for op in ["recent", ADD] {
+        let why = denied(&h, &k, &h.tenant, op).await;
+        assert!(why.contains("the key is read only"), "{op}: {why}");
+    }
+    let callers = callers_of(&h, ADD).await;
+    assert!(!callers.contains("grantee:key-a"), "{callers}");
+
+    // Where the serving version answers, `recent` reads.
+    let (s, v) = call(&h, &k, HOME, "recent").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    h.pins.lock().unwrap().clear();
+    let (s, v) = call(&h, &k, &h.tenant, "recent").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    denied(&h, &k, &h.tenant, ADD).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_and_an_expired_key_are_refused_in_a_tenant_that_let_them_in() {
+    let h = harness("ordo_pk_ended_in").await;
+    let (row, k) = key(&h, json!({ "grant": "billing", "name": "key-a" })).await;
+    let (_, week) = key(
+        &h,
+        json!({ "grant": "billing", "name": "key-week", "expires": "7d" }),
+    )
+    .await;
+    for name in ["key-a", "key-week"] {
+        lets_in(&h, name, true).await;
+    }
+    for k in [&k, &week] {
+        let (s, v) = call(&h, k, &h.tenant, LIST).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    let (s, v) = write(&h, HOME, OWNER, true, REVOKE, json!({ "key": row["id"] })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let why = denied(&h, &k, &h.tenant, LIST).await;
+    assert!(why.contains("API key `key-a`: it is revoked"), "{why}");
+    h.clock.store(NOW + 7 * DAY, Ordering::SeqCst);
+    let why = denied(&h, &week, &h.tenant, LIST).await;
+    assert!(why.contains("API key `key-week`: it is expired"), "{why}");
+
+    // Without the real secret, a tenant that let the key in and one that does
+    // not exist answer as they do to any stranger.
+    let id = row["id"].as_str().unwrap();
+    let guess = format!("ordo-key-v1:{id}:{}", "0".repeat(64));
+    let stranger = denied(&h, "not-a-token", &h.tenant, LIST).await;
+    for space in [h.tenant.as_str(), "spc_nowhere"] {
+        assert_eq!(denied(&h, &guess, space, LIST).await, stranger, "{space}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_a_tenant_an_op_that_asks_for_a_reauth_is_refused_to_a_key_until_the_setting() {
+    let h = harness_asking(
+        "ordo_pk_reauth_in",
+        PresencePolicy::standard(),
+        SETTINGS,
+        &[ADD],
+    )
+    .await;
+    let (_, k) = key(&h, json!({ "grant": "billing", "name": "key-a" })).await;
+    lets_in(&h, "key-a", true).await;
+    let why = denied(&h, &k, &h.tenant, ADD).await;
+    assert!(
+        why.contains("op `addEntry`") && why.contains(&format!("{PASS_REAUTH_ENV}=on")),
+        "{why}"
+    );
+    let (s, v) = call(&h, &k, &h.tenant, LIST).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    h.vars.lock().unwrap().insert(PASS_REAUTH_ENV, "on".into());
+    let (s, v) = call(&h, &k, &h.tenant, ADD).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 struct NoMarkedOps;

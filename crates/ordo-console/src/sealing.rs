@@ -18,9 +18,6 @@ use crate::config::KEY_FILE_ENV;
 use crate::error::ConsoleError;
 
 const ENTITY: &str = "console_secret";
-/// The console key's private half (G14), sealed apart from managed
-/// secrets so neither can be opened as the other.
-const CREDENTIAL_ENTITY: &str = "console_credential";
 
 /// The console's sealing key.
 #[derive(Clone, Debug)]
@@ -71,34 +68,6 @@ impl ConsoleKey {
                 )
             })
     }
-
-    /// Seal the console key's private half for one deployment, bound to
-    /// its key id.
-    pub fn seal_credential(&self, dep: &str, key_id: &str, plain: &[u8]) -> String {
-        self.0
-            .seal(CREDENTIAL_ENTITY, &Self::anchor(dep, key_id), plain)
-    }
-
-    /// Open it.
-    pub fn open_credential(
-        &self,
-        dep: &str,
-        key_id: &str,
-        sealed_hex: &str,
-    ) -> Result<Vec<u8>, ConsoleError> {
-        self.0
-            .open(CREDENTIAL_ENTITY, &Self::anchor(dep, key_id), sealed_hex)
-            .map_err(|_| {
-                ConsoleError::setting(
-                    KEY_FILE_ENV,
-                    "does not open the console key this console signs in to the deployment with",
-                    format!(
-                        "Point {KEY_FILE_ENV} at the key this console database was sealed with, \
-                         or link the console to the deployment again"
-                    ),
-                )
-            })
-    }
 }
 
 #[cfg(test)]
@@ -121,11 +90,6 @@ mod tests {
         assert!(
             k2.open("main", "OTHER", &sealed).is_err(),
             "bound to its name"
-        );
-        assert!(
-            k2.open_credential("main", "ORDO_PG_PASSWORD", &sealed)
-                .is_err(),
-            "a managed secret does not open as the console key"
         );
         #[cfg(unix)]
         {

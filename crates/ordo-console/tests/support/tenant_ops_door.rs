@@ -46,9 +46,9 @@ impl Door {
     /// service's word: no app role here names the person.
     fn engine(&self) -> AccessEngine {
         let mut engine = AccessEngine::new();
-        self.tenants.grant(&mut engine, None);
-        People::grant(&mut engine, None);
-        Shares::grant(&mut engine, None);
+        self.tenants.grant(&mut engine);
+        People::grant(&mut engine);
+        Shares::grant(&mut engine);
         Usage::grant(&mut engine);
         engine
     }

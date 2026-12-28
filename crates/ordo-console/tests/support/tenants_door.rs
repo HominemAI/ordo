@@ -13,7 +13,7 @@
 
 use std::sync::Mutex;
 
-use ordo_identity::{AccessEngine, AccessProfile, PrincipalId, Role, SpaceId};
+use ordo_identity::{AccessEngine, AccessProfile, Role, SpaceId};
 use serde_json::{json, Value};
 
 pub const LIST: &str = "std.deployment.tenants";
@@ -137,8 +137,8 @@ impl Tenants {
     }
 
     /// The door's rules for these ops: the owner's in the home space
-    /// ([`Tenants::home_profile`]), and in each tenant the owner holds the
-    /// owner role in ([`Tenants::grant`]). Every write asks for a touch, as
+    /// ([`Tenants::home_profile`]), and the tenant ops in each of the
+    /// owner's own tenants ([`Tenants::grant`]). Every write asks for a touch, as
     /// the deployment's default does.
     pub fn home_profile(profile: AccessProfile) -> AccessProfile {
         HOME_OPS
@@ -147,7 +147,7 @@ impl Tenants {
     }
 
     /// Step-up on every write, and each tenant the owner owns.
-    pub fn grant(&self, engine: &mut AccessEngine, owner: Option<&PrincipalId>) {
+    pub fn grant(&self, engine: &mut AccessEngine) {
         for op in HOME_OPS.iter().chain(TENANT_OPS.iter()) {
             if !READS.contains(op) {
                 engine.require_step_up(op);
@@ -168,9 +168,6 @@ impl Tenants {
                 p = p.allow(Role::Owner, op);
             }
             engine.set_profile(&s, p);
-            if let Some(o) = owner {
-                engine.set_membership(&s, o, Role::Owner);
-            }
         }
     }
 

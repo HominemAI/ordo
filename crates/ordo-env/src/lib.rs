@@ -25,6 +25,17 @@ use std::path::Path;
 
 pub use number::{BadSetting, Number, Unit, Unset};
 
+/// Why a console, or an image, with no identity service does not start.
+/// Said with [`HOW_TO_TURN_ON_IDENTITY`].
+pub const NO_IDENTITY_SERVICE: &str = "no identity service is configured, and the people who \
+     manage this deployment sign in there and nowhere else";
+/// How a deployment owner turns the identity service on: the one image's
+/// settings, then a program run outside it. Said by everything that refuses
+/// for want of the service.
+pub const HOW_TO_TURN_ON_IDENTITY: &str = "set ORDO_IDENTITY_DATABASE_URL (or \
+     ORDO_IDENTITY_DATABASE_URL_FILE), or set ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true, and \
+     restart. A host run outside the image names a running service in ORDO_IDENTITY_URL";
+
 /// The deployment settings that hold a secret: the one list (console step
 /// 2b, review of step 3a). The console seals each in its database and hands
 /// it to the child as `<NAME>_FILE`; `ordo-host` reads each through

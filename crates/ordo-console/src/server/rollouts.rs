@@ -10,7 +10,7 @@
 //! | Route | Door op | Needs |
 //! |---|---|---|
 //! | `GET rollouts` | `std.deployment.rollout.status` | signed in |
-//! | `POST rollouts/start` | `std.deployment.rollout.start` | the console's touch; no touch at the deployment |
+//! | `POST rollouts/start` | `std.deployment.rollout.start` | a touch, checked by the console alone |
 //! | `POST rollouts/resume` | `std.deployment.rollout.resume` | the same |
 //! | `POST rollouts/skip` | `std.deployment.rollout.skip` | the same |
 //! | `POST rollouts/retry` | `std.deployment.rollout.retry` | the same |
@@ -18,14 +18,12 @@
 //! | `POST rollouts/finish` | `std.deployment.rollout.finish` | the same |
 //! | `POST rollouts/hold` | `std.deployment.rollout.hold` | the same |
 //! | `GET rollouts/check?version=` | `std.deployment.rollbackCheck` | signed in |
-//! | `POST moves/close-soak` | `std.deployment.closeSoak` | both touches |
-//! | `POST moves/revert-soak` | `std.deployment.revertSoak` | both touches |
+//! | `POST moves/close-soak` | `std.deployment.closeSoak` | a touch, checked by the console and the door |
+//! | `POST moves/revert-soak` | `std.deployment.revertSoak` | a touch, checked by the console and the door |
 //!
 //! A rollout's controls are moves, and a move asks no touch at the
 //! deployment (owner, 2026-11-05): they are sent with the plain call, as
-//! the door's `NO_PRESENCE` list has them. Until 2026-12-05 they went
-//! through `op_present`, which refused a console key session that held no
-//! deployment touch. The moves themselves are read from
+//! the door's `NO_PRESENCE` list has them. The moves themselves are read from
 //! `std.deployment.tenants` (`move`), on the Tenants route.
 //!
 //! The console checks only the shape of a body. What a rollout, a hold or

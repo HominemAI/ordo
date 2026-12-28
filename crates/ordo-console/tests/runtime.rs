@@ -17,8 +17,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use ordo_console::config::{DOOR_SPACE_ENV, DOOR_URL_ENV, MODE_ENV, SUPERVISOR_SOCKET_ENV};
 use ordo_console::identity::URL_ENV;
 use ordo_console::runtime::spec::{SecretRef, Spec};
@@ -26,10 +25,9 @@ use ordo_console::runtime::{Synced, CARRY_OVER_ACTION};
 use ordo_console::sealing::ConsoleKey;
 use ordo_console::store::Store;
 use ordo_console::DatabaseSettings;
-use serde_json::{json, Value};
+use serde_json::json;
 use support::fake_supervisor::{value_of, FakeSupervisor};
 use support::identity::{self, console, key, url_for, Answer, Issuer, START};
-use tower::ServiceExt;
 
 /// A console on the identity service, a person signed in there with a
 /// fresh touch.
@@ -364,50 +362,23 @@ async fn the_upgrade_carries_the_consoles_live_revision_over() {
     let _ = std::fs::remove_dir_all(&p.dir);
 }
 
-async fn page_of(h: &H) -> String {
-    let res = h
-        .router
-        .clone()
-        .oneshot(Request::get("/d/main/").body(Body::empty()).unwrap())
-        .await
-        .expect("answer");
-    assert_eq!(res.status(), StatusCode::OK);
-    let b = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    String::from_utf8(b.to_vec()).expect("utf-8")
-}
-
-async fn status_of(h: &H) -> Value {
-    h.sign_out();
-    h.get("status").await.body
-}
-
-/// Step 8: under the supervisor with the identity service, the old
-/// sign-in pieces are gone (no setup code, its routes answer that they
-/// moved, naming the setting) and there is no banner.
+/// The console boots while the identity service does not answer, and says
+/// where to sign in; tokens are refused until it is up.
 #[tokio::test(flavor = "multi_thread")]
-async fn with_the_identity_service_the_old_sign_in_is_gone_and_there_is_no_banner() {
-    let p = place("banner_new").await;
-    let sup = FakeSupervisor::start("banner-new", &[("ORDO_PG_HOST", "db")], None).await;
+async fn the_console_boots_while_the_identity_service_does_not_answer() {
+    let p = place("no_service_yet").await;
+    let sup = FakeSupervisor::start("no-service-yet", &[("ORDO_PG_HOST", "db")], None).await;
     let signer = key(1);
     let issuer = Issuer::start(&[&signer]).await;
     let mut v = vars(&p, &sup, &issuer);
-    // Nothing answers here; the console boots anyway and refuses tokens
-    // until the service is up.
     v.insert(URL_ENV.to_string(), "http://127.0.0.1:9".to_string());
     let h = H::new(console(&v).await, Arc::new(()), signer);
-    assert_eq!(page_of(&h).await, "<div id=\"root\"></div>");
-    let s = status_of(&h).await;
-    assert!(s.get("notice").is_none(), "{s}");
-    assert!(s.get("identity").is_some(), "{s}");
-    assert!(!h.console.setup_code_path().exists());
-    let Answer {
-        status: st,
-        body: b,
-    } = h.post("signin/begin", json!({})).await;
-    assert_eq!(st, StatusCode::GONE, "{b}");
-    assert_eq!(b["error"], "moved_to_identity_service", "{b}");
-    assert_eq!(b["setting"], "ORDO_IDENTITY_URL", "{b}");
+    let refused = h.get("session").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    assert_eq!(refused.body["error"], "token_refused", "{}", refused.body);
+    assert_eq!(refused.body["setting"], URL_ENV, "{}", refused.body);
+    h.sign_out();
+    let s = h.get("status").await.body;
+    assert_eq!(s["identity"]["origin"], identity::ISS, "{s}");
     let _ = std::fs::remove_dir_all(&p.dir);
 }

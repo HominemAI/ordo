@@ -12,13 +12,13 @@
 //!
 //! A change is not made here. The page sends it to `runtime/apply`, which
 //! files a new revision and restarts the deployment with it, behind the
-//! console owner's touch, with the automatic rollback (`crate::runtime`).
+//! person's touch, with the automatic rollback (`crate::runtime`).
 //! `sealed` says a change to it goes under `secrets`, sealed by the console.
 //! In door-only mode there is no revision and no apply: the answer says
 //! `editable: false`, and the screens are read-only.
 //!
-//! Either half may be missing: a deployment that is down or not linked
-//! still shows the console's revision, and a door-only console still shows
+//! Either half may be missing: a deployment that is down still
+//! shows the console's revision, and a door-only console still shows
 //! what the door says. Drift needs both.
 
 use std::collections::BTreeMap;

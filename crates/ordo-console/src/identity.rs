@@ -6,7 +6,7 @@
 //! sends it to the console as a bearer; the console verifies it here, with
 //! the service's published keys, as the door does
 //! (`ordo-signin/src/identity_keys.rs`). The console holds no people of its
-//! own in this mode.
+//! own.
 //!
 //! # What it does
 //!
@@ -31,8 +31,8 @@
 //! `ORDO_IDENTITY_URL` (where the console reaches the service),
 //! `ORDO_IDENTITY_ORIGIN` (its public origin: the `iss` every token carries
 //! and where the page sends the browser to sign in),
-//! `ORDO_IDENTITY_PLAIN_HTTP` and `ORDO_IDENTITY_DEPLOYMENT`. Unset
-//! `ORDO_IDENTITY_URL` keeps the console's own sign-in, as before step 6.
+//! `ORDO_IDENTITY_PLAIN_HTTP` and `ORDO_IDENTITY_DEPLOYMENT`. A console with
+//! no `ORDO_IDENTITY_URL` refuses to start.
 //!
 //! - Relays a deployment admin's management calls ([`IdentityClient::call`]):
 //!   people, invites, machine keys and the audit log, with the person's
@@ -62,9 +62,9 @@ use ordo_identity::jose::{self, Alg, JoseError, Jwks};
 use ordo_identity::origin::Origin;
 use serde_json::Value;
 
-use crate::codes::Clock;
 use crate::config::{bounded, Bounds};
 use crate::error::ConsoleError;
+use ordo_identity::clock::Clock;
 
 /// Where the console reaches the identity service.
 pub const URL_ENV: &str = "ORDO_IDENTITY_URL";
@@ -227,8 +227,7 @@ pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, ConsoleError> 
             format!("is `{text}`, which {}", e.why()),
             format!(
                 "Set {URL_ENV} to where the console reaches the identity service, such \
-                 as http://127.0.0.1:8082 in the one image, or unset it to keep the \
-                 console's own sign-in"
+                 as http://127.0.0.1:8082 in the one image"
             ),
         )
     })?;
@@ -268,19 +267,23 @@ pub struct IdentitySettings {
 
 impl IdentitySettings {
     /// From the environment, through `get`. `handle` is the console's own
-    /// deployment handle. `Ok(None)` when `ORDO_IDENTITY_URL` is unset: the
-    /// console keeps its own sign-in.
+    /// deployment handle. Refused when `ORDO_IDENTITY_URL` is unset: people
+    /// sign in at the identity service and nowhere else.
     pub fn from_vars(
         get: &dyn Fn(&str) -> Option<String>,
         handle: &str,
-    ) -> Result<Option<IdentitySettings>, ConsoleError> {
+    ) -> Result<IdentitySettings, ConsoleError> {
         let set = |k: &str| {
             get(k)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
         let Some(url_text) = set(URL_ENV) else {
-            return Ok(None);
+            return Err(ConsoleError::setting(
+                URL_ENV,
+                format!("is not set: {}", ordo_env::NO_IDENTITY_SERVICE),
+                format!("To turn it on, {}", ordo_env::HOW_TO_TURN_ON_IDENTITY),
+            ));
         };
         // The one on/off reader (AGENTS.md rule 9).
         let plain_ok =
@@ -348,14 +351,14 @@ impl IdentitySettings {
         let rp_id = set(RP_ID_ENV)
             .map(|r| r.to_ascii_lowercase())
             .unwrap_or_else(|| issuer.host().to_string());
-        Ok(Some(IdentitySettings {
+        Ok(IdentitySettings {
             url,
             issuer: issuer.to_string(),
             rp_id,
             base_path,
             audience: deployment_token::audience(&audience_handle),
             limits: IdentityLimits::from_vars(get)?,
-        }))
+        })
     }
 
     /// Where the page sends a browser: the service's origin and its base
@@ -732,16 +735,8 @@ mod tests {
         move |k| map.get(k).cloned()
     }
 
-    fn refused_setting(r: Result<Option<IdentitySettings>, ConsoleError>) -> &'static str {
+    fn refused_setting(r: Result<IdentitySettings, ConsoleError>) -> &'static str {
         r.unwrap_err().setting_name().expect("names a setting")
-    }
-
-    #[test]
-    fn unset_url_keeps_the_consoles_own_sign_in() {
-        assert_eq!(
-            IdentitySettings::from_vars(&vars(&[]), "main").unwrap(),
-            None
-        );
     }
 
     #[test]
@@ -753,7 +748,6 @@ mod tests {
             ]),
             "main",
         )
-        .unwrap()
         .unwrap();
         assert_eq!(ok.url.display(), "http://127.0.0.1:8082");
         assert_eq!(ok.issuer, "https://console.example.com:8082");
@@ -814,7 +808,6 @@ mod tests {
             ]),
             "main",
         )
-        .unwrap()
         .unwrap();
         assert_eq!(shared.audience, "ordo-deployment:hal");
         assert!(IdentitySettings::from_vars(
@@ -978,7 +971,6 @@ mod tests {
     fn the_identity_limits_default_to_what_they_were_and_are_read() {
         let l = IdentitySettings::from_vars(&identity_vars(&[]), "main")
             .unwrap()
-            .unwrap()
             .limits;
         assert_eq!(l, IdentityLimits::default());
         assert_eq!(l.call_timeout, Duration::from_secs(5));
@@ -1000,7 +992,6 @@ mod tests {
             ]),
             "main",
         )
-        .unwrap()
         .unwrap()
         .limits;
         assert_eq!(l.call_timeout, Duration::from_secs(9));

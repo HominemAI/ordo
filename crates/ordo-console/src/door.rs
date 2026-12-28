@@ -6,8 +6,7 @@
 //! reads the console's settings into it.
 //!
 //! Every call the console makes to the deployment goes through
-//! [`DoorClient`], over the door's own HTTP API: the sign-in routes and
-//! `/op/<name>`. Every failure is one [`DoorError`], which keeps its cause
+//! [`DoorClient`], over the door's own HTTP API, `/op/<name>` first. Every failure is one [`DoorError`], which keeps its cause
 //! and says what a caller can do through [`DoorError::class`]: retry when
 //! the deployment is busy or not answering, stop when it refused. The
 //! console's edge (`crate::error`) turns it into an HTTP answer in one
@@ -19,8 +18,7 @@
 //!
 //! # Plain HTTP
 //!
-//! The console key session and the owner's relayed passkey assertion cross
-//! this link, so `http://` is taken only to a loopback address, which is
+//! A person's sign-in token crosses this connection, so `http://` is taken only to a loopback address, which is
 //! what the one image uses. Any other `http://` address is refused at boot
 //! naming `ORDO_CONSOLE_DOOR_URL`, unless the deployment owner sets
 //! `ORDO_CONSOLE_DOOR_PLAIN_HTTP=on` for a private network they trust.
@@ -59,7 +57,7 @@ pub fn parse_door_url(text: &str, plain_ok: bool) -> Result<DoorUrl, ConsoleErro
             DOOR_URL_ENV,
             format!(
                 "is `{text}`: plain http:// to an address that is not loopback would \
-                 carry the console key's session and the owner's touch unencrypted"
+                 carry people's sign-in tokens unencrypted"
             ),
             format!(
                 "Use https://, or set {DOOR_PLAIN_HTTP_ENV}=on if the console and the \

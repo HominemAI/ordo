@@ -3,7 +3,7 @@
 //! (`examples/e2e_door.rs` includes this file).
 //!
 //! The door's check stays the real one (`ordo_host::IdentityAccess`, with
-//! its home space and its rule that a console session leaves the home
+//! its home space and its rule that a deployment person leaves the home
 //! space only for the listed ops with a fresh touch): this only answers
 //! once the door allowed the call, over memory, in the shapes `ordo-host`
 //! answers (`std.space.links`, `shares`, `revokeLink`, `revokeShare`,
@@ -17,7 +17,7 @@
 
 use std::sync::Mutex;
 
-use ordo_identity::{AccessEngine, AccessProfile, PrincipalId, Role, SpaceId};
+use ordo_identity::{AccessEngine, AccessProfile, Role, SpaceId};
 use serde_json::{json, Value};
 
 pub const LINKS: &str = "std.space.links";
@@ -136,7 +136,7 @@ impl Shares {
 
     /// The owner's tenant reaches its links, shares and record. Called
     /// after `Tenants::grant`, which sets that tenant's profile.
-    pub fn grant(engine: &mut AccessEngine, owner: Option<&PrincipalId>) {
+    pub fn grant(engine: &mut AccessEngine) {
         let s = SpaceId(MINE.into());
         let mut p = engine
             .profile(&s)
@@ -154,9 +154,6 @@ impl Shares {
             p = p.allow(Role::Owner, op);
         }
         engine.set_profile(&s, p);
-        if let Some(o) = owner {
-            engine.set_membership(&s, o, Role::Owner);
-        }
         engine.require_step_up(REVOKE_LINK);
         engine.require_step_up(REVOKE_SHARE);
     }

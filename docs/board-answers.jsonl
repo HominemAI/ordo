@@ -2274,3 +2274,4 @@
 {"seq": 2277, "item": "function-calls-pile-on-one-replica", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "my concern is you could have 1 replica packed with function calls and 0 running on the rest. Add this to roadmap", "source": "record", "read": true}
 {"seq": 2278, "item": "remove-old-console-key-sign-in", "ask": 1, "at": "2026-12-28T08:07:24Z", "status": "open", "text": "theres nothing to upgrade. since theres no active deployments, if thats what you mean.", "source": "page", "read": true}
 {"seq": 2279, "item": "remove-old-console-key-sign-in", "ask": 1, "at": "2026-12-28", "status": "decided", "text": "theres nothing to upgrade. since theres no active deployments, if thats what you mean.", "source": "record", "read": true}
+{"seq": 2280, "item": "remove-old-console-key-sign-in", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "yes merge", "source": "record", "read": true}

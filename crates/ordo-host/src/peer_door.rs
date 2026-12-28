@@ -262,7 +262,7 @@ impl PeerDoor {
     }
 
     /// Does an op that asks for a reauth answer an API key
-    /// (`ORDO_GRANT_KEYS_PASS_REAUTH`)? Off by default (owner, 2026-12-27).
+    /// (`ORDO_GRANT_KEYS_PASS_REAUTH`)? Off by default.
     pub fn keys_pass_reauth(&self) -> bool {
         self.switched_on(grant_keys::PASS_REAUTH_ENV)
     }
@@ -407,7 +407,9 @@ impl PeerDoor {
             return Ok(());
         };
         let versions = crate::versions::Versions::on(pool);
-        if self.grants.read().expect("peer grants").0 == versions.active_version().await? {
+        // Asked first, so the lock is never held while the database answers.
+        let active = versions.active_version().await?;
+        if self.grants.read().expect("peer grants").0 == active {
             return Ok(());
         }
         let _one = self.reading_grants.lock().await;
@@ -1220,7 +1222,7 @@ fn left_by(key: &HeldKey, grant: &Expanded) -> Expanded {
 }
 
 /// The refusal of an API key calling an op that asks for a reauth, unless
-/// `ORDO_GRANT_KEYS_PASS_REAUTH` is on (owner, 2026-12-27).
+/// `ORDO_GRANT_KEYS_PASS_REAUTH` is on.
 pub fn key_needs_reauth(key: &str, op: &str, subject: Subject) -> PeerDecision {
     let setting = grant_keys::PASS_REAUTH_ENV;
     PeerDecision::Refused {

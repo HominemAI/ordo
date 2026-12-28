@@ -662,7 +662,8 @@ impl IdentityAccess {
             || self.engine.reads_in(&ispace, op),
         );
         // A key is asked in the deployment's own space too, where a grantee
-        // deployment's call is not (owner, 2026-12-27).
+        // deployment's call is not: the owner's rule for a tenant's key
+        // (2026-12-27), applied to every key.
         let is_key = crate::grant_keys::is_key_shape(token);
         let asks_reauth = || {
             !matches!(

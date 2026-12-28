@@ -12728,3 +12728,14 @@ to be the most common. That is ask 14 on the same task.
 - What is built from it: console setup makes the console's key; the console gives the host it starts the public half through the supervisor's secret files; the owner registers a passkey in the console and gets a short-lived CLI token there; `ordo apply` goes to the host with that token. The console does not apply programs.
 - The lead's reasoning, not the owner's words: nothing is served publicly before the deployment has an owner, which is the fault the owner named in the claim code and which the manual path (open sign-up with `ORDO_AUTH_PROVISIONING=auto-onboard`, then `ORDO_DEPLOYMENT_OWNERS` and a restart) repeats. A reauth stays a person's passkey; a console key never counts as one. A console pointed at a deployment it did not start still links by an owner signing in.
 - The owner's statement that the identity service is not optional was withdrawn by them as a requirement "for now".
+
+## 2026-12-27 (late): the console key and the old paths are cleaned up
+
+- Owner, in chat, after a long discussion: "cleanup the console key then/old paths". Recorded on `remove-old-console-key-sign-in`. This reverses "console key stays", said the same morning on the same task.
+- What the discussion established, each checked in code or docs by the lead:
+  - With the identity service the console never uses a console key; it calls the door with the signed-in person's own token (`crates/ordo-console/src/server.rs`, "A person's call never uses the console key").
+  - The console key's one remaining job is a console reaching a host that has no identity service.
+  - The owner: "the console key would depend on the deployment working is the issue then". It is enrolled on the deployment's own door, which is the dependency the owner ruled against on 2026-10-27 ("if the thing that manages the thing depends on the thing its managing its no bueno").
+  - The owner on the claim code: "because it is stupid and requires serving something publicly". The manual linking path needs sign-up opened on an ownerless host, the same fault.
+- The lead's reading of the scope, not the owner's words: the console key, the console's own sign-in, the manual linking steps, the first-apply opening for a host with no identity service (PR 262) and the `--direct` first-apply text (PR 255). `--direct` itself stays as break-glass. An upgrade must lock nobody out (owner, 2026-10-27: "Upgrade should affect nothing").
+- Not decided: the owner's concern that the identity service going down "could provide problems". Its database is the single point for managing and viewing a deployment. Nothing is built for that.

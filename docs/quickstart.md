@@ -339,11 +339,15 @@ skin maps these hooks onto real components; none ships in this package.
 ## 5. Deploy
 
 A running deployment takes a program through its own door (`ordo apply
---host`, `docs/deploying.md` §7). The first program has no door to go
-through yet, so the first apply goes straight to the deployment's database,
-and says so with `--direct`. Both run the same code and print the same
-report. The direct use is recorded and reaches the security log at the next
-boot.
+--host`, `docs/deploying.md` §7), from a person signed in at the identity
+service. To run a deployment for others, start from the one image, which has
+that service: `docs/first-deployment.md`.
+
+This section runs `ordo-host` alone on your machine, with no identity service.
+Nobody can sign in to apply a program there, so the apply opens the database
+with `--direct`, the break-glass way. Both run the same code and print the
+same report. The direct use is recorded and reaches the security log at the
+next boot.
 
 **Custody, once per deployment.** Mint a master key and seal it under a
 passphrase file (never a flag: flags land in shell history and `ps`):

@@ -88,15 +88,18 @@ The **person who runs a deployment**: they hold its keys, apply programs to
 it, and handle recovery and succession. They are not a customer of the app
 the deployment serves.
 
-**Today** a deployment owner is an ordinary principal made owner of the
-deployment's own space at boot, by naming their principal id in
-`ORDO_DEPLOYMENT_OWNERS`. They sign in the same way the app's users do. See
-`deploying.md` §4c and the variable's row in §1.
+**Today** a deployment owner is a person in the **identity service**, which
+holds deployment people apart from the app's users (`howto-identity.md`). The
+console and the CLI call the door with that person's own token.
 
 **Ruled 2026-10-01** (board `deployment-owner-identity`): the deployment
 owner signs in **separately, through the backend**. *"The console is simply
 a tool to interact with the deployment, but a different credentialing
-system."* Until that is built, today's model stands.
+system."* The identity service is that ruling, built.
+
+A deployment with no identity service still names its owners by principal id
+in `ORDO_DEPLOYMENT_OWNERS`, and they sign in as the app's users do. See
+`deploying.md` §4c and the variable's row in §1.
 
 Not the same as the **app developer** (who writes the program) or a
 **tenant owner** (who owns one space inside the app). You can ignore this

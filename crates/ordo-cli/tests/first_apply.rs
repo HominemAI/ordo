@@ -1,32 +1,23 @@
-//! The first program of a deployment with no identity service, end to end:
-//! a booted deployment, a person at its door, and the CLI.
-//!
-//! Reported fix console-key-apply-403-on-fresh-deployment: the door refused
-//! every first apply, because an owner is a row in `members`, a table the
-//! first program makes. Now an owner `ORDO_DEPLOYMENT_OWNERS` names applies it
-//! through the door (`ordo_host::first_program`), and the refusal names both
-//! ways in.
+//! A deployment with no identity service and no program: the door lets
+//! nobody apply, and `ordo apply` names the settings that turn the identity
+//! service on (owner, 2026-12-27: the old paths are cleaned up). `--direct`
+//! stays as break-glass. And the commands that read a deployment, over the
+//! deployment as it boots.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 mod support;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ordo_api::{AccessChecker, AccessDecision};
 use ordo_conformance::Pg;
-use ordo_door_client::{DoorClient, DoorUrl};
-use ordo_host::first_program::OPENED;
 use ordo_host::presence::PresencePolicy;
-use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig, SwappableAccess};
+use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig};
 use ordo_identity::principal::{PrincipalId, Timestamp};
 use ordo_identity::session::SessionClaim;
-use ordo_identity::software_authenticator::TestAuthenticator;
-use ordo_identity::webauthn::b64url_encode;
-use ordo_identity::{CompleteRequest, TokenKey, TokenSpec};
-use serde_json::{json, Value};
+use ordo_identity::{TokenKey, TokenSpec};
+use serde_json::Value;
 use support::deployment::{self, Outcome};
 
 const HOME: &str = "system";
@@ -34,10 +25,6 @@ const OWNER: &str = "usr_first_owner";
 const STRANGER: &str = "usr_stranger";
 const SECRET: [u8; 32] = [7; 32];
 const PASSPHRASE: &str = "the first-apply suite's passphrase";
-
-/// What the deployment's own space answers any signed-in person, about
-/// themselves alone (`AccessEngine::open_to_any_person`).
-const ANYONE_SIGNED_IN: [&str; 1] = ["std.person.tenants"];
 
 const PROGRAM: &str = r#"
 entity note {
@@ -85,7 +72,7 @@ fn config(dir: &std::path::Path, db: &str, owners: &[&str]) -> RuntimeConfig {
         usage_flush: Duration::from_secs(60),
         usage_rollup: Duration::from_secs(3600),
         sync: Default::default(),
-        auth: RuntimeConfig::auth_from_env().expect("sign-in"),
+        auth: None,
         credentials: None,
         // `high`: the level at which an apply asks for reauth.
         presence: PresencePolicy::everything_required().with_reads(false),
@@ -132,8 +119,6 @@ struct Fresh {
 /// One boot over a [`Fresh`] database.
 struct Booted {
     addr: std::net::SocketAddr,
-    access: Arc<SwappableAccess>,
-    platform: Vec<String>,
 }
 
 fn postgres() -> Pg {
@@ -171,8 +156,6 @@ impl Fresh {
                 .await
                 .expect("assembles");
             let app = runtime::door(&rt);
-            let access = rt.access.clone();
-            let platform = rt.deployment.platform_names();
             // The served process beside it: its listener swaps the program in.
             tokio::spawn(runtime::serve(rt));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -180,11 +163,7 @@ impl Fresh {
                 .expect("bind");
             let addr = listener.local_addr().expect("addr");
             tokio::spawn(async move { axum::serve(listener, app).await });
-            Booted {
-                addr,
-                access,
-                platform,
-            }
+            Booted { addr }
         });
         // An apply is heard only once the deploy channel is open.
         let listening = format!(
@@ -231,31 +210,18 @@ impl Fresh {
         deployment::run("apply", &args)
     }
 
-    fn members_exist(&self) -> bool {
-        let pg = Pg {
-            db: self.db.clone(),
-            ..Pg::default()
-        };
-        pg.query("SELECT to_regclass('members') IS NOT NULL")
-            .expect("reads")[0][0]
-            .as_deref()
-            == Some("t")
-    }
-}
-
-impl Booted {
-    /// Every platform op the door lets this session call.
-    fn open_to(&self, token: &str) -> Vec<String> {
-        self.platform
-            .iter()
-            .filter(|op| {
-                matches!(
-                    self.access.check(token, HOME, op),
-                    AccessDecision::Allow { .. }
-                )
-            })
-            .cloned()
-            .collect()
+    /// Ask until the door answers `ask` with success: a named owner's row is
+    /// written on the swap the first program triggers.
+    fn until_ok(&self, ask: impl Fn() -> Outcome) -> Outcome {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let done = ask();
+            if done.code == 0 {
+                return done;
+            }
+            assert!(Instant::now() < deadline, "{}", done.report);
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
@@ -264,246 +230,36 @@ fn refused_with(done: &Outcome, code: &str) {
     assert!(done.report.contains(code), "{}", done.report);
 }
 
-/// Sign-in is read from the environment, which this workspace cannot set in
-/// its own process: the test runs itself again with passkeys on.
+/// Nobody applies the first program through the door, an owner
+/// `ORDO_DEPLOYMENT_OWNERS` names included, and the refusal names the
+/// settings to set. Break-glass still works, and that owner's row comes
+/// with the program it applies.
 #[test]
-fn a_named_owner_signs_in_with_a_passkey_and_applies_the_first_program_through_the_door() {
-    const CHILD: &str = "ORDO_FIRST_APPLY_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        return with_a_passkey();
-    }
-    let ran = std::process::Command::new(std::env::current_exe().expect("this test"))
-        .args([
-            "--exact",
-            "a_named_owner_signs_in_with_a_passkey_and_applies_the_first_program_through_the_door",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("ORDO_AUTH_METHODS", "passkey")
-        .env("ORDO_APEX_DOMAIN", "example.com")
-        .env("ORDO_AUTH_ORIGINS", "https://app.example.com")
-        .env("ORDO_AUTH_PROVISIONING", "auto-onboard")
-        .status()
-        .expect("runs");
-    assert!(ran.success(), "{ran}");
-}
-
-fn with_a_passkey() {
-    let fresh = Fresh::new("passkey");
-    let device = TestAuthenticator {
-        rp_id: "example.com".into(),
-        origin: "https://app.example.com".into(),
-        ..TestAuthenticator::es256()
-    };
-
-    // The person registers before anybody owns the deployment.
-    let nobody_named = fresh.boot(&[]);
-    let registered = fresh.server.block_on(register(&nobody_named, &device));
-    let me = ordo_identity::verify(
-        &TokenKey::from_secret(&SECRET),
-        &registered,
-        Timestamp(runtime::now_secs()),
-    )
-    .expect("a token of this door")
-    .principal
-    .0;
-    refused_with(
-        &fresh.apply(&nobody_named, &registered, &["--no-wait"]),
-        "[access_denied]",
-    );
-
-    // The deployment is told who owns it and starts again. They sign in with
-    // the passkey, which is the reauth the apply asks for.
-    let named = fresh.boot(&[&me]);
-    let token = fresh.server.block_on(sign_in(&named, &device));
-    let first = fresh.apply(&named, &token, &["--wait-secs", "60"]);
-    assert_eq!(first.code, 0, "{}", first.report);
-    assert!(!named.access.before_members());
-
-    // An ordinary owner from here on.
-    let again = fresh.apply(&named, &token, &["--no-wait"]);
-    assert_eq!(again.code, 0, "{}", again.report);
-}
-
-async fn call(at: &Booted, path: &str, body: Value) -> Value {
-    let url = DoorUrl::parse(&format!("http://{}", at.addr)).expect("url");
-    DoorClient::new(url)
-        .post(path, None, None, &body)
-        .await
-        .unwrap_or_else(|e| panic!("{path}: {e}"))
-}
-
-fn text(v: &Value, key: &str) -> String {
-    v[key]
-        .as_str()
-        .unwrap_or_else(|| panic!("no {key}: {v}"))
-        .to_string()
-}
-
-async fn register(at: &Booted, device: &TestAuthenticator) -> String {
-    let begun = call(
-        at,
-        "/auth/register",
-        json!({"method": "passkey", "display": "Deployment owner"}),
-    )
-    .await;
-    let challenge = text(&begun, "challenge");
-    let CompleteRequest::PasskeyRegistration {
-        client_data_json,
-        attestation_object,
-        ..
-    } = device.register(&challenge)
-    else {
-        unreachable!()
-    };
-    let done = call(
-        at,
-        "/auth/complete",
-        json!({"method": "passkey", "kind": "passkey_registration", "challenge": challenge,
-               "client_data_json": b64url_encode(&client_data_json),
-               "attestation_object": b64url_encode(&attestation_object)}),
-    )
-    .await;
-    text(&done, "token")
-}
-
-async fn sign_in(at: &Booted, device: &TestAuthenticator) -> String {
-    let begun = call(at, "/auth/begin", json!({"method": "passkey"})).await;
-    let CompleteRequest::PasskeyAssertion {
-        challenge,
-        credential_id,
-        client_data_json,
-        authenticator_data,
-        signature,
-    } = device.assert(&text(&begun, "challenge"))
-    else {
-        unreachable!()
-    };
-    let done = call(
-        at,
-        "/auth/complete",
-        json!({"method": "passkey", "kind": "passkey_assertion", "challenge": challenge.0,
-               "credential_id": b64url_encode(&credential_id),
-               "client_data_json": b64url_encode(&client_data_json),
-               "authenticator_data": b64url_encode(&authenticator_data),
-               "signature": b64url_encode(&signature)}),
-    )
-    .await;
-    text(&done, "token")
-}
-
-#[test]
-fn before_the_first_program_only_a_named_owner_who_just_reauthed_may_apply_and_nothing_else() {
-    let fresh = Fresh::new("refusals");
+fn without_the_identity_service_the_first_apply_is_refused_naming_its_settings() {
+    let fresh = Fresh::new("refused");
     let at = fresh.boot(&[OWNER]);
     let owner = session(OWNER, Some(0));
-
-    // The whole list of platform ops, asked one by one.
-    let mut opened = at.open_to(&owner);
-    opened.sort();
-    let mut expected = OPENED.map(String::from).to_vec();
-    expected.sort();
-    assert_eq!(opened, expected);
-    assert_eq!(at.open_to(&session(STRANGER, Some(0))), ANYONE_SIGNED_IN);
-
-    refused_with(
-        &fresh.apply(&at, &session(STRANGER, Some(0)), &["--no-wait"]),
-        "[access_denied]",
-    );
-    // No reauth, and one older than the window.
-    for ago in [None, Some(3_600)] {
-        refused_with(
-            &fresh.apply(&at, &session(OWNER, ago), &["--no-wait"]),
-            "presence_required",
-        );
-    }
-    assert!(!fresh.members_exist(), "nothing was applied");
-}
-
-#[test]
-fn the_first_program_closes_the_way_in_and_leaves_the_named_owner_an_owner() {
-    let fresh = Fresh::new("closes");
-    let at = fresh.boot(&[OWNER]);
-    let owner = session(OWNER, Some(0));
-    assert!(at.access.before_members());
-
-    let first = fresh.apply(&at, &owner, &["--wait-secs", "60"]);
-    assert_eq!(first.code, 0, "{}", first.report);
-
-    // The door is the ordinary one: the owner by their row, with an owner's
-    // ops, and the stranger refused as before.
-    assert!(!at.access.before_members());
-    assert!(at.open_to(&owner).len() > OPENED.len());
-    refused_with(
-        &fresh.apply(&at, &session(STRANGER, Some(0)), &["--no-wait"]),
-        "[access_denied]",
-    );
-    refused_with(
-        &fresh.apply(&at, &session(OWNER, None), &["--no-wait"]),
-        "presence_required",
-    );
-}
-
-#[test]
-fn a_first_apply_that_activates_nothing_does_not_lock_the_owner_out() {
-    let fresh = Fresh::new("staged");
-    let at = fresh.boot(&[OWNER]);
-    let owner = session(OWNER, Some(0));
-
-    let staged = fresh.apply(&at, &owner, &["--no-activate"]);
-    assert_eq!(staged.code, 0, "{}", staged.report);
-    assert!(fresh.members_exist());
-    assert!(!at.access.before_members());
-
-    // The same running node, with no restart.
-    let activated = fresh.apply(&at, &owner, &["--wait-secs", "60"]);
-    assert_eq!(activated.code, 0, "{}", activated.report);
-}
-
-#[test]
-fn members_made_behind_the_door_closes_the_way_in_at_the_next_call() {
-    let fresh = Fresh::new("behind");
-    let at = fresh.boot(&[OWNER]);
-    // Nothing is activated, so nothing tells the running node.
-    let staged = fresh.apply_direct(&["--no-activate"]);
-    assert_eq!(staged.code, 0, "{}", staged.report);
-
-    let owner = session(OWNER, Some(0));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let applied = fresh.apply(&at, &owner, &["--no-wait"]);
-        // Whatever this call was answered, the way in is closed after it.
-        assert!(!at.access.before_members(), "{}", applied.report);
-        if applied.code == 0 {
-            break;
+    for who in [&owner, &session(STRANGER, Some(0))] {
+        let refused = fresh.apply(&at, who, &["--no-wait"]);
+        refused_with(&refused, "[access_denied]");
+        for setting in [
+            "ORDO_IDENTITY_DATABASE_URL",
+            "ORDO_IDENTITY_DATABASE_URL_FILE",
+            "ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true",
+            "ORDO_IDENTITY_URL",
+        ] {
+            assert!(
+                refused.report.contains(setting),
+                "{setting}: {}",
+                refused.report
+            );
         }
-        assert!(
-            applied.report.contains("server_busy"),
-            "asks to be sent again: {}",
-            applied.report
-        );
-        assert!(Instant::now() < deadline, "{}", applied.report);
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-#[test]
-fn with_no_owner_named_the_refusal_names_both_ways_and_the_direct_one_works() {
-    let fresh = Fresh::new("unset");
-    let at = fresh.boot(&[]);
-    let owner = session(OWNER, Some(0));
-    assert_eq!(at.open_to(&owner), ANYONE_SIGNED_IN);
-
-    let refused = fresh.apply(&at, &owner, &["--no-wait"]);
-    refused_with(&refused, "[access_denied]");
-    let command = format!("ordo apply {} --as <you> --direct", fresh.program);
-    for way in ["ORDO_DEPLOYMENT_OWNERS", command.as_str()] {
-        assert!(refused.report.contains(way), "{}", refused.report);
+        assert!(!refused.report.contains("--direct"), "{}", refused.report);
     }
 
-    // That command, as typed. It waits until the running node serves it.
     let first = fresh.apply_direct(&["--wait-secs", "60"]);
     assert_eq!(first.code, 0, "{}", first.report);
+    fresh.until_ok(|| fresh.apply(&at, &owner, &["--no-wait"]));
 }
 
 /// A program whose version declares one listener.
@@ -535,7 +291,7 @@ fn the_commands_that_read_a_deployment_read_it_through_its_door() {
     std::fs::write(&fresh.program, LISTENING).expect("program");
     let at = fresh.boot(&[OWNER]);
     let owner = session(OWNER, Some(0));
-    let applied = fresh.apply(&at, &owner, &["--wait-secs", "60"]);
+    let applied = fresh.apply_direct(&["--wait-secs", "60"]);
     assert_eq!(applied.code, 0, "{}", applied.report);
 
     let run = |command: &str, about: &str, more: &[&str]| {
@@ -548,8 +304,7 @@ fn the_commands_that_read_a_deployment_read_it_through_its_door() {
         deployment::run(command, &args)
     };
 
-    let deploys = run("deploys", "--space", &[]);
-    assert_eq!(deploys.code, 0, "{}", deploys.report);
+    let deploys = fresh.until_ok(|| run("deploys", "--space", &[]));
     assert!(
         deploys.report.starts_with("active     #1 · ") && deploys.report.contains("  <- active"),
         "{}",

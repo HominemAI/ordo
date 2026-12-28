@@ -16,8 +16,8 @@ export ORDO_TOKEN=…            # a sign-in token; see "Getting a token"
 ordo apply ./myprogram.ordo --host ordo.inf.smg.icu --space ordo-system
 ```
 
-Against the deployment's **database**, which is what a first deployment and a
-recovery need. It is refused unless you name `--direct`:
+Against the deployment's **database**, which is break-glass: for a recovery, or
+a development host nobody signs in to. It is refused unless you name `--direct`:
 
 ```
 ordo apply ./myprogram.ordo --direct --as my-service
@@ -45,8 +45,8 @@ with no `peer` block reads none of these.
 none of them.
 
 With neither `--host` nor `--direct`, `ordo apply` refuses and names both.
-`--direct` is for the first program on a database no host serves yet, and for a
-host that will not boot. Each use is recorded before it runs and written to the
+`--direct` is break-glass, for a host that will not boot. It is also how a
+development host with no identity service gets its first program. Each use is recorded before it runs and written to the
 security log at the next boot (`deploying.md`, "A first deployment, in order").
 Every other command in this chapter, `versions`, `windows`, `fleet`, `quota`
 and `plan`, goes through the door and has no `--direct`.

@@ -2,9 +2,7 @@
 
 import { expect, test } from '@playwright/test';
 import { passkeyDevice, signUp } from '../support.js';
-import { matches, onlyWhereThePicturesAreMade, writeNotes } from './steady.js';
-
-onlyWhereThePicturesAreMade();
+import { matches, writeNotes } from './steady.js';
 
 test('screen on a phone: sign-in', async ({ page }) => {
   await page.goto('/');

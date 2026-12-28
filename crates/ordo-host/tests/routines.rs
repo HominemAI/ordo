@@ -4186,5 +4186,9 @@ async fn a_triggered_function_with_no_room_or_not_loaded_is_not_a_failed_run() {
         Some(ordo_fault::FaultClass::Busy),
         "{busy}"
     );
+    assert!(
+        busy.to_string().contains("ORDO_FN_PER_TENANT is 0;"),
+        "the refusal names the setting and its value: {busy}"
+    );
     assert!(fn_runs(&pool, "nightly").await.is_empty());
 }

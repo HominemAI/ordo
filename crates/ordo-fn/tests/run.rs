@@ -427,7 +427,25 @@ async fn calls_over_the_tenant_cap_are_busy() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let run = h.call(call(code, json!(null), Arc::new(Hang))).await;
     assert_eq!(run.class(), "function_busy");
+    let said = run.outcome.unwrap_err().to_string();
+    assert!(said.contains("ORDO_FN_PER_TENANT is 1;"), "{said}");
     first.await.unwrap();
+}
+
+/// The replica's own limit names its own setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_over_the_replica_cap_name_its_setting() {
+    let h = FnHost::new(HostConfig {
+        per_process: 0,
+        ..HostConfig::default()
+    })
+    .await
+    .unwrap();
+    let code = "export default { call(i) { return i; } }";
+    let run = h.call(call(code, json!(null), Arc::new(Hang))).await;
+    assert_eq!(run.class(), "function_busy");
+    let said = run.outcome.unwrap_err().to_string();
+    assert!(said.contains("ORDO_FN_PER_REPLICA is 0;"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

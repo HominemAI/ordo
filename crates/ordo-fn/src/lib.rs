@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ordo_env::{Number, Unit};
 use serde_json::Value;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use wasmtime::{
@@ -133,12 +134,24 @@ impl Limits {
     }
 }
 
+/// Function calls at once for 1 tenant on 1 replica. Floor 1: 0 would let
+/// nothing run. Cap 10000: each call holds an engine instance in memory.
+pub const PER_TENANT: Number = Number::new("ORDO_FN_PER_TENANT", Unit::Count, 10)
+    .at_least(1)
+    .at_most(10_000);
+
+/// Function calls at once on 1 replica, every tenant together. The same
+/// floor and cap, for the same reasons.
+pub const PER_REPLICA: Number = Number::new("ORDO_FN_PER_REPLICA", Unit::Count, 100)
+    .at_least(1)
+    .at_most(10_000);
+
 /// Settings for the host as a whole.
 #[derive(Debug, Clone)]
 pub struct HostConfig {
-    /// Calls running at once for one tenant (plan §9: 10).
+    /// Calls running at once for one tenant ([`PER_TENANT`]).
     pub per_space: usize,
-    /// Calls running at once in this process (plan §9: 100).
+    /// Calls running at once in this process ([`PER_REPLICA`]).
     pub per_process: usize,
     /// Fuel that stands for one millisecond of CPU. Measured on the Boa
     /// engine on 2026-10-31 (Apple M-series): 5 to 8 million per ms, so the
@@ -155,8 +168,8 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            per_space: 10,
-            per_process: 100,
+            per_space: PER_TENANT.default() as usize,
+            per_process: PER_REPLICA.default() as usize,
             fuel_per_cpu_ms: 6_000_000,
             ceilings: Limits::ceilings(),
             engine_cache: None,
@@ -553,6 +566,7 @@ impl FnHost {
             .try_acquire_owned()
             .map_err(|_| FnError::Busy {
                 scope: BusyScope::Process,
+                limit: self.config.per_process,
             })?;
         let sem = {
             let mut spaces = self.spaces.lock().unwrap_or_else(|p| p.into_inner());
@@ -563,6 +577,7 @@ impl FnHost {
         };
         let space = sem.try_acquire_owned().map_err(|_| FnError::Busy {
             scope: BusyScope::Tenant,
+            limit: self.config.per_space,
         })?;
         Ok((process, space))
     }

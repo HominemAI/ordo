@@ -174,8 +174,8 @@ its name instead: see [Checking a webhook's signature](#checking-a-webhooks-sign
 | CPU | 10 s (`ORDO_FN_CPU_SECS`) | 60 s (`ORDO_FN_CPU_CEILING_SECS`) | `function_timeout` |
 | Wall time, called from the page | 60 s (`ORDO_FN_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
 | Wall time, woken by `trigger` | 15 min (`ORDO_FN_TRIGGER_WALL_SECS`) | 15 min (`ORDO_FN_WALL_CEILING_SECS`) | `function_timeout` |
-| Calls at once, per tenant | 10 | | `function_busy` (429) |
-| Calls at once, per server | 100 | | `function_busy` (429) |
+| Calls at once, per tenant on 1 server | 10 (`ORDO_FN_PER_TENANT`) | 10000 | `function_busy` (429), naming the setting |
+| Calls at once, per server | 100 (`ORDO_FN_PER_REPLICA`) | 10000 | `function_busy` (429), naming the setting |
 | Outbound calls per call | 50 (`ORDO_FN_FETCHES`) | 500 (`ORDO_FN_FETCHES_CEILING`) | the `fetch` rejects |
 | Op calls per call | 50 | 500 | `ctx.op` rejects with `op_limit` |
 | Log per call | 64 KB | | the rest is dropped and marked |

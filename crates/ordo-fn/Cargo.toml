@@ -26,6 +26,7 @@ wasmtime = { version = "50", default-features = false, features = ["runtime", "c
 wasmtime-wizer = { version = "50", default-features = false }
 async-trait = "0.1.92"
 ordo-egress = { path = "../ordo-egress" }
+ordo-env = { path = "../ordo-env" }
 futures = "0.3"
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }

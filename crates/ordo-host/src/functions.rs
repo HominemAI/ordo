@@ -525,6 +525,10 @@ pub struct FnSettings {
     pub trigger_wall_secs: u64,
     /// `ORDO_FN_WALL_CEILING_SECS`.
     pub wall_ceiling_secs: u64,
+    /// `ORDO_FN_PER_TENANT`: calls at once for 1 tenant on this replica.
+    pub per_tenant: usize,
+    /// `ORDO_FN_PER_REPLICA`: calls at once on this replica.
+    pub per_replica: usize,
 }
 
 /// A function's memory, CPU and wall time, by default and at most (owner,
@@ -571,6 +575,8 @@ impl Default for FnSettings {
             wall_secs: Limits::default().wall.as_secs(),
             trigger_wall_secs: DEFAULT_TRIGGER_WALL_SECS,
             wall_ceiling_secs: ordo_schema::function::MAX_WALL_MS / 1000,
+            per_tenant: ordo_fn::PER_TENANT.default() as usize,
+            per_replica: ordo_fn::PER_REPLICA.default() as usize,
         }
     }
 }
@@ -706,7 +712,12 @@ impl FnSettings {
             1,
             wall_ceiling_secs,
         )?;
+        let per_tenant = ordo_fn::PER_TENANT.from_raw(get(ordo_fn::PER_TENANT.name).as_deref())?;
+        let per_replica =
+            ordo_fn::PER_REPLICA.from_raw(get(ordo_fn::PER_REPLICA.name).as_deref())?;
         Ok(FnSettings {
+            per_tenant: per_tenant as usize,
+            per_replica: per_replica as usize,
             memory_bytes,
             memory_ceiling_bytes,
             cpu_secs,
@@ -844,6 +855,26 @@ mod settings_tests {
         assert!(why.contains("number of bytes"), "{why}");
         let (var, _) = read(&[("ORDO_FN_BLOB_BYTES", "99999999999")]).unwrap_err();
         assert_eq!(var, "ORDO_FN_BLOB_BYTES");
+    }
+
+    /// The calls at once are settings, 10 a tenant and 100 a replica unset.
+    #[test]
+    fn the_calls_at_once_are_settings_with_a_floor_and_a_cap() {
+        let d = read(&[]).unwrap();
+        assert_eq!((d.per_tenant, d.per_replica), (10, 100));
+        let s = read(&[
+            ("ORDO_FN_PER_TENANT", "25"),
+            ("ORDO_FN_PER_REPLICA", "10000"),
+        ])
+        .unwrap();
+        assert_eq!((s.per_tenant, s.per_replica), (25, 10_000));
+        for name in ["ORDO_FN_PER_TENANT", "ORDO_FN_PER_REPLICA"] {
+            for bad in ["0", "10001", "many"] {
+                let (var, why) = read(&[(name, bad)]).unwrap_err();
+                assert_eq!(var, name);
+                assert!(why.contains("from 1 to 10000"), "{why}");
+            }
+        }
     }
 
     /// Owner, 2026-12-24: the outbound-call count and its ceiling are

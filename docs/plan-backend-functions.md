@@ -430,8 +430,8 @@ function's `limit` sets values within them.
 | Memory per call | 128 MB (ceiling 512 MB) | wasmtime memory limit; over it is `function_oom` |
 | CPU per call | 10 s of CPU | wasmtime fuel, checked by epoch; waiting on the network does not count |
 | Wall time per call | 60 s page, 15 min schedule or change, 10 s webhook | epoch interruption; over it is `function_timeout` |
-| Concurrent calls per tenant | 10 | a semaphore; a page call over it answers 429 `function_busy` |
-| Concurrent calls per deployment | 100 per process | same |
+| Concurrent calls per tenant | 10 a replica (`ORDO_FN_PER_TENANT`) | a semaphore; a page call over it answers 429 `function_busy` |
+| Concurrent calls per replica | 100 (`ORDO_FN_PER_REPLICA`) | same |
 | Code size | 20 MB | `ordo apply` refuses |
 | Log per call | 64 KB | truncated, marked |
 

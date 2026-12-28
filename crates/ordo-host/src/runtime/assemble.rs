@@ -3296,6 +3296,8 @@ fn build_functions(
             ordo_fn::HostConfig {
                 engine_cache: functions_engine_cache,
                 ceilings: functions_settings.ceilings(),
+                per_space: functions_settings.per_tenant,
+                per_process: functions_settings.per_replica,
                 ..ordo_fn::HostConfig::default()
             },
             crate::functions::FnTable::default(),

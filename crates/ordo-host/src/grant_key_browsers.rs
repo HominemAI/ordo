@@ -8,10 +8,15 @@
 //!
 //! A browser is known by `Origin` or `Sec-Fetch-Site`, which it writes
 //! itself and a page cannot remove. This stops a key being put in a page by
-//! mistake. A program may send either header or neither, so it is no proof
-//! of who calls.
+//! mistake. It is advisory: a program may send either header or neither, so
+//! it is no proof of who calls.
+//!
+//! Every refusal is recorded on the security stream, where repeats collapse.
+//! The service log says it once per quiet gap (`ORDO_SECLOG_COLLAPSE_SECS`),
+//! with how many it left out.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
@@ -27,7 +32,39 @@ use crate::runtime::SwappableAccess;
 
 /// Refuse a browser's API key in front of `router`.
 pub fn apply(router: Router, access: Arc<SwappableAccess>) -> Router {
-    router.layer(axum::middleware::from_fn_with_state(access, refuse))
+    let state = Refuser {
+        access,
+        said: Arc::default(),
+    };
+    router.layer(axum::middleware::from_fn_with_state(state, refuse))
+}
+
+#[derive(Clone)]
+struct Refuser {
+    access: Arc<SwappableAccess>,
+    said: Arc<Mutex<Said>>,
+}
+
+/// When the log last said it, and how often it kept quiet since.
+#[derive(Default)]
+struct Said {
+    at: Option<Instant>,
+    kept_quiet: u64,
+}
+
+impl Said {
+    /// Is it said at `now`? With how many were left out since the last.
+    fn again(&mut self, now: Instant, gap: Duration) -> Option<u64> {
+        if self
+            .at
+            .is_some_and(|at| now.saturating_duration_since(at) < gap)
+        {
+            self.kept_quiet += 1;
+            return None;
+        }
+        self.at = Some(now);
+        Some(std::mem::take(&mut self.kept_quiet))
+    }
 }
 
 fn from_a_browser(headers: &HeaderMap) -> bool {
@@ -35,7 +72,7 @@ fn from_a_browser(headers: &HeaderMap) -> bool {
 }
 
 async fn refuse(
-    State(access): State<Arc<SwappableAccess>>,
+    State(Refuser { access, said }): State<Refuser>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -52,7 +89,17 @@ async fn refuse(
         .unwrap_or(PEER_GATE_OP);
     let space = headers.get("x-ordo-space").and_then(|v| v.to_str().ok());
     access.record_refusal(Some(token), space, op, DoorRefusal::KeyFromBrowser);
-    eprintln!("door: an API key sent from a browser was refused; {FROM_BROWSERS_ENV}=on admits it");
+    let gap = access.peer().map(|p| p.log_gap()).unwrap_or_default();
+    let say = said
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .again(Instant::now(), gap);
+    if let Some(left_out) = say {
+        eprintln!(
+            "door: an API key sent from a browser was refused; {FROM_BROWSERS_ENV}=on admits it \
+             ({left_out} more refused since this was last said)"
+        );
+    }
     ApiError::new(
         ErrorCode::AccessDenied,
         format!(
@@ -61,4 +108,21 @@ async fn refuse(
         ),
     )
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_refusal_is_said_once_per_quiet_gap_with_the_count_left_out() {
+        let gap = Duration::from_secs(60);
+        let start = Instant::now();
+        let mut said = Said::default();
+        assert_eq!(said.again(start, gap), Some(0));
+        assert_eq!(said.again(start, gap), None);
+        assert_eq!(said.again(start + Duration::from_secs(59), gap), None);
+        assert_eq!(said.again(start + gap, gap), Some(2));
+        assert_eq!(said.again(start + gap, gap), None);
+    }
 }

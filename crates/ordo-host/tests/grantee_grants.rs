@@ -381,6 +381,21 @@ async fn the_plan_shows_each_list_and_the_grantee_setting() {
         "{}",
         r.refusals[0].text
     );
+    // A deployment registered under a name only an API key may have, as one
+    // could be before there were keys, is refused naming the handle and the
+    // fix.
+    let tied = env(vec![("ORDO_GRANTEE_NOTE_VIEWER_CLIENT", "key-viewer")]);
+    let r = cg::plan_with(&pool, &program.schema, &program.doc, &tied)
+        .await
+        .expect("plans");
+    assert_eq!(r.refusals.len(), 1, "{:#?}", r.refusals);
+    assert_eq!(r.refusals[0].class, cg::SETTING_NAMES_A_KEY);
+    let why = &r.refusals[0].text;
+    assert!(
+        why.contains("ORDO_GRANTEE_NOTE_VIEWER_CLIENT=key-viewer")
+            && why.contains("under another handle"),
+        "{why}"
+    );
 }
 
 /// notes v2's own file, which grants note_viewer, with a second grant added:

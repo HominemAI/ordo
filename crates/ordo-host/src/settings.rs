@@ -1488,6 +1488,24 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 1000"#,
     ),
     s(
+        "ORDO_GRANT_KEY_OPS_MAX_LINES",
+        "Databases and pools",
+        r#"100"#,
+        r#"1 to 1000"#,
+    ),
+    s(
+        "ORDO_GRANT_KEY_OPS_MAX_BYTES",
+        "Databases and pools",
+        r#"8192 bytes"#,
+        r#"256 to 65536"#,
+    ),
+    s(
+        "ORDO_GRANT_KEYS_PASS_REAUTH",
+        "Databases and pools",
+        r#"off"#,
+        r#""#,
+    ),
+    s(
         "ORDO_GRANT_KEYS_FROM_BROWSERS",
         "Databases and pools",
         r#"off"#,

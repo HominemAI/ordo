@@ -102,6 +102,24 @@ pub fn tied_client(
     ordo_env::renamed(&client_env(name), &old_client_env(name), var)
 }
 
+/// What is wrong with a setting that ties grant `name` to a handle only an
+/// API key may have: the door refuses every call from such a deployment.
+/// The plan and the boot both say it.
+pub fn tied_to_a_key_name(name: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let id = tied_client(name, var).ok().flatten()?;
+    let env = client_env(name);
+    crate::grant_keys::is_key_name(&id).then(|| {
+        format!(
+            "{env}={id}, and a name that begins `{}` is an API key's at this deployment, so \
+             every call from the deployment `{id}` would be refused. Fix: register that \
+             deployment at the identity service under another handle and set {env} to it; or \
+             unset {env}, when an API key is what calls (a key is tied to its grant when it is \
+             issued)",
+            crate::grant_keys::NAME_PREFIX
+        )
+    })
+}
+
 /// `std.person.tenants`: the spaces of the person a call is made for, a
 /// platform op every deployment serves (`ordo_host::platform_ops`).
 pub const PERSON_TENANTS: &str = "std.person.tenants";
@@ -543,16 +561,13 @@ pub fn check(
                     class: SETTING_TWICE,
                     text: format!("{SETTING_TWICE} in `grant {}`: {both}", e.name),
                 }),
-                Ok(Some(id)) if crate::grant_keys::is_key_name(&id) => r.refusals.push(Refusal {
-                    class: SETTING_NAMES_A_KEY,
-                    text: format!(
-                        "{SETTING_NAMES_A_KEY} in `grant {}`: {env}={id}, and a name that begins \
-                         `{}` is an API key's, which is tied to its grant when it is issued. Fix: \
-                         unset {env}, or set it to the handle of a grantee deployment",
-                        e.name,
-                        crate::grant_keys::NAME_PREFIX
-                    ),
-                }),
+                Ok(Some(id)) if crate::grant_keys::is_key_name(&id) => {
+                    let why = tied_to_a_key_name(&e.name, var).unwrap_or_default();
+                    r.refusals.push(Refusal {
+                        class: SETTING_NAMES_A_KEY,
+                        text: format!("{SETTING_NAMES_A_KEY} in `grant {}`: {why}", e.name),
+                    });
+                }
                 Ok(Some(id)) => r.notes.push(format!("grant       {}: {env}={id}", e.name)),
                 Ok(None) => r.notes.push(format!(
                     "warning     grant {}: {env} is not set, so no grantee is tied to it. Set it \

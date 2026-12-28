@@ -56,6 +56,18 @@ pub const MAX_PER_GRANT: Number = Number::new("ORDO_GRANT_KEYS_MAX_PER_GRANT", U
     .at_least(1)
     .at_most(1_000);
 
+/// The most lines `$ops` takes. Every replica reads each live key's lines
+/// again when the keys change, and each call tries them all.
+pub const OPS_MAX_LINES: Number = Number::new("ORDO_GRANT_KEY_OPS_MAX_LINES", Unit::Count, 100)
+    .at_least(1)
+    .at_most(1_000);
+/// The most bytes in those lines together.
+pub const OPS_MAX_BYTES: Number = Number::new("ORDO_GRANT_KEY_OPS_MAX_BYTES", Unit::Bytes, 8_192)
+    .at_least(256)
+    .at_most(65_536);
+/// `on` lets a key call an op that asks for a reauth. Off, the door refuses
+/// it, naming the op and this setting: a key has no person to reauth.
+pub const PASS_REAUTH_ENV: &str = "ORDO_GRANT_KEYS_PASS_REAUTH";
 /// `on` admits a key sent from a browser. Off, the door refuses it: every
 /// visitor of a page can read a key the page holds.
 pub const FROM_BROWSERS_ENV: &str = "ORDO_GRANT_KEYS_FROM_BROWSERS";
@@ -419,6 +431,12 @@ pub enum GrantKeyError {
     Wider { grant: String, ops: Vec<String> },
     /// The narrowing opens no op at all.
     NoOps,
+    /// The narrowing has more lines, or more bytes, than it may.
+    OpsTooLong {
+        given: usize,
+        max: u64,
+        setting: &'static Number,
+    },
     /// A line of the narrowing is not one a grant block takes.
     BadLine { line: String, why: String },
     /// A pattern of the narrowing matches none of the grant's ops.
@@ -482,6 +500,22 @@ impl fmt::Display for GrantKeyError {
                  out for all of them. A `!` line takes ops away from the lines above it, so \
                  begin with `*`"
             ),
+            GrantKeyError::OpsTooLong {
+                given,
+                max,
+                setting,
+            } => write!(
+                f,
+                "`$ops` has {given} {}, and a key's narrowing takes at most {max}. Fix: use fewer \
+                 or wider patterns, or raise {} (now {max}, at most {})",
+                if setting.unit == Unit::Bytes {
+                    "bytes"
+                } else {
+                    "lines"
+                },
+                setting.name,
+                setting.cap
+            ),
             GrantKeyError::BadLine { line, why } => write!(
                 f,
                 "`$ops` line `{line}`: {why}. Fix: write it as a line of a `grant` block: an op \
@@ -527,6 +561,13 @@ impl From<PoolError> for GrantKeyError {
     }
 }
 
+impl GrantKeyError {
+    /// Did the store fail in a way that passes by itself?
+    pub fn is_passing(&self) -> bool {
+        matches!(self, GrantKeyError::Store(p) if p.is_passing())
+    }
+}
+
 impl From<GrantKeyError> for ExecError {
     fn from(e: GrantKeyError) -> ExecError {
         let code = match &e {
@@ -548,6 +589,10 @@ pub struct KeySettings {
     pub default_days: u64,
     /// [`MAX_PER_GRANT`].
     pub max_per_grant: u64,
+    /// [`OPS_MAX_LINES`].
+    pub ops_max_lines: u64,
+    /// [`OPS_MAX_BYTES`].
+    pub ops_max_bytes: u64,
 }
 
 impl KeySettings {
@@ -556,7 +601,28 @@ impl KeySettings {
         KeySettings {
             default_days: DEFAULT_DAYS.checked(),
             max_per_grant: MAX_PER_GRANT.checked(),
+            ops_max_lines: OPS_MAX_LINES.checked(),
+            ops_max_bytes: OPS_MAX_BYTES.checked(),
         }
+    }
+
+    /// Refuse a narrowing longer than it may be, before any of it is read.
+    fn fits(&self, ops: Option<&[String]>) -> Result<(), GrantKeyError> {
+        let ops = ops.unwrap_or_default();
+        let bytes: usize = ops.iter().map(String::len).sum();
+        for (given, max, setting) in [
+            (ops.len(), self.ops_max_lines, &OPS_MAX_LINES),
+            (bytes, self.ops_max_bytes, &OPS_MAX_BYTES),
+        ] {
+            if given as u64 > max {
+                return Err(GrantKeyError::OpsTooLong {
+                    given,
+                    max,
+                    setting,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// When a key made at `now` with `life` ends.
@@ -601,11 +667,15 @@ async fn read_all(pool: &Pool) -> Result<Vec<KeyRow>, PoolError> {
 pub struct HeldKey {
     row: KeyRow,
     ops: Option<OpLines>,
+    /// Ended when it was read. It opens nothing, so its lines are not read.
+    ended: bool,
 }
 
 impl HeldKey {
-    fn of(row: KeyRow) -> Result<HeldKey, GrantKeyError> {
+    fn of(row: KeyRow, now: u64) -> Result<HeldKey, GrantKeyError> {
+        let ended = row.state(now) != "live";
         let ops = match &row.narrowing.ops {
+            _ if ended => None,
             None => None,
             Some(lines) => {
                 let lines = lines
@@ -615,7 +685,7 @@ impl HeldKey {
                 Some(OpLines::of(&lines)?)
             }
         };
-        Ok(HeldKey { row, ops })
+        Ok(HeldKey { row, ops, ended })
     }
 
     pub fn row(&self) -> &KeyRow {
@@ -626,6 +696,7 @@ impl HeldKey {
     /// this, never in place of it.
     pub fn opens(&self, op: &str) -> bool {
         match &self.ops {
+            _ if self.ended => false,
             None => true,
             Some(lines) => lines.open_any(&[op.to_string()]),
         }
@@ -638,22 +709,28 @@ struct Held {
     /// The key a name stands for now: a name is free again once its key has
     /// ended.
     by_name: HashMap<String, Arc<HeldKey>>,
+    /// How many keys this replica wrote itself. A read that began before
+    /// one of them is older than it.
+    written: u64,
 }
 
 impl Held {
-    /// Hold `row`. One whose narrowing does not read is not held, so it
-    /// opens nothing.
-    fn put(&mut self, row: KeyRow) {
+    /// Read `row` and hold it. One whose narrowing does not read is not
+    /// held, so it opens nothing.
+    fn put(&mut self, row: KeyRow, now: u64) {
         let id = row.id.clone();
-        let key = match HeldKey::of(row) {
-            Ok(k) => Arc::new(k),
+        match HeldKey::of(row, now) {
+            Ok(k) => self.hold(Arc::new(k)),
             Err(e) => {
                 eprintln!("API key {id}: its narrowing does not read, so it is refused ({e})");
                 self.by_id.remove(&id);
                 self.by_name.retain(|_, k| k.row.id != id);
-                return;
             }
-        };
+        }
+    }
+
+    fn hold(&mut self, key: Arc<HeldKey>) {
+        let id = key.row.id.clone();
         let newer = match self.by_name.get(&key.row.name) {
             None => true,
             Some(was) if was.row.id == id => true,
@@ -672,11 +749,17 @@ impl Held {
 /// The keys held in memory by one replica: what the granter's door proves a
 /// caller's key against, with no database read. One per deployment, shared
 /// by the door and the ops that issue and revoke, as
-/// [`crate::space_grantees::LetIn`] is. Ended keys are held too, so their
-/// holder is told why.
+/// [`crate::space_grantees::LetIn`] is.
+///
+/// Ended keys are held too, so whoever still sends one is told it is
+/// revoked or expired. Such a row is a few hundred bytes, its patterns are
+/// not read, and only the deployment owner makes one.
 #[derive(Default)]
 pub struct HeldKeys {
     held: RwLock<Held>,
+    /// One read at a time, from the query to the install, so an older read
+    /// never replaces a newer one.
+    reading: tokio::sync::Mutex<()>,
 }
 
 impl HeldKeys {
@@ -710,25 +793,55 @@ impl HeldKeys {
     }
 
     /// Hold one key as written on this replica.
-    fn put(&self, row: KeyRow) {
-        self.held.write().expect("held keys").put(row);
+    fn put(&self, row: KeyRow, now: u64) {
+        let mut held = self.held.write().expect("held keys");
+        held.written += 1;
+        held.put(row, now);
     }
 
     /// Read every key, and hold exactly those. A deployment that never made
     /// the table holds none. A failed read keeps what is held.
-    pub async fn reload(&self, pool: &Pool) -> Result<usize, GrantKeyError> {
-        let rows = match read_all(pool).await {
-            Ok(rows) => rows,
-            Err(e) if e.is_missing_table() => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
-        let mut fresh = Held::default();
-        for row in rows {
-            fresh.put(row);
+    pub async fn reload(&self, pool: &Pool, now: u64) -> Result<usize, GrantKeyError> {
+        self.reload_from(|| read_all(pool), now).await
+    }
+
+    /// [`HeldKeys::reload`], with the rows from `read`. Rows read before a
+    /// key was issued or revoked here are older than that write, so they are
+    /// read again and never installed: a revoked key does not come back.
+    async fn reload_from<F>(&self, read: impl Fn() -> F, now: u64) -> Result<usize, GrantKeyError>
+    where
+        F: std::future::Future<Output = Result<Vec<KeyRow>, PoolError>>,
+    {
+        let _one = self.reading.lock().await;
+        loop {
+            let (written, was) = {
+                let held = self.held.read().expect("held keys");
+                (held.written, held.by_id.clone())
+            };
+            let rows = match read().await {
+                Ok(rows) => rows,
+                Err(e) if e.is_missing_table() => Vec::new(),
+                Err(e) => return Err(e.into()),
+            };
+            let mut fresh = Held {
+                written,
+                ..Held::default()
+            };
+            for row in rows {
+                let ended = row.state(now) != "live";
+                match was.get(&row.id) {
+                    // Unchanged: its patterns are not read again.
+                    Some(k) if k.row == row && k.ended == ended => fresh.hold(k.clone()),
+                    _ => fresh.put(row, now),
+                }
+            }
+            let n = fresh.by_id.len();
+            let mut held = self.held.write().expect("held keys");
+            if held.written == written {
+                *held = fresh;
+                return Ok(n);
+            }
         }
-        let n = fresh.by_id.len();
-        *self.held.write().expect("held keys") = fresh;
-        Ok(n)
     }
 }
 
@@ -753,9 +866,9 @@ impl GrantKeys {
         &self.pool
     }
 
-    fn hold(&self, row: &KeyRow) {
+    fn hold(&self, row: &KeyRow, now: u64) {
         if let Some(held) = &self.held {
-            held.put(row.clone());
+            held.put(row.clone(), now);
         }
     }
 
@@ -784,6 +897,7 @@ impl GrantKeys {
         {
             return Err(GrantKeyError::BadName { name: new.name });
         }
+        self.settings.fits(new.narrowing.ops.as_deref())?;
         let grant = grantee_grants::serving(&self.pool)
             .await?
             .into_iter()
@@ -825,7 +939,7 @@ impl GrantKeys {
             id,
         };
         self.insert(&row, now).await?;
-        self.hold(&row);
+        self.hold(&row, now);
         self.record(ISSUED, &row, by, now);
         Ok(Issued {
             key: format!("{KEY_PREFIX}{}:{secret}", row.id),
@@ -925,7 +1039,7 @@ impl GrantKeys {
             ))
             .await?;
         if let Some(row) = changed.first().and_then(KeyRow::read) {
-            self.hold(&row);
+            self.hold(&row, now);
             self.record(REVOKED, &row, by, now);
             return Ok(row);
         }
@@ -1061,7 +1175,7 @@ mod tests {
     #[test]
     fn a_held_key_is_proved_by_its_own_secret_and_a_name_stands_for_its_live_key() {
         let held = HeldKeys::default();
-        held.put(row("k1", "key-a", Some(&["*", "!addNote"])));
+        held.put(row("k1", "key-a", Some(&["*", "!addNote"])), 50);
         let key = held.prove("ordo-key-v1:k1:s3cret").expect("its secret");
         assert!(key.opens("std.notes.list") && !key.opens("addNote"));
         for wrong in [
@@ -1077,24 +1191,92 @@ mod tests {
         assert_eq!(named(100), None, "expired");
 
         // Revoked, then its name given to another key.
-        held.put(KeyRow {
-            revoked_at: Some(20),
-            ..row("k1", "key-a", None)
-        });
+        held.put(
+            KeyRow {
+                revoked_at: Some(20),
+                ..row("k1", "key-a", None)
+            },
+            50,
+        );
         assert_eq!(named(50), None, "revoked");
-        held.put(row("k2", "key-a", None));
+        held.put(row("k2", "key-a", None), 50);
         assert_eq!(named(50).as_deref(), Some("k2"));
 
         // A public key is proved by no secret, and a narrowing that does not
         // read opens nothing.
-        held.put(KeyRow {
-            credential: Credential::PublicKey(hash_of("s3cret")),
-            ..row("k3", "key-c", None)
-        });
+        held.put(
+            KeyRow {
+                credential: Credential::PublicKey(hash_of("s3cret")),
+                ..row("k3", "key-c", None)
+            },
+            50,
+        );
         assert!(held.prove("ordo-key-v1:k3:s3cret").is_none());
-        held.put(row("k4", "key-d", Some(&["/(/"])));
+        held.put(row("k4", "key-d", Some(&["/(/"])), 50);
         assert!(held.prove("ordo-key-v1:k4:s3cret").is_none());
         assert!(held.live_named("key-d", 50).is_none());
+    }
+
+    #[test]
+    fn an_ended_key_opens_nothing_and_its_lines_are_not_read() {
+        let held = HeldKeys::default();
+        // Lines that would not read, on a key already ended.
+        held.put(row("k1", "key-a", Some(&["/(/"])), 100);
+        let key = held.prove("ordo-key-v1:k1:s3cret").expect("still named");
+        assert_eq!(key.row().state(100), "expired");
+        assert!(!key.opens("addNote"));
+    }
+
+    /// The race: a read begins, the key is revoked here, and the read ends
+    /// with the row as it was. A regression admits the revoked key again
+    /// until the next refresh.
+    #[tokio::test]
+    async fn a_read_that_began_before_a_revocation_does_not_bring_the_key_back() {
+        let held = HeldKeys::default();
+        let live = row("k1", "key-a", None);
+        let revoked = KeyRow {
+            revoked_at: Some(20),
+            ..live.clone()
+        };
+        held.put(live.clone(), 50);
+        let reads = std::cell::Cell::new(0);
+        let n = held
+            .reload_from(
+                || {
+                    reads.set(reads.get() + 1);
+                    let rows = if reads.get() == 1 {
+                        held.put(revoked.clone(), 50);
+                        vec![live.clone()]
+                    } else {
+                        vec![revoked.clone()]
+                    };
+                    async move { Ok(rows) }
+                },
+                50,
+            )
+            .await
+            .expect("read");
+        assert_eq!((n, reads.get()), (1, 2), "the older rows are read again");
+        assert!(held.live_named("key-a", 50).is_none());
+        let key = held.prove("ordo-key-v1:k1:s3cret").expect("held");
+        assert_eq!(key.row().state(50), "revoked");
+    }
+
+    #[test]
+    fn a_narrowing_past_its_most_lines_or_bytes_is_refused_naming_the_setting() {
+        let s = KeySettings {
+            default_days: 90,
+            max_per_grant: 20,
+            ops_max_lines: 2,
+            ops_max_bytes: 10,
+        };
+        let ops = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(s.fits(None).is_ok());
+        assert!(s.fits(Some(&ops(&["addNote", "*"]))).is_ok());
+        let why = s.fits(Some(&ops(&["*", "*", "*"]))).unwrap_err();
+        assert!(why.to_string().contains(OPS_MAX_LINES.name), "{why}");
+        let why = s.fits(Some(&ops(&["addNoteLong"]))).unwrap_err();
+        assert!(why.to_string().contains(OPS_MAX_BYTES.name), "{why}");
     }
 
     #[test]
@@ -1102,6 +1284,8 @@ mod tests {
         let s = |default_days| KeySettings {
             default_days,
             max_per_grant: 1,
+            ops_max_lines: 100,
+            ops_max_bytes: 8_192,
         };
         assert_eq!(DEFAULT_DAYS.default(), 90);
         let ends = |days, life| s(days).end(life, 1_000).unwrap();

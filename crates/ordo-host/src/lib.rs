@@ -95,6 +95,7 @@ pub mod share_links;
 pub mod share_ops;
 pub mod signin_ops;
 pub mod sinks;
+pub mod stale_grace;
 pub mod supervisor;
 pub mod tenant_erased_ops;
 pub mod tenant_ops;

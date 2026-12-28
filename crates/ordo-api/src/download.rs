@@ -314,6 +314,22 @@ async fn prepare(
                 .with_op(DOWNLOAD_NAME),
             ));
         }
+        CallerKind::Grantee => {
+            return Err(recorded(
+                state,
+                Some(token),
+                named_space(headers),
+                DOWNLOAD_NAME,
+                DoorRefusal::DownloadNotForCaller,
+                ApiError::new(
+                    ErrorCode::AccessDenied,
+                    "a person's own download is closed to an API key and to another \
+                     deployment, and no setting opens it to one. The person downloads their \
+                     own data when signed in here",
+                )
+                .with_op(DOWNLOAD_NAME),
+            ));
+        }
     }
     let space = headers
         .get(SPACE_HEADER)

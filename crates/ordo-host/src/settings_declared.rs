@@ -396,6 +396,8 @@ pub static NUMBERS: &[Number] = &[
     ordo_peer::peer_reads::BATCH_KEYS,
     ordo_peer::grant_keys::DEFAULT_DAYS,
     ordo_peer::grant_keys::MAX_PER_GRANT,
+    ordo_peer::grant_keys::OPS_MAX_LINES,
+    ordo_peer::grant_keys::OPS_MAX_BYTES,
 ];
 
 /// The declaration of `name`, when it has one.

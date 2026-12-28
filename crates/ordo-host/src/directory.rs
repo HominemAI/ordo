@@ -124,30 +124,9 @@ impl ReadFault {
     }
 }
 
-/// The setting that bounds how long a space's last good member list is
-/// served while its database cannot be read for a passing reason.
-pub const STALE_GRACE_SETTING: &str = "ORDO_DOOR_STALE_GRACE_SECS";
-/// Its default, in seconds.
-pub const STALE_GRACE_DEFAULT_SECS: u64 = 60;
-/// Its ceiling, in seconds (one day). A removed member keeps access this
-/// long at most, so the ceiling is a safety bound, not a recommendation.
-pub const STALE_GRACE_MAX_SECS: u64 = 86_400;
-
-/// Parse [`STALE_GRACE_SETTING`]: unset or empty is the default; `0` turns
-/// the grace off (deny at once); anything else that is not a whole number of
-/// seconds up to the ceiling is an error naming the setting.
-pub fn stale_grace_from(raw: Option<&str>) -> Result<std::time::Duration, String> {
-    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
-        return Ok(std::time::Duration::from_secs(STALE_GRACE_DEFAULT_SECS));
-    };
-    match raw.parse::<u64>() {
-        Ok(n) if n <= STALE_GRACE_MAX_SECS => Ok(std::time::Duration::from_secs(n)),
-        _ => Err(format!(
-            "`{raw}` is not a number of seconds from 0 to {STALE_GRACE_MAX_SECS}; 0 denies a              space at once when its members cannot be read, unset it for the default, \
-             {STALE_GRACE_DEFAULT_SECS}"
-        )),
-    }
-}
+pub use crate::stale_grace::{
+    stale_grace_from, STALE_GRACE_DEFAULT_SECS, STALE_GRACE_MAX_SECS, STALE_GRACE_SETTING,
+};
 
 /// Reads made before taking the [`Cache`]'s lock, handed to
 /// [`Cache::build`].

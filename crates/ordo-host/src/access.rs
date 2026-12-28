@@ -654,17 +654,27 @@ impl IdentityAccess {
             return peer_door::PeerDecision::Unknown;
         };
         let ispace = ordo_identity::principal::SpaceId(space.to_string());
-        if let Some(refused) =
-            peer.outside_its_narrowing(token, space, op, || self.engine.reads_in(&ispace, op))
-        {
-            return refused;
-        }
-        let decided = peer.decide(
+        let decided = peer.decide_call(
             token,
             space,
             op,
             self.console_home.get().map(String::as_str),
+            || self.engine.reads_in(&ispace, op),
         );
+        // A key is asked in the deployment's own space too, where a grantee
+        // deployment's call is not (owner, 2026-12-27).
+        let is_key = crate::grant_keys::is_key_shape(token);
+        let asks_reauth = || {
+            !matches!(
+                self.engine.step_up_in(&ispace, op, None),
+                ordo_identity::StepUpRequirement::None
+            )
+        };
+        if let peer_door::PeerDecision::AsItself { grantee, subject } = &decided {
+            if is_key && asks_reauth() && !peer.keys_pass_reauth() {
+                return peer_door::key_needs_reauth(grantee, op, subject.clone());
+            }
+        }
         let peer_door::PeerDecision::LetIn {
             grantee,
             from,
@@ -676,11 +686,11 @@ impl IdentityAccess {
         if self.erased(space) {
             return peer_door::not_let_in(&grantee, op, &from, subject);
         }
-        let asks_reauth = !matches!(
-            self.engine.step_up_in(&ispace, op, None),
-            ordo_identity::StepUpRequirement::None
-        );
-        if asks_reauth && !peer_door::LET_IN_PASSES_REAUTH {
+        if is_key {
+            if asks_reauth() && !peer.keys_pass_reauth() {
+                return peer_door::key_needs_reauth(&grantee, op, subject);
+            }
+        } else if asks_reauth() && !peer_door::LET_IN_PASSES_REAUTH {
             return peer_door::PeerDecision::Refused {
                 decision: ordo_secevent::RecordedDecision::StepUpRequired,
                 subject,
@@ -958,6 +968,11 @@ impl AccessChecker for IdentityAccess {
     }
 
     fn caller_kind(&self, token: &str) -> ordo_api::CallerKind {
+        // By its shape: such a token never verifies below, and one that
+        // proves nothing is no person either.
+        if peer_door::decides(token) {
+            return ordo_api::CallerKind::Grantee;
+        }
         let now = ordo_identity::Timestamp((self.now)());
         match ordo_identity::verify(&self.key, token, now) {
             Ok(c) if c.delegation.is_some() => ordo_api::CallerKind::Delegated,

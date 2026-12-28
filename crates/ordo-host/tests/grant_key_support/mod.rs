@@ -4,14 +4,15 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_conformance::{Fixture, Pg, RunOnPsql, FIXTURE, SEED};
-use ordo_host::grant_keys::{GrantKeyOps, GrantKeys, KeySettings, FROM_BROWSERS_ENV, ISSUE, KEYS};
+use ordo_host::grant_keys::{GrantKeyOps, GrantKeys, KeySettings, ISSUE, KEYS};
 use ordo_host::grantee_grants as cg;
 use ordo_host::grants::PgGrantRegistry;
 use ordo_host::pause::PausePolicy;
@@ -61,7 +62,12 @@ grant everything as itself {
 pub const SETTINGS: KeySettings = KeySettings {
     default_days: 90,
     max_per_grant: 3,
+    ops_max_lines: 100,
+    ops_max_bytes: 8_192,
 };
+
+/// The settings of a test's doors, by name. Read as the door reads each.
+pub type Vars = Arc<Mutex<HashMap<&'static str, String>>>;
 
 pub struct Harness {
     pub state: ApiState,
@@ -74,24 +80,18 @@ pub struct Harness {
     pub peer: Arc<PeerDoor>,
     /// The clock of the key ops and of `peer`, at [`NOW`] to begin with.
     pub clock: Arc<AtomicU64>,
-    /// Is `ORDO_GRANT_KEYS_FROM_BROWSERS` on?
-    pub browsers: Arc<AtomicBool>,
+    /// The settings `peer` reads: none to begin with.
+    pub vars: Vars,
 }
 
 /// A door that proves keys, as each replica holds one.
-pub fn peer_door(
-    pool: &ordo_exec::Pool,
-    clock: &Arc<AtomicU64>,
-    browsers: &Arc<AtomicBool>,
-) -> Arc<PeerDoor> {
-    let (clock, browsers) = (clock.clone(), browsers.clone());
+pub fn peer_door(pool: &ordo_exec::Pool, clock: &Arc<AtomicU64>, vars: &Vars) -> Arc<PeerDoor> {
+    let (clock, vars) = (clock.clone(), vars.clone());
     Arc::new(PeerDoor::new(
         None::<Arc<ordo_host::identity_keys::IdentityKeys>>,
         None,
         Some(pool.clone()),
-        Arc::new(move |k: &str| {
-            (k == FROM_BROWSERS_ENV && browsers.load(Ordering::SeqCst)).then(|| "on".into())
-        }),
+        Arc::new(move |k: &str| vars.lock().unwrap().get(k).cloned()),
         Arc::new(move || clock.load(Ordering::SeqCst)),
     ))
 }
@@ -101,6 +101,17 @@ pub async fn harness(db: &str) -> Harness {
 }
 
 pub async fn harness_with(db: &str, policy: PresencePolicy, settings: KeySettings) -> Harness {
+    harness_asking(db, policy, settings, &[]).await
+}
+
+/// [`harness_with`], whose engine asks a reauth for `asks` too, as it is
+/// told for a platform op `ORDO_STEP_UP_REQUIRED_OPS` names.
+pub async fn harness_asking(
+    db: &str,
+    policy: PresencePolicy,
+    settings: KeySettings,
+    asks: &[&str],
+) -> Harness {
     let f = Arc::new(
         Fixture::from_source(&format!("{FIXTURE}\n{GRANTS}"), SEED).expect("the program compiles"),
     );
@@ -165,10 +176,13 @@ pub async fn harness_with(db: &str, policy: PresencePolicy, settings: KeySetting
             Some(who.into()),
         ]);
     }
-    let engine = Arc::new(
+    let mut engine =
         ordo_host::engine_from_members_with(&f, &rows, &policy, &PausePolicy::deployment_only())
-            .expect("engine"),
-    );
+            .expect("engine");
+    for op in asks {
+        engine.require_step_up(op);
+    }
+    let engine = Arc::new(engine);
     let access = Arc::new(SwappableAccess::new(ordo_host::IdentityAccess::sharing(
         engine.clone(),
         TokenKey::from_secret(&SECRET),
@@ -177,8 +191,8 @@ pub async fn harness_with(db: &str, policy: PresencePolicy, settings: KeySetting
     )));
     access.wire_console_home(HOME);
     let clock = Arc::new(AtomicU64::new(NOW));
-    let browsers = Arc::new(AtomicBool::new(false));
-    let peer = peer_door(&pool, &clock, &browsers);
+    let vars = Vars::default();
+    let peer = peer_door(&pool, &clock, &vars);
     access.wire_peer(peer.clone());
     let deployment = platform_ops::pinned_with_platform_ops(
         "grant-keys-test",
@@ -241,8 +255,22 @@ pub async fn harness_with(db: &str, policy: PresencePolicy, settings: KeySetting
         access,
         peer,
         clock,
-        browsers,
+        vars,
     }
+}
+
+/// `version` serving with `grants`, as an apply leaves it.
+pub async fn serve(h: &Harness, version: &str, grants: &[cg::Expanded]) {
+    cg::store(&h.pool, version, grants).await.expect("stored");
+    h.pool
+        .rows(&format!(
+            "INSERT INTO \"$artifacts\" (\"version\", \"artifact\", \"source\", \"ddl\", \
+             \"applied_at\", \"actor\") VALUES ('{version}', '{{}}', '', '', 0, 'test'); \
+             INSERT INTO \"$activations\" (\"version\", \"at\", \"actor\") \
+             VALUES ('{version}', 0, 'test')"
+        ))
+        .await
+        .expect("serving");
 }
 
 /// A signed-in person's token; `touched` when they gave a reauth just now.

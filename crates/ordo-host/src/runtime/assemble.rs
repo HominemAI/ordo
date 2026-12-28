@@ -2005,6 +2005,14 @@ async fn wire_identity_service(
             }
         }
     }
+    // A deployment tied to a grant before API keys took the names that begin
+    // `key-` would find its every call refused.
+    if let Some(detail) = peer_door.grant_tied_to_a_key_name() {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_GRANTEE_<NAME>_CLIENT",
+            detail,
+        });
+    }
     Ok(peer_door)
 }
 

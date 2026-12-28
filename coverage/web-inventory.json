@@ -322,6 +322,7 @@
     "crates/ordo-host/src/first_program.rs",
     "crates/ordo-host/src/fleet.rs",
     "crates/ordo-host/src/fn_runs.rs",
+    "crates/ordo-host/src/fn_runs/op_names.rs",
     "crates/ordo-host/src/functions.rs",
     "crates/ordo-host/src/grant_key_browsers.rs",
     "crates/ordo-host/src/grant_key_ops.rs",
@@ -340,11 +341,13 @@
     "crates/ordo-host/src/platform_ops/all_names.rs",
     "crates/ordo-host/src/platform_ops/dispatch.rs",
     "crates/ordo-host/src/platform_ops/executor.rs",
+    "crates/ordo-host/src/platform_ops/families.rs",
     "crates/ordo-host/src/platform_ops/gates.rs",
     "crates/ordo-host/src/platform_ops/handles.rs",
     "crates/ordo-host/src/platform_ops/kit.rs",
     "crates/ordo-host/src/platform_ops/manifest.rs",
     "crates/ordo-host/src/platform_ops/names.rs",
+    "crates/ordo-host/src/platform_ops/run_family.rs",
     "crates/ordo-host/src/platform_ops/specs.rs",
     "crates/ordo-host/src/presence.rs",
     "crates/ordo-host/src/presence/upstream.rs",
@@ -369,6 +372,7 @@
     "crates/ordo-host/src/runtime/serving.rs",
     "crates/ordo-host/src/runtime/supervisor.rs",
     "crates/ordo-host/src/secrets.rs",
+    "crates/ordo-host/src/secrets/op_names.rs",
     "crates/ordo-host/src/security_key.rs",
     "crates/ordo-host/src/serve.rs",
     "crates/ordo-host/src/settings.rs",
@@ -3066,17 +3070,17 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/fn_runs.rs",
+      "file": "crates/ordo-host/src/fn_runs/op_names.rs",
       "expression": "std.deployment.functionRuns",
       "symbol": "RUNS",
-      "id": "crates/ordo-host/src/fn_runs.rs:operation-candidate:std.deployment.functionRuns"
+      "id": "crates/ordo-host/src/fn_runs/op_names.rs:operation-candidate:std.deployment.functionRuns"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/fn_runs.rs",
+      "file": "crates/ordo-host/src/fn_runs/op_names.rs",
       "expression": "std.deployment.functionRun",
       "symbol": "RUN",
-      "id": "crates/ordo-host/src/fn_runs.rs:operation-candidate:std.deployment.functionRun"
+      "id": "crates/ordo-host/src/fn_runs/op_names.rs:operation-candidate:std.deployment.functionRun"
     },
     {
       "kind": "operation-candidate",
@@ -3136,24 +3140,24 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/secrets.rs",
+      "file": "crates/ordo-host/src/secrets/op_names.rs",
       "expression": "std.deployment.setSecret",
       "symbol": "SET",
-      "id": "crates/ordo-host/src/secrets.rs:operation-candidate:std.deployment.setSecret"
+      "id": "crates/ordo-host/src/secrets/op_names.rs:operation-candidate:std.deployment.setSecret"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/secrets.rs",
+      "file": "crates/ordo-host/src/secrets/op_names.rs",
       "expression": "std.deployment.secrets",
       "symbol": "LIST",
-      "id": "crates/ordo-host/src/secrets.rs:operation-candidate:std.deployment.secrets"
+      "id": "crates/ordo-host/src/secrets/op_names.rs:operation-candidate:std.deployment.secrets"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/secrets.rs",
+      "file": "crates/ordo-host/src/secrets/op_names.rs",
       "expression": "std.deployment.removeSecret",
       "symbol": "REMOVE",
-      "id": "crates/ordo-host/src/secrets.rs:operation-candidate:std.deployment.removeSecret"
+      "id": "crates/ordo-host/src/secrets/op_names.rs:operation-candidate:std.deployment.removeSecret"
     },
     {
       "kind": "route-candidate",

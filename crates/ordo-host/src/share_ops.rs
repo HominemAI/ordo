@@ -63,7 +63,7 @@ use crate::member_ops::MemberOps;
 use crate::tickets::{Purpose, TicketSpec, Tickets, MAX_TTL_SECS};
 
 mod op_names;
-pub use op_names::{GRANT_PREFIX, OPS, REVOKE_SHARE, SHARE, SHARES};
+pub use op_names::{GRANT_PREFIX, REVOKE_SHARE, SHARE, SHARES};
 
 /// The setting a deployment owner may use to cap a share's lifetime.
 /// Unset means no ceiling: the platform imposes none of its own.

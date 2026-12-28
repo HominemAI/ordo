@@ -69,9 +69,6 @@ use serde_json::json;
 
 pub const SET_SELF_SERVE: &str = "std.deployment.setSelfServe";
 
-/// Every op of this module, for registration.
-pub const OPS: [&str; 1] = [SET_SELF_SERVE];
-
 pub const MODE_ENV: &str = "ORDO_PROVISION_SELF_SERVE";
 pub const PER_HOUR_ENV: &str = "ORDO_PROVISION_SIGNUPS_PER_HOUR";
 

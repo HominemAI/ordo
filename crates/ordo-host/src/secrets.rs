@@ -48,11 +48,8 @@ use ordo_exec::{sql_lit, Pool};
 use ordo_identity::{FaultClass, StoreFault};
 use serde_json::{json, Value};
 
-pub const SET: &str = "std.deployment.setSecret";
-pub const LIST: &str = "std.deployment.secrets";
-pub const REMOVE: &str = "std.deployment.removeSecret";
-/// Every op of this module, for registration and the owner-only list.
-pub const OPS: [&str; 3] = [SET, LIST, REMOVE];
+pub(crate) mod op_names;
+pub use op_names::{LIST, REMOVE, SET};
 
 /// The longest secret name.
 pub const MAX_NAME: usize = 64;

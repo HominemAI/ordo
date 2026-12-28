@@ -9,9 +9,6 @@ pub const REVOKE_SHARE: &str = "std.space.revokeShare";
 /// `small-readbacks`). The seat id is what `revokeShare` takes.
 pub const SHARES: &str = "std.space.shares";
 
-/// Every op of this module, for registration.
-pub const OPS: [&str; 3] = [SHARE, REVOKE_SHARE, SHARES];
-
 /// Every share grant's id starts with this
 /// ([`ordo_identity::grants::SHARE_GRANT_PREFIX`]).
 pub use ordo_identity::grants::SHARE_GRANT_PREFIX as GRANT_PREFIX;

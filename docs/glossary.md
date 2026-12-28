@@ -294,6 +294,17 @@ note_viewer's pinned notes (`plan-federation-service-spaces.md`). Owned by:
 
 Before 2026-12-10 this was written 'holder'; the word is retired.
 
+## external service
+
+A registered caller that is not an Ordo deployment and only calls: an app
+developer's own script, a cron job, or another party's software. It is never a
+person, has no pages, and nobody signs in to it. A **grantee** is another Ordo
+deployment, and a **service account** (planned) is a member of a tenant that
+is not a person. An external service proves itself with a signed key
+registered at the identity service today, and soon with a pasted key under a
+`grant <name> as itself` block. Read more in `howto-identity.md` and
+`design-public-path.md`.
+
 ## capability token
 
 The credential a synthetic caller (agent, source, API client) presents.
@@ -666,9 +677,9 @@ itself: "query → `each ->` → propose writes," compiled like every op, with
 scopes *derived* from the ops the body uses. The language has no I/O, so a rule
 cannot misbehave and sandboxing is moot. **Tier 2 services** are heavy
 intelligence (LLM categorizers, vision) living *outside* the platform as
-external service-principals calling the generated API with capability tokens
-and declared egress. A routine hosts no foreign code. The only code the
-platform runs for an app is a backend function (`howto-functions.md`): a
+external services (see **external service**) calling the generated API with
+capability tokens and declared egress. A routine hosts no foreign code. The
+only code the platform runs for an app is a backend function (`howto-functions.md`): a
 WebAssembly module that a page calls, with declared egress and limits. A
 routine does not start one yet. Owned by:
 `definition-language.md` §8 (Routines, two tiers). Ignorable until your app

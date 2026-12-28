@@ -4,7 +4,7 @@
 //! | Command | What |
 //! |---|---|
 //! | `invite [--label <text>] [--role admin] [--deployment <handle>]` | a new admin's invite link; also recovery when every passkey is lost. With `--deployment`, the joiner is a member of that registered deployment only |
-//! | `deployment add <handle> [--origin <origin>]... [--return <url>]... [--sign-up invite\|open]` | register a deployment that signs in here (`crate::deployments`): a console's origin with `--origin`, an app's callback with `--return` alone, a program that only calls with `--grantee-key <key>` alone; sign-up is by invite unless `open` |
+//! | `deployment add <handle> [--origin <origin>]... [--return <url>]... [--sign-up invite\|open]` | register a deployment that signs in here (`crate::deployments`): a console's origin with `--origin`, an app's callback with `--return` alone, an external service with `--grantee-key <key>` alone; sign-up is by invite unless `open` |
 //! | `deployment set <handle> [--origin <origin>]... [--no-origins] [--return <url>]...` | replace its client origins, its return URLs, or both |
 //! | `deployment sign-up <handle> invite\|open` | change how people join it |
 //! | `deployment grantee-key <handle> <key>\|--none [--overlap-secs <n>]` | set, replace or remove the public half of its grantee key (a replaced key stops at once unless `--overlap-secs` keeps it), which lets it call another deployment (`crate::exchange`); `deployment add` takes it too, as `--grantee-key <key>` |
@@ -160,7 +160,7 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                     .map_err(|e| e.to_string())?;
                 if made.calls_only() {
                     return Ok(format!(
-                        "Registered `{}`. It only calls: it has no pages, and nobody signs in \
+                        "Registered `{}`. It is an external service: it has no pages, and nobody signs in \
                          to it.\nIt asks for its tokens at {}{}, with a client assertion signed \
                          with its grantee key.\n",
                         made.handle,
@@ -238,7 +238,7 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                 for d in list {
                     if d.calls_only() {
                         out.push_str(&format!(
-                            "{}  calls only: no pages, nobody signs in  grantee key: {}\n",
+                            "{}  external service: no pages, nobody signs in  grantee key: {}\n",
                             d.handle,
                             if d.grantee_key.is_some() {
                                 "set"

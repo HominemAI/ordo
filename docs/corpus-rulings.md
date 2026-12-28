@@ -12714,7 +12714,9 @@ to be the most common. That is ask 14 on the same task.
 - **A replacement key is let in by its name, 2026-12-27** (owner, board, `api-keys-a-key-under-a` ask 21): "Yes". The question: a tenant lets a deployment owner's key in by the key's name, so a replacement key with the same name is let in with no new step from the tenant. Reasoning put to the owner: the tenant trusts the deployment owner's named key, and replacing a key should not need every tenant to act. The cost stated with it: a replacement may be narrowed differently.
 - **A triggered function may call a delete in its `uses`, 2026-12-27** (owner, board, `backend-functions-started-by-a-schedule` ask 7): "Yes...". The question: whether a triggered function, which runs as itself and for no person, may call a delete op named in its `uses` without `ORDO_DELEGABLE_OPS` listing that op. Reasoning put to the owner: that setting guards deletes made for a person by a delegated token; a triggered function's `uses` is already its list.
 
-## 2026-12-27: the console introduces itself to the host it starts
+## 2026-12-27: the console and the host it starts (a discussion, NOT a ruling)
+
+- **Not ruled.** The lead recorded this as a ruling too early; the owner: "this is a conversation". The owner's words below are kept as said. The "what is built from it" line is the lead's proposal only, and nothing is built.
 
 - Board task `ordo-login-does-not-work-without`, settled in chat. The lead had filed "ordo login does not work without an identity service" and asked whether the CLI should sign in against the built-in sign-in. The owner's words, in order:
   - On passing a token by hand: "unacceptable... It should be retrieveable via the console".

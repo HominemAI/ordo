@@ -519,6 +519,51 @@ async fn a_flipped_byte_in_any_member_is_caught_by_the_manifest() {
     }
 }
 
+// ── money places ─────────────────────────────────────────────────────────
+
+/// `places.jsonl` says how many places each money field has, and each
+/// change `$places` recorded. A regression looks like amounts from before
+/// and after a rescale reading as the same kind of number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_records_each_money_fields_places_and_its_rescales() {
+    let pg = scratch("ordo_exp_places");
+    let keys = keys();
+    let art = artifact_of("v1", BEFORE);
+    deploy(&pg, &art);
+    let pool = pool_for("ordo_exp_places").await;
+    pool.ensure_platform_tables().await.expect("platform");
+    pg.exec(ordo_exec::migrate::PLACES_DDL)
+        .expect("the places table");
+    pg.exec(&ordo_exec::migrate::places_insert(
+        "orders", "total", 2, 0, true, "rescale", "v1", 0,
+    ))
+    .expect("one rescale");
+
+    let schema = schema_of(BEFORE);
+    let space = SpaceId(SPACE.into());
+    let mut bundle = MemoryBundle::new();
+    export_space(
+        &pool,
+        &request(&space, &schema, &art, &keys, SealedMode::Open),
+        &mut bundle,
+    )
+    .await
+    .expect("export");
+
+    assert_eq!(
+        lines(&bundle, "places.jsonl"),
+        [serde_json::json!({
+            "entity": "orders",
+            "field": "total",
+            "places": 0,
+            // No group had been written when it was applied.
+            "changes": [{ "from": 2, "to": 0, "choice": "rescale", "throughIdx": null }],
+        })]
+    );
+    assert_eq!(manifest(&bundle)["places"]["file"], "places.jsonl");
+    assert_eq!(manifest(&bundle)["places"]["fields"], 1);
+}
+
 // ── scoping, typing, and the members ─────────────────────────────────────
 
 /// The bundle holds this space's rows and no other space's, the members
@@ -565,6 +610,8 @@ async fn the_bundle_is_space_scoped_typed_and_complete() {
             "data/orders.jsonl",
             "data/vendors.jsonl",
             "manifest.json",
+            // The places of each money field's amounts.
+            "places.jsonl",
             // The tenant's own access profile, empty here: a space that never
             // changed its profile exports an empty one rather than none.
             "profile.json",

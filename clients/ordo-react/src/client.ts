@@ -65,6 +65,7 @@ import type { JsonValue } from '@hominemai/ordo-sdk/core/json.js';
 import {
   DOWNLOAD_NAME,
   downloadName,
+  mintsIdempotencyKey,
   opResponseOf,
   renewedBy,
   type OpResponse,
@@ -493,7 +494,10 @@ export class DescriptorClient {
 
     // Honored on POST/DELETE only, and the door ignores it on reads — but
     // sending one on a read would still be a lie about what this call is.
-    if (write) headers['Idempotency-Key'] = options.idempotencyKey ?? this.#newKey();
+    if (write) {
+      const key = options.idempotencyKey ?? (mintsIdempotencyKey(op.op) ? this.#newKey() : undefined);
+      if (key !== undefined) headers['Idempotency-Key'] = key;
+    }
 
     let url = `${this.#baseUrl}/op/${encodeURIComponent(op.op)}`;
     let body: string | undefined;

@@ -221,7 +221,8 @@ export class WriteCall<R = Row, C extends RefusalClass = RefusalClass> extends C
   /**
    * `.commit()`.
    *
-   * An idempotency key is minted per call unless one is supplied. Supply one
+   * An idempotency key is minted per call unless one is supplied, except for
+   * an op whose answer holds a secret (`mintsIdempotencyKey`). Supply one
    * to make a retry *replay* rather than re-execute. The key is honoured on
    * POST and DELETE only, and the door ignores it on reads; sending one on a
    * read would still be a lie about what the call is, so the client does not.

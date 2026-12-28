@@ -256,7 +256,7 @@ impl Spec {
             SpaceHdr::None => {}
             SpaceHdr::Is(t) => h.push(("X-Ordo-Space".into(), fill(w, o, t))),
         }
-        if !matches!(self.method, "GET" | "OPTIONS" | "HEAD") {
+        if !matches!(self.method, "GET" | "OPTIONS" | "HEAD") && actors::takes_key(&self.path) {
             h.push((
                 "Idempotency-Key".into(),
                 format!("catalog-{}", KEY.fetch_add(1, Ordering::SeqCst)),

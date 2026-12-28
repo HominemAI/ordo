@@ -279,6 +279,14 @@ pub enum ImportError {
         deployed: String,
         detail: String,
     },
+    /// `places.jsonl` says a money field's amounts are held at other places
+    /// than the destination declares. Loading them would move the point.
+    PlacesMismatch {
+        entity: String,
+        field: String,
+        bundle: u64,
+        deployed: u8,
+    },
     /// The bundle carries a column this schema does not declare, or the
     /// schema declares a field the bundle does not carry.
     FieldMismatch {
@@ -433,6 +441,17 @@ impl std::fmt::Display for ImportError {
             ImportError::BundleIncomplete { member, detail } => {
                 write!(f, "bundle_incomplete: `{member}` — {detail}")
             }
+            ImportError::PlacesMismatch {
+                entity,
+                field,
+                bundle,
+                deployed,
+            } => write!(
+                f,
+                "places_mismatch: `{entity}`.`{field}` is held at {bundle} places in the \
+                 bundle and this space declares {deployed}. Deploy the program that declares \
+                 money({bundle}) here, then import"
+            ),
             ImportError::ArtifactMismatch {
                 bundle,
                 deployed,
@@ -707,6 +726,8 @@ struct Manifest {
     digests: BTreeMap<String, String>,
     /// `profile.file`, when the exporter wrote one.
     profile_file: Option<String>,
+    /// `places.file`. A bundle made before it has none and still imports.
+    places_file: Option<String>,
     blobs_carried: bool,
     /// `blobs.objects`, the manifest's own count, kept beside the list
     /// below so the two can be checked against each other.
@@ -836,6 +857,11 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ImportError> {
             .and_then(|p| p.get("file"))
             .and_then(Value::as_str)
             .map(str::to_string),
+        places_file: v
+            .get("places")
+            .and_then(|p| p.get("file"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         blobs_carried: blobs
             .and_then(|b| b.get("carried"))
             .and_then(Value::as_bool)
@@ -887,6 +913,45 @@ fn member(
         }
     }
     Ok(Some(bytes))
+}
+
+/// Every money amount in the bundle is at the places the destination
+/// declares for its field, as `places.jsonl` records them. A line for a
+/// field this schema does not declare as money has no amount to load.
+fn check_places(mf: &Manifest, src: &dyn BundleSource, schema: &Schema) -> Result<(), ImportError> {
+    let Some(file) = &mf.places_file else {
+        return Ok(());
+    };
+    let bytes = member(src, mf, file)?.ok_or_else(|| ImportError::BundleIncomplete {
+        member: file.clone(),
+        detail: "the manifest names it and the bundle does not have it".into(),
+    })?;
+    let body = String::from_utf8(bytes)
+        .map_err(|e| ImportError::Bundle(format!("`{file}` is not UTF-8: {e}")))?;
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| ImportError::Bundle(format!("`{file}` does not parse: {e}")))?;
+        let entity = field_str(&v, "entity")?;
+        let field = field_str(&v, "field")?;
+        let held = v.get("places").and_then(Value::as_u64).ok_or_else(|| {
+            ImportError::Bundle(format!("`{file}` gives no places for `{entity}`.`{field}`"))
+        })?;
+        let declared = schema
+            .native(&entity)
+            .and_then(|e| e.declared().find(|f| f.name == field))
+            .and_then(ordo_schema::diff::declared_places);
+        if let Some((true, deployed)) = declared {
+            if held != u64::from(deployed) {
+                return Err(ImportError::PlacesMismatch {
+                    entity,
+                    field,
+                    bundle: held,
+                    deployed,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── value encoding, derived ──────────────────────────────────────────────
@@ -1417,6 +1482,8 @@ pub async fn import_space(
             },
         });
     }
+
+    check_places(&mf, src, schema)?;
 
     // The order the manifest states, narrowed to the entities it carries a
     // file for. Following the manifest and nothing else is the property the

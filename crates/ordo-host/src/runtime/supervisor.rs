@@ -92,6 +92,7 @@ pub(super) async fn start_supervisor(
             listeners: listeners.iter().map(|l| l.key()).collect(),
             timing: crate::supervisor::Timing {
                 quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
+                busy_raise_after: crate::settings_declared::WORKER_BUSY_RAISE.read_duration()?,
                 ..Default::default()
             },
             ticks,

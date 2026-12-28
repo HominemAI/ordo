@@ -63,6 +63,18 @@ describe('platform ops through the hooks', () => {
     expect(m.result.current.source).toBe('network');
   });
 
+  it('sends no idempotency key with shareLink, whose answer holds a secret', async () => {
+    const door = new MockDoor().program({ body: { rows: [{ link: 'lks_x', id: 'lnk_1' }] } });
+    const m = await mount(() => useCommit('std.space.shareLink'), { client: client(door, { iface: withSharing() }) });
+    mounted = m;
+    await act(async () => {
+      await m.result.current.commit({ ops: 'myNotes', rows: '[]' });
+    });
+    expect(m.result.current.state.status).toBe('committed');
+    expect(door.last.method).toBe('POST');
+    expect(door.last.headers['Idempotency-Key']).toBeUndefined();
+  });
+
   it('shows the door’s refusal as a typed refusal for a token that may not share', async () => {
     const door = new MockDoor().always(denied);
     const m = await mount(() => useCommit('std.space.shareLink'), { client: client(door, { iface: withSharing() }) });

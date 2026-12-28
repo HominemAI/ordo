@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use ordo_api::{BoundParams, ExecError, ExecOutcome, OpExecutor, OpSpec, ReplayLease};
+use ordo_api::{BoundParams, ErrorCode, ExecError, ExecOutcome, OpExecutor, OpSpec, ReplayLease};
 
 use super::gates::is_platform_op;
 use super::PlatformOps;
@@ -77,7 +77,7 @@ impl OpExecutor for PlatformExecutor {
                 .inner
                 .execute_sized(op, space, bound, refine, page, lease, page_rows);
         }
-        if let Err(e) = crate::grant_keys::refuse_replay(&op.name, lease.is_some()) {
+        if let Err(e) = refuse_replay(&op.name, lease.is_some()) {
             return Box::pin(async move { Err(e) });
         }
         Box::pin(async move {
@@ -96,4 +96,28 @@ impl OpExecutor for PlatformExecutor {
                 .map(ExecOutcome::Ran)
         })
     }
+}
+
+/// Refuse an `Idempotency-Key` on a write whose answer holds a secret shown
+/// once: the replay cache keeps a write's whole answer, and nothing may keep
+/// that. Both SDK clients mint no key for these ops (`mintsIdempotencyKey`).
+fn refuse_replay(op: &str, keyed: bool) -> Result<(), ExecError> {
+    if !keyed {
+        return Ok(());
+    }
+    let (secret, nothing, lost) = match op {
+        crate::grant_keys::ISSUE => ("key's", "was issued", "revoke that key and issue another"),
+        crate::share_links::SHARE_LINK => {
+            ("link's", "was shared", "revoke that link and make another")
+        }
+        _ => return Ok(()),
+    };
+    Err(ExecError::new(
+        ErrorCode::InvalidParam,
+        format!(
+            "{op} takes no `Idempotency-Key` header: the answer holds the {secret} secret, \
+             and the header would keep a copy of it for a retry. Nothing {nothing}. Fix: \
+             send the call without it; if an answer is lost, {lost}"
+        ),
+    ))
 }

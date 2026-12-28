@@ -20,9 +20,9 @@
 //! - its grantee key's public half, when it calls another deployment
 //!   ([`crate::exchange`], `plan-federation-grants.md` 5).
 //!
-//! **A program that only calls** registers its handle and its grantee key,
-//! with no client origin and no return URL (owner, 2026-12-27). It need not
-//! run Ordo. It has no page, so no browser is trusted for it and no person
+//! **An external service** registers its handle and its grantee key, with no
+//! client origin and no return URL (owner, 2026-12-27). It only calls, and
+//! need not run Ordo. It has no page, so no browser is trusted for it and no person
 //! can join it or sign in to it ([`Registered::calls_only`]).
 //!
 //! **Who may have a token for which deployment.** A person holds the
@@ -167,8 +167,8 @@ impl Registered {
         })
     }
 
-    /// It has no client origin and no return URL: a program that calls and
-    /// has no pages. Nobody signs in to it, so it takes no member.
+    /// It has no client origin and no return URL: an external service, with
+    /// no pages. Nobody signs in to it, so it takes no member.
     pub fn calls_only(&self) -> bool {
         self.client_origins.is_empty() && self.return_urls.is_empty()
     }
@@ -276,7 +276,7 @@ impl Registration {
 
     /// Checked: a handle that is not the home's, and at least 1 client
     /// origin or 1 return URL, each https unless loopback, or a grantee key
-    /// alone, for a program that only calls ([`Registered::calls_only`]). A
+    /// alone, for an external service ([`Registered::calls_only`]). A
     /// return URL may sit on any origin. No return URL given means each
     /// client origin's root.
     pub fn check(&self, home: &str) -> Result<Registered, IdentityError> {
@@ -343,8 +343,8 @@ impl Registration {
                      console's (`clientOrigins`, `--origin`, such as \
                      https://console.example.com), or 1 return URL, an app's callback \
                      (`returnUrls`, `--return`, such as \
-                     https://notes.example.com/auth/callback/accounts). A program that only \
-                     calls has no pages: register it with its grantee key instead \
+                     https://notes.example.com/auth/callback/accounts). An external service \
+                     has no pages: register it with its grantee key instead \
                      (`granteeKey`, `--grantee-key`)"
                         .into(),
                 ));
@@ -369,8 +369,8 @@ impl Registration {
 /// The refusal of any way in for people to a registration with no pages.
 fn no_people(handle: &str) -> IdentityError {
     IdentityError::BadRequest(format!(
-        "`{handle}` has no client origin and no return URL: it only calls, so nobody signs in \
-         to it. To let people in, register it with an address (`--origin` or `--return`), or \
+        "`{handle}` has no client origin and no return URL: it is an external service, so nobody \
+         signs in to it. To let people in, register it with an address (`--origin` or `--return`), or \
          give it one: `ordo-identity-service deployment set {handle} --return <url>`"
     ))
 }
@@ -739,7 +739,7 @@ pub async fn set_addresses(
             .unwrap_or_else(|| was.return_urls.clone()),
         sign_up: was.sign_up,
         // Left out, so the last address cannot be dropped: a deployment may
-        // have members, and a program that only calls has none.
+        // have members, and an external service has none.
         grantee_key: None,
     };
     let mut reg = next.check(home)?;
@@ -1072,7 +1072,7 @@ pub async fn mark_signed_in(
 /// Make `person` a member of `target` with `role` ([`ROLE_ADMIN`] or
 /// [`ROLE_MEMBER`]), inside `tx`. For the home, it gives the account home
 /// access. An admin asked of an app member makes them an admin; a member
-/// asked of an admin changes nothing. A program that only calls takes no
+/// asked of an admin changes nothing. An external service takes no
 /// member, whichever way in was used. Recorded.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_member(
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(both.return_urls, vec!["https://app.hal.example.com/cb"]);
     }
 
-    /// A program that only calls names its key and no address. An empty
+    /// An external service names its key and no address. An empty
     /// list allows nothing: no return, no redirect, no member.
     #[test]
     fn a_grantee_key_alone_registers_a_program_that_allows_no_address() {

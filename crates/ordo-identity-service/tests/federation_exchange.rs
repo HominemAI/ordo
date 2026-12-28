@@ -1765,9 +1765,9 @@ async fn a_program_with_a_key_and_no_web_address_registers_and_gets_a_token_as_i
             .unwrap_or_else(|| panic!("no {handle} in {out}"))
             .to_string()
     };
-    assert!(line(PROGRAM).contains("calls only"), "{out}");
+    assert!(line(PROGRAM).contains("external service"), "{out}");
     assert!(line(PROGRAM).contains("grantee key: set"), "{out}");
-    assert!(!line("viewer").contains("calls only"), "{out}");
+    assert!(!line("viewer").contains("external service"), "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

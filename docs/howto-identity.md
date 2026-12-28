@@ -752,10 +752,12 @@ grantee that proved itself is in the audit log, `oidc.exchange` or
 | `invalid_target` | `audience` is not a live registered deployment, or is the grantee | name the granter by its handle (`deployment list`) |
 | `invalid_grant` | the person's token is expired, foreign, not an ID token, issued to another app, or the person left the grantee | sign the person in again |
 
-### Let a program that is not an Ordo deployment call an op
+### Let an external service call an op
 
-A script, a scheduled job or a private service can call a deployment's
-ops as itself. It needs a key of its own and no web address. It needs
+An external service is a caller that is not an Ordo deployment and only
+calls. A script, a scheduled job or another party's software can call a
+deployment's ops this way, as itself. It needs a key of its own and no web
+address. It needs
 this identity service, and the granter must use the same one.
 
 What it reaches:
@@ -793,7 +795,7 @@ curl -s https://auth.example.com/deployments \
   -d '{"handle": "nightly-report", "granteeKey": "<public key>"}'
 ```
 
-`deployment list` shows it as `calls only`. `GET /deployments` shows empty
+`deployment list` shows it as `external service`. `GET /deployments` shows empty
 `clientOrigins` and `returnUrls`, and its `granteeKey`.
 
 **3. Grant it ops**, in the granter's file, then apply:

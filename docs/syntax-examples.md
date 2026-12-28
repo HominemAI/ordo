@@ -655,7 +655,7 @@ routine meterAnomaly in estate {
 ```
 
 Tier 2 (heavy intelligence such as LLM categorization, vision and retraining) is not
-hosted: external service-principals call the generated API with capability
+hosted: external services call the generated API with capability
 tokens, egress declared on the consent page.
 
 ---

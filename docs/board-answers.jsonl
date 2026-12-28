@@ -2240,5 +2240,8 @@
 {"seq": 2243, "item": "api-keys-a-key-under-a", "ask": 16, "at": "2026-12-27", "status": "decided", "text": "Whatever the dev decides are the defaults - if not defined through whatever means, just the owner should be the default.", "source": "record", "read": true}
 {"seq": 2244, "item": "api-keys-a-key-under-a", "ask": 17, "at": "2026-12-27", "status": "decided", "text": "yes, but a revocation mechanism needs to be added.", "source": "record", "read": true}
 {"seq": 2245, "item": "api-keys-a-key-under-a", "ask": 18, "at": "2026-12-27", "status": "decided", "text": "not by default", "source": "record", "read": true}
-{"seq": 2246, "item": "console-key-apply-403-on-fresh-deployment", "ask": 1, "at": "2026-12-28T00:20:24Z", "status": "open", "text": "yes,", "source": "page", "read": false}
-{"seq": 2247, "item": "console-key-apply-403-on-fresh-deployment", "ask": 2, "at": "2026-12-28T00:20:30Z", "status": "open", "text": "ok", "source": "page", "read": false}
+{"seq": 2246, "item": "console-key-apply-403-on-fresh-deployment", "ask": 1, "at": "2026-12-28T00:20:24Z", "status": "open", "text": "yes,", "source": "page", "read": true}
+{"seq": 2247, "item": "console-key-apply-403-on-fresh-deployment", "ask": 2, "at": "2026-12-28T00:20:30Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 2248, "item": "console-key-apply-403-on-fresh-deployment", "ask": 0, "at": "2026-12-28T00:20:40Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2249, "item": "console-key-apply-403-on-fresh-deployment", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "yes,", "source": "record", "read": true}
+{"seq": 2250, "item": "console-key-apply-403-on-fresh-deployment", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "ok", "source": "record", "read": true}

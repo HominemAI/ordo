@@ -2277,3 +2277,4 @@
 {"seq": 2280, "item": "remove-old-console-key-sign-in", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "yes merge", "source": "record", "read": true}
 {"seq": 2281, "item": "remove-old-console-key-sign-in", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2282, "item": "cdk-catch-up", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "Merge", "source": "record", "read": true}
+{"seq": 2283, "item": "live-instance", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "im most concerned into a really solid bleeding before we merge to main. So we dont need to worry about the release yet.", "source": "record", "read": true}

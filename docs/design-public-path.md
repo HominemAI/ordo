@@ -1183,7 +1183,7 @@ own no checks of their own (AGENTS.md rule 11).
 | Thing | Issued by | Bound to | State |
 |---|---|---|---|
 | Share link (`std.space.shareLink`, `crates/ordo-host/src/share_links.rs`) | a tenant's manager or owner | one tenant, read ops, rows through acl rows | built. Stays as it is |
-| Console key (`crates/ordo-signin/src/console_keys.rs`) | a deployment owner | that owner, the deployment's own space | built. **It stays** (owner, 2026-12-27: *"console key stays."*). Nothing here plans its removal |
+| Console key (`crates/ordo-signin/src/console_keys.rs`) | a deployment owner | that owner, the deployment's own space | removed 2026-12-28: the owner reversed "console key stays", as the key depended on the deployment it managed |
 | Machine key (`crates/ordo-identity-service/src/machine.rs`) | a deployment owner | the deployment's platform ops, `import` | built. At the identity service only |
 | `ordo keys` (`crates/ordo-cli/src/keys.rs`) | a deployment owner | a space's encryption keys | built. Custody, not a caller's credential |
 | Tenant database and bucket credentials (`crates/ordo-exec/src/creds.rs`) | a deployment owner | a tenant's own database or bucket | built. Ordo's credential to storage |
@@ -1354,7 +1354,7 @@ Ruled the same day, on questions put after this list:
 - The signed key path is smoothed (K12), with no web address required.
 - The docs lead with the signed key, show the pasted secret prominently,
   and the deployment owner can make a key from the CLI.
-- The console key stays.
+- The console key stays. (Reversed: removed 2026-12-28.)
 
 ### Decided for keys inside a tenant (ruled 2026-12-27)
 
@@ -1687,7 +1687,8 @@ only. K9 owns that.
 10. **The docs lead with the signed key**, show the pasted secret
     prominently as the easy path, and the deployment owner makes a key
     from the CLI (K4).
-11. **The console key stays.** Nothing in this plan removes it.
+11. **The console key stays.** Nothing in this plan removes it. (Removed
+    2026-12-28 by a later ruling.)
 12. **The 5 choices the plan found are ruled.** Exposure is general. A
     tenant's key is refused an op that asks a reauth, with a setting. The
     default role is the owner unless the app developer says otherwise.

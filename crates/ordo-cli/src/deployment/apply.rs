@@ -110,11 +110,11 @@ pub(super) async fn apply(flags: Flags) -> Outcome {
     }
 }
 
-/// A deployment without the identity service writes its owners into the
-/// `members` table the first program makes, so before that program the door
-/// refuses everyone, a console key's session too. The door answers a
-/// stranger and a named owner alike, so the way in is said here, where only
-/// the person applying reads it.
+/// Before the first program, a deployment without the identity service lets
+/// in only the owners `ORDO_DEPLOYMENT_OWNERS` names
+/// (`ordo_host::first_program`). The door does not say so to whoever it
+/// refuses, so both ways in are said here, where only the person applying
+/// reads them.
 fn name_first_apply(flags: &Flags, mut done: Outcome) -> Outcome {
     if flags.direct
         || flags.named_value("--branch").is_some()
@@ -124,10 +124,10 @@ fn name_first_apply(flags: &Flags, mut done: Outcome) -> Outcome {
     }
     let path = flags.positional.first().map_or("<dir>", String::as_str);
     done.report.push_str(&format!(
-        "         first program, and no identity service? This deployment has no owner until a \
-         program is applied.\n         Run it once where the deployment's database settings \
-         are: `ordo apply {path} --as <you> --direct`\n         (docs/first-deployment.md, \
-         step 7)\n"
+        "         first program, and no identity service? Set ORDO_DEPLOYMENT_OWNERS to your \
+         account id (usr_...) at the deployment, restart it, sign in and apply again.\n         \
+         Or run it once where the deployment's database settings are: \
+         `ordo apply {path} --as <you> --direct`\n         (docs/first-deployment.md, step 7)\n"
     ));
     done
 }

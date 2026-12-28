@@ -110,6 +110,9 @@ axum = "0.8"
 # `tests/login.rs` runs the real identity service on a loopback port and
 # drives `ordo login` against it with a fake browser.
 ordo-identity-service = { path = "../ordo-identity-service" }
+# `test-support`: the software authenticator, so `tests/first_apply.rs` signs
+# in with a passkey as a person does.
+ordo-identity = { path = "../ordo-identity", features = ["test-support"] }
 
 [lints]
 workspace = true

@@ -319,6 +319,7 @@
     "crates/ordo-host/src/evolution_ops/pin_stream.rs",
     "crates/ordo-host/src/evolution_ops/promotion_ops.rs",
     "crates/ordo-host/src/executor.rs",
+    "crates/ordo-host/src/first_program.rs",
     "crates/ordo-host/src/fleet.rs",
     "crates/ordo-host/src/fn_runs.rs",
     "crates/ordo-host/src/functions.rs",
@@ -2866,6 +2867,13 @@
       "expression": "std.deployment.apply",
       "symbol": "APPLY_OP_LABEL",
       "id": "crates/ordo-host/src/evolution_ops/apply_op.rs:operation-candidate:std.deployment.apply#2"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/evolution_ops/apply_op.rs",
+      "expression": "std.deployment.apply (first program)",
+      "symbol": "FIRST_APPLY_OP_LABEL",
+      "id": "crates/ordo-host/src/evolution_ops/apply_op.rs:operation-candidate:std.deployment.apply (first program)"
     },
     {
       "kind": "operation-candidate",

@@ -312,7 +312,7 @@ pub async fn build_directory_served(
     template: &ordo_exec::PoolConfig,
 ) -> Result<directory::Directory, ordo_fault::StoreFault> {
     let read = cache.read(reads, control, credentials, template).await?;
-    let engine = engine_from_directory_served(
+    let mut engine = engine_from_directory_served(
         f,
         served,
         &read.rows,
@@ -322,11 +322,15 @@ pub async fn build_directory_served(
         &delegable::current(),
         &access_template::current(),
     )?;
+    if let Some(home) = &read.before_members {
+        crate::first_program::cut_profile(&mut engine, home);
+    }
     Ok(directory::Directory {
         engine,
         unread: read.unread,
         unread_spaces: read.unread_spaces,
         kept_stale: read.kept_stale,
+        before_members: read.before_members.is_some(),
         dialled: read.dialled,
         databases: read.databases,
     })

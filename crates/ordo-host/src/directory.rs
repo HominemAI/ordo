@@ -71,6 +71,9 @@ pub struct Directory {
     /// `(space, reason)`. They are not in [`Self::unread_spaces`]: the door
     /// serves them. Empty when the grace is 0 (owner, 2026-10-27).
     pub kept_stale: Vec<(String, String)>,
+    /// The control database has no `members` yet, and the engine was built
+    /// from the named owners ([`crate::first_program`]).
+    pub before_members: bool,
     /// How many tenant databases were read for this build. The others came
     /// from the [`Cache`].
     pub dialled: usize,
@@ -132,6 +135,13 @@ pub use crate::stale_grace::{
 /// [`Cache::build`].
 pub struct Reads(Vec<TargetRead>);
 
+impl Reads {
+    /// No tenant database read again: the [`Cache`] answers for each.
+    pub fn none() -> Reads {
+        Reads(Vec::new())
+    }
+}
+
 /// **The last read of every tenant database**, so a rebuild for one tenant
 /// reads one database (reported fix slow-passkey-signup, 2026-10-21).
 ///
@@ -174,6 +184,9 @@ pub struct Cache {
     skew: std::time::Duration,
     /// Tests only: every fresh read of a tenant database fails like this.
     forced: Option<ReadFault>,
+    /// The owners the deployment names, read as rows while the control
+    /// database has no `members` ([`crate::first_program`]).
+    named: Option<crate::first_program::NamedOwners>,
 }
 
 type Held = (Vec<TextRow>, crate::profile_ops::TenantAccess);
@@ -200,7 +213,19 @@ impl Cache {
             grace,
             skew: std::time::Duration::ZERO,
             forced: None,
+            named: None,
         }
+    }
+
+    /// The owners to read as rows while the control database has no
+    /// `members`. `None` leaves such a door with no one.
+    pub fn name_owners(&mut self, named: Option<crate::first_program::NamedOwners>) {
+        self.named = named;
+    }
+
+    /// The owners [`Self::name_owners`] gave.
+    pub fn named_owners(&self) -> Option<&crate::first_program::NamedOwners> {
+        self.named.as_ref()
     }
 
     /// Tests only: fail every fresh read of a tenant database as a passing
@@ -325,6 +350,9 @@ pub struct DirectoryRead {
     pub unread_spaces: Vec<(String, String)>,
     /// As [`Directory::kept_stale`].
     pub kept_stale: Vec<(String, String)>,
+    /// The deployment's own space, when its rows here are the named owners
+    /// because the control database has no `members` yet.
+    pub before_members: Option<String>,
     /// As [`Directory::dialled`].
     pub dialled: usize,
     /// As [`Directory::databases`].
@@ -369,6 +397,14 @@ impl Cache {
         // no-program state `Deployment::empty` exists for.
         let control_applied = control.table_exists("members").await.map_err(store_fault)?;
 
+        // Before the first program, the owners the deployment names stand in
+        // for the rows it will write them (`crate::first_program`).
+        let named = self
+            .named
+            .as_ref()
+            .filter(|n| !control_applied && !elsewhere.contains(&n.home));
+        let before_members = named.map(|n| n.home.clone());
+
         let mut rows: Vec<TextRow> = if control_applied {
             control
                 .rows(crate::MEMBERS_SQL)
@@ -378,7 +414,7 @@ impl Cache {
                 .filter(|r| space_of(r).is_some_and(|s| !elsewhere.contains(s)))
                 .collect()
         } else {
-            Vec::new()
+            named.map(|n| n.rows()).unwrap_or_default()
         };
         // What each tenant changed about its profile, read from the database
         // its members are in, under the same filter.
@@ -504,6 +540,7 @@ impl Cache {
             unread,
             unread_spaces,
             kept_stale,
+            before_members,
             dialled,
             databases: live.len(),
         })

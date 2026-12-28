@@ -25,7 +25,9 @@ use super::credentials::{
     tenant_credentials,
 };
 use super::custody::{build_custody, census, connect_refusal, meter_custody, reconcile_at_boot};
-use super::door::{door_for, platform_ops_for, CredentialWiring, MemberWiring, PlatformWiring};
+use super::door::{
+    door_for, platform_ops_for, BootDoor, CredentialWiring, MemberWiring, PlatformWiring,
+};
 use super::now_secs;
 use super::supervisor::start_supervisor;
 // Defined beside the routines that build it; the old path stays.
@@ -430,6 +432,7 @@ async fn assemble_program(
         members: Some(
             member_wiring(&boot, &cfg.auth, cfg.token_secret, &access, &revocations).await?,
         ),
+        named_owners: crate::first_program::NamedOwners::of(&space.0, &cfg.deployment_owners),
     })
     .await?;
 
@@ -1867,7 +1870,12 @@ async fn build_access(
     } = *boot;
     // 9/10 — the access engine from the POOL, never the `psql` fork.
     let live = deployment.current();
-    let (door, unread) = door_for(
+    let named = crate::first_program::NamedOwners::of(&cfg.space.0, &cfg.deployment_owners);
+    let BootDoor {
+        door,
+        unread,
+        before_members,
+    } = door_for(
         &live.fixture,
         pool,
         &cfg.token_secret,
@@ -1876,9 +1884,13 @@ async fn build_access(
         delegations.clone(),
         revocations.clone(),
         credentials,
+        named.clone(),
     )
     .await?;
     let access = Arc::new(SwappableAccess::new(door));
+    access
+        .wire_named_owners(named, boot.keys.clone(), before_members)
+        .await;
     access.wire_second_step(second_levels.clone());
     {
         // Shares and grants pin, and are judged by, the tenant's own
@@ -3437,19 +3449,22 @@ impl Runtime {
                 r.summary()
             ),
             None => {
-                // Without the identity service nobody owns the deployment
-                // until the first program makes `members`.
-                let run = if matches!(
-                    crate::identity_keys::IdentitySettings::from_env(),
-                    Ok(Some(_))
-                ) {
-                    "ordo apply <dir> --host <this deployment>"
+                // Without the identity service only a named owner may apply
+                // the first program through the door.
+                let door_takes_it = !self.deployment_owners.is_empty()
+                    || matches!(
+                        crate::identity_keys::IdentitySettings::from_env(),
+                        Ok(Some(_))
+                    );
+                let run = if door_takes_it {
+                    "Run `ordo apply <dir> --host <this deployment>`"
                 } else {
-                    "ordo apply <dir> --as <you> --direct"
+                    "Name its owner in ORDO_DEPLOYMENT_OWNERS, restart and run `ordo apply <dir> \
+                     --host <this deployment>`, or run `ordo apply <dir> --as <you> --direct`,"
                 };
                 println!(
                     "  program     (none): no program is applied, so the door refuses to serve \
-                     the app (503). Run `{run}` and this node will swap it in"
+                     the app (503). {run} and this node will swap it in"
                 );
             }
         }

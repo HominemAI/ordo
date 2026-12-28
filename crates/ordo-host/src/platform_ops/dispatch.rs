@@ -25,6 +25,65 @@ impl PlatformOps {
         bound: &'a BoundParams,
         caller: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
+        match &self.first_program {
+            Some(first) if first.admitted(&op.name, caller) => {
+                Box::pin(self.execute_before_members(first, op, space, bound, caller))
+            }
+            _ => self.execute_admitted(op, space, bound, caller),
+        }
+    }
+
+    /// An op a named owner calls before the first program
+    /// ([`crate::first_program`]). Once `members` exists the owner has a row,
+    /// so the call is answered `server_busy` and the next one meets the
+    /// ordinary door. An apply that made `members` rebuilds the door before
+    /// it answers, whatever its outcome.
+    async fn execute_before_members(
+        &self,
+        first: &crate::first_program::FirstProgram,
+        op: &OpSpec,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        if first.closed().await? {
+            return Err(ExecError::server_busy());
+        }
+        if op.name != crate::apply_op::APPLY {
+            return self.execute_admitted(op, space, bound, caller).await;
+        }
+        if crate::branches::names_branch(bound) {
+            return Err(ExecError::new(
+                ordo_api::ErrorCode::ApplyRefused,
+                "this deployment has no program yet, and a branch starts from one. Fix: apply \
+                 the first program without `--branch`",
+            ));
+        }
+        let done = Box::pin(crate::apply_op::apply_first(
+            self.apply_ops()?,
+            self.peers(),
+            space,
+            bound,
+            caller,
+        ))
+        .await;
+        if let Err(e) = first.closed().await {
+            eprintln!(
+                "deployment owners: `members` was not looked for after the first apply ({e}); \
+                 the access refresh tries again"
+            );
+        }
+        done
+    }
+
+    /// [`Self::execute`] for a caller the ordinary door let in.
+    fn execute_admitted<'a>(
+        &'a self,
+        op: &'a OpSpec,
+        space: &'a str,
+        bound: &'a BoundParams,
+        caller: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
         let name = op.name.as_str();
         if crate::deploy_ops::OPS.contains(&name)
             && name != crate::apply_op::APPLY

@@ -278,10 +278,12 @@ fn identity_service_set(get: &dyn Fn(&str) -> Option<String>) -> bool {
 }
 
 /// Why a named owner is not written on a deployment with no program, and
-/// what the deployment owner runs. Said in the boot log.
+/// what they may do until then ([`crate::first_program`]). Said in the boot
+/// log.
 const FIRST_PROGRAM_FIRST: &str = "the members directory does not exist until a program is \
-     applied, so the door refuses this owner until then. Apply the first program with \
-     `ordo apply <dir> --as <you> --direct`, and the row is written without a restart";
+     applied. Until then this owner may apply the first program through the door \
+     (`ordo apply <dir> --host <this deployment>`) and do nothing else, and the row is written \
+     without a restart";
 
 /// What [`ensure_deployment_owners`] did for one named principal.
 #[derive(Debug, Clone, PartialEq, Eq)]

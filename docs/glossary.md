@@ -91,8 +91,7 @@ the deployment serves.
 **Today** a deployment owner is a person in the **identity service**, which
 holds deployment people apart from the app's users (`howto-identity.md`). The
 console and the CLI call the door with that person's own token. There is no
-other sign-in for deployment people (the console key and the console's own
-sign-in were removed 2026-12-28).
+other sign-in for deployment people.
 
 **Ruled 2026-10-01** (board `deployment-owner-identity`): the deployment
 owner signs in **separately, through the backend**. *"The console is simply

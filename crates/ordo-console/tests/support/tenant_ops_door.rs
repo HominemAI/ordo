@@ -53,6 +53,7 @@ impl Door {
         engine
     }
 
+    #[allow(clippy::result_large_err)]
     async fn admit(&self, headers: &HeaderMap, space: &str, op: &str) -> Result<String, Response> {
         let who = self
             .gate

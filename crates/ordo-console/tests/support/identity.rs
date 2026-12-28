@@ -242,6 +242,7 @@ impl Gate {
 
     /// Whether `op` may run in `space` for the bearer in `headers`: who
     /// called, or the door's refusal. `home` is the deployment's own space.
+    #[allow(clippy::result_large_err)]
     pub async fn admit(
         &self,
         engine: AccessEngine,

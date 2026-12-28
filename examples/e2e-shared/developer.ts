@@ -67,6 +67,17 @@ export async function join(
   await page.getByText(`Signed in as ${name}`).waitFor(SHOWN);
 }
 
+/**
+ * Make `person`'s last reauth an hour old, in the service's own store, so
+ * the next token carries a stale touch. No stack waits 5 minutes for one.
+ */
+export function ageTouch(psql: string, identityDb: string, person: string): void {
+  assert.match(person, /^p_[A-Za-z0-9_-]+$/);
+  const sql = `UPDATE sessions SET touched_at = touched_at - 3600 WHERE subject = '${person}'`;
+  const r = spawnSync(psql, ['-d', identityDb, '-v', 'ON_ERROR_STOP=1', '-qc', sql], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+}
+
 /** What the kit needs to know about a suite's stack. */
 export interface DeveloperStack {
   /** The `ordo` CLI. */

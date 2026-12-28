@@ -4,11 +4,10 @@
  * checks every step makes.
  */
 
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { developerKit, join } from '../../../../examples/e2e-shared/developer.js';
+import { ageTouch, developerKit, join } from '../../../../examples/e2e-shared/developer.js';
 import { passkeyDevice as virtualDevice } from '../../../../examples/e2e-shared/passkeys.js';
 
 export interface Stack {
@@ -221,8 +220,7 @@ export async function admin(browser: Browser, name: string): Promise<Admin> {
     bearer: () => sent,
     touches: () => touches,
     letTouchAge: async () => {
-      const sql = `UPDATE sessions SET touched_at = touched_at - 3600 WHERE subject = '${id}'`;
-      execFileSync(s.psql, ['-d', s.identityDatabaseUrl, '-v', 'ON_ERROR_STOP=1', '-qc', sql]);
+      ageTouch(s.psql, s.identityDatabaseUrl, id);
       await page.reload();
       await signedIn(page);
     },

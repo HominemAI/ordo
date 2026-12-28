@@ -223,15 +223,21 @@ operator has staged under the tenant's import directory. This is not a browser
 bundle upload or download transport.
 
 The suite starts a real console on port 5392 and a real supervisor on 5394.
-The supervisor owns a third real host on 5393. The console links to host A;
-its Runtime page restarts only the third host. The journey checks persisted
-campaign data after that restart. Local console setup, deployment step-up and
+The supervisor owns a third real host on 5393 and the identity service on 5395,
+under `/identity` on the console's origin. People sign in there, and the console
+calls the third host with their token. Its Runtime page restarts only that host. The journey checks persisted
+campaign data after that restart. Joining, reauth and
 recovery use actual WebAuthn ceremonies and recovery codes.
 
-CI builds `ordo-console` and `ordo-supervisor` alongside the host and CLI, and
+A second console on 5396 has no identity service. It keeps its own sign-in and
+links to host A with a console key, for `tests/browser/own-sign-in.spec.ts`
+alone. That spec goes when the console key is removed.
+
+CI builds `ordo-console`, `ordo-supervisor` and `ordo-identity-service` alongside the host and CLI, and
 installs `clients/ordo-console-web` before running the suite. Ports can be
-changed with `E2E_REAL_CONSOLE_PORT`, `E2E_RUNTIME_PORT` and
-`E2E_SUPERVISOR_PORT`. The console has its own disposable database.
+changed with `E2E_REAL_CONSOLE_PORT`, `E2E_RUNTIME_PORT`, `E2E_SUPERVISOR_PORT`,
+`E2E_REAL_IDENTITY_PORT` and `E2E_OWN_CONSOLE_PORT`. The consoles and the identity
+service each have a disposable database.
 
 Additional journeys cover tenant pause/resume/deletion, live origin changes,
 secret replacement, operational reads, cookie replay, portability and 257-row

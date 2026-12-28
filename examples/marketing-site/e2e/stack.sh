@@ -42,7 +42,8 @@ export ORDO_USAGE_LEDGER=1 ORDO_USAGE_FLUSH_SECS=2 ORDO_USAGE_ROLLUP_SECS=60
 export ORDO_HOST_ADDR="127.0.0.1:$door_port"
 export ORDO_AUTH_METHODS=passkey ORDO_AUTH_GUEST=on ORDO_APEX_DOMAIN=localhost
 export ORDO_AUTH_TENANT_PROVIDERS=on
-console_page="http://localhost:${E2E_REAL_CONSOLE_PORT:-5392}"
+# The console with its own sign-in, whose page links to this host by passkey.
+console_page="http://localhost:${E2E_OWN_CONSOLE_PORT:-5396}"
 export ORDO_CORS_TENANT_ORIGINS_MAX=10
 export ORDO_AUTH_ORIGINS="$page,$bootstrap_page,$console_page" ORDO_CORS_ORIGINS="$page,$bootstrap_page,$console_page"
 # Tenant providers need an https callback address and the pages a sign-in may

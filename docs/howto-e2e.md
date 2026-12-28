@@ -625,13 +625,15 @@ tenant, because routines do not run in `system`. The after-a-prune case sets
 ### Marketing lifecycle profile
 
 The marketing suite also runs the real console against its real host, with a
-real supervisor owning a third host. Build `ordo-host`, `ordo-cli`,
-`ordo-console` and `ordo-supervisor`, and run `npm ci` in
+real supervisor owning the identity service and a third host. People sign in at
+the service. Build `ordo-host`, `ordo-cli`, `ordo-console`, `ordo-supervisor`
+and `ordo-identity-service`, and run `npm ci` in
 `clients/ordo-console-web` before starting this profile. This is distinct from
 the console suite's stand-in door fixtures described above.
 
-The default ports are 5392 (console), 5393 (supervised host) and 5394
-(supervisor health). `console-stack.sh` reads the private host configuration
+The default ports are 5392 (console), 5393 (supervised host), 5394
+(supervisor health), 5395 (identity service) and 5396 (a console with its own
+sign-in, for `own-sign-in.spec.ts`, which goes with the console key). `console-stack.sh` reads the private host configuration
 written by `stack.sh`; neither configuration file is an uploaded artifact.
 Only the supervised fixture host is restarted by the Runtime journey.
 Coverage launchers exec the real child binaries and retain their process IDs

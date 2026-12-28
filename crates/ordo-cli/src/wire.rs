@@ -331,11 +331,7 @@ fn space(flags: &Flags) -> Result<String, String> {
     flags
         .named_value("--space")
         .map(str::to_string)
-        .or_else(|| {
-            std::env::var(SPACE_ENV)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
+        .or_else(home_from_env)
         .ok_or_else(|| {
             format!(
                 "talking to the door names the deployment's OWN space: `--space <s>` or \
@@ -344,6 +340,13 @@ fn space(flags: &Flags) -> Result<String, String> {
                  owning the deployment that serves it.\n"
             )
         })
+}
+
+/// The deployment's own space as [`SPACE_ENV`] names it.
+pub(crate) fn home_from_env() -> Option<String> {
+    std::env::var(SPACE_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
 }
 
 /// `ordo apply --host …`: POST the program, render what comes back.
@@ -660,12 +663,21 @@ fn render_created(row: &Value) -> Outcome {
     Outcome::ok(out)
 }
 
-/// `GET path` with the bearer token, the answer read as JSON. Used by
-/// `ordo triggers`, which asks a running deployment what it serves.
-pub(crate) async fn get_json(host: &Host, path: &str, token: &str) -> Result<Value, DoorError> {
-    host.client()
-        .send(host.request(DoorRequest::get(path).bearer(token)))
-        .await
+/// `GET path` for a route that answers one JSON record a line (`/usage`),
+/// as whoever is signed in.
+pub(crate) async fn get_lines(
+    host: &Host,
+    flags: &Flags,
+    path: &str,
+) -> Result<Vec<Value>, Outcome> {
+    let token = token(flags).await.map_err(Outcome::usage)?;
+    let mut asked = DoorRequest::get(path).bearer(&token);
+    asked.lines = true;
+    match host.client().send(host.request(asked)).await {
+        Ok(Value::Array(records)) => Ok(records),
+        Ok(_) => Ok(Vec::new()),
+        Err(e) => Err(door_failure(&e)),
+    }
 }
 
 /// A read op through the door, bound to `space`: a read answers only as a
@@ -1665,7 +1677,7 @@ mod tests {
         });
         let mut host = Host::parse(&format!("http://{addr}")).unwrap();
         host.timeout = Some(Duration::from_secs(1));
-        let e = get_json(&host, "/health/deep", "t").await.unwrap_err();
+        let e = get(&host, "/health/deep").await.unwrap_err();
         assert!(matches!(e, DoorError::TimedOut { secs: 1, .. }), "{e}");
         let out = door_failure(&e);
         assert!(

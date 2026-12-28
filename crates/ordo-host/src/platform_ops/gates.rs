@@ -113,6 +113,9 @@ pub fn owner_only(name: &str) -> bool {
         // Backend functions. Every function run, and its log, is the
         // deployment owner's to read, in the deployment's own space.
         || crate::fn_runs::OPS.contains(&name)
+        // Pruning a tenant's command log, its cursors and its runs are the
+        // deployment owner's, in the deployment's own space.
+        || crate::command_log_ops::OPS.contains(&name)
         // G4. The list of every tenant is the deployment owner's, and the
         // op answers only in the deployment's own space.
         || crate::fleet::OPS.contains(&name)

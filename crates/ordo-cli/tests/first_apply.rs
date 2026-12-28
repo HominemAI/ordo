@@ -505,3 +505,190 @@ fn with_no_owner_named_the_refusal_names_both_ways_and_the_direct_one_works() {
     let first = fresh.apply_direct(&["--wait-secs", "60"]);
     assert_eq!(first.code, 0, "{}", first.report);
 }
+
+/// A program whose version declares one listener.
+const LISTENING: &str = r#"
+domain board @ 0.1.0
+
+entity cards {
+  title: text
+  seen: text = ""
+}
+
+op cardList =
+  cards[title, seen]
+  sort title
+  take 50
+
+routine follow {
+  trigger when board.cards.created
+  run:
+    set cards(seen == "") { seen: "v1" }
+}
+"#;
+
+/// The commands that once opened the database, over the deployment as it
+/// boots: the ops are wired, and each reads what the running node holds.
+#[test]
+fn the_commands_that_read_a_deployment_read_it_through_its_door() {
+    let fresh = Fresh::new("reads");
+    std::fs::write(&fresh.program, LISTENING).expect("program");
+    let at = fresh.boot(&[OWNER]);
+    let owner = session(OWNER, Some(0));
+    let applied = fresh.apply(&at, &owner, &["--wait-secs", "60"]);
+    assert_eq!(applied.code, 0, "{}", applied.report);
+
+    let run = |command: &str, about: &str, more: &[&str]| {
+        let mut args: Vec<String> = more.iter().map(|a| a.to_string()).collect();
+        args.extend([about, HOME, "--host", &format!("http://{}", at.addr)].map(String::from));
+        args.extend(["--token".into(), owner.clone()]);
+        if matches!(command, "prune" | "triggers") {
+            args.extend(["--home".into(), HOME.into()]);
+        }
+        deployment::run(command, &args)
+    };
+
+    let deploys = run("deploys", "--space", &[]);
+    assert_eq!(deploys.code, 0, "{}", deploys.report);
+    assert!(
+        deploys.report.starts_with("active     #1 · ") && deploys.report.contains("  <- active"),
+        "{}",
+        deploys.report
+    );
+
+    let floor = run("prune", "--space", &["--dry-run"]);
+    assert_eq!(floor.code, 0, "{}", floor.report);
+    assert!(
+        floor.report.contains("policy  undoHorizon 90d"),
+        "{}",
+        floor.report
+    );
+
+    // One cursor the version declares, and one it does not.
+    let pg = Pg {
+        db: fresh.db.clone(),
+        ..Pg::default()
+    };
+    pg.exec(&format!(
+        "INSERT INTO \"$logconsumers\" \
+         (\"space\", \"consumer\", \"kind\", \"position\", \"advanced_at\") VALUES \
+         ('{HOME}', 'follow:board.cards.created', 'listener', 0, 1), \
+         ('{HOME}', 'gone:board.cards.created', 'listener', 0, 1) \
+         ON CONFLICT DO NOTHING"
+    ))
+    .expect("cursors");
+    let ls = run("triggers", "--space", &["ls"]);
+    assert_eq!(ls.code, 0, "{}", ls.report);
+    let stands = |name: &str, word: &str| {
+        assert!(
+            ls.report
+                .lines()
+                .any(|l| l.starts_with(name) && l.ends_with(word)),
+            "{name} is {word}: {}",
+            ls.report
+        );
+    };
+    stands("follow:", "live");
+    stands("gone:", "orphaned");
+
+    let show = run("triggers", "--space", &["show", "--run", "clock-1:none@v1"]);
+    assert_eq!(show.code, 1, "{}", show.report);
+    assert!(show.report.contains("NOT FOUND"), "{}", show.report);
+    // Two replicas' closed periods, as `$usage` and `$usage_replica` hold
+    // them: every column, and the totals summed over the replicas.
+    const TENANT: &str = "spc_cli_usage";
+    let (start, end) = ordo_exec::usage::period_of(1_700_000_000, 3_600);
+    fresh.server.block_on(async {
+        let pool = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
+            db: fresh.db.clone(),
+            size: 1,
+            ..ordo_exec::PoolConfig::from_env()
+        })
+        .await
+        .expect("pool");
+        let space = || ordo_commandlog::SpaceId(TENANT.into());
+        let method = ordo_exec::usage::METHOD_VERSION.to_string();
+        ordo_exec::usage::upsert_space(
+            &pool,
+            &ordo_exec::usage::SpaceRow {
+                space: space(),
+                period_start: start,
+                period_end: end,
+                chain_from: 1,
+                chain_to: 9,
+                writes: 4,
+                rows_written: 10,
+                bytes_sealed: 111,
+                bytes_chain: 222,
+                bytes_blob: 333,
+                bytes_rows_estimated: 444,
+                method_version: method.clone(),
+            },
+        )
+        .await
+        .expect("space row");
+        for (replica, sql, rows) in [("r1", 2u64, 3u64), ("r2", 5, 7)] {
+            ordo_exec::usage::add_replica(
+                &pool,
+                &ordo_exec::usage::ReplicaRow {
+                    space: space(),
+                    period_start: start,
+                    period_end: end,
+                    replica: replica.into(),
+                    requests: [("sql".to_string(), sql)].into_iter().collect(),
+                    rows_returned: rows,
+                    worker_runs: 1,
+                    state: ordo_exec::usage::ReplicaState::Closed,
+                    method_version: method.clone(),
+                },
+            )
+            .await
+            .expect("replica row");
+        }
+    });
+    let usage = |token: &str| {
+        let args = [
+            "--space",
+            TENANT,
+            "--from",
+            "1699990000",
+            "--to",
+            "1700003600",
+            "--host",
+            &format!("http://{}", at.addr),
+            "--token",
+            token,
+        ]
+        .map(String::from);
+        deployment::run("usage", &args)
+    };
+    let first = usage(&owner);
+    assert_eq!(first.code, 0, "{}", first.report);
+    assert_eq!(
+        first.report,
+        usage(&owner).report,
+        "a closed period reads the same twice"
+    );
+    assert_eq!(first.report.lines().count(), 1, "{}", first.report);
+    let v: Value = serde_json::from_str(&first.report).expect("one JSON record");
+    for (key, want) in [
+        ("period_start", start),
+        ("chain_from", 1),
+        ("chain_to", 9),
+        ("writes", 4),
+        ("rows_written", 10),
+        ("bytes_sealed", 111),
+        ("bytes_chain", 222),
+        ("bytes_blob", 333),
+        ("bytes_rows_estimated", 444),
+    ] {
+        assert_eq!(v[key], want, "{key}: {v}");
+    }
+    assert_eq!(v["space"], TENANT);
+    assert_eq!(v["totals"]["requests"]["sql"], 7);
+    assert_eq!(v["totals"]["rows_returned"], 10);
+    assert_eq!(v["totals"]["worker_runs"], 2);
+    assert_eq!(v["replicas"][0]["replica"], "r1");
+    assert_eq!(v["replicas"][1]["replica"], "r2");
+    refused_with(&usage(&session(STRANGER, Some(0))), "[access_denied]");
+}

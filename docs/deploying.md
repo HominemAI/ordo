@@ -288,7 +288,7 @@ credential is not on the wire.
 | `ORDO_EXIT_BUNDLE_DIR` | refuse the **feature** | where `std.space.export` writes bundles, one sub-directory per space. Unset leaves `std.space.export` and `std.space.delete` unregistered (they answer as any unknown op) and the startup log says so. Set, it must be an absolute path the process can create, or the boot refuses. The bundle holds the whole space: put it on a volume with the access controls you would give a database dump. |
 | `ORDO_IMPORT_BUNDLE_DIR` | refuse the **feature** | where `std.space.import` READS a staged bundle. Unset leaves `std.space.import` unregistered and the startup log says so. Set, it must be an absolute path that **already exists**: this one is an input, so the boot checks it rather than creating it, because an empty directory nobody meant to point at answers every import with `bundle_unknown` and looks like a bug in the op. A bundle is staged at `<root>/<space>/<name>` and the caller names only `<name>`. **The space component is an authorization boundary**: one root serves every tenant, so a flat layout would let any tenant's owner load another tenant's staged bundle into a space whose keys they hold. A **people map** is staged beside the bundle as `<bundle>.people`, a JSON object of source member id to destination member id: rows that name a person resolve through it, and any name it does not cover stops the import. It may only name people who are already members of the destination, so a staged file can never hand out access. |
 | `ORDO_PRESENCE_ON_READS` | default `off` | `on` or `off` (or any spelling every on/off setting takes: `true`, `yes`, `1`, `false`, `no`, `0`). **On asks for a fresh passkey assertion on platform reads too**, for a strict deployment. Off, a signed-in person reads with no reauth: owner, 2026-10-22, "If you are signed in = that passkey was your credentials - you are authenticated." A read is an op whose kind is `Read`, served on `GET`. A read freed this way stays closed to delegated tokens. Any other value refuses the boot. The startup log says which. |
-| `ORDO_SECURITY_LEVEL` | default `standard` | `low`, `standard` or `high`. **Which situations ask a person for a reauth** (owner, 2026-11-05). A system (a machine key) is never asked at any level, and sign-up never asks. Low asks only for console keys, a console acting inside a tenant, recovery and contests, and the identity service's account page. Standard adds issuing and revoking API keys, deleting or reaping a tenant, export and import, tenant storage and attestation, approving a delegation, account security on the app's sign-in, and changing a contact email. High adds deploying, versions and deployment settings, creating a tenant, and membership and admission. Platform reads ask at no level; only `ORDO_PRESENCE_ON_READS=on` does. **The per-action settings override the level:** `ORDO_STEP_UP_EXEMPT_OPS` takes the reauth off named ops, `ORDO_STEP_UP_REQUIRED_OPS` puts it on, and `ORDO_EMAIL_CHANGE_TOUCH` decides the contact email. The table is in `crates/ordo-host/src/security_level.rs`. The startup log prints the level, what it asks for and what it does not. Any other value refuses the boot, naming the setting and its values. **A tenant may choose its own touches where you let it** (owner, 2026-11-05). That is a stored setting, not a variable: `ordo touches expose <situation> <raise|lower|both|none> --reason "..."` (`std.deployment.exposeTouch`). Nothing is exposed by default. The door reads, in order: the per-action settings, the tenant's choice, the level. See `howto-operating.md`, "Reauths a tenant chooses". |
+| `ORDO_SECURITY_LEVEL` | default `standard` | `low`, `standard` or `high`. **Which situations ask a person for a reauth** (owner, 2026-11-05). A system (a machine key) is never asked at any level, and sign-up never asks. Low asks only for console keys, a console acting inside a tenant, recovery and contests, and the identity service's account page. Standard adds issuing and revoking API keys, deleting or reaping a tenant, pruning its command log, export and import, tenant storage and attestation, approving a delegation, account security on the app's sign-in, and changing a contact email. High adds deploying, versions and deployment settings, creating a tenant, and membership and admission. Platform reads ask at no level; only `ORDO_PRESENCE_ON_READS=on` does. **The per-action settings override the level:** `ORDO_STEP_UP_EXEMPT_OPS` takes the reauth off named ops, `ORDO_STEP_UP_REQUIRED_OPS` puts it on, and `ORDO_EMAIL_CHANGE_TOUCH` decides the contact email. The table is in `crates/ordo-host/src/security_level.rs`. The startup log prints the level, what it asks for and what it does not. Any other value refuses the boot, naming the setting and its values. **A tenant may choose its own touches where you let it** (owner, 2026-11-05). That is a stored setting, not a variable: `ordo touches expose <situation> <raise|lower|both|none> --reason "..."` (`std.deployment.exposeTouch`). Nothing is exposed by default. The door reads, in order: the per-action settings, the tenant's choice, the level. See `howto-operating.md`, "Reauths a tenant chooses". |
 | `ORDO_STEP_UP_REQUIRED_OPS` | default unset | comma-separated **platform ops that require a fresh passkey assertion whatever `ORDO_SECURITY_LEVEL` says**, the same shape as `ORDO_STEP_UP_EXEMPT_OPS`: `std.space.admit` or `std.space.*`. A read named here asks too. An op named exactly in both lists refuses the boot, and so does any op that moves a tenant's version (`std.deployment.pin`, `moveOffRevoked`, `setMoveTarget`, `std.space.moveOffRevoked`), which never asks (owner, 2026-11-05). An entry that names no platform op refuses the boot and lists the ones that exist. The startup log names what it adds. |
 | `ORDO_STEP_UP_EXEMPT_OPS` | default unset | comma-separated **platform ops that do not require a fresh passkey assertion**, whatever `ORDO_SECURITY_LEVEL` says, each an exact name or a prefix ending `.*`: `std.space.admit,std.space.setRole`, or `std.space.*`. **Unset leaves every change to the level.** A platform change the level's table does not place keeps asking at every level, including one added by a later release. A platform op that only reads asks for none (owner, 2026-10-22) unless `ORDO_PRESENCE_ON_READS=on`. Which ops ask is your application's decision (owner ruling, 2026-09-29), and this is where you make it, for any of them: `std.deployment.apply`, `std.space.create`, `std.space.import`, `std.space.export`, `std.space.delete`, the membership and admission ops, the tenant provider ops (`std.space.addConnection`, `std.space.updateConnection`, `std.space.retireConnection`, `std.space.connections`), and the rest. The role gate is unchanged: an exempt op is still refused to a caller the engine does not list for it. **A system caller needs no entry here** (owner, 2026-11-05): a machine key is never asked for a reauth, in the deployment's own space or importing into a tenant under its `import` grant (`docs/howto-identity.md` §6), and a delegated token is refused platform writes as not delegable whatever this list says (`ORDO_DELEGABLE_OPS`). An exempt read is one a delegated token may be granted. Moving a tenant's version (`std.deployment.pin`) never asks for a reauth, so it needs no entry either. An entry that names no platform op refuses the boot and lists the ones that exist. The startup log names what is exempt. |
 | `ORDO_ACCESS_TEMPLATE` | default unset | the app developer's **default for who may call each program op**: `reportByProject=owner,manager; reportByPerson=owner,manager`. Entries split on `;` or a newline, each `op=role,role`. `op=` closes the op to every role until a tenant opens it. **Unset keeps the built-in default**: every role calls authored reads, editors and up authored writes, managers and owners the `std.*` ops. A tenant's owner may change it for their tenant (`howto-roles.md`). Naming a platform op, a pattern, an unknown role, or an op twice refuses the boot. A name the program does not have does nothing. Read once at boot; the boot census prints a `profiles` line. |
@@ -1558,8 +1558,9 @@ Four things about the door are worth knowing before the deployment owner meets t
   the retry has to re-plan and only the caller can decide to.
 
 **What asks for a reauth.** It depends on `ORDO_SECURITY_LEVEL`. At the
-default, `standard`, the commands here ask none: deploys, versions and
-deployment settings ask a reauth only at `high`. Deleting a tenant, export
+default, `standard`, the commands here ask none but `ordo prune`: deploys,
+versions and deployment settings ask a reauth only at `high`. Deleting a
+tenant, pruning its command log, export
 and import, tenant storage, delegation approval and account security ask
 one at `standard` and `high`. Console keys and recovery ask at every
 level. A machine key is never asked. A reauth lasts 5 minutes
@@ -1570,9 +1571,8 @@ level. A machine key is never asked. A reauth lasts 5 minutes
 and need `--direct`. `ordo migrate` is removed: `ordo evolve` moves the
 schema through the door. `ordo apply`
 and `ordo rollback` take `--host`, or `--direct` as the break-glass path
-when no host can boot. `ordo checkpoint`, `ordo prune`, `ordo revert`,
-`ordo deploys`, `ordo usage` and `ordo triggers` still take `--db` and
-move to the door next. The ones that open the database have to work when the door does not: verification in particular
+when no host can boot. `ordo checkpoint` and `ordo revert` still take
+`--db`. The ones that open the database have to work when the door does not: verification in particular
 is very often run *because* the engine is refusing requests, and a
 verification that can only be performed by the thing under suspicion is not a
 verification. `ordo keys init` is sharper still: it exists because a
@@ -1709,6 +1709,11 @@ registered consumer, and never past the chain's last entry. A real prune
 requires the verifying key, because it checks the cut point's signature *and*
 re-verifies the prefix it is about to destroy: deleting tampered history
 would destroy the evidence it was tampered with.
+
+- It goes through the door (`--host`), as the deployment owner. `--space` names the tenant, and `--home` or `ORDO_SPACE` the deployment's own space. The server finds the tenant's database.
+- The key is the deployment's, from `ORDO_CHECKPOINT_KEY_ID` and `ORDO_CHECKPOINT_PUBKEY` on it. `--key-id` and `--public-key` name another.
+- It asks for a reauth at `standard` and `high`. `ORDO_STEP_UP_EXEMPT_OPS=std.deployment.pruneLog` takes that off. `--dry-run` never asks.
+- Each prune, done or refused, is recorded on the deployment's security stream and the tenant's as `command-log-pruned`.
 
 Two consequences to plan for:
 
@@ -1862,11 +1867,9 @@ the owner's ruling (`corpus-rulings.md`, `write-quota`, 2026-09-19).
 
 ### 8c·2 Usage (17n M3)
 
-`ordo usage --space <s> --from <secs> --to <secs>` and `GET
-/usage?space=<s>&from=<secs>&to=<secs>` both render through
-`ordo_exec::usage::render` over the same `between` read, so a caller
-reading either surface for the same closed period reads byte-identical
-JSONL. The route is gated like `/metrics`: reserved op name
+`ordo usage --space <s> --from <secs> --to <secs> --host <h>` prints what
+`GET /usage?space=<s>&from=<secs>&to=<secs>` answers, one JSON record a
+line. The route is gated like `/metrics`: reserved op name
 `platform.usage`, checked against the deployment's own space regardless of
 which space `space=` names, since this is a deployment owner surface over every
 tenant the process serves. No new environment variable: access is the
@@ -1887,7 +1890,7 @@ them takes on the regulatory and financial obligations that come with it.
   deployment names that tenant in `ORDO_SPACE`.
 - `ordo check` before deploy: entities, keys, guards with provenance, per
   op the cost class, row bound, and output shape.
-- `ordo apply` to store and activate; `ordo deploys` to see what is serving.
+- `ordo apply` to store and activate; `ordo deploys --host <h>` to see what is serving.
   Against a running deployment, `ordo apply --host <h> --space <s>` with a
   token in `ORDO_TOKEN` needs no database credentials at all.
 - `ordo prune --dry-run` before `ordo prune`, every time.

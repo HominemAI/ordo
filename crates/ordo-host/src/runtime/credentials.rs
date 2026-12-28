@@ -350,6 +350,9 @@ pub(super) fn platform_specs(
             // Backend functions: the runs and their logs, in the control
             // database every assembly has.
             name if crate::fn_runs::OPS.contains(&name) => true,
+            // Pruning, log cursors and routine runs, over the pools every
+            // assembly has.
+            name if crate::command_log_ops::OPS.contains(&name) => true,
             // G4: the list of tenants, read from the registry every
             // assembly has.
             name if crate::fleet::OPS.contains(&name) => true,

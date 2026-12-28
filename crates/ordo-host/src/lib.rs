@@ -52,6 +52,7 @@ pub mod auth;
 pub mod blob;
 pub mod bucket_ops;
 mod busy_database;
+pub mod command_log_ops;
 pub mod delegable;
 pub mod delegation;
 pub mod deployment_access;

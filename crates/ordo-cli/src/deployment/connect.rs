@@ -44,7 +44,7 @@ pub(crate) async fn witness_for(flags: &Flags, space_pool: &Pool) -> Result<Witn
 
 /// The control database: `--control-db` when it names another one than
 /// `--db`, else the space's own pool.
-pub(crate) async fn control_pool(flags: &Flags, space_pool: &Pool) -> Result<Pool, Outcome> {
+async fn control_pool(flags: &Flags, space_pool: &Pool) -> Result<Pool, Outcome> {
     match flags.named.get("--control-db") {
         Some(db) if Some(db) != flags.named.get("--db") => {
             let mut cfg = pool_config(flags);
@@ -71,7 +71,7 @@ pub(crate) async fn directory_pool(flags: &Flags) -> Result<Pool, Outcome> {
 
 /// Where `control` says `space`'s rows are, or `None` for a space on
 /// `control` itself.
-pub(crate) async fn attachment(
+async fn attachment(
     control: &Pool,
     space: &SpaceId,
 ) -> Result<Option<ordo_exec::spacedb::DbAttachment>, Outcome> {

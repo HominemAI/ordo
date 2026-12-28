@@ -838,6 +838,17 @@ pub fn run_keys(r: &RoutineDecl, domain: &str, version: &str) -> String {
     }
 }
 
+/// The cursor names of the listeners `schema` declares.
+pub fn listener_keys(schema: &ordo_schema::Schema, version: &str) -> HashSet<String> {
+    let domain = schema.domain.as_deref().unwrap_or_default();
+    schema
+        .routines
+        .iter()
+        .filter(|r| matches!(r.trigger, RoutineTrigger::Change { .. }))
+        .map(|r| run_keys(r, domain, version))
+        .collect()
+}
+
 /// The trigger wiring the live program declares.
 ///
 /// Empty for a program with no routines, so the census keeps saying the

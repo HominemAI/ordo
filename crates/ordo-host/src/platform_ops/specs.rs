@@ -889,6 +889,7 @@ pub fn specs() -> Vec<OpSpec> {
     .chain(crate::grant_keys::specs())
     .chain(crate::secrets::specs())
     .chain(crate::fn_runs::specs())
+    .chain(crate::command_log_ops::specs())
     .chain(crate::deploy_ops::specs())
     .chain(crate::peer_ops::specs())
     .chain(crate::clones::specs())

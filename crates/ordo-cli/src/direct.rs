@@ -13,10 +13,10 @@
 //!
 //! | Route | Commands | Without a flag |
 //! |---|---|---|
-//! | [`Route::Door`] | `versions`, `windows`, `fleet`, `quota`, `touches`, `plan` | refused; names `--host` |
+//! | [`Route::Door`] | `versions`, `deploys`, `windows`, `fleet`, `quota`, `usage`, `triggers`, `prune`, `touches`, `plan` | refused; names `--host` |
 //! | [`Route::Either`] | `apply`, `rollback`, `peers key` | refused; names `--host` and `--direct` |
 //! | [`Route::Direct`] | `keys`, `verify`, `restore`, `identity recover`, `release-check` | refused; names `--direct` and `--host` |
-//! | [`Route::Open`] | the rest | unchanged (session 2 moves them) |
+//! | [`Route::Open`] | the rest | unchanged; `revert` and `checkpoint` still take `--db` |
 //!
 //! `migrate` is in no row: it is removed, and refuses before this gate,
 //! naming `ordo evolve` (`crate::migrate::removed`).
@@ -43,13 +43,14 @@ pub enum Route {
 pub fn policy(cmd: &str, sub: Option<&str>, flags: &Flags) -> Route {
     match cmd {
         // No subcommand prints the usage and touches nothing.
-        "versions" | "windows" | "environments" | "quota" | "keys" | "identity"
+        "versions" | "windows" | "environments" | "quota" | "triggers" | "keys" | "identity"
             if sub.is_none() =>
         {
             Route::Open
         }
         "versions" | "windows" | "environments" | "promote" | "evolve" | "fleet" | "quota"
-        | "touches" | "clones" | "rehearsals" | "tenant-builds" => Route::Door,
+        | "touches" | "clones" | "rehearsals" | "tenant-builds" | "deploys" | "usage"
+        | "triggers" | "prune" => Route::Door,
         // `plan <dir>` alone only compiles. With `--against` or `--host` it
         // is the deployment's plan, which is the door's.
         "plan" => Route::Door,
@@ -88,7 +89,14 @@ fn display(cmd: &str, sub: Option<&str>) -> String {
         Some(s)
             if matches!(
                 cmd,
-                "versions" | "windows" | "environments" | "quota" | "keys" | "identity" | "peers"
+                "versions"
+                    | "windows"
+                    | "environments"
+                    | "quota"
+                    | "triggers"
+                    | "keys"
+                    | "identity"
+                    | "peers"
             ) =>
         {
             format!("ordo {cmd} {s}")

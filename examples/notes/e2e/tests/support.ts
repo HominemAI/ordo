@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { chromium, expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 
@@ -257,17 +257,33 @@ export function ensureServing(dir: string, version: string): void {
   applyProgram(dir);
 }
 
-/** The version the stack activates, from `ordo deploys`; none before the first apply. */
-export function servingVersion(): string | undefined {
-  const out = execFileSync(stack().ordo, ['deploys', '--limit', '1'], { env: ordoEnv(), encoding: 'utf8' });
-  return /^active +(?:#\d+ · )?(\S+)/m.exec(out)?.[1];
+/** SQL as the stack's own database user, in database `db`, answered as text. */
+export function sql(db: string, statement: string): string {
+  const brew = '/opt/homebrew/opt/postgresql@17/bin/psql';
+  const psql = process.env['ORDO_PSQL'] ?? (existsSync(brew) ? brew : 'psql');
+  const s = stack();
+  return execFileSync(psql, ['-h', s.pg.host, '-p', s.pg.port, '-U', s.pg.user, '-d', db, '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-c', statement], {
+    // CI's Postgres takes a password (ORDO_PG_PASSWORD); stack.sh sets
+    // PGPASSWORD for itself, not for the tests.
+    env: { ...process.env, PGPASSWORD: process.env['PGPASSWORD'] ?? process.env['ORDO_PG_PASSWORD'] ?? '' },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
 }
 
-/** Every version the stack has stored, from `ordo deploys`, in the order listed. */
+/**
+ * The version the stack activates; none before the first apply. Read from
+ * the database, as `ordo deploys` goes through the door and the harness
+ * holds no credential there (`applyProgram`).
+ */
+export function servingVersion(): string | undefined {
+  return sql(stack().pg.db, 'SELECT version FROM "$activations" ORDER BY seq DESC LIMIT 1') || undefined;
+}
+
+/** Every version the stack has stored. */
 export function storedVersions(): string[] {
-  const out = execFileSync(stack().ordo, ['deploys', '--limit', '1'], { env: ordoEnv(), encoding: 'utf8' });
-  const stored = out.split(/^STORED\b/m)[1]?.split(/^ACTIVATIONS\b/m)[0] ?? '';
-  return [...stored.matchAll(/^ +(?:#\d+ · )?(\d+\.\d+\.\d+)\b/gm)].map((m) => m[1]!);
+  return sql(stack().pg.db, 'SELECT version FROM "$artifacts" WHERE removed_at IS NULL')
+    .split('\n').filter(v => /^\d+\.\d+\.\d+$/.test(v));
 }
 
 /**

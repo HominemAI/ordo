@@ -191,7 +191,7 @@ impl Situation {
         match self {
             Situation::Deploying => "deploying, versions, deployment settings",
             Situation::CreatingTenant => "creating a tenant",
-            Situation::DeletingTenant => "deleting or reaping a tenant",
+            Situation::DeletingTenant => "deleting or reaping a tenant, pruning its command log",
             Situation::ConsoleKeys => "console keys",
             Situation::ApiKeys => "API keys",
             Situation::ExportImport => "export and import",
@@ -236,6 +236,9 @@ pub fn situation_of(op: &str) -> Option<Situation> {
         // 2026-12-27). `rotateKey` is placed before it is built (increment
         // K5), so it never falls to the row below.
         ("std.deployment", "issueKey" | "rotateKey" | "revokeKey") => ApiKeys,
+        // A prune destroys part of a tenant's audit record for good, so it
+        // asks where destroying a tenant does.
+        ("std.deployment", "pruneLog") => DeletingTenant,
         // Every other act on the deployment is deploying, versions or the
         // deployment's settings, the ruling's first row. Moving a tenant's
         // version (`pin`) asks no touch at any level

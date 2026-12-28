@@ -303,6 +303,7 @@
     "crates/ordo-host/src/blob.rs",
     "crates/ordo-host/src/bucket_ops.rs",
     "crates/ordo-host/src/busy_database.rs",
+    "crates/ordo-host/src/command_log_ops.rs",
     "crates/ordo-host/src/delegable.rs",
     "crates/ordo-host/src/delegation.rs",
     "crates/ordo-host/src/deployment_access.rs",
@@ -2853,6 +2854,41 @@
       "expression": "std.space.detachBucket",
       "symbol": "DETACH_BUCKET",
       "id": "crates/ordo-host/src/bucket_ops.rs:operation-candidate:std.space.detachBucket"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.pruneFloor",
+      "symbol": "PRUNE_FLOOR",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.pruneFloor"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.pruneLog",
+      "symbol": "PRUNE_LOG",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.pruneLog"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.logConsumers",
+      "symbol": "LOG_CONSUMERS",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.logConsumers"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.retireListener",
+      "symbol": "RETIRE_LISTENER",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.retireListener"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.routineRun",
+      "symbol": "ROUTINE_RUN",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.routineRun"
     },
     {
       "kind": "operation-candidate",

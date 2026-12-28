@@ -52,6 +52,7 @@ const GROUPS: &[&[&str]] = &[
     &crate::grant_keys::OPS,
     &crate::secrets::OPS,
     &crate::fn_runs::OPS,
+    &crate::command_log_ops::OPS,
     &crate::deploy_ops::OPS,
     &crate::peer_ops::OPS,
     &crate::clones::OPS,

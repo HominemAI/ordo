@@ -165,6 +165,11 @@ const READS: &[&str] = &[
     // Function runs and one run's log: the deployment owner's to read.
     "std.deployment.functionRuns",
     "std.deployment.functionRun",
+    // Where a prune would cut a tenant's log, the cursors that hold it, and
+    // whether one routine run committed; deployment owner only, home space.
+    "std.deployment.pruneFloor",
+    "std.deployment.logConsumers",
+    "std.deployment.routineRun",
     "std.deployment.versions",
     // Two stored versions compared; deployment owner only, home space.
     "std.deployment.diff",
@@ -547,6 +552,8 @@ fn each_level_asks_where_the_table_says() {
         ("std.deployment.revokeConsoleKey", true, true, true),
         ("std.deployment.issueKey", false, true, true),
         ("std.deployment.revokeKey", false, true, true),
+        ("std.deployment.pruneLog", false, true, true),
+        ("std.deployment.retireListener", false, false, true),
         ("std.space.export", false, true, true),
         ("std.space.import", false, true, true),
         ("std.space.admit", false, false, true),

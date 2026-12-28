@@ -507,6 +507,12 @@ impl PlatformOps {
                     .execute(name, space, bound)
                     .await
             }
+            name if crate::command_log_ops::OPS.contains(&name) => {
+                let ops = wired(&self.command_log, "the command log ops", "for them")?;
+                // The record names the principal, as console keys do.
+                let principal = person(&self.engine(), space, caller).0;
+                ops.execute(name, space, bound, &principal).await
+            }
             name if crate::self_serve::OPS.contains(&name) => {
                 wired(&self.self_serve, "std.deployment.setSelfServe", "for it")?
                     .execute(space, bound, caller)

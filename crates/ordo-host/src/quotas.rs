@@ -636,15 +636,10 @@ impl QuotaOps {
         // nothing, as a misspelt quantity would. `ordo quota set` may still
         // name one ahead of time, at the database.
         if space != self.home {
-            let known = crate::tenants::lookup(&self.control, &space)
+            let known = crate::tenants::present(&self.control, &space)
                 .await
                 .map_err(unreadable)?;
-            if known.is_none_or(|t| {
-                matches!(
-                    t.state,
-                    crate::tenants::State::Reaped | crate::tenants::State::Deleted
-                )
-            }) {
+            if known.is_none() {
                 return Err(ordo_api::ExecError::new(
                     ordo_api::ErrorCode::NotFound,
                     format!(

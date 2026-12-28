@@ -1318,6 +1318,35 @@ op listWidgets unbounded =
             "the op must answer with the row this test seeded: {value}"
         );
 
+        // It is an app owner's token. What belongs to the deployment is
+        // closed to it here as on any door (`docs/deploying.md` 1b).
+        for (op, params) in [
+            ("std.deployment.setSecret", r#"{"name":"k","value":"v"}"#),
+            ("std.deployment.apply", "{}"),
+            ("std.space.create", r#"{"name":"t","owner":"mem_dev"}"#),
+        ] {
+            let refused = ordo_blob::http::send(
+                &endpoint,
+                ordo_blob::http::Request {
+                    method: "POST",
+                    path: format!("/op/{op}"),
+                    headers: vec![
+                        ("authorization".into(), format!("Bearer {token}")),
+                        ("x-ordo-space".into(), "dev".into()),
+                        ("content-type".into(), "application/json".into()),
+                        ("idempotency-key".into(), op.into()),
+                    ],
+                    body: Some((
+                        params.len() as u64,
+                        ordo_blob::once(params.as_bytes().to_vec()),
+                    )),
+                },
+            )
+            .await
+            .expect("the door answers");
+            assert_eq!(refused.status, 403, "{op}");
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -888,6 +888,16 @@ async fn a_server_with_no_routing_or_credentials_settings_gives_a_new_tenant_its
             Some("0"),
             "{name}'s note is in the deployment's own database"
         );
+        // Their tenant came from the sign-up, inside the host. The op that
+        // makes any tenant is the deployment's, and is closed to them.
+        let (status, out) = d.op(
+            HOME,
+            &s.token,
+            "POST",
+            "std.space.create",
+            json!({"name": "a second", "owner": principal_of(&s.token)}),
+        );
+        assert_eq!(status, 403, "{name} makes no tenant at the door: {out}");
     }
     assert!(
         !d.log().contains("no database credential") && !d.log().contains("nothing answers"),

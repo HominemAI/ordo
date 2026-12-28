@@ -534,12 +534,6 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
-        "ORDO_AUTH_CONSOLE_SESSION_SECS",
-        "Sign-in and sessions",
-        r#"900"#,
-        r#"60 to 3600"#,
-    ),
-    s(
         "ORDO_IDENTITY_URL",
         "Sign-in and sessions",
         r#"none"#,

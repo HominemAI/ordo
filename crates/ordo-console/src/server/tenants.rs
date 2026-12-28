@@ -1,7 +1,7 @@
 //! The Tenants screen's routes (`plan-console.md` 4.4, step 5).
 //!
 //! Every call reaches the deployment through the console's one client to
-//! the door (`crate::door`, `crate::link`), with the console key:
+//! the door (`crate::door`, `crate::door_as`), as the signed-in person:
 //!
 //! | Route | Door op | Where |
 //! |---|---|---|
@@ -21,12 +21,10 @@
 //! would show who is inside. The tenant's managers are told and may object;
 //! an objection pauses the case until it is resolved here.
 //!
-//! Every write needs two touches, as every write at the deployment does:
-//! the console owner's own (step-up at the console) and the deployment
-//! owner's, relayed to the door (`crate::link`). One of each covers the
-//! next 5 minutes. The tenant's own ops answer a deployment
-//! person, and a member who holds the owner role there, which the door decides. A delete also needs
-//! the tenant's id typed back.
+//! Every write needs a passkey touch in the last 5 minutes. The console
+//! checks it in the person's token, and the door checks it again.
+//! The tenant's own ops answer a deployment person, which the door decides.
+//! A delete also needs the tenant's id typed back.
 
 use super::*;
 

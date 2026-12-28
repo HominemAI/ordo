@@ -8,8 +8,9 @@
 //!
 //! - The identity service: `ORDO_IDENTITY_*`, the proxy settings it shares
 //!   with the door, and the deployment's database address (it refuses to
-//!   share that database). Its database URL and the console's, for the
-//!   import, are secrets.
+//!   share that database). Its database URL and the console's are
+//!   secrets: it refuses to share the console's database, and makes its own
+//!   on that server when `ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true`.
 //! - The console: `ORDO_CONSOLE_*` without the runtime settings it no
 //!   longer reads, the identity wiring, and the deployment's database
 //!   address. Its database URL is a secret.
@@ -22,20 +23,20 @@
 //!   (board `upgrading-with-an-old-compose-file`, ask 1, recommended):
 //!   `console-path`, the default, makes `ORDO_IDENTITY_ORIGIN` the console's
 //!   own origin and `ORDO_IDENTITY_BASE_PATH` `/identity`, and the console
-//!   passes that path through, so an upgraded compose file needs no new
-//!   port; the service's guessing limits then read the visitor from
+//!   passes that path through, so no new port is
+//!   needed; the service's guessing limits then read the visitor from
 //!   `X-Forwarded-For`, trusting the console on loopback. `own-port` makes
 //!   it `ORDO_CONSOLE_ORIGIN` with port 8082, as the plan first said;
 //! - `ORDO_IDENTITY_RP_ID` from `ORDO_CONSOLE_RP_ID`, or the console
-//!   origin's host, so a passkey made at the console still signs in;
-//! - `ORDO_IDENTITY_IMPORT_CONSOLE_URL` from the console's database URL,
-//!   so the service moves the console's owners in at its first start;
+//!   origin's host;
 //! - `ORDO_IDENTITY_CLIENT_ORIGINS` from `ORDO_CONSOLE_ORIGIN`, so the
-//!   console's page may ask the service for tokens. The plan names 3; this
-//!   fourth is what makes console sign-in work with no new line.
+//!   console's page may ask the service for tokens. The plan names 2; this
+//!   third is what makes console sign-in work with no new line.
 //!
-//! A value the deployment owner set always wins. An upgraded compose file
-//! therefore needs no identity line but the service's own database.
+//! A value the deployment owner set always wins. A compose file therefore
+//! needs no identity line but the service's own database. One that names
+//! no database, and no service elsewhere, does not start
+//! ([`crate::config`]).
 //!
 //! **A shared identity service elsewhere** ([`external_identity`]). When
 //! `ORDO_IDENTITY_URL` names a host that is not loopback, or
@@ -69,7 +70,6 @@ pub const IDENTITY_DEPLOYMENT: &str = "ORDO_IDENTITY_DEPLOYMENT";
 pub const IDENTITY_PLAIN_HTTP: &str = "ORDO_IDENTITY_PLAIN_HTTP";
 pub const IDENTITY_CLIENT_ORIGINS: &str = "ORDO_IDENTITY_CLIENT_ORIGINS";
 pub const IDENTITY_DATABASE_URL: &str = "ORDO_IDENTITY_DATABASE_URL";
-pub const IDENTITY_IMPORT_CONSOLE_URL: &str = "ORDO_IDENTITY_IMPORT_CONSOLE_URL";
 pub const IDENTITY_BASE_PATH: &str = "ORDO_IDENTITY_BASE_PATH";
 /// `console-path` (the default), `own-port` or `external` (module docs).
 pub const IDENTITY_ADDRESS: &str = "ORDO_SUPERVISOR_IDENTITY_ADDRESS";
@@ -118,7 +118,7 @@ pub struct Split {
     /// What the deployment owner should know: a file the supervisor could
     /// not read, a setting it overrode.
     pub notes: Vec<String>,
-    /// The identity service has a database, so it is started and wired.
+    /// The identity service has a database, so it is started here.
     pub identity_enabled: bool,
     /// Where the shared identity service is, when the deployment signs in
     /// at one elsewhere ([`external_identity`]). No identity service is
@@ -242,23 +242,6 @@ pub fn identity_defaults(env: &[(String, String)]) -> Vec<Filled> {
             });
         }
     }
-    let import_set = get(IDENTITY_IMPORT_CONSOLE_URL).is_some()
-        || get(&format!("{IDENTITY_IMPORT_CONSOLE_URL}_FILE")).is_some();
-    if !import_set {
-        if get(CONSOLE_DATABASE_URL).is_some() {
-            out.push(Filled {
-                name: IDENTITY_IMPORT_CONSOLE_URL,
-                value: String::new(),
-                from: CONSOLE_DATABASE_URL.to_string(),
-            });
-        } else if get(&format!("{CONSOLE_DATABASE_URL}_FILE")).is_some() {
-            out.push(Filled {
-                name: IDENTITY_IMPORT_CONSOLE_URL,
-                value: String::new(),
-                from: format!("{CONSOLE_DATABASE_URL}_FILE"),
-            });
-        }
-    }
     out
 }
 
@@ -311,10 +294,9 @@ fn secret_of(
 }
 
 /// The database URL files the children read, by their `_FILE` settings.
-pub const SECRET_FILE_SETTINGS: [&str; 3] = [
+pub const SECRET_FILE_SETTINGS: [&str; 2] = [
     "ORDO_CONSOLE_DATABASE_URL_FILE",
     "ORDO_IDENTITY_DATABASE_URL_FILE",
-    "ORDO_IDENTITY_IMPORT_CONSOLE_URL_FILE",
 ];
 
 /// The files among [`SECRET_FILE_SETTINGS`] the supervisor's own user may
@@ -388,9 +370,8 @@ pub fn split(
     // The identity service.
     let mut identity = Spec::default();
     for (k, v) in env {
-        let secret_stem = [IDENTITY_DATABASE_URL, IDENTITY_IMPORT_CONSOLE_URL]
-            .iter()
-            .any(|s| k == s || k.strip_suffix("_FILE") == Some(s));
+        let secret_stem =
+            k == IDENTITY_DATABASE_URL || k.strip_suffix("_FILE") == Some(IDENTITY_DATABASE_URL);
         if secret_stem || k == IDENTITY_URL || k == IDENTITY_PLAIN_HTTP {
             continue;
         }
@@ -412,17 +393,6 @@ pub fn split(
     if let Some(s) = secret_of(&get, IDENTITY_DATABASE_URL, read, now, &mut notes) {
         identity.secrets.insert(IDENTITY_DATABASE_URL.into(), s);
     }
-    let import_from = if filled.iter().any(|f| f.name == IDENTITY_IMPORT_CONSOLE_URL) {
-        CONSOLE_DATABASE_URL
-    } else {
-        IDENTITY_IMPORT_CONSOLE_URL
-    };
-    if let Some(s) = secret_of(&get, import_from, read, now, &mut notes) {
-        identity
-            .secrets
-            .insert(IDENTITY_IMPORT_CONSOLE_URL.into(), s);
-    }
-
     // The console.
     let mut console = Spec::default();
     for (k, v) in env {
@@ -462,14 +432,15 @@ pub fn split(
     if let Some(b) = value_of(IDENTITY_BASE_PATH) {
         console.settings.insert(IDENTITY_BASE_PATH.into(), b);
     }
+    // The console's own, and the identity service's to refuse to share or
+    // to make its own beside.
     if let Some(s) = secret_of(&get, CONSOLE_DATABASE_URL, read, now, &mut notes) {
+        identity
+            .secrets
+            .insert(CONSOLE_DATABASE_URL.into(), s.clone());
         console.secrets.insert(CONSOLE_DATABASE_URL.into(), s);
     }
 
-    // The identity service runs only with a database it was given, or
-    // the opt-in to make one on the console's server (owner, 2026-10-30).
-    // An upgraded deployment with neither runs as before: no identity
-    // service, no wiring, and the console keeps its own sign-in.
     if let Some(url) = &external {
         notes.push(external_note(url, &get));
         if identity_database_named(&get) {
@@ -489,15 +460,13 @@ pub fn split(
             external,
         };
     }
+    // The identity service runs here with a database it was given, or the
+    // opt-in to make one on the console's server (owner, 2026-10-30). With
+    // neither, `ORDO_IDENTITY_URL` names one already running on this
+    // machine: `crate::config` refuses the boot otherwise.
     let identity_enabled = identity_database_named(&get);
     if !identity_enabled {
-        notes.push(identity_off_note());
-        if get(IDENTITY_URL).is_none() {
-            wiring.clear();
-            console
-                .settings
-                .retain(|k, _| !k.starts_with("ORDO_IDENTITY_"));
-        }
+        notes.push(external_note(&wiring[IDENTITY_URL], &get));
     }
 
     Split {
@@ -511,8 +480,8 @@ pub fn split(
     }
 }
 
-/// What the boot log says when the deployment signs in at a shared
-/// identity service elsewhere.
+/// What the boot log says when the deployment signs in at an identity
+/// service this supervisor does not run.
 pub fn external_note(url: &str, get: &dyn Fn(&str) -> Option<String>) -> String {
     format!(
         "the identity service is not started here: this deployment signs in at the one at {url} \
@@ -525,6 +494,13 @@ pub fn external_note(url: &str, get: &dyn Fn(&str) -> Option<String>) -> String 
 /// The opt-in to make the identity database on the console's server.
 pub const SHARE_CONSOLE_DB_SERVER: &str = "ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER";
 
+/// Whether an identity service is configured: a database for one here, or
+/// the address of one already running.
+pub fn identity_configured(env: &[(String, String)]) -> bool {
+    let get = lookup(env);
+    get(IDENTITY_URL).is_some() || identity_database_named(&get)
+}
+
 /// Whether the identity service has a database: named, in either form, or
 /// the opt-in set to `true`.
 fn identity_database_named(get: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -534,16 +510,6 @@ fn identity_database_named(get: &dyn Fn(&str) -> Option<String>) -> bool {
             .as_deref()
             .and_then(ordo_env::parse_switch)
             .unwrap_or(false)
-}
-
-/// What the boot log says when the identity service is not started.
-pub fn identity_off_note() -> String {
-    format!(
-        "the identity service is not started: neither {IDENTITY_DATABASE_URL} (or \
-         {IDENTITY_DATABASE_URL}_FILE) nor {SHARE_CONSOLE_DB_SERVER}=true is set. The console \
-         keeps its own sign-in, as before the one image. Set one of them to move sign-in to \
-         the identity service; a later, announced release will require one"
-    )
 }
 
 /// A child's environment from its spec: its settings, and `<NAME>_FILE`
@@ -673,7 +639,7 @@ mod tests {
     /// nothing set for the service. The service is reached at
     /// localhost:8081/identity, through the console (board
     /// `upgrading-with-an-old-compose-file`, ask 1), under RP ID
-    /// `localhost`, imports from the console's database, accepts the
+    /// `localhost`, accepts the
     /// console's page, and trusts the console on loopback to name each
     /// visitor.
     #[test]
@@ -702,9 +668,8 @@ mod tests {
         assert_eq!(s.console.settings[IDENTITY_BASE_PATH], "/identity");
         assert_eq!(id[IDENTITY_RP_ID], "localhost");
         assert_eq!(id[IDENTITY_CLIENT_ORIGINS], "http://localhost:8081");
-        assert!(!id.contains_key(IDENTITY_IMPORT_CONSOLE_URL));
         assert_eq!(
-            s.identity.secrets[IDENTITY_IMPORT_CONSOLE_URL],
+            s.identity.secrets[CONSOLE_DATABASE_URL],
             Secret::Value {
                 value: "postgres://console@db/ordo_console".into(),
                 changed_at: 5
@@ -712,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             s.console.secrets[CONSOLE_DATABASE_URL],
-            s.identity.secrets[IDENTITY_IMPORT_CONSOLE_URL]
+            s.identity.secrets[CONSOLE_DATABASE_URL]
         );
         assert!(matches!(
             s.identity.secrets[IDENTITY_DATABASE_URL],
@@ -786,7 +751,6 @@ mod tests {
             (IDENTITY_ORIGIN, "https://id.console.example.com"),
             (IDENTITY_RP_ID, "console.example.com"),
             (IDENTITY_CLIENT_ORIGINS, "https://other.example.com"),
-            (IDENTITY_IMPORT_CONSOLE_URL, "postgres://elsewhere/c"),
             (CONSOLE_DATABASE_URL, "postgres://console/c"),
         ]);
         assert!(identity_defaults(&e).is_empty());
@@ -795,20 +759,12 @@ mod tests {
             s.identity.settings[IDENTITY_ORIGIN],
             "https://id.console.example.com"
         );
-        assert_eq!(
-            s.identity.secrets[IDENTITY_IMPORT_CONSOLE_URL],
-            Secret::Value {
-                value: "postgres://elsewhere/c".into(),
-                changed_at: 1
-            }
-        );
     }
 
-    /// Upgrade (step 7): the old image's setup left console-database-url
-    /// readable by the console alone (65532, mode 0400). The supervisor
-    /// finds it denied, the launcher reads it as the console's user, and
-    /// the console and the identity service's import each get a private
-    /// copy of the value, never the path to the console-only file.
+    /// A console-database-url readable by the console alone (65532, mode
+    /// 0400). The supervisor finds it denied, the launcher reads it as the
+    /// console's user, and the console and the identity service each get a
+    /// private copy of the value, never the path to the console-only file.
     #[test]
     fn a_url_only_the_console_may_read_is_read_as_the_console_and_handed_on() {
         let e = env(&[
@@ -846,7 +802,7 @@ mod tests {
             changed_at: 3,
         };
         assert_eq!(s.console.secrets[CONSOLE_DATABASE_URL], want);
-        assert_eq!(s.identity.secrets[IDENTITY_IMPORT_CONSOLE_URL], want);
+        assert_eq!(s.identity.secrets[CONSOLE_DATABASE_URL], want);
         assert!(s.notes.is_empty(), "{:?}", s.notes);
         // Another error than a refusal is not read as anyone else.
         let missing = |_: &Path| -> std::io::Result<Vec<u8>> {
@@ -856,31 +812,15 @@ mod tests {
     }
 
     /// Owner, 2026-10-30: the identity database is explicit, or opted
-    /// into. An upgraded compose file with neither runs as before: the
-    /// identity service is not started, nothing is wired to it, the console
-    /// keeps its own sign-in, and the note names both settings.
+    /// into. Each way of naming it starts the service here and wires the
+    /// console to it. A service already running on this machine is wired,
+    /// and none is started.
     #[test]
-    fn with_no_identity_database_named_nothing_is_wired_and_both_settings_are_named() {
-        let old = env(&[
+    fn a_named_database_or_the_opt_in_starts_the_service_here() {
+        let console = env(&[
             (CONSOLE_ORIGIN, "http://localhost:8081"),
             (CONSOLE_DATABASE_URL, "postgres://console@db/ordo_console"),
         ]);
-        let s = split(&old, &no_file, 1);
-        assert!(!s.identity_enabled);
-        assert!(s.wiring.is_empty(), "{:?}", s.wiring);
-        assert!(
-            !s.console
-                .settings
-                .keys()
-                .any(|k| k.starts_with("ORDO_IDENTITY_")),
-            "{:?}",
-            s.console.settings
-        );
-        let note = s.notes.iter().find(|n| n.contains("not started")).unwrap();
-        assert!(note.contains(IDENTITY_DATABASE_URL), "{note}");
-        assert!(note.contains(SHARE_CONSOLE_DB_SERVER), "{note}");
-        assert!(note.contains("announced release"), "{note}");
-
         for (k, v) in [
             (SHARE_CONSOLE_DB_SERVER, "true"),
             (
@@ -892,7 +832,7 @@ mod tests {
                 "/run/secrets/identity-database-url",
             ),
         ] {
-            let mut e = old.clone();
+            let mut e = console.clone();
             e.push((k.to_string(), v.to_string()));
             let s = split(&e, &no_file, 1);
             assert!(s.identity_enabled, "{k}");
@@ -901,9 +841,12 @@ mod tests {
                 "{k}"
             );
         }
-        let mut e = old.clone();
-        e.push((SHARE_CONSOLE_DB_SERVER.to_string(), "false".to_string()));
-        assert!(!split(&e, &no_file, 1).identity_enabled);
+        let mut e = console.clone();
+        e.push((IDENTITY_URL.to_string(), "http://127.0.0.1:9".to_string()));
+        let s = split(&e, &no_file, 1);
+        assert!(!s.identity_enabled);
+        assert_eq!(s.console.settings[IDENTITY_URL], "http://127.0.0.1:9");
+        assert!(s.notes[0].contains("not started here"), "{:?}", s.notes);
     }
 
     #[test]
@@ -913,6 +856,7 @@ mod tests {
             ("ORDO_CONSOLE_DATABASE_URL_FILE", "/run/secrets/c"),
             (CONSOLE_MODE, "supervise"),
             ("ORDO_CONSOLE_CHILD_USER", "65533:65533"),
+            (SHARE_CONSOLE_DB_SERVER, "true"),
         ]);
         let s = split(&e, &no_file, 1);
         assert_eq!(
@@ -922,7 +866,7 @@ mod tests {
                 changed_at: 1
             }
         );
-        assert_eq!(s.notes.len(), 4, "{:?}", s.notes);
+        assert_eq!(s.notes.len(), 2, "{:?}", s.notes);
         assert!(s.notes.iter().any(|n| n.contains(CONSOLE_MODE)));
         assert!(!s.console.settings.contains_key("ORDO_CONSOLE_CHILD_USER"));
         assert!(!s.console.settings.contains_key(CONSOLE_MODE));

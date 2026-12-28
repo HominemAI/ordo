@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ConsoleCallError, explain, SIGNED_OUT } from '../api';
 import { history, type History } from '../deploys';
-import { link, usable, type Link } from '../deployment';
 import {
   abortRollout,
   finishRollout,
@@ -20,8 +19,8 @@ import {
   type Strategy,
   type TenantState,
 } from '../rollouts';
+import { withTouch } from '../touch';
 import { RolloutSettings } from './RolloutSettings';
-import { useDeploymentTouch } from './useDeploymentTouch';
 import { versionName, when } from './versionNames';
 import './rollouts.css';
 
@@ -99,7 +98,6 @@ function input(d: Draft): StartInput {
  * door gives it: it names the setting or command that fixes it.
  */
 export function Rollouts(props: { onSignedOut: () => void }) {
-  const [state, setState] = useState<Link | null>(null);
   const [rollout, setRollout] = useState<Rollout | null>(null);
   const [past, setPast] = useState<History | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY);
@@ -110,12 +108,8 @@ export function Rollouts(props: { onSignedOut: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const load = useCallback(async () => {
-    const s = await link();
-    setState(s);
-    if (!usable(s)) return;
     const [r, h] = await Promise.all([rolloutStatus(), history()]);
     setRollout(r);
     setPast(h);
@@ -153,7 +147,7 @@ export function Rollouts(props: { onSignedOut: () => void }) {
 
   const start = () =>
     act(async () => {
-      const r = await atDeployment(() => startRollout(input(draft)));
+      const r = await withTouch(() => startRollout(input(draft)));
       setDone(`Started rollout #${r.id} to ${name(r.target)}.`);
       setDraft(EMPTY);
       await load();
@@ -161,7 +155,7 @@ export function Rollouts(props: { onSignedOut: () => void }) {
 
   const control = (f: () => Promise<unknown>, words: string) =>
     act(async () => {
-      await atDeployment(f);
+      await withTouch(f);
       setDone(words);
       setClosing(null);
       setCloseReason('');
@@ -267,10 +261,7 @@ export function Rollouts(props: { onSignedOut: () => void }) {
         A rollout moves tenants to a stored version in batches. One runs at a time. Store a version on the Deploys
         screen first, without making it active.
       </p>
-      {state === null && !error && <p className="muted">Loading…</p>}
-      {state && !usable(state) && (
-        <p className="note">The console is not linked to the deployment yet. Link it on the Connection page first.</p>
-      )}
+      {rollout === null && !error && <p className="muted">Loading…</p>}
 
       <div role="status">{done && <p className="ok">{done}</p>}</div>
       {error && (
@@ -279,7 +270,7 @@ export function Rollouts(props: { onSignedOut: () => void }) {
         </p>
       )}
 
-      {state && usable(state) && rollout && (
+      {rollout && (
         <>
           <div className="heading-row">
             <h2>Where it stands</h2>
@@ -643,10 +634,9 @@ export function Rollouts(props: { onSignedOut: () => void }) {
             why. The same as <span className="mono">ordo rollout set</span> and{' '}
             <span className="mono">ordo versions set backfill.&lt;name&gt;</span>.
           </p>
-          <RolloutSettings atDeployment={atDeployment} act={act} busy={busy} onDone={setDone} />
+          <RolloutSettings atDeployment={withTouch} act={act} busy={busy} onDone={setDone} />
         </>
       )}
-      {prompt}
     </section>
   );
 }

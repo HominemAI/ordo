@@ -10,7 +10,7 @@
 //! | Deploying, versions, deployment settings | off | off | on |
 //! | Creating a tenant | off | off | on |
 //! | Deleting or reaping a tenant | off | on | on |
-//! | Console keys | on | on | on |
+//! | Breaking glass on the rehearsal gate | on | on | on |
 //! | API keys | off | on | on |
 //! | Export and import | off | on | on |
 //! | Membership and admission | off | off | on |
@@ -26,7 +26,7 @@
 //! The table is [`asks`]. Which platform op falls in which situation is
 //! on the op's row in the host's op families (`platform_ops/families.rs`),
 //! and in [`situation_of`] for the families not declared there. In that table
-//! every `std.deployment.*` op but the console keys is the first row, and any
+//! every `std.deployment.*` op but breaking glass is the first row, and any
 //! other platform write it does not know asks at every level.
 //!
 //! **The per-action settings still override the level** (*"again the dev
@@ -34,7 +34,7 @@
 //! `ORDO_STEP_UP_REQUIRED_OPS` puts one on, `ORDO_PRESENCE_ON_READS=on`
 //! asks on reads, and `ORDO_EMAIL_CHANGE_TOUCH` (and the app developer's
 //! `setEmailPolicy`) decide the contact email. Platform reads are the
-//! strict setting's alone. Console keys, recovery, a console acting inside a
+//! strict setting's alone. Breaking glass, recovery, a console acting inside a
 //! tenant and the identity service's account page ask at every level, so
 //! the level does not reach them.
 //!
@@ -105,7 +105,7 @@ pub enum Situation {
     Deploying,
     CreatingTenant,
     DeletingTenant,
-    ConsoleKeys,
+    BreakingGlass,
     ApiKeys,
     ExportImport,
     Membership,
@@ -125,7 +125,7 @@ impl Situation {
         Situation::Deploying,
         Situation::CreatingTenant,
         Situation::DeletingTenant,
-        Situation::ConsoleKeys,
+        Situation::BreakingGlass,
         Situation::ApiKeys,
         Situation::ExportImport,
         Situation::Membership,
@@ -146,7 +146,7 @@ impl Situation {
             Situation::Deploying => "deploying",
             Situation::CreatingTenant => "creating-tenant",
             Situation::DeletingTenant => "deleting-tenant",
-            Situation::ConsoleKeys => "console-keys",
+            Situation::BreakingGlass => "breaking-glass",
             Situation::ApiKeys => "api-keys",
             Situation::ExportImport => "export-import",
             Situation::Membership => "membership",
@@ -171,7 +171,7 @@ impl Situation {
     /// situations whose ops act inside one tenant, through the door.
     ///
     /// Never: the acts on the deployment (deploying, creating, deleting or
-    /// reaping a tenant, console keys, a console inside a tenant, the
+    /// reaping a tenant, breaking glass, a console inside a tenant, the
     /// identity service's page), recovery (a stolen session must not be able
     /// to lower the touch that guards taking an account over), platform
     /// reads (the strict setting's alone), and a person's own contact email
@@ -193,7 +193,7 @@ impl Situation {
             Situation::Deploying => "deploying, versions, deployment settings",
             Situation::CreatingTenant => "creating a tenant",
             Situation::DeletingTenant => "deleting or reaping a tenant, pruning its command log",
-            Situation::ConsoleKeys => "console keys",
+            Situation::BreakingGlass => "breaking glass on the rehearsal gate",
             Situation::ApiKeys => "API keys",
             Situation::ExportImport => "export and import",
             Situation::Membership => "membership and admission",
@@ -214,7 +214,7 @@ pub fn asks(level: SecurityLevel, situation: Situation) -> bool {
     use SecurityLevel::*;
     use Situation::*;
     match situation {
-        ConsoleKeys | Recovery | ConsoleInTenant | IdentityAccountPage => true,
+        BreakingGlass | Recovery | ConsoleInTenant | IdentityAccountPage => true,
         PlatformReads => false,
         Deploying | CreatingTenant | Membership => level == High,
         DeletingTenant | ApiKeys | ExportImport | TenantStorage | ApprovingDelegation
@@ -233,10 +233,9 @@ pub fn situation_of(op: &str) -> Option<Situation> {
     use Situation::*;
     let (family, name) = op.rsplit_once('.')?;
     Some(match (family, name) {
-        ("std.deployment", "addConsoleKey" | "revokeConsoleKey") => ConsoleKeys,
         // Breaking glass on the rehearsal gate always asks the deployment
         // owner to reauth, at every level (owner, 2026-11-25).
-        ("std.deployment", "breakGlassRehearsal") => ConsoleKeys,
+        ("std.deployment", "breakGlassRehearsal") => BreakingGlass,
         // Every other act on the deployment is deploying, versions or the
         // deployment's settings, the ruling's first row. Moving a tenant's
         // version (`pin`) asks no touch at any level
@@ -329,7 +328,7 @@ mod tests {
         assert_eq!(row(Deploying), [false, false, true]);
         assert_eq!(row(CreatingTenant), [false, false, true]);
         assert_eq!(row(DeletingTenant), [false, true, true]);
-        assert_eq!(row(ConsoleKeys), [true, true, true]);
+        assert_eq!(row(BreakingGlass), [true, true, true]);
         assert_eq!(row(ApiKeys), [false, true, true]);
         assert_eq!(row(ExportImport), [false, true, true]);
         assert_eq!(row(Membership), [false, false, true]);
@@ -359,7 +358,7 @@ mod tests {
         assert!(asks_for_op(SecurityLevel::Standard, "std.space.delete"));
         assert!(asks_for_op(
             SecurityLevel::Low,
-            "std.deployment.addConsoleKey"
+            "std.deployment.breakGlassRehearsal"
         ));
     }
 

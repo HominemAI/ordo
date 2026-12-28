@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ConsoleCallError, explain, SIGNED_OUT } from '../api';
 import { history, type History } from '../deploys';
-import { link, usable, type Link } from '../deployment';
 import { closeSoak, retryTenant, revertSoak, rollbackCheck, type RollbackCheck } from '../rollouts';
 import { listTenants, type Tenant } from '../tenants';
-import { useDeploymentTouch } from './useDeploymentTouch';
+import { withTouch } from '../touch';
 import { versionName, when } from './versionNames';
 import './rollouts.css';
 
@@ -17,7 +16,6 @@ import './rollouts.css';
  * changes nothing. Each refusal shows as the door gives it.
  */
 export function Moves(props: { onSignedOut: () => void }) {
-  const [state, setState] = useState<Link | null>(null);
   const [tenants, setTenants] = useState<Tenant[] | null>(null);
   const [past, setPast] = useState<History | null>(null);
   const [confirming, setConfirming] = useState<{ tenant: string; kind: 'close' | 'revert' } | null>(null);
@@ -26,12 +24,8 @@ export function Moves(props: { onSignedOut: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const load = useCallback(async () => {
-    const s = await link();
-    setState(s);
-    if (!usable(s)) return;
     const [t, h] = await Promise.all([listTenants(), history()]);
     setTenants(t.tenants.filter((x) => x.status !== 'reaped'));
     setPast(h);
@@ -69,14 +63,14 @@ export function Moves(props: { onSignedOut: () => void }) {
 
   const retry = (t: Tenant) =>
     act(async () => {
-      const r = await atDeployment(() => retryTenant(t.id));
+      const r = await withTouch(() => retryTenant(t.id));
       setDone(r.move ? `${t.name || t.id} moves to ${name(r.move.to)} again.` : `Trying ${t.name || t.id} again.`);
       await load();
     });
 
   const soak = (t: Tenant, kind: 'close' | 'revert') =>
     act(async () => {
-      const r = await atDeployment(() => (kind === 'close' ? closeSoak(t.id) : revertSoak(t.id)));
+      const r = await withTouch(() => (kind === 'close' ? closeSoak(t.id) : revertSoak(t.id)));
       setConfirming(null);
       setDone(
         kind === 'close'
@@ -99,10 +93,7 @@ export function Moves(props: { onSignedOut: () => void }) {
         A tenant with a database of its own keeps its version while that database is brought to the new one. Each open
         move shows here.
       </p>
-      {state === null && !error && <p className="muted">Loading…</p>}
-      {state && !usable(state) && (
-        <p className="note">The console is not linked to the deployment yet. Link it on the Connection page first.</p>
-      )}
+      {tenants === null && !error && <p className="muted">Loading…</p>}
 
       <div role="status">{done && <p className="ok">{done}</p>}</div>
       {error && (
@@ -111,7 +102,7 @@ export function Moves(props: { onSignedOut: () => void }) {
         </p>
       )}
 
-      {state && usable(state) && tenants && (
+      {tenants && (
         <>
           <h2>Open moves</h2>
           {moving.length === 0 ? (
@@ -291,7 +282,6 @@ export function Moves(props: { onSignedOut: () => void }) {
           )}
         </>
       )}
-      {prompt}
     </section>
   );
 }

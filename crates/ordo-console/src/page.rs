@@ -50,40 +50,6 @@ impl Page {
         }
     }
 
-    /// Put `text` at the top of every page, before the app's root, in the
-    /// page's own `note` style. A `note`, never a live region: it is not
-    /// announced on every page, and the page's own status line stays the
-    /// only `status` there. Server-side, so the banner
-    /// shows whatever the page's build, and it stays above every screen.
-    /// A page with neither a `<body>` tag nor the root is served as it is.
-    pub fn with_notice(mut self, text: &str) -> Page {
-        let Some(bytes) = &self.index else {
-            return self;
-        };
-        let Ok(html) = std::str::from_utf8(bytes) else {
-            return self;
-        };
-        // After the `<body>` tag; a page that leaves it implicit, before
-        // the app's root.
-        let Some(at) = html
-            .find("<body")
-            .and_then(|i| html[i..].find('>').map(|j| i + j + 1))
-            .or_else(|| html.find("<div id=\"root\""))
-        else {
-            return self;
-        };
-        let banner = format!(
-            "<p class=\"note\" role=\"note\" aria-label=\"Sign-in notice\" id=\"ordo-console-notice\">{}</p>",
-            escape(text)
-        );
-        let mut out = String::with_capacity(html.len() + banner.len());
-        out.push_str(&html[..at]);
-        out.push_str(&banner);
-        out.push_str(&html[at..]);
-        self.index = Some(Bytes::from(out));
-        self
-    }
-
     /// Whether the built page was found.
     pub fn found(&self) -> bool {
         self.index.is_some()
@@ -199,30 +165,6 @@ mod tests {
         ] {
             assert!(safe_path(bad).is_none(), "{bad}");
         }
-    }
-
-    #[test]
-    fn a_notice_goes_first_in_the_body_escaped() {
-        let page = Page {
-            dir: PathBuf::from("/x"),
-            index: Some(Bytes::from_static(
-                b"<html><body class=\"a\"><div id=\"root\"></div></body></html>",
-            )),
-        }
-        .with_notice("set A=<b> & go");
-        let html = String::from_utf8(page.index.unwrap().to_vec()).unwrap();
-        assert_eq!(
-            html,
-            "<html><body class=\"a\"><p class=\"note\" role=\"note\" aria-label=\"Sign-in notice\" \
-             id=\"ordo-console-notice\">set A=&lt;b&gt; &amp; go</p><div id=\"root\"></div>\
-             </body></html>"
-        );
-        let none = Page {
-            dir: PathBuf::from("/x"),
-            index: None,
-        }
-        .with_notice("x");
-        assert!(!none.found());
     }
 
     #[test]

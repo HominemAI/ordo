@@ -58,8 +58,6 @@ ordo-write = { path = "../ordo-write" }
 # proxy discovery and a middleware stack into the `ordo` binary and three
 # Docker images to send one POST. See `src/wire.rs`.
 ordo-blob = { path = "../ordo-blob" }
-# `ordo console recover`, the console's lockout failsafe.
-ordo-console = { path = "../ordo-console" }
 # The one door client and its typed error, shared with the console, the
 # step door and the peer client: to a door (`src/wire.rs`) and to the
 # identity service (`src/signin.rs`).

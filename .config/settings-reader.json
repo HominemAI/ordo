@@ -19,7 +19,6 @@
     "crates/ordo-conformance/src/golden.rs": 1,
     "crates/ordo-conformance/src/lib.rs": 2,
     "crates/ordo-console/src/config.rs": 3,
-    "crates/ordo-console/src/recover.rs": 3,
     "crates/ordo-crypto/src/custody.rs": 1,
     "crates/ordo-deployment-core/src/deploy.rs": 1,
     "crates/ordo-deployment-core/src/pause_state.rs": 1,

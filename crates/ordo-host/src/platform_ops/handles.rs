@@ -149,10 +149,6 @@ pub struct PlatformOps {
     /// Observed op cost's state ([`crate::observed_cost`]). `None` is an
     /// assembly that registered the op and wired nothing, which it refuses.
     pub observed_cost: Option<Arc<crate::observed_cost::ObservedCostOps>>,
-    /// Console keys' state ([`crate::console_keys`], G14). `None` is an
-    /// assembly with no sign-in, which the three ops refuse naming the
-    /// setting.
-    pub console_keys: Option<Arc<crate::console_keys::ConsoleKeyOps>>,
     /// API keys under a grant ([`crate::grant_keys`]). `None` is an
     /// assembly that registered the ops and wired nothing, which they refuse.
     pub grant_keys: Option<Arc<crate::grant_keys::GrantKeyOps>>,
@@ -271,7 +267,6 @@ impl PlatformOps {
             consent: None,
             profiles: None,
             observed_cost: None,
-            console_keys: None,
             grant_keys: None,
             secrets: None,
             fn_runs: None,
@@ -449,14 +444,6 @@ impl PlatformOps {
     /// Wire `std.deployment.quotas` and `setQuota` (G9).
     pub fn with_quotas(mut self, ops: Arc<crate::quotas::QuotaOps>) -> PlatformOps {
         self.quotas = Some(ops);
-        self
-    }
-
-    pub fn with_console_keys(
-        mut self,
-        ops: Arc<crate::console_keys::ConsoleKeyOps>,
-    ) -> PlatformOps {
-        self.console_keys = Some(ops);
         self
     }
 

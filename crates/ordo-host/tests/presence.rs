@@ -23,8 +23,7 @@ use std::sync::Arc;
 
 use ordo_api::{AccessChecker, AccessDecision, OpKind};
 use ordo_conformance::Fixture;
-use ordo_host::console_keys::NEVER_EXEMPT;
-use ordo_host::presence::PresencePolicy;
+use ordo_host::presence::{PresencePolicy, NEVER_EXEMPT};
 use ordo_host::security_level::SecurityLevel;
 use ordo_host::IdentityAccess;
 use ordo_identity::principal::{PrincipalId, Timestamp};
@@ -157,7 +156,6 @@ const READS: &[&str] = &[
     "std.delegation.mine",
     "std.delegation.review",
     "std.deployment.observedCost",
-    "std.deployment.consoleKeys",
     // The API keys, never a secret or a hash; deployment owner only.
     "std.deployment.keys",
     // The app secrets' names and hosts, never a value.
@@ -388,11 +386,11 @@ fn a_prefix_names_every_op_under_it() {
         .all(|n| !all.requires(n, kind(n))));
 }
 
-/// Security review, step 3 (finding 4): who holds a console key is decided
-/// with the owner's own touch, whatever `ORDO_STEP_UP_EXEMPT_OPS` says. A
-/// prefix leaves the two ops out; naming one refuses the boot.
+/// Breaking glass on the rehearsal gate is decided with the owner's own
+/// touch, whatever `ORDO_STEP_UP_EXEMPT_OPS` says. A prefix leaves the op
+/// out; naming it refuses the boot.
 #[test]
-fn the_console_key_ops_can_never_be_exempted() {
+fn breaking_glass_can_never_be_exempted() {
     for list in ["std.deployment.*", "std.*"] {
         let policy = PresencePolicy::parse(list, &names()).expect(list);
         assert!(policy.exempts("std.deployment.apply"), "{list}");
@@ -548,8 +546,7 @@ fn each_level_asks_where_the_table_says() {
         ("std.space.create", false, false, true),
         ("std.space.delete", false, true, true),
         ("std.space.reap", false, true, true),
-        ("std.deployment.addConsoleKey", true, true, true),
-        ("std.deployment.revokeConsoleKey", true, true, true),
+        ("std.deployment.breakGlassRehearsal", true, true, true),
         ("std.deployment.issueKey", false, true, true),
         ("std.deployment.revokeKey", false, true, true),
         ("std.deployment.pruneLog", false, true, true),

@@ -88,7 +88,7 @@ fn config(dir: &std::path::Path, db: &str, owners: &[&str]) -> RuntimeConfig {
     }
 }
 
-/// A sign-in of `who` through a console key, with a reauth `ago` seconds old.
+/// A sign-in of `who` with a reauth `ago` seconds old.
 fn session(who: &str, ago: Option<u64>) -> String {
     let now = runtime::now_secs();
     ordo_identity::mint(
@@ -101,7 +101,7 @@ fn session(who: &str, ago: Option<u64>) -> String {
             capability: None,
             delegation: None,
             session: Some(SessionClaim {
-                via: Some("console:ck-first-apply".into()),
+                via: Some("first-apply".into()),
                 ..SessionClaim::starting_at(Timestamp(now))
             }),
         },

@@ -6,7 +6,7 @@ use ordo_identity::AccessEngine;
 use serde_json::json;
 
 use super::families::declared;
-use super::handles::{configured, wired};
+use super::handles::wired;
 use super::run_family::Call;
 use super::PlatformOps;
 use super::{CALLERS_OF, MY_TENANTS};
@@ -224,7 +224,7 @@ impl PlatformOps {
         }
     }
 
-    /// [`Self::execute_all`]'s last arms: people, profiles, membership, providers, consent and console keys.
+    /// [`Self::execute_all`]'s last arms: people, profiles, membership, providers and consent.
     async fn execute_people(
         &self,
         op: &OpSpec,
@@ -292,18 +292,6 @@ impl PlatformOps {
                 wired(&self.consent, "the delegation ops", "for them")?
                     .execute(name, space, bound, caller)
                     .await
-            }
-            name if crate::console_keys::OPS.contains(&name) => {
-                let ops = configured(
-                    &self.console_keys,
-                    "console keys need sign-in: this deployment has no ORDO_AUTH_METHODS",
-                )?;
-                // The door hands `$caller` as the member id in this space.
-                // A key's owner is the principal: the console session it
-                // mints names the principal, and every op and step-up
-                // matches on that.
-                let principal = person(&self.engine(), space, caller).0;
-                ops.execute(name, space, bound, &principal).await
             }
             other => Err(ExecError::internal(format!(
                 "`{other}` is registered as a platform op and has no handler"

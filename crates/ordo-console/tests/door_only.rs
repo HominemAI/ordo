@@ -10,6 +10,8 @@
 //! The Runtime cases need the conformance cluster (`ORDO_PG_*`); each has
 //! its own database.
 
+use ordo_console::identity::{ISSUER_ENV, URL_ENV};
+
 mod support {
     pub mod identity;
 }
@@ -92,6 +94,8 @@ fn base_vars() -> HashMap<&'static str, String> {
             "host=/tmp user=console dbname=c".to_string(),
         ),
         (ORIGIN_ENV, "https://console.example.com".to_string()),
+        (URL_ENV, "http://127.0.0.1:8082".to_string()),
+        (ISSUER_ENV, "https://console.example.com:8082".to_string()),
     ])
 }
 

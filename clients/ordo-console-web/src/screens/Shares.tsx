@@ -15,7 +15,7 @@ import {
   type TenantShares,
 } from '../shares';
 import { listTenants, mayRun, standing, type Tenant } from '../tenants';
-import { useDeploymentTouch } from './useDeploymentTouch';
+import { withTouch } from '../touch';
 import './shares.css';
 
 const STATE_WORDS: Record<LinkState, string> = {
@@ -51,7 +51,6 @@ export function Shares(props: { onSignedOut: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const act = useCallback(
     async (f: () => Promise<void>) => {
@@ -106,13 +105,12 @@ export function Shares(props: { onSignedOut: () => void }) {
           tenants={tenants}
           busy={busy}
           act={act}
-          atDeployment={atDeployment}
+          atDeployment={withTouch}
           onDone={setDone}
         />
       ) : (
-        <LogView tenants={tenants} busy={busy} act={act} atDeployment={atDeployment} />
+        <LogView tenants={tenants} busy={busy} act={act} atDeployment={withTouch} />
       )}
-      {prompt}
     </>
   );
 }

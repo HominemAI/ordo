@@ -1,7 +1,7 @@
 //! A sealing key in a file, and the values sealed with it.
 //!
-//! Shared by the console (`ORDO_CONSOLE_KEY_FILE`: managed secrets and the
-//! console key) and the identity service (`ORDO_IDENTITY_KEY_FILE`: its
+//! Shared by the console (`ORDO_CONSOLE_KEY_FILE`: managed
+//! secrets) and the identity service (`ORDO_IDENTITY_KEY_FILE`: its
 //! signing keys at rest), `plan-identity-service.md` 2.1. The key is 32
 //! random bytes written as 64 hex digits, made at first boot, mode 0600. A
 //! copy of the database alone opens nothing.

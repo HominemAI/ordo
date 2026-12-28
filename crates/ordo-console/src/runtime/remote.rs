@@ -34,10 +34,10 @@ use serde_json::{json, Value};
 
 use super::spec::{self, Diff, Patch, SecretRef, Spec};
 use super::{Applied, Status};
-use crate::codes::Clock;
 use crate::error::ConsoleError;
 use crate::sealing::ConsoleKey;
 use crate::store::Store;
+use ordo_identity::clock::Clock;
 
 /// The audit action of the upgrade's carry-over.
 pub const CARRY_OVER_ACTION: &str = "runtime.carry-over";

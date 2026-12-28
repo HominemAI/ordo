@@ -871,7 +871,6 @@ pub fn specs() -> Vec<OpSpec> {
     .chain(crate::tenant_providers::specs())
     .chain(crate::consent::specs())
     .chain(crate::profile_ops::specs())
-    .chain(crate::console_keys::specs())
     .chain(crate::deploy_ops::specs())
     .chain(crate::peer_ops::specs())
     .chain(crate::clones::specs())

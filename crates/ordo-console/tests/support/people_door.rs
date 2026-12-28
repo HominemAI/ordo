@@ -13,7 +13,7 @@
 
 use std::sync::Mutex;
 
-use ordo_identity::{AccessEngine, AccessProfile, PrincipalId, Role, SpaceId};
+use ordo_identity::{AccessEngine, AccessProfile, Role, SpaceId};
 use serde_json::{json, Value};
 
 pub const MEMBERS: &str = "std.space.members";
@@ -221,9 +221,8 @@ impl People {
 
     /// The door's rules: in [`TENANT`], the reads and invite and add to a
     /// group for manager and owner, role and removal for the owner, every
-    /// write behind a touch; and the deployment owner holds the owner role
-    /// there. Laid over whatever profile the tenant already has.
-    pub fn grant(engine: &mut AccessEngine, owner: Option<&PrincipalId>) {
+    /// write behind a touch. Laid over whatever profile the tenant already has.
+    pub fn grant(engine: &mut AccessEngine) {
         let s = SpaceId(TENANT.into());
         let mut p = engine
             .profile(&s)
@@ -238,10 +237,6 @@ impl People {
         engine.set_profile(&s, p);
         for op in WRITES {
             engine.require_step_up(op);
-        }
-
-        if let Some(o) = owner {
-            engine.set_membership(&s, o, Role::Owner);
         }
     }
 

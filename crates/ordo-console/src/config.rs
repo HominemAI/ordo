@@ -22,11 +22,9 @@ pub const DATABASE_URL_FILE_ENV: &str = "ORDO_CONSOLE_DATABASE_URL_FILE";
 pub const DATABASE_POOL_ENV: &str = "ORDO_CONSOLE_DATABASE_POOL_SIZE";
 /// The origin the console page is served from, `https://host[:port]`.
 pub const ORIGIN_ENV: &str = "ORDO_CONSOLE_ORIGIN";
-/// The console's own WebAuthn relying party id. Defaults to the origin's host.
-pub const RP_ID_ENV: &str = "ORDO_CONSOLE_RP_ID";
 /// Where the server listens.
 pub const LISTEN_ENV: &str = "ORDO_CONSOLE_LISTEN";
-/// The console's volume: the first-run setup code is written here.
+/// The console's volume: its sealing key is made here ([`KEY_FILE_ENV`]).
 pub const DATA_DIR_ENV: &str = "ORDO_CONSOLE_DATA_DIR";
 /// Where the built page is: `index.html` and `assets/`.
 pub const PAGE_DIR_ENV: &str = "ORDO_CONSOLE_PAGE_DIR";
@@ -37,7 +35,7 @@ pub const DOOR_URL_ENV: &str = "ORDO_CONSOLE_DOOR_URL";
 /// `on` lets the console reach the door over plain http to an address that
 /// is not loopback. Off by default.
 pub const DOOR_PLAIN_HTTP_ENV: &str = "ORDO_CONSOLE_DOOR_PLAIN_HTTP";
-/// The deployment's own space, where the console key and the claim live.
+/// The deployment's own space, where platform ops are called.
 /// Defaults to the deployment's `ORDO_DEPLOYMENT_SPACE`.
 pub const DOOR_SPACE_ENV: &str = "ORDO_CONSOLE_DOOR_SPACE";
 /// `ordo-host`'s own default space, when nothing names one.
@@ -45,10 +43,6 @@ pub const DEFAULT_DOOR_SPACE: &str = "conformance";
 /// The door in the one image when nothing names it: the deployment's
 /// address beside the console.
 pub const DEFAULT_SUPERVISED_DOOR: &str = "http://127.0.0.1:8080";
-/// How long a session may sit unused before it ends.
-pub const SESSION_IDLE_ENV: &str = "ORDO_CONSOLE_SESSION_IDLE_SECS";
-/// How long a session may live, used or not.
-pub const SESSION_MAX_ENV: &str = "ORDO_CONSOLE_SESSION_MAX_SECS";
 /// No longer read for anything but a note (step 7): the mode follows
 /// [`SUPERVISOR_SOCKET_ENV`]. Kept so an old compose file that sets it is
 /// told so, and boots.
@@ -58,14 +52,6 @@ pub const MODE_ENV: &str = "ORDO_CONSOLE_MODE";
 /// reaches the deployment through its door alone (door-only mode). The
 /// supervisor sets it for the console it runs.
 pub const SUPERVISOR_SOCKET_ENV: &str = "ORDO_CONSOLE_SUPERVISOR_SOCKET";
-/// Days after which the console key is due for rotation (`plan-console.md`
-/// 8.2). A rotation needs the owner's touch at the deployment, so the
-/// console says the key is due and asks; it never rotates alone.
-pub const KEY_ROTATE_DAYS_ENV: &str = "ORDO_CONSOLE_KEY_ROTATE_DAYS";
-/// 30 days.
-pub const DEFAULT_KEY_ROTATE_DAYS: u64 = 30;
-/// The longest a deployment owner may set: a year.
-pub const MAX_KEY_ROTATE_DAYS: u64 = 365;
 /// How long one call to the deployment's door may take, connect to last
 /// byte. Raise it for a deployment whose reads are slow.
 pub const DOOR_TIMEOUT_ENV: &str = "ORDO_CONSOLE_DOOR_TIMEOUT_SECS";
@@ -119,10 +105,6 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/ordo-console";
 pub const DEFAULT_PAGE_DIR: &str = "/usr/share/ordo-console/page";
 pub const DEFAULT_DEPLOYMENT: &str = "main";
 pub const DEFAULT_POOL_SIZE: usize = 4;
-/// Thirty minutes unused ends a session.
-pub const DEFAULT_SESSION_IDLE_SECS: u64 = 30 * 60;
-/// Twelve hours ends a session however busy it is.
-pub const DEFAULT_SESSION_MAX_SECS: u64 = 12 * 60 * 60;
 /// A runtime or credential change needs a passkey touch this recent, as at
 /// the door (`plan-console.md` 5.3 item 5). Not a setting.
 pub const STEP_UP_WINDOW_SECS: u64 = 300;
@@ -269,7 +251,6 @@ pub struct ConsoleConfig {
     pub database: DatabaseSettings,
     pub listen: SocketAddr,
     pub origin: String,
-    pub rp_id: String,
     pub data_dir: PathBuf,
     pub page_dir: PathBuf,
     pub deployment: String,
@@ -279,15 +260,9 @@ pub struct ConsoleConfig {
     pub door: Option<crate::door::DoorUrl>,
     /// [`DOOR_SPACE_ENV`].
     pub door_space: String,
-    /// The identity service (`plan-identity-service.md` 5.4), when
-    /// `ORDO_IDENTITY_URL` is set: people sign in there, and the console
-    /// verifies the tokens they bring. `None` keeps the console's own
-    /// sign-in.
-    pub identity: Option<crate::identity::IdentitySettings>,
-    pub session_idle_secs: u64,
-    pub session_max_secs: u64,
-    /// [`KEY_ROTATE_DAYS_ENV`].
-    pub key_rotate_days: u64,
+    /// The identity service (`plan-identity-service.md` 5.4): people sign
+    /// in there, and the console verifies the tokens they bring.
+    pub identity: crate::identity::IdentitySettings,
     /// [`DOOR_TIMEOUT_ENV`].
     pub door_timeout: std::time::Duration,
     /// [`DEPLOY_TIMEOUT_ENV`].
@@ -328,14 +303,14 @@ impl ConsoleConfig {
                 format!("Set {ORIGIN_ENV} to an origin such as https://console.example.com"),
             )
         })?;
-        // Over plain http the session cookie loses `Secure` and `__Host-`,
-        // so only a loopback host (local development) may use it.
+        // Over plain http a person's token would cross the network in the
+        // clear, so only a loopback host (local development) may use it.
         if origin.starts_with("http://") && !is_loopback_host(&host) {
             return Err(ConsoleError::setting(
                 ORIGIN_ENV,
                 format!(
-                    "is `{origin}`, which is http:// on a host that is not loopback, and the \
-                     session cookie would lose Secure and __Host-"
+                    "is `{origin}`, which is http:// on a host that is not loopback, and \
+                     people's sign-in tokens would cross the network in the clear"
                 ),
                 format!(
                     "Set {ORIGIN_ENV} to an https:// origin such as https://console.example.com \
@@ -344,7 +319,6 @@ impl ConsoleConfig {
                 ),
             ));
         }
-        let rp_id = get(RP_ID_ENV).unwrap_or(host);
         let listen_text = get(LISTEN_ENV).unwrap_or_else(|| DEFAULT_LISTEN.to_string());
         let listen = listen_text.trim().parse::<SocketAddr>().map_err(|e| {
             ConsoleError::setting_caused(
@@ -368,24 +342,6 @@ impl ConsoleConfig {
             ));
         }
         let identity = crate::identity::IdentitySettings::from_vars(get, &deployment)?;
-        let session_idle_secs = secs(get, SESSION_IDLE_ENV, DEFAULT_SESSION_IDLE_SECS)?;
-        let session_max_secs = secs(get, SESSION_MAX_ENV, DEFAULT_SESSION_MAX_SECS)?;
-        let key_rotate_days = match get(KEY_ROTATE_DAYS_ENV) {
-            None => DEFAULT_KEY_ROTATE_DAYS,
-            Some(v) => match v.trim().parse::<u64>() {
-                Ok(n) if (1..=MAX_KEY_ROTATE_DAYS).contains(&n) => n,
-                _ => {
-                    return Err(ConsoleError::setting(
-                        KEY_ROTATE_DAYS_ENV,
-                        format!("is `{v}`, which is not a whole number of days from 1 to {MAX_KEY_ROTATE_DAYS}"),
-                        format!(
-                            "Set {KEY_ROTATE_DAYS_ENV} to 1 to {MAX_KEY_ROTATE_DAYS}, or unset it \
-                             for {DEFAULT_KEY_ROTATE_DAYS}"
-                        ),
-                    ))
-                }
-            },
-        };
         let door_timeout = bounded(get, DOOR_TIMEOUT_ENV, DOOR_TIMEOUT_SECS, "seconds")?;
         let deploy_timeout = bounded(get, DEPLOY_TIMEOUT_ENV, DEPLOY_TIMEOUT_SECS, "seconds")?;
         let door_max_answer = bounded(get, DOOR_MAX_ANSWER_ENV, DOOR_MAX_ANSWER_BYTES, "bytes")?;
@@ -440,7 +396,6 @@ impl ConsoleConfig {
             database,
             listen,
             origin,
-            rp_id,
             data_dir,
             page_dir,
             deployment,
@@ -448,41 +403,12 @@ impl ConsoleConfig {
             door,
             door_space,
             identity,
-            session_idle_secs,
-            session_max_secs,
-            key_rotate_days,
             door_timeout: std::time::Duration::from_secs(door_timeout),
             deploy_timeout: std::time::Duration::from_secs(deploy_timeout),
             door_max_answer: door_max_answer as usize,
             mode,
             runtime,
         })
-    }
-
-    /// Whether the page is served over https, which decides the cookie's
-    /// `Secure` flag and `__Host-` prefix.
-    pub fn secure_origin(&self) -> bool {
-        self.origin.starts_with("https://")
-    }
-}
-
-fn secs(
-    get: &dyn Fn(&str) -> Option<String>,
-    var: &'static str,
-    default: u64,
-) -> Result<u64, ConsoleError> {
-    match get(var) {
-        None => Ok(default),
-        Some(v) => match v.trim().parse::<u64>() {
-            Ok(n) if n >= 60 => Ok(n),
-            _ => Err(ConsoleError::setting(
-                var,
-                format!("is `{v}`, which is not a number of seconds of 60 or more"),
-                format!(
-                    "Set {var} to a number of seconds of 60 or more, or unset it for {default}"
-                ),
-            )),
-        },
     }
 }
 
@@ -552,18 +478,14 @@ pub fn valid_handle(h: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn with(rotate: Option<&str>) -> Result<ConsoleConfig, ConsoleError> {
-        let vars = std::collections::HashMap::from([
-            (DATABASE_URL_ENV, "host=/tmp user=console dbname=c"),
-            (ORIGIN_ENV, "https://console.example.com"),
-            (MODE_ENV, "door-only"),
-        ]);
-        ConsoleConfig::from_vars(&|k| {
-            if k == KEY_ROTATE_DAYS_ENV {
-                return rotate.map(str::to_string);
-            }
-            vars.get(k).map(|v| v.to_string())
-        })
+    /// What every console needs besides its database and origin: where
+    /// people sign in.
+    fn identity(k: &str) -> Option<String> {
+        match k {
+            crate::identity::URL_ENV => Some("http://127.0.0.1:8082".into()),
+            crate::identity::ISSUER_ENV => Some("https://console.example.com:8082".into()),
+            _ => None,
+        }
     }
 
     fn with_origin(origin: &str) -> Result<ConsoleConfig, ConsoleError> {
@@ -571,7 +493,7 @@ mod tests {
             k if k == DATABASE_URL_ENV => Some("host=/tmp user=console dbname=c".into()),
             k if k == ORIGIN_ENV => Some(origin.into()),
             k if k == MODE_ENV => Some("door-only".into()),
-            _ => None,
+            k => identity(k),
         })
     }
 
@@ -637,7 +559,7 @@ mod tests {
             if k == name {
                 return value.map(str::to_string);
             }
-            vars.get(k).map(|v| v.to_string())
+            vars.get(k).map(|v| v.to_string()).or_else(|| identity(k))
         })
     }
 
@@ -680,12 +602,18 @@ mod tests {
     }
 
     #[test]
-    fn the_rotation_schedule_defaults_to_30_days_and_names_its_setting() {
-        assert_eq!(with(None).unwrap().key_rotate_days, 30);
-        assert_eq!(with(Some("7")).unwrap().key_rotate_days, 7);
-        for bad in ["0", "366", "soon"] {
-            let e = with(Some(bad)).unwrap_err();
-            assert_eq!(e.setting_name(), Some(KEY_ROTATE_DAYS_ENV), "{bad}");
+    fn a_console_with_no_identity_service_refuses_naming_both_settings() {
+        for unset in [None, Some(" ")] {
+            let e = with_var(crate::identity::URL_ENV, unset).unwrap_err();
+            assert_eq!(e.setting_name(), Some(crate::identity::URL_ENV));
+            let text = e.to_string();
+            for named in [
+                "ORDO_IDENTITY_DATABASE_URL",
+                "ORDO_IDENTITY_DATABASE_URL_FILE",
+                "ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true",
+            ] {
+                assert!(text.contains(named), "{text}");
+            }
         }
     }
 }

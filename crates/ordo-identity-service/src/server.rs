@@ -36,7 +36,6 @@ use crate::audit;
 use crate::config::{IdentityConfig, KEY_FILE_ENV, LISTEN_ENV};
 use crate::deployments::{self, Registered};
 use crate::error::IdentityError;
-use crate::import::ImportStep;
 use crate::invites::{self, Minted, FIRST_BOOT};
 use crate::keys::KeyRing;
 use crate::machine::{self, MachineSignIn, PROVISIONER};
@@ -111,8 +110,6 @@ pub struct FirstStart {
     pub provisioner: Option<String>,
     /// The first invite, when one was minted.
     pub first_invite: Option<Minted>,
-    /// What the console import did at this start (6.1, 6.2).
-    pub import: ImportStep,
 }
 
 impl Service {
@@ -226,29 +223,16 @@ impl Service {
         read(&self.0.touch_provider, "touch relying party").clone()
     }
 
-    /// Before serving: first the console import (6.1), then, on a
-    /// deployment with no live admin, make the provisioning service's
+    /// Before serving, on a deployment with no live admin: make the provisioning service's
     /// machine key from `ORDO_IDENTITY_PROVISIONER_KEY` (5.1), or, with no
     /// such key, mint the first invite, print it once and write it to
-    /// `<data dir>/first-invite` (5.2). Each of the last two happens once in
-    /// the deployment's life. An import that brought a live admin means
-    /// neither happens.
+    /// `<data dir>/first-invite` (5.2). Each happens once in the
+    /// deployment's life.
     pub async fn first_start(&self) -> Result<FirstStart, IdentityError> {
         let now = self.now();
         let handle = self.handle();
         let pool = self.store().pool();
-        let mut out = FirstStart {
-            import: crate::import::run(
-                pool,
-                handle,
-                &self.0.keys,
-                self.0.cfg.import_console.as_ref(),
-                &self.0.cfg.rp_id,
-                now,
-            )
-            .await?,
-            ..FirstStart::default()
-        };
+        let mut out = FirstStart::default();
         let tx = pool.begin().await?;
         tx.rows(&format!(
             "SELECT pg_advisory_xact_lock(hashtext({}))",

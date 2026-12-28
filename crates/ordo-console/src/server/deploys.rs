@@ -37,9 +37,8 @@
 //! list is the screen's warning: each revoked version that still has
 //! tenants on it, and which.
 //!
-//! A change asks for the console owner's own touch, as every console write
-//! does, and for the owner's touch at the deployment, relayed (G15),
-//! because the deployment never lets a console key stand in for a person.
+//! A change asks for the person's touch, as every console write does; the
+//! deployment reads the same touch from their token.
 //! A preview stores nothing, but it is a `POST` at the door (a program is
 //! up to a megabyte) and it reads live rows, so the deployment asks for the
 //! same touch; one covers the apply that follows within 300 seconds.
@@ -327,7 +326,7 @@ async fn serving_get(
     headers: &HeaderMap,
 ) -> Result<Reply, ConsoleError> {
     let who = c.who(call, headers, Need::Signed).await?;
-    // The node detail is the deployment owner's; the link reads it as one.
+    // The node detail is for a signed-in person, so it is read as one.
     Ok(Reply::json(who.door(c)?.as_owner("/health/deploy").await?))
 }
 

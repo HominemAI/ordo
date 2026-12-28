@@ -3,7 +3,7 @@
 //! Every credential here comes from the sign-in path a real caller uses:
 //! a passkey registration or assertion, an invitation, a share accepted and
 //! its window opened, a share link opened, a delegation approved and
-//! redeemed, a console key signed in. Two are made by hand, and say so: an
+//! redeemed. Two are made by hand, and say so: an
 //! expired token (the same claims as a live one, re-signed with an expiry
 //! in the past, since no setting makes a session last under a minute) and a
 //! token signed with another deployment's key.
@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ed25519_dalek::SigningKey;
 use ordo_identity::software_authenticator::{TestAuthenticator, TestKey};
 use ordo_identity::webauthn::b64url_encode;
 use ordo_identity::CompleteRequest;
@@ -921,28 +920,6 @@ pub fn build(d: &mut Deployment) -> World {
     vars.insert("DELEGATION_REQUEST".into(), request);
     vars.insert("DELEGATION_BINDER".into(), binder);
 
-    // ── the console key: none is made ──
-    // The door verifies the identity service's tokens here
-    // (`ORDO_IDENTITY_URL` set), so no console key is made, even with a
-    // touch, and the refusal names the setting (`plan-identity-service.md`
-    // step 8). A key from before does not sign in (`console_key.rs`).
-    let sk = SigningKey::from_bytes(&[42u8; 32]);
-    let pk = b64url_encode(sk.verifying_key().as_bytes());
-    let dana_present = step_up(d, &dana.device, &dana.token);
-    let added = op(
-        d,
-        HOME,
-        &dana_present,
-        "POST",
-        ordo_host::console_keys::ADD,
-        &json!({"publicKey": pk, "name": "matrix console"}),
-    );
-    assert_ne!(added.status, 200, "addConsoleKey: {}", added.text());
-    assert!(
-        added.text().contains("ORDO_IDENTITY_URL"),
-        "addConsoleKey: {}",
-        added.text()
-    );
     vars.insert("DANA_PRINCIPAL".into(), principal_of(&dana.token));
 
     // ── dead tokens ──

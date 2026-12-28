@@ -120,18 +120,6 @@ fn main() {
         exit(out.code);
     }
 
-    // `ordo console recover`: the console's lockout failsafe
-    // (`plan-console.md` 5.3 item 7). Run inside the image.
-    if runs == Runs::Console {
-        let (code, report) = ordo_console::recover::run_cli(rest);
-        if code == 0 {
-            print!("{report}");
-        } else {
-            eprint!("{report}");
-        }
-        exit(code);
-    }
-
     // `plan --against <db>` is a DEPLOYMENT command wearing `plan`'s name,
     // and that is deliberate: §9's engine is `plan` then `apply`, and an
     // deployment owner asking "what will this deploy do to my database" should not

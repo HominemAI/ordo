@@ -22,13 +22,10 @@
 //! 7, "invites it relayed"). An invite link and a machine key's private
 //! half pass through to the page once and are never logged.
 //!
-//! Without `ORDO_IDENTITY_URL` these answer `no_identity_service`, which
-//! names the setting.
 
 use axum::extract::Query;
 
 use super::*;
-use crate::identity::IdentityClient;
 
 read!(admins_route, admins_get);
 action!(invite_route, "admins.invite", invite);
@@ -55,13 +52,6 @@ pub(super) fn routes() -> Router<Console> {
         )
 }
 
-/// The one client, or the refusal that names the setting.
-fn client(c: &Console) -> Result<&IdentityClient, ConsoleError> {
-    c.0.identity
-        .as_deref()
-        .ok_or(ConsoleError::NoIdentityService)
-}
-
 /// The person's token, checked: a person's, and touched within the window
 /// when `need` asks for it.
 async fn token(
@@ -70,11 +60,7 @@ async fn token(
     headers: &HeaderMap,
     need: Need,
 ) -> Result<String, ConsoleError> {
-    client(c)?;
-    match c.who(call, headers, need).await? {
-        Who::Person { token, .. } => Ok(token),
-        Who::Owner(_) => Err(ConsoleError::NoIdentityService),
-    }
+    Ok(c.who(call, headers, need).await?.token)
 }
 
 /// One relayed call. The service's `presence_required` is the console's
@@ -86,7 +72,7 @@ async fn relay(
     token: &str,
     body: Option<&Value>,
 ) -> Result<Value, ConsoleError> {
-    client(c)?
+    c.0.identity
         .call(method, path, token, body)
         .await
         .map_err(|e| match &e {

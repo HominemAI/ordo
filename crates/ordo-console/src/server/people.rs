@@ -1,8 +1,8 @@
 //! The People screen's routes (`plan-console.md` 4.5, step 8).
 //!
 //! Every call reaches the deployment through the console's one client to
-//! the door (`crate::door`, `crate::link`), with the console key, in the
-//! tenant's own space:
+//! the door (`crate::door`, `crate::door_as`), as the signed-in
+//! person, in the tenant's own space:
 //!
 //! | Route | Door op |
 //! |---|---|
@@ -28,16 +28,12 @@
 //! | `POST people/approve-recovery` | `std.space.approveMemberRecovery` |
 //! | `POST people/recovery-policy` | `std.space.setRecoveryPolicy` |
 //!
-//! The door takes a console session in a tenant only for the ops on
-//! `ordo_host::deployment_access::TENANT_OPS_OPEN`, only within 300 seconds of
-//! the deployment owner's relayed touch, and only where the owner holds a
-//! role that may call the op. So a read needs that touch too, and a tenant
-//! where the owner holds no role answers `access_denied`.
+//! The door takes a deployment person in a tenant only for the ops on
+//! `ordo_host::deployment_access::TENANT_OPS_OPEN`, and only within 300
+//! seconds of their touch. So a read needs that touch too.
 //!
-//! Every write needs both touches, as every write at the deployment does:
-//! the console owner's own (step-up at the console) and the deployment
-//! owner's, relayed. Each is audited here, and the door records it in the
-//! tenant's security stream (G12).
+//! Every write needs the touch. Each is audited here, and the door records
+//! it in the tenant's security stream (G12).
 
 use axum::extract::Query;
 

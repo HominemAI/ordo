@@ -14,7 +14,6 @@
 pub mod access_template;
 pub mod admission;
 pub mod ceremonies;
-pub mod console_keys;
 pub mod contact_email;
 pub mod credentials;
 pub mod email_code;
@@ -47,3 +46,4 @@ pub mod tenant_identities;
 pub mod tenant_origins;
 pub mod tenant_providers;
 pub mod tickets;
+pub mod unused_tables;

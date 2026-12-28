@@ -261,7 +261,7 @@ pub async fn ready(addr: SocketAddr) -> bool {
 }
 
 /// Run a child's program once, with arguments, and wait for it: the
-/// deployment's `check-config` (G17), the console's `forget-door-key`.
+/// deployment's `check-config` (G17).
 /// `Ok` holds what it printed; `Err` what it said when it failed.
 ///
 /// It waits for the process to exit, not for its output to close: on macOS

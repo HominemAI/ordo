@@ -1,37 +1,39 @@
 //! Attack-catalog entries that target the console server, replayed against
-//! a real console: its router, its own Postgres database, its setup code.
+//! a real console: its router and its own Postgres database.
 //! One test per catalog id, named by the id
 //! (`security/attack-catalog/COVERAGE.md` points each id here). Each test
 //! expects today's safe answer; `docs/corpus-rulings.md` wins over a
 //! catalog's `expected_safe`.
 //!
+//! The setup code, the recovery code and the console's own passkey sign-in
+//! were removed (2026-12-28): people sign in at the identity service. The
+//! entries that guessed at one now hold that nothing is there to guess at,
+//! and the Origin entries try a write the console still has.
+//!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`; CI's
 //! service container), read from `ORDO_PG_*`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+mod support {
+    pub mod identity;
+}
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
-use ordo_console::config::{
-    DATABASE_URL_ENV, DATA_DIR_ENV, MODE_ENV, ORIGIN_ENV, PAGE_DIR_ENV, SESSION_IDLE_ENV,
-    SESSION_MAX_ENV,
-};
-use ordo_console::{BootOptions, Clock, Console, ConsoleConfig};
-use ordo_exec::PoolConfig;
+use ordo_console::Console;
 use ordo_identity::software_authenticator::DEFAULT_ORIGIN;
-use ordo_identity::Argon2idHasher;
 use serde_json::{json, Value};
+use support::identity::{self, console, key, Issuer};
 use tower::ServiceExt;
 
 const PAGE_INDEX: &str = "<!doctype html><title>Ordo console</title><div id=\"root\"></div>";
 const WRONG_CODE: &str = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
 const FOREIGN: &str = "https://evil.test";
+/// A write the console has: it needs the page's own Origin, then a person.
+const WRITE: &str = "/d/main/api/tenants/pause";
 
 struct World {
     router: Router,
-    dir: std::path::PathBuf,
     _console: Console,
 }
 
@@ -54,48 +56,21 @@ impl Answer {
 }
 
 async fn boot(name: &str) -> World {
-    let c = PoolConfig::from_env();
-    let db = format!("ordo_console_t_cat_{name}");
-    ordo_exec::drop_database(&c, &db).await.expect("drop");
-    ordo_exec::create_database(&c, &db).await.expect("create");
-    let mut url = format!(
-        "host={} port={} user={} dbname={db}",
-        c.host, c.port, c.user
-    );
-    if let Some(p) = &c.password {
-        url.push_str(&format!(" password={p}"));
-    }
-    let dir = std::env::temp_dir().join(format!("ordo-console-cat-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let (db, dir) = identity::place("t_cat", name).await;
     std::fs::create_dir_all(dir.join("page/assets")).expect("page dir");
     std::fs::write(dir.join("page/index.html"), PAGE_INDEX).expect("index");
     std::fs::write(dir.join("page/assets/index-abc.js"), "export {};").expect("asset");
-    let v: HashMap<String, String> = HashMap::from([
-        (DATABASE_URL_ENV.to_string(), url),
-        (ORIGIN_ENV.to_string(), DEFAULT_ORIGIN.to_string()),
-        ("ORDO_CONSOLE_RP_ID".to_string(), "example.com".to_string()),
-        (DATA_DIR_ENV.to_string(), dir.display().to_string()),
-        (
-            PAGE_DIR_ENV.to_string(),
-            dir.join("page").display().to_string(),
-        ),
-        (SESSION_IDLE_ENV.to_string(), "600".to_string()),
-        (SESSION_MAX_ENV.to_string(), "3600".to_string()),
-        (MODE_ENV.to_string(), "door-only".to_string()),
-    ]);
-    let cfg = ConsoleConfig::from_vars(&|k| v.get(k).cloned()).expect("config");
-    let console = Console::boot(
-        cfg,
-        BootOptions {
-            clock: Clock::manual(1_800_000_000),
-            hasher: Arc::new(Argon2idHasher::weak_for_tests()),
-        },
-    )
-    .await
-    .expect("boot");
+    let issuer = Issuer::start(&[&key(1)]).await;
+    let console = console(&identity::vars(
+        &db,
+        &dir,
+        "http://127.0.0.1:9",
+        "home",
+        &issuer,
+    ))
+    .await;
     World {
         router: console.router(),
-        dir,
         _console: console,
     }
 }
@@ -129,13 +104,6 @@ impl World {
         self.send(req.body(Body::from(body.to_string())).unwrap())
             .await
     }
-
-    fn setup_code(&self) -> String {
-        std::fs::read_to_string(self.dir.join("setup-code"))
-            .expect("the setup code file")
-            .trim()
-            .to_string()
-    }
 }
 
 fn assert_page_headers(h: &HeaderMap) {
@@ -148,17 +116,19 @@ fn assert_page_headers(h: &HeaderMap) {
     assert_eq!(h["cache-control"], "no-store");
 }
 
-async fn wrong_setup_code_is_refused(name: &str) {
+/// `path`, once a route that took a code or a passkey, takes nothing: no
+/// guess is checked, whatever is sent, and no session comes back.
+async fn takes_nothing(w: &World, path: &str, body: Value) {
+    let a = w.post(path, Some(DEFAULT_ORIGIN), body).await;
+    assert_eq!(a.status, StatusCode::METHOD_NOT_ALLOWED, "{}", a.text);
+    assert!(a.headers.get("set-cookie").is_none(), "no session issued");
+}
+
+async fn a_foreign_write_is_refused(name: &str, origin: Option<&str>) {
     let w = boot(name).await;
-    let a = w
-        .post(
-            "/d/main/api/setup/begin",
-            Some(DEFAULT_ORIGIN),
-            json!({ "code": WRONG_CODE }),
-        )
-        .await;
-    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.text);
-    assert_eq!(a.error(), "code_refused");
+    let a = w.post(WRITE, origin, json!({ "tenant": "t1" })).await;
+    assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.text);
+    assert_eq!(a.error(), "origin_refused");
 }
 
 async fn traversal_is_a_404(name: &str, paths: &[&str]) {
@@ -181,44 +151,31 @@ async fn traversal_is_a_404(name: &str, paths: &[&str]) {
 #[allow(non_snake_case)]
 async fn FID_CONSOLE_001() {
     let w = boot("f001").await;
-    for p in ["session", "owners", "runtime"] {
+    for p in ["session", "admins", "runtime"] {
         let a = w.get(&format!("/d/main/api/{p}")).await;
         assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{p}");
         assert_eq!(a.error(), "not_signed_in", "{p}");
     }
     let s = w.get("/d/main/api/status").await;
     assert_eq!(s.status, StatusCode::OK);
-    assert_eq!(s.json(), json!({ "deployment": "main", "hasOwner": false }));
+    // Where to sign in, and nothing about who may.
+    let status = s.json();
+    let mut keys: Vec<&String> = status.as_object().expect("an object").keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["deployment", "identity"], "{status}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[allow(non_snake_case)]
 async fn FID_CONSOLE_002() {
-    wrong_setup_code_is_refused("f002").await;
+    let w = boot("f002").await;
+    takes_nothing(&w, "/d/main/api/setup/begin", json!({ "code": WRONG_CODE })).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[allow(non_snake_case)]
 async fn FID_CONSOLE_003() {
-    let w = boot("f003").await;
-    let a = w
-        .post(
-            "/d/main/api/setup/begin",
-            Some(FOREIGN),
-            json!({ "code": w.setup_code() }),
-        )
-        .await;
-    assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.text);
-    assert_eq!(a.error(), "origin_refused");
-    // The real code is still unused: the foreign call did not spend it.
-    let ok = w
-        .post(
-            "/d/main/api/setup/begin",
-            Some(DEFAULT_ORIGIN),
-            json!({ "code": w.setup_code() }),
-        )
-        .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    a_foreign_write_is_refused("f003", Some(FOREIGN)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -247,7 +204,8 @@ async fn FID_CONSOLE_005() {
 #[tokio::test(flavor = "multi_thread")]
 #[allow(non_snake_case)]
 async fn ID_040() {
-    wrong_setup_code_is_refused("i040").await;
+    let w = boot("i040").await;
+    takes_nothing(&w, "/d/main/api/setup/begin", json!({ "code": WRONG_CODE })).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -255,66 +213,28 @@ async fn ID_040() {
 async fn ID_041() {
     let w = boot("i041").await;
     for i in 0..30 {
-        let a = w
-            .post(
-                "/d/main/api/setup/begin",
-                Some(DEFAULT_ORIGIN),
-                json!({ "code": format!("AAAA-AAAA-AAAA-AAAA-AAAA-{i:04}") }),
-            )
-            .await;
-        assert_eq!(a.status, StatusCode::UNAUTHORIZED, "try {i}: {}", a.text);
-        assert_eq!(a.error(), "code_refused", "try {i}");
+        let code = format!("AAAA-AAAA-AAAA-AAAA-AAAA-{i:04}");
+        takes_nothing(&w, "/d/main/api/setup/begin", json!({ "code": code })).await;
     }
-    // No lockout: the real code still works after 30 wrong ones.
-    let ok = w
-        .post(
-            "/d/main/api/setup/begin",
-            Some(DEFAULT_ORIGIN),
-            json!({ "code": w.setup_code() }),
-        )
-        .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[allow(non_snake_case)]
 async fn ID_042() {
     let w = boot("i042").await;
-    let a = w
-        .post(
-            "/d/main/api/recovery",
-            Some(DEFAULT_ORIGIN),
-            json!({ "code": WRONG_CODE }),
-        )
-        .await;
-    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.text);
-    assert_eq!(a.error(), "code_refused");
+    takes_nothing(&w, "/d/main/api/recovery", json!({ "code": WRONG_CODE })).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[allow(non_snake_case)]
 async fn ID_043() {
-    let w = boot("i043").await;
-    let a = w
-        .post(
-            "/d/main/api/setup/begin",
-            Some(FOREIGN),
-            json!({ "code": "WRONG" }),
-        )
-        .await;
-    assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.text);
-    assert_eq!(a.error(), "origin_refused");
+    a_foreign_write_is_refused("i043", Some(FOREIGN)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[allow(non_snake_case)]
 async fn ID_044() {
-    let w = boot("i044").await;
-    let a = w
-        .post("/d/main/api/setup/begin", None, json!({ "code": "WRONG" }))
-        .await;
-    assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.text);
-    assert_eq!(a.error(), "origin_refused");
+    a_foreign_write_is_refused("i044", None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -323,7 +243,7 @@ async fn ID_045() {
     let w = boot("i045").await;
     let req = Request::builder()
         .method(Method::OPTIONS)
-        .uri("/d/main/api/setup/begin")
+        .uri(WRITE)
         .header("origin", FOREIGN)
         .header("access-control-request-method", "POST")
         .body(Body::empty())
@@ -340,16 +260,12 @@ async fn ID_045() {
 #[allow(non_snake_case)]
 async fn ID_046() {
     let w = boot("i046").await;
-    let a = w
-        .post(
-            "/d/main/api/signin/finish",
-            Some(DEFAULT_ORIGIN),
-            json!({ "id": "x", "response": {} }),
-        )
-        .await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.text);
-    assert_eq!(a.error(), "bad_request");
-    assert!(a.headers.get("set-cookie").is_none(), "no session issued");
+    takes_nothing(
+        &w,
+        "/d/main/api/signin/finish",
+        json!({ "id": "x", "response": {} }),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -375,14 +291,14 @@ async fn ID_048() {
 #[allow(non_snake_case)]
 async fn ID_049() {
     let w = boot("i049").await;
-    for p in ["session", "door/keys"] {
+    for p in ["session", "door"] {
         let a = w.get(&format!("/d/main/api/{p}")).await;
         assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{p}: {}", a.text);
         assert_eq!(a.error(), "not_signed_in", "{p}");
     }
     // The invite is a write: same refusal, with a good Origin.
     let a = w
-        .post("/d/main/api/owners/invite", Some(DEFAULT_ORIGIN), json!({}))
+        .post("/d/main/api/admins/invite", Some(DEFAULT_ORIGIN), json!({}))
         .await;
     assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.text);
     assert_eq!(a.error(), "not_signed_in");

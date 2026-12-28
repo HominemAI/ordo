@@ -3,7 +3,7 @@
 //! call, verified with the service's published keys; calls to the door made
 //! as the person, with their own token; a stale touch answered
 //! `step_up_required` so the page touches at the service and runs the call
-//! again; and the console's own sign-in and console key routes closed.
+//! again.
 //!
 //! The identity service is a fake issuer: an Ed25519 signer and a JWKS
 //! route on a real socket. The door is the real check
@@ -32,7 +32,7 @@ use ordo_console::identity::{ISSUER_ENV, URL_ENV};
 use ordo_console::{BootOptions, Clock, Console, ConsoleConfig};
 use ordo_identity::deployment_token::{self, Kind};
 use ordo_identity::software_authenticator::DEFAULT_ORIGIN;
-use ordo_identity::{AccessEngine, Argon2idHasher};
+use ordo_identity::AccessEngine;
 use serde_json::{json, Value};
 use support::identity::{
     claims, console, header, key, place, serve, sign, vars, Gate, Issuer, ISS, START,
@@ -263,7 +263,6 @@ async fn under_the_consoles_origin_the_service_is_passed_through() {
         cfg,
         BootOptions {
             clock: h.clock.clone(),
-            hasher: Arc::new(Argon2idHasher::weak_for_tests()),
         },
     )
     .await
@@ -298,7 +297,6 @@ async fn under_the_consoles_origin_the_service_is_passed_through() {
         cfg,
         BootOptions {
             clock: h.clock.clone(),
-            hasher: Arc::new(Argon2idHasher::weak_for_tests()),
         },
     )
     .await
@@ -356,7 +354,6 @@ async fn a_person_with_a_token_is_signed_in_and_nobody_else_is() {
     let a = h.get("session", Some(&t)).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     assert_eq!(a.body["person"], "p_ada");
-    assert_eq!(a.body["mustEnrol"], false);
     assert_eq!(a.body["endsAt"], START + 600);
     assert_eq!(a.body["touchFreshUntil"], START - 10 + 300);
 
@@ -462,12 +459,10 @@ async fn the_console_calls_the_door_as_the_person_with_their_own_token() {
         vec![t.clone()],
         "the person's token, as it came"
     );
-    // The Deployment screen's check: no link, the door answers.
+    // The Deployment screen's check: the door answers.
     let a = h.get("door", Some(&t)).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
-    assert_eq!(a.body["linked"], false);
     assert_eq!(a.body["reachable"], true);
-    assert_eq!(a.body["via"], "identity-service");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -565,196 +560,6 @@ async fn a_write_with_a_good_token_from_another_origin_is_refused() {
         (StatusCode::FORBIDDEN, Some("origin_refused"))
     );
     assert!(h.bearers().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_consoles_own_sign_in_and_console_key_routes_are_closed() {
-    let h = boot("closed").await;
-    let t = h.person(Some(5));
-    for path in [
-        "setup/begin",
-        "signin/begin",
-        "stepup/begin",
-        "recovery",
-        "passkeys/begin",
-        "recovery-codes",
-        "owners/invite",
-        "owners/remove",
-        "signout",
-        "door/link/begin",
-        "door/stepup/begin",
-        "door/rotate",
-        "door/unlink",
-        "door/keys/revoke",
-        "door/forget",
-    ] {
-        let a = h.post(path, Some(&t), json!({})).await;
-        assert_eq!(
-            (a.status, a.body["error"].as_str()),
-            (StatusCode::GONE, Some("moved_to_identity_service")),
-            "{path}: {}",
-            a.body
-        );
-        assert_eq!(a.body["setting"], URL_ENV, "{path}");
-        assert!(a.body["message"].as_str().unwrap().contains(ISS), "{path}");
-    }
-    for path in ["owners", "door/keys"] {
-        let a = h.get(path, Some(&t)).await;
-        assert_eq!(a.status, StatusCode::GONE, "{path}");
-    }
-    // No setup code is waiting either: the first admin comes from the
-    // identity service, never from this console.
-    assert!(!h.console.setup_code_path().exists());
-    assert!(h.bearers().is_empty());
-}
-
-/// A console with `ORDO_IDENTITY_URL` set refuses to boot while it holds a
-/// console key for the door (G14), naming the setting and the command
-/// that forgets it; the command forgets it, audited as its unix user, and
-/// the console boots.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_console_on_the_identity_service_will_not_boot_holding_a_console_key() {
-    let h = boot("held_key").await;
-    let store = h.console.store().clone();
-    store
-        .put_credential(
-            "main",
-            &ordo_console::store::CredentialRow {
-                key_id: "ck-old".into(),
-                name: "before the upgrade".into(),
-                space: HOME.into(),
-                sealed: "00".into(),
-                created_at: START,
-                rotated_at: None,
-            },
-            START,
-        )
-        .await
-        .unwrap();
-    let again = || async {
-        let cfg = ConsoleConfig::from_vars(&|k| h.vars.get(k).cloned()).expect("config");
-        Console::boot(
-            cfg,
-            BootOptions {
-                clock: h.clock.clone(),
-                hasher: Arc::new(Argon2idHasher::weak_for_tests()),
-            },
-        )
-        .await
-    };
-    let refused = again().await.err().expect("refused").to_string();
-    assert!(refused.contains(URL_ENV), "{refused}");
-    assert!(refused.contains("forget-door-key"), "{refused}");
-    assert!(refused.contains("ck-old"), "{refused}");
-
-    let db = h.console.config().database.clone();
-    // The delete and its audit row are one transaction: with the audit
-    // write failing, the key is still held and nothing is half done.
-    store
-        .pool()
-        .rows("ALTER TABLE audit RENAME TO audit_away")
-        .await
-        .unwrap();
-    let failed = ordo_console::recover::forget_door_key(&db, "main", "ada", &h.clock).await;
-    assert!(failed.is_err(), "{failed:?}");
-    store
-        .pool()
-        .rows("ALTER TABLE audit_away RENAME TO audit")
-        .await
-        .unwrap();
-    assert!(store.credential("main").await.unwrap().is_some());
-    let got = ordo_console::recover::forget_door_key(&db, "main", "ada", &h.clock)
-        .await
-        .unwrap();
-    assert_eq!(got, ordo_console::recover::Forgotten::Key("ck-old".into()));
-    let audit = store
-        .audit_page("main", None, Some("console.forget-door-key"), 10)
-        .await
-        .unwrap();
-    assert_eq!(
-        (
-            audit[0].actor.as_str(),
-            audit[0].outcome.as_str(),
-            audit[0].detail.as_str()
-        ),
-        ("unix:ada", "ok", "key=ck-old")
-    );
-    let booted = again().await.expect("boots once the key is forgotten");
-    booted.shutdown().await;
-}
-
-/// The one image's upgrade (`plan-identity-service.md` 3.1, step 7): the
-/// supervisor runs the `ordo-console forget-door-key` binary as the
-/// console, with the console's own settings and `USER=ordo-supervisor`,
-/// before the console's first start. It forgets the held key, the
-/// console's audit names the supervisor, and the console then boots.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_supervisor_forgets_a_held_console_key_with_the_console_binary() {
-    let h = boot("held_key_bin").await;
-    h.console
-        .store()
-        .put_credential(
-            "main",
-            &ordo_console::store::CredentialRow {
-                key_id: "ck-before".into(),
-                name: "before the upgrade".into(),
-                space: HOME.into(),
-                sealed: "00".into(),
-                created_at: START,
-                rotated_at: None,
-            },
-            START,
-        )
-        .await
-        .unwrap();
-    let run = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_ordo-console"))
-            .arg("forget-door-key")
-            .env_clear()
-            .envs(&h.vars)
-            .env("USER", "ordo-supervisor")
-            .output()
-            .unwrap()
-    };
-    let out = run();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("ck-before"));
-    // A second run finds nothing, and says so: the supervisor runs it at
-    // every boot.
-    let again = run();
-    assert!(again.status.success());
-    let audit = h
-        .console
-        .store()
-        .audit_page("main", None, Some("console.forget-door-key"), 10)
-        .await
-        .unwrap();
-    let rows: Vec<(&str, &str, &str)> = audit
-        .iter()
-        .map(|r| (r.actor.as_str(), r.outcome.as_str(), r.detail.as_str()))
-        .collect();
-    assert_eq!(
-        rows,
-        vec![
-            ("unix:ordo-supervisor", "nothing", ""),
-            ("unix:ordo-supervisor", "ok", "key=ck-before"),
-        ]
-    );
-    let cfg = ConsoleConfig::from_vars(&|k| h.vars.get(k).cloned()).expect("config");
-    let booted = Console::boot(
-        cfg,
-        BootOptions {
-            clock: h.clock.clone(),
-            hasher: Arc::new(Argon2idHasher::weak_for_tests()),
-        },
-    )
-    .await
-    .expect("boots once the key is forgotten");
-    booted.shutdown().await;
 }
 
 /// The Deployment people screen (plan 5.6, 5.7, 7): the console relays a

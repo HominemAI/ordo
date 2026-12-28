@@ -1,15 +1,14 @@
 /**
  * The console's JSON API, the one way this page talks to anything.
  *
- * Same origin. With the console's own sign-in the session rides in its
- * HttpOnly cookie. With the identity service (`identity.ts`) every call
- * carries the service's token as a bearer, held in memory only; a token the
- * console refuses is dropped and the call runs once more with a new one.
+ * Same origin. Every call carries the identity service's token as a bearer
+ * (`identity.ts`), held in memory only; a token the console refuses is
+ * dropped and the call runs once more with a new one.
  * Every failure is one `ConsoleCallError` carrying the server's code, so
  * screens decide on the code and show plain words.
  */
 
-import { forgetToken, identityMode, token } from './identity';
+import { forgetToken, token, type IdentityInfo } from './identity';
 
 /** The deployment handle from the address: `/d/<handle>/...`. */
 export function handleFromPath(path: string): string {
@@ -39,7 +38,6 @@ export class ConsoleCallError extends Error {
 export const SIGNED_OUT = new Set(['not_signed_in', 'session_ended', 'token_refused']);
 
 async function call<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  if (!identityMode()) return once<T>(method, path, body, null);
   try {
     return await once<T>(method, path, body, await token());
   } catch (e) {
@@ -101,41 +99,21 @@ async function once<T>(method: 'GET' | 'POST', path: string, body: unknown, bear
 export const get = <T>(path: string): Promise<T> => call<T>('GET', path);
 export const post = <T>(path: string, body: unknown = {}): Promise<T> => call<T>('POST', path, body);
 
+/** What the page needs before anyone is signed in: no token is sent. */
+export const readStatus = (): Promise<Status> => once<Status>('GET', 'status', undefined, null);
+
 export interface Status {
   deployment: string;
-  hasOwner: boolean;
-  /** Set when people sign in at the identity service. */
-  identity?: { origin: string; audience: string } | null;
+  /** Where people sign in. */
+  identity: IdentityInfo;
 }
 
 export interface Session {
-  owner: string;
-  /** The person's `sub` at the identity service, in that mode. */
-  person?: string;
-  mustEnrol: boolean;
+  /** The person's `sub` at the identity service. */
+  person: string;
   createdAt: number;
-  idleEndsAt: number;
   endsAt: number;
   touchFreshUntil: number | null;
-}
-
-export interface Owner {
-  id: string;
-  label: string;
-  createdAt: number;
-}
-
-/** What an enrolment with a code answers. */
-export interface Enrolled {
-  owner: string;
-  kind: 'first-run' | 'invite' | 'recover';
-  recoveryCodes: string[];
-  sessionsEnded: number;
-}
-
-export interface Invite {
-  code: string;
-  expiresAt: number;
 }
 
 /** Where the supervised deployment is (docs/plan-console.md 6.2). */
@@ -256,24 +234,14 @@ export async function ready(): Promise<Ready> {
 export function explain(e: unknown): string {
   if (e instanceof ConsoleCallError) {
     switch (e.code) {
-      case 'code_refused':
-        return 'That code did not work. Check it and try again. Each code works once.';
       case 'passkey_refused':
-        return 'That passkey was not accepted here. Try again, or use a recovery code.';
+        return 'That passkey was not accepted here. Try again.';
       case 'not_signed_in':
       case 'session_ended':
       case 'token_refused':
         return 'You are signed out. Sign in again.';
       case 'identity_not_answering':
         return 'The identity service did not answer. It may be starting; try again shortly.';
-      case 'moved_to_identity_service':
-        return 'You sign in at the identity service now. Reload the page.';
-      case 'owner_limit':
-        return 'The console already has two owners. Remove one first.';
-      case 'last_owner':
-        return 'You cannot remove the last owner.';
-      case 'console_key_refused':
-        return "The deployment refused this console's key: it was revoked there. Forget the link on the Deployment screen and link again.";
       case 'deployment_not_answering':
         return 'The deployment did not answer. It may be starting or down; try again shortly.';
       case 'origin_refused':
@@ -285,9 +253,6 @@ export function explain(e: unknown): string {
   if (e instanceof DOMException) {
     if (e.name === 'NotAllowedError' || e.name === 'AbortError') {
       return 'The passkey prompt was closed or timed out. Try again.';
-    }
-    if (e.name === 'InvalidStateError') {
-      return 'This device already holds a passkey for this console.';
     }
     if (e.name === 'SecurityError') {
       return 'The browser refused the passkey for this address. Open the console at its own address.';

@@ -35,24 +35,6 @@ use Rule::{Read, Write};
 
 /// Every door op the console calls.
 const CALLS: &[(&str, Rule)] = &[
-    // Console key (step 3).
-    ("std.deployment.consoleKeys", Read),
-    (
-        "std.deployment.addConsoleKey",
-        Write {
-            act: "added",
-            src: "ordo-host/src/signin_ops/console_key_ops.rs",
-            test: "console_key.rs",
-        },
-    ),
-    (
-        "std.deployment.revokeConsoleKey",
-        Write {
-            act: "revoked",
-            src: "ordo-host/src/signin_ops/console_key_ops.rs",
-            test: "console_key.rs",
-        },
-    ),
     // Deploys (step 4).
     ("std.deployment.versions", Read),
     // A plan stores nothing: it is declared a write so it asks for a touch,

@@ -2,9 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { ConsoleCallError, explain, SIGNED_OUT } from '../api';
 import { joinBuild, leaveBuild, listBuilds, removeBuild, setBuild, type Build } from '../builds';
 import { history, type History } from '../deploys';
-import { link, usable, type Link } from '../deployment';
 import { listTenants, type Tenant } from '../tenants';
-import { useDeploymentTouch } from './useDeploymentTouch';
+import { withTouch } from '../touch';
 import { versionName, when } from './versionNames';
 import './rollouts.css';
 
@@ -20,7 +19,6 @@ type Open = { build: string; kind: 'set' | 'join' | 'remove' } | null;
  * fixes it.
  */
 export function Builds(props: { onSignedOut: () => void }) {
-  const [state, setState] = useState<Link | null>(null);
   const [builds, setBuilds] = useState<Build[] | null>(null);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [past, setPast] = useState<History | null>(null);
@@ -30,12 +28,8 @@ export function Builds(props: { onSignedOut: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
-  const { atDeployment, prompt } = useDeploymentTouch();
 
   const load = useCallback(async () => {
-    const s = await link();
-    setState(s);
-    if (!usable(s)) return;
     const [b, t, h] = await Promise.all([listBuilds(), listTenants(), history()]);
     setBuilds(b.builds);
     setTenants(t.tenants.filter((x) => x.status !== 'reaped'));
@@ -82,7 +76,7 @@ export function Builds(props: { onSignedOut: () => void }) {
 
   const create = () =>
     act(async () => {
-      const m = await atDeployment(() => setBuild(draft.name.trim(), draft.version, draft.reason.trim()));
+      const m = await withTouch(() => setBuild(draft.name.trim(), draft.version, draft.reason.trim()));
       setDone(`Build ${m.build} is on ${name(m.version)}.`);
       setDraft({ name: '', version: '', reason: '' });
       await load();
@@ -91,13 +85,13 @@ export function Builds(props: { onSignedOut: () => void }) {
   const submitRow = (b: Build) =>
     act(async () => {
       if (open?.kind === 'set') {
-        const m = await atDeployment(() => setBuild(b.name, form.version, form.reason.trim()));
+        const m = await withTouch(() => setBuild(b.name, form.version, form.reason.trim()));
         setDone(`Build ${m.build} is on ${name(m.version)}, ${moved(m.tenants.length)}.`);
       } else if (open?.kind === 'join') {
-        const m = await atDeployment(() => joinBuild(b.name, form.tenant));
+        const m = await withTouch(() => joinBuild(b.name, form.tenant));
         setDone(`${tenantName(form.tenant)} joined ${m.build} and serves ${name(m.version)}.`);
       } else if (open?.kind === 'remove') {
-        await atDeployment(() => removeBuild(b.name, form.reason.trim()));
+        await withTouch(() => removeBuild(b.name, form.reason.trim()));
         setDone(`Removed build ${b.name}.`);
       }
       setOpen(null);
@@ -106,7 +100,7 @@ export function Builds(props: { onSignedOut: () => void }) {
 
   const leave = (tenant: string) =>
     act(async () => {
-      const m = await atDeployment(() => leaveBuild(tenant));
+      const m = await withTouch(() => leaveBuild(tenant));
       setDone(`${tenantName(tenant)} left ${m.build} and serves ${name(m.version)}.`);
       await load();
     });
@@ -127,10 +121,7 @@ export function Builds(props: { onSignedOut: () => void }) {
         A build pins the tenants you name to its version, apart from the active one: a beta tenant serves the branch while
         the rest serve main. Rollouts and rollbacks leave them where they are.
       </p>
-      {state === null && !error && <p className="muted">Loading…</p>}
-      {state && !usable(state) && (
-        <p className="note">The console is not linked to the deployment yet. Link it on the Connection page first.</p>
-      )}
+      {builds === null && !error && <p className="muted">Loading…</p>}
 
       <div role="status">{done && <p className="ok">{done}</p>}</div>
       {error && (
@@ -139,7 +130,7 @@ export function Builds(props: { onSignedOut: () => void }) {
         </p>
       )}
 
-      {state && usable(state) && builds && (
+      {builds && (
         <>
           <h2>Builds</h2>
           {builds.length === 0 ? (
@@ -319,7 +310,6 @@ export function Builds(props: { onSignedOut: () => void }) {
           </form>
         </>
       )}
-      {prompt}
     </section>
   );
 }

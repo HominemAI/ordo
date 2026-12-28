@@ -321,9 +321,6 @@ pub(super) fn platform_specs(
             name if crate::member_ops::OPS.contains(&name) => true,
             // 27aq: leaving a tenant, wired beside the membership commands.
             name if crate::release_ops::OPS.contains(&name) => true,
-            // G14: console keys. Always registered: with no sign-in they
-            // answer with the setting that switches it on.
-            name if crate::console_keys::OPS.contains(&name) => true,
             // 27ar: pausing a tenant, wired unconditionally beside reap.
             name if crate::pause::OPS.contains(&name) => true,
             // L1: a tenant's own sign-in providers. Always registered: off,

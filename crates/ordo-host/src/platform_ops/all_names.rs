@@ -25,7 +25,6 @@ const GROUPS: &[&[&str]] = &[
     &crate::tenant_providers::OPS,
     &crate::consent::OPS,
     &crate::profile_ops::OPS,
-    &crate::console_keys::OPS,
     &crate::deploy_ops::OPS,
     &crate::peer_ops::OPS,
     &crate::clones::OPS,

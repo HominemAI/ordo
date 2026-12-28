@@ -32,7 +32,7 @@ use ordo_exec::PoolConfig;
 use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
 use ordo_identity::deployment_token::{self, DeploymentClaims, Kind, ROLE_ADMIN};
 use ordo_identity::software_authenticator::DEFAULT_ORIGIN;
-use ordo_identity::{AccessEngine, Argon2idHasher, TokenKey};
+use ordo_identity::{AccessEngine, TokenKey};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -348,7 +348,6 @@ pub fn vars(
     HashMap::from([
         (DATABASE_URL_ENV.to_string(), url_for(db)),
         (ORIGIN_ENV.to_string(), DEFAULT_ORIGIN.to_string()),
-        ("ORDO_CONSOLE_RP_ID".to_string(), "example.com".to_string()),
         (DATA_DIR_ENV.to_string(), dir.display().to_string()),
         (
             PAGE_DIR_ENV.to_string(),
@@ -369,7 +368,6 @@ pub async fn console(vars: &HashMap<String, String>) -> Console {
         cfg,
         BootOptions {
             clock: Clock::manual(START),
-            hasher: Arc::new(Argon2idHasher::weak_for_tests()),
         },
     )
     .await

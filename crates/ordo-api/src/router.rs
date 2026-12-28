@@ -564,13 +564,19 @@ async fn blob_gate(
     }
 }
 
-/// The answer to an access check that said no, as the blob door gives it:
-/// a tenant not ready, a store behind, a presence touch owed, or the
-/// door's one denial.
+/// The answer to an access check that said no, at the op door and the blob
+/// door alike: another deployment's call refused by name, a door with no
+/// identity service, a tenant still being set up, a member list behind its
+/// database (a retryable 503, never a denial the door cannot back), a touch
+/// owed, a grant a move killed or a program version disagrees with
+/// (`plan-versions.md` §1.7, §2.5), or the door's one denial.
 fn access_refusal(state: &ApiState, token: &str, space: &str, op: &str) -> ApiError {
     // Another deployment's call the granter refused by name (G3).
     if let Some(r) = state.access.peer_refused(token, space, op) {
         return ApiError::new(r.code, r.why).with_op(op);
+    }
+    if let Some(why) = state.access.no_identity_service(token) {
+        return ApiError::new(ErrorCode::AccessDenied, why).with_op(op);
     }
     match state.access.not_ready(token, space) {
         Some(wait) => ApiError::tenant_not_ready(op, wait),
@@ -1908,40 +1914,7 @@ pub(crate) fn check_access(
         )),
         Some(token) => match state.access.check(token, space, &op.name) {
             AccessDecision::Allow { principal, agent } => Ok((principal, agent, space.to_string())),
-            AccessDecision::Deny => {
-                match state.access.peer_refused(token, space, &op.name) {
-                    // Another deployment's call the granter refused by name: which
-                    // grantee, which op, the grant line to add (G3).
-                    Some(r) => Err(ApiError::new(r.code, r.why).with_op(&op.name)),
-                    None => match state.access.not_ready(token, space) {
-                        // The person's own tenant, still being set up: a retryable
-                        // refusal rather than the uniform denial.
-                        Some(wait) => Err(ApiError::tenant_not_ready(&op.name, wait)),
-                        // The door's member list for this tenant is behind its
-                        // database: a retryable 503, never a denial it cannot back.
-                        None if state.access.behind(token, space) => {
-                            Err(ApiError::server_busy().with_op(&op.name))
-                        }
-                        None if state.access.presence_required(token, space, &op.name) => {
-                            Err(ApiError::presence_required(&op.name))
-                        }
-                        // A grant pinned under another program version that
-                        // disagrees with the tenant's (`plan-versions.md` §1.7).
-                        // A grant a move killed: dead as a revoked share is
-                        // (`plan-versions.md` §2.5).
-                        None => match state.access.grant_killed(token, space, &op.name) {
-                            Some(why) => {
-                                Err(ApiError::new(ErrorCode::AccessDenied, why).with_op(&op.name))
-                            }
-                            None => match state.access.versions_disagree(token, space, &op.name) {
-                                Some(why) => Err(ApiError::new(ErrorCode::VersionsDisagree, why)
-                                    .with_op(&op.name)),
-                                None => Err(denied_after_check(&op.name, Some(token))),
-                            },
-                        },
-                    },
-                }
-            }
+            AccessDecision::Deny => Err(access_refusal(state, token, space, &op.name)),
         },
     }
 }

@@ -328,6 +328,15 @@ impl SupervisorConfig {
                 ),
             ));
         }
+        // Deployment people sign in at the identity service and nowhere
+        // else, so a start with none configured is refused.
+        if !crate::children::identity_configured(&env) {
+            return Err(SupervisorError::setting(
+                crate::children::IDENTITY_DATABASE_URL,
+                format!("is not set: {}", ordo_env::NO_IDENTITY_SERVICE),
+                format!("To turn it on, {}", ordo_env::HOW_TO_TURN_ON_IDENTITY),
+            ));
+        }
         if crate::children::external_identity(&env).is_some()
             && get(crate::children::IDENTITY_ORIGIN).is_none()
         {
@@ -465,7 +474,14 @@ fn secs(
 mod tests {
     use super::*;
 
+    /// With an identity service of its own, as every start has one.
     fn cfg(list: &[(&str, &str)]) -> Result<SupervisorConfig, SupervisorError> {
+        let mut all = vec![(crate::children::SHARE_CONSOLE_DB_SERVER, "true")];
+        all.extend_from_slice(list);
+        bare(&all)
+    }
+
+    fn bare(list: &[(&str, &str)]) -> Result<SupervisorConfig, SupervisorError> {
         SupervisorConfig::from_list(
             list.iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -487,6 +503,46 @@ mod tests {
         .is_ok());
         // The one image's own service, on loopback, needs no origin here.
         assert!(cfg(&[(IDENTITY_URL, "http://127.0.0.1:8082")]).is_ok());
+    }
+
+    #[test]
+    fn a_start_with_no_identity_service_is_refused_naming_both_settings() {
+        use crate::children::{IDENTITY_DATABASE_URL, IDENTITY_URL, SHARE_CONSOLE_DB_SERVER};
+        // An empty value, as a compose file passes an unset one, is unset.
+        for list in [
+            vec![],
+            vec![(IDENTITY_DATABASE_URL, "")],
+            vec![(SHARE_CONSOLE_DB_SERVER, "false")],
+        ] {
+            let e = bare(&list).unwrap_err();
+            assert_eq!(e.setting_name(), Some(IDENTITY_DATABASE_URL), "{list:?}");
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "{IDENTITY_DATABASE_URL} is not set: {}. To turn it on, {}.",
+                    ordo_env::NO_IDENTITY_SERVICE,
+                    ordo_env::HOW_TO_TURN_ON_IDENTITY
+                )
+            );
+            assert!(e.to_string().contains("ORDO_IDENTITY_DATABASE_URL_FILE"));
+            assert!(e
+                .to_string()
+                .contains("ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true"));
+        }
+        for given in [
+            (
+                IDENTITY_DATABASE_URL,
+                "postgres://identity@db/ordo_identity",
+            ),
+            (
+                "ORDO_IDENTITY_DATABASE_URL_FILE",
+                "/run/secrets/identity-database-url",
+            ),
+            (SHARE_CONSOLE_DB_SERVER, "true"),
+            (IDENTITY_URL, "http://127.0.0.1:8082"),
+        ] {
+            assert!(bare(&[given]).is_ok(), "{given:?}");
+        }
     }
 
     #[test]

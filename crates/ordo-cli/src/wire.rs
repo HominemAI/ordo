@@ -900,49 +900,6 @@ fn render_imported(row: &Value) -> Outcome {
     Outcome::ok(out)
 }
 
-/// `ordo console-key revoke --id <ck-…> --host <h> --token <t> --space <s>`:
-/// revoke a console's key at the deployment (`plan-console.md` 8.2), with
-/// `std.deployment.revokeConsoleKey`. The deployment ends every session the
-/// key signed in at once. The token is the deployment owner's own sign-in
-/// with a passkey touch: this op can never be exempted from step-up.
-pub async fn revoke_console_key_over_the_wire(flags: &Flags) -> Outcome {
-    let host = match requested(flags) {
-        Some(Ok(h)) => h,
-        Some(Err(e)) => return Outcome::usage(e),
-        None => {
-            return Outcome::usage(format!(
-                "`ordo console-key revoke` talks to the deployment's door: `--host <h>` or \
-                 {HOST_ENV} is required\n"
-            ))
-        }
-    };
-    let token = match token(flags).await {
-        Ok(t) => t,
-        Err(e) => return Outcome::usage(e),
-    };
-    let space = match space(flags) {
-        Ok(s) => s,
-        Err(e) => return Outcome::usage(e),
-    };
-    let id = match flags.require("--id") {
-        Ok(i) => i.to_string(),
-        Err(e) => return Outcome::usage(e),
-    };
-    let op_path = format!("/op/{}", ordo_host::console_keys::REVOKE);
-    let body = json!({"$space": space, "id": id});
-    let value = match post_touching(&host, &op_path, flags, &token, &space, &body, None, "").await {
-        Ok(v) => v,
-        Err(o) => return o,
-    };
-    let row = &value["rows"][0];
-    Outcome::ok(format!(
-        "REVOKED  console key {} ({}); {} open session(s) ended\n",
-        row["id"].as_str().unwrap_or(&id),
-        row["name"].as_str().unwrap_or("unnamed"),
-        row["sessionsEnded"].as_u64().unwrap_or(0)
-    ))
-}
-
 /// The host, the token and the space a secret command talks to the door
 /// with, or the refusal that says which is missing.
 async fn secret_door(flags: &Flags) -> Result<(Host, String, String), Outcome> {

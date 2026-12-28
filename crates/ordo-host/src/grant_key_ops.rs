@@ -19,8 +19,10 @@ use ordo_exec::clock::duration_secs;
 use ordo_peer::grant_keys::{
     lines_of, GrantKeyError, GrantKeys, Life, Narrowing, NewKey, ISSUE, KEYS, REVOKE,
 };
-use ordo_signin::console_keys::MAX_NAME;
 use serde_json::{json, Map, Value};
+
+/// The longest name a key may carry.
+const MAX_NAME: usize = 64;
 
 /// The three ops. [`KeyOp::spec`] and `execute` match on it with no
 /// catch-all, and a test holds [`KeyOp::ALL`] equal to the family's rows

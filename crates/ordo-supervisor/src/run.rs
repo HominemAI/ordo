@@ -15,13 +15,6 @@
 //! - an apply runs `ordo-host check-config` first (G17), then stops the old
 //!   process (SIGTERM, the grace period, SIGKILL), starts the new one and
 //!   waits for ready; not ready, it starts the live revision again.
-//!
-//! Before the console's first start in each boot, the supervisor runs
-//! `ordo-console forget-door-key` as the console's user (step 6 made a
-//! console on the identity service refuse to boot while it holds a console
-//! key). The command writes the console's own audit row, `unix:` the
-//! supervisor, whether it forgot a key or found none. The owner does
-//! nothing.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -47,12 +40,6 @@ pub fn now() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
-
-/// The console's command that forgets a held console key.
-pub const FORGET_ARG: &str = "forget-door-key";
-/// How the forget step names who ran it in the console's audit row.
-pub const FORGET_USER: &str = "ordo-supervisor";
-const FORGET_TIMEOUT: Duration = Duration::from_secs(60);
 
 enum Cmd {
     Apply {
@@ -104,8 +91,6 @@ struct Core {
     dir: PathBuf,
     timings: Timings,
     source: Source,
-    /// The console only: `forget-door-key` has run in this boot.
-    forget_pending: Mutex<bool>,
     state: Mutex<Status>,
     logs: LogRing,
     tx: mpsc::Sender<Cmd>,
@@ -294,10 +279,6 @@ impl Supervisor {
         );
 
         let identity_on = split.identity_enabled;
-        // The console signs people in at an identity service whenever it is
-        // told of one: the one started here, or one run elsewhere
-        // (`ORDO_IDENTITY_URL`). It refuses to boot with a console key then.
-        let console_signs_in_there = split.console.settings.contains_key(children::IDENTITY_URL);
         let mut children = BTreeMap::new();
         let mut loops = Vec::new();
         for name in ChildName::ALL {
@@ -318,9 +299,8 @@ impl Supervisor {
                 ));
             }
             let dir = cfg.run_dir.join(name.as_str());
-            // Not started at all: an upgraded deployment that names no
-            // identity database (owner, 2026-10-30), or one that signs in
-            // at a shared service elsewhere. Said, and shown as stopped.
+            // Not started at all: the deployment signs in at a service this
+            // supervisor does not run. Said, and shown as stopped.
             let (user, privilege) = if off {
                 let lookup = |k: &str| {
                     cfg.container_env
@@ -333,10 +313,10 @@ impl Supervisor {
                     Privilege {
                         separate: false,
                         uid: None,
-                        note: Some(match &split.external {
-                            Some(url) => children::external_note(url, &lookup),
-                            None => children::identity_off_note(),
-                        }),
+                        note: Some(children::external_note(
+                            &split.wiring[children::IDENTITY_URL],
+                            &lookup,
+                        )),
                     },
                 )
             } else {
@@ -360,10 +340,6 @@ impl Supervisor {
                 dir,
                 timings: timings.clone(),
                 source: sources.remove(&name).expect("one source per child"),
-                // The old console key is forgotten only when the console
-                // signs people in at an identity service; without one, the
-                // console keeps its own sign-in and needs its key.
-                forget_pending: Mutex::new(name == ChildName::Console && console_signs_in_there),
                 state: Mutex::new(Status {
                     child: name.as_str().to_string(),
                     state: if off {
@@ -755,48 +731,6 @@ impl Core {
         }
     }
 
-    /// The console only, once per boot: forget a held console key before
-    /// it starts. A failure is said and tried again before the next start.
-    async fn forget_door_key(&self, spec: &Spec) {
-        let pending = self.forget_pending.lock().map(|p| *p).unwrap_or(false);
-        if !pending {
-            return;
-        }
-        let dir = self.dir.with_file_name("console-forget");
-        let env = match self.build_env(spec, None, &dir) {
-            Ok(mut env) => {
-                env.push(("USER".into(), FORGET_USER.into()));
-                env
-            }
-            Err(e) => {
-                self.note(format!("{FORGET_ARG} could not be prepared: {e}"));
-                return;
-            }
-        };
-        let launch = Launch {
-            launcher: &self.launcher,
-            bin: &self.bin,
-            args: &[FORGET_ARG],
-            env: &env,
-            user: self.user,
-            relay: self.relay,
-        };
-        let result = child::run_once(&launch, FORGET_TIMEOUT).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        match result {
-            Ok(out) => {
-                self.note(format!("{FORGET_ARG}: {}", out.replace('\n', " ")));
-                if let Ok(mut p) = self.forget_pending.lock() {
-                    *p = false;
-                }
-            }
-            Err(e) => self.note(format!(
-                "{FORGET_ARG} failed, and runs again before the next start: {}",
-                e.replace('\n', " ")
-            )),
-        }
-    }
-
     /// Start one process. `rev` is the deployment's revision to start.
     /// `Err` says why it could not start.
     async fn spawn(&self, ctx: &mut Ctx, rev: Option<&Revision>) -> Result<(), String> {
@@ -805,9 +739,6 @@ impl Core {
             (Source::Deployment { .. }, Some(r)) => r.spec.clone(),
             (Source::Deployment { .. }, None) => return Err("no revision to start".into()),
         };
-        if self.name == ChildName::Console {
-            self.forget_door_key(&spec).await;
-        }
         let env = self
             .build_env(&spec, rev, &self.dir)
             .map_err(|e| e.to_string())?;

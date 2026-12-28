@@ -1,12 +1,7 @@
 //! The deployment's door for the console's end-to-end tests
-//! (`clients/ordo-console-web/e2e`): `ordo-host`'s own sign-in routes and
-//! console key ops over memory stores, on a loopback port, as
-//! `tests/door_link.rs` serves them in-process, and the tenant ops of
-//! step 5 over memory (`tests/support/tenants_door.rs`). The other stand-in is
-//! admission: the last person to register a passkey here (with no `space`)
-//! is the deployment's owner, as `ORDO_DEPLOYMENT_OWNERS` names one at a
-//! real deployment. The console then links by sign-in; the claim step was
-//! removed with the claim code (2026-10-30).
+//! (`clients/ordo-console-web/e2e`), on a loopback port: `ordo-host`'s own
+//! access check and deploy ops, and the tenant ops of step 5 over memory
+//! (`tests/support/tenants_door.rs`).
 //!
 //! A tenant's People ops (step 8) answer over memory too
 //! (`tests/support/people_door.rs`).
@@ -30,11 +25,10 @@
 //! as an activation does for a tenant with a database of its own, which
 //! this stack does not build.
 //!
-//! With `ORDO_IDENTITY_URL`, `ORDO_IDENTITY_ORIGIN` and
-//! `ORDO_IDENTITY_DEPLOYMENT` set, it also verifies the identity service's
-//! tokens, as a deployment does (`ordo_host::identity_keys`), and answers
-//! `presence_required` when a person's touch is too old for an op. For the
-//! console on the identity service (`e2e/stack-identity.sh`).
+//! It verifies the identity service's tokens, as a deployment does
+//! (`ordo_host::identity_keys`; `ORDO_IDENTITY_URL`, `ORDO_IDENTITY_ORIGIN`
+//! and `ORDO_IDENTITY_DEPLOYMENT` are required), and answers
+//! `presence_required` when a person's touch is too old for an op.
 //! `E2E_DOOR_TOUCH_SECS` shortens the touch window, so a flow sees the ask
 //! without waiting 5 minutes.
 //!
@@ -42,23 +36,21 @@
 //! the console itself never links it. Every value here is a test value.
 //!
 //! ```text
-//! E2E_DOOR_ADDR=127.0.0.1:4682 E2E_DOOR_ORIGIN=http://localhost:4680 \
+//! E2E_DOOR_ADDR=127.0.0.1:4682 ORDO_IDENTITY_URL=http://127.0.0.1:4686 \
+//!   ORDO_IDENTITY_ORIGIN=http://localhost:4686 \
 //!   cargo run -p ordo-console --example e2e_door
 //! ```
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use ordo_api::{AccessChecker, AccessDecision, BoundParams};
 use ordo_host::apply_op::{DeploymentOps, APPLY};
-use ordo_host::auth::AuthState;
-use ordo_host::console_keys::{ConsoleKeyOps, ConsoleKeyStore, ConsoleKeys, ADD, LIST, REVOKE};
 use ordo_host::deploy_ops::{ACTIVATE, PLAN, REVOKED, VERSIONS};
 use ordo_host::window_ops;
 use ordo_host::{rollouts, tenant_builds};
@@ -79,13 +71,8 @@ const MOVE_OPS: [&str; 5] = [
     ordo_host::deploy_ops::SET_VERSION_SETTING,
 ];
 use ordo_host::node_status::NodeStatus;
-use ordo_identity::directory::{Directory, Provisioning};
-use ordo_identity::{
-    AccessEngine, AccessProfile, MemorySessionRevocations, PasskeyProvider, PrincipalId,
-    ProviderRegistry, RelyingParty, Role, SpaceId, TokenKey,
-};
+use ordo_identity::{AccessEngine, AccessProfile, Role, SpaceId, TokenKey};
 use serde_json::{json, Value};
-use tower::ServiceExt;
 
 const HOME: &str = "home";
 const SECRET: &[u8] = b"e2e-door-test-secret";
@@ -128,7 +115,6 @@ mod shares_door;
 use shares_door::Shares;
 
 struct Door {
-    ops: ConsoleKeyOps,
     deploys: Arc<DeploymentOps>,
     node: Arc<NodeStatus>,
     tenants: Tenants,
@@ -136,11 +122,8 @@ struct Door {
     usage: Usage,
     people: People,
     shares: Shares,
-    revocations: Arc<MemorySessionRevocations>,
-    owner: Mutex<Option<PrincipalId>>,
-    auth_router: Router,
-    /// The identity service's keys, when its settings are given.
-    identity: Option<Arc<ordo_host::identity_keys::IdentityKeys>>,
+    /// The identity service's keys.
+    identity: Arc<ordo_host::identity_keys::IdentityKeys>,
     /// The touch window, `E2E_DOOR_TOUCH_SECS`, when given.
     touch_secs: Option<u64>,
 }
@@ -153,9 +136,6 @@ impl Door {
             &space,
             Shares::home_profile(Usage::home_profile(Tenants::home_profile(
                 AccessProfile::new()
-                    .allow(Role::Owner, ADD)
-                    .allow(Role::Owner, LIST)
-                    .allow(Role::Owner, REVOKE)
                     .allow(Role::Owner, HEALTH_DEEP)
                     .allow(Role::Owner, APPLY)
                     .allow(Role::Owner, VERSIONS)
@@ -182,8 +162,7 @@ impl Door {
             engine.set_profile(&space, p);
         }
         // Every change but a rollout's controls is marked step-up, as at a
-        // deployment (owner, 2026-11-05: moves ask no touch). The console's
-        // key may still be asked for one here; the screens relay it.
+        // deployment (owner, 2026-11-05: moves ask no touch).
         let reads = [
             REVOKED,
             window_ops::WINDOWS,
@@ -197,32 +176,24 @@ impl Door {
                 engine.require_step_up(op);
             }
         }
-        let owner = self.owner.lock().unwrap().clone();
-        if let Some(o) = &owner {
-            engine.set_membership(&space, o, Role::Owner);
-        }
-        for change in [ADD, REVOKE, APPLY, ACTIVATE, PLAN] {
+        for change in [APPLY, ACTIVATE, PLAN] {
             engine.require_step_up(change);
         }
-        self.tenants.grant(&mut engine, owner.as_ref());
-        People::grant(&mut engine, owner.as_ref());
+        self.tenants.grant(&mut engine);
+        People::grant(&mut engine);
         Usage::grant(&mut engine);
-        Shares::grant(&mut engine, owner.as_ref());
+        Shares::grant(&mut engine);
         if let Some(secs) = self.touch_secs {
             engine = engine.with_step_up_max_age(secs);
         }
-        let access = ordo_host::IdentityAccess::new(
+        ordo_host::IdentityAccess::new(
             engine,
             TokenKey::from_secret(SECRET),
             Box::new(now),
             Arc::new(ordo_host::metrics::Metrics::new()),
         )
-        .with_revocations(self.revocations.clone())
-        .with_console_home(HOME);
-        match &self.identity {
-            Some(keys) => access.with_identity_keys(keys.clone()),
-            None => access,
-        }
+        .with_console_home(HOME)
+        .with_identity_keys(self.identity.clone())
     }
 }
 
@@ -297,7 +268,7 @@ async fn op(
             Err((code, message)) => door_error(StatusCode::CONFLICT, &code, &message),
         };
     }
-    if !deploy_op && ![ADD, LIST, REVOKE].contains(&name.as_str()) {
+    if !deploy_op {
         return match d.tenants.execute(&name, &space, &params, &principal) {
             Ok(mut rows) if name == tenants_door::LIST => {
                 d.with_versions(&mut rows).await;
@@ -314,10 +285,8 @@ async fn op(
         window_ops::execute(&d.deploys, &name, &space, &bound, &principal).await
     } else if tenant_builds::OPS.contains(&name.as_str()) {
         tenant_builds::execute(&d.deploys, &name, &space, &bound, &principal).await
-    } else if deploy_op {
-        ordo_host::deploy_ops::execute(&d.deploys, None, &name, &space, &bound, &principal).await
     } else {
-        d.ops.execute(&name, &space, &bound, &principal).await
+        ordo_host::deploy_ops::execute(&d.deploys, None, &name, &space, &bound, &principal).await
     };
     match done {
         Ok(r) => Json(json!({"rows": r.rows})).into_response(),
@@ -473,99 +442,9 @@ async fn health_deploy(State(d): State<Arc<Door>>) -> Response {
     Json(ordo_host::serve::deploy_status(&active, &nodes)).into_response()
 }
 
-/// `/auth/complete`: the deployment's own, plus the claim's admission.
-async fn complete(State(d): State<Arc<Door>>, Json(body): Json<Value>) -> Response {
-    let res = d
-        .auth_router
-        .clone()
-        .oneshot(
-            Request::post("/auth/complete")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let mut answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    // A registration on the deployment's own page: each spec file names
-    // its own browser's passkey the owner, as ORDO_DEPLOYMENT_OWNERS and a
-    // restart would.
-    if status == StatusCode::OK
-        && body.get("space").is_none()
-        && body["kind"] == "passkey_registration"
-    {
-        let token = answer["token"].as_str().unwrap_or_default();
-        if let Ok(claims) = ordo_identity::verify(
-            &TokenKey::from_secret(SECRET),
-            token,
-            ordo_identity::Timestamp(now()),
-        ) {
-            *d.owner.lock().unwrap() = Some(claims.principal);
-        }
-    }
-    if status == StatusCode::OK && body.get("space").is_some() {
-        let token = answer["token"].as_str().unwrap_or_default();
-        let Ok(claims) = ordo_identity::verify(
-            &TokenKey::from_secret(SECRET),
-            token,
-            ordo_identity::Timestamp(now()),
-        ) else {
-            return door_error(StatusCode::UNAUTHORIZED, "authentication_failed", "no");
-        };
-        let owner = d.owner.lock().unwrap();
-        let outcome = if owner.as_ref() == Some(&claims.principal) {
-            "already-member"
-        } else {
-            "refused"
-        };
-        answer["admission"] = json!({"space": HOME, "outcome": outcome});
-    }
-    (status, Json(answer)).into_response()
-}
-
 #[tokio::main]
 async fn main() {
     let addr = std::env::var("E2E_DOOR_ADDR").unwrap_or_else(|_| "127.0.0.1:4682".into());
-    let origin =
-        std::env::var("E2E_DOOR_ORIGIN").unwrap_or_else(|_| "http://localhost:4680".into());
-    let rp_id = std::env::var("E2E_DOOR_RP_ID").unwrap_or_else(|_| "localhost".into());
-
-    let rp = RelyingParty::new(&rp_id, &[origin.as_str()]).expect("relying party");
-    let ceremonies = Arc::new(ordo_identity::MemoryCeremonyStore::new());
-    let passkey = Arc::new(PasskeyProvider::with_stores(
-        rp,
-        Arc::new(ordo_identity::MemoryPasskeyStore::new()),
-        ceremonies,
-    ));
-    let mut registry = ProviderRegistry::new();
-    registry
-        .register("passkey", Box::new(passkey.clone()))
-        .expect("passkey");
-    let revocations = Arc::new(MemorySessionRevocations::new());
-    let recorder = Arc::new(ordo_secevent::Recorder::default());
-    let state = AuthState::new(
-        registry,
-        Directory::with_store(
-            Provisioning::AutoOnboard,
-            Arc::new(ordo_identity::MemoryDirectoryStore::new()),
-        ),
-        TokenKey::from_secret(SECRET),
-    )
-    .with_revocations(revocations.clone())
-    .with_recorder(recorder.clone())
-    .with_passkey(passkey);
-    let keys = Arc::new(ConsoleKeys::new(
-        ConsoleKeyStore::memory(),
-        ConsoleKeys::challenge_key_from(SECRET),
-        900,
-        HOME,
-    ));
-    state.wire_console_keys(keys.clone());
-    let auth = Arc::new(state);
     let app = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
         size: 3,
         ..ordo_exec::PoolConfig::from_env()
@@ -634,9 +513,9 @@ async fn main() {
                 eprintln!("e2e door: the identity service's keys were not fetched yet: {e}");
             }
             keys.spawn_refresher();
-            Some(keys)
+            keys
         }
-        Ok(None) => None,
+        Ok(None) => panic!("e2e door: set ORDO_IDENTITY_URL and ORDO_IDENTITY_ORIGIN"),
         Err((var, why)) => panic!("e2e door: {var} {why}"),
     };
     let touch_secs = std::env::var("E2E_DOOR_TOUCH_SECS")
@@ -645,13 +524,6 @@ async fn main() {
     let door = Arc::new(Door {
         deploys,
         node,
-        auth_router: ordo_host::auth::router(Some(auth)),
-        ops: ConsoleKeyOps {
-            keys,
-            revocations: Some(revocations.clone()),
-            now: Arc::new(now),
-            stream: Some(recorder),
-        },
         tenants: Tenants::new(now()),
         settings: {
             let s = SettingsDoor::new(std::env::var("E2E_DOOR_CHILD_ENV").ok().map(Into::into));
@@ -668,13 +540,10 @@ async fn main() {
         usage: Usage::new(now()),
         people: People::new(),
         shares: Shares::new(now()),
-        revocations,
-        owner: Mutex::new(None),
         identity,
         touch_secs,
     });
     let app = Router::new()
-        .route("/auth/complete", post(complete))
         .route("/op/{name}", any(op))
         .route(
             "/health/ready",
@@ -687,11 +556,10 @@ async fn main() {
         .route("/security/events", get(security_events))
         .route("/health/deploy", get(health_deploy))
         .route("/e2e/move", post(seed_move))
-        .with_state(door.clone())
-        .fallback_service(door.auth_router.clone());
+        .with_state(door);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("e2e door: cannot listen on {addr}: {e}"));
-    eprintln!("e2e door: listening on http://{addr} for {origin}");
+    eprintln!("e2e door: listening on http://{addr}");
     axum::serve(listener, app).await.expect("serve");
 }

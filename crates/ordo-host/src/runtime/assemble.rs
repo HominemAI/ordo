@@ -402,7 +402,6 @@ async fn assemble_program(
         session_policy: auth.as_ref().and_then(|(a, _)| a.policy.clone()),
         guess_limits: auth.as_ref().map(|(a, _)| a.guess.clone()),
         contact: auth.as_ref().and_then(|(a, _)| a.contact().cloned()),
-        console_keys: auth.as_ref().and_then(|(a, _)| a.console_keys().cloned()),
         secrets: &secrets,
         origins: tenant_origins.clone(),
         redeem_hook: redeem_hook.clone(),
@@ -1368,7 +1367,9 @@ async fn open_signin(
     let contact = contact_emails(a, cfg, boot, &state, &directory_store)?;
     let state = Arc::new(state);
     state.wire_contact(Arc::new(contact));
-    wire_console_keys(&state, a, cfg, pool).await?;
+    ordo_signin::unused_tables::ensure(pool)
+        .await
+        .map_err(|e| BootRefusal::Database(e.to_string()))?;
     Ok((state, revocations))
 }
 
@@ -1746,41 +1747,6 @@ fn contact_emails(
         );
     }
     Ok(contact)
-}
-
-/// G14: console keys.
-async fn wire_console_keys(
-    state: &Arc<crate::auth::AuthState>,
-    a: &AuthConfig,
-    cfg: &RuntimeConfig,
-    pool: &Pool,
-) -> Result<(), BootRefusal> {
-    // G14: console keys, in the control database. A challenge is
-    // stateless, under a MAC key every replica derives from the
-    // token secret.
-    let console_store = crate::console_keys::ConsoleKeyStore::pg(pool.clone());
-    console_store
-        .ensure_tables()
-        .await
-        .map_err(|e| BootRefusal::Database(e.to_string()))?;
-    let mut keys = crate::console_keys::ConsoleKeys::new(
-        console_store,
-        crate::console_keys::ConsoleKeys::challenge_key_from(&cfg.token_secret),
-        a.console_session_secs,
-        &cfg.space.0,
-    );
-    // With the identity service the console calls the door as the
-    // signed-in person; a console key left here must not sign in
-    // (`plan-identity-service.md` 6, G14).
-    if crate::identity_keys::IdentitySettings::from_env()
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        keys = keys.closed_by(crate::identity_keys::URL_ENV);
-    }
-    state.wire_console_keys(Arc::new(keys));
-    Ok(())
 }
 
 /// Step 11: the security drain, before the door.

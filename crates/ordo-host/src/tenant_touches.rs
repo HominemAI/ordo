@@ -27,8 +27,8 @@
 //! # The order the door reads
 //!
 //! 1. The per-op settings: `ORDO_STEP_UP_EXEMPT_OPS`,
-//!    `ORDO_STEP_UP_REQUIRED_OPS`, the version moves that never ask, the
-//!    console keys that always do ([`crate::presence::PresencePolicy::decided_by`]).
+//!    `ORDO_STEP_UP_REQUIRED_OPS`, the version moves that never ask,
+//!    breaking glass, which always does ([`crate::presence::PresencePolicy::decided_by`]).
 //! 2. The tenant's choice, when the exposure in force allows its direction.
 //!    A choice the app developer later stops exposing is passed over, not
 //!    deleted: exposing it again brings it back.

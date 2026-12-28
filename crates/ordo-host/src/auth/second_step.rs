@@ -443,13 +443,7 @@ pub(super) async fn step_up_by_reauth(
     let (auth2, headers2, claims2) = (auth.clone(), headers.clone(), claims.clone());
     let done = tokio::task::spawn_blocking(move || {
         let session = claims2.session.as_ref().expect("checked by step_up_claims");
-        // A console key session keeps its own short end, as a passkey
-        // step-up leaves it.
-        let ceiling = if super::console::is_console_session(&claims2) {
-            session.ceiling(auth2.console_session_secs())
-        } else {
-            session.ceiling(auth2.session_max_secs)
-        };
+        let ceiling = session.ceiling(auth2.session_max_secs);
         let expires = Timestamp(now.0.saturating_add(auth2.session_secs).min(ceiling.0));
         // Who may use a sign-in as the touch is decided before the handle is
         // spent, so a passkey holder keeps theirs for what it is good for.

@@ -297,9 +297,6 @@ pub struct AuthConfig {
     /// guest sign-in (`plan-auth-federated.md` §7A). The first seeds the
     /// stored setting.
     pub guest: crate::auth::guest::GuestConfig,
-    /// `ORDO_AUTH_CONSOLE_SESSION_SECS` (900): how long a console key
-    /// session lasts (`plan-console.md` 8.2, G14).
-    pub console_session_secs: u64,
     /// `ORDO_AUTH_PASSWORD_PENDING_MAX` (10000): how many password
     /// challenges may wait unanswered at once. A `begin` past it is refused
     /// naming the setting.
@@ -528,11 +525,6 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
     let guest = crate::auth::guest::GuestConfig::from_vars(&env)
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
-    let console_session_secs =
-        crate::console_keys::session_secs_from(&env).map_err(|detail| BootRefusal::Invalid {
-            var: crate::console_keys::SESSION_SECS_ENV,
-            detail,
-        })?;
     let (oauth2, oidc) = outside_connections(&methods, &returns)?;
     let (egress_deny, egress_roots, human_check) = egress_from_env()?;
     let Contact {
@@ -569,7 +561,6 @@ fn auth_from_env(methods: &str) -> Result<AuthConfig, BootRefusal> {
         handoff_secs,
         linking,
         guest,
-        console_session_secs,
         methods,
         session_secs,
         session_max_secs,

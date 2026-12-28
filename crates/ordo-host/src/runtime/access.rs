@@ -448,6 +448,10 @@ impl AccessChecker for SwappableAccess {
         self.current().versions_disagree(token, space, op)
     }
 
+    fn no_identity_service(&self, token: &str) -> Option<String> {
+        self.current().no_identity_service(token)
+    }
+
     fn grant_killed(&self, token: &str, space: &str, op: &str) -> Option<String> {
         self.current().grant_killed(token, space, op)
     }

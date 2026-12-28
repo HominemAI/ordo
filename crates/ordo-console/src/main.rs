@@ -1,10 +1,6 @@
 //! `ordo-console`: read the settings, boot, serve. It starts no process:
 //! `ordo-supervisor` runs the deployment, and the console manages it over
 //! the supervisor's socket.
-//!
-//! `ordo-console recover [--owner <id>]` is the lockout failsafe, the same
-//! as `ordo console recover`, for a console without the `ordo` CLI. `ordo-console forget-door-key` forgets the console key, so a
-//! console with `ORDO_IDENTITY_URL` set can start (`crate::recover`).
 
 use std::process::exit;
 
@@ -21,24 +17,6 @@ fn report(e: &ConsoleError) -> String {
 }
 
 fn main() {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if matches!(
-        args.get(1).and_then(|a| a.to_str()),
-        Some("recover" | "forget-door-key")
-    ) {
-        let rest: Vec<String> = args
-            .iter()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let (code, report) = ordo_console::recover::run_cli(&rest);
-        if code == 0 {
-            print!("{report}");
-        } else {
-            eprint!("{report}");
-        }
-        exit(code);
-    }
     ordo_console::harden::not_dumpable();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

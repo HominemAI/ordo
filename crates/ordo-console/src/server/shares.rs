@@ -2,25 +2,22 @@
 //! (`plan-console.md` 4.7 and 4.8, step 9).
 //!
 //! Every call to the deployment goes through the console's one client to
-//! the door (`crate::door`, `crate::link`):
+//! the door (`crate::door`, `crate::door_as`):
 //!
 //! | Route | At the door | Where |
 //! |---|---|---|
 //! | `GET shares?tenant` | `std.space.links`, `std.space.shares` | the tenant, with a touch |
-//! | `POST shares/revoke-link` | `std.space.revokeLink` | the tenant, both touches |
-//! | `POST shares/revoke-share` | `std.space.revokeShare` | the tenant, both touches |
+//! | `POST shares/revoke-link` | `std.space.revokeLink` | the tenant, with a touch |
+//! | `POST shares/revoke-share` | `std.space.revokeShare` | the tenant, with a touch |
 //! | `GET security?source=deployment` | `std.deployment.securityEvents` (G8) | home space |
 //! | `GET security?source=tenant&tenant` | `GET /security/events?space=` | the tenant, with a touch |
 //! | `GET security?source=console` | the console's own audit log | the console's database |
 //! | `GET grantees?tenant` | `std.space.grantees` | the tenant, with a touch |
-//! | `POST grantees/set` | `std.space.setGrantee` | the tenant, both touches |
+//! | `POST grantees/set` | `std.space.setGrantee` | the tenant, with a touch |
 //!
-//! A console session leaves the deployment's own space only with the
-//! deployment owner's touch in the last 5 minutes, reads included, and the
-//! door still asks whether the owner holds a role in the tenant that
-//! reaches the op. A tenant the owner was given no role in stays closed:
-//! ruled 2026-10-23 (ask 5), the owner sees a tenant's name and numbers,
-//! not its shares.
+//! The door lets a deployment person into a tenant only with a touch in the
+//! last 5 minutes, reads included, and only for the ops on
+//! `ordo_host::deployment_access::TENANT_OPS_OPEN`.
 //!
 //! **The Grantees screen** (`plan-federation-service-spaces.md` I8): the
 //! calling spaces of other deployments a tenant has let in, and turning one

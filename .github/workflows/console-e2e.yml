@@ -5,10 +5,8 @@ name: Console end-to-end
 # clients/ordo-console-web/e2e/stack.sh: the console's own Postgres
 # database (CI's service container), the page built by Vite, the real
 # identity service people sign in at, and the real `ordo-console`. A second
-# stack (stack-identity.sh) has a short touch window; a third (stack.sh,
-# E2E_SIGN_IN=own) keeps the console's own sign-in and key, for the
-# `own-sign-in` projects alone. How to run it: docs/howto-e2e.md,
-# "The console".
+# stack (stack-identity.sh) has a short touch window. How to run it:
+# docs/howto-e2e.md, "The console".
 #
 # Owner ruling 2026-12-02, which overrides the first point below: this
 # suite runs only on the release path (a pull request to `main`, nightly,
@@ -250,4 +248,3 @@ jobs:
             clients/ordo-console-web/e2e/test-results/
             clients/ordo-console-web/e2e/.stack/*.log
             clients/ordo-console-web/e2e/.stack-identity/*.log
-            clients/ordo-console-web/e2e/.stack-own/*.log

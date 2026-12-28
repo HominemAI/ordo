@@ -1,8 +1,8 @@
 //! The Usage screen's routes (`plan-console.md` 4.9 and 4.11, step 7).
 //!
 //! Every call reaches the deployment through the console's one client to
-//! the door (`crate::door`, `crate::link`), with the console key, in the
-//! deployment's own space:
+//! the door (`crate::door`, `crate::door_as`), as the signed-in
+//! person, in the deployment's own space:
 //!
 //! | Route | At the door |
 //! |---|---|
@@ -11,8 +11,8 @@
 //! | `POST usage/quotas/set` | `std.deployment.setQuota` |
 //! | `GET usage/slow-ops` | `std.deployment.observedCost` |
 //!
-//! A quota change needs two touches, as every write at the deployment
-//! does: the console owner's own and the deployment owner's, relayed.
+//! A quota change needs a passkey touch in the last 5 minutes, as every
+//! write does.
 
 use std::collections::BTreeMap;
 

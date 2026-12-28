@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ordo_console::config::{DATABASE_URL_ENV, ORIGIN_ENV};
+use ordo_console::identity::{ISSUER_ENV, URL_ENV};
 use ordo_console::{ConsoleConfig, ConsoleError, DatabaseSettings};
 use ordo_identity::software_authenticator::DEFAULT_ORIGIN;
 use support::identity::{self, console, key, Issuer};
@@ -25,6 +26,8 @@ fn vars(url: &str) -> HashMap<String, String> {
     HashMap::from([
         (DATABASE_URL_ENV.to_string(), url.to_string()),
         (ORIGIN_ENV.to_string(), DEFAULT_ORIGIN.to_string()),
+        (URL_ENV.to_string(), "http://127.0.0.1:8082".to_string()),
+        (ISSUER_ENV.to_string(), identity::ISS.to_string()),
     ])
 }
 

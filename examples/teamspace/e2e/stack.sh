@@ -12,12 +12,15 @@ page_port=${E2E_PAGE_PORT:-5390}
 provider_port=${E2E_PROVIDER_PORT:-4843}
 smtp_port=${E2E_MAIL_SMTP_PORT:-4825}
 mail_port=${E2E_MAIL_HTTP_PORT:-4826}
+identity_bin=${E2E_IDENTITY_BIN:-"$repo/target/debug/ordo-identity-service"}
+identity_port=${E2E_IDENTITY_PORT:-4844}
+identity_db="teamspace_e2e_identity_$$_$RANDOM"
 door="http://localhost:$door_port"
 page="http://localhost:$page_port"
-for bin in "$ordo" "$host"; do
+for bin in "$ordo" "$host" "$identity_bin"; do
   [ -x "$bin" ] || { echo "Missing binary $bin" >&2; exit 1; }
 done
-for port in "$door_port" "$page_port" "$provider_port" "$smtp_port" "$mail_port"; do
+for port in "$door_port" "$page_port" "$provider_port" "$smtp_port" "$mail_port" "$identity_port"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     echo "Port $port is in use; choose an E2E_*_PORT" >&2; exit 1
   fi
@@ -28,6 +31,15 @@ mkdir -p "$state"
 db="teamspace_e2e_$$_$RANDOM"
 source "$repo/examples/e2e-common/stack-lib.sh"
 start_pg
+# The identity service, where the people who manage the deployment sign in.
+# The founders and members of the app sign in at the door.
+"$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "create database \"$identity_db\""
+identity_url="host=$pg_host port=$pg_port user=$pg_user dbname=$identity_db"
+[ -z "${ORDO_PG_PASSWORD:-}" ] || identity_url="$identity_url password=$ORDO_PG_PASSWORD"
+# shellcheck source=../../../clients/ordo-console-web/e2e/identity-service.sh
+. "$repo/clients/ordo-console-web/e2e/identity-service.sh"
+start_identity "$identity_bin" "$identity_url" "$identity_port" "$page" "$state"
+pids="$pids $identity_pid"
 E2E_DOOR="$door" E2E_CLIENT_ID=teamspace-e2e E2E_CLIENT_SECRET=test-secret \
   E2E_PROVIDER_PORT="$provider_port" E2E_MAIL_SMTP_PORT="$smtp_port" E2E_MAIL_HTTP_PORT="$mail_port" \
   node "$repo/examples/notes/e2e/stand-ins.mjs" >"$state/mail.log" 2>&1 &
@@ -48,6 +60,8 @@ export ORDO_MAIL_KIND=smtp ORDO_MAIL_FROM=teamspace@example.com ORDO_MAIL_HOST=l
 export ORDO_MAIL_PORT="$smtp_port" ORDO_MAIL_TLS=none ORDO_MAIL_SEND_SECS=1
 export ORDO_EGRESS_PRIVATE_HOSTS=localhost
 for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR ORDO_DEPLOYMENT_OWNERS; do unset "$v"; done
+export ORDO_IDENTITY_URL="http://127.0.0.1:$identity_port" ORDO_IDENTITY_ORIGIN="http://localhost:$identity_port"
+export ORDO_IDENTITY_DEPLOYMENT=main
 start_door
 "$ordo" apply "$repo/examples/teamspace" --as teamspace-e2e --direct >"$state/apply.log" 2>&1 || { cat "$state/apply.log" >&2; exit 1; }
 (cd "$web" && VITE_ORDO_URL="$door" npm run build -- --outDir "$state/web") >"$state/build.log" 2>&1 || { cat "$state/build.log" >&2; exit 1; }

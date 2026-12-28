@@ -15,8 +15,6 @@ pub enum Runs {
     Deployment,
     /// `signin::run`: deployment people, at the identity service.
     SignIn,
-    /// The console's recovery, run inside the image.
-    Console,
     /// Run from `main`, on source files here.
     Local,
 }
@@ -31,7 +29,6 @@ pub const COMMANDS: &[(&str, Runs)] = &[
     ("fix", Runs::Local),
     ("skill", Runs::Local),
     ("dev", Runs::Local),
-    ("console", Runs::Console),
     ("login", Runs::SignIn),
     ("logout", Runs::SignIn),
     ("whoami", Runs::SignIn),
@@ -40,7 +37,6 @@ pub const COMMANDS: &[(&str, Runs)] = &[
     ("branches", Runs::Deployment),
     ("checkpoint", Runs::Deployment),
     ("clones", Runs::Deployment),
-    ("console-key", Runs::Deployment),
     ("deploys", Runs::Deployment),
     ("environments", Runs::Deployment),
     ("evolve", Runs::Deployment),

@@ -1,6 +1,7 @@
 /**
  * The deployment's developer, shared by the e2e suites that run the
- * identity service (examples/notes/e2e, examples/note-viewer/e2e).
+ * identity service (examples/notes/e2e, examples/note-viewer/e2e, and the
+ * console's own, clients/ordo-console-web/e2e).
  *
  * The developer owns the deployment and runs the `ordo` command against its
  * door (plan-versions.md increment 8). They come in as a real developer
@@ -44,6 +45,38 @@ export interface PersonLike {
 }
 
 const SHOWN = { state: 'visible', timeout: 15_000 } as const;
+
+/**
+ * Join the identity service by an invite link, with a passkey. `onCodes`
+ * runs while the recovery codes, shown once, are on the page.
+ */
+export async function join(
+  page: PageLike,
+  link: string,
+  name: string,
+  onCodes?: () => Promise<void>,
+): Promise<void> {
+  await page.goto(link);
+  await page.getByRole('heading', { name: 'Join this deployment' }).waitFor(SHOWN);
+  await page.getByLabel('Your name').fill(name);
+  await page.getByRole('button', { name: 'Create a passkey' }).click();
+  await page.getByRole('heading', { name: 'Save your recovery codes' }).waitFor(SHOWN);
+  await onCodes?.();
+  await page.getByLabel('I saved these codes somewhere safe').check();
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByText(`Signed in as ${name}`).waitFor(SHOWN);
+}
+
+/**
+ * Make `person`'s last reauth an hour old, in the service's own store, so
+ * the next token carries a stale touch. No stack waits 5 minutes for one.
+ */
+export function ageTouch(psql: string, identityDb: string, person: string): void {
+  assert.match(person, /^p_[A-Za-z0-9_-]+$/);
+  const sql = `UPDATE sessions SET touched_at = touched_at - 3600 WHERE subject = '${person}'`;
+  const r = spawnSync(psql, ['-d', identityDb, '-v', 'ON_ERROR_STOP=1', '-qc', sql], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+}
 
 /** What the kit needs to know about a suite's stack. */
 export interface DeveloperStack {
@@ -136,6 +169,8 @@ export interface DeveloperKit<Browser> {
   readonly developerOf: (browser: Browser, name: string, handles: readonly string[]) => Promise<ManyDeployments>;
   /** The identity service's host command, run with the service's own settings. */
   readonly identityCommand: (args: readonly string[]) => string;
+  /** A new admin's invite link, made with the host command. */
+  readonly invite: (name: string) => string;
 }
 
 /** The kit over one suite's stack and its way to make a person. */
@@ -170,18 +205,6 @@ export function developerKit<Browser>(
     const m = /"token"\s*:\s*"([^"]+)"/.exec(readFileSync(`${dir}/sessions.json`, 'utf8'));
     assert.ok(m, 'a token in the session');
     return m[1]!;
-  }
-
-  /** Join the identity service by an invite link, with a passkey. */
-  async function join(page: PageLike, link: string, name: string): Promise<void> {
-    await page.goto(link);
-    await page.getByRole('heading', { name: 'Join this deployment' }).waitFor(SHOWN);
-    await page.getByLabel('Your name').fill(name);
-    await page.getByRole('button', { name: 'Create a passkey' }).click();
-    await page.getByRole('heading', { name: 'Save your recovery codes' }).waitFor(SHOWN);
-    await page.getByLabel('I saved these codes somewhere safe').check();
-    await page.getByRole('button', { name: 'Continue' }).click();
-    await page.getByText(`Signed in as ${name}`).waitFor(SHOWN);
   }
 
   /**
@@ -236,6 +259,12 @@ export function developerKit<Browser>(
     return r.stdout;
   }
 
+  function invite(name: string): string {
+    const link = /https?:\/\/\S+/.exec(identityCommand(['invite', '--label', name]))?.[0] ?? '';
+    assert.ok(link, 'an invite link');
+    return link;
+  }
+
   async function developer(browser: Browser): Promise<Developer> {
     const dir = configDir();
     mkdirSync(dir, { recursive: true });
@@ -251,9 +280,7 @@ export function developerKit<Browser>(
 
   async function freshDeveloper(browser: Browser, name: string): Promise<FreshDeveloper> {
     const { context, page } = await person(browser);
-    const link = /https?:\/\/\S+/.exec(identityCommand(['invite', '--label', name]))?.[0] ?? '';
-    assert.ok(link, 'an invite link');
-    await join(page, link, name);
+    await join(page, invite(name), name);
     const dir = `${stack().logs}/cli-config-${name}`;
     mkdirSync(dir, { recursive: true });
     await login(page, dir);
@@ -270,9 +297,7 @@ export function developerKit<Browser>(
    */
   async function signInToEach(browser: Browser, name: string, handles: readonly string[]) {
     const { context, page } = await person(browser);
-    const link = /https?:\/\/\S+/.exec(identityCommand(['invite', '--label', name]))?.[0] ?? '';
-    assert.ok(link, 'an invite link');
-    await join(page, link, name);
+    await join(page, invite(name), name);
     const mainDir = `${stack().logs}/cli-config-${name}`;
     mkdirSync(mainDir, { recursive: true });
     await login(page, mainDir);
@@ -316,5 +341,5 @@ export function developerKit<Browser>(
     return signedIn(() => context.close());
   }
 
-  return { developer, freshDeveloper, developerOfTwo, developerOf, identityCommand };
+  return { developer, freshDeveloper, developerOfTwo, developerOf, identityCommand, invite };
 }

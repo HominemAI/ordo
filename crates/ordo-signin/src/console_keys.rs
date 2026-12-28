@@ -42,7 +42,7 @@
 //! space and, among the `/auth/*` routes, only [`AUTH_ROUTES_OPEN`]: the
 //! relayed touch and its own logout. In a tenant's space it reaches only
 //! `TENANT_OPS_OPEN`, and only with the owner's touch in the last
-//! [`TENANT_REACH_SECS`]. `console_may` is the one check;
+//! `TENANT_REACH_SECS` (both the host's `deployment_access`). `console_may` is the one check;
 //! the `/auth/*` routes call it from one layer (`auth::console::gate`) and
 //! the door from `IdentityAccess::check`.
 //!
@@ -696,11 +696,6 @@ pub fn is_console_session(claims: &TokenClaims) -> bool {
         .and_then(|s| s.via.as_deref())
         .is_some_and(|v| v.starts_with(VIA_PREFIX))
 }
-
-/// How recent the owner's relayed touch must be for a console session to
-/// reach a tenant's space at all: the 300 seconds a touch keeps a console
-/// session present.
-pub const TENANT_REACH_SECS: u64 = 300;
 
 /// Where a request is going, for `console_may`.
 #[derive(Debug, Clone, Copy)]

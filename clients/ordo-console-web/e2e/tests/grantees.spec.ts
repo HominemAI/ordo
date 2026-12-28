@@ -1,35 +1,24 @@
 /**
  * The Grantees screen in Chromium (docs/plan-federation-service-spaces.md
  * I8): a tenant's list of the calling spaces it let in, a row another owner
- * set turned off with the owner's touch at the deployment, then on again.
+ * set turned off after a reauth at the identity service, then on again.
  * The door's answers are stand-ins over memory
  * (crates/ordo-console/tests/support/shares_door.rs).
  */
 
 import { expect, test } from '@playwright/test';
-import { fits, person, recoverCode, savedAndContinue, shownCodes, linkAsNamedOwner, open } from './support';
+import { admin, fits, open } from './support';
 
 test('see who a tenant let in, turn a row off and on', async ({ browser }) => {
-  const { context, page, device, problems } = await person(browser);
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Have an invite code?' }).click();
-  await page.getByLabel('Code').fill(recoverCode());
-  await page.getByRole('button', { name: 'Continue with a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Your new passkey is ready' })).toBeVisible();
-  await shownCodes(page);
-  await savedAndContinue(page);
+  const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Gia');
+  await letTouchAge();
 
-  await open(page, 'Connection');
-  await linkAsNamedOwner(page, device);
-
-  // The list, in a tenant the owner owns: a touch at the deployment first.
+  // The list, in a tenant the owner owns: a reauth first.
   await open(page, 'Grantees');
   await expect(page.getByRole('heading', { name: 'Grantees', level: 1 })).toBeVisible();
   await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Acme (spc_mine), you: owner' });
   await page.getByRole('button', { name: 'Show grantees' }).click();
-  const prompt = page.getByRole('dialog', { name: 'Touch your passkey for the deployment' });
-  await expect(prompt).toBeVisible();
-  await prompt.getByRole('button', { name: 'Use my passkey' }).click();
+  await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   const list = page.getByRole('region', { name: /Grantees let in to spc_mine/ });
   const team = list.getByRole('row', { name: /spc_team/ });
   await expect(team).toContainText('viewer');
@@ -54,13 +43,7 @@ test('see who a tenant let in, turn a row off and on', async ({ browser }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 
-  // Unlink, so a later spec links the door with its own passkey.
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await open(page, 'Connection');
-  await page.getByRole('button', { name: 'Unlink' }).click();
-  await page.getByRole('button', { name: 'Yes, unlink' }).click();
-  await expect(page.getByRole('status')).toContainText('Unlinked.');
-
+  expect(touches(), 'the one reauth covered every change').toBe(1);
   expect(problems).toEqual([]);
   await context.close();
 });

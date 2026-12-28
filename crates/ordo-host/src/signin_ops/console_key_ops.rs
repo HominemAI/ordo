@@ -13,79 +13,14 @@ use ordo_identity::webauthn::b64url_decode;
 use ordo_identity::{Timestamp, TokenClaims};
 use ordo_signin::console_keys::{
     is_console_session, mint_id, record, ConsoleKeys, KeyRow, Reach, ADD, AUTH_ROUTES_OPEN, LIST,
-    MAX_LIVE_PER_OWNER, MAX_NAME, REVOKE, TENANT_REACH_SECS,
+    MAX_LIVE_PER_OWNER, MAX_NAME, REVOKE,
 };
 use serde_json::{json, Value};
 
+use crate::deployment_access::{TENANT_OPS_OPEN, TENANT_REACH_SECS};
+
 mod never_exempt;
 pub use never_exempt::NEVER_EXEMPT;
-
-/// The ops a console session may call in a tenant's own space, outside the
-/// deployment's. The one list; nothing else lets a console session leave
-/// the home space.
-///
-/// - Step 5 (`plan-console.md` 4.4): the tenant's exit and bucket ops,
-///   owner-only there.
-/// - Step 9 (4.7, 4.8): the tenant's links, shares and security record.
-/// - Step 8 (4.5, People): the G5 reads, the groups and `callersOf`, and
-///   the writes the People screen makes: invite, list and revoke
-///   invitations; change a role, suspend, reinstate, remove; make and
-///   delete a group, add to and take out of one; read and change the
-///   access profile and a member's own access; read and set admission; a
-///   tenant's recovery of a member it created, its approval, and its
-///   recovery settings.
-/// - Federation I8 (owner, 2026-12-24, ask 13): the tenant's list of the
-///   calling spaces it let in, and turning a row on or off. The list is
-///   the same at every deployment; with no grant marked `as itself` it is
-///   empty.
-///
-/// The door still asks whether the deployment owner holds a role there
-/// that may call the op: the owner role for the exit, bucket, membership
-/// and admission ops, manager or owner for the rest. A tenant where the
-/// owner holds no role answers nothing. Owner succession
-/// (`std.space.succeedOwner`) answers in the deployment's own space, so it
-/// is not listed here.
-pub const TENANT_OPS_OPEN: [&str; 37] = [
-    crate::exit_ops::EXPORT,
-    crate::exit_ops::DELETE,
-    crate::bucket_ops::ATTACH_BUCKET,
-    crate::bucket_ops::DETACH_BUCKET,
-    crate::people_ops::MEMBERS,
-    crate::people_ops::GRANTS,
-    crate::people_ops::GROUP_MEMBERS,
-    crate::people_ops::CALLABLE_BY,
-    crate::profile_ops::GROUPS,
-    crate::platform_ops::CALLERS_OF,
-    crate::invite_ops::INVITE,
-    crate::member_ops::SET_ROLE,
-    crate::member_ops::REMOVE,
-    crate::profile_ops::ADD_TO_GROUP,
-    crate::share_links::LINKS,
-    crate::share_links::REVOKE_LINK,
-    crate::share_ops::SHARES,
-    crate::share_ops::REVOKE_SHARE,
-    crate::serve::SECEVENTS_OP,
-    // Step 8, session 2: the rest of People.
-    crate::member_ops::SUSPEND,
-    crate::member_ops::REINSTATE,
-    crate::profile_ops::CREATE_GROUP,
-    crate::profile_ops::DELETE_GROUP,
-    crate::profile_ops::REMOVE_FROM_GROUP,
-    crate::profile_ops::PROFILE,
-    crate::profile_ops::SET_OP_ACCESS,
-    crate::profile_ops::RESET_OP_ACCESS,
-    crate::profile_ops::SET_MEMBER_ACCESS,
-    crate::invite_ops::INVITATIONS,
-    crate::invite_ops::REVOKE_INVITATION,
-    crate::admission::ADMISSION,
-    crate::admission::SET_ADMISSION,
-    crate::identity_ops::RECOVER_MEMBER,
-    crate::identity_ops::APPROVE_MEMBER_RECOVERY,
-    crate::identity_ops::SET_RECOVERY_POLICY,
-    // Federation I8: the Grantees screen.
-    crate::space_grantees::GRANTEES,
-    crate::space_grantees::SET_GRANTEE,
-];
 
 /// The one check of where a console key session may go: the relayed touch
 /// and its logout among the `/auth/*` routes, and the door in the

@@ -1,11 +1,12 @@
 /**
- * The console's step 1 flows in Chromium, in order: one console, one
+ * The console's own sign-in, with no identity service, in order: one console, one
  * deployment, at most two owners. Each test is one use case.
  */
 
 import { existsSync } from 'node:fs';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { person, savedAndContinue, setupCode, shownCodes, signedIn, signOut, stack, open } from './support';
+import { open, person, shownCodes, signedIn } from '../support';
+import { savedAndContinue, setupCode, signOut, stack } from './support';
 
 test.describe.configure({ mode: 'serial' });
 

@@ -14,25 +14,12 @@
  * is set, a tenant joins, removing a build that holds one is refused
  * naming the fix, the tenant leaves, the build moves and is removed.
  *
- * Runs after `windows`: the versions door.spec stored (#1 active, #2
+ * Runs after `windows`: the versions deploys.spec stored (#1 active, #2
  * stored) are the ones rolled out.
  */
 
 import { expect, test, type Page } from '@playwright/test';
-import { fits, linkAsNamedOwner, open, person, recoverCode, savedAndContinue, shownCodes, stack } from './support';
-
-/** Take the touch at the deployment when it asks for one. */
-async function touchIfAsked(page: Page): Promise<void> {
-  const prompt = page.getByRole('dialog', { name: 'Touch your passkey for the deployment' });
-  const use = prompt.getByRole('button', { name: 'Use my passkey' });
-  try {
-    await use.waitFor({ state: 'visible', timeout: 3000 });
-  } catch {
-    return;
-  }
-  await use.click();
-  await expect(prompt).toBeHidden();
-}
+import { admin, fits, open, stack } from './support';
 
 /** The page fits a phone, then back to a desktop window. */
 async function fitsAPhone(page: Page): Promise<void> {
@@ -61,16 +48,7 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   browser,
 }) => {
   test.setTimeout(180_000);
-  const { context, page, device, problems } = await person(browser);
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Have an invite code?' }).click();
-  await page.getByLabel('Code').fill(recoverCode());
-  await page.getByRole('button', { name: 'Continue with a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Your new passkey is ready' })).toBeVisible();
-  await shownCodes(page);
-  await savedAndContinue(page);
-  await open(page, 'Connection');
-  await linkAsNamedOwner(page, device);
+  const { context, page, problems } = await admin(browser, 'Vera');
 
   // ── Rollouts ────────────────────────────────────────────────────────
   await open(page, 'Rollouts');
@@ -83,7 +61,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await page.getByLabel('Strategy', { exact: true }).selectOption('group');
   await page.getByLabel('Tenants first (ids, comma separated)').fill('spc_nobody');
   await page.getByRole('button', { name: 'Start the rollout' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('alert')).toContainText('spc_nobody');
   await expect(page.getByRole('alert')).toContainText('std.deployment.tenants');
 
@@ -93,7 +70,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await page.getByLabel('Batch every (like 5m)').fill('1h');
   await page.getByLabel('Tenants per batch').fill('1');
   await page.getByRole('button', { name: 'Start the rollout' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Started rollout #');
   const rollout = page.getByRole('region', { name: /^Rollout #/ });
   await expect(rollout.getByText('running', { exact: true })).toBeVisible();
@@ -111,12 +87,10 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await queued.first().getByRole('button', { name: 'Hold' }).click();
   await page.getByLabel('Reason', { exact: true }).fill('customer demo today');
   await page.getByRole('button', { name: 'Hold this tenant' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText(`Holding ${first}.`);
   const second = tenants.getByRole('listitem').filter({ hasText: 'queued' }).filter({ hasNotText: first });
   const secondId = (await second.locator('strong').innerText()).trim();
   await second.getByRole('button', { name: 'Skip' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText(`Skipped ${secondId}.`);
   await expect(tenants.getByRole('listitem').filter({ hasText: secondId }).getByText('skipped', { exact: true })).toBeVisible();
 
@@ -124,7 +98,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await rollout.getByRole('button', { name: 'Abort' }).click();
   await page.getByLabel('Reason', { exact: true }).fill('wrong build');
   await page.getByRole('button', { name: 'Abort the rollout' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Aborted rollout #');
   await expect(rollout.getByText('aborted', { exact: true })).toBeVisible();
   await expect(rollout).toContainText('wrong build');
@@ -133,7 +106,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await chooseVersion(page, 'Version', 2);
   await page.getByLabel('Strategy', { exact: true }).selectOption('all');
   await page.getByRole('button', { name: 'Start the rollout' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Started rollout #');
   // The held tenant waits, saying why and what lifts it; lifting it lets it move.
   const held = tenants.getByRole('listitem').filter({ hasText: first });
@@ -143,7 +115,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   }).toPass({ timeout: 20_000 });
   await expect(held).toContainText('customer demo today');
   await held.getByRole('button', { name: 'Lift the hold' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText(`Lifted the hold on ${first}.`);
   await expect(async () => {
     await page.getByRole('button', { name: 'Refresh' }).click();
@@ -159,7 +130,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await threshold.getByLabel('New value').fill('3');
   await threshold.getByLabel('Reason').fill('three before a pause');
   await threshold.getByRole('button', { name: 'Save' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Set rollout.failure_threshold.');
   await expect(threshold).toContainText('3');
   const interval = settings.getByRole('listitem').filter({ hasText: 'rollout.batch_interval' });
@@ -167,7 +137,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await interval.getByLabel('New value').fill('soon');
   await interval.getByLabel('Reason').fill('faster');
   await interval.getByRole('button', { name: 'Save' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('alert')).toContainText('rollout.batch_interval');
   await expect(page.getByRole('alert')).toContainText('soon');
   await interval.getByRole('button', { name: 'Cancel' }).click();
@@ -175,7 +144,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await threshold.getByRole('button', { name: 'Change rollout.failure_threshold' }).click();
   await threshold.getByLabel('Reason').fill('back to the default');
   await threshold.getByRole('button', { name: 'Clear to the default' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Cleared rollout.failure_threshold');
   await fitsAPhone(page);
 
@@ -189,7 +157,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await expect(refused.getByText('refused', { exact: true })).toBeVisible();
   await expect(refused).toContainText('2 rows break it');
   await refused.getByRole('button', { name: 'Try the move again' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Acme moves to #1');
   await expect(refused.getByText('expanding', { exact: true })).toBeVisible();
 
@@ -199,7 +166,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await expect(soaking).toContainText('Its soak ends');
   await soaking.getByRole('button', { name: 'End the soak now' }).click();
   await page.getByRole('group', { name: /Confirm end the soak/ }).getByRole('button', { name: 'End the soak' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('alert')).toContainText('has no move with dual writes open');
   await expect(page.getByRole('alert')).toContainText('ordo evolve --tenant spc_theirs');
 
@@ -222,12 +188,10 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await chooseVersion(page, 'Version', 1);
   await page.getByLabel('Reason', { exact: true }).fill('try the old shape');
   await page.getByRole('button', { name: 'Add the build' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('alert')).toContainText('like `beta`');
 
   await page.getByLabel('Name', { exact: true }).fill('beta');
   await page.getByRole('button', { name: 'Add the build' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Build beta is on #1');
   const beta = page.getByRole('list', { name: 'Builds' }).getByRole('listitem').filter({ hasText: 'beta' }).first();
 
@@ -235,7 +199,6 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await beta.getByRole('button', { name: 'Add a tenant' }).click();
   await beta.getByLabel('Tenant', { exact: true }).selectOption('spc_held');
   await beta.getByRole('button', { name: 'Add it' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('joined beta and serves #1');
   await expect(beta.getByRole('list', { name: 'Tenants in beta' })).toContainText('spc_held');
 
@@ -243,35 +206,24 @@ test('roll out, hold, skip, abort and finish; retry a move, check a rollback; se
   await beta.getByRole('button', { name: 'Remove' }).click();
   await beta.getByLabel('Reason', { exact: true }).fill('done');
   await beta.getByRole('button', { name: 'Remove the build' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('alert')).toContainText('ordo tenant-builds leave');
   await beta.getByRole('button', { name: 'Cancel' }).click();
 
   // The tenant leaves, back on the active version; the build moves, then goes.
   await beta.getByRole('button', { name: 'Leave' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('left beta');
   await expect(beta.getByText('It holds no tenant.')).toBeVisible();
   await beta.getByRole('button', { name: 'Change its version' }).click();
   await chooseVersion(page, 'Version', 2, beta);
   await beta.getByLabel('Reason', { exact: true }).fill('the new shape');
   await beta.getByRole('button', { name: 'Move the build' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Build beta is on #2');
   await beta.getByRole('button', { name: 'Remove' }).click();
   await beta.getByLabel('Reason', { exact: true }).fill('done');
   await beta.getByRole('button', { name: 'Remove the build' }).click();
-  await touchIfAsked(page);
   await expect(page.getByRole('status')).toContainText('Removed build beta.');
   await expect(page.getByText('No build is set.')).toBeVisible();
   await fitsAPhone(page);
-
-  // Unlink, so a later spec links the door with its own passkey.
-  await open(page, 'Connection');
-  await page.getByRole('button', { name: 'Unlink' }).click();
-  await page.getByRole('button', { name: 'Yes, unlink' }).click();
-  await touchIfAsked(page);
-  await expect(page.getByRole('status')).toContainText('Unlinked.');
 
   expect(problems).toEqual([]);
   await context.close();

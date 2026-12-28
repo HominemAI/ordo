@@ -1,550 +1,34 @@
 //! Step 8, the People screen's routes (`plan-console.md` 4.5): a
 //! tenant's members, groups, grants, who can call an op and what a member
 //! can call, and the writes (invite, change a role, remove, add to a
-//! group), all through the console's one client to the door with the
-//! console key, in the tenant's own space.
+//! group), all through the console's one client to the door, in the
+//! tenant's own space.
 //!
-//! The door is the deployment's own sign-in routes, console key ops and
-//! door check (`ordo_host::IdentityAccess` with its home space and
-//! `TENANT_OPS_OPEN`), served in-process. The People ops behind the check
-//! are a stand-in over memory (`support/people_door.rs`);
-//! `ordo-host/tests/people_reads.rs` runs the real ones against Postgres.
+//! The console is on the identity service (`support/identity.rs`) and calls
+//! the door as the person signed in there. The door's check is the real
+//! one, served in-process; the People ops behind it are a stand-in over
+//! memory (`support/people_door.rs`); `ordo-host/tests/people_reads.rs` runs
+//! the real ones against Postgres.
 //!
 //! Needs the conformance cluster for the console's own database
 //! (`scripts/conformance-pg.sh start`).
 
 mod support {
-    pub mod link_owner;
+    pub mod identity;
     pub mod people_door;
+    pub mod shares_door;
+    pub mod tenant_ops_door;
     pub mod tenants_door;
+    pub mod usage_door;
 }
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 
-use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{any, post};
-use axum::{Json, Router};
-use ordo_api::{AccessChecker, AccessDecision, BoundParams};
-use ordo_console::config::{
-    DATABASE_URL_ENV, DATA_DIR_ENV, DOOR_SPACE_ENV, DOOR_URL_ENV, MODE_ENV, ORIGIN_ENV,
-    PAGE_DIR_ENV,
-};
-use ordo_console::{BootOptions, Clock, Console, ConsoleConfig};
-use ordo_exec::PoolConfig;
-use ordo_host::auth::AuthState;
-use ordo_host::console_keys::{ConsoleKeyOps, ConsoleKeyStore, ConsoleKeys, ADD, LIST, REVOKE};
-use ordo_identity::directory::{Directory, Provisioning};
-use ordo_identity::software_authenticator::{TestAuthenticator, TestKey, DEFAULT_ORIGIN};
-use ordo_identity::webauthn::b64url_encode;
-use ordo_identity::{
-    AccessEngine, AccessProfile, Argon2idHasher, CompleteRequest, MemorySessionRevocations,
-    PasskeyProvider, PrincipalId, ProviderRegistry, RelyingParty, Role, SpaceId, TokenKey,
-};
+use axum::http::StatusCode;
 use serde_json::{json, Value};
-use support::people_door::{self, People, EDITOR, GROUP, MANAGER, VIEWER, YOU};
-use support::tenants_door::{Tenants, MINE, THEIRS};
-use tower::ServiceExt;
-
-const START: u64 = 1_800_000_000;
-const HOME: &str = "home";
-const SECRET: &[u8] = b"console-people-test-secret";
-
-// ════════════════════════════ the deployment ═════════════════════════════
-
-struct Door {
-    /// What the deployment's history names as the program in force:
-    /// `Some(None)` for none applied. Unset, the history says nothing.
-    active: Mutex<Option<Option<&'static str>>>,
-    /// The app answers a busy store's refusal while this is set.
-    busy: Mutex<bool>,
-    keys: ConsoleKeyOps,
-    tenants: Tenants,
-    people: People,
-    revocations: Arc<MemorySessionRevocations>,
-    owner: Mutex<Option<PrincipalId>>,
-    clock: Arc<AtomicU64>,
-    auth_router: Router,
-}
-
-impl Door {
-    fn access(&self) -> ordo_host::IdentityAccess {
-        let space = SpaceId(HOME.into());
-        let mut engine = AccessEngine::new();
-        engine.set_profile(
-            &space,
-            Tenants::home_profile(
-                AccessProfile::new()
-                    .allow(Role::Owner, ADD)
-                    .allow(Role::Owner, LIST)
-                    .allow(Role::Owner, REVOKE),
-            ),
-        );
-        let owner = self.owner.lock().unwrap().clone();
-        if let Some(o) = &owner {
-            engine.set_membership(&space, o, Role::Owner);
-        }
-        engine.require_step_up(ADD);
-        engine.require_step_up(REVOKE);
-        self.tenants.grant(&mut engine, owner.as_ref());
-        People::grant(&mut engine, owner.as_ref());
-        let at = self.clock.load(Ordering::SeqCst);
-        ordo_host::IdentityAccess::new(
-            engine,
-            TokenKey::from_secret(SECRET),
-            Box::new(move || at),
-            Arc::new(ordo_host::metrics::Metrics::new()),
-        )
-        .with_revocations(self.revocations.clone())
-        .with_console_home(HOME)
-    }
-}
-
-fn door_error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(json!({"error": {"code": code, "message": message}})),
-    )
-        .into_response()
-}
-
-/// `/op/{name}`: the door's check, then the console key ops or the tenant
-/// ops.
-async fn op(
-    State(d): State<Arc<Door>>,
-    Path(name): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let header = |k: &str| {
-        headers
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string()
-    };
-    let bearer = header("authorization")
-        .strip_prefix("Bearer ")
-        .unwrap_or_default()
-        .to_string();
-    let space = header("x-ordo-space");
-    // Any caller of the deployment may read its history.
-    if name == "std.deployment.versions" {
-        if let Some(active) = *d.active.lock().unwrap() {
-            return Json(serde_json::json!({"rows": [{"active": active}]})).into_response();
-        }
-    }
-    let principal = match d.access().check(&bearer, &space, &name) {
-        AccessDecision::Allow { principal, .. } => principal,
-        _ => return door_error(StatusCode::FORBIDDEN, "access_denied", "not permitted"),
-    };
-    // With nothing applied the app is refused; a busy store refuses all.
-    let unapplied = *d.active.lock().unwrap() == Some(None) && !name.starts_with("std.deployment.");
-    if unapplied || *d.busy.lock().unwrap() {
-        return door_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "space_unavailable",
-            "service unavailable",
-        );
-    }
-    let params: serde_json::Map<String, Value> = if body.is_empty() {
-        query.into_iter().map(|(k, v)| (k, json!(v))).collect()
-    } else {
-        serde_json::from_slice(&body).unwrap_or_default()
-    };
-    if [ADD, LIST, REVOKE].contains(&name.as_str()) {
-        return match d
-            .keys
-            .execute(&name, &space, &BoundParams(params), &principal)
-            .await
-        {
-            Ok(r) => Json(json!({"rows": r.rows})).into_response(),
-            Err(e) => door_error(StatusCode::CONFLICT, e.code.as_str(), &e.message),
-        };
-    }
-    if people_door::answers(&name) {
-        return match d.people.execute(&name, &space, &params) {
-            Ok(rows) => Json(json!({"rows": rows})).into_response(),
-            Err((code, message)) => door_error(StatusCode::CONFLICT, &code, &message),
-        };
-    }
-    match d.tenants.execute(&name, &space, &params, &principal) {
-        Ok(rows) => Json(json!({"rows": rows})).into_response(),
-        Err((code, message)) => door_error(StatusCode::CONFLICT, &code, &message),
-    }
-}
-
-/// `/auth/complete`: the deployment's own, plus the claim's admission.
-async fn complete(State(d): State<Arc<Door>>, Json(body): Json<Value>) -> Response {
-    let res = d
-        .auth_router
-        .clone()
-        .oneshot(
-            Request::post("/auth/complete")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let mut answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    if status == StatusCode::OK && body.get("space").is_some() {
-        let token = answer["token"].as_str().unwrap_or_default();
-        let at = d.clock.load(Ordering::SeqCst);
-        let who = ordo_identity::verify(
-            &TokenKey::from_secret(SECRET),
-            token,
-            ordo_identity::Timestamp(at),
-        )
-        .unwrap()
-        .principal;
-        let owner = d.owner.lock().unwrap();
-        let outcome = if owner.as_ref() == Some(&who) {
-            "already-member"
-        } else {
-            "refused"
-        };
-        answer["admission"] = json!({"space": HOME, "outcome": outcome});
-    }
-    (status, Json(answer)).into_response()
-}
-
-async fn ready(State(d): State<Arc<Door>>) -> Response {
-    Json(json!({"status": "ready", "quarantined": d.tenants.quarantined()})).into_response()
-}
-
-async fn serve_door() -> (Arc<Door>, String) {
-    let rp = RelyingParty::new("example.com", &[DEFAULT_ORIGIN]).unwrap();
-    let passkey = Arc::new(PasskeyProvider::with_stores(
-        rp,
-        Arc::new(ordo_identity::MemoryPasskeyStore::new()),
-        Arc::new(ordo_identity::MemoryCeremonyStore::new()),
-    ));
-    let mut registry = ProviderRegistry::new();
-    registry
-        .register("passkey", Box::new(passkey.clone()))
-        .unwrap();
-    let revocations = Arc::new(MemorySessionRevocations::new());
-    let recorder = Arc::new(ordo_secevent::Recorder::default());
-    let mut state = AuthState::new(
-        registry,
-        Directory::with_store(
-            Provisioning::AutoOnboard,
-            Arc::new(ordo_identity::MemoryDirectoryStore::new()),
-        ),
-        TokenKey::from_secret(SECRET),
-    )
-    .with_revocations(revocations.clone())
-    .with_recorder(recorder.clone())
-    .with_passkey(passkey);
-    let clock = Arc::new(AtomicU64::new(START));
-    let read = clock.clone();
-    state.now = Box::new(move || read.load(Ordering::SeqCst));
-    let keys = Arc::new(ConsoleKeys::new(
-        ConsoleKeyStore::memory(),
-        ConsoleKeys::challenge_key_from(SECRET),
-        900,
-        HOME,
-    ));
-    state.wire_console_keys(keys.clone());
-    let auth = Arc::new(state);
-    let read = clock.clone();
-    let door = Arc::new(Door {
-        auth_router: ordo_host::auth::router(Some(auth)),
-        keys: ConsoleKeyOps {
-            keys,
-            revocations: Some(revocations.clone()),
-            now: Arc::new(move || read.load(Ordering::SeqCst)),
-            stream: Some(recorder),
-        },
-        tenants: Tenants::new(START),
-        people: People::new(),
-        revocations,
-        owner: Mutex::new(None),
-        clock,
-        active: Mutex::new(None),
-        busy: Mutex::new(false),
-    });
-    let app = Router::new()
-        .route("/auth/complete", post(complete))
-        .route("/op/{name}", any(op))
-        .route("/health/ready", axum::routing::get(ready))
-        .with_state(door.clone())
-        .fallback_service(door.auth_router.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (door, url)
-}
-
-// ═════════════════════════════ the console ═══════════════════════════════
-
-fn url_for(db: &str) -> String {
-    let c = PoolConfig::from_env();
-    let mut url = format!(
-        "host={} port={} user={} dbname={db}",
-        c.host, c.port, c.user
-    );
-    if let Some(p) = &c.password {
-        url.push_str(&format!(" password={p}"));
-    }
-    url
-}
-
-struct H {
-    console: Console,
-    router: Router,
-    door: Arc<Door>,
-    cookie: String,
-    owner_key: TestAuthenticator,
-    deployment_key: TestAuthenticator,
-}
-
-struct Answer {
-    status: StatusCode,
-    body: Value,
-}
-
-/// A console, its owner signed in and touched, linked to the door with
-/// the deployment owner's passkey.
-async fn boot(name: &str) -> H {
-    let db = format!("ordo_console_p_{name}");
-    let c = PoolConfig::from_env();
-    ordo_exec::drop_database(&c, &db).await.expect("drop");
-    ordo_exec::create_database(&c, &db).await.expect("create");
-    let dir =
-        std::env::temp_dir().join(format!("ordo-console-people-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let (door, url) = serve_door().await;
-    let vars = HashMap::from([
-        (DATABASE_URL_ENV.to_string(), url_for(&db)),
-        (ORIGIN_ENV.to_string(), DEFAULT_ORIGIN.to_string()),
-        ("ORDO_CONSOLE_RP_ID".to_string(), "example.com".to_string()),
-        (DATA_DIR_ENV.to_string(), dir.display().to_string()),
-        (
-            PAGE_DIR_ENV.to_string(),
-            dir.join("page").display().to_string(),
-        ),
-        (MODE_ENV.to_string(), "door-only".to_string()),
-        (DOOR_URL_ENV.to_string(), url),
-        (DOOR_SPACE_ENV.to_string(), HOME.to_string()),
-    ]);
-    let cfg = ConsoleConfig::from_vars(&|k| vars.get(k).cloned()).expect("config");
-    let console = Console::boot(
-        cfg,
-        BootOptions {
-            clock: Clock::manual(START),
-            hasher: Arc::new(Argon2idHasher::weak_for_tests()),
-        },
-    )
-    .await
-    .expect("boot");
-    let mut h = H {
-        router: console.router(),
-        console,
-        door,
-        cookie: String::new(),
-        owner_key: TestAuthenticator {
-            key: TestKey::es256(21),
-            credential_id: b"console-owner".to_vec(),
-            rp_id: "example.com".into(),
-            origin: DEFAULT_ORIGIN.into(),
-            ..TestAuthenticator::es256()
-        },
-        deployment_key: TestAuthenticator {
-            key: TestKey::es256(52),
-            credential_id: b"deployment-52".to_vec(),
-            ..TestAuthenticator::es256()
-        },
-    };
-    let code = std::fs::read_to_string(dir.join("setup-code"))
-        .unwrap()
-        .trim()
-        .to_string();
-    let begun = h.post("setup/begin", json!({"code": code})).await;
-    let ch = begun.body["publicKey"]["challenge"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let CompleteRequest::PasskeyRegistration {
-        client_data_json,
-        attestation_object,
-        ..
-    } = h.owner_key.register(&ch)
-    else {
-        unreachable!()
-    };
-    let res = h
-        .router
-        .clone()
-        .oneshot(
-            Request::post("/d/main/api/setup/finish")
-                .header("origin", DEFAULT_ORIGIN)
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"code": code, "challenge": ch,
-                           "clientDataJSON": b64url_encode(&client_data_json),
-                           "attestationObject": b64url_encode(&attestation_object)})
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    h.cookie = res
-        .headers()
-        .get("set-cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .unwrap()
-        .to_string();
-
-    // Link by sign-in with the owner's passkey there.
-    h.touch_console().await;
-    // The owner registered at the deployment and was named its owner
-    // there (`ORDO_DEPLOYMENT_OWNERS`): the claim step is removed.
-    let named = support::link_owner::register(
-        &h.door.auth_router,
-        &h.deployment_key,
-        SECRET,
-        h.door.clock.load(Ordering::SeqCst),
-    )
-    .await;
-    *h.door.owner.lock().unwrap() = Some(named);
-    let begun = h.post("door/link/begin", json!({"kind": "sign-in"})).await;
-    assert_eq!(begun.status, StatusCode::OK, "{}", begun.body);
-    let ch = begun.body["challenge"].as_str().unwrap().to_string();
-    let linked = h
-        .post(
-            "door/link/finish",
-            json!({"kind": "sign-in", "credential": support::link_owner::assertion(&h.deployment_key, &ch)}),
-        )
-        .await;
-    assert_eq!(linked.status, StatusCode::OK, "{}", linked.body);
-    h
-}
-
-impl H {
-    async fn send(&self, req: Request<Body>) -> Answer {
-        let res = self.router.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        Answer {
-            status,
-            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        }
-    }
-
-    async fn post(&self, path: &str, body: Value) -> Answer {
-        let mut req = Request::post(format!("/d/main/api/{path}"))
-            .header("origin", DEFAULT_ORIGIN)
-            .header("content-type", "application/json");
-        if !self.cookie.is_empty() {
-            req = req.header("cookie", &self.cookie);
-        }
-        self.send(req.body(Body::from(body.to_string())).unwrap())
-            .await
-    }
-
-    async fn get(&self, path: &str) -> Answer {
-        self.send(
-            Request::get(format!("/d/main/api/{path}"))
-                .header("cookie", &self.cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-    }
-
-    /// The console owner's own touch, at the console.
-    async fn touch_console(&self) {
-        let begun = self.post("stepup/begin", json!({})).await;
-        let ch = begun.body["publicKey"]["challenge"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let CompleteRequest::PasskeyAssertion {
-            credential_id,
-            client_data_json,
-            authenticator_data,
-            signature,
-            ..
-        } = self.owner_key.assert(&ch)
-        else {
-            unreachable!()
-        };
-        let done = self
-            .post(
-                "stepup/finish",
-                json!({"challenge": ch, "credentialId": b64url_encode(&credential_id),
-                       "clientDataJSON": b64url_encode(&client_data_json),
-                       "authenticatorData": b64url_encode(&authenticator_data),
-                       "signature": b64url_encode(&signature)}),
-            )
-            .await;
-        assert_eq!(done.status, StatusCode::OK, "{}", done.body);
-    }
-
-    /// The deployment owner's touch, relayed for the console's session.
-    async fn touch_deployment(&self) {
-        let begun = self.post("door/stepup/begin", json!({})).await;
-        assert_eq!(begun.status, StatusCode::OK, "{}", begun.body);
-        let ch = begun.body["challenge"].as_str().unwrap().to_string();
-        let CompleteRequest::PasskeyAssertion {
-            challenge,
-            credential_id,
-            client_data_json,
-            authenticator_data,
-            signature,
-        } = self.deployment_key.assert(&ch)
-        else {
-            unreachable!()
-        };
-        let done = self
-            .post(
-                "door/stepup/finish",
-                json!({"session": begun.body["session"], "credential": {
-                    "kind": "passkey_assertion", "challenge": challenge.0,
-                    "credential_id": b64url_encode(&credential_id),
-                    "client_data_json": b64url_encode(&client_data_json),
-                    "authenticator_data": b64url_encode(&authenticator_data),
-                    "signature": b64url_encode(&signature)}}),
-            )
-            .await;
-        assert_eq!(done.status, StatusCode::OK, "{}", done.body);
-    }
-
-    async fn audit(&self) -> Vec<(String, String)> {
-        self.console
-            .store()
-            .pool()
-            .rows("SELECT action, outcome FROM audit ORDER BY id")
-            .await
-            .expect("audit")
-            .into_iter()
-            .map(|r| {
-                (
-                    r[0].clone().unwrap_or_default(),
-                    r[1].clone().unwrap_or_default(),
-                )
-            })
-            .collect()
-    }
-}
+use support::people_door::{EDITOR, GROUP, MANAGER, MEMBERS, VIEWER, YOU};
+use support::tenant_ops_door::boot;
+use support::tenants_door::{MINE, THEIRS};
 
 // ═════════════════════════════════ tests ═════════════════════════════════
 
@@ -556,18 +40,17 @@ fn ids(rows: &Value, field: &str) -> Vec<String> {
         .collect()
 }
 
-/// The reads need the deployment owner's relayed touch, as every call into
-/// a tenant does; then they answer members, groups, grants, one group,
-/// what a member can call and who can call an op. A tenant where the owner
-/// holds no role is refused by the door. Past the door's 300 seconds the
+/// The reads need a fresh touch, as every call into a tenant does; then
+/// they answer members, groups, grants, one group,
+/// what a member can call and who can call an op, in any tenant. Past the door's 300 seconds the
 /// door refuses again.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_reads_answer_with_a_fresh_touch_where_the_owner_holds_a_role() {
-    let h = boot("reads").await;
+async fn the_reads_answer_with_a_fresh_touch() {
+    let h = boot("p", "reads").await;
     let first = h.get(&format!("people?tenant={MINE}")).await;
     assert_eq!(first.status, StatusCode::FORBIDDEN, "{}", first.body);
-    assert_eq!(first.body["error"], "deployment_touch_required");
-    h.touch_deployment().await;
+    assert_eq!(first.body["error"], "step_up_required");
+    h.touch();
 
     let all = h.get(&format!("people?tenant={MINE}")).await;
     assert_eq!(all.status, StatusCode::OK, "{}", all.body);
@@ -599,10 +82,11 @@ async fn the_reads_answer_with_a_fresh_touch_where_the_owner_holds_a_role() {
         ["usr_you", "usr_bea"]
     );
 
-    // A tenant where the owner holds no role.
+    // A tenant the person is no member of: the door lets the read run
+    // there, and the stand-in holds nobody's people but Acme's.
     let theirs = h.get(&format!("people?tenant={THEIRS}")).await;
-    assert_eq!(theirs.status, StatusCode::FORBIDDEN, "{}", theirs.body);
-    assert_eq!(theirs.body["doorError"], "access_denied");
+    assert_eq!(theirs.body["doorError"], "not_found", "{}", theirs.body);
+    assert!(h.door.ran(THEIRS, MEMBERS));
 
     // What the door would not take never leaves the console.
     for bad in [
@@ -614,23 +98,23 @@ async fn the_reads_answer_with_a_fresh_touch_where_the_owner_holds_a_role() {
     }
 
     // The door's own window: 300 seconds after the touch, it refuses.
-    h.door.clock.fetch_add(301, Ordering::SeqCst);
+    h.door.gate.clock.fetch_add(301, Ordering::SeqCst);
     let late = h.get(&format!("people?tenant={MINE}")).await;
     assert_eq!(late.status, StatusCode::FORBIDDEN, "{}", late.body);
-    assert_eq!(late.body["doorError"], "access_denied");
+    assert_eq!(late.body["error"], "step_up_required");
 }
 
-/// Invite, change a role, add to a group and remove: each needs both
-/// touches and leaves an audit row. The last owner cannot be demoted.
+/// Invite, change a role, add to a group and remove: each needs a
+/// fresh touch and leaves an audit row. The last owner cannot be demoted.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_writes_need_both_touches_and_leave_audit_rows() {
-    let h = boot("writes").await;
+async fn the_writes_need_a_fresh_touch_and_leave_audit_rows() {
+    let h = boot("p", "writes").await;
     let refused = h
         .post("people/invite", json!({"tenant": MINE, "role": "editor"}))
         .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
-    assert_eq!(refused.body["error"], "deployment_touch_required");
-    h.touch_deployment().await;
+    assert_eq!(refused.body["error"], "step_up_required");
+    h.touch();
 
     let invited = h
         .post(
@@ -682,7 +166,7 @@ async fn the_writes_need_both_touches_and_leave_audit_rows() {
     assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
     assert_eq!(h.door.people.role_of(VIEWER), None);
 
-    // The console owner's own touch runs out: writes ask again.
+    // The person's touch runs out: writes ask again.
     h.console.clock().advance(400);
     let stale = h
         .post("people/remove", json!({"tenant": MINE, "member": MANAGER}))
@@ -704,22 +188,22 @@ async fn the_writes_need_both_touches_and_leave_audit_rows() {
     }
     assert!(audit
         .iter()
-        .any(|(a, o)| a == "people.invite" && o == "refused:deployment_touch_required"));
+        .any(|(a, o)| a == "people.invite" && o == "refused:step_up_required"));
 }
 
 /// Step 8b: suspend and reinstate, make a group, take a member out, delete
 /// it, an op's access and one member's, invitations listed and revoked,
 /// admission read and set, a member's recovery and its approval, and the
-/// tenant's recovery settings. Each write needs both touches and leaves an
+/// tenant's recovery settings. Each write needs a fresh touch and leaves an
 /// audit row; a recovery ticket is answered once and never audited.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rest_of_the_people_screen_goes_through_the_door() {
-    let h = boot("rest").await;
+    let h = boot("p", "rest").await;
     let refused = h
         .post("people/suspend", json!({"tenant": MINE, "member": VIEWER}))
         .await;
-    assert_eq!(refused.body["error"], "deployment_touch_required");
-    h.touch_deployment().await;
+    assert_eq!(refused.body["error"], "step_up_required");
+    h.touch();
 
     // Suspend and reinstate; the last owner is not suspended.
     let s = h
@@ -972,8 +456,8 @@ async fn the_rest_of_the_people_screen_goes_through_the_door() {
 /// step that applies a program; a busy deployment is still called busy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deployment_with_no_program_is_named_and_a_busy_one_is_busy() {
-    let h = boot("noprogram").await;
-    h.touch_deployment().await;
+    let h = boot("p", "noprogram").await;
+    h.touch();
     let path = format!("people?tenant={MINE}");
 
     *h.door.active.lock().unwrap() = Some(None);

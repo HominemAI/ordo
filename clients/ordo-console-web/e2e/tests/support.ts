@@ -1,12 +1,13 @@
 /**
  * What the console flows share: where the stack is, a virtual passkey
- * device, the setup code, and the page checks every step makes.
+ * device, a person signed in through the identity service, and the page
+ * checks every step makes.
  */
 
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { ageTouch, developerKit, join } from '../../../../examples/e2e-shared/developer.js';
 import { passkeyDevice as virtualDevice } from '../../../../examples/e2e-shared/passkeys.js';
 
 export interface Stack {
@@ -18,38 +19,25 @@ export interface Stack {
   readonly host: string;
   /** The deployment's door the console links to (examples/e2e_door.rs). */
   readonly door: string;
+  /** The identity service people sign in at, and what its host command needs. */
+  readonly identity: string;
+  readonly identityData: string;
+  readonly identityBin: string;
+  readonly identityDatabaseUrl: string;
+  readonly psql: string;
   /** The file each fake host start appends `<pid> <ms>` to. */
   readonly starts: string;
   readonly logs: string;
 }
 
-let cached: Stack | null = null;
+/** The stack whose script wrote `dir`/stack.json. */
+export function readStack(dir: string): Stack {
+  return JSON.parse(readFileSync(`${dir}/stack.json`, 'utf8')) as Stack;
+}
 
 /** The running stack, as stack.sh wrote it. */
 export function stack(): Stack {
-  if (cached) return cached;
-  const dir = process.env['E2E_STATE'] ?? fileURLToPath(new URL('../.stack', import.meta.url));
-  cached = JSON.parse(readFileSync(`${dir}/stack.json`, 'utf8')) as Stack;
-  return cached;
-}
-
-/** The first-run setup code the console wrote to its data folder. */
-export function setupCode(): string {
-  return readFileSync(`${stack().data}/setup-code`, 'utf8').trim();
-}
-
-const CODE = /[0-9A-Z]{4}(?:-[0-9A-Z]{4}){5}/;
-
-/** `ordo console recover`, as a deployment owner runs it inside the image. */
-export function recoverCode(): string {
-  const s = stack();
-  const out = execFileSync(s.ordo, ['console', 'recover'], {
-    env: { ...process.env, ORDO_CONSOLE_DATABASE_URL: s.databaseUrl, ORDO_CONSOLE_DEPLOYMENT: 'main' },
-    encoding: 'utf8',
-  });
-  const m = CODE.exec(out);
-  if (!m) throw new Error(`no code in the output of ordo console recover: ${out}`);
-  return m[0];
+  return readStack(process.env['E2E_STATE'] ?? fileURLToPath(new URL('../.stack', import.meta.url)));
 }
 
 /**
@@ -121,15 +109,6 @@ export async function shownCodes(page: Page): Promise<string[]> {
   return list.getByRole('listitem').allInnerTexts();
 }
 
-/** Say the codes are saved and go on to the console. */
-export async function savedAndContinue(page: Page): Promise<void> {
-  const go = page.getByRole('button', { name: 'Continue' });
-  await expect(go).toBeDisabled();
-  await page.getByLabel('I saved these codes').check();
-  await go.click();
-  await signedIn(page);
-}
-
 /**
  * The signed-in console is up. It opens on the screen the address names,
  * so this checks the bar, not a heading.
@@ -177,67 +156,73 @@ const GROUP_OF: Record<string, string> = {
   'Deployment people': 'Deployment',
 };
 
-export async function signOut(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Sign out' }).click();
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+const kit = developerKit<Browser>(() => {
+  const s = stack();
+  return {
+    ordo: s.ordo,
+    identity: s.identity,
+    identityOrigin: s.identity,
+    identityData: s.identityData,
+    identityBin: s.identityBin,
+    identityDb: s.identityDatabaseUrl,
+    logs: s.logs,
+  };
+}, person);
+
+/** A deployment admin in the console, signed in at the identity service. */
+export interface Admin extends Awaited<ReturnType<typeof person>> {
+  /** Their id at the identity service (`p_...`). */
+  readonly id: string;
+  /** The recovery codes the service showed them once. */
+  readonly codes: string[];
+  /** The bearer the page last sent the console, for a call beside the page. */
+  readonly bearer: () => string;
+  /** How many reauths the page has taken at the identity service. */
+  readonly touches: () => number;
+  /**
+   * Let the last reauth go stale, without the 5 minute wait: move it back
+   * in the service's store, then load the page again, so its next token
+   * carries the old touch.
+   */
+  readonly letTouchAge: () => Promise<void>;
 }
 
 /**
- * Register a new passkey at the deployment and have it named the owner,
- * as `ORDO_DEPLOYMENT_OWNERS` does at a real deployment, then link the
- * console by sign-in with it from the Connection page: the claim step
- * was removed with the claim code (2026-10-30). The ceremony runs in
- * `page`, whose origin the door lists; the two calls go to the door
- * directly. The console's own passkey shares the relying party, so the
- * link runs with only the deployment's passkey on the device.
+ * A new admin: invited with the service's host command, joined with a
+ * passkey, then on the console. Their touch is fresh.
  */
-export async function linkAsNamedOwner(page: Page, device: PasskeyDevice): Promise<void> {
-  const door = stack().door;
-  const begun = await page.request.post(`${door}/auth/register`, {
-    data: { method: 'passkey', display: 'Deployment owner' },
+export async function admin(browser: Browser, name: string): Promise<Admin> {
+  const who = await person(browser);
+  const { page } = who;
+  const s = stack();
+  let sent = '';
+  let touches = 0;
+  page.on('request', (r) => {
+    const auth = r.headers()['authorization'];
+    if (auth && r.url().startsWith(`${s.console}/`)) sent = auth;
+    if (r.method() === 'POST' && r.url() === `${s.identity}/touch/finish`) touches += 1;
   });
-  expect(begun.ok()).toBeTruthy();
-  const options = (await begun.json()) as Record<string, unknown>;
-  const credential = await page.evaluate(async (o) => {
-    const from = (s: string): ArrayBuffer => {
-      const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4);
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out.buffer;
-    };
-    const to = (b: ArrayBuffer): string =>
-      btoa(String.fromCharCode(...new Uint8Array(b)))
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_')
-        .replace(/=+$/, '');
-    const user = o['user'] as { id: string; name: string; display_name: string };
-    const cred = (await navigator.credentials.create({
-      publicKey: {
-        challenge: from(o['challenge'] as string),
-        rp: { id: o['rp_id'] as string, name: o['rp_name'] as string },
-        user: { id: from(user.id), name: user.name, displayName: user.display_name },
-        pubKeyCredParams: (o['algorithms'] as number[]).map((alg) => ({ type: 'public-key' as const, alg })),
-        authenticatorSelection: { residentKey: 'required', userVerification: 'preferred' },
-        attestation: 'none',
-      },
-    })) as PublicKeyCredential;
-    const r = cred.response as AuthenticatorAttestationResponse;
-    return {
-      id: to(cred.rawId),
-      kind: 'passkey_registration',
-      challenge: o['challenge'] as string,
-      client_data_json: to(r.clientDataJSON),
-      attestation_object: to(r.attestationObject),
-    };
-  }, options);
-  const { id, ...body } = credential;
-  const done = await page.request.post(`${door}/auth/complete`, {
-    data: { method: 'passkey', ...body },
+  let codes: string[] = [];
+  await join(page, kit.invite(name), name, async () => {
+    codes = await shownCodes(page);
   });
-  expect(done.ok()).toBeTruthy();
-  await device.only(id, async () => {
-    await page.getByRole('button', { name: 'Link with your passkey' }).click();
-    await expect(page.getByRole('status')).toContainText('Linked.');
-  });
+  await page.goto('/');
+  await signedIn(page);
+  await expect.poll(() => sent, 'the page calls the console with a token').not.toBe('');
+  const session = await page.request.get('/d/main/api/session', { headers: { authorization: sent } });
+  expect(session.status()).toBe(200);
+  const id = ((await session.json()) as { person?: string }).person ?? '';
+  expect(id).toMatch(/^p_/);
+  return {
+    ...who,
+    id,
+    codes,
+    bearer: () => sent,
+    touches: () => touches,
+    letTouchAge: async () => {
+      ageTouch(s.psql, s.identityDatabaseUrl, id);
+      await page.reload();
+      await signedIn(page);
+    },
+  };
 }

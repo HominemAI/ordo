@@ -29,7 +29,7 @@
 //! | `POST people/recovery-policy` | `std.space.setRecoveryPolicy` |
 //!
 //! The door takes a console session in a tenant only for the ops on
-//! `ordo_host::console_keys::TENANT_OPS_OPEN`, only within 300 seconds of
+//! `ordo_host::deployment_access::TENANT_OPS_OPEN`, only within 300 seconds of
 //! the deployment owner's relayed touch, and only where the owner holds a
 //! role that may call the op. So a read needs that touch too, and a tenant
 //! where the owner holds no role answers `access_denied`.

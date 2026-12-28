@@ -3,6 +3,12 @@
 #
 #     bash clients/ordo-console-web/e2e/stack.sh
 #
+# People sign in at the real `ordo-identity-service`, and the console calls
+# the door with their token. E2E_SIGN_IN=own leaves the service out: the
+# console then keeps its own sign-in and the console key, for the tests in
+# tests/own-sign-in only (playwright.config.ts gives that run its own ports
+# and folder).
+#
 # Boots, in order, and stays in the foreground until it is stopped:
 #
 #   1. Postgres. A throwaway cluster of its own (scripts/conformance-pg.sh),
@@ -14,12 +20,12 @@
 #      behave (ORDO_FAKE_MODE, ORDO_FAKE_CHECK;
 #      crates/ordo-supervisor/src/bin/fake_child.rs). Its identity service
 #      and console children are the same stand-in, idle on spare ports.
-#      Then the real `ordo-console`, beside it rather than under it, so it
-#      keeps its own sign-in for these tests: it serves that page on its own
-#      origin, with its data folder in the stack's folder (the setup code
-#      lands there), and manages the deployment through the supervisor's
-#      socket, as in the one image. The identity stack is stack-identity.sh.
-#   4. The deployment's door, for the link screens: `ordo-host`'s own
+#      Then the real `ordo-console`, beside it rather than under it: it
+#      serves that page on its own origin, with its data folder in the
+#      stack's folder, and manages the deployment through the supervisor's
+#      socket, as in the one image.
+#   4. The identity service (identity-service.sh), then the deployment's
+#      door, which verifies the service's tokens: `ordo-host`'s own
 #      sign-in routes and console key ops over memory stores
 #      (crates/ordo-console/examples/e2e_door.rs), and the deploy ops over
 #      a fresh database of their own (<db>_app). The console reaches it
@@ -31,9 +37,10 @@
 # Playwright starts this script itself (playwright.config.ts, `webServer`)
 # and stops it at the end. It writes what tests need to $E2E_STATE/stack.json.
 #
-# Needs: `cargo build -p ordo-console -p ordo-cli -p ordo-supervisor` and
+# Needs: `cargo build -p ordo-console -p ordo-cli -p ordo-identity-service
+# -p ordo-supervisor` and
 # `cargo build -p ordo-console --example e2e_door` done (or ORDO_CONSOLE_BIN,
-# E2E_SUPERVISOR_BIN, E2E_HOST_BIN, E2E_DOOR_BIN and ORDO naming the
+# E2E_SUPERVISOR_BIN, E2E_HOST_BIN, E2E_DOOR_BIN, E2E_IDENTITY_BIN and ORDO naming the
 # binaries), `npm ci` in clients/ordo-console-web, and
 # PostgreSQL 15 or later binaries (ORDO_PGBIN) when no ORDO_PG_HOST is given.
 # Every value below is a test value.
@@ -47,16 +54,21 @@ console_bin=${ORDO_CONSOLE_BIN:-"$repo/target/debug/ordo-console"}
 supervisor_bin=${E2E_SUPERVISOR_BIN:-"$repo/target/debug/ordo-supervisor"}
 host_bin=${E2E_HOST_BIN:-"$repo/target/debug/ordo-supervisor-fake-child"}
 door_bin=${E2E_DOOR_BIN:-"$repo/target/debug/examples/e2e_door"}
+id_bin=${E2E_IDENTITY_BIN:-"$repo/target/debug/ordo-identity-service"}
 ordo=${ORDO:-"$repo/target/debug/ordo"}
 state=${E2E_STATE:-"$here/.stack"}
 port=${E2E_CONSOLE_PORT:-4680}
 host_port=${E2E_HOST_PORT:-4681}
 door_port=${E2E_DOOR_PORT:-4682}
+id_port=${E2E_IDENTITY_PORT:-4686}
+sign_in=${E2E_SIGN_IN:-identity}
+case "$sign_in" in identity | own) ;; *) echo "stack: E2E_SIGN_IN is $sign_in; it takes identity or own" >&2; exit 1 ;; esac
 # `localhost`, not 127.0.0.1: the passkey relying party is `localhost`.
 origin="http://localhost:$port"
+id_origin="http://localhost:$id_port"
 
-for bin in "$console_bin" "$ordo" "$supervisor_bin" "$host_bin" "$door_bin"; do
-  [ -x "$bin" ] || { echo "stack: missing $bin: run cargo build -p ordo-console -p ordo-cli -p ordo-supervisor and cargo build -p ordo-console --example e2e_door" >&2; exit 1; }
+for bin in "$console_bin" "$ordo" "$supervisor_bin" "$host_bin" "$door_bin" "$id_bin"; do
+  [ -x "$bin" ] || { echo "stack: missing $bin: run cargo build -p ordo-console -p ordo-cli -p ordo-identity-service -p ordo-supervisor and cargo build -p ordo-console --example e2e_door" >&2; exit 1; }
 done
 [ -d "$web/node_modules" ] || { echo "stack: run npm ci in $web first" >&2; exit 1; }
 
@@ -72,6 +84,10 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$host_port") 2>/dev/null; then
 fi
 if (exec 3<>"/dev/tcp/127.0.0.1/$door_port") 2>/dev/null; then
   echo "stack: port $door_port is in use; stop what holds it or set E2E_DOOR_PORT" >&2
+  exit 1
+fi
+if [ "$sign_in" = identity ] && (exec 3<>"/dev/tcp/127.0.0.1/$id_port") 2>/dev/null; then
+  echo "stack: port $id_port is in use; stop what holds it or set E2E_IDENTITY_PORT" >&2
   exit 1
 fi
 
@@ -108,7 +124,7 @@ else
   pg_port=${E2E_PG_PORT:-55454}
   pg_user=ordo
   # A Unix socket path is limited to about 100 bytes, so it is not under $state.
-  socket=/tmp/ordo-console-e2e-pg
+  socket="/tmp/ordo-console-e2e-pg-$pg_port"
   pgdata="${TMPDIR:-/tmp}/ordo-console-e2e-pgdata-$pg_port"
   ORDO_PGDATA="$pgdata" ORDO_PG_HOST="$socket" ORDO_PG_PORT="$pg_port" \
     bash "$repo/scripts/conformance-pg.sh" destroy >/dev/null 2>&1 || true
@@ -125,16 +141,32 @@ app_db="${db}_app"
 "$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "drop database if exists \"$app_db\" with (force)"
 "$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "create database \"$app_db\""
 url="host=$pg_host port=$pg_port user=$pg_user dbname=$db"
-[ -n "${ORDO_PG_PASSWORD:-}" ] && url="$url password=$ORDO_PG_PASSWORD"
+id_db="${db}_identity"
+id_url="host=$pg_host port=$pg_port user=$pg_user dbname=$id_db"
+if [ -n "${ORDO_PG_PASSWORD:-}" ]; then
+  url="$url password=$ORDO_PG_PASSWORD"
+  id_url="$id_url password=$ORDO_PG_PASSWORD"
+fi
 
 # ── 2. The page ────────────────────────────────────────────────────────────
 (cd "$web" && node_modules/.bin/vite build --outDir "$state/page" --emptyOutDir) >"$state/page-build.log" 2>&1 ||
   { cat "$state/page-build.log" >&2; echo "stack: the page did not build" >&2; exit 1; }
 
-# ── 4. The deployment's door (started first: the console reaches it) ───────
+# ── 4. The identity service and the door (first: the console reaches both) ─
+door_env=()
+if [ "$sign_in" = identity ]; then
+  "$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "drop database if exists \"$id_db\" with (force)"
+  "$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "create database \"$id_db\""
+  # shellcheck source=identity-service.sh
+  . "$here/identity-service.sh"
+  start_identity "$id_bin" "$id_url" "$id_port" "$origin" "$state"
+  pids="$pids $identity_pid"
+  door_env=(ORDO_IDENTITY_URL="http://127.0.0.1:$id_port" ORDO_IDENTITY_ORIGIN="$id_origin" ORDO_IDENTITY_DEPLOYMENT=main)
+fi
 # Its std.deployment.settings reads the stand-in host's environment file,
 # and holds guest sign-in stored `off`, which wins over the variable.
-E2E_DOOR_ADDR="127.0.0.1:$door_port" E2E_DOOR_ORIGIN="$origin" \
+env ${door_env[@]+"${door_env[@]}"} \
+  E2E_DOOR_ADDR="127.0.0.1:$door_port" E2E_DOOR_ORIGIN="$origin" \
   E2E_DOOR_CHILD_ENV="$state/child.env" E2E_DOOR_STORED="auth_guest=off" \
   E2E_DOOR_APP_TENANTS="spc_mine,spc_theirs,spc_held" \
   ORDO_PG_HOST="$pg_host" ORDO_PG_PORT="$pg_port" ORDO_PG_USER="$pg_user" ORDO_PG_DB="$app_db" \
@@ -187,6 +219,10 @@ export ORDO_CONSOLE_SUPERVISOR_SOCKET="$state/run/supervisor.sock"
 export ORDO_CONSOLE_DOOR_URL="http://127.0.0.1:$door_port"
 # The door's own space (examples/e2e_door.rs).
 export ORDO_CONSOLE_DOOR_SPACE=home
+if [ "$sign_in" = identity ]; then
+  export ORDO_IDENTITY_URL="http://127.0.0.1:$id_port"
+  export ORDO_IDENTITY_ORIGIN="$id_origin"
+fi
 "$console_bin" >"$state/console.log" 2>&1 &
 last=$!
 pids="$pids $last"
@@ -199,6 +235,11 @@ cat >"$state/stack.json" <<JSON
   "ordo": "$ordo",
   "host": "http://127.0.0.1:$host_port",
   "door": "http://127.0.0.1:$door_port",
+  "identity": "$id_origin",
+  "identityData": "$state/id-data",
+  "identityBin": "$id_bin",
+  "identityDatabaseUrl": "$id_url",
+  "psql": "$psql_bin",
   "starts": "$state/starts",
   "logs": "$state"
 }

@@ -13,8 +13,12 @@
 //! Needs the conformance cluster for the console's own database
 //! (`scripts/conformance-pg.sh start`).
 
+mod support {
+    pub mod identity;
+}
+
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -24,273 +28,47 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
-use ordo_api::{AccessChecker, AccessDecision};
-use ordo_console::config::{
-    DATABASE_URL_ENV, DATA_DIR_ENV, DOOR_SPACE_ENV, DOOR_URL_ENV, MODE_ENV, ORIGIN_ENV,
-    PAGE_DIR_ENV,
-};
 use ordo_console::identity::{ISSUER_ENV, URL_ENV};
 use ordo_console::{BootOptions, Clock, Console, ConsoleConfig};
-use ordo_exec::PoolConfig;
-use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
-use ordo_identity::deployment_token::{self, DeploymentClaims, Kind, ROLE_ADMIN};
+use ordo_identity::deployment_token::{self, Kind};
 use ordo_identity::software_authenticator::DEFAULT_ORIGIN;
-use ordo_identity::{AccessEngine, Argon2idHasher, SpaceId, TokenKey};
+use ordo_identity::{AccessEngine, Argon2idHasher};
 use serde_json::{json, Value};
+use support::identity::{
+    claims, console, header, key, place, serve, sign, vars, Gate, Issuer, ISS, START,
+};
 use tower::ServiceExt;
 
-const START: u64 = 1_800_000_000;
-const ISS: &str = "https://console.example.com:8082";
 const HOME: &str = "system";
 const TENANT: &str = "t1";
 const PAUSE: &str = "std.deployment.pauseTenant";
-const SECRET: &[u8] = b"console-identity-test-secret";
-
-// ════════════════════════════ the identity service ═══════════════════════
-
-#[derive(Clone)]
-struct Issuer {
-    published: Arc<Mutex<Value>>,
-    hits: Arc<AtomicUsize>,
-    url: String,
-    /// Every management call it took: method, path, bearer, body.
-    calls: Calls,
-    /// Answer `presence_required` to the next write, as the service does
-    /// to a person whose touch is stale there.
-    stale: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// The management calls the fake service took: method, path, bearer, body.
-type Calls = Arc<Mutex<Vec<(String, String, String, Value)>>>;
-
-/// What the fake service answers a management call.
-fn service_answer(method: &str, path: &str, stale: bool) -> (StatusCode, Value) {
-    if method == "POST" && stale {
-        return (
-            StatusCode::FORBIDDEN,
-            json!({"error": "presence_required", "message": "touch your passkey"}),
-        );
-    }
-    match (method, path) {
-        ("GET", "/people") => (
-            StatusCode::OK,
-            json!({"people": [{"id": "p_ada", "displayName": "Ada", "role": "admin",
-                "createdAt": START, "endedAt": null}]}),
-        ),
-        ("GET", "/invites") => (StatusCode::OK, json!({"invites": []})),
-        ("GET", "/machine-keys") => (StatusCode::OK, json!({"machineKeys": []})),
-        ("GET", p) if p.starts_with("/audit") => (
-            StatusCode::OK,
-            json!({"entries": [{"seq": 2, "action": "invite.issued"}],
-                "verified": {"ok": true, "rows": 2, "checkpoints": 0}}),
-        ),
-        ("POST", "/invites") => (
-            StatusCode::OK,
-            json!({"id": "i_1", "link": "https://id.example.com/join#s3cret", "expiresAt": START + 60}),
-        ),
-        ("POST", "/people/p_last/end") => (
-            StatusCode::CONFLICT,
-            json!({"error": "last_admin", "message": "that is the last admin"}),
-        ),
-        ("POST", p) if p.starts_with("/people/") => (StatusCode::OK, json!({"ended": "p_eli"})),
-        ("POST", "/machine-keys") => (
-            StatusCode::OK,
-            json!({"id": "m_1", "secret": "ordo-mk-v1:m_1:abc"}),
-        ),
-        ("POST", "/machine-keys/m_1/end") => {
-            (StatusCode::OK, json!({"ended": "m_1", "sessions": 0}))
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            json!({"error": "not_found", "message": path}),
-        ),
-    }
-}
-
-impl Issuer {
-    async fn start(keys: &[&SigningKey]) -> Issuer {
-        let published = Arc::new(Mutex::new(Value::Null));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (p, h) = (published.clone(), hits.clone());
-        let calls: Calls = Arc::default();
-        let stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (log, st) = (calls.clone(), stale.clone());
-        let app = Router::new()
-            .route(
-                "/.well-known/jwks.json",
-                get(move || {
-                    let (p, h) = (p.clone(), h.clone());
-                    async move {
-                        h.fetch_add(1, Ordering::SeqCst);
-                        (StatusCode::OK, p.lock().unwrap().to_string())
-                    }
-                }),
-            )
-            .fallback(move |req: Request<Body>| {
-                let (log, st) = (log.clone(), st.clone());
-                async move {
-                    let method = req.method().to_string();
-                    let path = req
-                        .uri()
-                        .path_and_query()
-                        .map(|p| p.to_string())
-                        .unwrap_or_default();
-                    let bearer = req
-                        .headers()
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
-                        .await
-                        .unwrap();
-                    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                    log.lock()
-                        .unwrap()
-                        .push((method.clone(), path.clone(), bearer, body));
-                    let (s, v) = service_answer(&method, &path, st.swap(false, Ordering::SeqCst));
-                    (s, Json(v))
-                }
-            });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let i = Issuer {
-            published,
-            hits,
-            url,
-            calls,
-            stale,
-        };
-        i.publish(keys);
-        i
-    }
-
-    fn publish(&self, keys: &[&SigningKey]) {
-        let keys: Vec<Value> = keys
-            .iter()
-            .map(|k| deployment_token::public_jwk(&kid(k), &k.verifying_key()))
-            .collect();
-        *self.published.lock().unwrap() = json!({ "keys": keys });
-    }
-
-    fn hits(&self) -> usize {
-        self.hits.load(Ordering::SeqCst)
-    }
-}
-
-fn kid(k: &SigningKey) -> String {
-    deployment_token::key_id(&k.verifying_key())
-}
-
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
-}
-
-fn claims(kind: Kind, touched_at: Option<u64>) -> DeploymentClaims {
-    let sub = match kind {
-        Kind::Person => "p_ada",
-        Kind::Machine => "m_ci",
-        Kind::Breakglass => "breakglass:root",
-    };
-    DeploymentClaims {
-        iss: ISS.into(),
-        aud: deployment_token::audience("main"),
-        sub: sub.into(),
-        kind,
-        role: ROLE_ADMIN.into(),
-        client: "console".into(),
-        sid: "s_1".into(),
-        touched_at,
-        grants: if kind == Kind::Machine {
-            vec![ordo_identity::deployment_token::GRANT_DEPLOYMENT.into()]
-        } else {
-            Vec::new()
-        },
-        iat: START,
-        exp: START + 600,
-        jti: "j_1".into(),
-    }
-}
-
-fn sign(c: &DeploymentClaims, k: &SigningKey) -> String {
-    deployment_token::sign(c, &kid(k), k)
-}
 
 // ════════════════════════════ the deployment ═════════════════════════════
 
 /// The door: the real check, then an answer naming who called.
 struct Door {
-    access: ordo_host::IdentityAccess,
-    keys: Arc<IdentityKeys>,
+    gate: Gate,
     /// Every bearer an op call carried, in order.
     bearers: Mutex<Vec<String>>,
 }
 
-fn door_error(status: StatusCode, code: &str) -> Response {
-    (
-        status,
-        Json(json!({"error": {"code": code, "message": code}})),
-    )
-        .into_response()
-}
-
 async fn op(State(d): State<Arc<Door>>, Path(name): Path<String>, headers: HeaderMap) -> Response {
-    let header = |k: &str| {
-        headers
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string()
-    };
-    let bearer = header("authorization")
-        .strip_prefix("Bearer ")
-        .unwrap_or_default()
-        .to_string();
-    d.bearers.lock().unwrap().push(bearer.clone());
-    let space = header("x-ordo-space");
-    d.keys.prepare(&bearer).await;
-    match d.access.check(&bearer, &space, &name) {
-        AccessDecision::Allow { principal, .. } => {
-            Json(json!({"rows": [{"op": name, "space": space, "principal": principal}]}))
-                .into_response()
+    let bearer = support::identity::bearer(&headers);
+    d.bearers.lock().unwrap().push(bearer);
+    let space = header(&headers, "x-ordo-space");
+    let mut engine = AccessEngine::new();
+    engine.require_step_up(PAUSE);
+    match d.gate.admit(engine, HOME, &headers, &space, &name).await {
+        Ok(who) => {
+            Json(json!({"rows": [{"op": name, "space": space, "principal": who}]})).into_response()
         }
-        AccessDecision::Deny if d.access.presence_required(&bearer, &space, &name) => {
-            door_error(StatusCode::FORBIDDEN, "presence_required")
-        }
-        AccessDecision::Deny => door_error(StatusCode::FORBIDDEN, "access_denied"),
+        Err(refused) => refused,
     }
 }
 
-async fn serve_door(issuer: &Issuer, clock: Arc<AtomicU64>) -> (Arc<Door>, String) {
-    let mut engine = AccessEngine::new();
-    engine.require_step_up(PAUSE);
-    let _ = SpaceId(HOME.into());
-    let read = clock.clone();
-    let keys = Arc::new(IdentityKeys::new(
-        IdentitySettings {
-            url: ordo_host::identity_keys::service_url(&issuer.url, false).unwrap(),
-            issuer: ISS.into(),
-            audience: deployment_token::audience("main"),
-        },
-        IdentityKeyStore::memory(),
-        Arc::new(move || read.load(Ordering::SeqCst)),
-    ));
-    keys.boot().await.expect("door keys");
-    let read = clock.clone();
-    let access = ordo_host::IdentityAccess::new(
-        engine,
-        TokenKey::from_secret(SECRET),
-        Box::new(move || read.load(Ordering::SeqCst)),
-        Arc::new(ordo_host::metrics::Metrics::new()),
-    )
-    .with_console_home(HOME)
-    .with_identity_keys(keys.clone());
+async fn serve_door(issuer: &Issuer) -> (Arc<Door>, String) {
     let door = Arc::new(Door {
-        access,
-        keys,
+        gate: Gate::new(issuer).await,
         bearers: Mutex::new(Vec::new()),
     });
     let app = Router::new()
@@ -304,27 +82,11 @@ async fn serve_door(issuer: &Issuer, clock: Arc<AtomicU64>) -> (Arc<Door>, Strin
             get(|| async { Json(json!({"status": "live"})) }),
         )
         .with_state(door.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let url = serve(app).await;
     (door, url)
 }
 
 // ═════════════════════════════ the console ═══════════════════════════════
-
-fn url_for(db: &str) -> String {
-    let c = PoolConfig::from_env();
-    let mut url = format!(
-        "host={} port={} user={} dbname={db}",
-        c.host, c.port, c.user
-    );
-    if let Some(p) = &c.password {
-        url.push_str(&format!(" password={p}"));
-    }
-    url
-}
 
 struct H {
     console: Console,
@@ -345,52 +107,19 @@ struct Answer {
 }
 
 async fn boot(name: &str) -> H {
-    let db = format!("ordo_console_t_id_{name}");
-    let c = PoolConfig::from_env();
-    ordo_exec::drop_database(&c, &db).await.expect("drop");
-    ordo_exec::create_database(&c, &db).await.expect("create");
-    let dir = std::env::temp_dir().join(format!(
-        "ordo-console-identity-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let (db, dir) = place("t_id", name).await;
     let k = key(1);
     let issuer = Issuer::start(&[&k]).await;
-    let door_clock = Arc::new(AtomicU64::new(START));
-    let (door, door_url) = serve_door(&issuer, door_clock.clone()).await;
-    let vars = HashMap::from([
-        (DATABASE_URL_ENV.to_string(), url_for(&db)),
-        (ORIGIN_ENV.to_string(), DEFAULT_ORIGIN.to_string()),
-        ("ORDO_CONSOLE_RP_ID".to_string(), "example.com".to_string()),
-        (DATA_DIR_ENV.to_string(), dir.display().to_string()),
-        (
-            PAGE_DIR_ENV.to_string(),
-            dir.join("page").display().to_string(),
-        ),
-        (MODE_ENV.to_string(), "door-only".to_string()),
-        (DOOR_URL_ENV.to_string(), door_url),
-        (DOOR_SPACE_ENV.to_string(), HOME.to_string()),
-        (URL_ENV.to_string(), issuer.url.clone()),
-        (ISSUER_ENV.to_string(), ISS.to_string()),
-    ]);
-    let cfg = ConsoleConfig::from_vars(&|k| vars.get(k).cloned()).expect("config");
-    let clock = Clock::manual(START);
-    let console = Console::boot(
-        cfg,
-        BootOptions {
-            clock: clock.clone(),
-            hasher: Arc::new(Argon2idHasher::weak_for_tests()),
-        },
-    )
-    .await
-    .expect("boot");
+    let (door, door_url) = serve_door(&issuer).await;
+    let vars = vars(&db, &dir, &door_url, HOME, &issuer);
+    let console = console(&vars).await;
     H {
         router: console.router(),
+        clock: console.clock().clone(),
+        door_clock: door.gate.clock.clone(),
         console,
         door,
         issuer,
-        clock,
-        door_clock,
         key: k,
         vars,
     }

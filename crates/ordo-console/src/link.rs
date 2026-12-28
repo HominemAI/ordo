@@ -862,7 +862,7 @@ impl DoorAs<'_> {
     }
 
     /// A write in a tenant's own space: the tenant ops the door opens to
-    /// the deployment's people (`console_keys::TENANT_OPS_OPEN`), each with
+    /// the deployment's people (`deployment_access::TENANT_OPS_OPEN`), each with
     /// a fresh touch (owner, 2026-10-29).
     pub async fn op_present_in(
         &self,

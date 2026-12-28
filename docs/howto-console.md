@@ -268,6 +268,10 @@ says so; delete the line), and each
 owner signs in at `http(s)://<console origin>/identity` with the passkey
 they already have.
 
+If your identity service runs outside this image (`ORDO_IDENTITY_URL`), the
+supervisor forgets the console's old key at the first boot in the same way.
+There is nothing to run by hand.
+
 Keep `ORDO_CONSOLE_ORIGIN` (and `ORDO_CONSOLE_RP_ID`, if you set it) exactly
 as before. If the identity service gets its own origin, its host must be the
 RP ID or under it.

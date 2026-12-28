@@ -463,7 +463,7 @@ const NOT_SERVED_HERE: &[&str] = &[
 /// token on `name`, probed in the home space or in a tenant.
 ///
 /// The tenant ops come from the product's one list,
-/// `console_keys::TENANT_OPS_OPEN`, so narrowing it changes this table
+/// `deployment_access::TENANT_OPS_OPEN`, so narrowing it changes this table
 /// with it. A platform op is one the build's `platform_ops::specs()` lists.
 fn deployment_op(name: &str, kind: ordo_api::OpKind, who: Kind, home: bool) -> Expect {
     // A platform surface outside the catalog (`platform.security.events`)
@@ -505,7 +505,7 @@ fn deployment_op(name: &str, kind: ordo_api::OpKind, who: Kind, home: bool) -> E
             Expect::Pass
         };
     }
-    if !person || !ordo_host::console_keys::TENANT_OPS_OPEN.contains(&name) {
+    if !person || !ordo_host::deployment_access::TENANT_OPS_OPEN.contains(&name) {
         return Expect::Denied;
     }
     if fresh {

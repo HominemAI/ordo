@@ -3,9 +3,11 @@ name: Console end-to-end
 # The Ordo console end to end, wired as the notes e2e is (e2e.yml): a
 # throwaway stack, browser flows with a virtual passkey. The stack is
 # clients/ordo-console-web/e2e/stack.sh: the console's own Postgres
-# database (CI's service container), the page built by Vite, and the real
-# `ordo-console` serving it. A second stack (stack-identity.sh) runs the
-# console on the real identity service. How to run it: docs/howto-e2e.md,
+# database (CI's service container), the page built by Vite, the real
+# identity service people sign in at, and the real `ordo-console`. A second
+# stack (stack-identity.sh) has a short touch window; a third (stack.sh,
+# E2E_SIGN_IN=own) keeps the console's own sign-in and key, for the
+# `own-sign-in` projects alone. How to run it: docs/howto-e2e.md,
 # "The console".
 #
 # Owner ruling 2026-12-02, which overrides the first point below: this
@@ -169,8 +171,7 @@ jobs:
         if: env.REACHED == 'true'
         run: bash scripts/ci-pg-fast-commits.sh
 
-      # ordo-identity-service: the second stack (stack-identity.sh), the
-      # console on the identity service.
+      # ordo-identity-service: where the people of the stacks sign in.
       - name: Build ordo-console, ordo and ordo-identity-service
         if: env.REACHED == 'true'
         run: cargo build -p ordo-console -p ordo-cli -p ordo-identity-service -p ordo-supervisor && cargo build -p ordo-console --example e2e_door
@@ -196,7 +197,7 @@ jobs:
         working-directory: clients/ordo-console-web/e2e
         run: npx playwright install --with-deps chromium firefox
 
-      # Playwright starts the stack (stack.sh) and stops it at the end.
+      # Playwright starts the stacks and stops them at the end.
       - name: Run the use cases
         if: env.REACHED == 'true'
         working-directory: clients/ordo-console-web/e2e
@@ -249,3 +250,4 @@ jobs:
             clients/ordo-console-web/e2e/test-results/
             clients/ordo-console-web/e2e/.stack/*.log
             clients/ordo-console-web/e2e/.stack-identity/*.log
+            clients/ordo-console-web/e2e/.stack-own/*.log

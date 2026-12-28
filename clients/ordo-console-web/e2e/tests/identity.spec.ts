@@ -14,8 +14,9 @@
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { expect, test, type Page } from '@playwright/test';
-import { fits, person, open } from './support';
+import { expect, test } from '@playwright/test';
+import { join } from '../../../../examples/e2e-shared/developer.js';
+import { fits, open, person, signedIn } from './support';
 
 interface IdentityStack {
   console: string;
@@ -26,23 +27,6 @@ interface IdentityStack {
 function stack(): IdentityStack {
   const dir = process.env['E2E_ID_STATE'] ?? fileURLToPath(new URL('../.stack-identity', import.meta.url));
   return JSON.parse(readFileSync(`${dir}/stack.json`, 'utf8')) as IdentityStack;
-}
-
-/** Sign up at the identity service by an invite link, as `name`. */
-async function join(page: Page, link: string, name: string): Promise<void> {
-  await page.goto(link);
-  await expect(page.getByRole('heading', { name: 'Join this deployment' })).toBeVisible();
-  await page.getByLabel('Your name').fill(name);
-  await page.getByRole('button', { name: 'Create a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Save your recovery codes' })).toBeVisible();
-  await page.getByLabel('I saved these codes somewhere safe').check();
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await expect(page.getByText(`Signed in as ${name}`)).toBeVisible();
-}
-
-async function signedIn(page: Page): Promise<void> {
-  await expect(page.getByRole('navigation', { name: 'Console' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
 }
 
 test('sign in at the identity service, touch for a tenant op, invite and end an admin', async ({ browser }) => {

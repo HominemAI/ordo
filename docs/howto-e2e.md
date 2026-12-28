@@ -428,18 +428,19 @@ The stack (`stack.sh`) is smaller than the notes one:
    and console children are the same stand-in, idle on spare ports. The
    grace period is 1 second and the ready timeout 5, so a failed change
    rolls back in seconds. Each start adds a line to `.stack/starts`.
-4. **The real `ordo-console`** on `http://localhost:4680`, beside the
-   supervisor rather than under it, so it keeps its own sign-in for these
-   tests. It serves the page and reaches the supervisor's socket
-   (`ORDO_CONSOLE_SUPERVISOR_SOCKET`). Its data folder is in the stack's
-   folder, so a test reads the first-run setup code from the file
-   `setup-code`.
+4. **The real `ordo-identity-service`** on `http://localhost:4686`, with
+   its own database and the console listed as a client. People sign in
+   here. A test invites its own admin with the service's host command.
 5. **The deployment's door** on `127.0.0.1:4682`: `ordo-host`'s own
-   sign-in routes and console key ops over memory stores
-   (`crates/ordo-console/examples/e2e_door.rs`, built by
-   `cargo build -p ordo-console --example e2e_door`). The console reaches
-   it through `ORDO_CONSOLE_DOOR_URL`. The console links to it by
-   sign-in; there is no claim code (removed 2026-10-30).
+   sign-in routes and deploy ops, and stand-ins over memory for the tenant
+   ops (`crates/ordo-console/examples/e2e_door.rs`, built by
+   `cargo build -p ordo-console --example e2e_door`). It verifies the
+   service's tokens.
+6. **The real `ordo-console`** on `http://localhost:4680`, beside the
+   supervisor rather than under it. It serves the page, reaches the
+   supervisor's socket (`ORDO_CONSOLE_SUPERVISOR_SOCKET`) and calls the
+   door (`ORDO_CONSOLE_DOOR_URL`) with the person's token. No console key
+   is made and nothing is linked.
 
 The stack clears every `ORDO_*` variable before the supervisor starts,
 because the deployment's revision 1 is built from them.
@@ -448,20 +449,28 @@ Build first: `cargo build -p ordo-console -p ordo-cli
 -p ordo-identity-service -p ordo-supervisor`, and `cargo build -p
 ordo-console --example e2e_door`.
 
-Four Playwright projects, all Chromium, because every screen needs a
-passkey and the virtual passkey device is Chromium only:
+The Playwright projects, in Chromium:
 
 | Project | What it tests |
 |---|---|
-| `browser` | In order: first run with the setup code and the 10 recovery codes; sign out and in; invite a second owner, who joins, then remove them; a lost passkey, a recovery code, a forced new passkey and new codes, the old codes refused |
+| `signin` | In order: signed out, the console sends the browser to the identity service; a new admin lands on Health and stays signed in over a reload; sign out and in; a recovery code, a forced new passkey and new codes, the old codes refused |
 | `runtime` | In order: Health and Runtime on revision 1; a good change; one the settings check refuses, with nothing running touched; one that crashes and rolls back; a roll back from the list; a managed secret whose value no page or API answer shows; a killed process started again while `/health/ready` keeps answering 200 |
-| `phone` | A Pixel 7: sign-in, a code from `ordo console recover`, the codes, Health, Runtime and Owners, none scrolling sideways |
-| `door` | The link to the deployment by sign-in, a write that asks for the owner's reauth at the deployment (in a dialog), deploy and roll back the app, unlink |
-| `identity` | The console on the identity service, against its own stack (`stack-identity.sh`: the real `ordo-identity-service`, the console with `ORDO_IDENTITY_URL` set in door-only mode, and the e2e door verifying the service's tokens with an 8 second touch window, `E2E_DOOR_TOUCH_SECS`). Sign up by the first invite, sign in to the console at the service and come back; pause a tenant, which asks for a reauth the page takes at the service; invite a second admin, who joins; end their access, after which their console sends them back to sign in |
+| `phone` | A Pixel 7: sign-in, Health, Runtime and Deployment people, none scrolling sideways |
+| `deploys` | The door's health, then preview, apply, a second version and a roll back of the app |
+| `tenants`, `settings`, `usage`, `people`, `shares`, `grantees`, `windows`, `versions` | One screen each, against the door |
+| `identity` | A stack of its own (`stack-identity.sh`), whose door has an 8 second touch window (`E2E_DOOR_TOUCH_SECS`). Sign up by the first invite, pause a tenant with a reauth, invite a second admin, end their access |
+| `own-sign-in`, `own-sign-in-phone` | A console with no identity service (`stack.sh` with `E2E_SIGN_IN=own`): the setup code, its own passkeys and recovery codes, Owners, and the console key linked, rotated and unlinked. They live in `tests/own-sign-in` and go when the console key is removed |
 
-Every step also fails on a CSP refusal or a page error. The console holds
-one deployment and at most two owners, so the tests run in order in one
-worker: `runtime` after `browser`, `phone` after it, and `door` last.
+A test that needs a reauth calls `letTouchAge()`, which moves the person's
+last touch back in the identity service's store. It then counts the
+reauths the page takes there.
+
+Firefox runs `signin`, `identity` and the first-run flow of `own-sign-in`:
+`E2E_BROWSER=firefox npx playwright test`.
+
+Every step also fails on a CSP refusal or a page error. The projects of
+the main stack share one deployment, so they run in order in one worker.
+`windows` and `versions` use the 2 versions `deploys` stores.
 
 Run it:
 
@@ -470,10 +479,11 @@ bash clients/ordo-console-web/e2e/run.sh
 E2E_SKIP_BUILD=1 bash clients/ordo-console-web/e2e/run.sh --project=phone
 ```
 
-Ports in use elsewhere: set `E2E_CONSOLE_PORT`, `E2E_HOST_PORT` and
-`E2E_DOOR_PORT`; for the identity stack, `E2E_ID_CONSOLE_PORT`,
-`E2E_ID_DOOR_PORT` and `E2E_ID_PORT` (4683, 4684, 4685). Playwright starts
-both stacks whichever project runs.
+Ports in use elsewhere: set `E2E_CONSOLE_PORT`, `E2E_HOST_PORT`,
+`E2E_DOOR_PORT` and `E2E_IDENTITY_PORT`; for the identity stack,
+`E2E_ID_CONSOLE_PORT`, `E2E_ID_DOOR_PORT` and `E2E_ID_PORT` (4683, 4684,
+4685); for the own sign-in stack, `E2E_OWN_CONSOLE_PORT` (4720, and the 2
+after it). Playwright starts the 3 stacks whichever project runs.
 
 It needs Rust, Node 20 or later and PostgreSQL binaries, as above. The
 artifact `console-e2e-report` holds the report, traces and
@@ -615,13 +625,15 @@ tenant, because routines do not run in `system`. The after-a-prune case sets
 ### Marketing lifecycle profile
 
 The marketing suite also runs the real console against its real host, with a
-real supervisor owning a third host. Build `ordo-host`, `ordo-cli`,
-`ordo-console` and `ordo-supervisor`, and run `npm ci` in
+real supervisor owning the identity service and a third host. People sign in at
+the service. Build `ordo-host`, `ordo-cli`, `ordo-console`, `ordo-supervisor`
+and `ordo-identity-service`, and run `npm ci` in
 `clients/ordo-console-web` before starting this profile. This is distinct from
 the console suite's stand-in door fixtures described above.
 
-The default ports are 5392 (console), 5393 (supervised host) and 5394
-(supervisor health). `console-stack.sh` reads the private host configuration
+The default ports are 5392 (console), 5393 (supervised host), 5394
+(supervisor health), 5395 (identity service) and 5396 (a console with its own
+sign-in, for `own-sign-in.spec.ts`, which goes with the console key). `console-stack.sh` reads the private host configuration
 written by `stack.sh`; neither configuration file is an uploaded artifact.
 Only the supervised fixture host is restarted by the Runtime journey.
 Coverage launchers exec the real child binaries and retain their process IDs

@@ -294,6 +294,10 @@ impl Supervisor {
         );
 
         let identity_on = split.identity_enabled;
+        // The console signs people in at an identity service whenever it is
+        // told of one: the one started here, or one run elsewhere
+        // (`ORDO_IDENTITY_URL`). It refuses to boot with a console key then.
+        let console_signs_in_there = split.console.settings.contains_key(children::IDENTITY_URL);
         let mut children = BTreeMap::new();
         let mut loops = Vec::new();
         for name in ChildName::ALL {
@@ -357,9 +361,9 @@ impl Supervisor {
                 timings: timings.clone(),
                 source: sources.remove(&name).expect("one source per child"),
                 // The old console key is forgotten only when the console
-                // signs people in at the identity service; without it, the
+                // signs people in at an identity service; without one, the
                 // console keeps its own sign-in and needs its key.
-                forget_pending: Mutex::new(name == ChildName::Console && identity_on),
+                forget_pending: Mutex::new(name == ChildName::Console && console_signs_in_there),
                 state: Mutex::new(Status {
                     child: name.as_str().to_string(),
                     state: if off {

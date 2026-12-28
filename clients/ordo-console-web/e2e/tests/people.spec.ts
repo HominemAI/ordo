@@ -4,28 +4,18 @@
  * role changed, a person added to a group and removed, who can call an
  * op; and (step 8b) suspend and reinstate, groups made, emptied and
  * deleted, invitations listed and revoked, an op's access, who may join, a
- * member's recovery and the recovery settings, each through the owner's touch at the deployment relayed by the
- * console. The door's answers are stand-ins over memory
+ * member's recovery and the recovery settings, all on one reauth at the
+ * identity service. The door's answers are stand-ins over memory
  * (crates/ordo-console/tests/support/people_door.rs); the door's check is
  * the real one.
  */
 
 import { expect, test } from '@playwright/test';
-import { fits, person, recoverCode, savedAndContinue, shownCodes, linkAsNamedOwner, open } from './support';
+import { admin, fits, open } from './support';
 
 test('see and change the people of a tenant', async ({ browser }) => {
-  const { context, page, device, problems } = await person(browser);
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Have an invite code?' }).click();
-  await page.getByLabel('Code').fill(recoverCode());
-  await page.getByRole('button', { name: 'Continue with a passkey' }).click();
-  await expect(page.getByRole('heading', { name: 'Your new passkey is ready' })).toBeVisible();
-  await shownCodes(page);
-  await savedAndContinue(page);
-
-  // Link this console to the deployment with a passkey there.
-  await open(page, 'Connection');
-  await linkAsNamedOwner(page, device);
+  const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Pia');
+  await letTouchAge();
 
   // Only the tenants where the owner holds a role are offered: Globex,
   // where the owner holds none, is not.
@@ -36,11 +26,9 @@ test('see and change the people of a tenant', async ({ browser }) => {
   await expect(tenant.getByRole('option', { name: /Globex/ })).toHaveCount(0);
   await tenant.selectOption({ label: 'Acme (you: owner)' });
 
-  // Reading asks for the touch at the deployment.
+  // Reading a tenant's people asks for a reauth.
   await page.getByRole('button', { name: 'Show people' }).click();
-  const prompt = page.getByRole('dialog', { name: 'Touch your passkey for the deployment' });
-  await expect(prompt).toBeVisible();
-  await prompt.getByRole('button', { name: 'Use my passkey' }).click();
+  await expect.poll(touches, 'a reauth at the identity service').toBe(1);
   const members = page.getByRole('region', { name: '4 members' });
   await expect(members.getByRole('row', { name: /Bea Lund/ })).toContainText('manager');
   await expect(members.getByRole('row', { name: /Cal Ortiz/ })).toContainText('Support');
@@ -153,13 +141,7 @@ test('see and change the people of a tenant', async ({ browser }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 
-  // Unlink, so a later spec links the door with its own passkey.
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await open(page, 'Connection');
-  await page.getByRole('button', { name: 'Unlink' }).click();
-  await page.getByRole('button', { name: 'Yes, unlink' }).click();
-  await expect(page.getByRole('status')).toContainText('Unlinked.');
-
+  expect(touches(), 'the one reauth covered every change').toBe(1);
   expect(problems).toEqual([]);
   await context.close();
 });

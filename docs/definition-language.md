@@ -3323,6 +3323,8 @@ group payees.name { n: count, refunds: count(amount > 0), spent: sum amount }
 - **Only aggregates and renames of aggregates are legal inside `{ }`**. A bare
   per-row field there is a compile error; carry per-row values by putting them
   in the (comma-separated, multi-key) group key: `group invoices.id, total { … }`
+- An aggregate's name is its own: two aggregates of one name, or an aggregate
+  named as a group key, are refused with `duplicate_output_name`
 - Conditional aggregates: `agg(cond)`, where the condition chooses which rows
   participate in the math
 - The bar **after** a group filters buckets (SQL's HAVING, deleted by position)

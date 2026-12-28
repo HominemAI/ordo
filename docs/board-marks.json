@@ -31,6 +31,10 @@
   "mark": "done",
   "at": "2026-10-31T20:19:56+00:00"
  },
+ "a-projection-with-2-equal-names:1": {
+  "mark": "done",
+  "at": "2026-12-28T23:15:29+00:00"
+ },
  "a-routine-run-claimed-by-a:1": {
   "mark": "done",
   "at": "2026-12-27T05:01:42+00:00"
@@ -1630,6 +1634,10 @@
  "host-boot-test-no-answer-once:1": {
   "mark": "done",
   "at": "2026-12-07T08:33:16+00:00"
+ },
+ "host-without-identity-service-still-runs:1": {
+  "mark": "done",
+  "at": "2026-12-28T23:15:06+00:00"
  },
  "how-a-person-without-a-passkey:1": {
   "mark": "done",

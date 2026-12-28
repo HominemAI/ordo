@@ -66,8 +66,8 @@ The console can read, and can do some writes. It can never stand in for
 you. What asks for a touch depends on `ORDO_SECURITY_LEVEL`.
 
 - At `standard`, the default, these ask: deleting a tenant, export and
-  import, recovery, tenant storage, delegation approval and account
-  security.
+  import, recovery, tenant storage, delegation approval, account security
+  and breaking glass on the rehearsal gate.
 - Deploys, versions, settings and touch exposures ask none below `high`.
 - A machine key is never asked.
 - When one asks, a box says "Touch your passkey for the deployment".

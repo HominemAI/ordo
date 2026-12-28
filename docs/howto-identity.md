@@ -257,9 +257,13 @@ docker compose -f docker/compose.one.yml exec -u 65531 \
 ```
 
 Behind a proxy, use your HTTPS console origin and its host instead. With
-the opt-in of section 2 you have no URL of your own for this database. Pass
-`-e ORDO_IDENTITY_DATABASE_URL=<url>` instead of the `_FILE` line, where
-the URL is the console's with the database name `ordo_identity`.
+the opt-in of section 2, replace the database URL line with these 2, so the
+command finds the database beside the console's:
+
+```
+  -e ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true \
+  -e ORDO_CONSOLE_DATABASE_URL_FILE=/run/ordo/identity/ORDO_CONSOLE_DATABASE_URL \
+```
 
 Open the link it prints and make a passkey.
 

@@ -496,6 +496,12 @@ the door in both image modes.
 
 ## 8 · How the console signs in to the deployment
 
+**Superseded by the identity service** (`plan-identity-service.md`). With it,
+the console calls the door with the signed-in person's own token and makes no
+console key. This section describes the path a console without the identity
+service still takes. The owner ruled its removal on 2026-12-27; the claim flow
+it mentions is already gone.
+
 The deployment's renewal cookie is `SameSite=Strict` (`renewal.rs`), and
 the console may sit on any address the app developer picks. So the browser
 never holds the deployment session. The console server does.

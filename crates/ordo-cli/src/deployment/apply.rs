@@ -81,7 +81,7 @@ use ordo_exec::Pool;
 /// applied with different content (owner, 2026-11-03, asks 12 and 13). The
 /// file is changed only on that refusal, and only with `--bump`.
 pub(super) async fn apply(flags: Flags) -> Outcome {
-    let first = name_first_apply(&flags, apply_once(&flags).await);
+    let first = name_identity_service(&flags, apply_once(&flags).await);
     if first.code == 0 && flags.has("--remove-landed-prev") {
         return remove_landed_prev(&flags, first);
     }
@@ -110,24 +110,21 @@ pub(super) async fn apply(flags: Flags) -> Outcome {
     }
 }
 
-/// Before the first program, a deployment without the identity service lets
-/// in only the owners `ORDO_DEPLOYMENT_OWNERS` names
-/// (`ordo_host::first_program`). The door does not say so to whoever it
-/// refuses, so both ways in are said here, where only the person applying
-/// reads them.
-fn name_first_apply(flags: &Flags, mut done: Outcome) -> Outcome {
+/// Before the first program, a deployment without the identity service has
+/// nobody the door lets apply. The door answers a stranger and a named owner
+/// alike, so the settings to set are said here, where only the person
+/// applying reads them.
+fn name_identity_service(flags: &Flags, mut done: Outcome) -> Outcome {
     if flags.direct
         || flags.named_value("--branch").is_some()
         || !done.report.contains("[access_denied]")
     {
         return done;
     }
-    let path = flags.positional.first().map_or("<dir>", String::as_str);
     done.report.push_str(&format!(
-        "         first program, and no identity service? Set ORDO_DEPLOYMENT_OWNERS to your \
-         account id (usr_...) at the deployment, restart it, sign in and apply again.\n         \
-         Or run it once where the deployment's database settings are: \
-         `ordo apply {path} --as <you> --direct`\n         (docs/first-deployment.md, step 7)\n"
+        "         first program, and no identity service? Then nobody can apply through this \
+         door.\n         To turn it on, {}.\n         (docs/howto-identity.md, section 2)\n",
+        ordo_host::identity_keys::HOW_TO_TURN_ON
     ));
     done
 }

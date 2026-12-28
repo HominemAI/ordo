@@ -58,7 +58,7 @@ ORDO_KEY_PROVIDER=sealed-master
 ORDO_MASTER_KEY_FILE=/run/secrets/master  ORDO_MASTER_KEY_PASSPHRASE_FILE=/run/secrets/pass
 ORDO_SPACE=system                           # plus the token key and the page key
 ordo-host                                   # creates the platform tables and the system space
-ordo apply ./myprogram --as you --direct    # the first program, before any host can sign you in
+ordo apply ./myprogram --as you --direct    # a host with no identity service: break-glass
 ```
 
 **Guarantees.** Every environment refusal happens before the first database

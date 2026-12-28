@@ -14,19 +14,10 @@ use super::config::BootRefusal;
 use super::custody::with_password_hint;
 use super::now_secs;
 
-/// The boot's door ([`door_for`]).
-pub(super) struct BootDoor {
-    pub(super) door: crate::IdentityAccess,
-    /// The spaces whose members could not be read, with why.
-    pub(super) unread: Vec<(String, String)>,
-    /// Built from the named owners, before `members` existed.
-    pub(super) before_members: bool,
-}
-
 /// Build the door over one loaded program.
 ///
 /// **Reads every tenant's members from its own database**
-/// (`plan-space-routing.md` §9.3 D-2), as [`crate::directory::routed_engine`] does,
+/// (`plan-space-routing.md` §9.3 D-2), through [`crate::directory::routed_engine`]
 /// rather than [`crate::deployment_engine_pooled`]: an attached tenant's
 /// founding member lives in its target, per the `membership-home` ruling,
 /// and a door built from the control pool alone cannot see it, which would
@@ -53,26 +44,12 @@ pub(super) async fn door_for(
     delegations: Arc<crate::delegation::PgDelegationRegistry>,
     revocations: Option<Arc<dyn ordo_identity::session::SessionRevocations>>,
     credentials: &Arc<dyn ordo_exec::route::DbCredentials>,
-    named: Option<crate::first_program::NamedOwners>,
-) -> Result<BootDoor, BootRefusal> {
-    use crate::directory::{build_directory, prefetch, Cache, Scope};
-
+) -> Result<(crate::IdentityAccess, Vec<(String, String)>), BootRefusal> {
     let template = pool.config();
-    let mut cache = Cache::default();
-    cache.name_owners(named);
-    let reads = prefetch(pool, credentials.as_ref(), &template, Scope::All).await;
-    let directory = build_directory(
-        &mut cache,
-        reads,
-        fixture,
-        pool,
-        credentials.as_ref(),
-        &template,
-    )
-    .await
-    .map_err(BootRefusal::Engine)?;
-    let before_members = directory.before_members;
-    let (door, unread) = door_from(
+    let directory = crate::directory::routed_engine(fixture, pool, credentials.as_ref(), &template)
+        .await
+        .map_err(BootRefusal::Engine)?;
+    Ok(door_from(
         directory,
         pool,
         token_secret,
@@ -80,12 +57,7 @@ pub(super) async fn door_for(
         recorder,
         delegations,
         revocations,
-    );
-    Ok(BootDoor {
-        door,
-        unread,
-        before_members,
-    })
+    ))
 }
 
 /// The door over a directory already read: [`door_for`]'s second half, and
@@ -213,9 +185,6 @@ pub(super) struct PlatformWiring<'a> {
     /// needs. `None` where no deployment is serving, and then a command
     /// announces and leaves this replica to its timer.
     pub(super) members: Option<MemberWiring<'a>>,
-    /// The owners the deployment names, for the first apply
-    /// ([`crate::first_program`]).
-    pub(super) named_owners: Option<crate::first_program::NamedOwners>,
     /// The key `std.deployment.pruneLog` checks a cut with when the caller
     /// gives none: the prune worker's.
     pub(super) prune_verifier: Option<ordo_commandlog::CheckpointVerifier>,
@@ -309,18 +278,6 @@ pub(super) async fn platform_ops_for(
     // suspension is refused on the next request, and `MemberOps` announces
     // on `ordo.members` so every other replica does the same.
     let members = member_ops(&ctx, &tenants);
-    let ops = match (w.named_owners.clone(), members.refresh.clone()) {
-        (Some(owners), Some(rebuild)) => {
-            let access = w.access.clone();
-            ops.with_first_program(Arc::new(crate::first_program::FirstProgram {
-                owners,
-                pool: w.pool.clone(),
-                before_members: Arc::new(move || access.before_members()),
-                rebuild,
-            }))
-        }
-        _ => ops,
-    };
     let ops = with_admission_settings(ops, &ctx).await?;
     let ops = with_account_ops(ops, &ctx, &members).await?;
     let ops = with_credential_ops(ops, &ctx, &members).await?;

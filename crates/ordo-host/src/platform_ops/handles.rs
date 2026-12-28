@@ -178,9 +178,6 @@ pub struct PlatformOps {
     /// The deployment's security record ([`crate::security_record`], G8).
     /// `None` is an assembly that registered the op and wired nothing.
     pub security_record: Option<Arc<crate::security_record::SecurityRecordOps>>,
-    /// The named owners' first apply, before `members` exists
-    /// ([`crate::first_program`]). `None` where the deployment names nobody.
-    pub first_program: Option<Arc<crate::first_program::FirstProgram>>,
 }
 
 /// The state a deployment wired for an op surface, or the refusal for an
@@ -283,17 +280,7 @@ impl PlatformOps {
             settings: None,
             quotas: None,
             security_record: None,
-            first_program: None,
         }
-    }
-
-    /// Wire the named owners' first apply.
-    pub fn with_first_program(
-        mut self,
-        first: Arc<crate::first_program::FirstProgram>,
-    ) -> PlatformOps {
-        self.first_program = Some(first);
-        self
     }
 
     /// Wire a tenant's own profile and groups (27ah).

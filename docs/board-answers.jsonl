@@ -2278,6 +2278,8 @@
 {"seq": 2281, "item": "remove-old-console-key-sign-in", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2282, "item": "cdk-catch-up", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "Merge", "source": "record", "read": true}
 {"seq": 2283, "item": "live-instance", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "im most concerned into a really solid bleeding before we merge to main. So we dont need to worry about the release yet.", "source": "record", "read": true}
-{"seq": 2284, "item": "host-without-identity-service-still-runs", "ask": 1, "at": "2026-12-28T23:14:57Z", "status": "open", "text": "Yes", "source": "page", "read": false}
-{"seq": 2285, "item": "host-without-identity-service-still-runs", "ask": 0, "at": "2026-12-28T23:15:08Z", "status": "decided", "text": "", "source": "page", "read": false}
-{"seq": 2286, "item": "a-projection-with-2-equal-names", "ask": 1, "at": "2026-12-28T23:15:29Z", "status": "open", "text": "ok", "source": "page", "read": false}
+{"seq": 2284, "item": "host-without-identity-service-still-runs", "ask": 1, "at": "2026-12-28T23:14:57Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2285, "item": "host-without-identity-service-still-runs", "ask": 0, "at": "2026-12-28T23:15:08Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2286, "item": "a-projection-with-2-equal-names", "ask": 1, "at": "2026-12-28T23:15:29Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 2287, "item": "host-without-identity-service-still-runs", "ask": 1, "at": "2026-12-28", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2288, "item": "a-projection-with-2-equal-names", "ask": 1, "at": "2026-12-28", "status": "decided", "text": "ok", "source": "record", "read": true}

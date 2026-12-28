@@ -32,7 +32,7 @@ test('an admin who is a member of no tenant acts in one from every screen', asyn
   await page.getByRole('button', { name: 'Show people' }).click();
   await expect(page.getByRole('region', { name: '4 members' })).toBeVisible();
 
-  await open(page, 'Shares and security');
+  await open(page, 'Shares');
   await page.getByLabel('Tenant', { exact: true }).selectOption({ label: 'Globex (spc_theirs), you: deployment person' });
 
   await open(page, 'Grantees');

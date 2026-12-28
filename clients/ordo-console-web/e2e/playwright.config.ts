@@ -7,10 +7,7 @@ import { defineConfig, devices } from '@playwright/test';
 // stacks: `E2E_BROWSER=firefox npx playwright test`. Every console screen
 // needs a passkey (examples/e2e-shared/passkeys.ts).
 //
-// Playwright 1.64 or later: in 1.63 its Firefox driver could lose the event
-// that ends the first `goto` of a new page, when the page it opens sends
-// Cross-Origin-Opener-Policy, as the identity service and console do. The
-// page was up and the test waited until it timed out (CI run 52284624628).
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 //
 // The projects run in order in one worker, because they share one deployment:
 // `phone` shows the revisions `runtime` made, `windows` and `versions` use

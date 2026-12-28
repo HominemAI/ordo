@@ -11,10 +11,7 @@ import { defineConfig, devices } from '@playwright/test';
 // stack.sh starts and destroys its own.
 // CI: .github/workflows/identity-e2e.yml.
 //
-// Playwright 1.64 or later: in 1.63 its Firefox driver could lose the event
-// that ends the first `goto` of a new page, when the page it opens sends
-// Cross-Origin-Opener-Policy, as the identity service and console do. The
-// page was up and the test waited until it timed out (CI run 52284624628).
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 const origin = `http://localhost:${process.env['E2E_IDENTITY_PORT'] ?? '4690'}`;
 const ci = !!process.env['CI'];
 

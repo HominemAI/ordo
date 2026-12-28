@@ -157,18 +157,6 @@ pub use op_names::{
     SET_LINK_PASSWORD, SHARE_LINK,
 };
 
-/// Every op of this module, for registration.
-pub const OPS: [&str; 8] = [
-    SHARE_LINK,
-    REVOKE_LINK,
-    LINKS,
-    SET_LINK_LIFETIME,
-    SET_LINK_PASSWORD,
-    SET_LINK_MAX_OPENS,
-    SET_PASSWORD_LIMITS,
-    SET_APP_PASSWORD_LIMITS,
-];
-
 /// A link password is at most this many characters.
 pub const PASSWORD_MAX: usize = crate::link_password::PASSWORD_MAX as usize;
 /// Where the app developer's limits are kept in `$deploymentsetting`.
@@ -325,131 +313,183 @@ fn mint_secret() -> String {
     format!("{SECRET_PREFIX}{}", ordo_identity::hashed_secret::mint())
 }
 
+/// This module's ops. [`LinkOp::spec`] and `execute` match on it with no
+/// catch-all, and a test holds [`LinkOp::ALL`] equal to the family's rows
+/// (`platform_ops::families`), so an op with no spec or no arm is caught.
+#[derive(Clone, Copy)]
+enum LinkOp {
+    Mint,
+    Revoke,
+    List,
+    SetLifetime,
+    SetPassword,
+    SetMaxOpens,
+    SetTenantLimits,
+    SetAppLimits,
+}
+
+impl LinkOp {
+    const ALL: [LinkOp; 8] = [
+        LinkOp::Mint,
+        LinkOp::Revoke,
+        LinkOp::List,
+        LinkOp::SetLifetime,
+        LinkOp::SetPassword,
+        LinkOp::SetMaxOpens,
+        LinkOp::SetTenantLimits,
+        LinkOp::SetAppLimits,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            LinkOp::Mint => SHARE_LINK,
+            LinkOp::Revoke => REVOKE_LINK,
+            LinkOp::List => LINKS,
+            LinkOp::SetLifetime => SET_LINK_LIFETIME,
+            LinkOp::SetPassword => SET_LINK_PASSWORD,
+            LinkOp::SetMaxOpens => SET_LINK_MAX_OPENS,
+            LinkOp::SetTenantLimits => SET_PASSWORD_LIMITS,
+            LinkOp::SetAppLimits => SET_APP_PASSWORD_LIMITS,
+        }
+    }
+
+    fn named(name: &str) -> Result<LinkOp, ExecError> {
+        LinkOp::ALL
+            .into_iter()
+            .find(|op| op.name() == name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a share link op")))
+    }
+
+    fn spec(self) -> OpSpec {
+        let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
+            name: name.to_string(),
+            ty,
+            required,
+            bounds: None,
+        };
+        let text = |name: &str, max: u32, required: bool| {
+            param(name, ParamTy::Text { max_len: Some(max) }, required)
+        };
+        let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, out: &[&str]| OpSpec {
+            name: name.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            sync: if kind == OpKind::Read {
+                Syncability::NotSyncable(NotSyncable::NoAnchor)
+            } else {
+                Syncability::NotSyncable(NotSyncable::NotARead)
+            },
+            kind,
+            params,
+            output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),
+            live_capable: false,
+            reads_external: false,
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        };
+        match self {
+            LinkOp::Mint => spec(
+                self.name(),
+                OpKind::Write,
+                vec![
+                    text("ops", 4096, true),
+                    text("rows", 16384, true),
+                    param("expires", ParamTy::Duration, false),
+                    text("label", 256, false),
+                    text("password", PASSWORD_MAX as u32, false),
+                    text("maxOpens", 16, false),
+                ],
+                &[
+                    "link",
+                    "id",
+                    "seat",
+                    "expiresAt",
+                    "ops",
+                    "outcome",
+                    "hasPassword",
+                    "maxOpens",
+                ],
+            ),
+            LinkOp::Revoke => spec(
+                self.name(),
+                OpKind::Write,
+                vec![text("link", 64, true)],
+                &["id", "seat", "grants", "aclRows", "outcome", "door"],
+            ),
+            LinkOp::List => spec(
+                self.name(),
+                OpKind::Read,
+                Vec::new(),
+                &[
+                    "id",
+                    "label",
+                    "ops",
+                    "rows",
+                    "opens",
+                    "createdAt",
+                    "expiresAt",
+                    "state",
+                    "issuedBy",
+                    "hasPassword",
+                    "lockedUntil",
+                    "opensUsed",
+                    "maxOpens",
+                ],
+            ),
+            LinkOp::SetLifetime => spec(
+                self.name(),
+                OpKind::Write,
+                vec![text("lifetime", 16, true)],
+                &[
+                    "lifetimeSecs",
+                    "source",
+                    "deploymentDefaultSecs",
+                    "tenantChoice",
+                ],
+            ),
+            LinkOp::SetPassword => spec(
+                self.name(),
+                OpKind::Write,
+                vec![
+                    text("link", 64, true),
+                    text("password", PASSWORD_MAX as u32, false),
+                ],
+                &["id", "hasPassword", "outcome"],
+            ),
+            LinkOp::SetMaxOpens => spec(
+                self.name(),
+                OpKind::Write,
+                vec![text("link", 64, true), text("maxOpens", 16, true)],
+                &["id", "maxOpens", "opensUsed", "state", "outcome"],
+            ),
+            LinkOp::SetTenantLimits => spec(
+                self.name(),
+                OpKind::Write,
+                pw::FIELDS
+                    .iter()
+                    .map(|f| text(f.word(), 16, false))
+                    .collect(),
+                &pw::answer_fields::<Field>(),
+            ),
+            LinkOp::SetAppLimits => spec(
+                self.name(),
+                OpKind::Write,
+                pw::FIELDS
+                    .iter()
+                    .flat_map(|f| [text(f.word(), 16, false), text(f.range_word(), 32, false)])
+                    .collect(),
+                &pw::answer_fields::<Field>(),
+            ),
+        }
+    }
+}
+
 /// The specs of this module's ops.
 pub fn specs() -> Vec<OpSpec> {
-    let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
-        name: name.to_string(),
-        ty,
-        required,
-        bounds: None,
-    };
-    let text = |name: &str, max: u32, required: bool| {
-        param(name, ParamTy::Text { max_len: Some(max) }, required)
-    };
-    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, out: &[&str]| OpSpec {
-        name: name.to_string(),
-        version_hash: PLATFORM_VERSION.to_string(),
-        sync: if kind == OpKind::Read {
-            Syncability::NotSyncable(NotSyncable::NoAnchor)
-        } else {
-            Syncability::NotSyncable(NotSyncable::NotARead)
-        },
-        kind,
-        params,
-        output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),
-        live_capable: false,
-        reads_external: false,
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    vec![
-        spec(
-            SHARE_LINK,
-            OpKind::Write,
-            vec![
-                text("ops", 4096, true),
-                text("rows", 16384, true),
-                param("expires", ParamTy::Duration, false),
-                text("label", 256, false),
-                text("password", PASSWORD_MAX as u32, false),
-                text("maxOpens", 16, false),
-            ],
-            &[
-                "link",
-                "id",
-                "seat",
-                "expiresAt",
-                "ops",
-                "outcome",
-                "hasPassword",
-                "maxOpens",
-            ],
-        ),
-        spec(
-            REVOKE_LINK,
-            OpKind::Write,
-            vec![text("link", 64, true)],
-            &["id", "seat", "grants", "aclRows", "outcome", "door"],
-        ),
-        spec(
-            LINKS,
-            OpKind::Read,
-            Vec::new(),
-            &[
-                "id",
-                "label",
-                "ops",
-                "rows",
-                "opens",
-                "createdAt",
-                "expiresAt",
-                "state",
-                "issuedBy",
-                "hasPassword",
-                "lockedUntil",
-                "opensUsed",
-                "maxOpens",
-            ],
-        ),
-        spec(
-            SET_LINK_LIFETIME,
-            OpKind::Write,
-            vec![text("lifetime", 16, true)],
-            &[
-                "lifetimeSecs",
-                "source",
-                "deploymentDefaultSecs",
-                "tenantChoice",
-            ],
-        ),
-        spec(
-            SET_LINK_PASSWORD,
-            OpKind::Write,
-            vec![
-                text("link", 64, true),
-                text("password", PASSWORD_MAX as u32, false),
-            ],
-            &["id", "hasPassword", "outcome"],
-        ),
-        spec(
-            SET_LINK_MAX_OPENS,
-            OpKind::Write,
-            vec![text("link", 64, true), text("maxOpens", 16, true)],
-            &["id", "maxOpens", "opensUsed", "state", "outcome"],
-        ),
-        spec(
-            SET_PASSWORD_LIMITS,
-            OpKind::Write,
-            pw::FIELDS
-                .iter()
-                .map(|f| text(f.word(), 16, false))
-                .collect(),
-            &pw::answer_fields::<Field>(),
-        ),
-        spec(
-            SET_APP_PASSWORD_LIMITS,
-            OpKind::Write,
-            pw::FIELDS
-                .iter()
-                .flat_map(|f| [text(f.word(), 16, false), text(f.range_word(), 32, false)])
-                .collect(),
-            &pw::answer_fields::<Field>(),
-        ),
-    ]
+    LinkOp::ALL.into_iter().map(LinkOp::spec).collect()
 }
 
 fn refused(why: impl Into<String>) -> ExecError {
@@ -657,18 +697,15 @@ impl ShareLinks {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
-        match op {
-            SHARE_LINK => self.mint(engine, space, bound, caller).await,
-            REVOKE_LINK => self.revoke(space, bound, caller).await,
-            LINKS => self.list(space).await,
-            SET_LINK_LIFETIME => self.set_lifetime(space, bound, caller).await,
-            SET_LINK_PASSWORD => self.set_password(space, bound, caller).await,
-            SET_LINK_MAX_OPENS => self.set_max_opens(space, bound, caller).await,
-            SET_PASSWORD_LIMITS => self.set_tenant_limits(space, bound, caller).await,
-            SET_APP_PASSWORD_LIMITS => self.set_app_limits(space, bound, caller).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a share link op"
-            ))),
+        match LinkOp::named(op)? {
+            LinkOp::Mint => self.mint(engine, space, bound, caller).await,
+            LinkOp::Revoke => self.revoke(space, bound, caller).await,
+            LinkOp::List => self.list(space).await,
+            LinkOp::SetLifetime => self.set_lifetime(space, bound, caller).await,
+            LinkOp::SetPassword => self.set_password(space, bound, caller).await,
+            LinkOp::SetMaxOpens => self.set_max_opens(space, bound, caller).await,
+            LinkOp::SetTenantLimits => self.set_tenant_limits(space, bound, caller).await,
+            LinkOp::SetAppLimits => self.set_app_limits(space, bound, caller).await,
         }
     }
 

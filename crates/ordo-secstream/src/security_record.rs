@@ -44,8 +44,6 @@ use serde_json::{json, Value};
 /// `std.deployment.securityEvents($kind?, $tenant?, $since?, $until?,
 /// $before?, $from?, $limit?)`.
 pub const EVENTS: &str = "std.deployment.securityEvents";
-/// Every op this module serves.
-pub const OPS: [&str; 1] = [EVENTS];
 
 /// The most rows one page answers.
 pub const PAGE_MAX: usize = 200;

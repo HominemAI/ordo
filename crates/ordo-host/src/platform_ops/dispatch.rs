@@ -5,7 +5,9 @@ use ordo_identity::principal::{PrincipalId, SpaceId, Timestamp};
 use ordo_identity::AccessEngine;
 use serde_json::json;
 
+use super::families::declared;
 use super::handles::{configured, wired};
+use super::run_family::Call;
 use super::PlatformOps;
 use super::{CALLERS_OF, MY_TENANTS};
 
@@ -96,6 +98,17 @@ impl PlatformOps {
                 Err(e) => Box::pin(async move { Err(e) }),
             };
         }
+        if let Some((family, _)) = declared(name) {
+            return self.run_family(
+                family,
+                Call {
+                    name,
+                    space,
+                    bound,
+                    caller,
+                },
+            );
+        }
         Box::pin(self.execute_all(op, space, bound, caller))
     }
 
@@ -108,7 +121,8 @@ impl PlatformOps {
         }
     }
 
-    /// Every platform op but the deploy ops [`Self::execute`] sends on.
+    /// The platform ops no family declares ([`super::families`]), but the
+    /// deploy ops [`Self::execute`] sends on.
     async fn execute_all(
         &self,
         op: &OpSpec,
@@ -269,7 +283,7 @@ impl PlatformOps {
         }
     }
 
-    /// [`Self::execute_all`]'s next arms: people, profiles, membership, providers and consent.
+    /// [`Self::execute_all`]'s last arms: people, profiles, membership, providers, consent and console keys.
     async fn execute_people(
         &self,
         op: &OpSpec,
@@ -324,24 +338,6 @@ impl PlatformOps {
                     _ => ops.execute(name, space, bound, caller).await,
                 }
             }
-            // A credential reset takes a member's passwords away.
-            crate::credential_ops::RESET_CREDENTIAL
-                if self.tenant_connections.get().is_some_and(|t| t.enabled) =>
-            {
-                let ops = self.credential_ops()?;
-                let tc = self.tenant_connections.get().expect("checked just above");
-                let member = bound
-                    .0
-                    .get("member")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or_default();
-                let without = crate::tenant_providers::Without::MemberPasswords(member);
-                tc.guarded(space, without, false, || {
-                    ops.execute(op.name.as_str(), space, bound, caller)
-                })
-                .await
-            }
             name if crate::tenant_providers::OPS.contains(&name) => {
                 match self.tenant_connections.get() {
                     Some(tc) => tc.execute(name, space, bound, caller).await,
@@ -353,115 +349,6 @@ impl PlatformOps {
             }
             name if crate::consent::OPS.contains(&name) => {
                 wired(&self.consent, "the delegation ops", "for them")?
-                    .execute(name, space, bound, caller)
-                    .await
-            }
-            _ => self.execute_settings(op, space, bound, caller).await,
-        }
-    }
-
-    /// [`Self::execute_all`]'s next arms: sharing, guests, sign-in settings and the deployment's own reads.
-    async fn execute_settings(
-        &self,
-        op: &OpSpec,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        match op.name.as_str() {
-            name if crate::share_ops::OPS.contains(&name) => {
-                let engine = self.engine();
-                self.share_ops()?
-                    .execute(&engine, name, space, bound, caller)
-                    .await
-            }
-            name if crate::share_links::OPS.contains(&name) => {
-                let engine = self.engine();
-                if name == crate::share_links::SET_PASSWORD_LIMITS {
-                    closed_to_tenant(&engine, name, space, caller)?;
-                }
-                self.link_ops()?
-                    .execute(&engine, name, space, bound, caller)
-                    .await
-            }
-            name if crate::auth::guest::OPS.contains(&name) => {
-                wired(&self.guest, "std.deployment.setGuest", "for it")?
-                    .execute(space, bound, caller)
-                    .await
-            }
-            name if crate::contact_email::OPS.contains(&name) => {
-                configured(
-                    &self.contact,
-                    "an email requirement needs sign-in: this deployment has no \
-                     ORDO_AUTH_METHODS",
-                )?
-                .execute(name, space, bound, caller)
-                .await
-            }
-            name if crate::tenant_touches::OPS.contains(&name) => {
-                wired(&self.touches, "the touch ops", "for them")?
-                    .execute(name, space, bound, caller, self.members.as_deref())
-                    .await
-            }
-            name if crate::session_policy::OPS.contains(&name) => {
-                let ops = configured(
-                    &self.session_policy,
-                    "session settings need sign-in: this deployment has no ORDO_AUTH_METHODS",
-                )?;
-                if name == crate::session_policy::SET_TENANT {
-                    closed_to_tenant(&self.engine(), name, space, caller)?;
-                }
-                ops.execute(name, space, bound, caller).await
-            }
-            name if crate::guess_limits::OPS.contains(&name) => {
-                let ops = configured(
-                    &self.guess_limits,
-                    "the password slowdown needs sign-in: this deployment has no \
-                     ORDO_AUTH_METHODS",
-                )?;
-                if name == crate::guess_limits::SET_TENANT {
-                    closed_to_tenant(&self.engine(), name, space, caller)?;
-                }
-                ops.execute(name, space, bound, caller).await
-            }
-            name if crate::observed_cost::OPS.contains(&name) => {
-                wired(&self.observed_cost, "std.deployment.observedCost", "for it")?
-                    .execute(space, bound)
-            }
-            name if crate::settings::OPS.contains(&name) => {
-                wired(&self.settings, "std.deployment.settings", "for it")?
-                    .execute(space, bound)
-                    .await
-            }
-            name if crate::security_record::OPS.contains(&name) => {
-                wired(
-                    &self.security_record,
-                    "std.deployment.securityEvents",
-                    "for it",
-                )?
-                .execute(space, bound)
-                .await
-            }
-            _ => self.execute_accounts(op, space, bound, caller).await,
-        }
-    }
-
-    /// [`Self::execute_all`]'s last arms: quotas, keys, secrets, function runs, self-serve, people's credentials and origins.
-    async fn execute_accounts(
-        &self,
-        op: &OpSpec,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        match op.name.as_str() {
-            name if crate::fleet::OPS.contains(&name) => {
-                let ops = wired(&self.tenant_list, "std.deployment.tenants", "for it")?;
-                let engine = self.engine();
-                ops.execute(&engine, space, bound, caller).await
-            }
-            name if crate::quotas::OPS.contains(&name) => {
-                wired(&self.quotas, "the quota ops", "for them")?
                     .execute(name, space, bound, caller)
                     .await
             }
@@ -477,128 +364,10 @@ impl PlatformOps {
                 let principal = person(&self.engine(), space, caller).0;
                 ops.execute(name, space, bound, &principal).await
             }
-            name if crate::grant_keys::OPS.contains(&name) => {
-                let ops = wired(&self.grant_keys, "the API key ops", "for them")?;
-                // The row and the record name the principal, as console
-                // keys do.
-                let principal = person(&self.engine(), space, caller).0;
-                let out = ops.execute(name, space, bound, &principal).await?;
-                // Each replica proves keys from memory: the others read them
-                // again now, and at the latest at their next access refresh.
-                if name != crate::grant_keys::KEYS {
-                    if let Err(e) = crate::deploy::announce_members(ops.keys.pool(), space).await {
-                        eprintln!(
-                            "an API key changed, and the announcement to the other replicas \
-                             failed ({e}); they follow at their next access refresh"
-                        );
-                    }
-                }
-                Ok(out)
-            }
-            name if crate::secrets::OPS.contains(&name) => {
-                let ops = wired(&self.secrets, "the secret ops", "for them")?;
-                // `$caller` is the member id in this space; the record
-                // names the principal, as console keys do.
-                let principal = person(&self.engine(), space, caller).0;
-                ops.execute(name, space, bound, &principal).await
-            }
-            name if crate::fn_runs::OPS.contains(&name) => {
-                wired(&self.fn_runs, "the function-run ops", "for them")?
-                    .execute(name, space, bound)
-                    .await
-            }
-            name if crate::command_log_ops::OPS.contains(&name) => {
-                let ops = wired(&self.command_log, "the command log ops", "for them")?;
-                // The record names the principal, as console keys do.
-                let principal = person(&self.engine(), space, caller).0;
-                ops.execute(name, space, bound, &principal).await
-            }
-            name if crate::self_serve::OPS.contains(&name) => {
-                wired(&self.self_serve, "std.deployment.setSelfServe", "for it")?
-                    .execute(space, bound, caller)
-                    .await
-            }
-            name if crate::invite_ops::OPS.contains(&name) => {
-                let engine = self.engine();
-                self.invite_ops()?
-                    .execute(&engine, name, space, bound, caller)
-            }
-            name if crate::credential_ops::OPS.contains(&name) => {
-                self.credential_ops()?
-                    .execute(name, space, bound, caller)
-                    .await
-            }
-            name if crate::identity_ops::OPS.contains(&name) => {
-                self.identity_ops()?
-                    .execute(name, space, bound, caller)
-                    .await
-            }
-            name @ (crate::admission::SET_ADMISSION | crate::admission::ADMISSION) => {
-                self.admission_ops()?
-                    .execute(name, space, bound, caller)
-                    .await
-            }
-            name if crate::tenant_origins::OPS.contains(&name) => {
-                let origins = wired(&self.origins, "the origins ops", "for them")?;
-                let at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                origins.execute(name, space, bound, caller, at).await
-            }
-            name if crate::space_grantees::OPS.contains(&name) => {
-                self.space_grantees(name, space, bound, caller).await
-            }
             other => Err(ExecError::internal(format!(
                 "`{other}` is registered as a platform op and has no handler"
             ))),
         }
-    }
-
-    /// `std.space.setGrantee` and `std.space.grantees`
-    /// (`crate::space_grantees`). The door has already let only the
-    /// space's owner (or, for the list, a manager) through. Here:
-    ///
-    /// - a call through a grantee carries the grantee and calling space its
-    ///   token names (`$agent`, `$peerFrom`), and the row must be theirs;
-    /// - on a paused space, turning a row off answers, letting one in does
-    ///   not (`plan-federation-service-spaces.md` 3);
-    /// - a change is announced on `ordo.members`, as a membership change
-    ///   is, for the replicas that will hold the list (I3).
-    async fn space_grantees(
-        &self,
-        name: &str,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        use crate::space_grantees::{Outcome, Via, SET_GRANTEE};
-        let list = wired(&self.grantees, "the grantee list ops", "for them")?;
-        let text = |k: &str| bound.0.get(k).and_then(|v| v.as_str());
-        let via = text(ordo_api::AGENT_PARAM)
-            .and_then(crate::peer_door::grantee_of)
-            .map(|grantee| Via {
-                grantee,
-                from: text(ordo_api::PEER_FROM_PARAM),
-            });
-        let on = bound.0.get("on").and_then(|v| v.as_bool()) == Some(true);
-        if name == SET_GRANTEE && on {
-            if let Some(pause) = &self.pause {
-                crate::pause::held(&pause.spaces, space)?;
-            }
-        }
-        let (out, outcome) = list
-            .execute(name, space, bound, caller, via, (self.now)())
-            .await?;
-        if outcome == Outcome::Changed {
-            if let Err(e) = crate::deploy::announce_members(list.pool(), space).await {
-                eprintln!(
-                    "space {space}: its grantee list changed, and the announcement to the other \
-                     replicas failed ({e}); they follow at their next access refresh"
-                );
-            }
-        }
-        Ok(out)
     }
 
     /// `std.peer.setGrantee` (`plan-federation-service-spaces.md` I5). The
@@ -803,32 +572,9 @@ impl PlatformOps {
 /// The person behind `caller`, the member id the door proved in `space`. A
 /// caller with no membership there (a capability token, or a person the
 /// own space's opening let in) is the person as it arrived.
-fn person(engine: &AccessEngine, space: &str, caller: &str) -> PrincipalId {
+pub(super) fn person(engine: &AccessEngine, space: &str, caller: &str) -> PrincipalId {
     engine
         .principal_of_member(&SpaceId(space.to_string()), caller)
         .cloned()
         .unwrap_or_else(|| PrincipalId(caller.to_string()))
-}
-
-/// Refuse a tenant setter the app developer has closed to the caller's role
-/// (`session_policy::closed_by_template_for`). One check for every setter a
-/// tenant may be refused, read from the engine the op answers from.
-fn closed_to_tenant(
-    engine: &AccessEngine,
-    name: &str,
-    space: &str,
-    caller: &str,
-) -> Result<(), ExecError> {
-    let who = person(engine, space, caller);
-    let role = engine
-        .standing(&SpaceId(space.to_string()), &who)
-        .and_then(|(r, _)| r);
-    match crate::session_policy::closed_by_template_for(
-        name,
-        &crate::access_template::current(),
-        role,
-    ) {
-        Some(why) => Err(ExecError::new(ordo_api::ErrorCode::TenantRefused, why)),
-        None => Ok(()),
-    }
 }

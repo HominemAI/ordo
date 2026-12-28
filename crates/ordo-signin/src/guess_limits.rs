@@ -84,8 +84,6 @@ pub const SLOW_CAP_SECS_LIMIT_ENV: &str = "ORDO_PASSWORD_SLOW_CAP_SECS_LIMIT";
 pub const SET_APP: &str = "std.deployment.setPasswordSlowdown";
 /// `std.space.setPasswordSlowdown`: a tenant's own values.
 pub const SET_TENANT: &str = "std.space.setPasswordSlowdown";
-/// Every op of this module.
-pub const OPS: [&str; 2] = [SET_APP, SET_TENANT];
 
 /// Where the app developer's values are kept in `$deploymentsetting`.
 pub const APP_KEY: &str = "password_slowdown";

@@ -29,12 +29,8 @@ use serde_json::{json, Value};
 
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
-/// `std.deployment.functionRuns($function?, $tenant?, $limit?)`.
-pub const RUNS: &str = "std.deployment.functionRuns";
-/// `std.deployment.functionRun($seq)`: one run and its log.
-pub const RUN: &str = "std.deployment.functionRun";
-/// Every op this module serves.
-pub const OPS: [&str; 2] = [RUNS, RUN];
+pub(crate) mod op_names;
+pub use op_names::{RUN, RUNS};
 
 /// Runs one page answers when `limit` is not given.
 pub const PAGE_DEFAULT: u64 = 50;

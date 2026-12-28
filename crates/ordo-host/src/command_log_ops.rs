@@ -15,7 +15,7 @@
 //! `triggers`), which the workers call too.
 //!
 //! A prune destroys audit evidence for good, so it asks a reauth where
-//! deleting a tenant does (`security_level::situation_of`). Retiring a
+//! deleting a tenant does (`platform_ops::families`). Retiring a
 //! listener asks where a deploy does.
 
 use std::collections::HashSet;
@@ -44,14 +44,6 @@ pub const LOG_CONSUMERS: &str = "std.deployment.logConsumers";
 pub const RETIRE_LISTENER: &str = "std.deployment.retireListener";
 /// `std.deployment.routineRun($tenant, $run)`.
 pub const ROUTINE_RUN: &str = "std.deployment.routineRun";
-/// Every op this module serves.
-pub const OPS: [&str; 5] = [
-    PRUNE_FLOOR,
-    PRUNE_LOG,
-    LOG_CONSUMERS,
-    RETIRE_LISTENER,
-    ROUTINE_RUN,
-];
 
 /// The op name on the record of a listener a person retired. Alerting keys
 /// off it, so it stays what it was when `ordo triggers` wrote it.
@@ -71,76 +63,111 @@ const FLOOR_FIELDS: [&str; 9] = [
     "evicted",
 ];
 
+/// The five ops. [`LogOp::spec`] and `execute` match on it with no
+/// catch-all, and a test holds [`LogOp::ALL`] equal to the family's rows
+/// (`platform_ops::families`), so an op with no spec or no arm is caught.
+#[derive(Clone, Copy)]
+enum LogOp {
+    PruneFloor,
+    PruneLog,
+    LogConsumers,
+    RetireListener,
+    RoutineRun,
+}
+
+impl LogOp {
+    const ALL: [LogOp; 5] = [
+        LogOp::PruneFloor,
+        LogOp::PruneLog,
+        LogOp::LogConsumers,
+        LogOp::RetireListener,
+        LogOp::RoutineRun,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            LogOp::PruneFloor => PRUNE_FLOOR,
+            LogOp::PruneLog => PRUNE_LOG,
+            LogOp::LogConsumers => LOG_CONSUMERS,
+            LogOp::RetireListener => RETIRE_LISTENER,
+            LogOp::RoutineRun => ROUTINE_RUN,
+        }
+    }
+
+    fn named(name: &str) -> Result<LogOp, ExecError> {
+        LogOp::ALL
+            .into_iter()
+            .find(|op| op.name() == name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a command log op")))
+    }
+
+    fn spec(self) -> OpSpec {
+        let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
+            name: name.to_string(),
+            ty,
+            required,
+            bounds: None,
+        };
+        let text = |max: u32| ParamTy::Text { max_len: Some(max) };
+        let mut params = vec![param("tenant", text(128), true)];
+        let mut fields: Vec<&str> = Vec::new();
+        let kind = match self {
+            LogOp::PruneFloor => {
+                fields.extend(FLOOR_FIELDS);
+                OpKind::Read
+            }
+            LogOp::PruneLog => {
+                params.push(param("keyId", text(128), false));
+                params.push(param("publicKey", text(64), false));
+                fields.extend(FLOOR_FIELDS);
+                fields.extend(["pruned", "entries", "payloads", "verifiableFrom", "reason"]);
+                OpKind::Write
+            }
+            LogOp::LogConsumers => {
+                fields.extend(["consumer", "kind", "position", "idleSecs", "standing"]);
+                OpKind::Read
+            }
+            LogOp::RetireListener => {
+                params.push(param("listener", text(512), true));
+                params.push(param("force", ParamTy::Bool, false));
+                fields.extend(["tenant", "listener", "position", "standing", "forced", "by"]);
+                OpKind::Write
+            }
+            LogOp::RoutineRun => {
+                params.push(param("run", text(512), true));
+                fields.extend([
+                    "tenant", "run", "group", "standing", "entry", "reverted", "attempts",
+                    "rounds", "at", "reason", "logFrom",
+                ]);
+                OpKind::Read
+            }
+        };
+        OpSpec {
+            name: self.name().to_string(),
+            version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
+            kind,
+            params,
+            output_fields: fields.into_iter().map(FieldSpec::new).collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(if kind == OpKind::Read {
+                NotSyncable::NoAnchor
+            } else {
+                NotSyncable::NotARead
+            }),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        }
+    }
+}
+
 /// The five ops' specs.
 pub fn specs() -> Vec<OpSpec> {
-    let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
-        name: name.to_string(),
-        ty,
-        required,
-        bounds: None,
-    };
-    let text = |max: u32| ParamTy::Text { max_len: Some(max) };
-    let tenant = || param("tenant", text(128), true);
-    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
-        name: name.to_string(),
-        version_hash: crate::deployment_ops::PLATFORM_VERSION.to_string(),
-        kind,
-        params,
-        output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(if kind == OpKind::Read {
-            NotSyncable::NoAnchor
-        } else {
-            NotSyncable::NotARead
-        }),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    let mut pruned = FLOOR_FIELDS.to_vec();
-    pruned.extend(["pruned", "entries", "payloads", "verifiableFrom", "reason"]);
-    vec![
-        spec(PRUNE_FLOOR, OpKind::Read, vec![tenant()], &FLOOR_FIELDS),
-        spec(
-            PRUNE_LOG,
-            OpKind::Write,
-            vec![
-                tenant(),
-                param("keyId", text(128), false),
-                param("publicKey", text(64), false),
-            ],
-            &pruned,
-        ),
-        spec(
-            LOG_CONSUMERS,
-            OpKind::Read,
-            vec![tenant()],
-            &["consumer", "kind", "position", "idleSecs", "standing"],
-        ),
-        spec(
-            RETIRE_LISTENER,
-            OpKind::Write,
-            vec![
-                tenant(),
-                param("listener", text(512), true),
-                param("force", ParamTy::Bool, false),
-            ],
-            &["tenant", "listener", "position", "standing", "forced", "by"],
-        ),
-        spec(
-            ROUTINE_RUN,
-            OpKind::Read,
-            vec![tenant(), param("run", text(512), true)],
-            &[
-                "tenant", "run", "group", "standing", "entry", "reverted", "attempts", "rounds",
-                "at", "reason", "logFrom",
-            ],
-        ),
-    ]
+    LogOp::ALL.into_iter().map(LogOp::spec).collect()
 }
 
 /// The listener cursors a tenant's version serves, or `None` when this
@@ -217,19 +244,15 @@ impl CommandLogOps {
                  deployment's own space",
             ));
         }
+        let op = LogOp::named(name)?;
         let tenant = SpaceId(given(bound, "tenant").to_string());
         let pool = self.log_of(&tenant).await?;
-        let rows = match name {
-            PRUNE_FLOOR => vec![self.floor(&pool, &tenant).await?],
-            PRUNE_LOG => vec![self.prune(&pool, &tenant, bound, caller).await?],
-            LOG_CONSUMERS => self.consumers(&pool, &tenant).await?,
-            RETIRE_LISTENER => vec![self.retire(&pool, &tenant, bound, caller).await?],
-            ROUTINE_RUN => vec![self.run(&pool, &tenant, bound).await?],
-            other => {
-                return Err(ExecError::internal(format!(
-                    "`{other}` is not a command log op"
-                )))
-            }
+        let rows = match op {
+            LogOp::PruneFloor => vec![self.floor(&pool, &tenant).await?],
+            LogOp::PruneLog => vec![self.prune(&pool, &tenant, bound, caller).await?],
+            LogOp::LogConsumers => self.consumers(&pool, &tenant).await?,
+            LogOp::RetireListener => vec![self.retire(&pool, &tenant, bound, caller).await?],
+            LogOp::RoutineRun => vec![self.run(&pool, &tenant, bound).await?],
         };
         Ok(ExecResult {
             position: None,

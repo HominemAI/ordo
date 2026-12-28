@@ -46,8 +46,6 @@ use crate::tenants::{self, State, Tenant};
 
 /// `std.deployment.tenants($includeReaped?)`.
 pub const TENANTS: &str = "std.deployment.tenants";
-/// Every op this module serves.
-pub const OPS: [&str; 1] = [TENANTS];
 
 /// One database target and the tenants on it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -24,9 +24,10 @@
 //! | Identity service account page | on | on | on |
 //!
 //! The table is [`asks`]. Which platform op falls in which situation is
-//! [`situation_of`]. Every `std.deployment.*` op but the console keys is
-//! the first row. Any other platform write it does not know asks at every
-//! level, so an op added later asks until somebody places it.
+//! on the op's row in the host's op families (`platform_ops/families.rs`),
+//! and in [`situation_of`] for the families not declared there. In that table
+//! every `std.deployment.*` op but the console keys is the first row, and any
+//! other platform write it does not know asks at every level.
 //!
 //! **The per-action settings still override the level** (*"again the dev
 //! decides"*): `ORDO_STEP_UP_EXEMPT_OPS` takes a touch off named ops,
@@ -221,8 +222,13 @@ pub fn asks(level: SecurityLevel, situation: Situation) -> bool {
     }
 }
 
-/// The situation a platform op that changes something falls in. `None` for
-/// an op this table does not place: it asks at every level.
+/// The situation a platform op falls in, for the families the host does not
+/// declare yet. `None` for an op this table does not place: it asks at every
+/// level.
+///
+/// **Ask `ordo_host::security_level::situation_of`, which reads each declared
+/// op's own row first** (`ordo_host::platform_ops`, `families.rs`). A declared
+/// op is not placed here.
 pub fn situation_of(op: &str) -> Option<Situation> {
     use Situation::*;
     let (family, name) = op.rsplit_once('.')?;
@@ -231,14 +237,6 @@ pub fn situation_of(op: &str) -> Option<Situation> {
         // Breaking glass on the rehearsal gate always asks the deployment
         // owner to reauth, at every level (owner, 2026-11-25).
         ("std.deployment", "breakGlassRehearsal") => ConsoleKeys,
-        // A key gives standing access to the deployment as itself. Asked by
-        // default, and `ORDO_STEP_UP_EXEMPT_OPS` takes it off (owner,
-        // 2026-12-27). `rotateKey` is placed before it is built (increment
-        // K5), so it never falls to the row below.
-        ("std.deployment", "issueKey" | "rotateKey" | "revokeKey") => ApiKeys,
-        // A prune destroys part of a tenant's audit record for good, so it
-        // asks where destroying a tenant does.
-        ("std.deployment", "pruneLog") => DeletingTenant,
         // Every other act on the deployment is deploying, versions or the
         // deployment's settings, the ruling's first row. Moving a tenant's
         // version (`pin`) asks no touch at any level
@@ -262,68 +260,18 @@ pub fn situation_of(op: &str) -> Option<Situation> {
         ("std.space", "delete" | "reap") => DeletingTenant,
         ("std.space", "export" | "import" | "download") => ExportImport,
         ("std.space", "attachBucket" | "detachBucket" | "attestTo") => TenantStorage,
-        (
-            "std.space",
-            "recoverMember"
-            | "approveMemberRecovery"
-            | "setRecoveryPolicy"
-            | "resetCredential"
-            | "setTemporaryPassword"
-            | "objectToCase",
-        ) => Recovery,
-        ("std.identity", _) => Recovery,
         ("std.delegation", "approve") => ApprovingDelegation,
-        // Who is in the tenant, what they may call, who may come in and how,
-        // what is shared, and the tenant's own settings.
+        // Who is in the tenant, what they may call, and whether it runs.
         (
             "std.space",
-            "admit"
-            | "setRole"
-            | "remove"
-            | "invite"
-            | "revokeInvitation"
-            | "suspend"
-            | "reinstate"
-            | "leave"
-            | "setAdmission"
-            | "createGroup"
-            | "deleteGroup"
-            | "addToGroup"
-            | "removeFromGroup"
-            | "createPerson"
-            | "setMemberAccess"
-            | "setOpAccess"
-            | "resetOpAccess"
-            | "share"
-            | "shareLink"
-            // Letting another deployment's calling space in gives lasting
-            // reach to chosen data, as a share link does (owner,
-            // 2026-12-15, `federation-service-calls-past-own-space` ask 2).
-            | "setGrantee"
-            | "revokeShare"
-            | "revokeLink"
-            | "setLinkMaxOpens"
-            | "setLinkPassword"
-            | "setShareLinkLifetime"
-            | "setLinkPasswordLimits"
-            | "setPasswordSlowdown"
-            | "setSessionPolicy"
-            | "pause"
-            | "resume",
+            "admit" | "setRole" | "remove" | "suspend" | "reinstate" | "leave" | "createGroup"
+            | "deleteGroup" | "addToGroup" | "removeFromGroup" | "setMemberAccess" | "setOpAccess"
+            | "resetOpAccess" | "pause" | "resume",
         ) => Membership,
-        // A tenant's own ways in and the pages that may call it. A stolen
-        // session that adds a provider or an origin keeps a way in after the
-        // session ends: lasting harm, so it reads as account security.
-        ("std.space", "addConnection" | "updateConnection" | "retireConnection" | "setOrigins") => {
-            AccountSecurity
-        }
-        // A tenant's own touches: lowering one is lasting harm a stolen
-        // session could do, so it reads as account security. The tenant's
-        // own choice never reaches this op (`tenant_touches::NEVER_CHOSEN`).
-        ("std.space", "setTouch") => AccountSecurity,
-        // Taking over a tenant's ownership is the succession half of
-        // recovery (owner succession, 2026-10-24).
-        ("std.space", "succeedOwner") => Recovery,
+        // A tenant's own ways in. A stolen session that adds a provider keeps
+        // a way in after the session ends: lasting harm, so it reads as
+        // account security.
+        ("std.space", "addConnection" | "updateConnection" | "retireConnection") => AccountSecurity,
         _ => return None,
     })
 }

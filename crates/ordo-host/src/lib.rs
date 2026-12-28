@@ -132,8 +132,8 @@ pub use ordo_signin::{
     access_template, ceremonies, contact_email, credentials, email_code, enrolment, federation,
     guess_limits, identity_keys, identity_removal, layered_limits, oidc, passkeys, pgsync,
     principal_directory, recovery_codes, recovery_settings, renewal, second_factor_store,
-    second_factors, security_level, session_policy, sessions, store_failure, tenant_identities,
-    tenant_origins, tickets,
+    second_factors, session_policy, sessions, store_failure, tenant_identities, tenant_origins,
+    tickets,
 };
 
 // Evolution is the crate `ordo-evolution` (plan-host-split.md,
@@ -176,6 +176,14 @@ pub use ordo_evolution::op_catalog::{
     build_specs, cost_class, grant_pins, manifest, manifests, op_pin, syncability,
 };
 pub(crate) use ordo_evolution::op_catalog::{count_pair, param_ty_of};
+
+/// Security levels: the levels and the situations in sign-in; which op falls
+/// in which situation in the op families (`platform_ops::families`), over
+/// sign-in's table for the ops no family declares yet.
+pub mod security_level {
+    pub use crate::platform_ops::families::{asks_for_op, situation_of};
+    pub use ordo_signin::security_level::*;
+}
 
 /// Admission: the policy in sign-in, the op surface in the host
 /// (`admission_ops`). One path for both, so no caller changes.

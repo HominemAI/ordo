@@ -2254,3 +2254,4 @@
 {"seq": 2257, "item": "share-link-secret-in-replay-cache", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 2258, "item": "security-events-deadlock-two-replicas", "ask": 1, "at": "2026-12-28T00:47:24Z", "status": "open", "text": "Yes", "source": "page", "read": true}
 {"seq": 2259, "item": "security-events-deadlock-two-replicas", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "Go ahead and merge", "source": "record", "read": true}
+{"seq": 2260, "item": "solid-audit-9-findings-3-of", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "Merge.", "source": "record", "read": true}

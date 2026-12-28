@@ -68,3 +68,15 @@ fn a_rename_keeps_both_values() {
     assert_eq!(names, ["person", "team"]);
     assert_eq!(row, r#"{"person":"Ada","team":"Editors"}"#);
 }
+
+/// A group key has no rename of its own. A projection before the group does.
+#[test]
+fn a_projection_rename_keeps_two_group_keys_apart() {
+    let (_, names, _) = answered(
+        SRC,
+        "seats[person: person.displayName, team: team.displayName]\n\
+         group person, team { n: count }",
+        &["Ada", "Editors", "2"],
+    );
+    assert_eq!(names, ["person", "team", "n"]);
+}

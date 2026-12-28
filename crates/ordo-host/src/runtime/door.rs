@@ -216,6 +216,9 @@ pub(super) struct PlatformWiring<'a> {
     /// The owners the deployment names, for the first apply
     /// ([`crate::first_program`]).
     pub(super) named_owners: Option<crate::first_program::NamedOwners>,
+    /// The key `std.deployment.pruneLog` checks a cut with when the caller
+    /// gives none: the prune worker's.
+    pub(super) prune_verifier: Option<ordo_commandlog::CheckpointVerifier>,
     /// Recovery, filled in once the authentication state has built it. The
     /// deployment owner's recovery ops hold this and refuse until it is set.
     pub(super) recovery: crate::identity_ops::RecoveryHandle,
@@ -630,6 +633,19 @@ async fn with_admission_settings(
     Ok(ops)
 }
 
+/// The listeners each tenant's version declares, for the ops over its
+/// command log: `None` for a tenant whose version this node has not loaded.
+fn listeners_served(serving: Option<&Arc<Deployment>>) -> crate::command_log_ops::Served {
+    let serving = serving.cloned();
+    Arc::new(move |space: &str| {
+        let (loaded, _) = serving.as_ref()?.for_space(space).ok()?;
+        Some(crate::routines::listener_keys(
+            &loaded.fixture.schema,
+            &loaded.version,
+        ))
+    })
+}
+
 /// The sign-in settings ops, touches, secrets, function runs, console keys,
 /// guests and admission.
 async fn with_account_ops(
@@ -663,6 +679,15 @@ async fn with_account_ops(
     ops = ops.with_fn_runs(Arc::new(crate::fn_runs::FnRunOps {
         control: w.pool.clone(),
         home: w.home.0.clone(),
+    }));
+    ops = ops.with_command_log(Arc::new(crate::command_log_ops::CommandLogOps {
+        control: w.pool.clone(),
+        pools: w.pools.clone(),
+        home: w.home.0.clone(),
+        served: listeners_served(w.serving),
+        verifier: w.prune_verifier.clone(),
+        stream: Some(stream.clone()),
+        now: now.clone(),
     }));
     if let Some(keys) = w.console_keys.clone() {
         ops = ops.with_console_keys(Arc::new(crate::console_keys::ConsoleKeyOps {

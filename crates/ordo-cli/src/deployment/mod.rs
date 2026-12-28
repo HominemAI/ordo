@@ -39,7 +39,7 @@
 //! | 2 | usage: a missing or unknown flag |
 //! | 3 | **verification failed** — the chain is broken, or could not be read |
 //! | 4 | **intact, and not all of it was read** — every hash holds, and some entries are in a form a newer Ordo wrote |
-//! | 5 | the question could not be answered (`ordo triggers show`): no database, or the record cannot say |
+//! | 5 | the question could not be answered (`ordo triggers show`): the door did not answer, or the record cannot say |
 //!
 //! 3 is separate from 1 on purpose. "The chain at index 41 does not
 //! recompute" and "I could not reach the database" must page different
@@ -82,10 +82,9 @@ mod version_settings;
 mod versions;
 
 pub(crate) use apply::{direct_peer_client, render_apply, served_version};
-pub(crate) use connect::{attachment, connect, control_pool, directory_pool, tenant_pool};
+pub(crate) use connect::connect;
 pub use dispatch::{run, run_with_input};
-pub(crate) use door::{door_only, DOOR_FLAGS};
+pub(crate) use door::{door_only, tenant_door, DOOR_FLAGS};
 pub use flags::Flags;
 pub use outcome::Outcome;
-pub(crate) use version_changes::UNATTRIBUTED_OWNER;
 pub(crate) use version_lines::{labelled, numbered};

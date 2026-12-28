@@ -564,7 +564,7 @@ is planned at apply time, labelled by class, and only additive changes are sent.
 ```
 ordo plan    examples/concepts/05-version-2.ordo --host https://ordo.example.com    # read-only report, through the door
 ordo apply   examples/concepts/05-version-2.ordo --host https://ordo.example.com   # the additive part, store and activate
-ordo deploys                                                       # stored, serving, every re-point
+ordo deploys --host https://ordo.example.com                                       # stored, serving, every re-point
 ordo rollback --version abc123def456… --confirm-deployment <domain> --host https://ordo.example.com
 ```
 

@@ -72,6 +72,11 @@ async function edits(site: Site, count: number, doors = site.doors): Promise<str
   return ids;
 }
 
+/** What an `ordo` command about the tenant needs to go through `door` as the deployment owner. */
+const through = (site: Site, door: string) => [
+  '--space', site.space, '--home', 'system', '--host', door, '--token', site.admin['Authorization']!.replace(/^Bearer /, ''),
+];
+
 async function stamps(site: Site): Promise<Record<string, number>> {
   const found = await sql('SELECT "id", "stamps" FROM "pageEdits"', site.space, site.s);
   return Object.fromEntries(found.map(([id, n]) => [id!, Number(n)]));
@@ -312,7 +317,7 @@ test('a run held by a replica that is killed is finished by the other, once', as
       await expect.poll(() => stamps(site)).toEqual(once(ids));
 
       const hostEnv = JSON.parse(await readFile(`${isolated}/host-env.json`, 'utf8')) as Record<string, string>;
-      const shown = await exec(site.s.ordo, ['triggers', 'show', '--space', site.space, '--run', runKey], { env: { ...process.env, ...hostEnv } });
+      const shown = await exec(site.s.ordo, ['triggers', 'show', '--run', runKey, ...through(site, site.s.doorB)], { env: { ...process.env, ...hostEnv } });
       expect(shown.stdout).toContain('COMMITTED');
       expect(shown.stdout).toContain('stampPageEdits@');
 
@@ -351,7 +356,8 @@ test('a run held by a replica that is killed is finished by the other, once', as
 // for its own edits to age past it, then prunes them away.
 test('after a prune, a change runs once and nothing is run again', async ({ request }, info) => {
   test.setTimeout(300_000);
-  const env = { ORDO_LOG_UNDO_HORIZON_SECS: '60', ORDO_CHECKPOINT_KEY: '3'.repeat(64), ORDO_CHECKPOINT_KEY_ID: 'e2e' };
+  // The owner here is a guest session, which cannot give the reauth a prune asks for.
+  const env = { ORDO_STEP_UP_EXEMPT_OPS: 'std.deployment.pruneLog', ORDO_LOG_UNDO_HORIZON_SECS: '60', ORDO_CHECKPOINT_KEY: '3'.repeat(64), ORDO_CHECKPOINT_KEY_ID: 'e2e' };
   await withSite(request, info, env, async site => {
     const hostEnv = JSON.parse(await readFile(`${isolated}/host-env.json`, 'utf8')) as Record<string, string>;
     const ordo = async (...args: string[]) => (await exec(site.s.ordo, args, { env: { ...process.env, ...hostEnv }, timeout: 240_000 })).stdout;
@@ -366,7 +372,7 @@ test('after a prune, a change runs once and nothing is run again', async ({ requ
     ids.push(...await edits(site, 2));
     await expect.poll(() => unstamped(site), { timeout: 60_000 }).toBe(0);
     await drained(site);
-    const prune = ['prune', '--space', site.space, '--db', site.space, '--key-id', 'e2e', '--public-key', publicKey];
+    const prune = ['prune', ...through(site, site.s.door), '--key-id', 'e2e', '--public-key', publicKey];
     await expect.poll(async () => Number(/horizon at position (\d+)/.exec(await ordo(...prune, '--dry-run'))![1]), {
       timeout: 90_000, intervals: [2000], message: 'the checkpointed entries pass the 60 s horizon',
     }).toBeGreaterThanOrEqual(upto);

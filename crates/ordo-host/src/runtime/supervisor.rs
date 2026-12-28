@@ -745,8 +745,9 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
     }
 }
 
-/// The verifying key the prune worker checks its cut point with.
-fn prune_verifier() -> Option<ordo_commandlog::CheckpointVerifier> {
+/// The verifying key a prune checks its cut point with: the worker's, and
+/// `std.deployment.pruneLog`'s when the caller gives none.
+pub(super) fn prune_verifier() -> Option<ordo_commandlog::CheckpointVerifier> {
     let id = std::env::var("ORDO_CHECKPOINT_KEY_ID").ok()?;
     let hex = std::env::var("ORDO_CHECKPOINT_PUBKEY").ok()?;
     ordo_commandlog::CheckpointVerifier::from_public_hex(id, &hex).ok()

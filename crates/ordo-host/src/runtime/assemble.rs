@@ -29,7 +29,7 @@ use super::door::{
     door_for, platform_ops_for, BootDoor, CredentialWiring, MemberWiring, PlatformWiring,
 };
 use super::now_secs;
-use super::supervisor::start_supervisor;
+use super::supervisor::{prune_verifier, start_supervisor};
 // Defined beside the routines that build it; the old path stays.
 pub use crate::routines::TriggerWiring;
 
@@ -433,6 +433,7 @@ async fn assemble_program(
             member_wiring(&boot, &cfg.auth, cfg.token_secret, &access, &revocations).await?,
         ),
         named_owners: crate::first_program::NamedOwners::of(&space.0, &cfg.deployment_owners),
+        prune_verifier: prune_verifier(),
     })
     .await?;
 

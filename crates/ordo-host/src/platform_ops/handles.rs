@@ -162,6 +162,10 @@ pub struct PlatformOps {
     /// Function runs and their logs ([`crate::fn_runs`]). `None` is an
     /// assembly that registered the ops and wired nothing, which they refuse.
     pub fn_runs: Option<Arc<crate::fn_runs::FnRunOps>>,
+    /// Pruning, log cursors and routine runs ([`crate::command_log_ops`]).
+    /// `None` is an assembly that registered the ops and wired nothing,
+    /// which they refuse.
+    pub command_log: Option<Arc<crate::command_log_ops::CommandLogOps>>,
     /// The list of tenants' state ([`crate::fleet`], G4). `None` is an
     /// assembly that registered the op and wired nothing, which it says.
     pub tenant_list: Option<Arc<crate::fleet::TenantListOps>>,
@@ -274,6 +278,7 @@ impl PlatformOps {
             grant_keys: None,
             secrets: None,
             fn_runs: None,
+            command_log: None,
             tenant_list: None,
             settings: None,
             quotas: None,
@@ -480,6 +485,14 @@ impl PlatformOps {
 
     pub fn with_fn_runs(mut self, ops: Arc<crate::fn_runs::FnRunOps>) -> PlatformOps {
         self.fn_runs = Some(ops);
+        self
+    }
+
+    pub fn with_command_log(
+        mut self,
+        ops: Arc<crate::command_log_ops::CommandLogOps>,
+    ) -> PlatformOps {
+        self.command_log = Some(ops);
         self
     }
 

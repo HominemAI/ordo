@@ -1488,6 +1488,7 @@ impl History {
             "activations": self.activations.iter().map(|a| json!({
                 "seq": a.seq,
                 "version": a.version,
+                "ordinal": self.ordinals.get(&a.version),
                 "at": a.at.0,
                 "actor": a.actor,
             })).collect::<Vec<_>>(),

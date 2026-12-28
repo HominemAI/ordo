@@ -2222,7 +2222,7 @@ async fn a_run_executed_twice_commits_once_and_both_executions_finish() {
     let bound = rt.spaces.resolve(SPACE).await.expect("resolves");
     let f = bound.view.fixture.clone();
     let old = move |db: &dyn ordo_write::write::WriteDb, log: &mut ordo_conformance::WriteLog| {
-        log.act_as_routine(Some("tick@old".into()));
+        log.act_as_woken(Actor::Routine("tick@old".into()));
         f.run_write_on(
             db,
             log,
@@ -3958,6 +3958,18 @@ const OPS_CODE: &[(&str, &str)] = &[
 /// One run of `function`, handed to the runner as the worker hands it, for
 /// the rows `ids`.
 async fn run_function(rt: &runtime::Runtime, function: &str, ids: &[String]) -> Result<(), String> {
+    run_function_on(rt, rt.functions.clone(), function, ids)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// [`run_function`] on a given engine, with the failure as the worker reads it.
+async fn run_function_on(
+    rt: &runtime::Runtime,
+    functions: Arc<ordo_host::functions::HostFunctions>,
+    function: &str,
+    ids: &[String],
+) -> Result<(), ordo_fault::Fail> {
     use ordo_host::routines::{trigger_key, FunctionSlot, RoutineRunner};
     let live = rt.deployment.current();
     let decl = live
@@ -3969,7 +3981,7 @@ async fn run_function(rt: &runtime::Runtime, function: &str, ids: &[String]) -> 
         .expect("declared");
     let (trigger, _) = decl.trigger.as_ref().expect("a trigger");
     let slot = FunctionSlot::default();
-    assert!(slot.set(rt.functions.clone()).is_ok());
+    assert!(slot.set(functions).is_ok());
     let runner = RoutineRunner {
         spaces: rt.spaces.clone(),
         each_max: 500,
@@ -3989,7 +4001,6 @@ async fn run_function(rt: &runtime::Runtime, function: &str, ids: &[String]) -> 
         .run(&run, &rt.pool, &live.version, &|| 1_800_000_000, None)
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 /// Every command group in the tenant's chain made by `function` itself.
@@ -4114,4 +4125,66 @@ async fn a_triggered_function_over_its_wall_time_names_what_to_raise() {
         "{e}"
     );
     assert_eq!(fn_runs(&pool, "slow").await[0][2], "function_timeout");
+}
+
+struct NoFetch;
+
+#[async_trait::async_trait]
+impl ordo_fn::FnFetch for NoFetch {
+    async fn fetch(
+        &self,
+        _: &str,
+        _: ordo_fn::FnFetchRequest,
+    ) -> Result<ordo_fn::FnFetchResponse, ordo_fn::FetchError> {
+        panic!("no outbound call here")
+    }
+
+    async fn mac(
+        &self,
+        _space: &str,
+        _req: ordo_fn::FnMacRequest,
+    ) -> Result<ordo_fn::FnMacAnswer, ordo_fn::FetchError> {
+        panic!("this double holds no secret")
+    }
+}
+
+/// A run the engine has no room for, or whose function this node has not
+/// loaded, executed nothing. It answers its store's class, which the worker
+/// puts back with no attempt counted, and leaves no `$fnruns` row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggered_function_with_no_room_or_not_loaded_is_not_a_failed_run() {
+    const DB: &str = "ordo_rt_fn_no_room";
+    let pool = deploy_with_code(DB, OPS_FNS, OPS_CODE).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let full = Arc::new(ordo_host::functions::HostFunctions::new(
+        ordo_fn::HostConfig {
+            per_space: 0,
+            ..ordo_fn::HostConfig::default()
+        },
+        Default::default(),
+        rt.spaces.clone(),
+        pool.clone(),
+        Arc::new(NoFetch),
+        Arc::new(ordo_host::functions::NoCallScrub),
+    ));
+    let not_loaded = run_function_on(&rt, full.clone(), "nightly", &[])
+        .await
+        .expect_err("no code is loaded");
+    assert!(
+        not_loaded.store_class().is_some() && not_loaded.to_string().contains("not loaded yet"),
+        "{not_loaded}"
+    );
+    let live = rt.deployment.current();
+    full.reload(&pool, &live.version, &live.fixture.schema)
+        .await
+        .expect("the functions load");
+    let busy = run_function_on(&rt, full, "nightly", &[])
+        .await
+        .expect_err("the tenant has no room");
+    assert_eq!(
+        busy.store_class(),
+        Some(ordo_fault::FaultClass::Busy),
+        "{busy}"
+    );
+    assert!(fn_runs(&pool, "nightly").await.is_empty());
 }

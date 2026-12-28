@@ -939,10 +939,16 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
     let setup_ok = tenant_setup["stuck"]
         .as_array()
         .is_none_or(|s| s.is_empty());
+    // Owner, 2026-12-27: a database that stays busy for the workers is
+    // raised here and in the log. Degraded and still 200, and nothing on
+    // `/health/ready`: the deployment serves, and taking a replica out would
+    // give the others its load.
+    let busy = state.supervisor.as_ref().and_then(|s| s.busy_database());
+    let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none();
     (
         StatusCode::OK,
         Json(json!({
-            "status": if db_ok && epoch.is_some() && audit_ok && setup_ok { "ok" } else { "degraded" },
+            "status": if healthy { "ok" } else { "degraded" },
             "security_stream": security,
             // R3. `null` is a process with no supervisor — the dev
             // embedding and the conformance harness — and it is a different
@@ -981,6 +987,9 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
                 // Envelope-tier: what kind of dependency and where, never a
                 // credential.
                 "driver": "tokio-postgres (simple/text protocol)",
+                // `null` unless the database has turned a worker away as
+                // busy for longer than `ORDO_WORKER_BUSY_RAISE_SECS`.
+                "busy": busy,
             },
             // When a sealed value last opened under each key epoch, and
             // the first failure since (owner, 2026-10-23). Read from the

@@ -13,10 +13,17 @@ use ordo_exec::spacedb;
 use ordo_exec::triggers;
 use ordo_exec::usage;
 
+use crate::auth::store_failure::auth_fault;
 use crate::metrics::Metrics;
 use crate::quotas::PgQuotas;
 use crate::settings_declared;
 use crate::worker::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
+use ordo_fault::{FaultClass, StoreFault};
+
+/// A task of a worker's that did not come back.
+fn stopped(what: &str, e: tokio::task::JoinError) -> StoreFault {
+    StoreFault::caused_by(FaultClass::Broken, format!("{what}: {e}"), e)
+}
 
 /// How much log one drain pass reads. `Progress::more` carries the rest, so
 /// this is a chunk size and not a ceiling.
@@ -293,7 +300,7 @@ impl Worker for CommandlogCheckpoint {
             {
                 Ok(ordo_exec::undo::Checkpointed::AlreadyAt(_)) => Ok(Progress::idle()),
                 Ok(_) => Ok(Progress::did(1)),
-                Err(e) => Err(WorkerError(e.to_string())),
+                Err(e) => Err(WorkerError::of(e)),
             }
         })
     }
@@ -557,7 +564,7 @@ impl Worker for CommandlogPrune {
                 // Not a refusal: a space with no qualifying checkpoint is a
                 // space whose anchor has not come round yet.
                 Ok(ordo_exec::prune::Pruned::NothingToPrune { .. }) => Ok(Progress::idle()),
-                Err(e) => Err(WorkerError(e.to_string())),
+                Err(e) => Err(WorkerError::of(e)),
             }
         })
     }
@@ -710,7 +717,7 @@ impl Worker for UsageRollup {
                 .pools()
                 .targets()
                 .await
-                .map_err(|e| WorkerError(format!("usage.rollup: the target list: {e}")))?;
+                .map_err(|e| ordo_exec::store_fault_in("the target list", e))?;
 
             // Every space with chain entries anywhere, paired with the pool
             // that reaches it. **An unreachable target no longer aborts the
@@ -962,7 +969,7 @@ impl Worker for KeysReseal {
                 chunk: self.chunk,
                 stores: self.stores.as_deref(),
             };
-            match engine.step(ctx.now()).await? {
+            match engine.step(ctx.now()).await.map_err(WorkerError::of)? {
                 reseal::Step::Idle | reseal::Step::Blocked { .. } => Ok(Progress::idle()),
                 reseal::Step::Moved { done, .. } => Ok(Progress::did(done)),
                 reseal::Step::Reopened { .. } => Ok(Progress::idle()),
@@ -1116,7 +1123,7 @@ impl Worker for BlobGc {
                 .pools()
                 .targets()
                 .await
-                .map_err(|e| WorkerError(format!("blob.gc: the target list: {e}")))?;
+                .map_err(|e| ordo_exec::store_fault_in("the target list", e))?;
             let loaded = ctx.deployment.current();
             let schema = &loaded.fixture.schema;
             // Tombstones are stamped in milliseconds; the supervisor's clock
@@ -1129,6 +1136,8 @@ impl Worker for BlobGc {
             let mut units = 0u64;
             let mut swept = 0usize;
             let mut notes: Vec<String> = Vec::new();
+            // Why each database that was not swept was not.
+            let mut unswept: Vec<FaultClass> = Vec::new();
             let mut miss = |cause: &str, note: String| {
                 ctx.metrics
                     .incr(crate::metrics::BLOB_GC_UNCOLLECTED, &[("cause", cause)]);
@@ -1138,6 +1147,7 @@ impl Worker for BlobGc {
                 let pool = match &t.pool {
                     Ok(p) => p,
                     Err(e) => {
+                        unswept.push(FaultClass::Broken);
                         miss(
                             "target",
                             format!("{}: not reached, so not swept: {e}", t.label),
@@ -1146,16 +1156,19 @@ impl Worker for BlobGc {
                     }
                 };
                 if let Err(e) = ordo_exec::prune::ensure_tables(pool).await {
+                    unswept.push(e.class());
                     miss("database", format!("{}: the floor's tables: {e}", t.label));
                     continue;
                 }
                 if let Err(e) = ordo_exec::cadence::ensure_tables(pool).await {
+                    unswept.push(e.class());
                     miss("database", format!("{}: the floor's tables: {e}", t.label));
                     continue;
                 }
                 let spaces = match ordo_exec::blobgc::spaces_with_objects(pool).await {
                     Ok(s) => s,
                     Err(e) => {
+                        unswept.push(e.class());
                         miss("database", format!("{}: the reference set: {e}", t.label));
                         continue;
                     }
@@ -1209,10 +1222,13 @@ impl Worker for BlobGc {
                 eprintln!("worker blob.gc: {n}");
             }
             if swept == 0 && !targets.is_empty() {
-                return Err(WorkerError(format!(
-                    "no database could be swept: {}",
-                    notes.join("; ")
-                )));
+                let class = if unswept.iter().all(|c| c.is_busy()) {
+                    FaultClass::Busy
+                } else {
+                    FaultClass::Broken
+                };
+                let why = format!("no database could be swept: {}", notes.join("; "));
+                return Err(StoreFault::of_class(class, why).into());
             }
             Ok(if units == 0 {
                 Progress::idle()
@@ -1291,9 +1307,8 @@ impl Worker for ProvisioningReconciler {
             // The sweep itself lives on `tenants`, beside the table it is
             // about and testable without a supervisor. This worker is the
             // cadence and the leadership, nothing more.
-            let timed_out = crate::tenants::time_out_stale(&ctx.pool, self.timeout.as_secs(), now)
-                .await
-                .map_err(|e| WorkerError(e.to_string()))?;
+            let timed_out =
+                crate::tenants::time_out_stale(&ctx.pool, self.timeout.as_secs(), now).await?;
             Ok(if timed_out == 0 {
                 Progress::idle()
             } else {
@@ -1383,10 +1398,10 @@ impl Worker for AccessRefresh {
                 &self.credentials,
             )
             .await
-            .map_err(|e| WorkerError(format!("the door could not be rebuilt: {e}")))?;
+            .map_err(|e| e.into_fault().within("the door could not be rebuilt"))?;
             if let Some(bus) = &self.bus {
                 bus.refresh().await.map_err(|e| {
-                    WorkerError(format!("live updates could not be refreshed: {e}"))
+                    ordo_exec::store_fault_in("live updates could not be refreshed", e)
                 })?;
             }
             Ok(Progress {
@@ -1419,12 +1434,11 @@ impl Worker for TenantOriginsRefresh {
     }
     fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let n = self.origins.load().await.map_err(|e| {
-                WorkerError(format!(
-                    "the tenants' origins could not be read (store {}): {e}",
-                    e.class()
-                ))
-            })?;
+            let n = self
+                .origins
+                .load()
+                .await
+                .map_err(|e| e.within("the tenants' origins could not be read"))?;
             Ok(Progress {
                 units: n as u64,
                 more: false,
@@ -1457,18 +1471,12 @@ impl Worker for SecondStepLevelsRefresh {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let n = self
-                .levels
-                .load(&ctx.pool)
-                .await
-                .map_err(|e| WorkerError(e.to_string()))?;
+            let n = self.levels.load(&ctx.pool).await?;
             // The same row holds the connections a tenant accepts a two-step
             // claim from (`plan-auth-federated.md` §8.2), re-read on the
             // same tick for the same reason.
             if let Some(acceptance) = crate::presence::upstream() {
-                crate::admission::load_presence_from(&ctx.pool, &acceptance)
-                    .await
-                    .map_err(|e| WorkerError(e.to_string()))?;
+                crate::admission::load_presence_from(&ctx.pool, &acceptance).await?;
             }
             Ok(Progress {
                 units: n as u64,
@@ -1553,15 +1561,14 @@ impl Worker for CeremonySweep {
             let email = self.email.clone();
             let now = ordo_identity::Timestamp(crate::runtime::now_secs());
             let swept = tokio::task::spawn_blocking(move || {
-                let mut n = store.sweep(now).map_err(|e| e.to_string())?;
+                let mut n = store.sweep(now).map_err(|e| e.0)?;
                 if let Some(email) = email {
-                    n += email.sweep(now.0).map_err(|e| e.0.to_string())?;
+                    n += email.sweep(now.0).map_err(|e| e.0)?;
                 }
-                Ok::<u64, String>(n)
+                Ok::<u64, StoreFault>(n)
             })
             .await
-            .map_err(|e| WorkerError(format!("the sweep task failed: {e}")))?
-            .map_err(WorkerError)?;
+            .map_err(|e| stopped("the sweep task failed", e))??;
             Ok(Progress {
                 units: swept,
                 more: false,
@@ -1610,19 +1617,18 @@ impl Worker for RecoverySweep {
                         return Ok(0u64);
                     };
                     let mut dir = auth.lock_directory();
-                    let gone = recovery.sweep(&mut dir).map_err(|e| e.to_string())?;
+                    let gone = recovery.sweep(&mut dir)?;
                     for (authenticator, _, _) in &gone {
                         if let Some(raw) = authenticator.0.strip_prefix("passkey:").and_then(|id| {
                             ordo_identity::passkey::credential_id_from_b64url(id).ok()
                         }) {
-                            passkey.remove_credential(&raw).map_err(|e| e.to_string())?;
+                            passkey.remove_credential(&raw).map_err(auth_fault)?;
                         }
                     }
-                    Ok::<u64, String>(gone.len() as u64)
+                    Ok::<u64, StoreFault>(gone.len() as u64)
                 })
                 .await
-                .map_err(|e| WorkerError(format!("the sweep task failed: {e}")))?
-                .map_err(WorkerError)?;
+                .map_err(|e| stopped("the sweep task failed", e))??;
             Ok(Progress {
                 units: swept,
                 more: false,
@@ -1684,24 +1690,19 @@ impl Worker for SessionsRefresh {
             self.store
                 .refresh()
                 .await
-                .map_err(|e| WorkerError(format!("the deny list could not be re-read: {e}")))?;
+                .map_err(|e| e.0.within("the deny list could not be re-read"))?;
             if let Some(renewals) = self.renewals.clone() {
                 let now = crate::runtime::now_secs();
                 tokio::task::spawn_blocking(move || renewals.sweep(now))
                     .await
-                    .map_err(|e| WorkerError(format!("the renewal sweep stopped: {e}")))?
-                    .map_err(|e| WorkerError(format!("idle renewals could not be dropped: {e}")))?;
+                    .map_err(|e| stopped("the renewal sweep stopped", e))?
+                    .map_err(|e| e.within("idle renewals could not be dropped"))?;
             }
             if let Some(policies) = &self.policies {
                 policies
                     .sweep(crate::runtime::now_secs())
                     .await
-                    .map_err(|e| {
-                        WorkerError(format!(
-                            "ended sessions could not be dropped (store {}): {e}",
-                            e.class()
-                        ))
-                    })?;
+                    .map_err(|e| e.within("ended sessions could not be dropped"))?;
             }
             Ok(Progress {
                 units: 1,

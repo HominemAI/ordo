@@ -264,7 +264,7 @@ pub async fn routed_engine(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     let reads = directory::prefetch(control, credentials, template, directory::Scope::All).await;
     build_directory(
         &mut directory::Cache::default(),
@@ -286,7 +286,7 @@ pub async fn build_directory(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     build_directory_served(
         cache,
         reads,
@@ -310,7 +310,7 @@ pub async fn build_directory_served(
     control: &ordo_exec::Pool,
     credentials: &dyn ordo_exec::route::DbCredentials,
     template: &ordo_exec::PoolConfig,
-) -> Result<directory::Directory, String> {
+) -> Result<directory::Directory, ordo_fault::StoreFault> {
     let read = cache.read(reads, control, credentials, template).await?;
     let engine = engine_from_directory_served(
         f,

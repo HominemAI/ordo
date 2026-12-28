@@ -874,6 +874,13 @@ stops first carries it again at its next boot. Once the deployment has an owner 
 can sign in, the next `ordo apply` goes through the door (`--host`) like
 every other command, and `--direct` stays for a host that will not boot.
 
+Without the identity service, the door answers 403 to a first apply, whoever
+sends it: a named owner, or a console key's session. An owner is a row in
+`members`, and the first program creates that table. `ordo apply --host`
+prints the `--direct` command under that refusal, and the boot log prints it
+while no program is applied. With the identity service the first apply goes
+through the door.
+
 The system space's founding member row needs `members`, which a program's
 DDL creates, so on a database with no program the boot mints custody and the
 log says `custody only`. The first `ordo apply` writes the row, on the swap

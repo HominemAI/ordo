@@ -1014,7 +1014,24 @@ impl std::fmt::Display for PruneRefusal {
     }
 }
 
-impl std::error::Error for PruneRefusal {}
+impl std::error::Error for PruneRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            PruneRefusal::Store(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// The store's class when the store is what failed; anything else is broken.
+impl ordo_fault::Faulty for PruneRefusal {
+    fn fault_class(&self) -> ordo_fault::FaultClass {
+        match self {
+            PruneRefusal::Store(e) => e.class(),
+            _ => ordo_fault::FaultClass::Broken,
+        }
+    }
+}
 
 /// Prune a space's chain to its floor.
 ///

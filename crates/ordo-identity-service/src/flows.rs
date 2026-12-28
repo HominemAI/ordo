@@ -1148,8 +1148,9 @@ impl Service {
         let target = target.filter(|t| *t != self.handle());
         let pool = self.0.store.pool();
         if let Some(t) = target {
-            if deployments::get(pool, self.handle(), t).await?.is_none() {
-                return Err(IdentityError::UnknownDeployment(t.to_string()));
+            match deployments::get(pool, self.handle(), t).await? {
+                None => return Err(IdentityError::UnknownDeployment(t.to_string())),
+                Some(d) => d.takes_people()?,
             }
         }
         let tx = pool.begin().await?;

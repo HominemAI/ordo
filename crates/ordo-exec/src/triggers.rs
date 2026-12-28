@@ -1009,11 +1009,9 @@ pub async fn retire_listener(
         },
         ordo_secevent::Relationship::Member,
     );
-    for e in &recorder.drain_all(at) {
-        tx.append_security_entry(e)
-            .await
-            .map_err(|e| format!("the record could not be written: {e}"))?;
-    }
+    tx.append_security_entries(&recorder.drain_all(at))
+        .await
+        .map_err(|e| format!("the record could not be written: {e}"))?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(Some(position))
 }

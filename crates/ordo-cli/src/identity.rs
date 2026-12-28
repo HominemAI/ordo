@@ -210,13 +210,10 @@ async fn record(
         Ok(t) => t,
         Err(e) => return format!("NOT RECORDED ({e}); the case is still open"),
     };
-    let mut n = 0;
-    for e in &entries {
-        if let Err(err) = tx.append_security_entry(e).await {
-            return format!("NOT RECORDED ({err}); the case is still open");
-        }
-        n += 1;
+    if let Err(err) = tx.append_security_entries(&entries).await {
+        return format!("NOT RECORDED ({err}); the case is still open");
     }
+    let n = entries.len();
     match tx.commit().await {
         Ok(()) => format!("{n} entries"),
         Err(e) => format!("NOT RECORDED ({e}); the case is still open"),

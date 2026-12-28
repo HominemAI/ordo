@@ -96,6 +96,17 @@ export type TokenSource = string | (() => string | Promise<string>);
 /** The name refusals of `GET /download` carry as their op. */
 export const DOWNLOAD_NAME = 'download';
 
+/**
+ * Ops whose answer holds a secret shown once. The door refuses an
+ * `Idempotency-Key` on them, since it would keep the answer for a retry.
+ */
+const SECRET_ANSWERS: ReadonlySet<string> = new Set(['std.space.shareLink', 'std.deployment.issueKey']);
+
+/** Whether a write to `op` gets an `Idempotency-Key` minted for it. */
+export function mintsIdempotencyKey(op: string): boolean {
+  return !SECRET_ANSWERS.has(op);
+}
+
 /** A person's own download: the zip, and the name the door gave it. */
 export interface OwnDownload {
   readonly blob: Blob;
@@ -462,7 +473,10 @@ export class OrdoClient {
     // Cursors are data, not addressing: the header form keeps them out of
     // proxy logs, browser history and `Referer`.
     if (options.page) headers['X-Ordo-Page'] = options.page;
-    if (write) headers['Idempotency-Key'] = options.idempotencyKey ?? this.#newKey();
+    if (write) {
+      const key = options.idempotencyKey ?? (mintsIdempotencyKey(spec.op) ? this.#newKey() : undefined);
+      if (key !== undefined) headers['Idempotency-Key'] = key;
+    }
     return headers;
   }
 

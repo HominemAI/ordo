@@ -3428,10 +3428,22 @@ impl Runtime {
                 live.manifests.len(),
                 r.summary()
             ),
-            None => println!(
-                "  program     (none): no program is applied, so the door refuses to serve \
-                 the app (503). Run `ordo apply` and this node will swap it in"
-            ),
+            None => {
+                // Without the identity service nobody owns the deployment
+                // until the first program makes `members`.
+                let run = if matches!(
+                    crate::identity_keys::IdentitySettings::from_env(),
+                    Ok(Some(_))
+                ) {
+                    "ordo apply <dir> --host <this deployment>"
+                } else {
+                    "ordo apply <dir> --as <you> --direct"
+                };
+                println!(
+                    "  program     (none): no program is applied, so the door refuses to serve \
+                     the app (503). Run `{run}` and this node will swap it in"
+                );
+            }
         }
         println!("  door        identity tokens; delegations: registry present");
         match &self.auth_label {

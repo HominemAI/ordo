@@ -217,6 +217,14 @@ fn tenant_ready(d: &Deployment, mut done: Value) -> Value {
     panic!("the tenant was not ready in 60 seconds: {last}");
 }
 
+/// Whether `core/client.ts` mints an `Idempotency-Key` for a write to the op
+/// `name` (or the path ending in it): not when the answer holds a secret.
+pub fn takes_key(name: &str) -> bool {
+    !["std.space.shareLink", "std.deployment.issueKey"]
+        .iter()
+        .any(|op| name.ends_with(op))
+}
+
 /// A call to `/op/<name>` as `core/client.ts` sends it.
 pub fn op(
     d: &Deployment,
@@ -237,7 +245,7 @@ pub fn op(
     if !token.is_empty() {
         headers.push(("Authorization", bearer.as_str()));
     }
-    if method != "GET" {
+    if method != "GET" && takes_key(name) {
         headers.push(("Idempotency-Key", key.as_str()));
     }
     if method == "POST" {

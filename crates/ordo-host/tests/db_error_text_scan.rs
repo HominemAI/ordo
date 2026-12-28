@@ -505,8 +505,10 @@ fn the_typed_store_sites_stay_typed() {
         "ordo-evolution/src/grant_names.rs",
         "ordo-evolution/src/tenant_erased.rs",
         "ordo-evolution/src/dual_writes.rs",
+        "ordo-host/src/directory.rs",
         "ordo-host/src/share_accept.rs",
         "ordo-host/src/functions.rs",
+        "ordo-host/src/workers.rs",
         "ordo-host/src/tenant_ops/create.rs",
         "ordo-peer/src/peer_watch.rs",
         "ordo-signin/src/recovery.rs",
@@ -572,22 +574,11 @@ fn the_typed_store_sites_stay_typed() {
             "the CLI override prints it",
         ),
         // A store's error only logged, through text by design: the access
-        // rebuild answers its space `server_busy` whatever the class, and
-        // `WorkerError` is text nothing branches on (`worker.rs`).
-        (
-            "ordo-host/src/directory.rs",
-            5,
-            "the access rebuild's reads; logged as BootRefusal::Engine",
-        ),
+        // rebuild answers its space `server_busy` whatever the class.
         (
             "ordo-host/src/runtime/door.rs",
             1,
             "the access rebuild hook; callers test is_ok or log",
-        ),
-        (
-            "ordo-host/src/workers.rs",
-            3,
-            "the sign-in sweeps' WorkerError, logged",
         ),
     ];
     let sources = sources();

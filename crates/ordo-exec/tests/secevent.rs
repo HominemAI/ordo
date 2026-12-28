@@ -653,3 +653,69 @@ async fn a_drained_window_lands_as_one_entry_per_key_in_the_right_stream() {
     .await
     .unwrap();
 }
+
+// ───────────────────── two replicas, one lock order ──────────────────────
+
+/// Two replicas drain at the same moment, and their queues name the same two
+/// streams in opposite orders. Each batch is one transaction holding both
+/// streams' locks, so locks taken in queue order deadlock here: Postgres
+/// ends one append with 40P01 `deadlock detected`, and `try_append_all`
+/// returns it. Seen in the 2-replica e2e logs on 2026-12-27.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_appending_to_the_same_streams_never_deadlock_and_lose_nothing() {
+    const ROUNDS: u64 = 100;
+    const PAIRS: u64 = 4;
+    let db = "ordo_secevent_two_replicas";
+    let handle = tokio::runtime::Handle::current();
+    // A pool each, as two processes have.
+    let a = PgSecurityStore::new(fresh(db, 2).await, handle.clone());
+    let b = PgSecurityStore::new(fresh(db, 2).await, handle);
+    let system = Scope::Space(SpaceId("system".into()));
+
+    // One round's queue: entries alternating between the two streams.
+    let batch = |who: &str, round: u64, order: [&Scope; 2]| -> Vec<StreamEntry> {
+        (0..PAIRS)
+            .flat_map(|pair| order.map(|scope| (pair, scope)))
+            .map(|(pair, scope)| {
+                StreamEntry::single(
+                    scope.clone(),
+                    Subject::member(who),
+                    &format!("op{}", round * PAIRS + pair),
+                    EventKind::denied(RecordedDecision::OpNotInRole),
+                    Timestamp(1_000 + round),
+                    CorrelationId(format!("cor_{who}_{round}_{pair}")),
+                )
+            })
+            .collect()
+    };
+
+    for round in 0..ROUNDS {
+        let from_a = batch("usr_a", round, [&Scope::Deployment, &system]);
+        let from_b = batch("usr_b", round, [&system, &Scope::Deployment]);
+        let (ra, rb) = tokio::join!(a.try_append_all(&from_a), b.try_append_all(&from_b));
+        assert_eq!(ra.expect("replica a appends"), from_a.len());
+        assert_eq!(rb.expect("replica b appends"), from_b.len());
+    }
+
+    // Nothing lost, nothing twice, and each replica's entries in the order
+    // it queued them, in both streams.
+    let sent: Vec<String> = (0..ROUNDS * PAIRS).map(|n| format!("op{n}")).collect();
+    for scope in [&Scope::Deployment, &system] {
+        let stored = a.try_entries(scope, 0, 10_000).await.unwrap();
+        assert_eq!(stored.len(), 2 * sent.len());
+        for who in ["usr_a", "usr_b"] {
+            let ops: Vec<String> = stored
+                .iter()
+                .filter(|e| e.entry.subject == Subject::member(who))
+                .map(|e| e.entry.op.clone())
+                .collect();
+            assert_eq!(ops, sent, "{who}'s entries in {scope:?}");
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        a.verify(&Scope::Deployment).expect("deployment verifies");
+        a.verify(&system).expect("system verifies");
+    })
+    .await
+    .unwrap();
+}

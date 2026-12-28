@@ -578,7 +578,8 @@ impl Runs {
     /// Most refusals pass: a database that is away, busy, read-only after a
     /// failover or out of disk. A quarantine lasts until the next restart, so
     /// the supervisor hears only of what no waiting mends
-    /// ([`needs_a_change`]).
+    /// ([`needs_a_change`]), and of a busy database, which it never counts and
+    /// raises when it lasts.
     async fn claim_failed(&self, ctx: &WorkerCtx, e: &PoolError) -> Result<(), WorkerError> {
         let n = self.failed_claims.fetch_add(1, Ordering::Relaxed) + 1;
         ctx.metrics
@@ -586,11 +587,10 @@ impl Runs {
         let wait = LOOK_EVERY
             .saturating_mul(1 << n.min(16))
             .min(CLAIM_RETRY_MAX);
-        if needs_a_change(e) {
+        if needs_a_change(e) || e.is_busy() {
             ctx.cancel.sleep(wait).await;
-            return Err(WorkerError(format!(
-                "the database refused to have runs claimed, {n} in a row: {e}"
-            )));
+            let what = format!("the database refused to have runs claimed, {n} in a row");
+            return Err(ordo_exec::store_fault_in(&what, e.clone()).into());
         }
         *held(&self.paused) = Some(Instant::now() + wait);
         eprintln!(

@@ -49,6 +49,18 @@
 //! rollback the power to erase a security record — the property this whole
 //! artifact exists to deny.
 //!
+//! # One lock order
+//!
+//! A transaction may append to several streams, and each stream has its own
+//! lock. Two replicas that took those locks in the order of their own queues
+//! could each hold the one the other waited for: Postgres killed one append
+//! with `deadlock detected` (2026-12-27, the deployment's stream and
+//! `system`'s). So a transaction appends through one call,
+//! [`SecurityLogTx::append_security_entries`], which takes every lock it
+//! needs first, in ascending order of lock key, and there is no call that
+//! appends a single entry and could be repeated in another order. A
+//! transaction makes that call once, after every other lock it takes.
+//!
 //! # Belt and braces
 //!
 //! `(scope, idx)` is the primary key, so two appends that somehow
@@ -64,6 +76,7 @@ use ordo_secevent::chain::{
 use ordo_secevent::store::{StreamCheckpoint, VERIFY_BATCH};
 use ordo_secevent::{Scope, SecurityStore, StreamEntry, StreamError};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 use crate::commandlog::{bytea_of, chain_hash_of, stored_row};
 use crate::{sql_lit, Pool, PoolError, TxConn};
@@ -114,92 +127,48 @@ fn store_err(e: PoolError) -> StreamError {
 // concern (a generic caller cannot name it) does not arise.
 #[allow(async_fn_in_trait)]
 pub trait SecurityLogTx {
-    /// Append one security entry inside this transaction, under the
-    /// stream's own lock. The reasons are on the impl for `TxConn`.
-    async fn append_security_entry(&self, entry: &StreamEntry)
-        -> Result<ChainedEntry, StreamError>;
+    /// Append security entries inside this transaction, each under its
+    /// stream's own lock. Call it once per transaction, with everything the
+    /// transaction records: the reasons are on the impl for `TxConn`.
+    async fn append_security_entries(
+        &self,
+        entries: &[StreamEntry],
+    ) -> Result<Vec<ChainedEntry>, StreamError>;
     /// Record a signed stream checkpoint in this transaction.
     async fn put_security_checkpoint(&self, cp: &StreamCheckpoint) -> Result<(), PoolError>;
 }
 
 impl SecurityLogTx for TxConn {
-    /// Append one security entry inside this transaction, under the
-    /// stream's own lock.
+    /// Append security entries inside this transaction, in the order given,
+    /// each under its stream's own lock.
     ///
-    /// Ordinarily called from [`PgSecurityStore::try_append`], which opens a
-    /// transaction of its own. It is exposed on `TxConn` so a drainer can
-    /// batch a window's worth of entries into one transaction — the entries
-    /// of one closed window belong together, and appending them one
-    /// transaction apiece would pay the lock round trip per entry.
-    async fn append_security_entry(
+    /// Ordinarily called from [`PgSecurityStore::try_append_all`], which
+    /// opens a transaction of its own. It is exposed on `TxConn` for the
+    /// callers whose record must commit with their act.
+    ///
+    /// Every lock is taken before the first entry is written, one per
+    /// stream, in ascending order of [`scope_lock_key`]. That order is the
+    /// same in every process, so two appenders cannot each hold a lock the
+    /// other waits for. The locks last until the commit, so a second call in
+    /// the same transaction could take a lower key after a higher one: pass
+    /// everything in one call.
+    async fn append_security_entries(
         &self,
-        entry: &StreamEntry,
-    ) -> Result<ChainedEntry, StreamError> {
-        let scope = entry.scope.clone();
-        let key = scope.key();
-
-        // The stream's own serialization point, in its own namespace.
-        self.rows(&format!(
-            "SELECT pg_advisory_xact_lock({SECEVENT_LOCK_NS}, {})",
-            scope_lock_key(&scope)
-        ))
-        .await
-        .map_err(store_err)?;
-
-        let head = self
-            .rows(&format!(
-                "SELECT \"idx\", \"hash\" FROM \"$secevents\" WHERE \"scope\" = {} \
-                 ORDER BY \"idx\" DESC LIMIT 1",
-                sql_lit(&key.0)
+        entries: &[StreamEntry],
+    ) -> Result<Vec<ChainedEntry>, StreamError> {
+        let keys: BTreeSet<i32> = entries.iter().map(|e| scope_lock_key(&e.scope)).collect();
+        for key in keys {
+            self.rows(&format!(
+                "SELECT pg_advisory_xact_lock({SECEVENT_LOCK_NS}, {key})"
             ))
             .await
             .map_err(store_err)?;
-        let (next_idx, prev) = match head.first() {
-            Some(row) => {
-                let idx: i64 = row
-                    .first()
-                    .and_then(|c| c.as_deref())
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| StreamError::broken("stream head has no index"))?;
-                let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
-                    .ok_or_else(|| StreamError::broken("stream head has no hash"))?;
-                (idx + 1, hash)
-            }
-            None => (0, ChainHash::GENESIS),
-        };
-
-        let hash = hash_entry(prev, entry);
-        let body = encode_entry(entry);
-        let about_lit = entry
-            .about
-            .as_ref()
-            .map(|s| sql_lit(&s.0))
-            .unwrap_or_else(|| "NULL".into());
-        self.rows(&format!(
-            "INSERT INTO \"$secevents\" \
-             (\"scope\", \"idx\", \"subject\", \"subject_kind\", \"op\", \"kind\", \"about\", \
-              \"first_at\", \"last_at\", \"count\", \"prev\", \"hash\", \"body\") \
-             VALUES ({}, {next_idx}, {}, {}, {}, {}, {about_lit}, {}, {}, {}, {}, {}, {})",
-            sql_lit(&key.0),
-            sql_lit(&entry.subject.render()),
-            sql_lit(entry.subject.kind_str()),
-            sql_lit(&entry.op),
-            sql_lit(entry.kind.label()),
-            entry.first_at.0,
-            entry.last_at.0,
-            entry.count,
-            bytea_lit(&prev.0),
-            bytea_lit(&hash.0),
-            bytea_lit(&body),
-        ))
-        .await
-        .map_err(store_err)?;
-
-        Ok(ChainedEntry {
-            entry: entry.clone(),
-            prev,
-            hash,
-        })
+        }
+        let mut stored = Vec::with_capacity(entries.len());
+        for entry in entries {
+            stored.push(append_locked(self, entry).await?);
+        }
+        Ok(stored)
     }
 
     /// Record a signed stream checkpoint in this transaction.
@@ -218,6 +187,65 @@ impl SecurityLogTx for TxConn {
         .await
         .map(|_| ())
     }
+}
+
+/// Append one entry at its stream's head. The caller holds the stream's lock.
+async fn append_locked(tx: &TxConn, entry: &StreamEntry) -> Result<ChainedEntry, StreamError> {
+    let key = entry.scope.key();
+    let head = tx
+        .rows(&format!(
+            "SELECT \"idx\", \"hash\" FROM \"$secevents\" WHERE \"scope\" = {} \
+                 ORDER BY \"idx\" DESC LIMIT 1",
+            sql_lit(&key.0)
+        ))
+        .await
+        .map_err(store_err)?;
+    let (next_idx, prev) = match head.first() {
+        Some(row) => {
+            let idx: i64 = row
+                .first()
+                .and_then(|c| c.as_deref())
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| StreamError::broken("stream head has no index"))?;
+            let hash = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
+                .ok_or_else(|| StreamError::broken("stream head has no hash"))?;
+            (idx + 1, hash)
+        }
+        None => (0, ChainHash::GENESIS),
+    };
+
+    let hash = hash_entry(prev, entry);
+    let body = encode_entry(entry);
+    let about_lit = entry
+        .about
+        .as_ref()
+        .map(|s| sql_lit(&s.0))
+        .unwrap_or_else(|| "NULL".into());
+    tx.rows(&format!(
+        "INSERT INTO \"$secevents\" \
+             (\"scope\", \"idx\", \"subject\", \"subject_kind\", \"op\", \"kind\", \"about\", \
+              \"first_at\", \"last_at\", \"count\", \"prev\", \"hash\", \"body\") \
+             VALUES ({}, {next_idx}, {}, {}, {}, {}, {about_lit}, {}, {}, {}, {}, {}, {})",
+        sql_lit(&key.0),
+        sql_lit(&entry.subject.render()),
+        sql_lit(entry.subject.kind_str()),
+        sql_lit(&entry.op),
+        sql_lit(entry.kind.label()),
+        entry.first_at.0,
+        entry.last_at.0,
+        entry.count,
+        bytea_lit(&prev.0),
+        bytea_lit(&hash.0),
+        bytea_lit(&body),
+    ))
+    .await
+    .map_err(store_err)?;
+
+    Ok(ChainedEntry {
+        entry: entry.clone(),
+        prev,
+        hash,
+    })
 }
 
 /// What [`PgSecurityStore::try_entries_where`] keeps. Every field unset
@@ -285,13 +313,17 @@ impl PgSecurityStore {
             .begin_for(crate::OpClass::AddressedWrite)
             .await
             .map_err(store_err)?;
-        let stored = tx.append_security_entry(entry).await?;
+        let stored = tx
+            .append_security_entries(std::slice::from_ref(entry))
+            .await?
+            .pop()
+            .ok_or_else(|| StreamError::broken("the append stored no entry"))?;
         tx.commit().await.map_err(store_err)?;
         Ok(stored)
     }
 
     /// Append a closed window's entries in one transaction, under one lock
-    /// acquisition per scope.
+    /// acquisition per scope, taken in the one order every appender uses.
     pub async fn try_append_all(&self, entries: &[StreamEntry]) -> Result<usize, StreamError> {
         if entries.is_empty() {
             return Ok(0);
@@ -301,9 +333,7 @@ impl PgSecurityStore {
             .begin_for(crate::OpClass::AddressedWrite)
             .await
             .map_err(store_err)?;
-        for e in entries {
-            tx.append_security_entry(e).await?;
-        }
+        tx.append_security_entries(entries).await?;
         tx.commit().await.map_err(store_err)?;
         Ok(entries.len())
     }

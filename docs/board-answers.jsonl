@@ -2226,3 +2226,31 @@
 {"seq": 2229, "item": "api-keys-a-key-under-a", "ask": 11, "at": "2026-12-27", "status": "decided", "text": "i believe i answered yes above. Yes (double ask?)", "source": "record", "read": true}
 {"seq": 2230, "item": "api-keys-a-key-under-a", "ask": 13, "at": "2026-12-27", "status": "decided", "text": "yes but should be distinguishable as a SA. It interacts programatically obviously not via the UI so no reauth as you mentioned but similar to how a deployment can manage permissions for their users within the boundaries, the SA should be accountable to the same system.", "source": "record", "read": true}
 {"seq": 2231, "item": "api-keys-a-key-under-a", "ask": 12, "at": "2026-12-27", "status": "decided", "text": "like that really belongs to the tenant as to who can generate those right, like permissions within the boudnary belong at that level. If theyre setting up permissions for the roles within their boundary. [...] ceiling is maybe not how I would look at it, more like the app dev decides what is exposed, and I suppose a paywall or some feature set could make it visible or not. [...] paywall is just an example. There may be other reasons why a tenant owner may generate in some spaces, but an editor also can in others.", "source": "record", "read": true}
+{"seq": 2232, "item": "workers-a-busy-database-counts-toward", "ask": 2, "at": "2026-12-27T23:26:25Z", "status": "open", "text": "yes", "source": "page", "read": true}
+{"seq": 2233, "item": "workers-a-busy-database-counts-toward", "ask": 0, "at": "2026-12-27T23:26:29Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2234, "item": "workers-a-busy-database-counts-toward", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2235, "item": "api-keys-a-key-under-a", "ask": 14, "at": "2026-12-27T23:31:00Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2236, "item": "api-keys-a-key-under-a", "ask": 15, "at": "2026-12-27T23:31:17Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 2237, "item": "api-keys-a-key-under-a", "ask": 16, "at": "2026-12-27T23:32:31Z", "status": "open", "text": "Whatever the dev decides are the defaults - if not defined through whatever means, just the owner should be the default.", "source": "page", "read": true}
+{"seq": 2238, "item": "api-keys-a-key-under-a", "ask": 17, "at": "2026-12-27T23:33:20Z", "status": "open", "text": "yes, but a revocation mechanism needs to be added.", "source": "page", "read": true}
+{"seq": 2239, "item": "api-keys-a-key-under-a", "ask": 18, "at": "2026-12-27T23:33:00Z", "status": "open", "text": "not by default", "source": "page", "read": true}
+{"seq": 2240, "item": "api-keys-a-key-under-a", "ask": 0, "at": "2026-12-27T23:33:25Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2241, "item": "api-keys-a-key-under-a", "ask": 14, "at": "2026-12-27", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2242, "item": "api-keys-a-key-under-a", "ask": 15, "at": "2026-12-27", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 2243, "item": "api-keys-a-key-under-a", "ask": 16, "at": "2026-12-27", "status": "decided", "text": "Whatever the dev decides are the defaults - if not defined through whatever means, just the owner should be the default.", "source": "record", "read": true}
+{"seq": 2244, "item": "api-keys-a-key-under-a", "ask": 17, "at": "2026-12-27", "status": "decided", "text": "yes, but a revocation mechanism needs to be added.", "source": "record", "read": true}
+{"seq": 2245, "item": "api-keys-a-key-under-a", "ask": 18, "at": "2026-12-27", "status": "decided", "text": "not by default", "source": "record", "read": true}
+{"seq": 2246, "item": "console-key-apply-403-on-fresh-deployment", "ask": 1, "at": "2026-12-28T00:20:24Z", "status": "open", "text": "yes,", "source": "page", "read": true}
+{"seq": 2247, "item": "console-key-apply-403-on-fresh-deployment", "ask": 2, "at": "2026-12-28T00:20:30Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 2248, "item": "console-key-apply-403-on-fresh-deployment", "ask": 0, "at": "2026-12-28T00:20:40Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2249, "item": "console-key-apply-403-on-fresh-deployment", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "yes,", "source": "record", "read": true}
+{"seq": 2250, "item": "console-key-apply-403-on-fresh-deployment", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 2251, "item": "api-keys-a-key-under-a", "ask": 19, "at": "2026-12-28T00:21:33Z", "status": "open", "text": "yes", "source": "page", "read": true}
+{"seq": 2252, "item": "api-keys-a-key-under-a", "ask": 20, "at": "2026-12-28T00:22:00Z", "status": "open", "text": "third party service?", "source": "page", "read": true}
+{"seq": 2253, "item": "api-keys-a-key-under-a", "ask": 19, "at": "2026-12-27", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2254, "item": "api-keys-a-key-under-a", "ask": 20, "at": "2026-12-27", "status": "decided", "text": "External Service sounds easier and clearer", "source": "record", "read": true}
+{"seq": 2255, "item": "share-link-secret-in-replay-cache", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "theres nothing built on it. It's not a concern", "source": "record", "read": true}
+{"seq": 2256, "item": "workers-a-busy-database-counts-toward", "ask": 3, "at": "2026-12-27", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2257, "item": "share-link-secret-in-replay-cache", "ask": 2, "at": "2026-12-27", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2258, "item": "security-events-deadlock-two-replicas", "ask": 1, "at": "2026-12-28T00:47:24Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2259, "item": "security-events-deadlock-two-replicas", "ask": 1, "at": "2026-12-27", "status": "decided", "text": "Go ahead and merge", "source": "record", "read": true}

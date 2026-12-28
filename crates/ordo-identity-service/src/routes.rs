@@ -1037,7 +1037,8 @@ async fn deployments_list(State(s): State<Service>, headers: HeaderMap) -> Respo
     )
 }
 
-/// Register a deployment: `{handle, clientOrigins, returnUrls?, signUp?}`.
+/// Register a deployment: `{handle, clientOrigins, returnUrls?, signUp?,
+/// granteeKey?}`, or a program that only calls: `{handle, granteeKey}`.
 /// An admin of the service's own deployment, with a fresh touch, or a
 /// machine key holding the `deployment` grant (the provisioner key made from
 /// `ORDO_IDENTITY_PROVISIONER_KEY`).

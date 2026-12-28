@@ -37,7 +37,8 @@ use std::collections::BTreeSet;
 use ordo_crypto::custody::SpaceId;
 use ordo_exec::route::{target_config, DbCredentials};
 use ordo_exec::spacedb::{self, DbAttachment};
-use ordo_exec::{Pool, PoolConfig, PoolError, TextRow};
+use ordo_exec::{store_fault, Pool, PoolConfig, PoolError, TextRow};
+use ordo_fault::StoreFault;
 
 /// An access engine, and the targets whose members it could not read.
 pub struct Directory {
@@ -364,7 +365,7 @@ impl Cache {
         control: &Pool,
         credentials: &dyn DbCredentials,
         template: &PoolConfig,
-    ) -> Result<DirectoryRead, String> {
+    ) -> Result<DirectoryRead, StoreFault> {
         let mut dialled = reads.0.len();
         for mut read in reads.0 {
             self.force(&mut read);
@@ -375,10 +376,8 @@ impl Cache {
             }
         }
 
-        spacedb::ensure_table(control)
-            .await
-            .map_err(|e| e.to_string())?;
-        let attached = spacedb::all(control).await.map_err(|e| e.to_string())?;
+        spacedb::ensure_table(control).await.map_err(store_fault)?;
+        let attached = spacedb::all(control).await.map_err(store_fault)?;
         let elsewhere: BTreeSet<String> = attached.iter().map(|(s, _)| s.0.clone()).collect();
 
         // A database nobody has run `ordo apply` against has no `members`
@@ -389,16 +388,13 @@ impl Cache {
         // path this mirrors. Without the check a fresh control database would
         // fail the boot on a missing relation instead of booting into the
         // no-program state `Deployment::empty` exists for.
-        let control_applied = control
-            .table_exists("members")
-            .await
-            .map_err(|e| e.to_string())?;
+        let control_applied = control.table_exists("members").await.map_err(store_fault)?;
 
         let mut rows: Vec<TextRow> = if control_applied {
             control
                 .rows(crate::MEMBERS_SQL)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(store_fault)?
                 .into_iter()
                 .filter(|r| space_of(r).is_some_and(|s| !elsewhere.contains(s)))
                 .collect()
@@ -410,7 +406,7 @@ impl Cache {
         let mut tenant = if control_applied {
             let mut t = crate::profile_ops::TenantAccess::read(control)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(store_fault)?;
             t.retain(|s| !elsewhere.contains(s));
             t
         } else {

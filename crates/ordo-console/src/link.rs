@@ -79,8 +79,10 @@ pub enum LinkKind {
 /// How a console without the identity service gets its deployment's
 /// owner, said wherever a link cannot be made: the claim step is gone.
 pub const HOW_TO_LINK: &str = "a console links to its deployment by sign-in, as an owner \
-     the deployment named: register a passkey on the deployment's own sign-in page, set \
-     ORDO_DEPLOYMENT_OWNERS to that principal id and restart it, then link with `sign-in`. \
+     the deployment named. Apply the first program on the server (`ordo apply <dir> --as \
+     <you> --direct`), since a deployment has no owner before it. Register a passkey on the \
+     deployment's own sign-in page, set ORDO_DEPLOYMENT_OWNERS to that principal id and \
+     restart it, then link with `sign-in`. \
      Or move sign-in to the identity service, which needs no link: set \
      ORDO_IDENTITY_DATABASE_URL (or ORDO_IDENTITY_DATABASE_URL_FILE), or set \
      ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true";

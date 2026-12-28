@@ -1,6 +1,6 @@
 {
   "name": "@hominemai/ordo-sdk",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "The generated TypeScript client for an Ordo deployment (ordo.interface/2).",
   "license": "Apache-2.0",
   "repository": {

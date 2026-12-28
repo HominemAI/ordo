@@ -12713,3 +12713,29 @@ to be the most common. That is ask 14 on the same task.
 - **Older published SDKs are not a compatibility concern yet, 2026-12-27** (owner, in chat, `share-link-secret-in-replay-cache`): "theres nothing built on it. It's not a concern". The question: PR 258 makes `std.space.shareLink` and key issue refuse an `Idempotency-Key`, which every published SDK and React client sends on every write, so an app on an older client could no longer make share links. The lead had recommended accepting the header and not keeping the answer; the owner's answer leaves the refusal as built. This is about client packages; data in a live deployment surviving upgrades is a separate rule.
 - **A replacement key is let in by its name, 2026-12-27** (owner, board, `api-keys-a-key-under-a` ask 21): "Yes". The question: a tenant lets a deployment owner's key in by the key's name, so a replacement key with the same name is let in with no new step from the tenant. Reasoning put to the owner: the tenant trusts the deployment owner's named key, and replacing a key should not need every tenant to act. The cost stated with it: a replacement may be narrowed differently.
 - **A triggered function may call a delete in its `uses`, 2026-12-27** (owner, board, `backend-functions-started-by-a-schedule` ask 7): "Yes...". The question: whether a triggered function, which runs as itself and for no person, may call a delete op named in its `uses` without `ORDO_DELEGABLE_OPS` listing that op. Reasoning put to the owner: that setting guards deletes made for a person by a delegated token; a triggered function's `uses` is already its list.
+
+## 2026-12-27: the console and the host it starts (a discussion, NOT a ruling)
+
+- **Not ruled.** The lead recorded this as a ruling too early; the owner: "this is a conversation". The owner's words below are kept as said. The "what is built from it" line is the lead's proposal only, and nothing is built.
+
+- Board task `ordo-login-does-not-work-without`, settled in chat. The lead had filed "ordo login does not work without an identity service" and asked whether the CLI should sign in against the built-in sign-in. The owner's words, in order:
+  - On passing a token by hand: "unacceptable... It should be retrieveable via the console".
+  - "Okay i may be misremembering the identity service original design we can drop my assertion as a requirement for now since it seems a passkey method is allowed. But a deployment owner being able to interact with the deployment is important. you run against an ordo host the deployment doesnt exist before an apply."
+  - "a host is not started alone - it is spawned up by the console which can interact with the host.."
+  - "the console setup should be able to create and generate a key does taht make sense?"
+  - On why the claim code was removed: "because it is stupid and requires serving something publicly".
+  - On the design read back to them: "ok butapplies happen against the ordo host".
+- What is built from it: console setup makes the console's key; the console gives the host it starts the public half through the supervisor's secret files; the owner registers a passkey in the console and gets a short-lived CLI token there; `ordo apply` goes to the host with that token. The console does not apply programs.
+- The lead's reasoning, not the owner's words: nothing is served publicly before the deployment has an owner, which is the fault the owner named in the claim code and which the manual path (open sign-up with `ORDO_AUTH_PROVISIONING=auto-onboard`, then `ORDO_DEPLOYMENT_OWNERS` and a restart) repeats. A reauth stays a person's passkey; a console key never counts as one. A console pointed at a deployment it did not start still links by an owner signing in.
+- The owner's statement that the identity service is not optional was withdrawn by them as a requirement "for now".
+
+## 2026-12-27 (late): the console key and the old paths are cleaned up
+
+- Owner, in chat, after a long discussion: "cleanup the console key then/old paths". Recorded on `remove-old-console-key-sign-in`. This reverses "console key stays", said the same morning on the same task.
+- What the discussion established, each checked in code or docs by the lead:
+  - With the identity service the console never uses a console key; it calls the door with the signed-in person's own token (`crates/ordo-console/src/server.rs`, "A person's call never uses the console key").
+  - The console key's one remaining job is a console reaching a host that has no identity service.
+  - The owner: "the console key would depend on the deployment working is the issue then". It is enrolled on the deployment's own door, which is the dependency the owner ruled against on 2026-10-27 ("if the thing that manages the thing depends on the thing its managing its no bueno").
+  - The owner on the claim code: "because it is stupid and requires serving something publicly". The manual linking path needs sign-up opened on an ownerless host, the same fault.
+- The lead's reading of the scope, not the owner's words: the console key, the console's own sign-in, the manual linking steps, the first-apply opening for a host with no identity service (PR 262) and the `--direct` first-apply text (PR 255). `--direct` itself stays as break-glass. An upgrade must lock nobody out (owner, 2026-10-27: "Upgrade should affect nothing").
+- Not decided: the owner's concern that the identity service going down "could provide problems". Its database is the single point for managing and viewing a deployment. Nothing is built for that.

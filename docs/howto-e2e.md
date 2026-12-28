@@ -459,13 +459,12 @@ The Playwright projects, in Chromium:
 | `deploys` | The door's health, then preview, apply, a second version and a roll back of the app |
 | `tenants`, `settings`, `usage`, `people`, `shares`, `grantees`, `windows`, `versions` | One screen each, against the door |
 | `identity` | A stack of its own (`stack-identity.sh`), whose door has an 8 second touch window (`E2E_DOOR_TOUCH_SECS`). Sign up by the first invite, pause a tenant with a reauth, invite a second admin, end their access |
-| `own-sign-in`, `own-sign-in-phone` | A console with no identity service (`stack.sh` with `E2E_SIGN_IN=own`): the setup code, its own passkeys and recovery codes, Owners, and the console key linked, rotated and unlinked. They live in `tests/own-sign-in` and go when the console key is removed |
 
 A test that needs a reauth calls `letTouchAge()`, which moves the person's
 last touch back in the identity service's store. It then counts the
 reauths the page takes there.
 
-Firefox runs `signin`, `identity` and the first-run flow of `own-sign-in`:
+Firefox runs `signin` and `identity`:
 `E2E_BROWSER=firefox npx playwright test`.
 
 Every step also fails on a CSP refusal or a page error. The projects of
@@ -482,8 +481,7 @@ E2E_SKIP_BUILD=1 bash clients/ordo-console-web/e2e/run.sh --project=phone
 Ports in use elsewhere: set `E2E_CONSOLE_PORT`, `E2E_HOST_PORT`,
 `E2E_DOOR_PORT` and `E2E_IDENTITY_PORT`; for the identity stack,
 `E2E_ID_CONSOLE_PORT`, `E2E_ID_DOOR_PORT` and `E2E_ID_PORT` (4683, 4684,
-4685); for the own sign-in stack, `E2E_OWN_CONSOLE_PORT` (4720, and the 2
-after it). Playwright starts the 3 stacks whichever project runs.
+4685). Playwright starts both stacks whichever project runs.
 
 It needs Rust, Node 20 or later and PostgreSQL binaries, as above. The
 artifact `console-e2e-report` holds the report, traces and
@@ -632,8 +630,7 @@ and `ordo-identity-service`, and run `npm ci` in
 the console suite's stand-in door fixtures described above.
 
 The default ports are 5392 (console), 5393 (supervised host), 5394
-(supervisor health), 5395 (identity service) and 5396 (a console with its own
-sign-in, for `own-sign-in.spec.ts`, which goes with the console key). `console-stack.sh` reads the private host configuration
+(supervisor health) and 5395 (identity service). `console-stack.sh` reads the private host configuration
 written by `stack.sh`; neither configuration file is an uploaded artifact.
 Only the supervised fixture host is restarted by the Runtime journey.
 Coverage launchers exec the real child binaries and retain their process IDs

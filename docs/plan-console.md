@@ -9,6 +9,12 @@ manages the deployment two ways: in-app changes through the door, and the
 deployment's runtime (environment, settings, restarts, rollback) through its
 supervisor. It ships in the open-source release.**
 
+**Removed 2026-12-28:** the console's own sign-in and the console key.
+Deployment people sign in at the identity service, and the console calls the
+door with their own token. The console key depended on the deployment the
+console manages. The text below keeps the plan as it was; sections 5.3 and 8
+and gaps G14 and G15 are history.
+
 Written 2026-10-22, revised 2026-10-23 (twice) against the tree at
 `5ba6bda2`. Checklist item 18o.
 
@@ -343,6 +349,9 @@ The console key is backed up apart from the database.
 
 ### 5.3 Console sign-in
 
+**Removed 2026-12-28.** The identity service is the one sign-in for
+deployment people (`howto-identity.md`). `ordo console recover` went with it.
+
 1. **First run.** The console prints a one-time setup code to its log and a
    file in its volume. The first person to enter it enrols a passkey and
    becomes console owner. The code then dies.
@@ -483,8 +492,8 @@ otherwise, a write behind step-up, a read without. Most help the CLI too.
 | G11 | chain health: last verify, last checkpoint | `ordo verify` | S | v2 |
 | G12 | every console write through the door leaves a record | partial today | S | yes |
 | G13 | tracing, slow-request log, plan views | nothing | L | v2 |
-| G14 | **console key**: a credential kind `console` bound to the owner, sign-in by signed challenge, never presence; `addConsoleKey`, `consoleKeys`, `revokeConsoleKey` | nothing | M | yes |
-| G15 | **presence relay**: step-up for a G14 session by the owner's passkey assertion, made in the browser on the console's origin | nothing | M | yes |
+| G14 | Removed 2026-12-28. **console key**: a credential kind `console` bound to the owner, sign-in by signed challenge, never presence; `addConsoleKey`, `consoleKeys`, `revokeConsoleKey` | nothing | M | yes |
+| G15 | Removed 2026-12-28. **presence relay**: step-up for a G14 session by the owner's passkey assertion, made in the browser on the console's origin | nothing | M | yes |
 | G16 | **boot record**: the deployment records its image digest, settings fingerprint and `ORDO_RUNTIME_REVISION` in the security stream and `/health/deep` | nothing | S | yes |
 | G17 | **`ordo-host check-config`**: read every setting, refuse as boot would, serve nothing, exit | nothing | S | yes |
 
@@ -496,11 +505,10 @@ the door in both image modes.
 
 ## 8 · How the console signs in to the deployment
 
-**Superseded by the identity service** (`plan-identity-service.md`). With it,
-the console calls the door with the signed-in person's own token and makes no
-console key. This section describes the path a console without the identity
-service still takes. The owner ruled its removal on 2026-12-27; the claim flow
-it mentions is already gone.
+**Removed 2026-12-28.** The console calls the door with the signed-in
+person's own token (`plan-identity-service.md`). There is no console key and
+no link step, because the key was held by the deployment it was meant to
+manage. The claim flow below is gone too.
 
 The deployment's renewal cookie is `SameSite=Strict` (`renewal.rs`), and
 the console may sit on any address the app developer picks. So the browser
@@ -598,11 +606,9 @@ again.
 own Postgres database; required; the URL holds a password, so
 `ORDO_CONSOLE_DATABASE_URL_FILE` reads it from a file, and setting both
 refuses the boot), `ORDO_CONSOLE_MODE` (`supervise`, or
-`door-only` in the console-only image) and `ORDO_CONSOLE_DEPLOYMENT_URL`
-(the door, from the console's side). `ORDO_CONSOLE_KEY_ROTATE_DAYS` (30,
-1 to 365) says when the console key is due for rotation; a rotation takes
-the owner's touch, so the console asks rather than rotating alone. Every
-other deployment setting is a
+`door-only` in the console-only image; removed with that image) and `ORDO_CONSOLE_DEPLOYMENT_URL`
+(the door, from the console's side). `ORDO_CONSOLE_KEY_ROTATE_DAYS` was
+removed 2026-12-28 with the console key. Every other deployment setting is a
 revision the console holds and shows on the Runtime screen.
 
 ---
@@ -699,7 +705,9 @@ the one image"):
   hooks.
 - **Lockout failsafe** (ask 17, "yes document it"): `ordo console recover`
   inside the image, recovery codes, and a second console owner. The
-  command is logged and ends old console sessions.
+  command is logged and ends old console sessions. **Removed 2026-12-28**
+  with the console's own sign-in; recovery is now the identity service's
+  (`howto-identity.md`, section 8).
 
 Step 1a (server, database, sign-in, recovery, audit) is built in
 `crates/ordo-console` (checklist 18o).

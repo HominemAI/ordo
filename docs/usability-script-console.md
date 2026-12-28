@@ -13,7 +13,7 @@ know what Postgres or a container is.
 Do these the day before. The tester never sees them.
 
 1. Start the one image with `docker/compose.one.yml` on a clean volume.
-2. Open its log and copy the setup code. Keep it ready on paper.
+2. Open its log and copy the first invite link. Keep it ready.
 3. Make a second tenant name to use in task 4, for example `Practice`.
 4. Have 1 small program file ready to deploy (the notes example).
 5. Test the passkey on the tester's device. A laptop with a fingerprint
@@ -42,24 +42,23 @@ minutes.
 Card: "This is a new console. Get yourself signed in, and keep yourself
 safe from losing access."
 
-- Entry state: the sign-in page is open. The setup code is on the paper.
-  Hand over the paper only when the tester asks for "the code".
+- Entry state: a blank browser window. Open nothing. Hand over the invite
+  link when the card is read.
 - Done when: a passkey exists, and the 10 recovery codes were shown and
   saved somewhere the tester names.
 
-### Task 2: Link
+### Task 2: Check the connection
 
-Card: "Connect the console to the deployment it manages."
+Card: "Find out whether the console can reach the deployment it manages."
 
 - Entry state: signed in, on the Health screen.
-- Done when: the Connection page says linked.
-- Have the claim code ready on a second paper. Hand it over only on request.
+- Done when: the tester says what the Deployment screen reports.
 
 ### Task 3: Deploy
 
 Card: "Put this program on the deployment." Hand over the file.
 
-- Entry state: linked.
+- Entry state: signed in.
 - Done when: the Deploys screen shows the new version live.
 
 ### Task 4: Pause a tenant
@@ -76,7 +75,7 @@ Card: "The deployment should log people out sooner when they are idle. Make
 the sign-in session shorter." Pick a real sign-in setting from the Sign-in
 screen before the session and write it on the card.
 
-- Entry state: linked.
+- Entry state: signed in.
 - Done when: the screen shows the new value saved.
 
 ### Task 6: Recover from a lost passkey
@@ -118,7 +117,7 @@ For each task, record:
 - The tester cannot finish a task alone in 8 minutes.
 - The tester finishes but thinks it failed, or the reverse.
 - The tester makes a change they did not mean to (pauses the wrong tenant,
-  unlinks).
+  for one).
 - The tester loses access and does not know how to get it back.
 - The tester does not save the recovery codes, or saves them next to the
   passkey.
@@ -170,9 +169,6 @@ Then 2 open questions:
 > same address as before. Get back in.
 
 If the tester did not save codes in task 1, they cannot do task 6 from the
-codes. Then run the console's failsafe for them, from your own terminal,
-and mark it a hard failure of task 1:
-
-```
-docker compose -f docker/compose.one.yml exec ordo ordo console recover
-```
+codes. Then make them a new invite link on the host, with
+`ordo-identity-service invite` (`howto-identity.md`, section 8), and mark
+it a hard failure of task 1.

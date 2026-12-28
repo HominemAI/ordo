@@ -27,8 +27,7 @@ terminal.
 
 Facts about sign-in:
 
-- People sign in at the identity service, with passkeys. The console has no
-  setup code of its own.
+- People sign in at the identity service, with passkeys.
 - The first invite link works once. The first person to use it becomes the
   first admin.
 - Passkeys are tied to the console's host (the RP ID). Keep
@@ -37,7 +36,7 @@ Facts about sign-in:
 
 ## Recovery codes, a second admin, a lockout
 
-These belong to the identity service now, and `howto-identity.md` covers
+These belong to the identity service, and `howto-identity.md` covers
 each:
 
 - Recovery codes: 10 at sign-up, each works once and only to make a new
@@ -47,44 +46,19 @@ each:
 - Every admin locked out: the host command
   `ordo-identity-service invite` (section 8).
 
-### Without the identity service
-
-A deployment that names no identity database keeps the console's own
-sign-in (`howto-identity.md`, section 2). There:
-
-- The console has its own recovery codes, 10 per owner, and its **Owners**
-  screen invites a second owner with a one-time code. Up to 2 people own
-  the console.
-- The lockout failsafe runs inside the image and prints a one-time code,
-  valid 1 hour:
-
-  ```
-  docker compose -f docker/compose.one.yml exec ordo ordo console recover
-  ```
-
-  Add `--owner <id>` for one named owner. Enter the code on the sign-in
-  page and make a new passkey. It is written to the console's audit log.
+The console refuses to start with no identity service. `howto-identity.md`,
+section 2, names the settings.
 
 ## The console and the deployment
 
 The console manages the deployment through the supervisor's socket
 (`ORDO_CONSOLE_SUPERVISOR_SOCKET`). It calls the door as the signed-in
-person, with the token the identity service gave them. There is no link
-step and no console key at the deployment to make or rotate.
+person, with the token the identity service gave them. The console holds no
+credential of its own at the deployment.
 
 Open **Deployment** to see whether the door is reachable. The screen asks
 one thing: "Is the door reachable?". If not, check `ORDO_CONSOLE_DOOR_URL`
 and that the deployment is running.
-
-Without the identity service, the console keeps its old link step: it
-links to the door once with the passkey of an owner that
-`ORDO_DEPLOYMENT_OWNERS` names, and then signs in with a console key of its
-own. This path is being removed (owner, 2026-12-27); set one of the 2
-settings in `howto-identity.md`, section 2, to leave it. Your browser runs that passkey from the
-console's page, so the deployment must list the console's address, in
-`ORDO_AUTH_ORIGINS` when the console shares the deployment's domain, or
-`ORDO_AUTH_RELATED_ORIGINS` when it does not. The screen names the address
-to add.
 
 ## The touch at the deployment
 
@@ -92,13 +66,12 @@ The console can read, and can do some writes. It can never stand in for
 you. What asks for a touch depends on `ORDO_SECURITY_LEVEL`.
 
 - At `standard`, the default, these ask: deleting a tenant, export and
-  import, console keys, recovery, tenant storage, delegation approval and
-  account security.
+  import, recovery, tenant storage, delegation approval, account security
+  and breaking glass on the rehearsal gate.
 - Deploys, versions, settings and touch exposures ask none below `high`.
 - A machine key is never asked.
 - When one asks, a box says "Touch your passkey for the deployment".
-  The touch is made at the identity service and rides in your token;
-  without it, it is made at the deployment.
+  The touch is made at the identity service and rides in your token.
 - One touch covers the next 5 minutes.
 - The console never satisfies it for you. This is on purpose.
 
@@ -119,7 +92,6 @@ you. What asks for a touch depends on `ORDO_SECURITY_LEVEL`.
 | Shares | Links and shares in a tenant, and the security log |
 | Grantees | Which other deployments a tenant let in, each from one of its spaces, for calls made with nobody signed in. Each row shows the grantee, the calling space, on or off, who set it and when. A manager of the tenant sees the list. An owner turns any row off or on, whoever set it; turning off asks for a confirmation. A refusal is shown in the deployment's words, with its fix. The list is empty where no grant is marked `as itself` |
 | Deployment people | People and machine keys at the identity service: invite, end access |
-| Owners | Only without the identity service: console owners; invite a second one |
 
 Two things have the word "rollback". **Roll back the app** (Deploys) goes
 to an older program. **Roll back the server** (Runtime) goes to older
@@ -144,8 +116,6 @@ deployment and lives on the Runtime screen.
 | `ORDO_CONSOLE_DEPLOYMENT` | `main` | The handle of the one deployment |
 | `ORDO_CONSOLE_DATA_DIR` | `/var/lib/ordo-console` | The console's volume: `console.key`. Mount it as a persistent volume |
 | `ORDO_CONSOLE_KEY_FILE` | `console.key` in the data dir | The key that seals secrets in the console database |
-| `ORDO_CONSOLE_SESSION_IDLE_SECS` | 1800 (30 minutes) | Without the identity service: unused time before a console session ends. With it, sessions are the service's (`ORDO_IDENTITY_SESSION_*_HOURS`) |
-| `ORDO_CONSOLE_SESSION_MAX_SECS` | 43200 (12 hours) | Without the identity service: longest a console session may live |
 | `ORDO_CONSOLE_DATABASE_POOL_SIZE` | 4 | Connections to the console database |
 | `ORDO_CONSOLE_RUN_DIR` | `/run/ordo` | Where the supervisor puts its socket and the console's secret files. Mount a tmpfs |
 
@@ -160,8 +130,6 @@ Settings the console no longer reads:
   `ORDO_CONSOLE_CHILD_READY_SECS` and `ORDO_CONSOLE_HOST_BIN`: the
   supervisor reads them as defaults of its own `ORDO_SUPERVISOR_*`
   settings.
-- `ORDO_CONSOLE_KEY_ROTATE_DAYS`: with the identity service there is no
-  console key to rotate. Without it, the setting is still read.
 
 The identity service's settings are `ORDO_IDENTITY_*`. Two matter here:
 `ORDO_IDENTITY_BASE_PATH` is the path it is served under (`/identity` by
@@ -228,78 +196,12 @@ deploys, tenants, people, sign-in settings, usage, shares, the security
 log. Each write at the deployment asks for a touch where the level
 asks one.
 
-## Upgrading from the image before the identity service
-
-Use this if you run the one image from before the identity service. Its
-compose file had a tmpfs at `/run/ordo-console` (uid 65532), `cap_add`
-without KILL, no identity lines, and `console-database-url` owned by 65532,
-mode 0400.
-
-With that same compose file:
-
-```
-docker compose pull && docker compose up -d
-```
-
-You change nothing. What happens:
-
-- The supervisor takes `/run/ordo-console` as its run folder.
-- It reads `console-database-url` as the console's user, through its
-  launcher, and gives each child a private copy.
-- The console carries its live runtime revision over to the supervisor
-  (audited as `runtime.carry-over`).
-- The old file names no identity database, so the identity service does
-  not start. The console keeps its own sign-in and its console key, and
-  each owner signs in as before. The boot log and a banner on every
-  console page name the 2 settings that start the service. The door keeps
-  reading `ORDO_DEPLOYMENT_OWNERS`. A later release, announced ahead,
-  will require one of the 2 settings.
-
-To move sign-in to the identity service, set one setting:
-
-- `ORDO_IDENTITY_DATABASE_URL_FILE`: a database you made for it, or
-- `ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true`: the service makes
-  `ordo_identity` on the console's Postgres server, with the console's role.
-
-Then the service imports the console's owners, passkeys and live recovery
-codes, the console forgets its old console key itself (audited), the door
-makes no new console key and ignores `ORDO_DEPLOYMENT_OWNERS` (its boot log
-says so; delete the line), and each
-owner signs in at `http(s)://<console origin>/identity` with the passkey
-they already have.
-
-If your identity service runs outside this image (`ORDO_IDENTITY_URL`), the
-supervisor forgets the console's old key at the first boot in the same way.
-There is nothing to run by hand.
-
-Keep `ORDO_CONSOLE_ORIGIN` (and `ORDO_CONSOLE_RP_ID`, if you set it) exactly
-as before. If the identity service gets its own origin, its host must be the
-RP ID or under it.
-
-**Before your next `docker compose down`, add 2 named volumes.** With the old
-file, `/var/lib/ordo-identity` and `/var/lib/ordo-supervisor` are anonymous
-volumes. `up -d` keeps them. But `down` followed by `up` makes new ones, and
-the identity service then refuses to boot, because its signing keys no
-longer open without `identity.key`. Add the volumes as the newer
-`docker/compose.one.yml` has them:
-
-```
-volumes:
-  - identity-data:/var/lib/ordo-identity
-  - console-data:/var/lib/ordo-console
-  - supervisor-data:/var/lib/ordo-supervisor
-```
-
-The newer `docker/compose.one.yml` is the recommended file. If you adopt it,
-run `scripts/make-secrets.sh one` again to add the identity service's 2
-secret files.
-
 ## Backups
 
 Back up these, and keep keys apart from data.
 
 1. **The console's cluster** (`console-db` volume). It holds sealed
-   secrets, revisions and the audit log, the console's old owner tables,
+   secrets, revisions and the audit log,
    and the identity service's database `ordo_identity`.
 2. **The 3 data volumes**, each mounted persistently:
    - `/var/lib/ordo-identity` (`ORDO_IDENTITY_DATA_DIR`): the identity
@@ -342,8 +244,7 @@ deployment without the console.
 Also:
 
 - A stolen unlocked device. Until its session ends it acts as you
-  (`ORDO_IDENTITY_SESSION_IDLE_HOURS` and `_MAX_HOURS`; without the
-  identity service, 30 minutes unused and 12 hours at most).
+  (`ORDO_IDENTITY_SESSION_IDLE_HOURS` and `_MAX_HOURS`).
 - A phished passkey prompt for the deployment. Read the box before you
   touch.
 - Losing both the console database and its key together.

@@ -338,43 +338,34 @@ skin maps these hooks onto real components; none ships in this package.
 
 ## 5. Deploy
 
-A running deployment takes a program through its own door (`ordo apply
---host`, `docs/deploying.md` §7), from a person signed in at the identity
-service. To run a deployment for others, start from the one image, which has
-that service: `docs/first-deployment.md`.
-
-This section runs `ordo-host` alone on your machine, with no identity service.
-Nobody can sign in to apply a program there, so the apply opens the database
-with `--direct`, the break-glass way. Both run the same code and print the
-same report. The direct use is recorded and reaches the security log at the
-next boot.
-
-**Custody, once per deployment.** Mint a master key and seal it under a
-passphrase file (never a flag: flags land in shell history and `ps`):
+A running deployment takes a program through its own door, from a person
+signed in at the identity service. The one image has that service. From the
+repository root:
 
 ```
-ordo keys seal-master --out master.sealed --passphrase-file pass.txt
+scripts/make-secrets.sh one
+docker compose -f docker/compose.one.yml up -d
+docker compose -f docker/compose.one.yml logs ordo | grep -i invite
 ```
 
-It prints `sealed`, a `key-id` and a fingerprint. Back the file and the
-passphrase up apart from each other; there is no recovery.
+Build the image first (`docker build -f docker/Dockerfile -t ordo:dev .`)
+or set `ORDO_IMAGE` to the published one. The script also makes the master
+key: back up `master.key` and `master-passphrase`, off this host. There is
+no recovery.
 
-**Bring the binary up on the system space.** Point `ORDO_PG_*` at an empty
-database. This is the deployment's own database, the control plane, and no
-tenant is ever put in it. Set the sealed pair, `ORDO_TOKEN_KEY`,
-`ORDO_PAGE_KEY`, and `ORDO_SPACE=system`, and start `ordo-host`. It creates
-the platform's own tables and the `system` space and serves with no program
-yet; `/health/live` answers and the log prints
-`system      system  (created at boot)`.
-
-**Apply your program.** `ORDO_PG_*` still names the deployment's database,
-so no `--db` is needed:
+Open the invite link, make a passkey and save the recovery codes. You are
+the first admin. Then sign in from your terminal and apply:
 
 ```
-ordo apply ./notes --as you --direct
+ordo login http://localhost:8081/identity
+ordo apply ./notes --host http://localhost:8080 --space system
 ```
 
-First apply against an empty database creates the whole schema in one
+In CI, use a machine key in place of `ordo login`
+(`docs/howto-identity.md`, section 6). `docs/first-deployment.md` walks
+through each step.
+
+The first apply against an empty database creates the whole schema in one
 transaction, stores the compiled artifact under its content hash, and
 activates it (real output for the notes program):
 
@@ -384,6 +375,9 @@ stored     e1f5abaca501fa8c
 activated  e1f5abaca501fa8c  (was nothing)
 nodes      nudged on `ordo.deploy`
 ```
+
+If the server will not start, `ordo apply ./notes --as you --direct` applies
+straight to the database. It is break-glass only. Each use is recorded.
 
 **Every tenant gets its own database.** There is no setting for it and no
 single-database mode. A tenant made through the door (`ordo space create`,
@@ -404,22 +398,8 @@ this deployment's home, or run a second replica against it.
 `docs/deploying.md` §2d and §4c have the cluster levels and the full
 first-deployment sequence, and what each refusal along the way means.
 
-**Run the image:**
-
-```
-docker run -d \
-  -e ORDO_PG_HOST=... -e ORDO_PG_USER=... -e ORDO_PG_DB=... \
-  -e ORDO_SPACE=system -e ORDO_KEY_PROVIDER=sealed-master \
-  -e ORDO_MASTER_KEY_FILE=/run/keys/master.key \
-  -e ORDO_MASTER_KEY_PASSPHRASE_FILE=/run/secrets/master-pass \
-  -e ORDO_TOKEN_KEY=... -e ORDO_PAGE_KEY=... \
-  -p 8080:8080 \
-  ghcr.io/hominemai/ordo/ordo-host@sha256:<digest>
-```
-
-`docs/deploying.md` §1's table is the full list, with a refuse-to-boot or
-refuse-the-feature posture for every one of them; nothing here defaults
-silently.
+`docs/deploying.md` section 1 lists every setting, with a refuse-to-boot or
+refuse-the-feature posture for each one. Nothing here defaults silently.
 
 **Point a client at it.** Set `ORDO_AUTH_METHODS=password` on the server
 and it exposes `/auth/begin` and `/auth/complete`; your app still has to

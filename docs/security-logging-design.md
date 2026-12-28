@@ -174,7 +174,7 @@ them, by the owner's table (`crates/ordo-host/src/security_level.rs`). At
 `high` every platform change asks, which is what every "step-up gated"
 statement in this document describes. At `standard`, deploying, creating a
 tenant and membership changes ask no touch; deleting, export and import,
-storage, recovery and console keys do. `ORDO_STEP_UP_REQUIRED_OPS` puts the
+storage and recovery do (console keys were removed 2026-12-28). `ORDO_STEP_UP_REQUIRED_OPS` puts the
 touch back on named ops at any level. An exempt op keeps its
 role gate. An exempt read is one a delegated token may be granted; platform
 writes stay closed to delegated tokens whatever the list says

@@ -86,9 +86,8 @@ Rules:
   explicit (owner, 2026-10-30): name it with `ORDO_IDENTITY_DATABASE_URL_FILE`,
   or opt in with `ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true` to let the
   service make `ordo_identity` on the console's server, with the console's
-  role, at first start. With neither, the identity service does not start
-  and the console keeps its own sign-in, with a banner naming both
-  settings. A later release, announced ahead, will require one.
+  role, at first start. With neither, the image refuses to boot and names
+  both settings.
 
 Required privileges:
 
@@ -177,9 +176,8 @@ Add a second admin soon, so one lost passkey does not lock you out. See
 1. Open **Deployment**.
 2. Read "Is the door reachable?".
 
-You should see: the door reachable. There is no link step and no console
-key to make. The console manages the deployment through the supervisor,
-and reaches the door only to read it.
+You should see: the door reachable. The console manages the deployment
+through the supervisor, and calls the door with your own token.
 
 Deployment people live in the identity service. Invite more with
 `ordo-identity-service invite` or `ordo people invite`. The door ignores
@@ -209,13 +207,6 @@ From a terminal, sign in once with
 `/identity`), and `ordo apply examples/notes-v2 --host <door> --space system`
 does the same, with no token to copy (`howto-identity.md`, section 7;
 `deploying.md`, section 7).
-
-**Without the identity service** nobody can apply the first program through
-the door: it answers 403. Set `ORDO_IDENTITY_DATABASE_URL` (or
-`ORDO_IDENTITY_DATABASE_URL_FILE`), or
-`ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true`, and restart
-(`howto-identity.md`, section 2). The boot log and `ordo apply` name the same
-settings.
 
 You should see: a report like
 

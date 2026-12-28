@@ -63,7 +63,7 @@ test('signs out, then back in with the passkey', async () => {
 });
 
 test('a recovery code signs in once, then forces a new passkey and new codes', async () => {
-  const { page, device, codes } = ana;
+  const { page, context, device, codes } = ana;
   const useCode = async (code: string) => {
     await page.getByText('Lost your passkey? Use a recovery code').click();
     await page.getByRole('textbox', { name: 'Recovery code' }).fill(code);
@@ -77,16 +77,18 @@ test('a recovery code signs in once, then forces a new passkey and new codes', a
 
   await open(page, 'Deployment people');
   await toSignIn();
-  const signIn = page.url();
   await device.lose();
   await useCode(codes[0]!);
   await expect(page.getByRole('heading', { name: 'Make a new passkey' })).toBeVisible();
-  // The console does not open until the new passkey is made.
-  await page.goto('/');
-  await expect(page.getByRole('alert')).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Console' })).toHaveCount(0);
+  // The console does not open until the new passkey is made. Looked at in a
+  // second tab: in Firefox the passkey stand-in never answered `create` on a
+  // page that had been to the console and back in between.
+  const tab = await context.newPage();
+  await tab.goto('/');
+  await expect(tab.getByRole('alert')).toBeVisible();
+  await expect(tab.getByRole('navigation', { name: 'Console' })).toHaveCount(0);
+  await tab.close();
 
-  await page.goto(signIn);
   await page.getByRole('button', { name: 'Make a new passkey' }).click();
   await expect(page.getByRole('heading', { name: 'Save your new recovery codes' })).toBeVisible();
   const fresh = await shownCodes(page);

@@ -69,7 +69,8 @@ test('health from the door, then preview, apply, apply again and roll back the a
   await versions.getByRole('button', { name: 'Roll back the app to this' }).click();
   await page.getByRole('button', { name: 'Roll back the app', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('Rolled the app back to');
-  await expect(versions.getByRole('listitem').last().getByText('active (new tenants)')).toBeVisible();
+  // By its number: 2 versions stored in one second list in no fixed order.
+  await expect(versions.getByRole('listitem').filter({ hasText: '#1' }).getByText('active (new tenants)')).toBeVisible();
   await page.getByText(/Activation history/).click();
   await expect(page.getByRole('list', { name: 'Activations' }).getByRole('listitem')).toHaveCount(3);
 

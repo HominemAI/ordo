@@ -4,9 +4,12 @@
 
 #![allow(dead_code)]
 
+#[path = "../authz_support/identity.rs"]
+pub mod identity;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -31,8 +34,10 @@ use tower::util::ServiceExt;
 pub const NOW: u64 = 1_000_000;
 pub const DAY: u64 = 86_400;
 pub const SECRET: [u8; 32] = *b"grant-keys-test-token-secret--32";
-/// The deployment owner, an owner of the deployment's own space.
-pub const OWNER: &str = "dep_owner";
+/// The deployment owner, signed in through the identity service.
+pub const OWNER: &str = identity::PERSON;
+/// An app owner of the deployment's own space: no deployment person.
+pub const APP_OWNER: &str = "app_owner";
 /// A manager of the deployment's own space: not the owner.
 pub const MANAGER: &str = "dep_manager";
 pub const HOME: &str = "home";
@@ -68,6 +73,8 @@ pub const SETTINGS: KeySettings = KeySettings {
     ops_max_lines: 100,
     ops_max_bytes: 8_192,
 };
+
+static ISSUER: LazyLock<identity::Issuer> = LazyLock::new(identity::Issuer::start);
 
 /// The settings of a test's doors, by name. Read as the door reads each.
 pub type Vars = Arc<Mutex<HashMap<&'static str, String>>>;
@@ -193,7 +200,7 @@ pub async fn harness_serving(
     let registry = Arc::new(PgGrantRegistry::new(pool.clone()));
     registry.ensure_table().await.expect("platform table");
     let mut rows = pool.rows(ordo_host::MEMBERS_SQL).await.expect("members");
-    for (who, role) in [(OWNER, "owner"), (MANAGER, "manager")] {
+    for (who, role) in [(APP_OWNER, "owner"), (MANAGER, "manager")] {
         rows.push(vec![
             Some(HOME.into()),
             Some(who.into()),
@@ -239,6 +246,9 @@ pub async fn harness_serving(
         Arc::new(ordo_host::metrics::Metrics::new()),
     )));
     access.wire_console_home(HOME);
+    let identity = ISSUER.keys();
+    identity.boot().await.expect("the identity service's keys");
+    access.wire_identity_keys(identity);
     let clock = Arc::new(AtomicU64::new(NOW));
     let vars = Vars::default();
     let peer = peer_door(&pool, &clock, &vars);
@@ -347,6 +357,13 @@ pub async fn serve(h: &Harness, version: &str, grants: &[cg::Expanded]) {
 /// A signed-in person's token; `touched` when they gave a reauth just now.
 /// The door names a missing reauth (`presence_required`) to a session only.
 pub fn token(principal: &str, touched: bool) -> String {
+    if principal == OWNER {
+        return if touched {
+            ISSUER.person_fresh()
+        } else {
+            ISSUER.person_stale()
+        };
+    }
     ordo_identity::mint(
         &TokenKey::from_secret(&SECRET),
         &TokenSpec {

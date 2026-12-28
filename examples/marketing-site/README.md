@@ -63,8 +63,8 @@ is 10000. `0` turns the cap off. Past it, `contact` answers 429
 
 ## Run it
 
-You need PostgreSQL 15 or later, Node 18 or later, and the two binaries built:
-`cargo build -p ordo-cli -p ordo-host`.
+You need PostgreSQL 15 or later, Node 18 or later, and the three binaries
+built: `cargo build -p ordo-cli -p ordo-host -p ordo-identity-service`.
 
 ```
 sh examples/marketing-site/dev/serve.sh     # terminal 1: database and server
@@ -80,10 +80,10 @@ Two things in `dev/` are for local use only:
 
 - `serve.sh` sets `ORDO_PUBLIC_HUMAN_CHECK=off`, so the form works with no
   Turnstile account. A real deployment leaves it unset and sets a secret file.
-- The site owner must own `system` to write there. The first `seed` run saves
-  the owner's principal id in `dev/.data/owner-principal`. If it says the
-  write was refused, stop `serve.sh`, start it again (it reads that file into
-  `ORDO_DEPLOYMENT_OWNERS`) and run `seed` again.
+- The site owner must own `system` to write there. `serve.sh` runs the
+  identity service on port 4013 with one machine key, the deployment owner,
+  kept in `dev/.data/deployment-owner.json`. `seed` uses it to admit the site
+  owner to `system`.
 
 `seed` keeps the site owner's guest secret in `dev/.data`, so a second run is
 the same owner. It does not add products twice, because a product converges on
@@ -125,7 +125,8 @@ is the same browser specs in Firefox.
 PostgreSQL 15 or later is required. `ORDO_PGBIN` names its binary directory.
 `ORDO` and `ORDO_HOST_BIN` can name prebuilt binaries. The default door and
 page ports are 4850 and 5391; override them with `E2E_DOOR_PORT` and
-`E2E_PAGE_PORT`. `E2E_STATE` changes the log and state directory. A supplied
+`E2E_PAGE_PORT`. The identity service listens on 4852 (`E2E_IDENTITY_PORT`,
+`E2E_IDENTITY_BIN`). `E2E_STATE` changes the log and state directory. A supplied
 `ORDO_PG_HOST` uses that server with a unique database; it never drops an
 existing database. These are development keys and a disabled human check.
 
@@ -184,9 +185,10 @@ passkey. Invitations are issued from Team and expire after 7 days.
 
 The development stack enables an unsafe local file store beside its database.
 Use the normal production blob store and authentication settings outside this
-throwaway stack. The guest seed identity is not a browser login. Configure the
-principal of a real passkey account as a deployment owner to administer a
-local site through `/studio`.
+throwaway stack. The guest seed identity is not a browser login. To administer
+a local site through `/studio`, sign up there with a passkey and admit that
+account:
+`node examples/e2e-common/deployment-owner.mjs admit examples/marketing-site/dev/.data/deployment-owner.json http://127.0.0.1:4010 system <usr_...>`.
 
 ## Workspace tests
 
@@ -197,8 +199,9 @@ approval, validation rollback, invitation acceptance, campaign ACL revocation,
 role changes, suspension and reinstatement. Browser workflows sign in using a
 real WebAuthn ceremony and test live updates without a page reload.
 
-The stack creates a virtual passkey owner before restarting the door with its
-principal in `ORDO_DEPLOYMENT_OWNERS`. Its test credentials remain in the
+The stack creates a virtual passkey owner, whom the deployment owner admits to
+`system`. The site's owners own the app's data there. What acts on the
+deployment is called as the deployment owner. The test credentials remain in the
 private `.stack` directory and are never uploaded as artifacts. The bootstrap
 page uses a temporary origin; the test page starts only after seeding and both
 replicas are ready.

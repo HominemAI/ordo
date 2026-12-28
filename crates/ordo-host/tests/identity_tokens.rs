@@ -552,6 +552,55 @@ async fn an_app_token_never_reaches_the_identity_service() {
     assert_eq!(issuer.hits(), before, "no fetch for an app token");
 }
 
+fn app_session(principal: &str, touched_at: Option<u64>) -> String {
+    let at = ordo_identity::Timestamp;
+    ordo_identity::token::mint(
+        &TokenKey::from_secret(SECRET),
+        &ordo_identity::TokenSpec {
+            principal: PrincipalId(principal.into()),
+            expires: at(NOW + 600),
+            client: None,
+            user_presence_at: touched_at.map(at),
+            capability: None,
+            delegation: None,
+            session: Some(ordo_identity::SessionClaim::starting_at(at(NOW))),
+        },
+    )
+}
+
+/// An app owner of the deployment's own space owns the app's data there and
+/// nothing of the deployment, whatever their role's profile lists (4.3).
+/// The refusal is plain: a reauth would not help.
+#[tokio::test]
+async fn an_app_owner_of_the_home_space_is_refused_the_deployments_own_ops() {
+    let d = door("http://127.0.0.1:9", IdentityKeyStore::memory()).await;
+    for touched in [None, Some(NOW)] {
+        let app = app_session("usr_owner", touched);
+        for op in [
+            APPLY,
+            COST,
+            "std.space.create",
+            "std.space.succeedOwner",
+            "std.identity.recover",
+            "std.peer.grant",
+            ordo_host::serve::METRICS_OP,
+            ordo_host::serve::HEALTH_DEEP_OP,
+        ] {
+            assert_eq!(allowed(d.door.check(&app, HOME, op)), None, "{op}");
+            assert!(!d.door.presence_required(&app, HOME, op), "{op}");
+            assert_eq!(
+                d.record(),
+                vec![(
+                    "user:usr_owner".to_string(),
+                    Some(RecordedDecision::OutsideDeploymentRealm)
+                )],
+                "{op}"
+            );
+        }
+        assert!(allowed(d.door.check(&app, HOME, APP_OP)).is_some());
+    }
+}
+
 /// A door with no identity service wired.
 fn door_alone() -> IdentityAccess {
     IdentityAccess::new(

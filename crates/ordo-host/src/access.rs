@@ -468,6 +468,9 @@ impl IdentityAccess {
     /// An app session's half of [`AccessChecker::presence_required`]: would
     /// `check` allow it with a touch made now, and nothing else changed?
     fn session_presence_required(&self, token: &str, space: &str, op: &str) -> bool {
+        if self.closed_to_app_tokens(space, op) {
+            return false;
+        }
         let at = (self.now)();
         let now = ordo_identity::principal::Timestamp(at);
         let Ok(claims) = ordo_identity::verify(&self.key, token, now) else {
@@ -492,6 +495,14 @@ impl IdentityAccess {
             .second_step
             .get()
             .is_some_and(|levels| levels.refuses(&touched, space))
+    }
+
+    /// Is this an act on the deployment itself, in its own space? No app
+    /// token makes one ([`deployment_access::deployments_own`]). A door not
+    /// told its own space closes nothing by it.
+    fn closed_to_app_tokens(&self, space: &str, op: &str) -> bool {
+        self.console_home.get().is_some_and(|home| home == space)
+            && deployment_access::deployments_own(op)
     }
 
     fn session_ended(&self, claims: &ordo_identity::TokenClaims) -> bool {
@@ -1485,6 +1496,24 @@ impl AccessChecker for IdentityAccess {
                 .is_some_and(|c| c.may_rehearse(&claims.principal.0))
         {
             return AccessDecision::allow(claims.principal.0.clone());
+        }
+        // **The deployment's own acts are its people's** (4.3). A role in the
+        // deployment's own space is an app membership and gives none of them.
+        if self.closed_to_app_tokens(space, op) {
+            self.stream.deny(
+                Some(&cspace),
+                if claims.capability.is_some() {
+                    Subject::capability(&claims.principal.0)
+                } else {
+                    Subject::member(&claims.principal.0)
+                },
+                op,
+                RecordedDecision::OutsideDeploymentRealm,
+                &stamp,
+                ordo_secevent::relationship(&self.engine, &claims, &cspace),
+            );
+            self.metrics.deny(space, &claims.principal.0, "member", op);
+            return AccessDecision::Deny;
         }
         let ispace = SpaceId(space.to_string());
         match self.engine.check(&claims, &ispace, op, now) {

@@ -193,7 +193,7 @@ impl World {
             .env("ORDO_MAIL_SEND_SECS", "1")
             .env("ORDO_EGRESS_PRIVATE_HOSTS", format!("localhost,{FN_HOST}"))
             .env("ORDO_DELEGATION_AGENTS", format!("{AGENT}=Helper"))
-            .env("ORDO_DEPLOYMENT_OWNERS", DEPLOYMENT_OWNER)
+            .envs(ISSUER.settings())
             .env_remove("ORDO_PG_ROUTING")
             .env_remove("ORDO_TENANT_CREDENTIALS")
             .env_remove("ORDO_TENANT_CREDENTIALS_DIR")
@@ -1574,8 +1574,16 @@ fn v1_1_works(h: &Host, s: &Seeded) -> Vec<Check> {
 
 // ── Backend functions across an upgrade ──────────────────────────────────
 
-/// The principal `ORDO_DEPLOYMENT_OWNERS` names. It sets the secret.
-const DEPLOYMENT_OWNER: &str = "upgrade_owner";
+/// The identity service that signs the deployment owner in.
+#[allow(dead_code)]
+#[path = "authz_support/identity.rs"]
+mod identity;
+
+static ISSUER: std::sync::LazyLock<identity::Issuer> =
+    std::sync::LazyLock::new(identity::Issuer::start);
+
+/// The deployment person who sets the secret.
+const DEPLOYMENT_OWNER: &str = identity::PERSON;
 /// The host `probe` may reach and `probeKey` is bound to. It resolves to
 /// loopback where the system resolves `*.localhost`; elsewhere the fetch
 /// fails at resolution. Either way it fails after the value opens.
@@ -1618,30 +1626,9 @@ fn with_functions(version: &str, uses: bool) -> PathBuf {
     dir
 }
 
-/// A bearer token for the deployment owner, with a passkey touch just now,
-/// minted under [`TOKEN_KEY`] as the server mints one.
+/// The deployment owner's token, with a reauth just now.
 fn deployment_owner_token() -> String {
-    let raw: Vec<u8> = (0..TOKEN_KEY.len() / 2)
-        .map(|i| u8::from_str_radix(&TOKEN_KEY[2 * i..2 * i + 2], 16).expect("hex"))
-        .collect();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&raw);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs();
-    ordo_identity::mint(
-        &ordo_identity::TokenKey::from_secret(&key),
-        &ordo_identity::TokenSpec {
-            principal: ordo_identity::principal::PrincipalId(DEPLOYMENT_OWNER.into()),
-            expires: ordo_identity::principal::Timestamp(now + 3600),
-            client: None,
-            user_presence_at: Some(ordo_identity::principal::Timestamp(now)),
-            capability: None,
-            delegation: None,
-            session: None,
-        },
-    )
+    ISSUER.person_fresh()
 }
 
 /// A listener on loopback that counts connections and closes each before

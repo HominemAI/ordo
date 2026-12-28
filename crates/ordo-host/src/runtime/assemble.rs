@@ -21,8 +21,7 @@ use super::config::{
     RuntimeConfig,
 };
 use super::credentials::{
-    bucket_credentials_for_routing, buckets_wired, platform_specs, report_deployment_owners,
-    tenant_credentials,
+    bucket_credentials_for_routing, buckets_wired, platform_specs, tenant_credentials,
 };
 use super::custody::{build_custody, census, connect_refusal, meter_custody, reconcile_at_boot};
 use super::door::{door_for, platform_ops_for, CredentialWiring, MemberWiring, PlatformWiring};
@@ -90,9 +89,6 @@ pub struct Runtime {
     /// condition of the `secevent.checkpoint` and `secevent.retain` workers
     /// (R3).
     pub security_checkpoint: bool,
-    /// Kept for the swap path, which writes the deployment owners on the
-    /// first `apply` of a deployment that booted against an empty database.
-    pub(super) deployment_owners: Vec<String>,
     /// Kept for the swap path, which rebuilds the door.
     pub(super) token_secret: [u8; 32],
     pub(super) delegations: Arc<crate::delegation::PgDelegationRegistry>,
@@ -287,7 +283,6 @@ async fn assemble_program(
         delegations,
         replay,
     } = open_door_tables(&boot).await?;
-    record_deployment_owners(&cfg, &boot).await?;
     let SigninSecrets {
         mut human_check,
         mut connections,
@@ -516,7 +511,6 @@ async fn assemble_program(
         shutdown_grace,
         space,
         system_space,
-        deployment_owners: cfg.deployment_owners.clone(),
         pg,
         witness,
         reconciled,
@@ -1193,34 +1187,6 @@ async fn open_door_tables(boot: &Boot<'_>) -> Result<DoorTables, BootRefusal> {
         delegations,
         replay,
     })
-}
-
-/// P0: the deployment owners the environment names.
-async fn record_deployment_owners(cfg: &RuntimeConfig, boot: &Boot<'_>) -> Result<(), BootRefusal> {
-    let Boot {
-        pool,
-        keys,
-        recorder,
-        ..
-    } = *boot;
-    // P0: the deployment owners the environment names, after the system
-    // space and before the door reads `members`, so this boot serves them.
-    // A failure is a refusal: a deployment that was told who owns it and
-    // cannot write that down must not come up ownerless and look healthy.
-    report_deployment_owners(
-        crate::provision::ensure_deployment_owners(
-            pool,
-            keys.as_ref(),
-            &cfg.space.0,
-            &cfg.deployment_owners,
-            Some(recorder.as_ref()),
-            now_secs(),
-        )
-        .await
-        .map_err(BootRefusal::SystemSpace)?,
-        &cfg.space.0,
-    );
-    Ok(())
 }
 
 /// What leaves the configuration because it holds a secret.
@@ -1971,11 +1937,6 @@ async fn wire_identity_service(
             peer_door = peer.clone();
             access.wire_peer(peer);
             access.wire_identity_keys(keys);
-            if let Some(note) =
-                crate::provision::ignored_deployment_owners_note(&|k: &str| std::env::var(k).ok())
-            {
-                eprintln!("  {note}");
-            }
         }
     }
     // A deployment tied to a grant before API keys took the names that begin

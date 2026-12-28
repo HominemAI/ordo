@@ -342,7 +342,6 @@ what a provider can make the deployment read) and the group name limit of 120
 | `ORDO_PROVISION_SELF_SERVE` and `std.deployment.setSelfServe` | Gives each person who signs in a tenant of their own | `off` | built | sets | sets (through the op) | | | host/self_serve.rs; host/auth/signup.rs |
 | `ORDO_PROVISION_SIGNUPS_PER_ADDRESS_PER_HOUR` | Sign-ups one address may make per hour before its next sign-up is slowed by `ORDO_PROXY_SLOW_MS` (never refused). Read only in proxy mode; set without it, the boot prints one line naming `ORDO_PROXY_HEADER` and `ORDO_PROXY_TRUSTED`. `off` or 1 to 1000000 | off | built | sets | | | | host/proxy.rs |
 | `ORDO_PROVISION_SIGNUPS_PER_HOUR` | Deployment-wide sign-up cap, counted only under `on-signup`, except a new guest, which counts whatever the mode; a number or `unlimited` | 60 | built | sets | sets (through `setSelfServe`) | | | host/self_serve.rs |
-| `ORDO_DEPLOYMENT_OWNERS` | Names the deployment's owners on the server, by account id (`usr_…`). Read only by a door without the identity service, to name an app's first owner: with `ORDO_IDENTITY_URL` set it is ignored, with a boot-log line naming it, never a refusal. Such an owner cannot apply the first program through the door: the identity service does that | none | built | sets | | | | host/provision.rs, runtime.rs |
 | Clean-up of tenants of people who never return | Deletes idle own tenants | none, platform deletes nothing | not built | | could be exposed | could be exposed | | corpus-rulings.md, provisioning-signup |
 
 ## 3 · Passkeys and presence

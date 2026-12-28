@@ -11,9 +11,10 @@ program.
 The deployment owner runs a deployment from the console
 ([`docs/howto-console.md`](howto-console.md)). Deployment people live in
 the identity service ([`docs/howto-identity.md`](howto-identity.md)). A
-deployment without it (an upgrade that names no
-identity database) can still name owners of its own space at boot with
-`ORDO_DEPLOYMENT_OWNERS` (the table in section 1).
+deployment without it serves its app and refuses every op of the
+deployment's own at the door. The first owner of an app that keeps its data
+in the deployment's own space is admitted by a deployment person
+(`howto-identity.md`, "Name an app's first owner").
 
 New to Ordo and want the short path from nothing to a deployed app first?
 [`docs/quickstart.md`](quickstart.md) is that path; this is the full
@@ -274,7 +275,6 @@ credential is not on the wire.
 | `ORDO_SHUTDOWN_GRACE_SECS` | default `30` | see below |
 | `ORDO_WORKER_SHUTDOWN_GRACE_SECS` | default `10`, `1` to `3600` | how long routine runs in hand get after the requests have finished; see below |
 | `ORDO_SPACE` | **refuse** | a deployment whose tenant is named `conformance` is not a deployment. Set it to `system` for a first deployment that has no tenant yet; set it to a tenant only once that tenant has custody, or the boot refuses (§4c). |
-| `ORDO_DEPLOYMENT_OWNERS` | default unset | **Read only by a door without the identity service.** With `ORDO_IDENTITY_URL` set it is ignored, never parsed and never a refusal, and the boot log names it: deployment people live in the identity service (`ordo-identity-service invite`), and an owner row it wrote before stays as an owner of the home space, with no platform rights. Without the identity service: comma-separated **principal ids made owners of the deployment's own space** (`ORDO_SPACE`) at boot. It is for an app that keeps its data in that space, and gives no platform rights: the door refuses deployment people without the identity service. It names an owner without anybody arriving first: first-comer enrolment is off by default, and setup belongs on the server. **It adds and never removes**: an owner already there is left alone, so a restart writes nothing, and removing such an owner is `std.space.remove`, after which you edit the variable to match (a removed owner the variable still names is added again on the next boot). **Naming someone who has not signed in yet:** a principal id is minted when a person registers, so it cannot be known ahead. The person registers on your app's page like anyone, you read their id from the page or the principal directory, set this variable to it and restart. The row is written whether or not the principal exists yet, and it waits for the person. A principal that already holds a lower role or a suspended row keeps it and the boot log says so; a role or a suspension is somebody's act, and changing it is `std.space.setRole` or `std.space.reinstate`. On `ORDO_SPACE=system` before the first `ordo apply`, the `members` table does not exist and the rows are written by the first deploy the running node sees, or by the next boot. Each row written is recorded on the deployment's stream as `Enrolment { act: "deployment-owner" }`, and the startup log names it. An id the door cannot address (letters, digits, `_` and `-` only) refuses the boot. |
 | `ORDO_KEY_PROVIDER` | **refuse** | `sealed-master` \| `local` \| `test`. Explicit, never inferred from which other variables are set. A deployment uses `sealed-master`. `local` and `test` are development only. |
 | `ORDO_MASTER_KEY_FILE`, `ORDO_MASTER_KEY_PASSPHRASE_FILE` | required by `sealed-master` | the file `ordo keys seal-master` wrote, and its passphrase file (keep the passphrase in the secret store) |
 | `ORDO_MASTER_KEY` | required by `local` | development only. One HMAC is the whole stretch, so a short secret can be guessed offline from a database backup. |
@@ -516,6 +516,13 @@ delta the production path refuses, which is the narrow reading, not
 `seed.sql` is plain SQL: the fixture harness's `@BIDX(...)`/`@SPACE@`
 placeholder rendering is not implemented for it, so a project seeding a
 `sealed indexed` field needs its own answer for now.
+
+**The deployment's own ops.** The printed token is an app owner's. The
+app's ops, `std.space.*` and live reads answer it. What belongs to the
+deployment (`std.deployment.*`, so `ordo secret set` and `ordo apply --host`)
+refuses it, as on any door. To use those locally, run the identity service
+(`howto-identity.md`) and set `ORDO_IDENTITY_URL`, `ORDO_IDENTITY_ORIGIN` and
+`ORDO_IDENTITY_DEPLOYMENT` before `ordo dev`.
 
 **A page on another origin, and passkeys.** When they are set, `ordo dev`
 reads `ORDO_CORS_ORIGINS` and the sign-in settings a server reads:

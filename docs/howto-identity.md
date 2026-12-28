@@ -165,6 +165,31 @@ The grants hold at the identity service too. A machine key needs
 `deployment` to make an invite, revoke one, end a person or end a key.
 A key without it is refused with `grant_needed`, naming the grant.
 
+### Name an app's first owner
+
+Some apps keep their data in the deployment's own space (`ORDO_SPACE`), such
+as a shop with one tenant. That space needs an owner from among the app's
+users. A deployment person or a machine key with the `deployment` grant
+admits one:
+
+1. The user signs up in the app. Their account id is `usr_...`.
+2. Call the op with a token from the identity service:
+
+   ```
+   POST /op/std.space.admit
+   Authorization: Bearer <token>
+   X-Ordo-Space: <the deployment's own space>
+   {"principal": "usr_...", "role": "owner"}
+   ```
+
+- No restart. A person who is already a member answers `duplicate`.
+- The owner holds the app's data there and that space's own settings: its
+  members, admission and shares. They hold none of the deployment's own ops.
+- `examples/e2e-common/deployment-owner.mjs` does this with a machine key.
+  `examples/shopfront/dev/serve.sh` shows it in use.
+- An owner of a tenant of their own is named when it is made:
+  `std.space.create {owner}`.
+
 ## 7. The command line
 
 The `ordo` tool signs in through your browser.

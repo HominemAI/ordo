@@ -25,6 +25,11 @@
 //! A tenant op asks for a touch in the last [`TENANT_REACH_SECS`], read or
 //! write.
 //!
+//! **An app session is outside this table and reaches none of it**: an owner
+//! of the deployment's own space owns the app's data there, and
+//! [`deployments_own`] is what the door refuses them. With no identity
+//! service nobody manages the deployment through the door.
+//!
 //! [`decide`] is the one decision. `IdentityAccess::check` runs it, and
 //! `IdentityAccess::presence_required` asks it again after a denial.
 
@@ -117,6 +122,27 @@ const PLATFORM_SURFACES: [&str; 5] = [
 /// (`platform_ops/all_names.rs`), held equal to the catalogue by its test.
 pub fn is_platform_op(op: &str) -> bool {
     crate::platform_ops::all_names::is_platform_op(op) || PLATFORM_SURFACES.contains(&op)
+}
+
+/// Is `op` an act on the deployment itself, bound to its own space? Only a
+/// deployment person or a machine key makes one: an app session, a
+/// capability and an agent are refused it there, whatever role the person
+/// holds in that space (`plan-identity-service.md` 4.3).
+///
+/// What a space's owner does in any space stays the app's: members,
+/// admission, export, and that space's own security record. So does
+/// `std.peer.setGrantee`, by which a person lets another deployment in to
+/// their space.
+pub fn deployments_own(op: &str) -> bool {
+    crate::platform_ops::names::acts_on_the_deployment(op)
+        || (crate::peer_ops::OPS.contains(&op) && op != crate::peer_ops::SET_GRANTEE)
+        || [
+            crate::tenant_ops::CREATE,
+            crate::reap_op::REAP,
+            crate::identity_ops::SUCCEED_OWNER,
+        ]
+        .contains(&op)
+        || (PLATFORM_SURFACES.contains(&op) && op != crate::serve::SECEVENTS_OP)
 }
 
 /// What [`decide`] answers.
@@ -287,6 +313,38 @@ mod tests {
             iat: NOW,
             exp: NOW + 600,
             jti: "j".into(),
+        }
+    }
+
+    /// Every op that answers only in the deployment's own space is closed
+    /// to an app session there, and a space owner's own ops are not.
+    #[test]
+    fn the_deployments_own_ops_are_told_from_a_space_owners() {
+        for op in crate::platform_ops::specs().iter().map(|s| s.name.as_str()) {
+            if op.starts_with("std.deployment.") || op.starts_with("std.identity.") {
+                assert!(deployments_own(op), "{op}");
+            }
+            if TENANT_OPS_OPEN.contains(&op) || crate::platform_ops::person_scoped(op) {
+                assert!(!deployments_own(op), "{op}");
+            }
+        }
+        for op in [
+            "std.space.create",
+            "std.space.reap",
+            "std.space.succeedOwner",
+            "std.peer.grant",
+            crate::serve::METRICS_OP,
+            crate::serve::HEALTH_DEEP_OP,
+        ] {
+            assert!(deployments_own(op), "{op}");
+        }
+        for op in [
+            "std.space.admit",
+            "std.space.setAdmission",
+            "std.peer.setGrantee",
+            "listNotes",
+        ] {
+            assert!(!deployments_own(op), "{op}");
         }
     }
 

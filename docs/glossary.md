@@ -99,9 +99,9 @@ a tool to interact with the deployment, but a different credentialing
 system."* The identity service is that ruling, built.
 
 On a deployment with no identity service, the door refuses deployment
-people. The app still serves. `ORDO_DEPLOYMENT_OWNERS` there only names the
-first owner of an app that keeps its data in the deployment's own space. See
-the variable's row in `deploying.md` §1.
+people, and nobody else holds the deployment's own ops there: an app owner
+of the deployment's own space owns the app's data in it and nothing of the
+deployment. The app still serves.
 
 Not the same as the **app developer** (who writes the program) or a
 **tenant owner** (who owns one space inside the app). You can ignore this

@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused, deleteTenant, served } from '../support.js';
+import { stack, state, rows, refused, deleteTenant, served, deployment } from '../support.js';
 const exec = promisify(execFile);
 
 test('file custody changes preserve old files and an S3 outage refuses until the store recovers', async ({ ownerPage, request }) => {
@@ -17,7 +17,7 @@ test('file custody changes preserve old files and an S3 outage refuses until the
   const admin = { Origin: stack().page, Authorization: `Bearer ${saved.token}`, 'X-Ordo-Space': 'system' };
   const principal = readFileSync(`${state}/browser-owner-principal`, 'utf8').trim();
   const tenant = (await rows(await request.post(`${stack().door}/op/std.space.create`, {
-    headers: { ...admin, 'Idempotency-Key': randomUUID() }, data: { name: `Storage ${randomUUID()}`, owner: principal },
+    headers: { ...await deployment(), 'Idempotency-Key': randomUUID() }, data: { name: `Storage ${randomUUID()}`, owner: principal },
   })))[0].space as string;
   const headers = { ...admin, 'X-Ordo-Space': tenant };
   let stopped = false;

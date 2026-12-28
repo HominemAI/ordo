@@ -4,18 +4,19 @@ import { resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { state, stack, rows, refused, sameRefusal, deleteTenant, served } from '../support.js';
+import { state, stack, rows, refused, sameRefusal, deleteTenant, deployment, served } from '../support.js';
 
 test('a tenant exports real data and imports a staged bundle without duplicating it on retry', async ({ ownerPage, request }) => {
   const saved = await ownerPage.evaluate(() => JSON.parse(sessionStorage.getItem('lumen.studio')!));
   const headers = { Origin: stack().page, Authorization: `Bearer ${saved.token}`, 'X-Ordo-Space': 'system' };
+  const admin = await deployment();
   const principal = readFileSync(`${state}/browser-owner-principal`, 'utf8').trim();
   const tenants: string[] = [];
   const scoped = (space: string) => ({ ...headers, 'X-Ordo-Space': space });
   try {
     for (const role of ['source', 'destination']) {
       const result = await rows(await request.post(`${stack().door}/op/std.space.create`, {
-        headers: { ...headers, 'Idempotency-Key': randomUUID() }, data: { name: `Portability ${role} ${randomUUID()}`, owner: principal },
+        headers: { ...admin, 'Idempotency-Key': randomUUID() }, data: { name: `Portability ${role} ${randomUUID()}`, owner: principal },
       }));
       expect(typeof result[0].space).toBe('string');
       tenants.push(result[0].space);
@@ -122,7 +123,7 @@ test('a tenant exports real data and imports a staged bundle without duplicating
       expect(await read(destination)).toEqual(before);
     }
     // The deployment owner lists the bundles Ordo took, this export among them.
-    const listed = (await rows(await request.get(`${stack().door}/op/std.deployment.backups`, { headers })))[0].backups;
+    const listed = (await rows(await request.get(`${stack().door}/op/std.deployment.backups`, { headers: admin })))[0].backups;
     expect(listed.filter((b: { digest: string }) => b.digest === exported.manifest_sha256)).toEqual([
       expect.objectContaining({ kind: 'export', space: source, location: exported.bundle }),
     ]);
@@ -142,7 +143,7 @@ test('a tenant exports real data and imports a staged bundle without duplicating
     // A bundle edited after it was taken has another digest, and no record
     // answers for it. The import still runs, into an empty tenant, and says so.
     const made = await rows(await request.post(`${stack().door}/op/std.space.create`, {
-      headers: { ...headers, 'Idempotency-Key': randomUUID() }, data: { name: `Portability edited ${randomUUID()}`, owner: principal },
+      headers: { ...admin, 'Idempotency-Key': randomUUID() }, data: { name: `Portability edited ${randomUUID()}`, owner: principal },
     }));
     const third = made[0].space as string;
     tenants.push(third);

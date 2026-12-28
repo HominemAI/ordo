@@ -37,7 +37,7 @@ fn pg_cfg(db: &str) -> PoolConfig {
 /// a sealed master over files this test writes, because `set_var` is
 /// `unsafe` and this workspace forbids `unsafe`. So the environment variable
 /// is exercised through the field `RuntimeConfig::from_env` fills from it.
-fn config(db: &str, owners: &[&str]) -> RuntimeConfig {
+fn config(db: &str) -> RuntimeConfig {
     RuntimeConfig {
         blob_routing: ordo_host::runtime::BlobRouting::Single,
         pg: pg_cfg(db),
@@ -74,7 +74,7 @@ fn config(db: &str, owners: &[&str]) -> RuntimeConfig {
         version_moves: Default::default(),
         delegable: Default::default(),
         access_template: Default::default(),
-        deployment_owners: owners.iter().map(|o| o.to_string()).collect(),
+        deployment_owners: Vec::new(),
         provisioning: Default::default(),
         recovery: Default::default(),
         second_factor: Default::default(),
@@ -213,7 +213,7 @@ async fn with_passkeys() {
         .exec(&format!("CREATE DATABASE {DB}"))
         .expect("an empty database");
     seal();
-    let mut cfg = config(DB, &[]);
+    let mut cfg = config(DB);
     cfg.auth = RuntimeConfig::auth_from_env().expect("passkey sign-in");
     let rt = runtime::assemble(cfg).await.expect("assembles");
     let key = SigningKey::from_bytes(&[3; 32]);

@@ -61,28 +61,17 @@ const SOURCE: &str = include_str!("../../../examples/notes/notes.ordo");
 
 /// The deployment's own space. It holds no notes.
 const HOME: &str = "notes_home";
-/// The principal `ORDO_DEPLOYMENT_OWNERS` names in these tests.
-const DEPLOYMENT_OWNER: &str = "deployment_owner";
+/// The identity service that signs the deployment owner in.
+#[allow(dead_code)]
+#[path = "authz_support/identity.rs"]
+mod identity;
 
-/// A bearer token for the deployment owner, minted under [`TOKEN_KEY`].
+static ISSUER: std::sync::LazyLock<identity::Issuer> =
+    std::sync::LazyLock::new(identity::Issuer::start);
+
+/// The deployment owner's token, with a reauth just now.
 fn deployment_owner_token() -> String {
-    let raw: Vec<u8> = (0..TOKEN_KEY.len() / 2)
-        .map(|i| u8::from_str_radix(&TOKEN_KEY[2 * i..2 * i + 2], 16).expect("hex"))
-        .collect();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&raw);
-    ordo_identity::mint(
-        &ordo_identity::TokenKey::from_secret(&key),
-        &ordo_identity::TokenSpec {
-            principal: ordo_identity::principal::PrincipalId(DEPLOYMENT_OWNER.into()),
-            expires: ordo_identity::principal::Timestamp(u64::MAX / 2),
-            client: None,
-            user_presence_at: None,
-            capability: None,
-            delegation: None,
-            session: None,
-        },
-    )
+    ISSUER.person_fresh()
 }
 const MASTER: &str = "the-notes-app-test-master-key";
 const TOKEN_KEY: &str = "3333333333333333333333333333333333333333333333333333333333333333";
@@ -377,8 +366,9 @@ fn spawn_host_with(
         .env("ORDO_DEV_UNSAFE_TEST_KEYS", "1")
         .env("ORDO_TOKEN_KEY", TOKEN_KEY)
         .env("ORDO_PAGE_KEY", PAGE_KEY)
-        // The deployment owner, who reads `/health/ready`'s detail.
-        .env("ORDO_DEPLOYMENT_OWNERS", DEPLOYMENT_OWNER)
+        // The deployment owner signs in there, and reads `/health/ready`'s
+        // detail.
+        .envs(ISSUER.settings())
         .env("ORDO_HOST_ADDR", format!("127.0.0.1:{port}"))
         // The README's settings for a local deployment.
         .env("ORDO_AUTH_METHODS", "passkey")

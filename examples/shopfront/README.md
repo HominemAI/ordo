@@ -121,11 +121,12 @@ Three decisions make that work.
 
 1. **A tenant may open its door.** `ORDO_AUTH_PROVISIONING=auto-onboard` is the
    ceiling that allows it. Without it, no tenant can admit a stranger.
-2. **The owner is named on the server.** The first deployment owner signs up,
-   reads the account id (`usr_...`) and puts it in `ORDO_DEPLOYMENT_OWNERS`.
-   Then the door restarts. `serve.sh` does this for its seed owner. A shop on a
-   public address must not belong to whoever arrives first, so Ordo has no
-   first-comer rule. Setup belongs on the server side.
+2. **The deployment owner admits the shop's owner.** The shop's owner signs up
+   and reads the account id (`usr_...`). The deployment owner, signed in at the
+   identity service, makes that account an owner of the tenant
+   (`docs/howto-identity.md`, "Name an app's first owner"). `serve.sh` does
+   this for its seed owner. A shop on a public address must not belong to
+   whoever arrives first.
 3. **The owner opens the door.** The owner calls
    `std.space.setAdmission {open: true, role: "editor"}`. From then on a
    customer joins by the open way in, as an `editor`. A shop wants strangers,
@@ -190,17 +191,18 @@ Chrome without a hardware authenticator, DevTools, WebAuthn, "Enable virtual
 authenticator environment" gives you one.
 
 ```
-cargo build -p ordo-cli -p ordo-host
+cargo build -p ordo-cli -p ordo-host -p ordo-identity-service
 sh examples/shopfront/dev/serve.sh                          # terminal 1: the door
 cd examples/shopfront/web && npm install && npm run dev     # terminal 2: the pages
 ```
 
 `serve.sh` starts a throwaway Postgres on port 55494 under `dev/.data`, and
-boots `ordo-host` on `127.0.0.1:4010` with the settings in §5. On the first run
-it also does the following.
+boots `ordo-host` on `127.0.0.1:4010` with the settings in §5. The identity
+service listens on 4014, with one machine key as the deployment owner. On the
+first run it also does the following.
 
 1. Registers a seed owner with a software passkey.
-2. Restarts the door with that person in `ORDO_DEPLOYMENT_OWNERS`.
+2. Admits that person as an owner of the shop, as the deployment owner.
 3. Runs `seed.mjs`: 45 products and 30 orders across four customers (Ada, Bo,
    Cy and Dee). About half the orders are shipped, by a staff member named
    Sam.
@@ -246,8 +248,8 @@ To use the console yourself:
 3. Run `node examples/shopfront/dev/seed.mjs make-staff <memberId> [staff|admin]`.
 4. Reload the console. Your orders and everyone else's are there.
 
-To be a deployment owner too, start `serve.sh` with `SHOPFRONT_OWNERS=usr_...`
-and restart.
+To own the shop too, have its owner change your role with `std.space.setRole`.
+You joined as a customer when you signed up, so you are a member already.
 
 Delete `examples/shopfront/dev/.data` to start again. After you change
 `shopfront.ordo`, run `npm run gen` in `web/` to regenerate the typed client.
@@ -267,7 +269,7 @@ its own domain in place of `example.com`.
 | `ORDO_AUTH_RETURN_URLS` | shop and admin | `https://shop.example.com`, `https://admin.example.com` | where the login page may send a person back. Any path on a listed origin |
 | `ORDO_AUTH_PROVISIONING` | `auto-onboard` | `auto-onboard` | lets the tenant open its door |
 | `ORDO_PROVISION_SELF_SERVE` | `off` | `off` | nobody gets a tenant of their own |
-| `ORDO_DEPLOYMENT_OWNERS` | the seed owner | your account id | who may apply the program and open admission |
+| `ORDO_IDENTITY_URL` | `http://127.0.0.1:4014` | your identity service | where the deployment owner signs in, who applies the program and admits the shop's owner |
 | `ORDO_AUTH_HANDOFF_SECS` | not set (60) | `60` | how long a hand-off code lives |
 
 `serve.sh` also reads:
@@ -275,7 +277,6 @@ its own domain in place of `example.com`.
 | Variable | Meaning |
 |---|---|
 | `ORDO_AUTH_METHODS` | the ways in the login page offers. Default `passkey` |
-| `SHOPFRONT_OWNERS` | more deployment owners, as account ids (`usr_...`) |
 | `SHOPFRONT_SEED=off` | skip the synthesized data |
 | `SHOPFRONT_LOGIN_PAGE`, `SHOPFRONT_SHOP_PAGE`, `SHOPFRONT_ADMIN_PAGE` | the three page origins |
 
@@ -307,7 +308,8 @@ Nothing here was run against a real domain.
 4. Apply the program through the database for the first deployment
    (`docs/deploying.md` §4c).
 5. Open the login page and sign up. Read your account id (`usr_...`).
-6. Put it in `ORDO_DEPLOYMENT_OWNERS` and restart.
+6. As the deployment owner, admit that account as an owner of `shopfront`
+   (`docs/howto-identity.md`, "Name an app's first owner").
 7. As the owner, call `std.space.setAdmission {open: true, role: "editor"}` and
    `openShop`.
 8. Grant your staff a level with `grantShopsAccess`.

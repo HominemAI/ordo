@@ -234,6 +234,21 @@ async fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// The identity service that signs the deployment owner in.
+#[allow(dead_code)]
+#[path = "authz_support/identity.rs"]
+mod identity;
+
+static ISSUER: std::sync::LazyLock<identity::Issuer> =
+    std::sync::LazyLock::new(identity::Issuer::start);
+
+/// The deployment owner signs in to `rt`.
+async fn with_identity(rt: &runtime::Runtime) {
+    let keys = ISSUER.keys();
+    keys.boot().await.expect("the identity service's keys");
+    rt.access.wire_identity_keys(keys);
+}
+
 /// A token for `principal` under the suite's token secret.
 fn token(principal: &str) -> String {
     ordo_identity::mint(
@@ -731,6 +746,7 @@ async fn a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_li
     const DB: &str = "ordo_rt_sup_quarantine";
     deployment_ready(DB).await;
     let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    with_identity(&rt).await;
 
     let exploder = Arc::new(Exploder(AtomicU64::new(0)));
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -782,7 +798,7 @@ async fn a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_li
         })
     };
 
-    let owner = token("mem_o");
+    let owner = ISSUER.person_fresh();
     let mut deep;
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     let quarantined = loop {
@@ -1759,6 +1775,7 @@ async fn a_database_busy_past_the_setting_is_raised_once_shown_on_health_deep_an
     const DB: &str = "ordo_rt_sup_busy_raised";
     deployment_ready(DB).await;
     let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    with_identity(&rt).await;
     let (pool, metrics, sup) = on_one_connection(
         DB,
         vec![Arc::new(Reads::default())],
@@ -1772,7 +1789,7 @@ async fn a_database_busy_past_the_setting_is_raised_once_shown_on_health_deep_an
         .expect("bind");
     let addr = tcp.local_addr().expect("addr");
     let server = tokio::spawn(async move { axum::serve(tcp, app).await });
-    let owner = token("mem_o");
+    let owner = ISSUER.person_fresh();
     let deep = || async {
         let (st, body) = http(addr, "GET", "/health/deep", Some(&owner), "").await;
         assert_eq!(st, 200, "{body}");

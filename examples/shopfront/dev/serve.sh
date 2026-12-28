@@ -16,15 +16,14 @@
 # and open http://localhost:5181 (the shop) or http://localhost:5182 (the
 # staff console). Both send you to http://localhost:5180 to sign in.
 #
-# The first run signs up a seed owner with a software passkey, restarts the
-# door with that person named in `ORDO_DEPLOYMENT_OWNERS`, and runs
-# `seed.mjs`. Later runs reuse what `.data` holds. Delete `.data` to start
-# again.
+# The first run signs up a seed owner with a software passkey, has the
+# deployment owner (a machine key at the identity service) admit that person as
+# the shop's owner, and runs `seed.mjs`. Later runs reuse what `.data` holds.
+# Delete `.data` to start again.
 #
 # Settings this script reads:
 #
 #   ORDO_AUTH_METHODS      the ways in the login page offers (default passkey)
-#   SHOPFRONT_OWNERS       more deployment owners, as account ids (usr_...)
 #   SHOPFRONT_SEED=off     skip the synthesized data
 #   SHOPFRONT_LOGIN_PAGE, SHOPFRONT_SHOP_PAGE, SHOPFRONT_ADMIN_PAGE
 #                          the three page origins (defaults below)
@@ -34,28 +33,31 @@
 # password. `../README.md` says what a real one sets.
 #
 # Needs: PostgreSQL 15 or later (`ORDO_PGBIN` names its bin directory), Node 18
-# or later, and `cargo build -p ordo-cli -p ordo-host` done (or `ORDO` and
-# `ORDO_HOST_BIN` naming the two binaries).
+# or later, and `cargo build -p ordo-cli -p ordo-host -p ordo-identity-service`
+# done (or `ORDO`, `ORDO_HOST_BIN` and `ORDO_IDENTITY_BIN` naming the three
+# binaries).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 ordo=${ORDO:-"$repo/target/debug/ordo"}
 host=${ORDO_HOST_BIN:-"$repo/target/debug/ordo-host"}
+identity=${ORDO_IDENTITY_BIN:-"$repo/target/debug/ordo-identity-service"}
 pgbin=${ORDO_PGBIN:-/opt/homebrew/opt/postgresql@17/bin}
 data=${SHOPFRONT_DEV_DIR:-"$here/.data"}
 # A Unix socket path is limited to about 100 bytes, so it is not under $data.
 socket=${SHOPFRONT_DEV_SOCKET:-/tmp/ordo-shopfront-pg}
 pgport=${SHOPFRONT_DEV_PG_PORT:-55494}
 addr=${SHOPFRONT_DEV_ADDR:-127.0.0.1:4010}
+identity_port=${SHOPFRONT_DEV_IDENTITY_PORT:-4014}
 login=${SHOPFRONT_LOGIN_PAGE:-http://localhost:5180}
 shop=${SHOPFRONT_SHOP_PAGE:-http://localhost:5181}
 admin=${SHOPFRONT_ADMIN_PAGE:-http://localhost:5182}
 # The deployment's own tenant. In a single-tenant deployment it is the shop.
 space=${SHOPFRONT_SPACE:-shopfront}
 
-for bin in "$ordo" "$host"; do
-  [ -x "$bin" ] || { echo "missing $bin: run cargo build -p ordo-cli -p ordo-host" >&2; exit 1; }
+for bin in "$ordo" "$host" "$identity"; do
+  [ -x "$bin" ] || { echo "missing $bin: run cargo build -p ordo-cli -p ordo-host -p ordo-identity-service" >&2; exit 1; }
 done
 
 mkdir -p "$data" "$socket"
@@ -69,6 +71,7 @@ if ! "$pgbin/pg_isready" -h "$socket" -p "$pgport" -q; then
   until "$pgbin/pg_isready" -h "$socket" -p "$pgport" -q; do sleep 0.2; done
 fi
 "$pgbin/createdb" -h "$socket" -p "$pgport" -U ordo shopfront 2>/dev/null || true
+"$pgbin/createdb" -h "$socket" -p "$pgport" -U ordo shopfront_owners 2>/dev/null || true
 # This deployment is dev (owner, 2026-11-25). With `rollout.strategy` unset a
 # deployment that is not dev rolls each apply out a batch at a time, and a
 # script that applies again over an existing database expects every tenant
@@ -106,56 +109,31 @@ export ORDO_AUTH_PROVISIONING=auto-onboard ORDO_PROVISION_SELF_SERVE=off
 export SHOPFRONT_DOOR="http://$addr" SHOPFRONT_SPACE="$space" SHOPFRONT_LOGIN_PAGE="$login"
 export SHOPFRONT_DATA="$data"
 
-owners() {
-  o=""
-  [ -f "$data/owner" ] && o=$(cat "$data/owner")
-  if [ -n "${SHOPFRONT_OWNERS:-}" ]; then
-    o="${o:+$o,}$SHOPFRONT_OWNERS"
-  fi
-  echo "$o"
-}
-
-door=""
-stop_door() {
-  if [ -n "$door" ]; then
-    kill "$door" 2>/dev/null || true
-    wait "$door" 2>/dev/null || true
-    door=""
-  fi
-}
-trap 'stop_door; "$pgbin/pg_ctl" -D "$data/pg" stop >/dev/null 2>&1 || true' EXIT INT TERM
+door='' identity_pid=''
+trap 'kill $door $identity_pid 2>/dev/null || true; "$pgbin/pg_ctl" -D "$data/pg" stop >/dev/null 2>&1 || true' EXIT INT TERM
+# The identity service, where the deployment owner signs in. The owner here is
+# a machine key, kept in $data, so no browser is needed.
+. "$repo/examples/e2e-common/deployment-owner.sh"
+start_deployment_owner "$identity" "$pgbin/psql" "host=$socket port=$pgport user=ordo dbname=shopfront_owners" "$identity_port" "$admin" "$data"
 
 port=${addr##*:}
-start_door() {
-  o=$(owners)
-  if [ -n "$o" ]; then
-    ORDO_DEPLOYMENT_OWNERS="$o" "$host" &
-  else
-    env -u ORDO_DEPLOYMENT_OWNERS "$host" &
-  fi
-  door=$!
-  until curl -fsS "http://127.0.0.1:$port/health/live" >/dev/null 2>&1; do
-    kill -0 "$door" 2>/dev/null || { echo "ordo-host stopped before it served" >&2; exit 1; }
-    sleep 0.2
-  done
-}
-
 # ── The door, then the program ─────────────────────────────────────────────
 # The tenant needs keys before the door can serve it. The door never mints
 # them for a name it was handed; the app developer runs this once.
 "$ordo" keys init --space "$space" --as shopfront-dev --direct
-start_door
+"$host" &
+door=$!
+until curl -fsS "http://127.0.0.1:$port/health/live" >/dev/null 2>&1; do
+  kill -0 "$door" 2>/dev/null || { echo "ordo-host stopped before it served" >&2; exit 1; }
+  sleep 0.2
+done
 "$ordo" apply "$repo/examples/shopfront" --as shopfront-dev --direct
 
-# ── The owner, named on the server ─────────────────────────────────────────
-# The deployment's owner is set on the server: an account signs up, its id
-# goes in ORDO_DEPLOYMENT_OWNERS, and the door restarts. Here the account is
-# the seed's own software passkey.
-if [ ! -f "$data/owner" ]; then
-  node "$here/seed.mjs" owner
-  stop_door
-  start_door
-fi
+# ── The shop's owner ───────────────────────────────────────────────────────
+# An account signs up, and the deployment owner admits it as an owner of the
+# tenant. Here the account is the seed's own software passkey.
+[ -f "$data/owner" ] || node "$here/seed.mjs" owner
+deployment_owner admit "$data/deployment-owner.json" "http://127.0.0.1:$port" "$space" "$(cat "$data/owner")"
 
 if [ "${SHOPFRONT_SEED:-on}" != "off" ] && [ ! -f "$data/seeded" ]; then
   node "$here/seed.mjs"

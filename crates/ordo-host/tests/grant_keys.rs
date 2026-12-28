@@ -95,10 +95,13 @@ async fn the_deployment_owner_issues_lists_and_revokes_a_key_and_each_act_is_rec
 async fn only_the_deployment_owner_reaches_the_keys_and_only_in_the_deployments_own_space() {
     let h = harness("ordo_gk_owner").await;
     let ask = json!({ "grant": "billing", "name": "key-a" });
-    let (s, v) = write(&h, HOME, MANAGER, true, ISSUE, ask.clone()).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    let (s, v) = list_as(&h, HOME, MANAGER).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    // An app owner or manager of that space is no deployment person.
+    for who in [APP_OWNER, MANAGER] {
+        let (s, v) = write(&h, HOME, who, true, ISSUE, ask.clone()).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who}: {v}");
+        let (s, v) = list_as(&h, HOME, who).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who}: {v}");
+    }
     // The tenant's own owner, in the tenant.
     let (s, v) = write(&h, &h.tenant, "mem_o", true, ISSUE, ask).await;
     assert!(s.is_client_error(), "{s} {v}");

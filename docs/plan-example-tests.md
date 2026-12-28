@@ -600,7 +600,7 @@ The shopfront README §8.5 says the pages were never driven in a browser. This s
 
 **Files.**
 
-- `examples/shopfront/e2e/{package.json,playwright.config.ts,tsconfig.json,stack.sh}` (new). The stack does what `dev/serve.sh` does: boots the host with the 3 page origins (5180 login, 5181 shop, 5182 admin), registers the seed owner with `dev/passkey.mjs`, restarts with `ORDO_DEPLOYMENT_OWNERS`, runs `seed.mjs`, builds the web app once and serves it on the 3 ports.
+- `examples/shopfront/e2e/{package.json,playwright.config.ts,tsconfig.json,stack.sh}` (new). The stack does what `dev/serve.sh` does: boots the host with the 3 page origins (5180 login, 5181 shop, 5182 admin), registers the seed owner with `dev/passkey.mjs`, admits them with `e2e-common/deployment-owner.mjs`, runs `seed.mjs`, builds the web app once and serves it on the 3 ports.
 - `examples/shopfront/e2e/tests/browser/shop.spec.ts`, `admin.spec.ts` (new).
 
 **Test steps.**

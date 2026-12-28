@@ -33,8 +33,10 @@ const NOW: u64 = 1_000_000;
 const SECRET: [u8; 32] = *b"deployment-tenants-test-secret32";
 /// The conformance seed's owner of the tenant `conformance`.
 const TENANT_OWNER: &str = "mem_o";
-/// The deployment owner, an owner of the deployment's own space.
-const DEPLOYMENT_OWNER: &str = "dep_owner";
+/// The deployment owner, signed in through the identity service.
+const PERSON: &str = "p_ada";
+/// An app owner of the deployment's own space: no deployment person.
+const APP_OWNER: &str = "app_owner";
 const HOME: &str = "home";
 
 struct Harness {
@@ -45,9 +47,9 @@ struct Harness {
     space: String,
 }
 
-/// The conformance tenant, registered and active, its members, and the
-/// deployment owner in the home space. With `owner_there`, the deployment
-/// owner also owns the conformance tenant.
+/// The conformance tenant, registered and active, its members, and an app
+/// owner of the home space. With `owner_there`, they also own the
+/// conformance tenant.
 async fn harness(db: &str, owner_there: bool) -> Harness {
     let f = Arc::new(Fixture::load().expect("fixture"));
     let pg = Pg::named(db);
@@ -75,10 +77,10 @@ async fn harness(db: &str, owner_there: bool) -> Harness {
     let row = |space: &str, role: &str| {
         vec![
             Some(space.into()),
-            Some(DEPLOYMENT_OWNER.into()),
+            Some(APP_OWNER.into()),
             Some(role.into()),
             Some("active".into()),
-            Some(DEPLOYMENT_OWNER.into()),
+            Some(APP_OWNER.into()),
         ]
     };
     rows.push(row(HOME, "owner"));
@@ -245,7 +247,7 @@ fn deployment_bearer(kind: Kind) -> String {
         &DeploymentClaims {
             iss: ISSUER.into(),
             aud: deployment_token::audience("main"),
-            sub: if machine { "m_ci" } else { "p_ada" }.into(),
+            sub: if machine { "m_ci" } else { PERSON }.into(),
             kind,
             role: deployment_token::ROLE_ADMIN.into(),
             client: "console".into(),
@@ -322,7 +324,7 @@ async fn command(h: &Harness, op: &str, body: Value, key: &str) -> (StatusCode, 
             .header("idempotency-key", key)
             .header(
                 "authorization",
-                format!("Bearer {}", token(DEPLOYMENT_OWNER)),
+                format!("Bearer {}", deployment_bearer(Kind::Person)),
             )
             .body(Body::from(body.to_string()))
             .unwrap(),
@@ -390,7 +392,7 @@ async fn the_deployment_owner_lists_every_tenant_with_status_counts_and_usage() 
     .await
     .unwrap();
 
-    let (status, body) = list(&h, HOME, DEPLOYMENT_OWNER, "").await;
+    let (status, body) = list_with(&h, HOME, &deployment_bearer(Kind::Person), "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let rows = body["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "a reaped tenant is history: {body}");
@@ -421,7 +423,13 @@ async fn the_deployment_owner_lists_every_tenant_with_status_counts_and_usage() 
     assert_eq!(f["status"], "failed");
     assert_eq!(f["note"], "custody refused");
 
-    let (_, all) = list(&h, HOME, DEPLOYMENT_OWNER, "?includeReaped=true").await;
+    let (_, all) = list_with(
+        &h,
+        HOME,
+        &deployment_bearer(Kind::Person),
+        "?includeReaped=true",
+    )
+    .await;
     assert_eq!(row(&all, "spc_gone")["status"], "reaped");
 
     // A pause shows who paused and why.
@@ -433,22 +441,11 @@ async fn the_deployment_owner_lists_every_tenant_with_status_counts_and_usage() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, body) = list(&h, HOME, DEPLOYMENT_OWNER, "").await;
+    let (_, body) = list_with(&h, HOME, &deployment_bearer(Kind::Person), "").await;
     let c = row(&body, &h.space);
     assert_eq!(c["status"], "paused");
     assert_eq!(c["pausedBy"], "deployment");
     assert_eq!(c["pausedNote"], "billing");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_list_names_the_role_the_deployment_owner_holds_in_a_tenant() {
-    let h = harness("ordo_dt_role", true).await;
-    let (status, body) = list(&h, HOME, DEPLOYMENT_OWNER, "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(row(&body, &h.space)["yourRole"], "owner");
-    // A member acts by the role: nothing is opened to them as a deployment
-    // person.
-    assert_eq!(row(&body, &h.space)["yourDeploymentOps"], json!([]));
 }
 
 /// A deployment person holds no role in a tenant, and the list says which
@@ -503,10 +500,18 @@ async fn the_list_answers_only_the_deployment_owner_in_its_own_space() {
     // A tenant's owner, in their tenant: not theirs to read.
     let (status, body) = list(&h, &h.space.clone(), TENANT_OWNER, "").await;
     assert_ne!(status, StatusCode::OK, "{body}");
-    // The deployment owner, bound to a tenant they own: the op is the
-    // deployment's and answers only in its own space.
-    let (status, body) = list(&h, &h.space.clone(), DEPLOYMENT_OWNER, "").await;
+    // The deployment owner, bound to a tenant: the op is the deployment's
+    // and answers only in its own space.
+    let person = deployment_bearer(Kind::Person);
+    let (status, body) = list_with(&h, &h.space.clone(), &person, "").await;
     assert_ne!(status, StatusCode::OK, "{body}");
+    // An app owner, bound to a tenant they own: the op answers only in the
+    // deployment's own space. In that space, which they own too, the door
+    // refuses them: an app owner is no deployment person.
+    let (status, body) = list(&h, &h.space.clone(), APP_OWNER, "").await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    let (status, body) = list(&h, HOME, APP_OWNER, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     // Somebody with no role in the home space.
     let (status, body) = list(&h, HOME, TENANT_OWNER, "").await;
     assert_ne!(status, StatusCode::OK, "{body}");
@@ -533,7 +538,7 @@ async fn creating_pausing_resuming_and_reaping_a_tenant_each_leave_a_record() {
         text.contains(&format!("tenant={id} owner=usr_recorded result=created")),
         "{text}"
     );
-    assert!(text.contains(DEPLOYMENT_OWNER), "who did it: {text}");
+    assert!(text.contains(PERSON), "who did it: {text}");
 
     command(
         &h,
@@ -564,10 +569,10 @@ async fn creating_pausing_resuming_and_reaping_a_tenant_each_leave_a_record() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let text = records(&h);
     assert!(text.contains("space_reaped"), "{text}");
-    assert!(text.contains(&format!("by={DEPLOYMENT_OWNER}")), "{text}");
+    assert!(text.contains(&format!("by={PERSON}")), "{text}");
 
     // The new tenant is in the list, with its owner counted.
-    let (_, body) = list(&h, HOME, DEPLOYMENT_OWNER, "").await;
+    let (_, body) = list_with(&h, HOME, &deployment_bearer(Kind::Person), "").await;
     assert_eq!(row(&body, &id)["status"], "active");
     assert_eq!(row(&body, &id)["name"], "Recorded");
 }

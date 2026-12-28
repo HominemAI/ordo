@@ -542,7 +542,7 @@ now is its own crate, layer `language`, below `ordo-exec`.
 - **Stayed in `ordo-exec`**, as traits, because the code is the
   executor's or the log's, and an inherent `impl` cannot stay behind:
   - `CommandLogTx` (`append_group`, `put_checkpoint`) in `commandlog`.
-  - `SecurityLogTx` (`append_security_entry`,
+  - `SecurityLogTx` (`append_security_entries`,
     `put_security_checkpoint`) in `secevent`.
   - `PoolOverlay` (`with_overlay`, `overlay`) in `overlay`. The pool
     holds the overlay as `Arc<dyn Any + Send + Sync>`, because

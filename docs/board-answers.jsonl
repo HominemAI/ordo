@@ -2257,3 +2257,7 @@
 {"seq": 2260, "item": "solid-audit-9-findings-3-of", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "Merge.", "source": "record", "read": true}
 {"seq": 2261, "item": "backend-functions-started-by-a-schedule", "ask": 6, "at": "2026-12-27", "status": "decided", "text": "Same question as ask 3, already answered: \"currently there is no \\\"older ordo version\\\" if that is what we mean. If there is a standard log protocol, we should design it to be forward/backwards compatible.\" Asked twice by the lead's mistake.", "source": "record", "read": true}
 {"seq": 2262, "item": "the-cli-s-db-mode-goes", "ask": 0, "at": "2026-12-27", "status": "decided", "text": "merge", "source": "record", "read": true}
+{"seq": 2263, "item": "ordo-login-does-not-work-without", "ask": 1, "at": "2026-12-28T06:08:46Z", "status": "open", "text": "explain ordo login? Also the identity service is not optional but it was separated for a good reason.\nIs the premise the ordo login requires applying a deployment? is that the issue?", "source": "page", "read": false}
+{"seq": 2264, "item": "api-keys-a-key-under-a", "ask": 21, "at": "2026-12-28T06:09:02Z", "status": "open", "text": "Yes", "source": "page", "read": false}
+{"seq": 2265, "item": "api-keys-a-key-under-a", "ask": 0, "at": "2026-12-28T06:09:10Z", "status": "decided", "text": "", "source": "page", "read": false}
+{"seq": 2266, "item": "backend-functions-started-by-a-schedule", "ask": 7, "at": "2026-12-28T06:09:28Z", "status": "open", "text": "Yes...", "source": "page", "read": false}

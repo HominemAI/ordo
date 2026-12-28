@@ -338,6 +338,47 @@ fn limit_size(function: &str, bytes: u64) -> Result<String, String> {
     })
 }
 
+/// `every('5m')`, `daily('07:00Z')` or `when('d.e.created', { … })`: a
+/// `trigger` clause, a routine's or a function's.
+fn trigger_call(trigger: &RoutineTrigger) -> Result<String, String> {
+    Ok(match trigger {
+        RoutineTrigger::Clock(schedule) => {
+            let text = schedule.render();
+            match text.strip_prefix("every day ") {
+                Some(time) => format!("daily({})", ts::str_lit(time)),
+                None => format!(
+                    "every({})",
+                    ts::str_lit(text.strip_prefix("every ").unwrap_or(&text))
+                ),
+            }
+        }
+        RoutineTrigger::Change { pattern, modifiers } => {
+            let mut opts: Vec<String> = Vec::new();
+            let rendered = modifiers.render();
+            let mut words = rendered.split_whitespace();
+            while let Some(w) = words.next() {
+                match w {
+                    "debounce" => {
+                        let d = words.next().unwrap_or_default();
+                        opts.push(format!("debounce: {}", ts::str_lit(d)));
+                    }
+                    "coalesce" => opts.push("coalesce: true".to_string()),
+                    other => return Err(format!("unknown trigger modifier `{other}`")),
+                }
+            }
+            if opts.is_empty() {
+                format!("when({})", ts::str_lit(&pattern.render()))
+            } else {
+                format!(
+                    "when({}, {{ {} }})",
+                    ts::str_lit(&pattern.render()),
+                    opts.join(", ")
+                )
+            }
+        }
+    })
+}
+
 /// `auth({ … })`: one key per clause written, in `AUTH_CLAUSES` order.
 /// A clause not written is left out, so the compiler fills its default on
 /// both sides of the round trip.
@@ -822,6 +863,8 @@ impl Emitter {
             uses,
             limits,
             nopause,
+            unguarded,
+            trigger,
             call_span: _,
             span: _,
         } = f;
@@ -851,14 +894,17 @@ impl Emitter {
         if let Some(d) = domain {
             keys.push(format!("in: {}", ts::str_lit(&d.name)));
         }
-        let params: Vec<String> = params
-            .iter()
-            .map(|p| self.param(p))
-            .collect::<Result<_, _>>()?;
-        keys.push(if params.is_empty() {
-            "call: {}".to_string()
-        } else {
-            format!("call: {{ {} }}", params.join(", "))
+        // One wake-up: `trigger`, or the page's `call`.
+        keys.push(match trigger {
+            Some((trigger, _)) => format!("trigger: {}", trigger_call(trigger)?),
+            None if params.is_empty() => "call: {}".to_string(),
+            None => {
+                let params: Vec<String> = params
+                    .iter()
+                    .map(|p| self.param(p))
+                    .collect::<Result<_, _>>()?;
+                format!("call: {{ {} }}", params.join(", "))
+            }
         });
         keys.push(format!("code: {}", ts::str_lit(code)));
         let list = |items: Vec<&str>| {
@@ -898,6 +944,9 @@ impl Emitter {
         }
         if *nopause {
             keys.push("nopause: true".to_string());
+        }
+        if *unguarded {
+            keys.push("unguarded: true".to_string());
         }
         Ok(format!(
             "{FUNCTION_BUILDER}({}, {{\n  {},\n}})",
@@ -1185,42 +1234,7 @@ impl Emitter {
             ));
         }
         self.declared = params.iter().map(|p| p.name.name.clone()).collect();
-        let trigger = match trigger {
-            RoutineTrigger::Clock(schedule) => {
-                let text = schedule.render();
-                match text.strip_prefix("every day ") {
-                    Some(time) => format!("daily({})", ts::str_lit(time)),
-                    None => format!(
-                        "every({})",
-                        ts::str_lit(text.strip_prefix("every ").unwrap_or(&text))
-                    ),
-                }
-            }
-            RoutineTrigger::Change { pattern, modifiers } => {
-                let mut opts: Vec<String> = Vec::new();
-                let rendered = modifiers.render();
-                let mut words = rendered.split_whitespace();
-                while let Some(w) = words.next() {
-                    match w {
-                        "debounce" => {
-                            let d = words.next().unwrap_or_default();
-                            opts.push(format!("debounce: {}", ts::str_lit(d)));
-                        }
-                        "coalesce" => opts.push("coalesce: true".to_string()),
-                        other => return Err(format!("unknown trigger modifier `{other}`")),
-                    }
-                }
-                if opts.is_empty() {
-                    format!("when({})", ts::str_lit(&pattern.render()))
-                } else {
-                    format!(
-                        "when({}, {{ {} }})",
-                        ts::str_lit(&pattern.render()),
-                        opts.join(", ")
-                    )
-                }
-            }
-        };
+        let trigger = trigger_call(trigger)?;
         let mut opts = Vec::new();
         if let Some(d) = domain {
             opts.push(format!("in: {}", ts::str_lit(&d.name)));

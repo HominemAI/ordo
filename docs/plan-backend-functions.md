@@ -623,7 +623,8 @@ Each ships alone and is useful alone.
   timeout names what to raise.
 - **`ctx.trigger`** is `"call"`, `"schedule"` or `"change"`. A backfill's
   run reads `"call"`, as its `$fnruns` row does.
-- **Not built.** The CDK's `fn(...)` with `trigger` and `unguarded`.
+- **The CDK.** `fn(name, { trigger: daily('07:00Z'), ... })` in place of
+  `call`, and `unguarded: true`. The round trip is `fixture-function`.
 - **Decided while building, for the owner to confirm.** (a) `unguarded` is
   a clause of the function; the op's own `unguarded` lifts nothing. (b) A
   new actor form, `function:`, is in the chain, so an Ordo from before it

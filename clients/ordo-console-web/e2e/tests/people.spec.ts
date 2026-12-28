@@ -17,14 +17,15 @@ test('see and change the people of a tenant', async ({ browser }) => {
   const { context, page, problems, touches, letTouchAge } = await admin(browser, 'Pia');
   await letTouchAge();
 
-  // Only the tenants where the owner holds a role are offered: Globex,
-  // where the owner holds none, is not.
+  // Every tenant in service is offered to a deployment person, a member of
+  // none. One still being set up is not.
   await open(page, 'People');
   await expect(page.getByRole('heading', { name: 'People', level: 1 })).toBeVisible();
   const tenant = page.getByLabel('Tenant');
-  await expect(tenant.getByRole('option', { name: 'Acme (you: owner)' })).toHaveCount(1);
-  await expect(tenant.getByRole('option', { name: /Globex/ })).toHaveCount(0);
-  await tenant.selectOption({ label: 'Acme (you: owner)' });
+  await expect(tenant.getByRole('option', { name: 'Acme (you: deployment person)' })).toHaveCount(1);
+  await expect(tenant.getByRole('option', { name: /Globex/ })).toHaveCount(1);
+  await expect(tenant.getByRole('option', { name: /Half built/ })).toHaveCount(0);
+  await tenant.selectOption({ label: 'Acme (you: deployment person)' });
 
   // Reading a tenant's people asks for a reauth.
   await page.getByRole('button', { name: 'Show people' }).click();

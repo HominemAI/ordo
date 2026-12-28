@@ -193,11 +193,25 @@ impl Tenants {
         let refused = |m: &str| Err(("tenant_refused".to_string(), m.to_string()));
         let find = |rows: &mut Vec<Value>, id: &str| rows.iter().position(|r| r["id"] == id);
         match name {
-            LIST => Ok(rows
-                .iter()
-                .filter(|r| r["status"] != "reaped")
-                .cloned()
-                .collect()),
+            // As the door (`ordo_host::fleet`): the seeded role is the app
+            // owner's. A deployment person holds none, and is told the ops
+            // the realm table opens to them in a tenant that serves.
+            LIST => {
+                let open = ordo_host::deployment_access::tenant_ops_of(caller);
+                Ok(rows
+                    .iter()
+                    .filter(|r| r["status"] != "reaped")
+                    .cloned()
+                    .map(|mut r| {
+                        let serving = r["status"] == "active" || r["status"] == "paused";
+                        r["yourDeploymentOps"] = json!(if serving { open } else { &[] });
+                        if !open.is_empty() {
+                            r["yourRole"] = Value::Null;
+                        }
+                        r
+                    })
+                    .collect())
+            }
             CREATE => {
                 let mut n = self.next.lock().unwrap();
                 let id = format!("spc_new{n:02}");

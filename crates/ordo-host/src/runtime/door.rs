@@ -867,6 +867,7 @@ async fn with_tenant_admin(
         control: w.pool.clone(),
         home: w.home.0.clone(),
         spaces: Some(w.spaces.clone()),
+        deployment_ops: crate::deployment_access::tenant_ops_of,
     }));
     // G8: the deployment's own security record, which the security drain
     // writes to the control database.

@@ -70,6 +70,8 @@ const chain = [
   'phone',
   // The Deploys screen: preview, apply, roll the app back.
   'deploys',
+  // A tenant's own actions, offered to an admin who is no member of it.
+  'tenant-actions',
   // The Tenants screen (step 5).
   'tenants',
   // The Sign-in and Every setting screens (step 6).

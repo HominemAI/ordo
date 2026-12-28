@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ConsoleCallError, explain, SIGNED_OUT } from '../api';
-import { listGrantees, mayChange, setGrantee, type GranteeRow, type TenantGrantees } from '../grantees';
+import { listGrantees, setGrantee, type GranteeRow, type TenantGrantees } from '../grantees';
 import { when } from '../shares';
-import { listTenants, type Tenant } from '../tenants';
-import { TenantPicker } from './Shares';
+import { listTenants, mayRun, standing, type Tenant } from '../tenants';
+import { ANY_ROLE, TenantPicker } from './Shares';
 import { useDeploymentTouch } from './useDeploymentTouch';
 import './shares.css';
 
@@ -15,9 +15,9 @@ type Pending = GranteeRow | null;
  * of other deployments a tenant let in, for calls made as that deployment
  * itself, and turning a row on or off.
  *
- * It reads a tenant where the deployment owner holds a role, with the
- * owner's touch at the deployment. The door shows the list to a manager or
- * an owner of the tenant, and lets only an owner change a row, whoever set
+ * It reads a tenant with the caller's touch at the deployment. The door
+ * shows the list to a deployment person and to a manager or an owner of the
+ * tenant, and lets a deployment person or an owner change a row, whoever set
  * it.
  */
 export function Grantees(props: { onSignedOut: () => void }) {
@@ -53,10 +53,10 @@ export function Grantees(props: { onSignedOut: () => void }) {
   );
 
   useEffect(() => {
-    // Once, on open: the tenants where the owner holds a role.
+    // Once, on open: the tenants whose list the caller may read.
     void act(async () => {
       const r = await listTenants();
-      setTenants(r.tenants.filter((t) => t.yourRole && t.status !== 'reaped'));
+      setTenants(r.tenants.filter((t) => t.status !== 'reaped' && mayRun(t, 'std.space.grantees', ANY_ROLE)));
     });
   }, []);
 
@@ -67,8 +67,9 @@ export function Grantees(props: { onSignedOut: () => void }) {
     if (!pending && d.open) d.close();
   }, [pending]);
 
-  const role = tenants.find((t) => t.id === data?.tenant)?.yourRole ?? null;
-  const owner = mayChange(role);
+  const shown = tenants.find((t) => t.id === data?.tenant);
+  // Among members only an owner turns a row on or off.
+  const mayChange = mayRun(shown, 'std.space.setGrantee', ['owner']);
 
   const load = (id: string) => atDeployment(() => listGrantees(id)).then(setData);
 
@@ -116,7 +117,7 @@ export function Grantees(props: { onSignedOut: () => void }) {
         <h2 id="grantees-title">Who a tenant let in</h2>
         {tenants.length === 0 ? (
           <p className="muted">
-            You hold a role in no tenant. A tenant's list is its own: you see it only where you were given a role.
+            No tenant is open to you here: there is none in service, or you hold no role in one.
           </p>
         ) : (
           <form onSubmit={show} className="picker">
@@ -128,9 +129,9 @@ export function Grantees(props: { onSignedOut: () => void }) {
           </form>
         )}
 
-        {data && !owner && (
+        {data && !mayChange && (
           <p className="muted small">
-            You are {role ?? 'not a member'} here. Only an owner of this tenant turns a row on or off. Fix: ask an owner,
+            You are {shown ? standing(shown) : 'not a member'} here. Only an owner of this tenant turns a row on or off. Fix: ask an owner,
             or have one make you an owner on the People screen.
           </p>
         )}
@@ -169,7 +170,7 @@ export function Grantees(props: { onSignedOut: () => void }) {
                       </td>
                       <td data-label="When">{g.at ? when(g.at) : '-'}</td>
                       <td data-label="Actions">
-                        {owner &&
+                        {mayChange &&
                           (g.on ? (
                             <button
                               type="button"

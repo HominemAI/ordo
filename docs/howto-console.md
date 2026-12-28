@@ -112,7 +112,7 @@ you. What asks for a touch depends on `ORDO_SECURITY_LEVEL`.
 | Maintenance | Maintenance windows: blocks of time you set, once or on a cron, for all tenants, some, or all but some, with a message. Skip a range of a repeating one. A range is typed in your local time, with a switch to show UTC. A cron is UTC. A window does nothing by itself |
 | Deployment | Is the door reachable; see your touch |
 | Tenants | Create, pause, resume, delete, export and attach a bucket. The Version column shows the version each tenant is pinned to, `#n` and name. The Version button pins a tenant, moves it off a revoked version now, or sets or clears the version its maintenance window moves it to. Version settings also says how many tenants wait on a revoked or too-old version with no window |
-| People | Members, roles, groups, access, invitations, who may join, recovery (inside a tenant where you hold a role) |
+| People | Members, roles, groups, access, invitations, who may join, recovery (inside a tenant) |
 | Sign-in | The deployment's and a tenant's sign-in settings |
 | Settings | Every setting, with the value the deployment took and where it came from |
 | Usage | Usage per tenant, quotas, and the slowest ops |

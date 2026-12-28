@@ -182,6 +182,17 @@ pub fn decide(
     }
 }
 
+/// The ops [`decide`] opens to a deployment token's holder in a tenant's own
+/// space, given a fresh touch, for a list that tells them so
+/// (`std.deployment.tenants`, `yourDeploymentOps`). `sub` is a verified
+/// token's. A machine key has none of these: its grants are its own.
+pub fn tenant_ops_of(sub: &str) -> &'static [&'static str] {
+    match Kind::of_sub(sub) {
+        Some(Kind::Person | Kind::Breakglass) => &TENANT_OPS_OPEN,
+        Some(Kind::Machine) | None => &[],
+    }
+}
+
 /// **A person opening a staging clone** (`plan-versions.md` §3.4, owner
 /// ruling 2026-11-23, Q12): the caller found the tenant is a clone and the
 /// person may open it (`clones::CloneAccess`). A person with a touch in the
@@ -312,6 +323,33 @@ mod tests {
         for near in ["std.deployment", "std.", "", "std.deployment.apply2"] {
             assert_eq!(is_platform_op(near), catalogue.contains(near), "{near}");
         }
+    }
+
+    /// What the list of tenants says a holder may call there is what the
+    /// door decides, op by op.
+    #[test]
+    fn the_ops_told_to_a_holder_are_the_ops_decide_opens() {
+        let fresh = person(Some(NOW - 10));
+        let mut breakglass = fresh.clone();
+        breakglass.kind = Kind::Breakglass;
+        breakglass.sub = "breakglass:ops".into();
+        let mut machine = person(None);
+        machine.kind = Kind::Machine;
+        machine.sub = "m_ci".into();
+        machine.grants = vec![ordo_identity::deployment_token::GRANT_DEPLOYMENT.into()];
+        for who in [&fresh, &breakglass, &machine] {
+            for spec in crate::platform_ops::specs() {
+                assert_eq!(
+                    tenant_ops_of(&who.sub).contains(&spec.name.as_str()),
+                    decide(who, Some(HOME), "tenant-a", &spec.name, None, NOW) == Realm::Allow,
+                    "{} {}",
+                    who.sub,
+                    spec.name
+                );
+            }
+        }
+        assert!(!tenant_ops_of("p_1").is_empty());
+        assert!(tenant_ops_of("usr_1").is_empty());
     }
 
     #[test]

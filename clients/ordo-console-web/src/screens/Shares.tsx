@@ -14,7 +14,7 @@ import {
   type Source,
   type TenantShares,
 } from '../shares';
-import { listTenants, type Tenant } from '../tenants';
+import { listTenants, mayRun, standing, type Tenant } from '../tenants';
 import { useDeploymentTouch } from './useDeploymentTouch';
 import './shares.css';
 
@@ -39,8 +39,8 @@ type View = 'links' | 'log';
 /**
  * Shares and links, and the security log (docs/plan-console.md 4.7 and 4.8).
  *
- * Links and shares are read in a tenant where the deployment owner holds a
- * role, with the owner's touch at the deployment: a console session leaves
+ * Links and shares are read in a tenant open to the caller, by a role there
+ * or as a deployment person, with the caller's touch at the deployment: a console session leaves
  * the deployment's own space only with one. The log reads the deployment's
  * own record (no touch), one tenant's record (a touch), or this console's
  * own audit log.
@@ -75,10 +75,10 @@ export function Shares(props: { onSignedOut: () => void }) {
   );
 
   useEffect(() => {
-    // Once, on open: the tenants where the owner holds a role.
+    // Once, on open: the tenants whose links the caller may read.
     void act(async () => {
       const r = await listTenants();
-      setTenants(r.tenants.filter((t) => t.yourRole && t.status !== 'reaped'));
+      setTenants(r.tenants.filter((t) => t.status !== 'reaped' && mayRun(t, 'std.space.links', ANY_ROLE)));
     });
   }, []);
 
@@ -117,6 +117,9 @@ export function Shares(props: { onSignedOut: () => void }) {
   );
 }
 
+/** Any member's role: the door decides what each may read. */
+export const ANY_ROLE = ['owner', 'manager', 'editor', 'viewer'];
+
 type Act = (f: () => Promise<void>) => Promise<void>;
 type AtDeployment = <T>(f: () => Promise<T>) => Promise<T>;
 
@@ -128,7 +131,7 @@ export function TenantPicker(props: { id: string; tenants: Tenant[]; value: stri
         <option value="">Choose a tenant</option>
         {props.tenants.map((t) => (
           <option key={t.id} value={t.id}>
-            {t.name} ({t.id}), you: {t.yourRole}
+            {t.name} ({t.id}), you: {standing(t)}
           </option>
         ))}
       </select>
@@ -184,8 +187,7 @@ function LinksView(props: {
       <h2 id="links-title">Links and shares in a tenant</h2>
       {props.tenants.length === 0 ? (
         <p className="muted">
-          You hold a role in no tenant. A tenant's links and shares are its own: you see them only where you were given
-          a role.
+          No tenant is open to you here: there is none in service, or you hold no role in one.
         </p>
       ) : (
         <form onSubmit={show} className="picker">

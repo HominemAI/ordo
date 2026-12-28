@@ -14,13 +14,15 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ordo_api::{router, ApiState, MemoryBus, MemoryReplayCache, PageKey};
+use ordo_api::{router, AccessDecision, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_host::grants::PgGrantRegistry;
+use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
 use ordo_host::pause::{PauseOps, PausePolicy};
 use ordo_host::platform_ops::{self, PlatformExecutor, PlatformOps};
 use ordo_host::FixtureExecutor;
 use ordo_host::{fleet, pause, reap_op, tenant_ops, tenants};
+use ordo_identity::deployment_token::{self, DeploymentClaims, Kind};
 use ordo_identity::principal::{PrincipalId, Timestamp as IStamp};
 use ordo_identity::{TokenKey, TokenSpec};
 use ordo_secevent::Recorder;
@@ -92,12 +94,16 @@ async fn harness(db: &str, owner_there: bool) -> Harness {
         )
         .expect("engine"),
     );
-    let access = Arc::new(ordo_host::IdentityAccess::sharing(
-        engine.clone(),
-        TokenKey::from_secret(&SECRET),
-        Box::new(ordo_host::runtime::now_secs),
-        Arc::new(ordo_host::metrics::Metrics::new()),
-    ));
+    let access = Arc::new(
+        ordo_host::IdentityAccess::sharing(
+            engine.clone(),
+            TokenKey::from_secret(&SECRET),
+            Box::new(ordo_host::runtime::now_secs),
+            Arc::new(ordo_host::metrics::Metrics::new()),
+        )
+        .with_console_home(HOME)
+        .with_identity_keys(identity_keys().await),
+    );
     let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
         "deployment-tenants-test",
         f.clone(),
@@ -162,6 +168,7 @@ async fn harness(db: &str, owner_there: bool) -> Harness {
                 control: pool.clone(),
                 home: HOME.into(),
                 spaces: Some(spaces.clone()),
+                deployment_ops: ordo_host::deployment_access::tenant_ops_of,
             })),
     );
     let state = ApiState {
@@ -191,6 +198,71 @@ async fn harness(db: &str, owner_there: bool) -> Harness {
         stream,
         space,
     }
+}
+
+const ISSUER: &str = "https://id.example.com";
+
+fn signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+}
+
+/// The identity service's keys as a door holds them from its store, with
+/// the service itself out of reach.
+async fn identity_keys() -> Arc<IdentityKeys> {
+    let url = ordo_host::identity_keys::service_url("http://127.0.0.1:9", false).unwrap();
+    let key = signing_key().verifying_key();
+    let jwks =
+        json!({"keys": [deployment_token::public_jwk(&deployment_token::key_id(&key), &key)]});
+    let store = IdentityKeyStore::memory();
+    store
+        .save(
+            &url.display(),
+            &jwks.to_string(),
+            ordo_host::runtime::now_secs(),
+        )
+        .await
+        .expect("stored");
+    let keys = Arc::new(IdentityKeys::new(
+        IdentitySettings {
+            url,
+            issuer: ISSUER.into(),
+            audience: deployment_token::audience("main"),
+        },
+        store,
+        Arc::new(ordo_host::runtime::now_secs),
+    ));
+    let _ = keys.boot().await;
+    assert_eq!(keys.held_keys(), 1, "read from the store");
+    keys
+}
+
+/// A deployment token from the identity service, just touched for a person.
+fn deployment_bearer(kind: Kind) -> String {
+    let now = ordo_host::runtime::now_secs();
+    let key = signing_key();
+    let machine = kind == Kind::Machine;
+    deployment_token::sign(
+        &DeploymentClaims {
+            iss: ISSUER.into(),
+            aud: deployment_token::audience("main"),
+            sub: if machine { "m_ci" } else { "p_ada" }.into(),
+            kind,
+            role: deployment_token::ROLE_ADMIN.into(),
+            client: "console".into(),
+            sid: "s_1".into(),
+            touched_at: (!machine).then_some(now),
+            grants: if machine {
+                vec![deployment_token::GRANT_DEPLOYMENT.into()]
+            } else {
+                Vec::new()
+            },
+            iat: now,
+            exp: now + 600,
+            jti: "j_1".into(),
+        },
+        &deployment_token::key_id(&key.verifying_key()),
+        &key,
+    )
 }
 
 /// A person's token, present, so a write's step-up is met.
@@ -223,11 +295,15 @@ async fn send(h: &Harness, req: Request<Body>) -> (StatusCode, Value) {
 
 /// `std.deployment.tenants`, as `who`, bound to `space`.
 async fn list(h: &Harness, space: &str, who: &str, query: &str) -> (StatusCode, Value) {
+    list_with(h, space, &token(who), query).await
+}
+
+async fn list_with(h: &Harness, space: &str, bearer: &str, query: &str) -> (StatusCode, Value) {
     send(
         h,
         Request::get(format!("/op/{}{query}", fleet::TENANTS))
             .header("x-ordo-space", space)
-            .header("authorization", format!("Bearer {}", token(who)))
+            .header("authorization", format!("Bearer {bearer}"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -370,6 +446,55 @@ async fn the_list_names_the_role_the_deployment_owner_holds_in_a_tenant() {
     let (status, body) = list(&h, HOME, DEPLOYMENT_OWNER, "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(row(&body, &h.space)["yourRole"], "owner");
+    // A member acts by the role: nothing is opened to them as a deployment
+    // person.
+    assert_eq!(row(&body, &h.space)["yourDeploymentOps"], json!([]));
+}
+
+/// A deployment person holds no role in a tenant, and the list says which
+/// ops the door opens to them there: exactly those its check allows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_names_the_ops_a_deployment_person_may_call_in_a_tenant_and_no_role() {
+    let h = harness("ordo_dt_person", true).await;
+    tenants::reserve(&h.pool, "spc_building", "Building", "x", NOW + 1, None)
+        .await
+        .unwrap();
+    let person = deployment_bearer(Kind::Person);
+    let (status, body) = list_with(&h, HOME, &person, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let t = row(&body, &h.space);
+    assert!(t["yourRole"].is_null(), "no member there: {t}");
+    let told: Vec<&str> = t["yourDeploymentOps"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for op in [
+        "std.space.export",
+        "std.space.delete",
+        "std.space.attachBucket",
+        "std.space.members",
+        "std.space.links",
+        "std.space.grantees",
+        "std.space.setGrantee",
+    ] {
+        assert!(told.contains(&op), "{op} in {told:?}");
+    }
+    for spec in platform_ops::specs() {
+        let allowed = matches!(
+            h.state.access.check(&person, &h.space, &spec.name),
+            AccessDecision::Allow { .. }
+        );
+        assert_eq!(told.contains(&spec.name.as_str()), allowed, "{}", spec.name);
+    }
+    // One still being set up serves nobody.
+    assert_eq!(row(&body, "spc_building")["yourDeploymentOps"], json!([]));
+
+    // A machine key reads the list and is opened nothing in a tenant.
+    let (status, body) = list_with(&h, HOME, &deployment_bearer(Kind::Machine), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(row(&body, &h.space)["yourDeploymentOps"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

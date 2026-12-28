@@ -15,6 +15,7 @@ import {
   detachBucket,
   exportTenant,
   listTenants,
+  mayRun,
   PAUSE_NOTES,
   pauseTenant,
   reapTenant,
@@ -41,6 +42,9 @@ function standing(c: OwnerCase): string {
   if (c.mature) return 'Ready to complete';
   return `Matures ${when(c.maturesAt)}`;
 }
+
+/** The states a tenant's own ops answer in. */
+const serving = (t: Tenant) => t.status === 'active' || t.status === 'paused';
 
 const STATUS_WORDS: Record<Tenant['status'], string> = {
   provisioning: 'Being set up',
@@ -179,7 +183,6 @@ export function Tenants(props: { onSignedOut: () => void }) {
   const create = (e: FormEvent) => {
     e.preventDefault();
     const n = name.trim();
-    if (!n) return;
     const key = crypto.randomUUID();
     void act(async () => {
       const r = await atDeployment(() => createTenant(n, owner.trim(), key));
@@ -333,42 +336,44 @@ export function Tenants(props: { onSignedOut: () => void }) {
                           Remove
                         </button>
                       )}
-                      {t.yourRole === 'owner' && (t.status === 'active' || t.status === 'paused') && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            aria-label={`Export ${t.name}`}
-                            onClick={() =>
-                              void act(async () => {
-                                const r = await atDeployment(() => exportTenant(t.id));
-                                setDone(`Exported ${t.name} to ${r.exported.bundle} on the deployment.`);
-                              })
-                            }
-                          >
-                            Export
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            aria-label={`File bucket for ${t.name}`}
-                            onClick={() => setOpen({ kind: 'bucket', t })}
-                          >
-                            Bucket
-                          </button>
-                          <button
-                            type="button"
-                            className="danger"
-                            disabled={busy}
-                            aria-label={`Delete ${t.name}`}
-                            onClick={() => {
-                              setTyped('');
-                              setOpen({ kind: 'delete', t });
-                            }}
-                          >
-                            Delete
-                          </button>
-                        </>
+                      {serving(t) && mayRun(t, 'std.space.export', ['owner']) && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          aria-label={`Export ${t.name}`}
+                          onClick={() =>
+                            void act(async () => {
+                              const r = await atDeployment(() => exportTenant(t.id));
+                              setDone(`Exported ${t.name} to ${r.exported.bundle} on the deployment.`);
+                            })
+                          }
+                        >
+                          Export
+                        </button>
+                      )}
+                      {serving(t) && mayRun(t, 'std.space.attachBucket', ['owner']) && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          aria-label={`File bucket for ${t.name}`}
+                          onClick={() => setOpen({ kind: 'bucket', t })}
+                        >
+                          Bucket
+                        </button>
+                      )}
+                      {serving(t) && mayRun(t, 'std.space.delete', ['owner']) && (
+                        <button
+                          type="button"
+                          className="danger"
+                          disabled={busy}
+                          aria-label={`Delete ${t.name}`}
+                          onClick={() => {
+                            setTyped('');
+                            setOpen({ kind: 'delete', t });
+                          }}
+                        >
+                          Delete
+                        </button>
                       )}
                     </div>
                   </td>
@@ -400,21 +405,22 @@ export function Tenants(props: { onSignedOut: () => void }) {
           onChange={(e) => setName(e.target.value)}
           autoComplete="off"
         />
-        <label htmlFor="tenant-owner">Owner (optional)</label>
+        <label htmlFor="tenant-owner">Owner</label>
         <input
           id="tenant-owner"
           className="mono"
           value={owner}
+          required
           aria-describedby="tenant-owner-hint"
           onChange={(e) => setOwner(e.target.value)}
           autoComplete="off"
           spellCheck={false}
         />
         <p id="tenant-owner-hint" className="muted small">
-          The id of the person who will own it, such as usr_…. Leave it empty to own it yourself.
+          The id the app knows its owner by, such as usr_…. A tenant always has an owner.
         </p>
         <div className="actions">
-          <button type="submit" className="primary" disabled={busy || !name.trim()}>
+          <button type="submit" className="primary" disabled={busy}>
             Create tenant
           </button>
         </div>

@@ -356,6 +356,7 @@ async fn serve(
             control: pool.clone(),
             home: HOME.to_string(),
             spaces: None,
+            deployment_ops: ordo_host::deployment_access::tenant_ops_of,
         })),
     );
     let id_keys = Arc::new(IdentityKeys::new(

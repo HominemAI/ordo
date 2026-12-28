@@ -1,24 +1,34 @@
 /**
  * What the screenshot specs share. A picture is only compared in the CI
- * runner's container (docs/howto-e2e.md, "Screenshots"). Everywhere else these
- * specs skip, because fonts and text drawing differ from machine to machine.
+ * runner's container (docs/howto-e2e.md, "Screenshots"). The `screenshots`
+ * projects exist only when E2E_SCREENSHOTS is set (playwright.config.ts).
  *
  * The measures against false flags live here and in playwright.config.ts:
  * fixed note titles and names, the mouse parked off the page, focus removed,
- * the notes written a clear second apart so their order cannot tie, and a
- * mask over everything that changes per run.
+ * the notes written a clear second apart so their order cannot tie, one
+ * bundled font, and a mask over everything that changes per run.
  */
 
-import { expect, test, type Locator, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { expect, type Locator, type Page } from '@playwright/test';
 import { addNote, noteInList } from '../support.js';
 
-/** Local runs skip the pictures unless E2E_SCREENSHOTS is set. */
-export function onlyWhereThePicturesAreMade(): void {
-  test.skip(
-    !process.env['E2E_SCREENSHOTS'],
-    'Pictures are made and checked in the CI runner only. Set E2E_SCREENSHOTS=1 to run them anyway.',
-  );
-}
+/**
+ * The page asks for `system-ui`, which is another font on another runner
+ * image. Pictures are taken in one font that travels with the tests, so a
+ * picture changes when the page does and not when the runner does.
+ */
+const FONT_CSS =
+  [400, 700]
+    .map((weight) => {
+      const file = new URL(
+        `../../node_modules/@fontsource/dejavu-sans/files/dejavu-sans-latin-${weight}-normal.woff2`,
+        import.meta.url,
+      );
+      const data = readFileSync(file).toString('base64');
+      return `@font-face { font-family: 'Pictures'; font-weight: ${weight}; src: url(data:font/woff2;base64,${data}) format('woff2'); }`;
+    })
+    .join('\n') + `\n*, *::before, *::after, *::placeholder { font-family: 'Pictures' !important; }`;
 
 /** Where a person's account id sits: the footer. */
 export function perRun(page: Page): Locator[] {
@@ -36,7 +46,12 @@ export async function matches(page: Page, name: string, mask: Locator[] = []): P
     (document.activeElement as HTMLElement | null)?.blur();
     window.scrollTo(0, 0);
   });
-  await page.evaluate(() => document.fonts.ready);
+  await page.addStyleTag({ content: FONT_CSS });
+  await page.evaluate(async () => {
+    // Fails here, by name, if the font did not load: never a silent fallback.
+    await Promise.all(['400', '700'].map((w) => document.fonts.load(`${w} 16px Pictures`)));
+    await document.fonts.ready;
+  });
   await expect(page).toHaveScreenshot(`${name}.png`, {
     fullPage: true,
     animations: 'disabled',

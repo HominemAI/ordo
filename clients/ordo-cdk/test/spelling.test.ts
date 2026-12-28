@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SortArg } from '../src/core/build.js';
-import { asc, desc, f, lit, op, path, src, synth } from '../src/index.js';
+import { agg, asc, desc, f, lit, op, path, src, synth } from '../src/index.js';
 
 const body = (o: ReturnType<typeof op>): string => synth(o);
 
@@ -53,5 +53,13 @@ describe('sort', () => {
 
   it('leaves a descending key as the mark', () => {
     expect(sorted(desc(f.n))).toContain('sort -n');
+  });
+});
+
+describe('a group gives each output one name', () => {
+  it('refuses an aggregate named as a group key', () => {
+    expect(() => op('x', {}, (q) => q.source(src('t')).group(f.n, { n: agg.count() }))).toThrow(
+      '`n` names both a group key and an aggregate',
+    );
   });
 });

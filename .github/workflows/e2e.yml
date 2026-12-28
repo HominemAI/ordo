@@ -454,9 +454,9 @@ jobs:
       # browser projects `upgrade` otherwise waits for (playwright.config.ts).
       E2E_PATH: ${{ needs.changes.outputs.notes_mode == 'evolution' && 'evolution' || '' }}
       BROWSER_SET: ${{ needs.changes.outputs.notes_mode == 'evolution' && 'chromium' || 'chromium webkit firefox' }}
-      # `chain`: every project on one stack, the screenshots skipping (they
-      # run in their own step below). A manual run without browsers runs
-      # the request-level tests alone.
+      # `chain`: every project on one stack but the screenshots, which run
+      # in their own step below. A manual run without browsers runs the
+      # request-level tests alone.
       PROJECTS: ${{ needs.changes.outputs.notes_mode == 'evolution' && '--project=v3' || (github.event_name == 'workflow_dispatch' && !inputs.browser) && '--project=api' || '' }}
       BROWSERS: ${{ (github.event_name == 'workflow_dispatch' && !inputs.browser) && 'off' || 'on' }}
 

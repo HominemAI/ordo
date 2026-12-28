@@ -930,3 +930,44 @@ vendors[name]  n[k]",
         e.message
     );
 }
+
+// One output name, one column: a row is read by name, so a second value
+// under a name replaced the first and said nothing.
+
+fn refused_name(src: &str) -> String {
+    let e = err(src);
+    assert_eq!(e.code, "duplicate_output_name", "{}", e.message);
+    e.message
+}
+
+#[test]
+fn two_aggregates_of_one_name_are_refused() {
+    let m = refused_name("products group vendor {\n  n: count,\n  n: sum price\n}");
+    assert!(
+        m.contains("two aggregates are named `n`: at line 2 and at line 3"),
+        "{m}"
+    );
+    assert!(m.contains("Rename one"), "{m}");
+}
+
+#[test]
+fn two_aggregates_of_one_name_in_a_reduce_are_refused() {
+    let m = refused_name("products reduce { n: count, n: sum price }");
+    assert!(m.contains("two aggregates are named `n`"), "{m}");
+}
+
+#[test]
+fn an_aggregate_named_as_a_group_key_is_refused() {
+    let m = refused_name("products\ngroup vendor {\n  vendor: count\n}");
+    assert!(
+        m.contains("`vendor` names a group key at line 2 and an aggregate at line 3"),
+        "{m}"
+    );
+    assert!(m.contains("Rename the aggregate"), "{m}");
+}
+
+#[test]
+fn two_aggregates_of_different_names_bind() {
+    let query = q("products group vendor { n: count, total: sum price }");
+    assert_eq!(out_names(&query), ["vendor", "n", "total"]);
+}

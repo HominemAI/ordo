@@ -2987,6 +2987,118 @@ async fn a_run_s_last_try_beside_pages_on_the_same_row_commits() {
     assert_eq!(tries, rt.pool.write_attempts(), "it lost until its last");
 }
 
+/// People who change 1 row all the time beside a run whose write takes 8 s.
+/// They lose to each other, and beside the run none can have the tenant's
+/// gate for itself. Each still goes ahead of the others before its tries are
+/// used up, so none is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_on_1_row_beside_a_slow_run_are_all_written() {
+    const DB: &str = "ordo_rt_pages_slow_run";
+    let changes = "op changeShared($d: int) =
+  set counters(n == 5) { d: $d }";
+    let _pool = deploy(DB, changes).await;
+    let mut cfg = config(DB);
+    cfg.pg.size = 8;
+    let rt = Arc::new(runtime::assemble(cfg).await.expect("assembles"));
+    write_op_in(&rt, SPACE, "addCounter($n: 5, $d: 1)")
+        .await
+        .unwrap();
+    let slow = rt.pool.begin().await.unwrap();
+    slow.rows(&shares_the_gate()).await.unwrap();
+    let over = Arc::default();
+    let often = Duration::from_millis(1);
+    let people = [0; 6].map(|_| person(&rt, SPACE, "changeShared($d: 2)", often, &over));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    over.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut pages = Vec::new();
+    for p in people {
+        pages.push(p.await.unwrap());
+    }
+    slow.rollback().await.unwrap();
+    for page in &pages {
+        println!("MEASURED 1 row beside a slow run: a person {page}");
+        assert!(page.refused.is_empty(), "{page}");
+    }
+}
+
+/// What a run's write has in hand from its first statement.
+fn shares_the_gate() -> String {
+    format!(
+        "SELECT pg_advisory_xact_lock_shared({}, {})",
+        ordo_exec::turn::GATE_LOCK_NS,
+        ordo_exec::commandlog::space_lock_key(&ordo_commandlog::SpaceId(SPACE.into()))
+    )
+}
+
+/// A request that lost twice goes ahead of the tenant's others, and comes to
+/// a row that a run in flight has changed. It does not hold up the others
+/// while it waits for the run: it is made again beside them, and lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_ahead_of_the_others_does_not_hold_them_up_for_a_run_s_row() {
+    use ordo_write::write::WriteDb as _;
+    const DB: &str = "ordo_rt_ahead_held_row";
+    let changes = "op changeShared($d: int) =
+  set counters(n == 5) { d: $d }";
+    let _pool = deploy(DB, changes).await;
+    let mut cfg = config(DB);
+    cfg.pg.size = 8;
+    let rt = Arc::new(runtime::assemble(cfg).await.expect("assembles"));
+    write_op_in(&rt, SPACE, "addCounter($n: 5, $d: 1)")
+        .await
+        .unwrap();
+    let run = rt.pool.begin().await.unwrap();
+    run.rows(&shares_the_gate()).await.unwrap();
+    run.rows("UPDATE \"counters\" SET \"d\" = 7 WHERE \"n\" = 5")
+        .await
+        .unwrap();
+
+    // Whether each try was ahead. The first 2 lose.
+    let tries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (made, beside) = (tries.clone(), rt.clone());
+    let page = tokio::spawn(async move {
+        let bound = beside.spaces.resolve(SPACE).await.expect("resolves");
+        let f = bound.view.fixture.clone();
+        let ahead = format!(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted \
+             AND mode = 'ExclusiveLock' AND classid::bigint = {} AND pid = pg_backend_pid()",
+            ordo_exec::turn::REQUESTS_LOCK_NS
+        );
+        let exec = &bound.view.exec;
+        // As an import has: a batch open on the tenant's own log would take in
+        // the other page's write.
+        let log = ordo_conformance::WriteLog::serving("page_", Arc::new(|| 1));
+        let log = Arc::new(std::sync::Mutex::new(log));
+        exec.import_batch(log, None, "page-1".into(), move |db, log| {
+            let is_ahead = db.rows(&ahead)?[0][0].as_deref() == Some("1");
+            let n = {
+                let mut made = made.lock().unwrap();
+                made.push(is_ahead);
+                made.len()
+            };
+            if n <= 2 {
+                db.rows("DO $$ BEGIN RAISE EXCEPTION 'lost' USING ERRCODE = '40001'; END $$")?;
+            }
+            f.run_write_on(db, log, "changeShared($d: 2)", Some("mem_1"))
+        })
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+    });
+    let fourth = || async { tries.lock().unwrap().len() == 4 };
+    let again = wait_until(Duration::from_secs(20), fourth).await;
+    assert!(again, "tries: {:?}", tries.lock().unwrap());
+    assert_eq!(*tries.lock().unwrap(), [false, false, true, false]);
+    // The page waits for the run now, and another page does not wait for it.
+    let other = write_op_in(&rt, SPACE, "addCounter($n: 6, $d: 1)");
+    tokio::time::timeout(Duration::from_secs(10), other)
+        .await
+        .expect("held up behind the page that waits for the run")
+        .unwrap();
+    assert!(!page.is_finished(), "it waits for the run's row");
+    run.commit().await.unwrap();
+    page.await.unwrap().expect("it lands after the run");
+}
+
 /// A run of 10 s, and people who write so much beside it that they lose to
 /// each other. None of that holds up another tenant for more than the 250 ms
 /// 1 write may ask for the whole database, whichever try the run is on.

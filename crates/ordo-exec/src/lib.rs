@@ -822,7 +822,7 @@ impl BlockingTx {
             return Err(STOPPED.to_string().into());
         }
         self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
-            if e.is_retryable() {
+            if e.is_retryable() || turn::met_a_held_row(&e) {
                 self.conflict
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1015,7 +1015,13 @@ impl Executor {
         let attempts = self.pool.write_attempts();
         let mut last = None;
         for n in 1..=attempts {
-            match attempt(alone(n, attempts)).await {
+            let mut made = attempt(alone(n, attempts)).await;
+            if matches!(&made, Err(ExecFail::Pool(e)) if turn::met_a_held_row(e)) {
+                // It held up others while it waited for a run. Beside them it
+                // may wait for as long as the run takes.
+                made = attempt(Alone::No).await;
+            }
+            match made {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
                     last = Some(e);
                     self.pool.lost_race(&self.space.0, n, attempts).await;
@@ -1399,12 +1405,21 @@ impl Executor {
                 // typed again from the flag.
                 return Err(match e {
                     ordo_write::write::WriteFail::Store(f)
-                        if pool_cause(f).is_some_and(PoolError::is_retryable) =>
+                        if pool_cause(f)
+                            .is_some_and(|e| e.is_retryable() || turn::met_a_held_row(e)) =>
                     {
                         ExecFail::of_write(e)
                     }
                     other => ExecFail::Pool(PoolError::Serialization(other.to_string().into())),
                 });
+            }
+        }
+        if result.is_ok() && gate.is_some() && alone != Alone::InTenant {
+            // The rows are its own now. What is left waits for the append
+            // lock, which nobody has for longer than its last statements.
+            if let Err(e) = tx.rows("SET LOCAL lock_timeout TO DEFAULT").await {
+                let _ = tx.rollback().await;
+                return Err(ExecFail::Pool(e));
             }
         }
         match result {

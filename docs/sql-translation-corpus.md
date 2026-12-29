@@ -246,7 +246,7 @@ JOIN orders o ON ... JOIN customers c ON ... JOIN products p ON ...
 WHERE o.status = 'done';
 ```
 ```
-orderItems(order.status == "done")[qty, product.name, order.placed, order.customer.name]
+orderItems(order.status == "done")[qty, productName: product.name, order.placed, customerName: order.customer.name]
 ```
 ✅ direct.
 
@@ -311,7 +311,7 @@ are unexpressible.
 SELECT e.name, m.name AS manager FROM employees e JOIN employees m ON m.id = e.manager_id;
 ```
 ```
-employees[name, manager.name]
+employees[name, managerName: manager.name]
 ```
 ✅ direct: role access through the declared ref.
 
@@ -330,7 +330,7 @@ SELECT p.name, t.name FROM products p
 JOIN product_tags pt ON pt.product_id = p.id JOIN tags t ON t.id = pt.tag_id;
 ```
 ```
-productTags[product.name, tag.name]
+productTags[productName: product.name, tagName: tag.name]
 ```
 ✅ direct: the link entity is the source.
 

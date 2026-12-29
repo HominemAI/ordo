@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig, devices, type PlaywrightTestConfig } from '@playwright/test';
 import { CHAIN, GROUPS, groupPorts } from './groups.mjs';
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 
 // The throwaway stack (stack.sh) is Playwright's web server: it starts before
 // the first test and is stopped after the last. Locally, a stack already
@@ -66,9 +67,16 @@ function after(name: string): string[] {
 
 type Projects = NonNullable<PlaywrightTestConfig['projects']>;
 
-/** In a group, its projects and the screenshot projects (their own CI step); else all. */
-function inGroup(all: Projects): Projects {
-  return group ? all.filter((p) => group.projects.includes(p.name!) || p.name!.startsWith('screenshots')) : all;
+/**
+ * The projects this run collects: a group's own, or all. The screenshot
+ * projects (their own CI step) only when E2E_SCREENSHOTS is set, so no other
+ * run lists their specs as skipped.
+ */
+function collected(all: Projects): Projects {
+  const pictures = !!process.env['E2E_SCREENSHOTS'];
+  return all.filter((p) =>
+    p.name!.startsWith('screenshots') ? pictures : !group || group.projects.includes(p.name!),
+  );
 }
 
 export default defineConfig({
@@ -85,7 +93,8 @@ export default defineConfig({
   timeout: 180_000,
   // Pictures for toHaveScreenshot. Steady by construction: no animation, no
   // caret, a small tolerance for the odd anti-aliased pixel. The pictures are
-  // made in the CI runner only; locally the specs skip (tests/screenshots).
+  // made in the CI runner only; without E2E_SCREENSHOTS there are no
+  // screenshot projects.
   expect: {
     timeout: 15_000,
     toHaveScreenshot: { animations: 'disabled', caret: 'hide', scale: 'css', maxDiffPixelRatio: 0.01 },
@@ -107,7 +116,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
   },
-  projects: inGroup([
+  projects: collected([
     { name: 'api', testMatch: /api\/.*\.spec\.ts/ },
     // Chromium: the passkey flows (browser/) and the notes flows (ui/).
     { name: 'browser', testMatch: /(browser|ui)\/.*\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
@@ -133,9 +142,6 @@ export default defineConfig({
       },
     },
     { name: 'webkit', testMatch: /ui\/.*\.spec\.ts/, use: { ...devices['Desktop Safari'] } },
-    // Pictures of key screens, report only. Chromium, a fixed desktop window,
-    // one locale, one time zone, light, no motion. The specs skip unless
-    // E2E_SCREENSHOTS is set.
     // The upgrade check: v2 applied over a live v1. It changes the program for
     // the whole stack, so it depends on every other test project and runs last,
     // alone. Locally, `--project=upgrade --no-deps` runs it by itself.
@@ -349,6 +355,9 @@ export default defineConfig({
       dependencies: after('public-drop'),
       use: { ...devices['Desktop Chrome'] },
     },
+    // Pictures of key screens, report only. Chromium, a fixed desktop window,
+    // one locale, one time zone, light, no motion. Collected only when
+    // E2E_SCREENSHOTS is set (`collected`, above).
     {
       name: 'screenshots',
       testMatch: /screenshots\/screens\.spec\.ts/,

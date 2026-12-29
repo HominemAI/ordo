@@ -9,11 +9,11 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { asc, f, lit, op, src, synth } from '../../src/index.js';
+import { as_, asc, f, lit, op, src, synth } from '../../src/index.js';
 
 const openOrders = op('openOrders', {}, (b) =>
   b
-    .source(src('workOrders').args(f.status.eq(lit('open'))).pick('opened', 'priority', 'descr', 'location.name', 'location.property.name'))
+    .source(src('workOrders').args(f.status.eq(lit('open'))).pick('opened', 'priority', 'descr', as_('locationName', f.location.name), as_('propertyName', f.location.property.name)))
     .sort(asc(f.priority), asc(f.opened)))
   .unbounded();
 

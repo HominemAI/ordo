@@ -7,6 +7,8 @@ import { defineConfig, devices } from '@playwright/test';
 // stacks: `E2E_BROWSER=firefox npx playwright test`. Every console screen
 // needs a passkey (examples/e2e-shared/passkeys.ts).
 //
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
+//
 // The projects run in order in one worker, because they share one deployment:
 // `phone` shows the revisions `runtime` made, `windows` and `versions` use
 // the versions `deploys` stored. Each signs in a new admin of its own.

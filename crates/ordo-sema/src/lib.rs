@@ -327,6 +327,91 @@ fn err(code: &'static str, span: Span, message: impl Into<String>) -> SemaError 
     }
 }
 
+/// The path an expression walks, when it is a path and nothing more.
+fn path_of(e: &Expr) -> Option<Vec<String>> {
+    match e {
+        Expr::Path { segments, .. } => Some(segments.iter().map(|s| s.name.clone()).collect()),
+        _ => None,
+    }
+}
+
+/// A name to suggest for a walked path: `group.displayName` gives
+/// `groupDisplayName`.
+fn joined_name(path: &[String]) -> String {
+    let mut name = String::new();
+    for (i, segment) in path.iter().enumerate() {
+        let mut chars = segment.chars();
+        match chars.next() {
+            Some(c) if i > 0 => {
+                name.extend(c.to_uppercase());
+                name.push_str(chars.as_str());
+            }
+            _ => name.push_str(segment),
+        }
+    }
+    name
+}
+
+/// What to write for two projection items of one name: rename the one that
+/// walks further, since its path gives the new name.
+fn projection_rename(first: &Option<Vec<String>>, second: &Option<Vec<String>>) -> String {
+    let len = |p: &Option<Vec<String>>| p.as_ref().map_or(0, Vec::len);
+    let walked = if len(first) > len(second) {
+        first
+    } else {
+        second
+    };
+    match walked {
+        Some(p) if p.len() > 1 => format!("Rename one: `[{}: {}]`.", joined_name(p), p.join(".")),
+        _ if first.is_some() && first == second => "Write it once.".into(),
+        _ => "Give one of them another name: `[newName: …]`.".into(),
+    }
+}
+
+/// What to write for two group keys of one name. A key has no rename of its
+/// own, so the projection before the group gives it one.
+fn group_key_rename(first: &Expr, second: &Expr) -> String {
+    // The key as written, and the name a rename would give it.
+    let spell = |e: &Expr| match e {
+        Expr::FnCall { name, args, .. } => {
+            let args: Option<Vec<Vec<String>>> = args.iter().map(path_of).collect();
+            args.map(|args| {
+                let mut words = vec![name.name.clone()];
+                words.extend(args.iter().flatten().cloned());
+                let args: Vec<String> = args.iter().map(|a| a.join(".")).collect();
+                (format!("{}({})", name.name, args.join(", ")), words)
+            })
+        }
+        other => path_of(other).map(|p| (p.join("."), p)),
+    };
+    match (spell(first), spell(second)) {
+        (Some((a, _)), Some((b, _))) if a == b => "Write it once.".into(),
+        (_, Some((text, words))) => {
+            let new = joined_name(&words);
+            format!(
+                "A group key takes no rename, so rename it in a projection before the \
+                 group, `[{new}: {text}]`, and group by `{new}`."
+            )
+        }
+        _ => "A group key takes no rename, so rename one in a projection before the \
+              group, `[newName: …]`, and group by the new name."
+            .into(),
+    }
+}
+
+/// Two outputs of one name (`duplicate_output_name`).
+fn duplicate_output(name: &str, first: Span, second: Span, fix: String) -> SemaError {
+    err(
+        "duplicate_output_name",
+        second,
+        format!(
+            "two outputs are named `{name}`: at line {} column {} and at line {} column {}. \
+             A row has one value for each name. {fix}",
+            first.line, first.col, second.line, second.col
+        ),
+    )
+}
+
 /// Re-class a field miss raised inside a PROJECTION.
 ///
 /// The class of a missing field is decided by the POSITION that named it,
@@ -5587,10 +5672,12 @@ impl<'a> Binder<'a> {
 
         let mut out: Vec<SField> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
+        // For each of `out`, where it was written and the path it walks.
+        let mut at: Vec<(Span, Option<Vec<String>>)> = Vec::new();
 
         for item in items {
             match item {
-                ProjItem::Star { .. } => {
+                ProjItem::Star { span } => {
                     // Same open-skeleton rule as an omitted projection: `*`
                     // means everything the caller is allowed to see, and a
                     // sealed field is never that. Naming it explicitly still
@@ -5604,11 +5691,13 @@ impl<'a> Binder<'a> {
                     for f in base.iter().filter(|f| !f.sealed && !f.implicit) {
                         if !out.iter().any(|o| o.name == f.name) {
                             out.push(f.clone());
+                            at.push((*span, Some(vec![f.name.clone()])));
                         }
                     }
                 }
                 ProjItem::Exclude { name, .. } => excluded.push(name.name.clone()),
                 ProjItem::Field { path, span } => {
+                    at.push((*span, Some(path.iter().map(|i| i.name.clone()).collect())));
                     let last = path.last().expect("a path has at least one segment");
                     if path.len() == 1 {
                         // The corpus distinguishes a projection miss from a
@@ -5635,7 +5724,12 @@ impl<'a> Binder<'a> {
                         });
                     }
                 }
-                ProjItem::Named { out: o, value, .. } => {
+                ProjItem::Named {
+                    out: o,
+                    value,
+                    span,
+                } => {
+                    at.push((*span, path_of(value)));
                     // A bare rename of a sealed field is still a
                     // projection — `[copy: memo]` discloses exactly what
                     // `[memo]` does. Anything COMPUTED from a sealed value
@@ -5667,6 +5761,19 @@ impl<'a> Binder<'a> {
                     });
                 }
             }
+        }
+
+        // One output name, one column (ruled 2026-12-28). A row is read by
+        // name, so the later value would replace the earlier one.
+        for (i, f) in out.iter().enumerate() {
+            if excluded.contains(&f.name) {
+                continue;
+            }
+            let Some(j) = out[..i].iter().position(|e| e.name == f.name) else {
+                continue;
+            };
+            let fix = projection_rename(&at[j].1, &at[i].1);
+            return Err(duplicate_output(&f.name, at[j].0, at[i].0, fix));
         }
 
         out.retain(|f| !excluded.contains(&f.name));
@@ -5818,6 +5925,8 @@ impl<'a> Binder<'a> {
     ) -> Result<(), SemaError> {
         let mut gkeys = Vec::new();
         let mut outs = Vec::new();
+        // Where each output name was taken: (name, place, the key).
+        let mut named: Vec<(String, Span, Option<&Expr>)> = Vec::new();
         for k in keys {
             let e = self.expr(k, scope, q, env)?;
             refuse_json(&e, k.span(), "a group key")?;
@@ -5832,7 +5941,12 @@ impl<'a> Binder<'a> {
                     ))
                 }
             };
+            if let Some((_, first, Some(other))) = named.iter().find(|(n, _, _)| n == &name) {
+                let fix = group_key_rename(other, k);
+                return Err(duplicate_output(&name, *first, k.span(), fix));
+            }
             gkeys.push(e.clone());
+            named.push((name.clone(), k.span(), Some(k)));
             outs.push(OutField { name, expr: e });
         }
 
@@ -5863,6 +5977,28 @@ impl<'a> Binder<'a> {
         }
 
         for a in aggs {
+            // One output name, one column, as for two projecting sources.
+            // A row is read by name, so the later value would replace the
+            // earlier one and say nothing.
+            let name = &a.out.name;
+            let line = a.out.span.line;
+            if let Some((_, first, key)) = named.iter().find(|(n, _, _)| n == name) {
+                let first = first.line;
+                let message = if key.is_some() {
+                    format!(
+                        "`{name}` names a group key at line {first} and an aggregate at \
+                         line {line}. A row has one value for each name. Rename the \
+                         aggregate."
+                    )
+                } else {
+                    format!(
+                        "two aggregates are named `{name}`: at line {first} and at line \
+                         {line}. A row has one value for each name. Rename one."
+                    )
+                };
+                return Err(err("duplicate_output_name", a.out.span, message));
+            }
+            named.push((name.clone(), a.out.span, None));
             let arg = match &a.arg {
                 Some(x) => {
                     let b = self.expr(x, scope, q, env)?;

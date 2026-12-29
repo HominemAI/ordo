@@ -3209,6 +3209,15 @@ does not parse. Walking into collections is what `match any/none` (existence) an
 [at: created]                   # rename (used by append to line columns up)
 ```
 
+**Each output has one name** (ruled 2026-12-28). A walked field takes the last
+step of its path, so `[member.displayName, group.displayName]` would give two
+outputs named `displayName`, and a row holds one value for each name. It is
+refused with `duplicate_output_name`; rename one:
+`[member.displayName, groupName: group.displayName]`. Two group keys with one
+name (`group a.id, b.id`) are refused the same way. A key takes no rename of its
+own, so name it in the projection before the group:
+`[aId: a.id, bId: b.id] group aId, bId { n: count }`.
+
 ### Match [settled]
 Implicit whenever listed entities connect unambiguously through declared refs,
 including **transitively, iff exactly one path exists**. With one path through
@@ -3323,6 +3332,8 @@ group payees.name { n: count, refunds: count(amount > 0), spent: sum amount }
 - **Only aggregates and renames of aggregates are legal inside `{ }`**. A bare
   per-row field there is a compile error; carry per-row values by putting them
   in the (comma-separated, multi-key) group key: `group invoices.id, total { … }`
+- An aggregate's name is its own: two aggregates of one name, or an aggregate
+  named as a group key, are refused with `duplicate_output_name`
 - Conditional aggregates: `agg(cond)`, where the condition chooses which rows
   participate in the math
 - The bar **after** a group filters buckets (SQL's HAVING, deleted by position)
@@ -3437,7 +3448,7 @@ number of later pipelines in the op.
 ```
 let deptAvg = employees[salary] group dept { a: avg salary }
 
-employees[name, salary, dept.name]  deptAvg[a]     # match inferred: dept
+employees[name, salary, deptName: dept.name]  deptAvg[a]     # match inferred: dept
 | salary > a
 ```
 
@@ -3709,7 +3720,7 @@ take 10
 
 Star join, four entities, zero ceremony (dot-path form):
 ```
-transactions(date >= $from)[date, amount, account.name, category.name, payee.name]
+transactions(date >= $from)[date, amount, accountName: account.name, categoryName: category.name, payeeName: payee.name]
 sort -date
 ```
 

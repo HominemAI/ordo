@@ -12746,3 +12746,15 @@ to be the most common. That is ask 14 on the same task.
 - Reasoning (the lead's): the per-tenant limit exists only for fairness; memory is bounded by the replica limit (`ORDO_FN_PER_REPLICA`, 100, times memory per call). The 10 came from the plan with no measurement behind it. Whether 100 a replica is right waits on measuring.
 - **Function limits stay per replica, 2026-12-27** (owner, in chat, `backend-functions-started-by-a-schedule`): "we'll leave it per replica and revisit later if it is a problem, otherwise we may need to do more routing." Then, on one replica filling while others idle: "my concern is you could have 1 replica packed with function calls and 0 running on the rest", and "Add this to roadmap". Filed as `function-calls-pile-on-one-replica` with 3 ways and no go to build.
 - **Nothing to upgrade, 2026-12-28** (owner, in chat, `remove-old-console-key-sign-in` ask 1): "theres nothing to upgrade. since theres no active deployments, if thats what you mean." The question: what an upgraded deployment with no identity database does when the console's old sign-in is removed. The lead had recommended making the database and importing the owners automatically. Outcome: no automatic move is built; such a deployment gets a refusal naming `ORDO_IDENTITY_DATABASE_URL` and `ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER`. This supersedes the 2026-10-30 entry "step 8 keeps a deployment that has not moved working" for the removal. The owner's test instance already sets the identity database.
+
+## 2026-12-28: `ordo dev` prints a deployment token for its own host
+
+Asked on the board (`host-without-identity-service-still-runs`, ask 1): "Should `ordo dev` print a deployment token for its own host, signed by a key that dies with the process, so `ordo secret set` stays 1 command?" The owner: "Yes".
+
+What led to it (my account, not the owner's words): closing the deployment's own ops to app tokens (PR 278) is right, since a person named in `ORDO_DEPLOYMENT_OWNERS` could manage the deployment with an app session. It also left a developer about 5 steps to set a secret under `ordo dev`. The token is trusted only by the host that `ordo dev` started; the door stays as strict everywhere else.
+
+## 2026-12-28: 2 outputs with one name are refused
+
+Asked on the board (`a-projection-with-2-equal-names`, ask 1): "Should the language refuse a projection, or 2 group keys, that give 2 outputs one name, with the fix `[groupName: group.displayName]`?" The owner: "ok".
+
+What led to it (my account): `groupMembers[member.displayName, group.displayName]` was accepted, a walked field is named by its last part, and the later value silently replaced the earlier (confirmed by test, PR 279). The SDK's generated type named the property twice. The same refusal was built for aggregates in PR 276. Our own examples and docs that used the form are renamed in the same pull request.

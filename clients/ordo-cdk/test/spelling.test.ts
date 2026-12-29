@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SortArg } from '../src/core/build.js';
-import { asc, desc, f, lit, op, path, src, synth } from '../src/index.js';
+import { agg, as_, asc, desc, f, lit, op, path, src, synth } from '../src/index.js';
 
 const body = (o: ReturnType<typeof op>): string => synth(o);
 
@@ -53,5 +53,28 @@ describe('sort', () => {
 
   it('leaves a descending key as the mark', () => {
     expect(sorted(desc(f.n))).toContain('sort -n');
+  });
+});
+
+describe('each output has one name', () => {
+  it('refuses two projected fields of one name, with the rename', () => {
+    expect(() => src('t').pick('name', 'vendor.name')).toThrow(
+      "two outputs are named `name`. Rename one: as_('vendorName', path('vendor', 'name'))",
+    );
+    expect(() => src('t').pick('name', as_('vendorName', path('vendor', 'name')))).not.toThrow();
+  });
+
+  it('refuses two group keys of one name', () => {
+    expect(() =>
+      op('x', {}, (q) =>
+        q.source(src('t')).group([path('a', 'id'), path('b', 'id')], { n: agg.count() }),
+      ),
+    ).toThrow('two group keys are named `id`');
+  });
+
+  it('refuses an aggregate named as a group key', () => {
+    expect(() => op('x', {}, (q) => q.source(src('t')).group(f.n, { n: agg.count() }))).toThrow(
+      '`n` names both a group key and an aggregate',
+    );
   });
 });

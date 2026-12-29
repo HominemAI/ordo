@@ -105,7 +105,7 @@ fn sources_and_scoping(sql: &str) -> Vec<(String, bool)> {
 fn every_source_a_plan_names_is_confined_to_a_space() {
     for pipeline in [
         "products[name, price]",
-        "products[name, vendor.name]",
+        "products[name, vendorName: vendor.name]",
         "notes[body]",
         "products[name, price]\nsort price\ntake 2",
         "products(category under \"c1\")[name]",

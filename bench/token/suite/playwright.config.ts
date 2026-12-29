@@ -1,4 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 
 // The hidden suite. The runner starts the stack first (stacks/<stack>/up.sh)
 // and points the suite at it:

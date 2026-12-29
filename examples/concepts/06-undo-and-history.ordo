@@ -40,5 +40,5 @@ op transfer($from: id, $to: id, $amount: money) =
   set accounts(id == $to) { balance: balance + $amount }
 
 op ledger unbounded =
-  transfers[amount, note, fromAccount.holder, toAccount.holder]
+  transfers[amount, note, fromHolder: fromAccount.holder, toHolder: toAccount.holder]
   sort -id

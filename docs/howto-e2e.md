@@ -237,8 +237,12 @@ pictures are in `examples/notes/e2e/screenshots/<project>/`.
 ### How false flags are kept out
 
 - **One place makes the pictures.** The CI runner's container makes and checks
-  them. Fonts and text drawing differ on a Mac, so locally the specs skip unless
-  `E2E_SCREENSHOTS=1` is set. Pictures made on a Mac must not be committed.
+  them. Text drawing differs on a Mac, so the two screenshot projects exist only
+  when `E2E_SCREENSHOTS=1` is set. No other run lists their specs as skipped.
+  Pictures made on a Mac must not be committed.
+- **One font.** The page asks for `system-ui`, which is a different font on a
+  different runner image. `tests/screenshots/steady.ts` sets one font that
+  travels with the tests (`@fontsource/dejavu-sans`) before each picture.
 - **A fixed window.** Desktop is 1280 by 720 at scale 1. The phone is a Pixel 7.
   The locale is `en-US`, the time zone UTC, the colours light, and motion is
   reduced.
@@ -407,6 +411,21 @@ command after that goes to the door with that session:
 Each prints every command and its answer in the run's log. Run alone with
 `--project=evolve --no-deps`, `--project=evolve-checks --no-deps`,
 `--project=orphans --no-deps` or `--project=moves --no-deps`.
+
+## The Playwright version
+
+Every suite uses the same Playwright, 1.64.0 or later. Move them together. A
+new version brings new browsers, so the notes pictures are checked, and
+remade if they differ, in the same change (see "Screenshots").
+
+Do not go back to 1.63. Its Firefox driver can lose the event that ends the
+first `goto` of a new page, when that page sends
+`Cross-Origin-Opener-Policy`, as the identity service and the console do.
+The page is up and usable, and the test waits until it times out (CI run
+52284624628). The driver names a page's message channel by its process
+alone. The header replaces the page inside that process, so the message
+numbers start again and the driver can take the new event for a repeat.
+1.64 gives each page a channel name of its own.
 
 ## The console
 

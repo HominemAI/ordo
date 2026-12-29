@@ -303,6 +303,8 @@ struct Runs {
     /// The deployment was busy, or its database away: claim nothing until
     /// then.
     paused: Mutex<Option<Instant>>,
+    /// Whether the pool everyone shares has room for a run here.
+    room: Mutex<Room>,
     /// Claims that failed since the last that did not.
     failed_claims: AtomicU64,
     round: Mutex<Round>,
@@ -310,6 +312,40 @@ struct Runs {
     apart: tokio::sync::Mutex<()>,
     /// Runs finished since the last pass reported them.
     finished: AtomicU64,
+}
+
+/// Whether this replica has room, by what became of its runs on the pool
+/// everyone shares.
+#[derive(Default)]
+struct Room {
+    /// When a run last ended here, and so gave back what the next one needs.
+    ended: Option<Instant>,
+    /// There was none: claim nothing until then, or until a run ends.
+    none_until: Option<Instant>,
+}
+
+impl Room {
+    fn ended(&mut self, now: Instant) {
+        *self = Room {
+            ended: Some(now),
+            none_until: None,
+        };
+    }
+
+    /// The pool refused a run that had waited here `since` then. Answers
+    /// whether there was room for others meanwhile. If not, the next claim
+    /// comes after that run is due again.
+    fn refused(&mut self, since: Instant, now: Instant, busy_wait_secs: u64) -> bool {
+        let had = self.ended.is_some_and(|at| at >= since);
+        if !had {
+            self.none_until = Some(now + pause_with_no_room(busy_wait_secs));
+        }
+        had
+    }
+
+    fn is_none(&self, now: Instant) -> bool {
+        self.none_until.is_some_and(|until| until > now)
+    }
 }
 
 /// Which tenants have had their turn.
@@ -356,6 +392,7 @@ impl TriggersRunner {
                 busy: Mutex::default(),
                 away: Mutex::default(),
                 paused: Mutex::default(),
+                room: Mutex::default(),
                 failed_claims: AtomicU64::new(0),
                 round: Mutex::new(Round {
                     served: HashSet::new(),
@@ -492,6 +529,21 @@ fn raced(why: &ordo_fault::Fail) -> bool {
 /// often an accident than a run, and a replica can have had hundreds.
 fn apart_after(retries: &Retries) -> i32 {
     (retries.max_attempts - 1).clamp(1, 2)
+}
+
+/// How long a run that was put back waits: from half of the busy wait to one
+/// and a half, by the random `draw`, in whole seconds rounded up.
+fn put_back_secs(busy_wait_secs: u64, draw: u64) -> u64 {
+    let wait_ms = busy_wait_secs * 1000;
+    (wait_ms / 2 + draw % (wait_ms + 1)).div_ceil(1000)
+}
+
+/// How long a replica with no room claims nothing: the longest
+/// [`put_back_secs`], and 2 looks. The run is settled in the first, and in the
+/// second another replica finds it.
+fn pause_with_no_room(busy_wait_secs: u64) -> Duration {
+    let longest = put_back_secs(busy_wait_secs, busy_wait_secs * 1000);
+    Duration::from_secs(longest) + 2 * LOOK_EVERY
 }
 
 impl Runs {
@@ -704,6 +756,7 @@ impl Runs {
         run: &Run,
         lease: &Lease,
     ) -> Option<Settle> {
+        let since = Instant::now();
         let start = Start::new(
             lease.mark(),
             self.queue.clone(),
@@ -733,12 +786,19 @@ impl Runs {
             // so it is counted on every arm.
             ctx.metrics.usage_worker_run(&run.space.0);
             held(&self.away).remove(&run.space.0);
+            // One the pool refused after it began gave nothing back, and one
+            // in a database of the tenant's own says nothing about this pool.
+            let refused = matches!(&outcome, Ok(Ok(Err(why)))
+                if why.store_class().is_some_and(|c| c.is_busy()));
+            if !refused && self.live.shares(&ctx.pool, &run.space.0).await {
+                held(&self.room).ended(Instant::now());
+            }
         }
         let why = match outcome {
             Ok(Ok(Ok(()))) => return Some(Settle::Finish),
             Ok(Ok(Err(why))) => {
                 if why.store_class().is_some_and(|c| c.is_busy()) {
-                    return Some(self.spare(ctx, run, &why).await);
+                    return Some(self.spare(ctx, run, &why, since).await);
                 }
                 if start.passed_over() {
                     // The tenant's other runs were still writing. It did not
@@ -866,15 +926,30 @@ impl Runs {
     }
 
     /// The deployment was too busy for this run. Say to whom that applies,
-    /// and put the run back.
-    async fn spare(&self, ctx: &WorkerCtx, run: &Run, why: &ordo_fault::Fail) -> Settle {
-        let until = Instant::now() + Duration::from_secs(self.settings.busy_wait_secs);
+    /// and put the run back. It had waited here `since` then.
+    ///
+    /// When no run ended here in all that time, this replica has no room. Its
+    /// next claim then comes after the run is due again, or when a run here
+    /// ends ([`Room`]), so a replica that has room is the first to look. With the same wait for both, this one could
+    /// claim the same run again and again, and hold it each time until the
+    /// pool refused.
+    async fn spare(
+        &self,
+        ctx: &WorkerCtx,
+        run: &Run,
+        why: &ordo_fault::Fail,
+        since: Instant,
+    ) -> Settle {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(self.settings.busy_wait_secs);
         let full = why.store().and_then(ordo_exec::pool_cause);
         // The pool everyone shares, or something of this tenant's alone.
         if matches!(full, Some(PoolError::Saturated))
             && self.live.shares(&ctx.pool, &run.space.0).await
         {
-            *held(&self.paused) = Some(until);
+            if held(&self.room).refused(since, now, self.settings.busy_wait_secs) {
+                *held(&self.paused) = Some(until);
+            }
         } else {
             held(&self.busy).insert(run.space.0.clone(), until);
         }
@@ -890,10 +965,8 @@ impl Runs {
             // Another replica may have it now.
             return Settle::Spare { wait_secs: 0 };
         }
-        let wait_ms = self.settings.busy_wait_secs * 1000;
-        let wait_ms = wait_ms / 2 + ordo_exec::random_u64() % (wait_ms + 1);
         Settle::Spare {
-            wait_secs: wait_ms.div_ceil(1000),
+            wait_secs: put_back_secs(self.settings.busy_wait_secs, ordo_exec::random_u64()),
         }
     }
 }
@@ -915,7 +988,9 @@ impl Worker for TriggersRunner {
             let Some(handler) = runs.live.current().handler.clone() else {
                 return look_again(false);
             };
-            if held(&runs.paused).is_some_and(|until| until > Instant::now()) {
+            let now = Instant::now();
+            if held(&runs.paused).is_some_and(|until| until > now) || held(&runs.room).is_none(now)
+            {
                 return look_again(false);
             }
             let Some(look) = runs.look(ctx) else {
@@ -1182,6 +1257,47 @@ mod tests {
         assert_eq!(var, RUN_MAX_ENV);
         for part in [RUN_MAX_ENV, "ORDO_FN_WALL_CEILING_SECS", "901"] {
             assert!(why.contains(part), "{part}: {why}");
+        }
+    }
+
+    /// Every run a full replica puts back is due, and was looked for by the
+    /// others, before that replica claims again.
+    #[test]
+    fn a_replica_with_no_room_claims_after_its_runs_are_due_elsewhere() {
+        for busy in [1, 2, 3, 7, 300] {
+            let pause = pause_with_no_room(busy);
+            for draw in (0..=busy * 1000).chain([u64::MAX]) {
+                let due = Duration::from_secs(put_back_secs(busy, draw));
+                assert!(pause >= due + 2 * LOOK_EVERY, "{busy} {draw}");
+            }
+        }
+        assert_eq!((put_back_secs(1, 0), put_back_secs(1, 1000)), (1, 2));
+    }
+
+    /// At the floor and the cap of the busy wait: a replica that had no room
+    /// claims once the longest wait is over, or as soon as a run ends here.
+    /// One where a run ended while the refused one waited is not held back.
+    #[test]
+    fn a_replica_with_no_room_claims_again_when_a_run_ends() {
+        let busy = declared::TRIGGERS_BUSY_WAIT;
+        let at = |n: &str| busy.from_raw(Some(n)).unwrap();
+        assert!(busy.from_raw(Some("0")).is_err() && busy.from_raw(Some("301")).is_err());
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        for (wait, pause) in [(at("1"), 2_500), (at("300"), 450_500)] {
+            let mut room = Room::default();
+            assert!(!room.is_none(t0));
+            assert!(!room.refused(t0, ms(2_000), wait));
+            assert!(room.is_none(ms(2_000 + pause - 1)));
+            assert!(!room.is_none(ms(2_000 + pause)));
+
+            room.ended(ms(2_100));
+            assert!(!room.is_none(ms(2_100)), "a run ended, so claim now");
+
+            assert!(room.refused(ms(2_050), ms(4_050), wait), "one ended since");
+            assert!(!room.is_none(ms(4_050)));
+            assert!(!room.refused(ms(2_200), ms(4_200), wait), "none since");
+            assert!(room.is_none(ms(4_200)));
         }
     }
 

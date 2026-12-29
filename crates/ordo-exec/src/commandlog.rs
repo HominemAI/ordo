@@ -228,9 +228,13 @@ impl CommandLogTx for TxConn {
         // Widening the span to include the head read would fold the work
         // into the wait and make the series unable to answer the only
         // question it exists for.
+        //
+        // A request waits for rows for a bounded time (`turn::Alone::No`).
+        // That ends here, in the same round trip: it has all its rows, and
+        // whoever has this lock is at its last statements.
         let waited = std::time::Instant::now();
         self.rows(&format!(
-            "SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
+            "SET LOCAL lock_timeout TO DEFAULT; SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
             space_lock_key(&space)
         ))
         .await

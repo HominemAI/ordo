@@ -39,6 +39,8 @@ enum For {
     TheTurn,
     /// To hold up the tenant's other writes ([`open`]).
     TheGate,
+    /// To hold up the tenant's other requests ([`ahead_within`]).
+    ToGoAhead,
 }
 
 /// The database, by host, port, name and schema, and the tenant in it.
@@ -86,19 +88,33 @@ async fn in_line(what: For, pool: &Pool, space: &str, wait: Duration) -> Option<
 /// apart by database.
 pub const GATE_LOCK_NS: i32 = 0x4F52_4754;
 
+/// The advisory-lock namespace of what a tenant's requests share and its runs
+/// do not. ASCII `ORRQ`, with the same other half as [`GATE_LOCK_NS`].
+pub const REQUESTS_LOCK_NS: i32 = 0x4F52_5251;
+
 /// Which other writes 1 try of a write holds up until it commits, so that
 /// they cannot make it lose. See [`open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Alone {
-    /// None: it goes through its tenant's gate beside others.
+    /// None: a request that goes through its tenant's gate beside others. It
+    /// is in the way of one that wants the requests held up
+    /// ([`ahead_within`]), so it waits for a row for
+    /// `ORDO_WRITE_ALONE_WAIT_MS` at most and is then made again as
+    /// [`Alone::GivesWay`].
     No,
+    /// None, and it is not in the way of a request that does hold them up, so
+    /// it may wait for a row for as long as that takes: a run, a request made
+    /// again ([`made_again`]), and a write that has only 1 try.
+    GivesWay,
     /// Those of its own tenant, if its turn at the gate comes within
-    /// `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise none.
+    /// `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise the tenant's other requests
+    /// ([`ahead_within`]), if that comes within as long again.
     InTenantSoon,
     /// Those of its own tenant. It waits for the gate.
     InTenant,
     /// Those of every tenant in the database (`overlay::take_turn`), if that
-    /// comes within `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise none.
+    /// comes within `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise
+    /// the tenant's other requests, as [`Alone::InTenantSoon`].
     InDatabaseSoon,
 }
 
@@ -124,7 +140,7 @@ impl Alone {
     pub(crate) fn for_run(attempt: u32, attempts: u32) -> Alone {
         match attempt >= attempts {
             true => Alone::InTenant,
-            false => Alone::No,
+            false => Alone::GivesWay,
         }
     }
 }
@@ -165,6 +181,11 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 /// A look and not a wait for a second reason. A `SELECT` that waited has its
 /// snapshot from before the wait, and loses to the write it waited for.
 /// `LOCK TABLE` takes no snapshot, but there is no table for each tenant.
+///
+/// **Beside a slow run the gate does not come in time.** The run shares it
+/// for as long as it takes. A request that keeps losing then holds up the
+/// tenant's other requests only ([`ahead_within`]). It went on beside them,
+/// lost to them on its last try too, and was refused.
 ///
 /// **Who waits, and how.** One that shares the gate waits between 2 looks
 /// with no connection, so a tenant whose writes all wait takes none from the
@@ -219,7 +240,7 @@ pub(crate) async fn open_within(
     let wait = match alone {
         Alone::InTenant => Some(bound),
         Alone::InTenantSoon => Some(soon),
-        Alone::No | Alone::InDatabaseSoon => None,
+        Alone::No | Alone::GivesWay | Alone::InDatabaseSoon => None,
     };
     if let Some(wait) = wait {
         if let Some(opened) =
@@ -237,12 +258,36 @@ pub(crate) async fn open_within(
             ));
         }
     }
-    let share = format!("pg_try_advisory_xact_lock_shared({key})");
+    let gate = format!("pg_try_advisory_xact_lock_shared({key})");
+    let requests = format!("{REQUESTS_LOCK_NS}, {}", space_lock_key(space));
+    let share = match alone {
+        Alone::GivesWay => gate.clone(),
+        _ => both(
+            &gate,
+            &format!("pg_try_advisory_xact_lock_shared({requests})"),
+        ),
+    };
+    // One in the way of a request that wants the others held up must not stay
+    // there behind a run's row.
+    let rows = (alone != Alone::GivesWay).then_some(soon);
+    let mut ahead = matches!(alone, Alone::InTenantSoon | Alone::InDatabaseSoon);
     let give_up = Instant::now() + bound;
     let mut longest = LOOK_AGAIN_MS;
     loop {
-        if let Look::Through(tx, read) = look(pool, &share, "false").await? {
-            return Ok(Opened::beside(*tx, read));
+        if ahead {
+            match ahead_within(pool, space, &gate, &requests, soon).await? {
+                Ahead::Got(opened) => return Ok(*opened),
+                Ahead::Late => {
+                    ahead = false;
+                    continue;
+                }
+                Ahead::Shut => {}
+            }
+        } else if let Look::Through(tx, read) = look(pool, &share, "false", rows).await? {
+            return Ok(Opened {
+                in_the_way: rows.is_some(),
+                ..Opened::beside(*tx, read)
+            });
         }
         if Instant::now() >= give_up {
             return Err(PoolError::LockTimeout(
@@ -259,6 +304,99 @@ pub(crate) async fn open_within(
         longest = (longest * 2).min(LOOK_AGAIN_MAX_MS);
     }
 }
+
+/// Take `first`, and `then` if that was free.
+fn both(first: &str, then: &str) -> String {
+    format!("CASE WHEN {first} THEN {then} ELSE false END")
+}
+
+/// What came of asking to go ahead of the tenant's other requests.
+enum Ahead {
+    Got(Box<Opened>),
+    /// Not within the wait: a request in flight is slow, or many ask.
+    Late,
+    /// A run has the gate for itself.
+    Shut,
+}
+
+/// [`open`], for a request that wants the tenant's other requests held up.
+/// It shares the `gate` with runs and has `requests` for itself, the lock
+/// every request shares.
+///
+/// The others must not wait behind it for a row that a run in flight has
+/// changed, so it waits for a row for `soon` at most, and it holds them up for
+/// `ORDO_WRITE_ALONE_MAX_SECS` at most, as a run does. Past either the try is
+/// made again and gives way ([`made_again`]).
+async fn ahead_within(
+    pool: &Pool,
+    space: &ordo_commandlog::SpaceId,
+    gate: &str,
+    requests: &str,
+    soon: Duration,
+) -> Result<Ahead, PoolError> {
+    let give_up = Instant::now() + soon;
+    let left = || give_up.saturating_duration_since(Instant::now());
+    let Some(place) = in_line(For::ToGoAhead, pool, &space.0, soon).await else {
+        return Ok(Ahead::Late);
+    };
+    let take = both(gate, &format!("pg_try_advisory_xact_lock({requests})"));
+    loop {
+        match look(pool, &take, gate, Some(soon)).await? {
+            Look::Through(tx, read) => {
+                return Ok(Ahead::Got(Box::new(Opened {
+                    tx: *tx,
+                    read,
+                    in_the_way: true,
+                    alone: Some(Held { _place: place }),
+                })));
+            }
+            Look::Shut => return Ok(Ahead::Shut),
+            Look::Open if left().is_zero() => return Ok(Ahead::Late),
+            Look::Open => {
+                if !queue(pool, requests, left().min(STAND)).await? {
+                    tokio::time::sleep(left().min(STAND)).await;
+                }
+            }
+        }
+    }
+}
+
+/// The statement that bounds how long the ones after it in the transaction
+/// wait for a lock.
+fn lock_timeout(wait: Duration) -> String {
+    format!("SET LOCAL lock_timeout = {}", wait.as_millis().max(1))
+}
+
+/// Whether a request was in the way of its tenant's others for too long: it
+/// waited for a row, or its body was slow ([`Opened::in_the_way`]). The same
+/// try is then made again as [`Alone::GivesWay`]. A wait at the gate itself,
+/// which the caller is told of, has no cause under it.
+pub(crate) fn made_again(e: &PoolError) -> bool {
+    matches!(e, PoolError::LockTimeout(d) if d.cause().is_some())
+}
+
+/// The answer of a request that was in their way for all of `most`. See
+/// [`made_again`].
+pub(crate) fn held_too_long(most: Duration) -> PoolError {
+    PoolError::LockTimeout(crate::DbDetail::caused_by(
+        format!(
+            "it was in the way of its tenant's other requests for {} s",
+            most.as_secs()
+        ),
+        HeldTooLong,
+    ))
+}
+
+#[derive(Debug)]
+struct HeldTooLong;
+
+impl std::fmt::Display for HeldTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "past {}", crate::WRITE_ALONE_MAX_ENV)
+    }
+}
+
+impl std::error::Error for HeldTooLong {}
 
 /// [`open`], for one that wants the gate for itself. `None` when it did not
 /// get it within `wait`. One that `lets_in` leaves it to the others for a
@@ -281,7 +419,7 @@ async fn alone_within(
     let mut was_shut = lets_in;
     loop {
         if was_shut {
-            match look(pool, &share, "false").await? {
+            match look(pool, &share, "false", None).await? {
                 // Open. An error is met again below, and handled by the caller.
                 Look::Through(tx, read) => {
                     if read.is_ok() {
@@ -297,11 +435,12 @@ async fn alone_within(
                 }
             }
         }
-        match look(pool, &take, &share).await? {
+        match look(pool, &take, &share, None).await? {
             Look::Through(tx, read) => {
                 return Ok(Some(Opened {
                     tx: *tx,
                     read,
+                    in_the_way: true,
                     alone: Some(Held { _place: place }),
                 }))
             }
@@ -323,8 +462,12 @@ pub(crate) struct Opened {
     pub(crate) tx: TxConn,
     /// What its first statement said, for the caller to handle on `tx`.
     pub(crate) read: Result<(), PoolError>,
-    /// Set when it has the tenant's gate for itself. To be kept until `tx`
-    /// has ended.
+    /// Whether others of the tenant cannot do what they want until it ends:
+    /// they wait for it, or it shares what one of them wants for itself
+    /// ([`Alone::No`]). Its body then has a limit.
+    pub(crate) in_the_way: bool,
+    /// Set when it holds up others of the tenant. To be kept until `tx` has
+    /// ended.
     pub(crate) alone: Option<Held>,
 }
 
@@ -333,12 +476,13 @@ impl Opened {
         Opened {
             tx,
             read,
+            in_the_way: false,
             alone: None,
         }
     }
 }
 
-/// A tenant's gate, had alone: this process's place in front of it.
+/// This process's place in front of what a write has for itself.
 pub(crate) struct Held {
     _place: WriteTurn,
 }
@@ -358,12 +502,19 @@ enum Look {
 }
 
 /// Begin, and `take` the gate if that can be done now. If not, `open` says
-/// whether others could share it, and nothing is held.
-async fn look(pool: &Pool, take: &str, open: &str) -> Result<Look, PoolError> {
+/// whether others could share it, and nothing is held. A statement after it
+/// waits for a lock for `rows` at most, until the append ends that.
+async fn look(
+    pool: &Pool,
+    take: &str,
+    open: &str,
+    rows: Option<Duration>,
+) -> Result<Look, PoolError> {
     let tx = begin(pool).await?;
+    let bound = rows.map_or_else(String::new, |r| format!("{}; ", lock_timeout(r)));
     let took = tx
         .rows(&format!(
-            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; SELECT {take}, {open}"
+            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; {bound}SELECT {take}, {open}"
         ))
         .await;
     let is = |rows: &[Vec<Option<String>>], n: usize| {
@@ -387,8 +538,8 @@ async fn queue(pool: &Pool, key: &str, wait: Duration) -> Result<bool, PoolError
     let tx = pool.begin().await?;
     let waited = tx
         .rows(&format!(
-            "SET LOCAL lock_timeout = {}; SELECT pg_advisory_xact_lock({key})",
-            wait.as_millis().max(1)
+            "{}; SELECT pg_advisory_xact_lock({key})",
+            lock_timeout(wait)
         ))
         .await;
     tx.rollback().await?;
@@ -411,7 +562,7 @@ mod tests {
         for tries in 1..=21 {
             let mut round: Vec<_> = round(tries).collect();
             assert_eq!(round.pop(), Some(Alone::InTenant), "of {tries}");
-            assert!(round.iter().all(|a| *a == Alone::No), "of {tries}");
+            assert!(round.iter().all(|a| *a == Alone::GivesWay), "of {tries}");
         }
     }
 

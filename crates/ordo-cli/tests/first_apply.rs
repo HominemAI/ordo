@@ -85,7 +85,6 @@ fn config(dir: &std::path::Path, db: &str) -> RuntimeConfig {
         version_moves: Default::default(),
         delegable: Default::default(),
         access_template: Default::default(),
-        deployment_owners: Vec::new(),
         provisioning: Default::default(),
         recovery: Default::default(),
         second_factor: Default::default(),

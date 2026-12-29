@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test as base, expect, type APIRequestContext, type APIResponse, type TestInfo } from '@playwright/test';
 import { deployment, owner, rows, stack, state } from '../support.js';
-import { tableReads } from '../reads.js';
+import { readsTable, waitingReads, withTableLocked } from '../reads.js';
 import { withDeployment } from '../deployment.js';
 const exec = promisify(execFile);
 type Plans = { headers: Record<string, string>; add: () => Promise<{ name: string; id: string }> };
@@ -52,14 +52,14 @@ async function warm(request: APIRequestContext, door: string) {
 test('a cache hit reads nothing from the database', async ({ request, plans }) => {
   await plans.add(); // Force a miss even when another test warmed pricing.
   const miss = await cached(await pricing(request), 'miss');
-  const before = await tableReads('plans');
-  for (let i = 0; i < 20; i++) expect(await cached(await pricing(request), 'hit')).toEqual(miss);
-  expect(await tableReads('plans')).toBe(before);
-  // Settle the write's own index scans before measuring the miss control.
+  await withTableLocked('plans', async () => {
+    for (let i = 0; i < 20; i++) expect(await cached(await pricing(request), 'hit')).toEqual(miss);
+    expect(await waitingReads('plans', 'tagline'), 'No read behind a cached answer').toEqual([]);
+  });
+  // The control: a miss waits for the same lock.
   const added = await plans.add();
-  const beforeMiss = await tableReads('plans');
-  expect(await cached(await pricing(request), 'miss')).toEqual(expect.arrayContaining([expect.objectContaining({ name: added.name })]));
-  expect(await tableReads('plans')).toBeGreaterThan(beforeMiss);
+  const fresh = await readsTable('plans', 'tagline', () => pricing(request));
+  expect(await cached(fresh, 'miss')).toEqual(expect.arrayContaining([expect.objectContaining({ name: added.name })]));
 });
 
 test('a write drops the cached answer, and the next read is fresh', async ({ request, plans }) => {
@@ -140,13 +140,9 @@ test('two members never share one cached answer', async ({ request }) => {
   expect(principal(headers[0])).not.toBe(principal(headers[1]));
   // Warm a visitor's answer first: neither member may use it or each other's.
   const publicRows = await rows(await request.get(`${stack().door}/op/catalogue`));
-  let before = await tableReads('products');
   for (const member of headers) {
-    const response = await request.get(`${stack().door}/op/catalogue`, { headers: member });
+    const response = await readsTable('products', 'tagline', () => request.get(`${stack().door}/op/catalogue`, { headers: member }));
     expect(await rows(response)).toEqual(publicRows);
     expect(response.headers()['x-ordo-cache']).toBeUndefined();
-    const after = await tableReads('products');
-    expect(after).toBeGreaterThan(before);
-    before = after;
   }
 });

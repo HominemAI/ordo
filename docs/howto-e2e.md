@@ -609,8 +609,10 @@ requires the increment 0 coverage workflow integration.
 
 The marketing stack now starts 2 host replicas, A on 4850 and B on 4851.
 `E2E_DOOR_B_PORT` overrides B. The cache tests use the stack's `psql` path
-and database settings to read `pg_stat_user_tables`. They wait for statistics
-to settle and never reset shared PostgreSQL counters. Both hosts must
+and database settings to lock an entity's table (`e2e/tests/reads.ts`). An
+answer that comes while the table is locked did not read it, and a read is
+seen waiting for the lock. Scan counters cannot show this: `usage.rollup`
+counts each entity's rows too, once a minute on this stack. Both hosts must
 flush coverage profiles. The identity service listens on 4852
 (`E2E_IDENTITY_PORT`), where the stack's deployment owner, a machine key,
 signs in.

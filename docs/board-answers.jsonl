@@ -2283,3 +2283,4 @@
 {"seq": 2286, "item": "a-projection-with-2-equal-names", "ask": 1, "at": "2026-12-28T23:15:29Z", "status": "open", "text": "ok", "source": "page", "read": true}
 {"seq": 2287, "item": "host-without-identity-service-still-runs", "ask": 1, "at": "2026-12-28", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2288, "item": "a-projection-with-2-equal-names", "ask": 1, "at": "2026-12-28", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 2289, "item": "host-tests-two-timing-flakes", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "yes (to: merge pull requests 274 and 279 into bleeding now, then 278 and 275 one at a time, each after its CI passes on top of what merged before it)", "source": "record", "read": true}

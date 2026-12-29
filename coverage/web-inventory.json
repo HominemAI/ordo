@@ -2708,6 +2708,20 @@
     },
     {
       "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.planRevert",
+      "symbol": "PLAN_REVERT",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.planRevert"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.revertGroup",
+      "symbol": "REVERT_GROUP",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.revertGroup"
+    },
+    {
+      "kind": "operation-candidate",
       "file": "crates/ordo-host/src/evolution_ops/apply_op.rs",
       "expression": "std.deployment.apply",
       "symbol": "APPLY",

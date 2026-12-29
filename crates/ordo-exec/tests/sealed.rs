@@ -366,8 +366,7 @@ async fn a_sealed_image_resolves_to_the_plaintext_that_was_written() {
 ///
 /// This reverts a converge whose before-image is a sealed value, with real
 /// custody, against real rows, and checks the row came back. It also checks
-/// the same revert without custody, which is what `ordo revert` itself
-/// passes: still refused, but for the reason that is actually true.
+/// the same revert without custody: still refused, but for the reason that is actually true.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revert_restores_a_sealed_value_that_used_to_be_unrevertable() {
     let e = env("ordo_seal_revert").await;
@@ -380,8 +379,8 @@ async fn a_revert_restores_a_sealed_value_that_used_to_be_unrevertable() {
     let second = e.correlation(1).await;
 
     // Without custody: refused, and the refusal says what is missing.
-    // `ordo revert` is this caller — an operator tool with database
-    // credentials and no `KeyProvider` — so this is the CLI's own answer.
+    // `ordo revert` goes through the door, which holds keys: that is
+    // `ordo-host/tests/revert_door.rs`.
     let keyless: Option<&dyn undo::KeyProvider> = None;
     let refused = undo::revert(
         &e.pool,

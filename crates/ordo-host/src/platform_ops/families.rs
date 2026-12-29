@@ -383,6 +383,8 @@ impl Family {
                     read(command_log_ops::LOG_CONSUMERS, Owner),
                     write(command_log_ops::RETIRE_LISTENER, Owner, Deploying),
                     read(command_log_ops::ROUTINE_RUN, Owner),
+                    read(command_log_ops::PLAN_REVERT, Owner),
+                    write(command_log_ops::REVERT_GROUP, Owner, Deploying),
                 ];
                 OPS
             }

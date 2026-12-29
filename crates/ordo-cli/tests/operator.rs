@@ -52,7 +52,10 @@ static PROCESS_ENV: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// database only behind `--direct`. These tests are about what they do once
 /// allowed, so the flag is added here; `direct_flag.rs` is about the flag.
 fn needs_direct(cmd: &str) -> bool {
-    matches!(cmd, "verify" | "restore" | "keys" | "identity")
+    matches!(
+        cmd,
+        "verify" | "checkpoint" | "restore" | "keys" | "identity"
+    )
 }
 
 fn run_op(cmd: &str, args: &[String]) -> deployment::Outcome {
@@ -139,13 +142,9 @@ async fn seeded(db: &str) -> (Pool, Pg, Arc<Fixture>, Schema) {
     (pool, pg, Arc::new(f), schema)
 }
 
-/// What `ordo revert` itself passes: no key custody.
-///
-/// The binary has none to give — there is no `WrappedKeyStore` over
-/// Postgres for a `LocalKeyProvider` to unwrap per-space keys out of — so
-/// these tests drive the deployment surface the way the deployment owner meets it.
-/// The sealed path with real custody is proved in `ordo-exec`, which is
-/// where a caller that HAS a provider lives.
+/// No key custody: the reverts driven through the engine here touch no
+/// sealed field. `ordo revert` goes through the door, which has the keys
+/// (`ordo-host/tests/revert_door.rs`).
 const NO_KEYS: Option<&dyn undo::KeyProvider> = None;
 
 /// The space the write protocol stamps its commands with.
@@ -2902,9 +2901,15 @@ async fn the_binary_exits_0_on_a_clean_chain_and_3_on_a_broken_one() {
 /// call dressed up as one.
 #[test]
 fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let (pg, written) = rt.block_on(async {
+    use support::door::{runtime, serve, tenant_door, token, DEP_MANAGER, DEP_OWNER};
+    // The door a revert goes through answers on this one until the end.
+    let rt = runtime();
+    let (pg, written, addr) = rt.block_on(async {
         let (pool, pg, f, _schema) = seeded("ordo_op_endtoend").await;
+        ordo_host::tenants::ensure_table(&pool).await.unwrap();
+        ordo_host::tenants::reserve(&pool, "conformance", "Conformance", "mem_1", 1, None)
+            .await
+            .unwrap();
         let x = logged(&pool, &f);
         let log = Arc::new(Mutex::new(WriteLog::new()));
         x.write_as(
@@ -2916,14 +2921,9 @@ fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
         .await
         .unwrap();
         let written = correlation_at(&pool, &space(), 0).await;
-        (pg, written)
+        (pg, written, serve("ordo_op_endtoend").await)
     });
-    drop(rt);
 
-    let fixture_path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../ordo-conformance/fixtures/market.ordo"
-    );
     let db = ["--db", "ordo_op_endtoend"];
     let space_args = ["--space", "conformance"];
 
@@ -2944,7 +2944,29 @@ fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
             .collect()
     };
 
-    let cp = deployment::run("checkpoint", &args(&[]));
+    // Its key is kept off the server, so it opens the database, and only
+    // when that is named (owner, 2026-12-29). The use is on record for the
+    // next boot.
+    let unnamed = deployment::run("checkpoint", &args(&[]));
+    assert_eq!(unnamed.code, 2, "{}", unnamed.report);
+    assert!(unnamed.report.contains("--direct"), "{}", unnamed.report);
+    // The control database is the one the next boot reads.
+    let control = "ordo_op_endtoend_dir";
+    let cp = deployment::run("checkpoint", &args(&["--direct", "--control-db", control]));
+    let uses = rt.block_on(async {
+        let pool = Pool::connect(PoolConfig {
+            db: control.into(),
+            size: 1,
+            ..PoolConfig::from_env()
+        })
+        .await
+        .unwrap();
+        ordo_host::direct_uses::pending(&pool).await.unwrap()
+    });
+    assert!(
+        uses.iter().any(|u| u.command == "ordo_checkpoint"),
+        "{uses:?}"
+    );
     assert_eq!(cp.code, 0, "{}", cp.report);
     assert!(
         cp.report.contains("SIGNED  checkpoint upto 1"),
@@ -2977,11 +2999,65 @@ fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
         v.report
     );
 
-    // The revert, through the same front door.
-    let mut revert_args = vec![fixture_path.to_string()];
-    revert_args.extend(args(&["--group", &written.0, "--as", "mem_1"]));
-    let r = deployment::run("revert", &revert_args);
+    // The revert, through the deployment's door. First what it would do.
+    let revert = |who: &str, more: &[&str]| {
+        let mut all: Vec<String> = ["--space", "conformance", "--group", &written.0]
+            .iter()
+            .chain(more)
+            .map(|s| s.to_string())
+            .collect();
+        all.extend(tenant_door(addr, &token(who)));
+        deployment::run("revert", &all)
+    };
+    let title = || {
+        pg.query(r#"SELECT "title" FROM "tasks" WHERE "id" = 'task_1'"#)
+            .unwrap()[0][0]
+            .clone()
+    };
+    let plan = revert(DEP_OWNER, &["--dry-run"]);
+    assert_eq!(plan.code, 0, "{}", plan.report);
+    assert!(
+        plan.report.contains("nothing applied")
+            && plan
+                .report
+                .contains(r#"title: "operator test" -> "draft spec""#),
+        "{}",
+        plan.report
+    );
+
+    // The door refuses a manager. The guard refuses a member who may not
+    // write the row, and exits 1, not 0. Neither writes.
+    let refused = revert(DEP_MANAGER, &["--as", "mem_1"]);
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    assert!(
+        refused.report.contains("access_denied"),
+        "{}",
+        refused.report
+    );
+    let refused = revert(DEP_OWNER, &["--as", "mem_2"]);
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    assert!(
+        refused.report.contains("access_guard"),
+        "{}",
+        refused.report
+    );
+    assert_eq!(title(), Some("operator test".into()));
+
+    // The database is no longer the way in, and there is no `--direct`.
+    let gone = deployment::run("revert", &args(&["--group", &written.0]));
+    assert_eq!(gone.code, 2, "{}", gone.report);
+    assert!(gone.report.contains("--host <url>"), "{}", gone.report);
+    let gone = revert(DEP_OWNER, &["market.ordo"]);
+    assert_eq!(gone.code, 2, "{}", gone.report);
+    assert!(gone.report.contains("no program"), "{}", gone.report);
+
+    let r = revert(DEP_OWNER, &["--as", "mem_1"]);
     assert_eq!(r.code, 0, "{}", r.report);
+    assert!(
+        r.report.contains("by      dep_owner"),
+        "the report names who did it: {}",
+        r.report
+    );
     assert!(r.report.contains("REVERTED as new history"), "{}", r.report);
     assert!(
         r.report
@@ -2989,17 +3065,7 @@ fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
         "the report shows the fields that moved: {}",
         r.report
     );
-    assert_eq!(
-        pg.query(r#"SELECT "title" FROM "tasks" WHERE "id" = 'task_1'"#)
-            .unwrap()[0][0],
-        Some("draft spec".into())
-    );
-
-    // A revert as somebody the guard refuses exits 1, not 0, and says why.
-    let mut refused = vec![fixture_path.to_string()];
-    refused.extend(args(&["--group", &written.0, "--as", "mem_2"]));
-    let refused = deployment::run("revert", &refused);
-    assert_eq!(refused.code, 1, "{}", refused.report);
+    assert_eq!(title(), Some("draft spec".into()));
 
     // And the chain, with the revert in it, still verifies from the
     // checkpoint that predates it.
@@ -3601,7 +3667,7 @@ const SEC_SEED_HEX: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
 /// which is what a deployment owner's script sees.
 fn sign_through_the_binary(db: &str, scope_args: &[&str]) -> (i32, String) {
     let pg = Pg::default();
-    let mut args = vec!["checkpoint", "--security", "--db", db];
+    let mut args = vec!["checkpoint", "--direct", "--security", "--db", db];
     args.extend_from_slice(scope_args);
     let out = support::ordo()
         .args(&args)
@@ -4062,6 +4128,7 @@ fn signing_the_security_stream_without_its_key_is_an_error() {
     let out = support::ordo()
         .args([
             "checkpoint",
+            "--direct",
             "--security",
             "--space",
             &space().0,

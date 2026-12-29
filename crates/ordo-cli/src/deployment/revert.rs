@@ -1,124 +1,83 @@
 //! `ordo revert`.
 
-use super::checkpoint_keys::now;
-use super::connect::connect;
+use super::door::tenant_door;
 use super::flags::Flags;
 use super::outcome::Outcome;
-use ordo_commandlog::{CommandGroup, CommandKind, CorrelationId, Image, SpaceId, Value};
-use ordo_exec::undo;
+use ordo_host::command_log_ops::{PLAN_REVERT, REVERT_GROUP};
+use serde_json::{json, Value};
 
 // ── revert ───────────────────────────────────────────────────────────────
 
+/// `ordo revert` — undo one command group of a tenant as new history, or
+/// show what that would write, through `std.deployment.revertGroup` and
+/// `std.deployment.planRevert`.
+///
+/// The deployment runs it on the version and keys it serves the tenant
+/// with, so the command takes no program. The record names the person signed
+/// in; `--as` names the member whose write access the tenant's guards are
+/// asked about, and defaults to that person.
 pub(super) async fn revert(flags: Flags) -> Outcome {
-    if let Err(e) = flags.only(&["--space", "--db", "--group", "--as", "--dry-run"]) {
+    if let Err(e) = flags.only(&[
+        "--space",
+        "--group",
+        "--as",
+        "--dry-run",
+        "--host",
+        "--token",
+        "--home",
+    ]) {
         return Outcome::usage(e);
     }
-    let Some(path) = flags.positional.first().cloned() else {
-        return Outcome::usage(
-            "revert needs the program (a `.ordo` file or a directory): the guards it must \
-             satisfy and the entities it must write live in the schema, not in the log"
-                .into(),
-        );
+    if let Some(program) = flags.positional.first() {
+        return Outcome::usage(format!(
+            "`ordo revert` takes no program: the deployment uses the version it serves the \
+             tenant with. Drop `{program}`\n"
+        ));
+    }
+    let (space, group) = match (flags.require("--space"), flags.require("--group")) {
+        (Ok(s), Ok(g)) => (s, g),
+        (Err(e), _) | (_, Err(e)) => return Outcome::usage(e),
     };
-    let (space, correlation, principal) = match (
-        flags.require("--space"),
-        flags.require("--group"),
-        flags.require("--as"),
-    ) {
-        (Ok(s), Ok(g), Ok(p)) => (
-            SpaceId(s.to_string()),
-            CorrelationId(g.to_string()),
-            p.to_string(),
-        ),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Outcome::usage(e),
-    };
-    let src = match crate::Sources::read(std::path::Path::new(&path)) {
-        Ok(s) => s,
-        Err(e) => return Outcome::failed(e),
-    };
-    let (schema, _registry) = match crate::load_sources(&src) {
-        Ok(pair) => pair,
-        Err(e) => return Outcome::failed(e),
-    };
-    let pool = match connect(&flags).await {
-        Ok(p) => p,
+    let (host, home) = match tenant_door(&flags) {
+        Ok(v) => v,
         Err(o) => return o,
     };
+    let dry = flags.has("--dry-run");
+    let mut params = json!({ "tenant": space, "group": group });
+    if let (false, Some(member)) = (dry, flags.named_value("--as")) {
+        params["as"] = json!(member);
+    }
+    let op = if dry { PLAN_REVERT } else { REVERT_GROUP };
+    let row = match crate::wire::door_op_in(&host, &flags, &home, op, params, !dry).await {
+        Ok(r) => r,
+        Err(o) => return o,
+    };
+    let head = format!("space   {space}\ngroup   {group}\n");
+    let revert = text(&row["revert"]);
+    if dry {
+        return Outcome::ok(format!(
+            "{head}PLAN    {revert} — nothing applied; write access is checked when it runs\n{}",
+            changes(&row)
+        ));
+    }
+    Outcome::ok(format!(
+        "{head}by      {}\nas      {}\nREVERTED as new history: group `{revert}` at chain index {} \
+         = {}\n{}{}",
+        text(&row["by"]),
+        text(&row["as"]),
+        row["entry"],
+        text(&row["hash"]),
+        changes(&row),
+        unverified(&row),
+    ))
+}
 
-    let head = format!(
-        "space   {space}\ngroup   {}\nas      user:{principal}\n",
-        correlation.0
-    );
-    // **No key custody, stated rather than faked.** Resolving a sealed
-    // image means opening a payload, and opening needs a `KeyProvider`.
-    // This binary has none to give, and inventing custody here would be
-    // worse than having none. So `ordo revert` still refuses an entity with
-    // a sealed field. A server-side caller holding `Executor::keys` passes
-    // `Some` and reverts sealed rows for real.
-    //
-    // The reason has moved twice now, and the second move is R2c's. It was
-    // "nothing persists the payloads" until 8j; then "there is no
-    // `WrappedKeyStore` over Postgres" until `keystore::PgKeyStore` landed.
-    // What is missing today is the deployment owner tool's custody *selection* —
-    // which master key, from where, with which refusal when it is absent —
-    // and that is `plan-runtime.md` R2b's `ORDO_KEY_PROVIDER` plus the
-    // `ordo keys` ceremony. Wiring it before that surface exists would mean
-    // this command inventing its own answer to a question the deployment is
-    // about to answer once, for every process.
-    let keys: Option<&dyn undo::KeyProvider> = None;
-    // **No object store either, for the same reason and one more.**
-    // Verifying a restored handle against the object that exists needs a
-    // resolved store and a key release, and this binary has neither. With
-    // no pipeline the check is skipped whole and the absent case is not
-    // reported, which is the honest answer: a caller that cannot reach an
-    // object has learned nothing by not reaching it. `ordo verify
-    // --objects` (C7) is where this tool grows the ability, and wiring a
-    // store here before then would mean a revert that reports absence for
-    // every object in a deployment it was never configured to see.
-    let blobs: Option<&undo::BlobPipeline> = None;
-    let events: Option<&undo::Recorder> = None;
-    if flags.has("--dry-run") {
-        return match undo::plan_revert(
-            &pool,
-            &schema,
-            keys,
-            &space,
-            &correlation,
-            &principal,
-            now(),
-        )
-        .await
-        {
-            Ok(plan) => Outcome::ok(format!(
-                "{head}PLAN    {} — nothing applied\n{}",
-                plan.correlation.0,
-                render_group(&plan)
-            )),
-            Err(e) => Outcome::failed(format!("{head}REFUSED {e}\n")),
-        };
-    }
-    match undo::revert(
-        &pool,
-        &schema,
-        keys,
-        blobs,
-        events,
-        &space,
-        &correlation,
-        &principal,
-        now(),
-    )
-    .await
-    {
-        Ok(r) => Outcome::ok(format!(
-            "{head}REVERTED as new history: group `{}` at chain index {} = {}\n{}",
-            r.group.correlation.0,
-            r.index,
-            r.hash,
-            render_group(&r.group),
-        )),
-        Err(e) => Outcome::failed(format!("{head}REFUSED {e}\n")),
-    }
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("?")
+}
+
+fn rows(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
 }
 
 /// One line per command, with the fields that actually moved.
@@ -126,51 +85,38 @@ pub(super) async fn revert(flags: Flags) -> Outcome {
 /// A revert's whole value to the person running it is being able to see
 /// what it will touch before it happens and what it touched after — so the
 /// rendering is a field-level diff, not a count.
-fn render_group(group: &CommandGroup) -> String {
+fn changes(row: &Value) -> String {
     let mut out = String::new();
-    for c in &group.commands {
-        let verb = match c.kind {
-            CommandKind::Create => "create",
-            CommandKind::Converge => "converge",
-            CommandKind::Delete => "delete",
-        };
-        out.push_str(&format!("  {verb} {}/{}\n", c.entity, c.row_id));
-        for line in diff(c.before.as_ref(), c.after.as_ref()) {
-            out.push_str(&format!("    {line}\n"));
+    for c in rows(&row["changes"]) {
+        out.push_str(&format!(
+            "  {} {}/{}\n",
+            text(&c["kind"]),
+            text(&c["entity"]),
+            text(&c["row"])
+        ));
+        for f in rows(&c["fields"]) {
+            let field = text(&f["field"]);
+            out.push_str(&match (f["before"].as_str(), f["after"].as_str()) {
+                (Some(b), Some(a)) => format!("    {field}: {b} -> {a}\n"),
+                (Some(b), None) => format!("    {field}: {b} -> (gone)\n"),
+                (None, a) => format!("    {field}: {}\n", a.unwrap_or("?")),
+            });
         }
     }
     out
 }
 
-fn diff(before: Option<&Image>, after: Option<&Image>) -> Vec<String> {
-    let empty = Image::new();
-    let b = before.unwrap_or(&empty);
-    let a = after.unwrap_or(&empty);
-    let mut keys: Vec<&String> = b.keys().chain(a.keys()).collect();
-    keys.sort();
-    keys.dedup();
-    keys.into_iter()
-        .filter(|k| b.get(*k) != a.get(*k))
-        .map(|k| match (b.get(k), a.get(k)) {
-            (Some(x), Some(y)) => format!("{k}: {} -> {}", show(x), show(y)),
-            (Some(x), None) => format!("{k}: {} -> (gone)", show(x)),
-            (None, Some(y)) => format!("{k}: {}", show(y)),
-            (None, None) => unreachable!("a key came from one of the two images"),
+/// The files restored without a check of their bytes, and why.
+fn unverified(row: &Value) -> String {
+    rows(&row["unverified"])
+        .map(|u| {
+            format!(
+                "UNVERIFIED  {}/{} {}: {}\n",
+                text(&u["entity"]),
+                text(&u["row"]),
+                text(&u["field"]),
+                text(&u["reason"])
+            )
         })
         .collect()
-}
-
-pub(super) fn show(v: &Value) -> String {
-    match v {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Int(i) => i.to_string(),
-        Value::Text(s) => format!("{s:?}"),
-        Value::Id(s) => s.clone(),
-        Value::Decimal(d) => d.to_string(),
-        // Unreachable through a revert (the plan refuses one), but this is
-        // a renderer: it prints what it is given, and it must never print
-        // something that looks like a value for a handle that is not one.
-        Value::SealedRef(_) => "(sealed)".into(),
-    }
 }

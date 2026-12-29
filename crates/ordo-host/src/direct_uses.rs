@@ -40,7 +40,7 @@ pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
 }
 
 /// A word safe for a `key=value` line: printable, no spaces, no `=`.
-fn clean(v: &str) -> String {
+pub(crate) fn clean(v: &str) -> String {
     let v: String = v
         .trim()
         .chars()

@@ -99,6 +99,28 @@ async fn tenant(db: &str) -> Pool {
     pool
 }
 
+/// The spaces of a deployment whose program the tests here never reach.
+/// Reverts do, and are in `revert_door.rs`.
+fn unread_spaces(pool: &Pool) -> Arc<ordo_host::spaces::Spaces> {
+    use ordo_conformance::RunOnPsql;
+    let f = Arc::new(ordo_conformance::Fixture::load().expect("fixture"));
+    let exec = ordo_exec::Executor {
+        pool: pool.clone(),
+        schema: f.schema.clone(),
+        registry: f.registry.clone(),
+        keys: f.keys.clone(),
+        space: ordo_conformance::fixture_space(),
+    };
+    let deployment = ordo_host::platform_ops::pinned_with_platform_ops(
+        "command-log-ops-test",
+        f,
+        exec,
+        ordo_host::platform_ops::specs(),
+    )
+    .expect("pinned");
+    ordo_host::spaces::Spaces::new(deployment)
+}
+
 fn ops(pool: &Pool, with_key: bool) -> (CommandLogOps, Arc<Recorder>) {
     let stream = Arc::new(Recorder::default());
     let ops = CommandLogOps {
@@ -106,6 +128,8 @@ fn ops(pool: &Pool, with_key: bool) -> (CommandLogOps, Arc<Recorder>) {
         pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
         home: HOME.into(),
         served: Arc::new(|_: &str| None),
+        spaces: unread_spaces(pool),
+        pipeline: None,
         verifier: with_key.then(|| signer().verifier()),
         stream: Some(stream.clone()),
         now: Arc::new(|| NOW),

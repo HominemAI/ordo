@@ -1,6 +1,6 @@
 //! The deployment owner's ops over one tenant's command log: what `ordo
-//! prune` and `ordo triggers` call (owner, 2026-11-05: the CLI goes through
-//! the door).
+//! prune`, `ordo triggers` and `ordo revert` call (owner, 2026-11-05: the
+//! CLI goes through the door).
 //!
 //! | Op | Does | CLI |
 //! |---|---|---|
@@ -9,14 +9,21 @@
 //! | [`LOG_CONSUMERS`] | lists the cursors that hold the floor | `ordo triggers ls` |
 //! | [`RETIRE_LISTENER`] | retires one listener's cursor | `ordo triggers deregister` |
 //! | [`ROUTINE_RUN`] | says whether one routine run committed | `ordo triggers show` |
+//! | [`PLAN_REVERT`] | shows what undoing one group would write | `ordo revert --dry-run` |
+//! | [`REVERT_GROUP`] | undoes one group, as new history | `ordo revert` |
 //!
-//! All five answer in the deployment's own space alone and name the tenant
+//! All seven answer in the deployment's own space alone and name the tenant
 //! in `$tenant`. The rules about the log are `ordo_exec`'s (`prune`,
-//! `triggers`), which the workers call too.
+//! `triggers`, `undo`), which the workers call too.
 //!
 //! A prune destroys audit evidence for good, so it asks a reauth where
 //! deleting a tenant does (`platform_ops::families`). Retiring a
-//! listener asks where a deploy does.
+//! listener and a revert ask where a deploy does.
+//!
+//! **A revert** runs on the version and keys the tenant is served with
+//! (owner, 2026-12-29). The tenant's log and the security stream both name
+//! the caller. The tenant's write guards are still asked: about `$as`, a
+//! member of it, or about the caller when `$as` is absent.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,13 +32,17 @@ use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
 };
-use ordo_commandlog::{CheckpointVerifier, SpaceId};
+use ordo_commandlog::{
+    CheckpointVerifier, CommandGroup, CommandKind, CorrelationId, Image, SpaceId, Timestamp,
+    Value as Logged,
+};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::commandlog::EntryPlace;
 use ordo_exec::prune::{self, ConsumerKind, Floor, PruneRefusal, Pruned};
 use ordo_exec::route::PoolResolver;
 use ordo_exec::triggers::{self, RunStanding};
-use ordo_exec::Pool;
+use ordo_exec::undo::{self, RevertFailure};
+use ordo_exec::{Pool, PoolError};
 use serde_json::{json, Value};
 
 /// `std.deployment.pruneFloor($tenant)`.
@@ -44,12 +55,18 @@ pub const LOG_CONSUMERS: &str = "std.deployment.logConsumers";
 pub const RETIRE_LISTENER: &str = "std.deployment.retireListener";
 /// `std.deployment.routineRun($tenant, $run)`.
 pub const ROUTINE_RUN: &str = "std.deployment.routineRun";
+/// `std.deployment.planRevert($tenant, $group)`.
+pub const PLAN_REVERT: &str = "std.deployment.planRevert";
+/// `std.deployment.revertGroup($tenant, $group, $as?)`.
+pub const REVERT_GROUP: &str = "std.deployment.revertGroup";
 
 /// The op name on the record of a listener a person retired. Alerting keys
 /// off it, so it stays what it was when `ordo triggers` wrote it.
 pub const RETIRE_RECORD: &str = "ordo.triggers.deregister";
 /// The act on the record of a prune.
 pub const PRUNE_ACT: &str = "command-log-pruned";
+/// The act on the record of a revert.
+pub const REVERT_ACT: &str = "command-group-reverted";
 
 const FLOOR_FIELDS: [&str; 9] = [
     "tenant",
@@ -63,7 +80,7 @@ const FLOOR_FIELDS: [&str; 9] = [
     "evicted",
 ];
 
-/// The five ops. [`LogOp::spec`] and `execute` match on it with no
+/// The seven ops. [`LogOp::spec`] and `execute` match on it with no
 /// catch-all, and a test holds [`LogOp::ALL`] equal to the family's rows
 /// (`platform_ops::families`), so an op with no spec or no arm is caught.
 #[derive(Clone, Copy)]
@@ -73,15 +90,19 @@ enum LogOp {
     LogConsumers,
     RetireListener,
     RoutineRun,
+    PlanRevert,
+    RevertGroup,
 }
 
 impl LogOp {
-    const ALL: [LogOp; 5] = [
+    const ALL: [LogOp; 7] = [
         LogOp::PruneFloor,
         LogOp::PruneLog,
         LogOp::LogConsumers,
         LogOp::RetireListener,
         LogOp::RoutineRun,
+        LogOp::PlanRevert,
+        LogOp::RevertGroup,
     ];
 
     fn name(self) -> &'static str {
@@ -91,6 +112,8 @@ impl LogOp {
             LogOp::LogConsumers => LOG_CONSUMERS,
             LogOp::RetireListener => RETIRE_LISTENER,
             LogOp::RoutineRun => ROUTINE_RUN,
+            LogOp::PlanRevert => PLAN_REVERT,
+            LogOp::RevertGroup => REVERT_GROUP,
         }
     }
 
@@ -151,6 +174,18 @@ impl LogOp {
                 ]);
                 OpKind::Read
             }
+            LogOp::PlanRevert => {
+                params.push(param("group", text(512), true));
+                fields.extend(["tenant", "group", "revert", "changes"]);
+                OpKind::Read
+            }
+            LogOp::RevertGroup => {
+                params.push(param("group", text(512), true));
+                params.push(param("as", text(128), false));
+                fields.extend(["tenant", "group", "revert", "changes"]);
+                fields.extend(["entry", "hash", "by", "as", "unverified"]);
+                OpKind::Write
+            }
         };
         OpSpec {
             name: self.name().to_string(),
@@ -175,7 +210,7 @@ impl LogOp {
     }
 }
 
-/// The five ops' specs.
+/// The seven ops' specs.
 pub fn specs() -> Vec<OpSpec> {
     LogOp::ALL.into_iter().map(LogOp::spec).collect()
 }
@@ -204,7 +239,7 @@ impl Standing {
     }
 }
 
-/// What the five ops need.
+/// What the seven ops need.
 pub struct CommandLogOps {
     /// The deployment's own database: the tenants, and the queued runs.
     pub control: Pool,
@@ -213,6 +248,12 @@ pub struct CommandLogOps {
     /// The deployment's own space, the only one the ops answer in.
     pub home: String,
     pub served: Served,
+    /// The version, the keys and the database a tenant is served with, which
+    /// a revert writes under.
+    pub spaces: Arc<crate::spaces::Spaces>,
+    /// Checks a restored file against its recorded digest. `None` without a
+    /// blob store.
+    pub pipeline: Option<Arc<undo::BlobPipeline>>,
     /// The deployment's published checkpoint key, when its settings name one
     /// (`ORDO_CHECKPOINT_KEY_ID`, `ORDO_CHECKPOINT_PUBKEY`).
     pub verifier: Option<CheckpointVerifier>,
@@ -238,7 +279,7 @@ fn invalid(message: impl Into<String>) -> ExecError {
 }
 
 impl CommandLogOps {
-    /// Run one of the five for `caller`, the principal the door proved.
+    /// Run one of the seven for `caller`, the principal the door proved.
     pub async fn execute(
         &self,
         name: &str,
@@ -263,6 +304,8 @@ impl CommandLogOps {
             LogOp::LogConsumers => self.consumers(&pool, &tenant).await?,
             LogOp::RetireListener => vec![self.retire(&pool, &tenant, bound, caller).await?],
             LogOp::RoutineRun => vec![self.run(&pool, &tenant, bound).await?],
+            LogOp::PlanRevert => vec![self.plan_revert(&tenant, bound, caller).await?],
+            LogOp::RevertGroup => vec![self.revert(&tenant, bound, caller).await?],
         };
         Ok(ExecResult {
             position: None,
@@ -338,27 +381,16 @@ impl CommandLogOps {
         let policy = policy()?;
         let now = (self.now)();
         let done = prune::prune(pool, tenant, &key, &policy, now).await;
-        if let Some(stream) = self.stream.as_deref() {
-            let result = match &done {
-                Ok(Pruned::Removed { floor, entries, .. }) => {
-                    format!("entries={entries} below={} result=pruned", floor.position)
-                }
-                Ok(Pruned::NothingToPrune { .. }) => "result=unchanged".to_string(),
-                Err(PruneRefusal::Store(_)) => "result=failed".to_string(),
-                Err(_) => "result=refused".to_string(),
-            };
-            crate::enrolment::record(
-                stream,
-                &crate::enrolment::Act {
-                    act: PRUNE_ACT,
-                    detail: format!("space={tenant} key={} {result}", key.key_id()),
-                    by: Some(caller),
-                    tenant: (tenant.0 != self.home).then_some(tenant.0.as_str()),
-                    deployment: true,
-                    at: now,
-                },
-            );
-        }
+        let result = match &done {
+            Ok(Pruned::Removed { floor, entries, .. }) => {
+                format!("entries={entries} below={} result=pruned", floor.position)
+            }
+            Ok(Pruned::NothingToPrune { .. }) => "result=unchanged".to_string(),
+            Err(PruneRefusal::Store(_)) => "result=failed".to_string(),
+            Err(_) => "result=refused".to_string(),
+        };
+        let detail = format!("space={tenant} key={} {result}", key.key_id());
+        self.record(PRUNE_ACT, tenant, caller, detail, now);
         match done {
             Ok(Pruned::Removed {
                 floor,
@@ -382,6 +414,126 @@ impl CommandLogOps {
             Err(PruneRefusal::Store(e)) => Err(crate::op_store_unavailable(e)),
             Err(refusal) => Err(refused(refusal.to_string())),
         }
+    }
+
+    /// One act on `tenant`'s log, on the security stream under the caller's
+    /// name.
+    fn record(&self, act: &'static str, tenant: &SpaceId, caller: &str, detail: String, at: u64) {
+        let Some(stream) = self.stream.as_deref() else {
+            return;
+        };
+        crate::enrolment::record(
+            stream,
+            &crate::enrolment::Act {
+                act,
+                detail,
+                by: Some(caller),
+                tenant: (tenant.0 != self.home).then_some(tenant.0.as_str()),
+                deployment: true,
+                at,
+            },
+        );
+    }
+
+    /// What undoing `$group` would write. Nothing is written, and nobody's
+    /// write access is asked.
+    async fn plan_revert(
+        &self,
+        tenant: &SpaceId,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<Value, ExecError> {
+        let group = CorrelationId(given(bound, "group").to_string());
+        let at = self
+            .spaces
+            .resolve_waking(&tenant.0)
+            .await
+            .map_err(crate::executor::space_refusal)?;
+        let now = Timestamp((self.now)());
+        let plan = undo::plan_revert_served(&at.view.exec, &group, caller, now)
+            .await
+            .map_err(revert_refusal)?;
+        Ok(reverted_json(tenant, &group, &plan))
+    }
+
+    /// Undo `$group` as new history, and record it: done, refused or failed.
+    async fn revert(
+        &self,
+        tenant: &SpaceId,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<Value, ExecError> {
+        // A paused tenant's data stands still. Showing the plan still works.
+        crate::pause::held(&self.spaces, &tenant.0)?;
+        let group = CorrelationId(given(bound, "group").to_string());
+        let named = Some(given(bound, "as")).filter(|a| !a.is_empty());
+        let guards_as = named.unwrap_or(caller);
+        let at = self
+            .spaces
+            .resolve_waking(&tenant.0)
+            .await
+            .map_err(crate::executor::space_refusal)?;
+        let now = (self.now)();
+        let done = undo::revert_served(
+            &at.view.exec,
+            self.pipeline.as_deref(),
+            self.stream.as_deref(),
+            &group,
+            undo::Reverter {
+                by: caller,
+                guards_as,
+            },
+            Timestamp(now),
+        )
+        .await;
+        let result = match &done {
+            Ok(r) => format!("entry={} result=reverted", r.index),
+            Err(RevertFailure::Store(_)) => "result=failed".to_string(),
+            Err(_) => "result=refused".to_string(),
+        };
+        let detail = format!(
+            "space={tenant} group={} as={} {result}",
+            crate::direct_uses::clean(&group.0),
+            crate::direct_uses::clean(guards_as),
+        );
+        self.record(REVERT_ACT, tenant, caller, detail, now);
+        let r = match done {
+            Ok(r) => r,
+            Err(e) => {
+                // Another node moved the tenant to a newer version. The pin
+                // is read again, so the same call lands on that version.
+                if matches!(&e, RevertFailure::Store(PoolError::PinMoved { .. })) {
+                    self.spaces.reload_pin(&tenant.0).await;
+                }
+                let mut e = revert_refusal(e);
+                if named.is_none() && e.message.starts_with("access_guard") {
+                    e.message.push_str(
+                        ". The tenant's write rules were asked about you. Name a member whose \
+                         write access covers these rows with `$as` (`--as`); the record still \
+                         names you",
+                    );
+                }
+                return Err(e);
+            }
+        };
+        let mut row = reverted_json(tenant, &group, &r.group);
+        row["entry"] = json!(r.index);
+        row["hash"] = json!(r.hash.to_string());
+        row["by"] = json!(caller);
+        row["as"] = json!(guards_as);
+        row["unverified"] = r
+            .unverified
+            .iter()
+            .map(|u| {
+                json!({
+                    "entity": u.entity,
+                    "row": u.row_id,
+                    "field": u.field,
+                    "reason": u.reason.to_string(),
+                })
+            })
+            .collect();
+        Ok(row)
     }
 
     /// How a cursor of `kind` stands. `None` for one that is no listener's.
@@ -558,6 +710,75 @@ fn floor_json(f: &Floor, policy: &LogPolicy) -> Value {
             "idleSecs": e.idle_for,
         })).collect::<Vec<_>>(),
     })
+}
+
+fn revert_refusal(e: RevertFailure) -> ExecError {
+    use ordo_commandlog::RevertError::UnknownGroup;
+    match e {
+        RevertFailure::Store(e) => ordo_exec::pool_refusal(&e),
+        RevertFailure::Plan(UnknownGroup(_)) => {
+            ExecError::new(ErrorCode::NotFound, e.to_string()).with_words(ordo_fault::Words::Own)
+        }
+        other => refused(other.to_string()).with_words(ordo_fault::Words::Own),
+    }
+}
+
+/// A revert, planned or done: each row it writes, with the fields that move.
+fn reverted_json(tenant: &SpaceId, group: &CorrelationId, inverse: &CommandGroup) -> Value {
+    let changes: Vec<Value> = inverse
+        .commands
+        .iter()
+        .map(|c| {
+            json!({
+                "kind": match c.kind {
+                    CommandKind::Create => "create",
+                    CommandKind::Converge => "converge",
+                    CommandKind::Delete => "delete",
+                },
+                "entity": c.entity,
+                "row": c.row_id,
+                "fields": moved(c.before.as_ref(), c.after.as_ref()),
+            })
+        })
+        .collect();
+    json!({
+        "tenant": tenant.0,
+        "group": group.0,
+        "revert": inverse.correlation.0,
+        "changes": changes,
+    })
+}
+
+/// The fields two images of a row differ in, as text. A side that does not
+/// hold the field is `null`; a stored null is the text `null`.
+fn moved(before: Option<&Image>, after: Option<&Image>) -> Vec<Value> {
+    let empty = Image::new();
+    let (b, a) = (before.unwrap_or(&empty), after.unwrap_or(&empty));
+    let names: std::collections::BTreeSet<&String> = b.keys().chain(a.keys()).collect();
+    names
+        .into_iter()
+        .filter(|k| b.get(*k) != a.get(*k))
+        .map(|k| {
+            json!({
+                "field": k,
+                "before": b.get(k).map(shown),
+                "after": a.get(k).map(shown),
+            })
+        })
+        .collect()
+}
+
+/// A logged value as text. A sealed one is never opened to be shown.
+fn shown(v: &Logged) -> String {
+    match v {
+        Logged::Null => "null".into(),
+        Logged::Bool(b) => b.to_string(),
+        Logged::Int(i) => i.to_string(),
+        Logged::Text(s) => format!("{s:?}"),
+        Logged::Id(s) => s.clone(),
+        Logged::Decimal(d) => d.to_string(),
+        Logged::SealedRef(_) => "(sealed)".into(),
+    }
 }
 
 /// Where an entry is. One a newer Ordo wrote has an index alone.

@@ -170,7 +170,7 @@ pub(super) async fn fleet_cmd(flags: Flags) -> Outcome {
     let home = match flags
         .named_value("--space")
         .map(str::to_string)
-        .or_else(|| std::env::var(crate::wire::SPACE_ENV).ok())
+        .or_else(crate::wire::home_from_env)
         .filter(|v| !v.trim().is_empty())
     {
         Some(s) => s,

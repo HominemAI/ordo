@@ -13,10 +13,15 @@
 //!
 //! | Route | Commands | Without a flag |
 //! |---|---|---|
-//! | [`Route::Door`] | `versions`, `deploys`, `windows`, `fleet`, `quota`, `usage`, `triggers`, `prune`, `touches`, `plan` | refused; names `--host` |
+//! | [`Route::Door`] | `versions`, `deploys`, `windows`, `fleet`, `quota`, `usage`, `triggers`, `prune`, `revert`, `touches`, `plan` | refused; names `--host` |
 //! | [`Route::Either`] | `apply`, `rollback`, `peers key` | refused; names `--host` and `--direct` |
-//! | [`Route::Direct`] | `keys`, `verify`, `restore`, `identity recover`, `release-check` | refused; names `--direct` and `--host` |
-//! | [`Route::Open`] | the rest | unchanged; `revert` and `checkpoint` still take `--db` |
+//! | [`Route::Direct`] | `keys`, `verify`, `checkpoint`, `restore`, `identity recover`, `release-check` | refused; names `--direct` and `--host` |
+//! | [`Route::Open`] | the rest | unchanged |
+//!
+//! `checkpoint` is the one [`Route::Direct`] command in ordinary use with a
+//! server up (owner, 2026-12-29: "Yes for now"). Its signing key is kept
+//! apart from the server on purpose, and a door action would put the key
+//! there.
 //!
 //! `migrate` is in no row: it is removed, and refuses before this gate,
 //! naming `ordo evolve` (`crate::migrate::removed`).
@@ -50,7 +55,7 @@ pub fn policy(cmd: &str, sub: Option<&str>, flags: &Flags) -> Route {
         }
         "versions" | "windows" | "environments" | "promote" | "evolve" | "fleet" | "quota"
         | "touches" | "clones" | "rehearsals" | "tenant-builds" | "deploys" | "usage"
-        | "triggers" | "prune" => Route::Door,
+        | "triggers" | "prune" | "revert" => Route::Door,
         // `plan <dir>` alone only compiles. With `--against` or `--host` it
         // is the deployment's plan, which is the door's.
         "plan" => Route::Door,
@@ -63,6 +68,8 @@ pub fn policy(cmd: &str, sub: Option<&str>, flags: &Flags) -> Route {
         // is up yet (ruled 2026-11-23, Q8).
         "release-check" => Route::Direct,
         "restore" => Route::Direct,
+        // It signs with a key the server does not hold (module doc).
+        "checkpoint" => Route::Direct,
         // `verify --proof <file>` reads a file and no database.
         "verify" if flags.named_value("--proof").is_some() => Route::Open,
         "verify" => Route::Direct,
@@ -154,7 +161,7 @@ pub fn gate(cmd: &str, flags: &mut Flags) -> Result<Via, Outcome> {
         }
         Route::Either => {
             if direct {
-                record(&what, flags.named_value("--db"))?;
+                record(&what, recorded_in(flags))?;
                 return Ok(Via::Direct);
             }
             if host {
@@ -169,7 +176,7 @@ pub fn gate(cmd: &str, flags: &mut Flags) -> Result<Via, Outcome> {
         }
         Route::Direct => {
             if direct {
-                record(&what, flags.named_value("--db"))?;
+                record(&what, recorded_in(flags))?;
                 return Ok(Via::Direct);
             }
             Err(Outcome::usage(format!(
@@ -182,9 +189,18 @@ pub fn gate(cmd: &str, flags: &mut Flags) -> Result<Via, Outcome> {
     }
 }
 
-/// Write the use to `$direct_uses` in the database the command acts on:
-/// the one `--db` names, else the one `ORDO_PG_*` names. The refusal says
-/// which one it tried.
+/// The database a use is recorded in: the control database when the command
+/// names it (`--control-db`), because the next boot reads the uses there and
+/// not in a tenant's own database.
+fn recorded_in(flags: &Flags) -> Option<&str> {
+    flags
+        .named_value("--control-db")
+        .or_else(|| flags.named_value("--db"))
+}
+
+/// Write the use to `$direct_uses` in `db`, the database [`recorded_in`]
+/// names, else the one `ORDO_PG_*` names. The refusal says which one it
+/// tried.
 ///
 /// Sync, with a runtime of its own, because `keys` and `identity` run on
 /// stores that build theirs. A use that cannot be recorded is refused:
@@ -219,9 +235,9 @@ fn record(what: &str, db: Option<&str>) -> Result<(), Outcome> {
         let pool = ordo_exec::Pool::connect(cfg).await.map_err(|e| {
             Outcome::failed(format!(
                 "REFUSED  `{FLAG}` could not be recorded: the {tried} did not answer ({e}). \
-                 The record is written where the command acts: `--db <name>` picks the \
-                 database, and ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER and ORDO_PG_DB pick \
-                 the rest. Nothing was run\n"
+                 The record is written in the database `--control-db <name>` picks, else the \
+                 one `--db <name>` does, and ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER and \
+                 ORDO_PG_DB pick the rest. Nothing was run\n"
             ))
         })?;
         ordo_host::direct_uses::record(&pool, what, &by, &machine, at)

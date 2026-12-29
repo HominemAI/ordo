@@ -885,7 +885,9 @@ boot, or on a development host nobody signs in to. Without `--direct` and withou
 `--host` they refuse and name both flags. Each `--direct` use is written to
 `$direct_uses` before it runs. The next boot writes it to the security log as
 a `deploy` event with the act `direct-cli`, naming the command, the unix user
-and the machine. The row is deleted once that event is stored, so a node that
+and the machine. The record goes to the control database: give
+`--control-db <name>` when `--db` names a tenant's own database, because the
+boot reads only the control database. The row is deleted once that event is stored, so a node that
 stops first carries it again at its next boot.
 
 Without the identity service, the door answers 403 to a first apply, whoever
@@ -1559,18 +1561,32 @@ level. A machine key is never asked. A reauth lasts 5 minutes
 (`ordo login --touch`).
 
 **What stays on the database, and why.** `ordo keys`, `ordo verify` (except
-`--proof`), `ordo restore` and `ordo identity recover` open the database
-and need `--direct`. `ordo migrate` is removed: `ordo evolve` moves the
+`--proof`), `ordo checkpoint`, `ordo restore` and `ordo identity recover` open
+the database and need `--direct`. `ordo migrate` is removed: `ordo evolve` moves the
 schema through the door. `ordo apply`
 and `ordo rollback` take `--host`, or `--direct` as the break-glass path
-when no host can boot. `ordo checkpoint` and `ordo revert` still take
-`--db`. The ones that open the database have to work when the door does not: verification in particular
+when no host can boot. `ordo revert` goes through the door. The ones that open the database have to work when the door does not: verification in particular
 is very often run *because* the engine is refusing requests, and a
 verification that can only be performed by the thing under suspicion is not a
 verification. `ordo keys init` is sharper still: it exists because a
 deployment will not mint custody for a space it was merely told about, and
 the running server is the thing that cannot boot without the custody it
 creates.
+
+**Why `ordo checkpoint` is not on the door.** It works while the server is up,
+so it has a reason of its own:
+
+- The signing key is kept apart from the server on purpose. A checkpoint is
+  worth something because whoever controls the server cannot sign a changed log.
+- Moving the command to the door would put that key on the server.
+- It is the 1 command left that opens the database in normal use. The others
+  are for a server that is down, not yet up, or not trusted.
+- Each use names `--direct`. It is recorded before it runs and reaches the
+  security log at the next boot.
+- The owner ruled this "for now" on 2026-12-29, so it may be revisited.
+
+Setting `ORDO_CHECKPOINT_KEY` on the server is a separate choice: the server
+then signs on its own, and holds the key.
 
 ## 7b · Upgrading, and what survives it
 
@@ -1689,7 +1705,7 @@ None is listed today.
 
 ## 8 · The command log's own operations
 
-`ordo checkpoint --space <spc>` signs an anchor at the head. Checkpoints are
+`ordo checkpoint --direct --space <spc>` signs an anchor at the head. Checkpoints are
 what verification resumes from, and they are the **only legal cut point for a
 prune**.
 
@@ -1706,6 +1722,14 @@ would destroy the evidence it was tampered with.
 - The key is the deployment's, from `ORDO_CHECKPOINT_KEY_ID` and `ORDO_CHECKPOINT_PUBKEY` on it. `--key-id` and `--public-key` name another.
 - It asks for a reauth at `standard` and `high`. `ORDO_STEP_UP_EXEMPT_OPS=std.deployment.pruneLog` takes that off. `--dry-run` never asks.
 - Each prune, done or refused, is recorded on the deployment's security stream and the tenant's as `command-log-pruned`.
+
+`ordo revert --space <tenant> --group <id>` undoes one command group as new
+history. `--dry-run` shows what it would write.
+
+- It goes through the door (`--host`), as the deployment owner. It takes no program: the server uses the version and keys it serves the tenant with, so sealed values come back too.
+- The tenant's log and the security streams name the deployment owner who ran it, as `command-group-reverted`. A refused one is recorded on the security streams.
+- The tenant's write guards still apply. `--as <member>` names the member whose write access is asked. Without it, yours is, and a deployment owner who is no member of the tenant is usually refused.
+- A paused tenant refuses it (`space_paused`), and so does a tenant whose data is being changed for another version (`unrevertable_mid_change`). `--dry-run` works on a paused tenant.
 
 Two consequences to plan for:
 

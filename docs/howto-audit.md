@@ -94,9 +94,11 @@ The platform cannot rewrite history. It can only append. To undo a group, it app
 
 The inverse is a new group with:
 - **Correlation ID** = `rev-` + original correlation ID
-- **Actor** = the principal calling revert (not the original actor)
+- **Actor** = the person calling revert (not the original actor, and not the member `--as` names)
 - **Commands** = inverted sequence, with each command ID prefixed `rev-`
 - **Timestamp** = now (not the original timestamp)
+
+`ordo revert --space <tenant> --group <id>` runs it through the door, for the deployment owner only. Add `--dry-run` to see the rows and fields first. `--as <member>` names the member of the tenant whose write access is asked. Each run, done or refused, is on the security streams as `command-group-reverted`.
 
 This new group is appended to the chain like any other. A client verifying the chain sees both the original group and the revert; the history shows what was done and what was undone.
 
@@ -292,13 +294,13 @@ To sign one by hand (before a backup, before handing a stream to an auditor,
 or where the security key is kept outside the server's environment):
 
 ```
-ordo checkpoint --security --space <spc>
-ordo checkpoint --security --deployment
+ordo checkpoint --direct --security --space <spc>
+ordo checkpoint --direct --security --deployment
 ```
 
 It prints the position, the head, and the verifying key to publish.
 `--security` *selects* the artifact rather than adding one: `ordo checkpoint
---space <spc>` on its own still signs the command log and nothing else, because
+--direct --space <spc>` on its own still signs the command log and nothing else, because
 signing is an act under a specific key and the two keys are deliberately held
 for different reasons. A refusal exits **3**, the verification-failed code, not
 1: you asked to sign and were handed a verification finding.

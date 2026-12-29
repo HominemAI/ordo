@@ -70,12 +70,10 @@
 //!    group joins the chain *inside* it. A refused revert leaves neither an
 //!    effect nor a link.
 //!
-//! What it does **not** check is authentication. `principal` is asserted by
-//! whoever runs the tool, not proven: there is no token, no session, no
-//! `ordo-identity` verification, no suspension check, no capability
-//! allowlist, and no op-level access check (there is no op). See
-//! [`revert`]'s own documentation, which states this where a caller will
-//! read it.
+//! What it does **not** check is who is asking: `principal` is what the
+//! caller says it is. The door does that for `ordo revert`
+//! (`std.deployment.revertGroup`, the deployment owner alone) before it
+//! calls [`revert_served`].
 //!
 //! # What a revert refuses, and what it no longer refuses
 //!
@@ -102,10 +100,9 @@
 //!     §7 gates destruction on the undo horizon precisely so this stays
 //!     rare, and beyond the horizon it is the correct answer.
 //!
-//!   A deployment with **no key custody wired into this tool** is a third
-//!   case, and it is refused for the honest reason rather than the old
-//!   one: nothing here can open a payload without a `KeyProvider`, so the
-//!   answer is "this tool has no keys", not "the platform cannot do it".
+//!   A caller with **no key custody** is a third case: nothing here can
+//!   open a payload without a `KeyProvider`, so the answer is "this caller
+//!   has no keys", not "the platform cannot do it". The door has them.
 //! - **Blob objects are verified before they are restored (C6).** An
 //!   image that names an external blob handle also names the digest the
 //!   object had when it was uploaded (`"{field}$digest"`, C5), and a
@@ -162,24 +159,11 @@ use crate::{sql_lit, CommandLogTx, OpClass, Pool, PoolError, SecurityLogTx, TxCo
 
 /// The key custody a revert runs under.
 ///
-/// `Option` rather than a required argument, and the option is not
-/// laziness. Opening a sealed payload is a key use, and this is an
-/// **operator tool**: `ordo revert` holds database credentials and no
-/// `KeyProvider`. A signature that pretended otherwise would either force
-/// the CLI to fabricate custody or force every caller that legitimately has
-/// none to pass a stub. So the absence is a value, and it produces a
-/// refusal that says what is actually missing.
-///
-/// **The reason it holds none has changed** (R2c). It used to be that no
-/// `WrappedKeyStore` over Postgres existed for a `LocalKeyProvider` to boot
-/// against; [`crate::keystore::PgKeyStore`] is now that store. What is left
-/// is the operator tool's own custody *selection* — which master key
-/// source, and the refusal postures around it — and that arrives with
-/// `plan-runtime.md` R2b's `ORDO_KEY_PROVIDER` and `ordo keys`. The
-/// signature does not change when it does; a `Some` starts being passed.
-///
-/// A server-side caller (the executor, which already holds
-/// `Executor::keys`) passes `Some` and gets the full behaviour.
+/// `Option` rather than a required argument: opening a sealed payload is a
+/// key use, and a caller may hold database credentials and no
+/// `KeyProvider`. The absence is a value, and it produces a refusal that
+/// says what is missing. [`revert_served`], which the door calls, always
+/// passes the `Executor`'s own keys.
 pub struct Custody<'a> {
     keys: &'a dyn KeyProvider,
     lease: KeyLease,
@@ -2259,25 +2243,15 @@ async fn resolve_digest_fields(
 ///
 /// # What this does not check, stated rather than implied
 ///
-/// **`principal` is asserted, not authenticated.** This is an operator tool
-/// running with the deployment's database credentials. There is no bearer
-/// token to verify, no session, no step-up, no suspension check, no
-/// capability allowlist, and no op-level access check — a revert is not an
-/// op, so `AccessEngine::check(claims, space, op, now)` has nothing to be
-/// called with. Anybody holding the credentials this needs could do all of
-/// this and more with `psql`, so the guard evaluation is not a containment
-/// boundary against them; what it buys is that a revert run **by mistake**
-/// cannot quietly escalate, that the platform's own answer is what decides,
-/// and that the audit record names a principal whose authority actually
-/// covered the rows.
-///
-/// The honest summary for an operator: this checks **authorization** and
-/// not **authentication**.
+/// **`principal` is asserted, not authenticated.** A caller with a pool and
+/// no door in front of it says who it acts for, and nothing here proves it.
+/// `ordo revert` reaches [`revert_served`] through the door, which verifies
+/// the token and asks for the deployment owner first.
 ///
 /// # Re-running is safe
 ///
 /// There is no retry loop: a `40001` surfaces as a storage error and the
-/// operator runs the command again. That is sound rather than lazy — if the
+/// caller runs it again. That is sound rather than lazy — if the
 /// first attempt rolled back, nothing landed and the second attempt does
 /// the work; if it committed, the second attempt is refused as
 /// [`RevertFailure::AlreadyReverted`] by the chain's own uniqueness. The
@@ -2309,6 +2283,90 @@ pub async fn revert(
     .await
 }
 
+/// Who runs a revert, and whose write access is asked.
+///
+/// The history names `by`. The write guards are asked about `guards_as`, a
+/// member of the space. They are one person unless the deployment owner,
+/// who is seldom a member, reverts for one ([`revert_served`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Reverter<'a> {
+    pub by: &'a str,
+    pub guards_as: &'a str,
+}
+
+/// [`plan_revert`] on the version and keys a running deployment serves the
+/// space with.
+pub async fn plan_revert_served(
+    exec: &crate::Executor,
+    correlation: &CorrelationId,
+    by: &str,
+    now: Timestamp,
+) -> Result<CommandGroup, RevertFailure> {
+    plan_revert(
+        &exec.pool,
+        &exec.schema,
+        Some(&*exec.keys),
+        &exec.chain_space(),
+        correlation,
+        by,
+        now,
+    )
+    .await
+}
+
+/// [`revert`] on a running deployment, beside its other writes: the schema,
+/// the keys and the database are the ones it serves the space with.
+///
+/// It takes the fences an ordinary write takes, in the same transaction:
+/// the share lock on `$renames`, and the pin fence. An ordinary write also
+/// keeps the other version's columns current while the space's data is
+/// being changed. A revert does not, so it is refused until that change is
+/// finished (`unrevertable_mid_change`).
+pub async fn revert_served(
+    exec: &crate::Executor,
+    blobs: Option<&BlobPipeline>,
+    events: Option<&ordo_secevent::Recorder>,
+    correlation: &CorrelationId,
+    who: Reverter<'_>,
+    now: Timestamp,
+) -> Result<Reverted, RevertFailure> {
+    revert_in(
+        &exec.pool,
+        &exec.schema,
+        Some(&*exec.keys),
+        blobs,
+        events,
+        &exec.chain_space(),
+        correlation,
+        who,
+        now,
+        &RevertPolicy::DEFAULT,
+        Some(exec),
+    )
+    .await
+}
+
+/// The fences of [`revert_served`], as its transaction's first statements.
+async fn fence(tx: &TxConn, exec: &crate::Executor) -> Result<(), RevertFailure> {
+    use crate::{overlay, PoolOverlay};
+    let store = RevertFailure::Store;
+    // First: its lock is taken before the transaction's snapshot.
+    let changing = !overlay::renames_in(tx).await.map_err(store)?.is_empty()
+        || !overlay::seals_in(tx).await.map_err(store)?.is_empty()
+        || !overlay::fills_in(tx).await.map_err(store)?.is_empty()
+        || !overlay::held_in(tx).await.map_err(store)?.is_empty()
+        || exec.pool.overlay().is_some();
+    if changing {
+        return Err(RevertFailure::Refused(
+            "unrevertable_mid_change: this space's data is being changed for another version \
+             of the app, and a revert would write one version's columns and leave the other's \
+             behind. Finish that change (`ordo evolve`), then run the revert again"
+                .into(),
+        ));
+    }
+    exec.check_pin_fence(tx).await.map_err(store)
+}
+
 /// [`revert`] under the app developer's [`RevertPolicy`], which decides
 /// whether a money amount converted past a rescale may be rounded (25ad).
 #[allow(clippy::too_many_arguments)]
@@ -2324,6 +2382,42 @@ pub async fn revert_with(
     now: Timestamp,
     policy: &RevertPolicy,
 ) -> Result<Reverted, RevertFailure> {
+    let who = Reverter {
+        by: principal,
+        guards_as: principal,
+    };
+    revert_in(
+        pool,
+        schema,
+        keys,
+        blobs,
+        events,
+        space,
+        correlation,
+        who,
+        now,
+        policy,
+        None,
+    )
+    .await
+}
+
+/// The one body of [`revert_with`] and [`revert_served`]. `served` is the
+/// executor whose fences the transaction takes, on a running deployment.
+#[allow(clippy::too_many_arguments)]
+async fn revert_in(
+    pool: &Pool,
+    schema: &Schema,
+    keys: Option<&dyn KeyProvider>,
+    blobs: Option<&BlobPipeline>,
+    events: Option<&ordo_secevent::Recorder>,
+    space: &SpaceId,
+    correlation: &CorrelationId,
+    who: Reverter<'_>,
+    now: Timestamp,
+    policy: &RevertPolicy,
+    served: Option<&crate::Executor>,
+) -> Result<Reverted, RevertFailure> {
     // The plan is computed outside the transaction on purpose: the log is
     // append-only, so a committed group's bytes never change, and reading
     // them early keeps the refusals that need no lock (unknown group,
@@ -2331,7 +2425,7 @@ pub async fn revert_with(
     // section. The places history is read again inside it, in `apply`, so
     // the conversion and the revision check see the `$places` the write
     // does.
-    let (plan, idx) = plan_inner(pool, schema, keys, space, correlation, principal, now).await?;
+    let (plan, idx) = plan_inner(pool, schema, keys, space, correlation, who.by, now).await?;
     let custody = match keys {
         Some(keys) => Some(Custody::release(
             keys,
@@ -2346,6 +2440,12 @@ pub async fn revert_with(
         .begin_for(OpClass::MultiStatementGroup)
         .await
         .map_err(RevertFailure::Store)?;
+    if let Some(exec) = served {
+        if let Err(e) = fence(&tx, exec).await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    }
     match apply(
         &tx,
         schema,
@@ -2353,7 +2453,7 @@ pub async fn revert_with(
         blobs,
         space,
         &plan,
-        principal,
+        who.guards_as,
         now,
         (idx, policy),
     )
@@ -2368,7 +2468,11 @@ pub async fn revert_with(
                 }
                 Err(e) => {
                     let _ = tx.rollback().await;
-                    return Err(RevertFailure::Store(PoolError::db(e.to_string())));
+                    // A lost race keeps its class, so a caller may retry.
+                    return Err(RevertFailure::Store(match crate::append_failed(e) {
+                        crate::ExecFail::Pool(p) => p,
+                        other => PoolError::db(other.to_string()),
+                    }));
                 }
             };
             // Invalidation rides the same transaction as the effect, which
@@ -2397,7 +2501,7 @@ pub async fn revert_with(
             // restored nothing. An alert naming an act that did not
             // happen is worse than none, because it is the kind an
             // operator learns to dismiss.
-            record_absent_objects(events, space, principal, &recorded, &unverified, now);
+            record_absent_objects(events, space, who.by, &recorded, &unverified, now);
             Ok(Reverted {
                 original: correlation.clone(),
                 group: recorded,

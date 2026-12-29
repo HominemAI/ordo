@@ -168,6 +168,8 @@ const READS: &[&str] = &[
     "std.deployment.pruneFloor",
     "std.deployment.logConsumers",
     "std.deployment.routineRun",
+    // What undoing one group of a tenant would write; the same.
+    "std.deployment.planRevert",
     "std.deployment.versions",
     // Two stored versions compared; deployment owner only, home space.
     "std.deployment.diff",
@@ -551,6 +553,7 @@ fn each_level_asks_where_the_table_says() {
         ("std.deployment.revokeKey", false, true, true),
         ("std.deployment.pruneLog", false, true, true),
         ("std.deployment.retireListener", false, false, true),
+        ("std.deployment.revertGroup", false, false, true),
         ("std.space.export", false, true, true),
         ("std.space.import", false, true, true),
         ("std.space.admit", false, false, true),

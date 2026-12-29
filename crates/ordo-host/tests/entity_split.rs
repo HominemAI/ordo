@@ -532,6 +532,81 @@ async fn a_split_keeps_both_shapes_current_and_reverts_in_the_soak() {
     );
 }
 
+/// **The part's row is in a run's hands.** During a split a write of the whole
+/// also writes its part. A slow run has changed that part: the write does not
+/// wait for it in the way of the tenant's other requests. It is made again out
+/// of their way, lands when the run ends, and is in the log once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_whose_part_a_run_holds_waits_out_of_the_way() {
+    let (pg, pool) = deployment("ordo_split_held_part", &whole(), &parts()).await;
+    pg.exec(
+        "INSERT INTO person (\"$space\", id, rev, name, street, city) \
+         VALUES ('beta', 'b0', 1, 'Barbara', '2 Road', 'Town')",
+    )
+    .expect("a row");
+    let plan = render(&pool, "1.1.0", &options("address.person"))
+        .await
+        .expect("stores")
+        .plan;
+    let shared = ordo_exec::route::SinglePool::new(pool.clone());
+    let cx = MoveContext {
+        control: &pool,
+        pools: &shared,
+        spaces: None,
+    };
+    let moved = dual_writes::run(&cx, "acme", &plan, &step_context(), 7 * 86_400, OWNER)
+        .await
+        .expect("acme moves");
+    assert_eq!(moved.phase, MovePhase::Soaking, "{moved:?}");
+
+    let run = pool.begin().await.expect("a run");
+    let held = run
+        .rows("SELECT id FROM address WHERE person = 'b0' FOR UPDATE")
+        .await
+        .expect("the part's row");
+    assert_eq!(held.len(), 1);
+    let beta = node(&pg.db, &whole(), "beta").await;
+    let write = tokio::spawn(async move {
+        let call = r#"moveHouse($id: "b0", $rev: 1, $street: "9 Hill")"#;
+        beta.exec
+            .write_chained(beta.fixture, beta.log, call.into(), "p_ada".into(), None)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    // Those that wait for a row, and whether they are in the way meanwhile.
+    let waits = format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks r WHERE r.pid = w.pid AND r.granted \
+           AND r.locktype = 'advisory' AND r.classid::bigint = {}) \
+         FROM pg_locks w WHERE NOT w.granted AND w.locktype IN ('transactionid', 'tuple') \
+           AND w.pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())",
+        ordo_exec::turn::REQUESTS_LOCK_NS
+    );
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while one(&pg, &waits) != "f" {
+        assert!(!write.is_finished(), "it did not wait for the part");
+        assert!(
+            std::time::Instant::now() < limit,
+            "it waits in the way of the others"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    run.rollback().await.expect("the run ends");
+    write.await.expect("no panic").expect("it lands");
+    assert_eq!(
+        one(&pg, "SELECT street FROM address WHERE person = 'b0'"),
+        "9 Hill"
+    );
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(*) FROM \"$commandlog\" WHERE \"space\" = 'beta' \
+             AND \"actor\" <> 'system:backfill'"
+        ),
+        "1"
+    );
+}
+
 async fn acme_reads(pg: &Pg) -> String {
     pg.query(
         "SELECT name || '|' || coalesce(street, 'none') || '|' || city FROM person \

@@ -3066,6 +3066,81 @@ async fn a_page_that_waits_for_a_run_s_row_is_in_nobody_s_way() {
     pages_beside_a_slow_run("ordo_rt_pages_run_s_row", Some(other), Some(other)).await;
 }
 
+/// A request whose body takes 2.5 s, where one may be in the way of others for
+/// 1 s: on its first try, when it has the gate for itself, and when it is
+/// ahead of the other requests beside a run. Each time it is made again out of
+/// their way, takes as long as it does, and is in the log once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_request_gets_out_of_the_way_and_is_written_once() {
+    use ordo_write::write::WriteDb as _;
+    const NAME: &str = "a_slow_request_gets_out_of_the_way_and_is_written_once";
+    if !with_set(NAME, &[("ORDO_WRITE_ALONE_MAX_SECS", "1")]) {
+        return;
+    }
+    const DB: &str = "ordo_rt_slow_request";
+    let pool = deploy(DB, COUNTS).await;
+    let mut cfg = config(DB);
+    cfg.pg.size = 8;
+    let rt = runtime::assemble(cfg).await.expect("assembles");
+    let bound = rt.spaces.resolve(SPACE).await.expect("resolves");
+    // What this try has in hand that another request may want.
+    let has = |ns: i32, mode: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted \
+             AND pid = pg_backend_pid() AND classid::bigint = {ns} AND mode = '{mode}')"
+        )
+    };
+    use ordo_exec::turn::{GATE_LOCK_NS, REQUESTS_LOCK_NS};
+    let how = format!(
+        "SELECT CASE WHEN {} THEN 'gate' WHEN {} THEN 'ahead' WHEN {} THEN 'shares' \
+         ELSE 'gives way' END",
+        has(GATE_LOCK_NS, "ExclusiveLock"),
+        has(REQUESTS_LOCK_NS, "ExclusiveLock"),
+        has(REQUESTS_LOCK_NS, "ShareLock"),
+    );
+    for (n, loses, beside_a_run, tries) in [
+        (1, 0, false, &["shares", "gives way"][..]),
+        (2, 2, false, &["shares", "shares", "gate", "gives way"]),
+        (3, 2, true, &["shares", "shares", "ahead", "gives way"]),
+    ] {
+        let run = rt.pool.begin().await.unwrap();
+        if beside_a_run {
+            run.rows(&shares_the_gate()).await.unwrap();
+        }
+        let made = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (f, how, seen) = (bound.view.fixture.clone(), how.clone(), made.clone());
+        let log = ordo_conformance::WriteLog::serving(format!("slow{n}_"), Arc::new(|| 1));
+        let log = Arc::new(std::sync::Mutex::new(log));
+        let exec = &bound.view.exec;
+        let wrote = exec.import_batch(log, None, format!("slow-{n}"), move |db, log| {
+            let now = db.rows(&how)?[0][0].clone().unwrap_or_default();
+            let tried = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(now);
+                seen.len()
+            };
+            if tried <= loses {
+                db.rows("DO $$ BEGIN RAISE EXCEPTION 'lost' USING ERRCODE = '40001'; END $$")?;
+            }
+            let wrote = f.run_write_on(
+                db,
+                log,
+                &format!("addCounter($n: {n}, $d: 1)"),
+                Some("mem_1"),
+            )?;
+            db.rows("SELECT pg_sleep(2.5)")?;
+            Ok(wrote)
+        });
+        wrote.await.unwrap_or_else(|e| panic!("{n}: {e}"));
+        run.rollback().await.unwrap();
+        assert_eq!(*made.lock().unwrap(), tries, "{n}");
+        let logged = format!("\"$commandlog\" WHERE \"correlation\" = 'slow-{n}'");
+        assert_eq!(count_of(&pool, &logged).await, 1, "{n}");
+        let rows = format!("\"counters\" WHERE \"n\" = {n}");
+        assert_eq!(count_of(&pool, &rows).await, 1, "{n}");
+    }
+}
+
 /// What a run's write has in hand from its first statement.
 fn shares_the_gate() -> String {
     format!(

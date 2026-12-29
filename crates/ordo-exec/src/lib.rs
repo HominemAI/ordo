@@ -1196,6 +1196,7 @@ impl Executor {
         let turn::Opened {
             tx,
             read,
+            in_the_way,
             alone: gate,
         } = turn::open(&self.pool, alone, append_to.as_ref())
             .await
@@ -1373,12 +1374,12 @@ impl Executor {
             alone: gate.is_some(),
         };
         // A body may take any time: a run's, a guard's reads of a peer, an
-        // import's batch. The limit is on holding up the tenant's writes and
-        // not on the body: a try beside the others may take longer.
+        // import's batch. The limit is on being in the way of the tenant's
+        // writes and not on the body: a try that gives way may take longer.
         let most = self.pool.limits().write_alone_max;
-        let ended = match &gate {
-            Some(_) => body.within(most).await,
-            None => body.ended().await,
+        let ended = match in_the_way {
+            true => body.within(most).await,
+            false => body.ended().await,
         };
         let Some(ended) = ended else {
             if alone != Alone::InTenant {

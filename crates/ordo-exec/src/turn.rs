@@ -284,7 +284,10 @@ pub(crate) async fn open_within(
                 Ahead::Shut => {}
             }
         } else if let Look::Through(tx, read) = look(pool, &share, "false", rows).await? {
-            return Ok(Opened::beside(*tx, read));
+            return Ok(Opened {
+                in_the_way: rows.is_some(),
+                ..Opened::beside(*tx, read)
+            });
         }
         if Instant::now() >= give_up {
             return Err(PoolError::LockTimeout(
@@ -343,6 +346,7 @@ async fn ahead_within(
                 return Ok(Ahead::Got(Box::new(Opened {
                     tx: *tx,
                     read,
+                    in_the_way: true,
                     alone: Some(Held { _place: place }),
                 })));
             }
@@ -364,19 +368,19 @@ fn lock_timeout(wait: Duration) -> String {
 }
 
 /// Whether a request was in the way of its tenant's others for too long: it
-/// waited for a row ([`Alone::No`]), or its body was slow while it held them
-/// up. The same try is then made again as [`Alone::GivesWay`]. A wait at the
-/// gate itself, which the caller is told of, has no cause under it.
+/// waited for a row, or its body was slow ([`Opened::in_the_way`]). The same
+/// try is then made again as [`Alone::GivesWay`]. A wait at the gate itself,
+/// which the caller is told of, has no cause under it.
 pub(crate) fn made_again(e: &PoolError) -> bool {
     matches!(e, PoolError::LockTimeout(d) if d.cause().is_some())
 }
 
-/// The answer of a request that held up the others for all of `most`. See
+/// The answer of a request that was in their way for all of `most`. See
 /// [`made_again`].
 pub(crate) fn held_too_long(most: Duration) -> PoolError {
     PoolError::LockTimeout(crate::DbDetail::caused_by(
         format!(
-            "it held up its tenant's other requests for {} s",
+            "it was in the way of its tenant's other requests for {} s",
             most.as_secs()
         ),
         HeldTooLong,
@@ -436,6 +440,7 @@ async fn alone_within(
                 return Ok(Some(Opened {
                     tx: *tx,
                     read,
+                    in_the_way: true,
                     alone: Some(Held { _place: place }),
                 }))
             }
@@ -457,6 +462,10 @@ pub(crate) struct Opened {
     pub(crate) tx: TxConn,
     /// What its first statement said, for the caller to handle on `tx`.
     pub(crate) read: Result<(), PoolError>,
+    /// Whether others of the tenant cannot do what they want until it ends:
+    /// they wait for it, or it shares what one of them wants for itself
+    /// ([`Alone::No`]). Its body then has a limit.
+    pub(crate) in_the_way: bool,
     /// Set when it holds up others of the tenant. To be kept until `tx` has
     /// ended.
     pub(crate) alone: Option<Held>,
@@ -467,6 +476,7 @@ impl Opened {
         Opened {
             tx,
             read,
+            in_the_way: false,
             alone: None,
         }
     }

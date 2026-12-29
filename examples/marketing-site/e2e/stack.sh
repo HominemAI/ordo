@@ -31,7 +31,6 @@ db="marketing_e2e_$$_$RANDOM"
 identity_db="${db}_owners"
 source "$repo/examples/e2e-common/stack-lib.sh"
 start_pg
-"$psql_bin" -h "$pg_host" -p "$pg_port" -U "$pg_user" -d postgres -qc "alter database \"$db\" set log_statement='all'"
 # The identity service, where the deployment owner signs in. No browser is
 # there to accept an invite, so the owner here is a machine key.
 owner_key="$state/deployment-owner.json"

@@ -1,6 +1,6 @@
 op myUnits unbounded =
-  leaseParties(person == $caller)[lease.unit.name, lease.unit.property.name]
-  sort name
+  leaseParties(person == $caller)[unitName: lease.unit.name, propertyName: lease.unit.property.name]
+  sort unitName
 # `$caller` scoping is authorization, not a cardinality bound: the compiler
 # cannot prove how many units any given caller holds, so the acknowledgment
 # stands even though the result is small in practice.

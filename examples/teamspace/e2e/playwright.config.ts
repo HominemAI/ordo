@@ -1,4 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 const page = `http://localhost:${process.env['E2E_PAGE_PORT'] ?? '5390'}`;
 export default defineConfig({
   testDir: 'tests', workers: 1, retries: 0, forbidOnly: !!process.env['CI'],

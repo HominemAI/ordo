@@ -179,6 +179,9 @@ test('sign up by link, manage passkeys and codes, sign out and in, recover on a 
 
   await test.step('a return address on another site is not followed', async () => {
     await page.getByRole('button', { name: 'Sign out' }).click();
+    // Signing out ends by opening the sign-in page. A goto before it lands
+    // is cancelled by that navigation (CI run 52279499296).
+    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
     await page.goto('/sign-in?return=https%3A%2F%2Fevil.example%2F');
     await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
     await expect(page).toHaveURL(/\/account$/);

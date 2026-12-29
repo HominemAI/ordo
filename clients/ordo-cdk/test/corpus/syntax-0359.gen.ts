@@ -9,11 +9,11 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { and, asc, dateLit, f, lit, op, src, synth } from '../../src/index.js';
+import { and, as_, asc, dateLit, f, lit, op, src, synth } from '../../src/index.js';
 
 const expiringSoon = op('expiringSoon', {}, (b) =>
   b
-    .source(src('leases').args(and(f.status.eq(lit('active')), f.end.isNotNull(), f.end.le(dateLit('2026-12-31')))).pick('start', 'end', 'rent', 'unit.name', 'unit.property.name'))
+    .source(src('leases').args(and(f.status.eq(lit('active')), f.end.isNotNull(), f.end.le(dateLit('2026-12-31')))).pick('start', 'end', 'rent', as_('unitName', f.unit.name), as_('propertyName', f.unit.property.name)))
     .sort(asc(f.end)));
 
 export const ordo: string = synth(

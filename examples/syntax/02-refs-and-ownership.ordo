@@ -49,7 +49,7 @@ entity wishlist {
 
 # Dot-paths follow refs toward "exactly one". Each hop is a join.
 op orderLinesWithNames unbounded =
-  orderLines[qty, amount, product.name, order.status, order.customer.name]
+  orderLines[qty, amount, productName: product.name, order.status, customerName: order.customer.name]
   sort -amount
 
 # The cascade: removing an order also removes its lines, in one command group.

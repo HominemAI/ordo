@@ -77,7 +77,7 @@ fn every_plan_ends_in_a_total_order() {
         "products[name, price]\nsort -price",
         "top2[name]",
         "byVendor",
-        "products[name, vendor.name]\nsort name",
+        "products[name, vendorName: vendor.name]\nsort name",
     ] {
         let s = sql(src);
         assert!(s.contains("ORDER BY"), "no ordering at all in:\n{s}");
@@ -126,9 +126,12 @@ fn null_placement_is_explicit_in_both_directions() {
 fn planning_is_deterministic() {
     // Aliases come from a counter and joins from a list; a set or a map
     // anywhere in that path would make golden files churn.
-    let a = sql("products[name, price, vendor.name]\nsort price");
+    let a = sql("products[name, price, vendorName: vendor.name]\nsort price");
     for _ in 0..5 {
-        assert_eq!(a, sql("products[name, price, vendor.name]\nsort price"));
+        assert_eq!(
+            a,
+            sql("products[name, price, vendorName: vendor.name]\nsort price")
+        );
     }
 }
 
@@ -136,7 +139,7 @@ fn planning_is_deterministic() {
 
 #[test]
 fn identifiers_are_quoted_everywhere() {
-    let s = sql("products[name, vendor.name]");
+    let s = sql("products[name, vendorName: vendor.name]");
     assert!(s.contains(r#""products" AS "t0""#), "{s}");
     assert!(s.contains(r#"LEFT JOIN "vendors" AS "t1""#), "{s}");
 }
@@ -144,7 +147,7 @@ fn identifiers_are_quoted_everywhere() {
 #[test]
 fn a_ref_hop_is_a_left_join_not_an_inner_one() {
     // Dotting through a ref must not drop the row whose ref is null.
-    let s = sql("products[name, vendor.name]");
+    let s = sql("products[name, vendorName: vendor.name]");
     assert!(s.contains("LEFT JOIN"), "{s}");
     assert_eq!(s.matches("JOIN").count(), 1, "exactly one join:\n{s}");
 }

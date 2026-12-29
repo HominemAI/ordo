@@ -412,6 +412,21 @@ Each prints every command and its answer in the run's log. Run alone with
 `--project=evolve --no-deps`, `--project=evolve-checks --no-deps`,
 `--project=orphans --no-deps` or `--project=moves --no-deps`.
 
+## The Playwright version
+
+Every suite uses the same Playwright, 1.64.0 or later. Move them together. A
+new version brings new browsers, so the notes pictures are checked, and
+remade if they differ, in the same change (see "Screenshots").
+
+Do not go back to 1.63. Its Firefox driver can lose the event that ends the
+first `goto` of a new page, when that page sends
+`Cross-Origin-Opener-Policy`, as the identity service and the console do.
+The page is up and usable, and the test waits until it times out (CI run
+52284624628). The driver names a page's message channel by its process
+alone. The header replaces the page inside that process, so the message
+numbers start again and the driver can take the new event for a repeat.
+1.64 gives each page a channel name of its own.
+
 ## The console
 
 The Ordo console has its own end-to-end tests, in

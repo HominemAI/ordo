@@ -9,12 +9,12 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { asc, f, op, param, src, synth } from '../../src/index.js';
+import { as_, asc, f, op, param, src, synth } from '../../src/index.js';
 
 const myUnits = op('myUnits', {}, (b) =>
   b
-    .source(src('leaseParties').args(f.person.eq(param('caller'))).pick('lease.unit.name', 'lease.unit.property.name'))
-    .sort(asc(f.name)))
+    .source(src('leaseParties').args(f.person.eq(param('caller'))).pick(as_('unitName', f.lease.unit.name), as_('propertyName', f.lease.unit.property.name)))
+    .sort(asc(f.unitName)))
   .unbounded();
 
 export const ordo: string = synth(

@@ -178,7 +178,8 @@ fn only_the_write_protocol_updates_entity_rows() {
         (
             "ordo-evolution/src/backfill.rs",
             "the backfill worker (plan-versions.md increment 10b): it fills a column a \
-             stored plan makes required, from a mapping over each row's own fields, in \
+             stored plan makes required, from a mapping over each row's own fields (or, for \
+             an entity that becomes a tree, its path and depth from its parents), in \
              chunks under the migration's own lock. Only rows whose new column is null are \
              set. Every backfill appends to each space's chain: a summarised record by \
              default, or full before and after images per chunk (ruled 2026-09-08 and \

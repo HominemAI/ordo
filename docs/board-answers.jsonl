@@ -2289,3 +2289,4 @@
 {"seq": 2292, "item": "last-try-write-blocks-every-tenant", "ask": 1, "at": "2026-12-29T22:20:39Z", "status": "open", "text": "You confirmed this? if so this is good to close.", "source": "page", "read": true}
 {"seq": 2293, "item": "last-try-write-blocks-every-tenant", "ask": 0, "at": "2026-12-29T22:20:34Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2294, "item": "last-try-write-blocks-every-tenant", "ask": 1, "at": "2026-12-29", "status": "decided", "text": "You confirmed this? if so this is good to close.", "source": "record", "read": true}
+{"seq": 2295, "item": "tenants-cancel-each-others-writes", "ask": 0, "at": "2026-12-29", "status": "decided", "text": "If it has no impact then yes. (to: close pull request 281 without merging it, and cancel the task \"Spaces in one database cancel each other's writes\")", "source": "record", "read": true}

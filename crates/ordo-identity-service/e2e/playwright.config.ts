@@ -10,6 +10,8 @@ import { defineConfig, devices } from '@playwright/test';
 // Set ORDO_PG_HOST (and _PORT, _USER) to use a running cluster; without it
 // stack.sh starts and destroys its own.
 // CI: .github/workflows/identity-e2e.yml.
+//
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 const origin = `http://localhost:${process.env['E2E_IDENTITY_PORT'] ?? '4690'}`;
 const ci = !!process.env['CI'];
 

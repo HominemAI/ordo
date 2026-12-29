@@ -19,6 +19,7 @@ import { defineConfig, devices, type Project } from '@playwright/test';
 // then `npx playwright test`. Set ORDO_PG_HOST (and _PORT, _USER,
 // _PASSWORD) to use a running cluster; without it stack.sh starts and
 // destroys its own. CI: .github/workflows/federation-e2e.yml.
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 const viewerPage = `http://localhost:${process.env['E2E_VIEWER_PAGE_PORT'] ?? '5291'}`;
 const ci = !!process.env['CI'];
 const firefox = process.env['E2E_BROWSER'] === 'firefox';

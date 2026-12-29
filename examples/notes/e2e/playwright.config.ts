@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig, devices, type PlaywrightTestConfig } from '@playwright/test';
 import { CHAIN, GROUPS, groupPorts } from './groups.mjs';
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 
 // The throwaway stack (stack.sh) is Playwright's web server: it starts before
 // the first test and is stopped after the last. Locally, a stack already

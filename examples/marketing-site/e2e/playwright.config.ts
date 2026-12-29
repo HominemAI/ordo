@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig, devices } from '@playwright/test';
+// Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
 /**
  * One run is one browser on a stack of its own: the deployment's passkey owner
  * is enrolled by that browser (bootstrap-owner.mjs), and the real console takes

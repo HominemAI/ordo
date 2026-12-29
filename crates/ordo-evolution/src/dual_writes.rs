@@ -257,8 +257,9 @@ fn function_entity(
     Some(e)
 }
 
-/// The fills a move runs with a backend function, from its overlays:
-/// each with the entity it reads.
+/// The fills a move computes at its catch-ups, from its overlays: a
+/// backend function's and a tree's ([`sa::FillMapping::by_catch_up`]), each
+/// with the entity it reads.
 fn function_fills(
     x: &Program,
     y: &Program,
@@ -275,7 +276,7 @@ fn function_fills(
         .into_iter()
         .flatten()
         .filter_map(BackfillStep::from_json)
-        .filter(|b| matches!(b.mapping, sa::FillMapping::Function { .. }))
+        .filter(|b| b.mapping.by_catch_up())
         .filter_map(|b| {
             let e = function_entity(x, y, &b.entity, &maps)?;
             Some((b, e))
@@ -354,8 +355,15 @@ async fn catch_up(
         if worker.ensure().await?.finished() {
             continue;
         }
-        worker.restart().await?;
-        let progress = Box::pin(worker.run()).await?;
+        // After the switch the new version keeps a tree's places itself. A
+        // walk beside it could put back a place it has just changed, so the
+        // places are only verified: the walk with writes held set them all.
+        let progress = if verify && bf.tree().is_some() {
+            worker.progress().await?
+        } else {
+            worker.restart().await?;
+            Box::pin(worker.run()).await?
+        };
         let mut report = json!({
             "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
             "audit": bf.audit.as_str(), "progress": progress.to_json(),
@@ -458,7 +466,8 @@ async fn reopen(
 
 /// Render the move's overlays and what its close needs, as `$moves.overlay`
 /// keeps them. A function fill has no per-row mapping: the forward
-/// overlay empties its column on each write, for the catch-up. `None`
+/// overlay empties its column on each write, for the catch-up. So has a
+/// tree's path. `None`
 /// when the receipt names a field the versions do not declare.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -531,7 +540,8 @@ pub fn render(
         // made required (B5) keeps what the version before writes; an
         // empty one is filled at the catch-up. Nothing is guarded: the new
         // version's `required` waits for the catch-up and the close.
-        if matches!(bf.mapping, sa::FillMapping::Function { .. }) {
+        // A tree's path is the same: emptied, and worked out again.
+        if bf.mapping.by_catch_up() {
             if bf.code != "B5" {
                 slot(&mut forward, &bf.entity)
                     .1
@@ -543,7 +553,9 @@ pub fn render(
         let col = q(&bf.column);
         let set = match bf.code {
             // An optional field made required keeps what a row holds.
+            // So does a value the migration makes: another each time.
             "B5" => format!("coalesce({col}, ({sql}))"),
+            _ if bf.is_migration_value() => format!("coalesce({col}, ({sql}))"),
             _ => format!("({sql})"),
         };
         let e = slot(&mut forward, &bf.entity);
@@ -1136,6 +1148,7 @@ impl RunMove<'_> {
         let entities = crate::evolve::entity_renames(&receipt);
         self.probe_unparsed(&y, &backfills, &maps).await?;
         self.probe_unmatched(&backfills).await?;
+        self.probe_trees(&backfills).await?;
         let Some(overlay) = render(
             &x,
             &y,
@@ -1256,6 +1269,24 @@ impl RunMove<'_> {
         Ok(())
     }
 
+    /// An entity that becomes a tree (`forward-gaps` ask 5): a row that
+    /// reaches no root stops the move before it opens.
+    async fn probe_trees(&self, backfills: &[BackfillStep]) -> Result<(), EvolveRefusal> {
+        for t in backfills.iter().filter_map(BackfillStep::tree) {
+            let probed = Box::pin(t.probe(self.target))
+                .await
+                .map_err(|e| self.fail(e.into()))?;
+            if let sa::Probe::Dirty { lines, .. } = probed {
+                return Err(self.fail(crate::backfill::BackfillRefusal::TreeBroken {
+                    entity: t.entity.to_string(),
+                    lines,
+                    fix: t.fix(),
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// The expand, the held indexes and checks, and the move into
     /// `backfilling`.
     async fn expand(
@@ -1363,9 +1394,9 @@ impl RunMove<'_> {
     ) -> Result<bool, EvolveRefusal> {
         let (tenant, plan, ctx, v, target) =
             (self.tenant, self.plan, self.ctx, self.v, self.target);
-        let by_function = matches!(bf.mapping, sa::FillMapping::Function { .. });
+        let by_catch_up = bf.mapping.by_catch_up();
         // A function reads the old fields of a split it fills a part of.
-        let Some(entity) = (if by_function {
+        let Some(entity) = (if by_catch_up {
             function_entity(x, y, &bf.entity, maps)
         } else {
             y.schema.native(&bf.entity).cloned()
@@ -1381,9 +1412,10 @@ impl RunMove<'_> {
             settings: &ctx.settings,
             functions: ctx.functions.clone(),
             keys: ctx.keys.clone(),
-            // A function walks the tenant's rows alone; an expression's
-            // copy runs once for the database (`$fills` keeps the rest).
-            space: if by_function { self.walk_space() } else { None },
+            // A function, or a tree, walks the tenant's rows alone; an
+            // expression's copy runs once for the database (`$fills` keeps
+            // the rest).
+            space: if by_catch_up { self.walk_space() } else { None },
         };
         let progress = match Box::pin(worker.run()).await {
             Ok(p) => p,
@@ -1402,7 +1434,7 @@ impl RunMove<'_> {
             reports.push(report);
             return Ok(false);
         }
-        if by_function {
+        if by_catch_up {
             // Verified after the switch, at the catch-up: a row the
             // version before wrote since the copy waits for it.
             report["catchUp"] = json!("the copy");
@@ -2100,7 +2132,7 @@ pub async fn move_own_space(
             let Some(bf) = BackfillStep::from_json(r) else {
                 continue;
             };
-            if !matches!(bf.mapping, sa::FillMapping::Function { .. }) {
+            if !bf.mapping.by_catch_up() {
                 continue;
             }
             if !rm.backfill_one(&x, &y, &maps, &bf, &mut reports).await? {
@@ -2915,8 +2947,8 @@ async fn record_fills(target: &Pool, overlay: &Value, from: &str, to: &str) -> R
                 // A field a backend function fills is emptied by each
                 // write of a space still on the version before, never
                 // required of it: that space's own move computes it.
-                let function = matches!(b.mapping, sa::FillMapping::Function { .. });
-                let (required, absent) = if function {
+                // So does its move work out a tree's path.
+                let (required, absent) = if b.mapping.by_catch_up() {
                     (false, b.code == "B12")
                 } else if b.code == "B12" {
                     let guarded = e["guards"]

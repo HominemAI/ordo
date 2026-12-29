@@ -128,7 +128,15 @@ pub fn data_fix(c: &Change, to: &str) -> String {
             "change the listed `{entity}` rows so `check {source}` holds, or loosen the check \
              in `{to}`"
         ),
-        Change::RequireField { entity, field } | Change::AddRequiredField { entity, field } => {
+        Change::MakeTree { entity } => format!(
+            "set the parent ref of the listed `{entity}` rows through the app's own ops: a row \
+             with no parent is a root, and any other parent must lead to a root within {} \
+             levels; or leave `tree` out of `{to}`",
+            ordo_write::write::TREE_DEPTH_CAP
+        ),
+        Change::RequireField { entity, field }
+        | Change::AddRequiredField { entity, field }
+        | Change::AddExecutionTimeField { entity, field, .. } => {
             format!(
                 "give every listed `{entity}` row a `{field}`, or keep `{field}` optional in \
                  `{to}`"

@@ -183,6 +183,8 @@ A program whose entities changed needs the database moved before the artifact ca
 - The bound must be under the database statement timeout (30 seconds by default, `ORDO_PG_STATEMENT_TIMEOUT_MS`), so a held write waits and never times out. A value at or above it is refused, naming both settings, when it is set and again at the move if the timeout was lowered since.
 - `ordo evolve --tenant` reports how long the writes were held: `caught up at the switch, writes held <n> ms`.
 
+**An entity that becomes a tree** moves the same way, with the same hold: a row the old version moves takes its whole subtree with it, so the last catch-up works every place out again. If the refusal is `tree_rows_broken`, it lists the rows that reach no root and why. Set their parent through the app and run the move again; the tenant stays on the old version meanwhile. `definition-language.md` ("An entity becomes a tree") has the rules.
+
 `ordo migrate --apply --direct` is removed (ruled 2026-11-05: every evolution command is a door op). Typed, it refuses and names `ordo evolve`.
 
 **Healthy result** (`ordo evolve --from 0.3.0 --to 0.3.1 --run`):
@@ -210,11 +212,13 @@ The deployment keeps serving throughout: the serving artifact tolerates the extr
 
 **What it refuses, and what to do:**
 
-- `not_class_a` on a `B` change (a required field over rows, a type change, sealing): increment 3's backfill. Author it as the three-deploy sequence in `plan-schema-evolution.md` §3.2, or wait for the increment.
-- `not_class_a` on a drop (`D1`, `D2`, `C6`…) and `artifact_first` on a dropped index: activate the artifact that no longer declares the object first. Drops land in increment 5; a dropped index's `DROP INDEX CONCURRENTLY` is printed for you to run after activation.
+- `not_class_a` on a required field over rows (`B2`, `B5`), and `fill_required` (`B1`): say what the rows get, in a stored plan: `--fill <entity>.<field>=<expression>`, `today`, `now`, `newid` or `fn <name>`.
+- `not_class_a` on a type change (`B3`): under one name only `text` to `json` and `json` to `text` convert. Give the field a new name with `prev(<old name>)` and state the conversion: `--fill <entity>.<new name>=int(<old name>)`.
+- `tree_parent_required`, `tree_needs_stored_plan` (`B9`): add the parent ref without `tree` in a version before, set it on the rows, then add `tree` and run the stored plan.
+- `not_class_a` on a drop (`D1`, `D2`, `C6`…) and `artifact_first` on a dropped index: activate the artifact that no longer declares the object first. A dropped index's `DROP INDEX CONCURRENTLY` is printed for you to run after activation.
 - `constraint_over_existing_rows`: a `unique` onto a table with rows. A unique has no `NOT VALID` form, so it would scan every row under the lock; the probe above it is clean and the statement is printed to run by hand after reading the probe. (A foreign key or a check onto rows is no longer refused: it is added `NOT VALID` and validated as its own step.)
 - `validate_failed` in `$migrations`: a row that breaks a constraint was written between the probe and the add. The transaction committed, the constraint was dropped again, and the message names the constraint and the table. Fix the rows and apply again; the plan proposes the constraint afresh.
-- `blind_index_backfill_required`: a `sealed indexed` field onto a populated table. Increment 4.
+- `blind_index_backfill_required`: a `sealed indexed` field onto a populated table. Add it without `indexed`, give the rows their values, then add `indexed` in the next version: its stored plan computes every digest.
 - `probe_not_empty`: the live rows violate the constraint the program declares. The report shows the offending values; which row survives is your decision.
 - `serving_schema_drifted`: the database does not hold what the serving version declares (a column dropped by hand, a table missing). Repair or restore first; `ordo plan --host` lists the gap.
 

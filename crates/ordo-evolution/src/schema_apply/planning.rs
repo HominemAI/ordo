@@ -227,8 +227,9 @@ pub async fn assess_with(
         // A required field the plan fills (10b): every row gets the mapping's
         // value, so the nulls the probe would count are what the backfill
         // is for. The probe still runs, and its count is reported.
-        if let Change::AddRequiredField { entity, field } | Change::RequireField { entity, field } =
-            &a.change
+        if let Change::AddRequiredField { entity, field }
+        | Change::AddExecutionTimeField { entity, field, .. }
+        | Change::RequireField { entity, field } = &a.change
         {
             if let Some(fill) = choices.fill_for(entity, field) {
                 let probed = probe(pool, schema, live, &a.change).await;

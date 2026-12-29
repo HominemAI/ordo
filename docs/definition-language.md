@@ -714,7 +714,9 @@ the command, so history never depends on knowing what a default used to be.
 the set but the write path does not resolve them yet, so `ordo check` refuses
 them with `unsupported_default` (it used to accept them and fail when the
 schema was applied). Give the field its value on the statement that creates
-the row.
+the row. The rows already there when such a field is added get theirs from
+the stored plan (built 2026-12-29): see **A new required field over rows**
+under `prev`.
 
 ### Row invariants: `check` [settled]
 A shape may declare row-level invariants, compiled to database CHECK
@@ -2113,6 +2115,44 @@ entity customers (key: cust, prev: clients) {
   apply`. A level removed that rows still hold is refused, listing the
   value and its row count: map those rows to a level the new version
   keeps, through the app's own ops, first.
+- **A new required field over rows.** Ordo never chooses what the rows
+  already there get. The stored plan states it, and with no choice the step
+  is refused, naming the field and the flag:
+
+  | `--fill` | What each old row gets |
+  |---|---|
+  | `note.due=today` | the migration day, in UTC (a `date` field) |
+  | `note.seen=now` | the time of the migration (a `datetime` field) |
+  | `note.code=newid` | a fresh id of its own (an `id` field) |
+  | `note.due=2026-01-01` or `note.heading=title` | the value you state, or one from the row's own fields |
+  | `note.heading=fn headline` | what a backend function answers |
+
+  - `today`, `now` and `newid` were built 2026-12-29. The day is the one the
+    row was filled on, so a fill that runs past midnight UTC gives 2 days.
+  - A row that has a value keeps it. A row the version before adds while a
+    tenant moves gets its value when it is written.
+  - The receipt marks these 3 as not reproducible: staging gets other values.
+  - A field of the row named `today`, `now` or `newid` is read as that field.
+- **An entity becomes a tree** (built 2026-12-29). Declare the parent ref
+  first, without `tree`, and set it on the rows. Then add `tree` in the next
+  version:
+
+  ```
+  parent -> category?        # 1.0.0
+  parent -> category? tree   # 1.1.0
+  ```
+
+  - Each row's path and depth are worked out from its parent. A row with no
+    parent is a root.
+  - The rules are the ones a write meets: no cycle, a parent that exists, at
+    most 64 levels. The pre-check lists the rows that break one, with why,
+    and the step waits until they are fixed through the app's own ops.
+  - It runs from a stored plan (`ordo evolve`, a tenant's move or a
+    rollout). While a tenant moves, the version before keeps writing.
+    Moving one row places its whole subtree again before the switch.
+  - A revert in the soak loses nothing: both versions keep the parent.
+  - A change made to its rows before the step can no longer be undone
+    (`unrevertable_tree`). The receipt says so.
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:
@@ -2390,6 +2430,10 @@ serving, nothing is checked and the program is created as declared:
 | `split_default_required` | a moved field required with no default |
 | `split_needs_stored_plan`, `split_needs_move` | an entity split through `ordo apply`, or `ordo evolve --run` |
 | `entity_split_needs_whole` | two or more entities `(prev: x)` with `x` gone |
+| `fill_required` | a new required field whose default is worked out at the write (a sealed field's is), with no `--fill` for the rows already there |
+| `tree_parent_required` | `tree` on an entity that had no parent ref in the version before |
+| `tree_needs_stored_plan` | an entity made a tree through `ordo apply` |
+| `tree_rows_broken` | a row in a cycle, under a parent that is not there, or more than 64 levels down, written since the pre-check |
 | `map_fill_required` | a split's or a merge's new field with no `--fill` |
 | `one_way_unconfirmed` | an old field with no `--reverse`, and no `--one-way` |
 | `map_needs_stored_plan`, `map_needs_move` | a split or a merge through `ordo apply`, or `ordo evolve --run` |

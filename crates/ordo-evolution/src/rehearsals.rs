@@ -663,7 +663,7 @@ pub fn not_reproducible(receipt: &Value) -> Vec<Value> {
         .as_array()
         .map(|all| {
             all.iter()
-                .filter(|b| b["reproducible"].as_bool() == Some(false))
+                .filter(|b| b["reproducible"].as_bool() == Some(false) && b["function"].is_object())
                 .map(|b| {
                     json!({
                         "entity": b["entity"], "field": b["field"],

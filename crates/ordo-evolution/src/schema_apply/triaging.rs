@@ -2,12 +2,14 @@ use super::assessed::Assessed;
 use super::choices::{Choices, FillMapping};
 use super::conversions::{json_conversion, json_conversion_steps, places_steps, places_unstated};
 use super::map::map_step;
+use super::migration_value::word_of;
 use super::probes::resolve_columns;
 use super::rename::{rename_backfill, rename_entity_steps, rename_field_steps, EntityRenameParts};
 use super::seal::{index_step, indexed_by_backfill, reindex_step, reindexes, seal_step, SealStep};
 use super::split_move::{move_steps, split_entity_steps};
 use super::statement::{not_valid_then_validate, Phase, Refused, Step};
 use super::steps::{backfill_step, BackfillStep, Held, HeldKind, MapStep};
+use super::tree::{tree_columns, tree_step};
 use ordo_exec::migrate;
 use ordo_exec::Pool;
 use ordo_schema::diff::{Change, Class};
@@ -225,10 +227,26 @@ pub(super) fn arriving_columns(
                 }
             }
             Change::AddRequiredField { entity, field }
+            | Change::AddExecutionTimeField { entity, field, .. }
                 if matches!(
                     choices.fill_for(entity, field).map(|f| &f.mapping),
                     Some(FillMapping::Expr(_))
                 ) =>
+            {
+                if let Some(f) = schema.native(entity).and_then(|e| e.field(field)) {
+                    arriving.insert((entity.clone(), f.column()));
+                }
+            }
+            // The same field on a run again of the step, which finds the
+            // column there, open to nulls. The step's receipt holds its
+            // unique to the end, where the filled rows are checked.
+            Change::RequireField { entity, field }
+                if matches!(
+                    choices.fill_for(entity, field).map(|f| &f.mapping),
+                    Some(FillMapping::Expr(_))
+                ) && choices
+                    .held
+                    .contains(&ordo_schema::diff::unique_name(entity, field)) =>
             {
                 if let Some(f) = schema.native(entity).and_then(|e| e.field(field)) {
                     arriving.insert((entity.clone(), f.column()));
@@ -333,11 +351,19 @@ pub(super) fn triage_change(
         Change::AddCheck { object, .. } => add_check_steps(c, e, object, out)?,
         // A required field a stored plan fills (10b): expand with the
         // column nullable, backfill, then `SET NOT NULL` once verified.
-        Change::AddRequiredField { field, .. } | Change::RequireField { field, .. }
+        Change::AddRequiredField { field, .. }
+        | Change::AddExecutionTimeField { field, .. }
+        | Change::RequireField { field, .. }
             if choices.fill_for(&e.name, field).is_some() =>
         {
             fill_change(c, e, field, choices, out)
         }
+        // A default worked out when a row is written says nothing about the
+        // rows already there (`forward-gaps` ask 3): the developer does.
+        Change::AddExecutionTimeField { field, default, .. } => {
+            out.refused.push(fill_required(c, e, field, default))
+        }
+        Change::MakeTree { .. } => tree_change(c, e, live, choices.stored, out),
         // A field that becomes sealed, in a stored plan (increment 13):
         // expand with a `bytea` beside the plaintext, seal every row
         // through the worker, then drop the plaintext once it verifies
@@ -445,7 +471,9 @@ pub(super) fn add_field_steps(
                 "`{}` is `bytea NOT NULL` with no default (a null HMACs the null \
                  sentinel), so it cannot land on the {live_rows} row(s) `{}` \
                  holds without a digest for every one of them under every \
-                 space's key (§7.3). Increment 4 builds that backfill.",
+                 space's key (§7.3). Add the field without `indexed` in this version, \
+                 give the rows their values, then add `indexed` in the next version: \
+                 its stored plan computes every digest.",
                 f.index_column(),
                 e.name
             ),
@@ -742,7 +770,10 @@ pub(super) fn fill_change(
     match backfill_step(c, e, field, fill) {
         Err(r) => out.refused.push(*r),
         Ok(b) => {
-            if matches!(c, Change::AddRequiredField { .. }) {
+            if matches!(
+                c,
+                Change::AddRequiredField { .. } | Change::AddExecutionTimeField { .. }
+            ) {
                 out.steps.push(alter(format!(
                     "ALTER TABLE {} ADD COLUMN {} {};\n",
                     ordo_schema::ddl::q(&e.name),
@@ -764,6 +795,72 @@ pub(super) fn fill_change(
             });
             out.backfills.push(b);
         }
+    }
+}
+
+/// An entity that becomes a tree: its path and depth added open to nulls,
+/// worked out by the backfill, then required.
+fn tree_change(
+    c: &Change,
+    e: &ordo_schema::Entity,
+    live: &LiveShape,
+    stored: bool,
+    out: &mut TriageOut,
+) {
+    let backfill = match tree_step(c, e, live, stored) {
+        Ok(b) => b,
+        Err(r) => return out.refused.push(*r),
+    };
+    let t = ordo_schema::ddl::q(&e.name);
+    for (column, ty) in tree_columns(e) {
+        let column = ordo_schema::ddl::q(&column);
+        out.steps.push(alter_step(
+            c,
+            e,
+            format!("ALTER TABLE {t} ADD COLUMN {column} {ty};\n"),
+        ));
+        out.after.push(alter_step(
+            c,
+            e,
+            format!("ALTER TABLE {t} ALTER COLUMN {column} SET NOT NULL;\n"),
+        ));
+    }
+    out.backfills.push(backfill);
+}
+
+/// A new field whose default is worked out when a row is written, with no
+/// choice stated for the rows already there. A sealed field's default is
+/// one: it is sealed at the write, and only a function fills it.
+fn fill_required(c: &Change, e: &ordo_schema::Entity, field: &str, default: &str) -> Refused {
+    let fill = format!("--fill {}.{field}", e.name);
+    let sealed = e.field(field).is_some_and(|f| f.sealed);
+    let choice = match word_of(default) {
+        _ if sealed => {
+            format!("`{fill}=fn <function>` seals the value a backend function gives each of them")
+        }
+        Some(w) => {
+            let gives = match w {
+                "today" => "the migration day",
+                "now" => "the time of the migration",
+                _ => "a fresh id each",
+            };
+            format!(
+                "`{fill}={w}` gives them {gives}, and `{fill}=<expression>` gives them the value \
+                 you state"
+            )
+        }
+        None => format!("`{fill}=<expression>` gives them the value you state"),
+    };
+    Refused {
+        change: c.clone(),
+        class: "fill_required",
+        why: format!(
+            "`{}.{field}` is required, and its default `{default}` is worked out when a row is \
+             written, so the rows already there have no value. Ordo does not choose one for \
+             them. State it in the stored plan: {choice}",
+            e.name
+        ),
+        run: None,
     }
 }
 
@@ -982,28 +1079,45 @@ pub(super) fn constraint(
     });
 }
 
+/// A change no arm above makes, and what to do instead.
 pub(super) fn not_built(c: &Change) -> Refused {
-    let why = match c.class() {
-        Class::B => {
-            "transforming: needs the write barrier, the chunked backfill and the verify pass \
-             of increment 3 (sealed and blind-index forms: increment 4). Hand-written SQL \
-             would lose the audit spine's record of it."
+    let why = match c {
+        Change::AddRequiredField { entity, field } | Change::RequireField { entity, field } => {
+            format!(
+                "`{entity}.{field}` is required, and nothing says what a row with no value gets. \
+                 Ordo does not choose one. Store the version with `ordo apply --no-activate`, then \
+                 state the value in the stored plan: `ordo evolve --from <version> --to <version> \
+                 --fill {entity}.{field}=<expression> --run`"
+            )
         }
-        Class::C => {
-            "a constraint drop is a one-way door (§5 C6): rows that violate the old rule \
-             accumulate the instant it goes. It is also artifact-first, because the serving \
-             artifact still declares it. Increment 5 owns drops."
-        }
-        Class::D => {
-            "destructive: its own deploy and its own confirmation, with the undo-horizon \
-             disclosure (§5 D, §7.2). Increment 5."
-        }
-        Class::A => "not applied by this increment",
+        Change::ChangeType {
+            entity,
+            field,
+            live,
+            declared,
+        } => format!(
+            "`{entity}.{field}` keeps its name and changes from `{live}` to `{declared}` in the \
+             database. Under one name only `text` to `json` and `json` to `text` convert"
+        ),
+        c => match c.class() {
+            Class::B => "it changes what existing rows hold, and no stored plan makes this change \
+                         yet"
+            .into(),
+            Class::C => "it removes a rule, and rows that break the rule can be written from then \
+                         on. Activate the version that no longer declares it first; the serving \
+                         version still relies on it (§5 C6)"
+                .into(),
+            Class::D => "it removes what the rows hold, which no later step brings back (§5 D, \
+                         §7.2), so it is not part of an apply. The column or table is kept, and \
+                         nothing writes it"
+                .into(),
+            Class::A => "this apply does not make it".into(),
+        },
     };
     Refused {
         change: c.clone(),
         class: "not_class_a",
-        why: why.into(),
+        why,
         run: None,
     }
 }

@@ -235,9 +235,25 @@ pub enum FillMapping {
         /// [`ordo_exec::pick::PickMove`] JSON. `None` pairs rows one to one.
         pick: Option<String>,
     },
+    /// An entity that becomes a tree (B9): each row's path and depth, from
+    /// the parent ref in column `parent` ([`super::TreePlaces`]).
+    Tree { parent: String },
 }
 
 impl FillMapping {
+    /// **No per-row rule keeps it current** while the version before
+    /// writes: a backend function runs outside the database, and a row's
+    /// place in a tree changes when a parent far above it moves. Such a
+    /// write empties the column, and the move's catch-up works it out
+    /// again: before the switch, with writes held at the switch, and
+    /// verified after it.
+    pub fn by_catch_up(&self) -> bool {
+        matches!(
+            self,
+            FillMapping::Function { .. } | FillMapping::Tree { .. }
+        )
+    }
+
     /// The mapping as the plan stores it and the audit record names it.
     pub fn text(&self) -> String {
         match self {
@@ -263,6 +279,7 @@ impl FillMapping {
             FillMapping::Seal => "seal".into(),
             FillMapping::BlindIndex => "blind index".into(),
             FillMapping::Copy(from) => format!("every row of {from}"),
+            FillMapping::Tree { parent } => format!("each row's path and depth, from {parent}"),
             FillMapping::Part { whole, link, .. } => {
                 format!("one row per row of {whole}, by {link}")
             }

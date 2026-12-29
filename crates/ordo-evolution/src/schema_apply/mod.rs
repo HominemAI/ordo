@@ -109,6 +109,7 @@ mod execution;
 mod fail;
 mod forward;
 mod map;
+mod migration_value;
 mod naming;
 mod planning;
 mod probes;
@@ -120,6 +121,7 @@ mod split_move;
 mod state;
 mod statement;
 mod steps;
+mod tree;
 mod triaging;
 
 pub use applying::{
@@ -163,4 +165,5 @@ pub use split_move::{move_pick, unmatched};
 pub use state::{create_schema, holds, schema_state, Created, NotHeld, SchemaState};
 pub use statement::{Phase, Refused, Step};
 pub use steps::{after_step, BackfillStep, Held, HeldKind, MapStep, ReverseSet, REVERSE_FILL_CODE};
+pub use tree::TreePlaces;
 pub use triaging::{triage, triage_counted, triage_with, Triaged};

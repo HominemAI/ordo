@@ -626,6 +626,13 @@ pub enum BackfillRefusal {
         rows: i64,
         capped: Option<u32>,
     },
+    /// **Rows that reach no root** (B9, `forward-gaps` ask 5): written
+    /// since the pre-check. Each line names a row and what is wrong.
+    TreeBroken {
+        entity: String,
+        lines: Vec<String>,
+        fix: String,
+    },
     /// A sealed backfill (increment 13) could not take a key lease, seal
     /// or open a value. Names the space, never a value.
     Seal { space: String, why: String },
@@ -649,6 +656,7 @@ impl BackfillRefusal {
             BackfillRefusal::Verify { .. } => "backfill_verify_failed",
             BackfillRefusal::Function { .. } => "backfill_function_failed",
             BackfillRefusal::Listed { .. } => "backfill_rows_listed",
+            BackfillRefusal::TreeBroken { .. } => "tree_rows_broken",
             BackfillRefusal::Seal { .. } => "backfill_seal_failed",
             BackfillRefusal::Store(_) => "store_failed",
             BackfillRefusal::Setting { .. } | BackfillRefusal::Reason(_) => "invalid_param",
@@ -715,6 +723,14 @@ impl std::fmt::Display for BackfillRefusal {
                 row.as_deref()
                     .map(|r| format!(" (first row: {r})"))
                     .unwrap_or_default()
+            ),
+            BackfillRefusal::TreeBroken { entity, lines, fix } => write!(
+                f,
+                "tree_rows_broken: rows of `{entity}` reach no root, so it is not a tree: {}. \
+                 The version before the step still serves. To go on, {fix}. Then run the step \
+                 again: `ordo evolve --from <version> --to <version> --run`, or `ordo evolve \
+                 --tenant <id>` for a tenant",
+                lines.join("; ")
             ),
             BackfillRefusal::Function { name, why } => write!(
                 f,
@@ -1479,6 +1495,7 @@ impl<'a> Backfill<'a> {
                 Err(
                     e @ (BackfillRefusal::Function { .. }
                     | BackfillRefusal::Seal { .. }
+                    | BackfillRefusal::TreeBroken { .. }
                     | BackfillRefusal::Dead { .. }),
                 ) => {
                     self.pool
@@ -1691,6 +1708,17 @@ impl<'a> Backfill<'a> {
                     "a function fill runs through `function_chunk`".into(),
                 ));
             }
+            // An entity that becomes a tree: a row that reaches no root
+            // stops the walk by name; the rest take their places.
+            (FillMapping::Tree { .. }, _) => {
+                let tree = self.tree()?;
+                if !tx.rows(&tree.broken_sql(&range)).await?.is_empty() {
+                    // Every such row is listed, not only this chunk's.
+                    let all = tx.rows(&tree.broken_sql(&self.in_space())).await?;
+                    self.refuse_broken_tree(&all)?;
+                }
+                tx.rows(&tree.place_sql(&range)).await?;
+            }
             (FillMapping::Seal, _) => {
                 self.seal_chunk(&tx, &range).await?;
             }
@@ -1869,6 +1897,26 @@ impl<'a> Backfill<'a> {
         .await?;
         tx.commit().await?;
         Ok(Chunk::Advanced { rows: done })
+    }
+
+    /// Where this backfill's rows sit, for one that makes a tree.
+    fn tree(&self) -> Result<crate::schema_apply::TreePlaces<'_>, BackfillRefusal> {
+        self.fill
+            .tree()
+            .ok_or_else(|| BackfillRefusal::Store("the backfill makes no tree".into()))
+    }
+
+    /// The refusal for the rows `broken_sql` found, when it found any.
+    fn refuse_broken_tree(&self, rows: &[ordo_exec::TextRow]) -> Result<(), BackfillRefusal> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tree = self.tree()?;
+        Err(BackfillRefusal::TreeBroken {
+            entity: self.fill.entity.clone(),
+            lines: tree.broken_lines(rows).1,
+            fix: tree.fix(),
+        })
     }
 
     /// Each row of `at`, its new value folded into its space's content
@@ -3230,11 +3278,27 @@ impl<'a> Backfill<'a> {
         if let Some(row) = first(nulls) {
             return Err(fail(Some(row), "has a row the backfill left null".into()));
         }
-        // A new column (B2) filled by an expression holds the mapping on
-        // every row. A B5 field kept what its rows already held.
-        if let (FillMapping::Expr(_), Some(sql), "B2" | "B4" | "B12") =
-            (&self.fill.mapping, &self.fill.sql, self.fill.code)
-        {
+        // A tree's every row holds the path and depth its parents give it.
+        if let Some(tree) = self.fill.tree() {
+            let mine = self.in_space();
+            self.refuse_broken_tree(&self.pool.rows(&tree.broken_sql(&mine)).await?)?;
+            let off = self.pool.rows(&tree.misplaced_sql(&mine)).await?;
+            if let Some(row) = first(off) {
+                return Err(fail(
+                    Some(row),
+                    format!("holds another place than its `{}` gives it", tree.parent),
+                ));
+            }
+        }
+        // A new column (B1, B2) filled by an expression holds the mapping on
+        // every row. A B5 field kept what its rows already held, and a value
+        // the migration makes is another each time.
+        if let (FillMapping::Expr(_), Some(sql), "B1" | "B2" | "B4" | "B12", false) = (
+            &self.fill.mapping,
+            &self.fill.sql,
+            self.fill.code,
+            self.fill.is_migration_value(),
+        ) {
             let off = self
                 .pool
                 .rows(&format!(

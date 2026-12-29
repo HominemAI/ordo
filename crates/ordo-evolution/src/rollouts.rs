@@ -2656,8 +2656,8 @@ impl<'a> Rollouts<'a> {
             return Ok(Some((
                 TenantState::Waiting,
                 format!(
-                    "its rows are filled by a backend function, which the rollout's worker \
-                     runs on a serving node; {again}"
+                    "its rows are filled one space at a time, which the rollout's worker does \
+                     on a serving node; {again}"
                 ),
             )));
         };
@@ -2714,8 +2714,7 @@ impl<'a> Rollouts<'a> {
         }
         Ok(match self.tenant(r.id, DEPLOYMENT_STEP).await? {
             Some(s) if s.state != TenantState::Moved => Some(if s.reason.is_empty() {
-                "its rows are filled by a backend function at its step, which has not run"
-                    .to_string()
+                "its rows are filled at its own step, which has not run".to_string()
             } else {
                 s.reason
             }),

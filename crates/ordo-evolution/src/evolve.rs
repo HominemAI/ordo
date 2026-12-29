@@ -801,6 +801,11 @@ fn refuse_stray_options(
                 entity: e,
                 field: f,
             }
+            | Change::AddExecutionTimeField {
+                entity: e,
+                field: f,
+                ..
+            }
             | Change::RequireField {
                 entity: e,
                 field: f,
@@ -1083,7 +1088,10 @@ fn backfill_receipt(bf: &sa::BackfillStep, y: &Program, functions: &[FnFill]) ->
     }
     // Q14: a function that reads a secret or calls out may
     // give staging and production different values.
-    j["reproducible"] = json!(f.is_none_or(|f| f.secrets.is_empty() && f.hosts.is_empty()));
+    // So does the migration day, its time or a fresh id.
+    j["reproducible"] = json!(
+        f.is_none_or(|f| f.secrets.is_empty() && f.hosts.is_empty()) && !bf.is_migration_value()
+    );
     // D9: what a sealed backfill does with the plaintext.
     if bf.sealing_from.is_some() {
         j["plaintext"] = json!(match &bf.kept_plaintext {
@@ -1135,6 +1143,13 @@ fn backfill_receipt(bf: &sa::BackfillStep, y: &Program, functions: &[FnFill]) ->
              the end, naming the rows, and the constraint lands at the end over \
              the indexes computed"
         );
+    }
+    if let Some(t) = bf.tree() {
+        j["oldValues"] = json!(format!(
+            "none are changed: the path and depth are new, and `{}` is kept",
+            t.parent
+        ));
+        return j;
     }
     j["oldValues"] = json!(match bf.audit {
         ordo_commandlog::BackfillAudit::Summarised =>
@@ -1499,11 +1514,25 @@ fn fix_for(c: &Change, class: &str, why: &str) -> String {
             "state it: `--places {entity}.{field}=rescale` or `--places {entity}.{field}=keep`"
         ),
         (
-            Change::AddRequiredField { entity, field } | Change::RequireField { entity, field },
-            "not_class_a" | "mapping_invalid",
+            Change::AddRequiredField { entity, field }
+            | Change::AddExecutionTimeField { entity, field, .. }
+            | Change::RequireField { entity, field },
+            "not_class_a" | "mapping_invalid" | "fill_required",
         ) => format!(
             "state how every existing row gets a value: `--fill {entity}.{field}=<expression>` \
-             over the row's own fields, or `--fill {entity}.{field}=fn <function>`"
+             over the row's own fields, or `--fill {entity}.{field}=fn <function>`. The \
+             migration's own value is `today` for a date, `now` for a datetime and `newid` for \
+             an id"
+        ),
+        (Change::ChangeType { entity, field, .. }, _) => format!(
+            "give the field a new name in `{entity}`, `<new name>: <type> = <value> \
+             prev({field})`, and state the conversion: `--fill {entity}.<new \
+             name>=<conversion of {field}>`, such as `int({field})` or `text({field})`, with \
+             `--reverse {entity}.{field}=<conversion back>` or `--one-way`"
+        ),
+        (Change::MakeTree { entity }, _) => format!(
+            "in a version before this one add the parent ref without `tree`, such as `parent -> \
+             {entity}?`, and set it on each row that is not a root; then add `tree`"
         ),
         (Change::RenameEntity { entity, from }, "rename_entity_reshaped") => format!(
             "rename `{from}` to `{entity}` in one version with the same fields, and change its \
@@ -1607,12 +1636,12 @@ fn fix_for(c: &Change, class: &str, why: &str) -> String {
             from.first().map(|f| f.name.as_str()).unwrap_or_default()
         ),
         _ => match c.class() {
-            Class::B => "the menu does not offer this change yet (increments 10b, 11a); \
-                         split it into an additive version first, or wait for the backfill"
+            Class::B => "keep the old declaration, and add the new shape beside it: an optional \
+                         field, or a new entity, filled through the app's own ops"
                 .into(),
-            Class::C => "remove the constraint in its own version after the one that \
-                         stops declaring it is active"
-                .into(),
+            Class::C => {
+                "keep the rule in this version, or remove it in a version of its own".into()
+            }
             _ => "render the step in two versions".into(),
         },
     }
@@ -1710,6 +1739,34 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
         Change::DropField { .. } | Change::DropEntity { .. } => (
             Vec::new(),
             Some("orphaned: the column is kept, so the reverse serves it again".into()),
+        ),
+        Change::AddExecutionTimeField { entity, field, .. } => (
+            y.schema
+                .native(entity)
+                .and_then(|e| e.field(field))
+                .map(|f| {
+                    format!(
+                        "ALTER TABLE {} DROP COLUMN {};",
+                        q(entity),
+                        q(&f.column())
+                    )
+                })
+                .into_iter()
+                .collect(),
+            Some("drops the column and what was written to it".into()),
+        ),
+        // The parent ref is kept by both versions, so the reverse loses
+        // nothing the rows said.
+        Change::MakeTree { entity } => (
+            ["$path", "depth"]
+                .iter()
+                .map(|c| format!("ALTER TABLE {} DROP COLUMN {};", q(entity), q(c)))
+                .collect(),
+            Some(format!(
+                "drops the path and depth; each row keeps its parent. While `{entity}` is a tree, \
+                 a change made to its rows before this step can no longer be undone \
+                 (`unrevertable_tree`)"
+            )),
         ),
         // The rename read backwards: what the new version wrote is copied
         // back into the old column, which was kept, and the new one goes.
@@ -2930,13 +2987,12 @@ impl StepRunCx<'_> {
             .as_array()
             .into_iter()
             .flatten()
-            .any(|r| {
-                r["entity"] == bf.entity.as_str()
-                    && r["field"] == bf.field.as_str()
-                    && r["code"] == "B2"
+            .filter_map(sa::BackfillStep::from_json)
+            .find(|r| {
+                r.entity == bf.entity && r.field == bf.field && matches!(r.code, "B1" | "B2")
             });
-        if rendered_new {
-            bf.code = "B2";
+        if let Some(r) = rendered_new {
+            bf.code = r.code;
         }
         let bf = &bf;
         let Some(entity) = y.schema.native(&bf.entity) else {
@@ -3401,12 +3457,18 @@ pub(crate) fn dual_writes_step(p: &StoredPlan) -> bool {
                 || b["mergeFrom"].is_object()
                 // A backend function: the move's catch-up computes what the
                 // version before writes (owner ruling 2026-11-30, ask 1).
-                || b["function"].is_object()
+                || waits_for_catch_up(b)
         })
 }
 
-/// Whether a stored step fills a field with a backend function, or gives
-/// a split's old field back by one. On the deployment's own database such
+/// A stored backfill no per-row rule keeps current
+/// ([`sa::FillMapping::by_catch_up`]): a backend function's, or a tree's.
+fn waits_for_catch_up(b: &Value) -> bool {
+    b["function"].is_object() || b["treeOf"].is_string()
+}
+
+/// Whether a stored step fills a field with a backend function, gives a
+/// split's old field back by one, or makes an entity a tree. On the deployment's own database such
 /// a move walks one tenant's rows (`crate::dual_writes`), and a rollout
 /// does not drive it there.
 pub(crate) fn function_step(p: &StoredPlan) -> bool {
@@ -3417,7 +3479,7 @@ pub(crate) fn function_step(p: &StoredPlan) -> bool {
         .as_array()
         .into_iter()
         .flatten()
-        .any(|b| b["function"].is_object())
+        .any(waits_for_catch_up)
         || sa::MapStep::all_of(&receipt)
             .iter()
             .any(|m| m.reverse.iter().any(|r| r.function().is_some()))

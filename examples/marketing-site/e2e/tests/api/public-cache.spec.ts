@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test as base, expect, type APIRequestContext, type APIResponse, type TestInfo } from '@playwright/test';
 import { deployment, owner, rows, stack, state } from '../support.js';
-import { readsTable, waitingReads, withTableLocked } from '../reads.js';
+import { sql, readsTable, waitingReads, withTableLocked } from '../reads.js';
 import { withDeployment } from '../deployment.js';
 const exec = promisify(execFile);
 type Plans = { headers: Record<string, string>; add: () => Promise<{ name: string; id: string }> };
@@ -145,4 +145,42 @@ test('two members never share one cached answer', async ({ request }) => {
     expect(await rows(response)).toEqual(publicRows);
     expect(response.headers()['x-ordo-cache']).toBeUndefined();
   }
+});
+
+// DIAGNOSTIC, reverted: the old measurement and the new one, each timed on the rollup.
+const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+const due = async () => Number((await sql(`SELECT "next_due" FROM "$schedules" WHERE "name" = 'usage.rollup'`))[0][0]) * 1000;
+const scans = async () => {
+  const n = Number((await sql(`SELECT sum(seq_scan + coalesce(idx_scan, 0)) FROM pg_stat_user_tables WHERE relname = 'plans'`))[0][0]);
+  console.log(`DIAG sample ${new Date().toISOString()} plans=${n}`);
+  return n;
+};
+const settle = async () => { let a = await scans(); for (;;) { await wait(11_000); const b = await scans(); if (a === b) return b; a = b; } };
+for (const lead of [28, 28, 25, 5]) test(`DIAG old measurement, rollup at start+${lead}`, async ({ request, plans }) => {
+  test.setTimeout(300_000);
+  let at = await due(); while (at - lead * 1000 < Date.now()) at += 60_000;
+  await wait(at - lead * 1000 - Date.now());
+  console.log(`DIAG lead ${lead} start ${new Date().toISOString()} due ${new Date(at).toISOString()}`);
+  await plans.add(); await cached(await pricing(request), 'miss');
+  const before = await settle();
+  for (let i = 0; i < 20; i++) await cached(await pricing(request), 'hit');
+  const after = await settle();
+  console.log(`DIAG lead ${lead} result before=${before} after=${after} ${before === after ? 'PASS' : 'FAIL'}`);
+});
+for (const n of [1, 2]) test(`DIAG new measurement across a rollup ${n}`, async ({ request, plans }) => {
+  test.setTimeout(300_000);
+  await plans.add(); await cached(await pricing(request), 'miss');
+  let at = await due(); while (at - 2000 < Date.now()) at += 60_000;
+  await wait(at - 2000 - Date.now());
+  await withTableLocked('plans', async () => {
+    let seen: string[][] = [];
+    for (const end = Date.now() + 15_000; !seen.length && Date.now() < end;) {
+      await cached(await pricing(request), 'hit');
+      seen = await sql(`SELECT regexp_replace(a.query, '\\\\s+', ' ', 'g') FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND l.relation = '"plans"'::regclass`);
+    }
+    console.log(`DIAG waiting ${new Date().toISOString()} ${JSON.stringify(seen)}`);
+    expect(seen.length).toBeGreaterThan(0);
+    for (let i = 0; i < 20; i++) await cached(await pricing(request), 'hit');
+    expect(await waitingReads('plans', 'tagline')).toEqual([]);
+  });
 });

@@ -12766,3 +12766,19 @@ The owner, on the board task `last-try-write-blocks-every-tenant`, ask 1 ("No te
 Earlier the same day, in conversation: "well 2 writes can't collide because tenants don't share databases.. .Correct?"
 
 The lead's account, not the owner's words: it is confirmed in code. `target_for` in `crates/ordo-host/src/tenant_ops/create.rs` makes each tenant's database name from its id, and `ORDO_PG_ROUTING` was removed on 2026-10-06 ("Every tenant has a database of its own"). The lock in question (`"$renames"`) and the collisions measured are per database. The stall and the losses were measured between 2 spaces that a host test put in one database. The lead had filed the defect as "blocks every tenant" without checking that. One part helps a single tenant and is kept: a write lets go of its database's lock at once when its caller leaves.
+
+## 2026-12-29: `ordo revert` goes through the door as the deployment owner; `ordo checkpoint` stays off it for now
+
+The owner, on the board task `the-cli-s-db-mode-goes`.
+
+Ask 4 ("`ordo revert` undoes a change inside one tenant. Through the door, who may run it: the deployment owner, recorded under their own name?"): "There's no one else that could, though there should be the option for self-serve version changes - so a tenant can trigger an upgrade or a revert for their own space if the app dev decides that that is how they want it done.- if that would take more than one small PR then lets file it for the roadmap."
+
+Ask 5 ("`ordo checkpoint` signs with a key kept off the server on purpose. Should it stay off the door, behind `--direct`, recorded at the next boot?"): "Yes for now. Record the reasoning in documentation"
+
+The lead's account, not the owner's words: revert is built as a door action for the deployment owner, recorded under their name. Self-serve version changes for a tenant are sized by the lead as more than 1 small pull request, so they are filed as the board task `tenant-self-serve-version-changes` and not built. Checkpoint keeps its direct path because moving it to the door would put the signing key on the server; "for now" is the owner's, so the documentation says it may be revisited.
+
+## 2026-12-29: `each` over a list parameter is put to 4 agents
+
+The owner, on the board task `money-types`, ask 2 ("Should `set billShares each $shares { … }`, one row per element of a list the caller sends, become settled syntax? `allocate` waits on it."): "do 2 antagonistic reasoning fables on the idea one pro one con and a third to make a decision on how it affects usability of Ordo Syntax. And a 4th to make a final decision with all the findings and execute the 4th agent's ruling."
+
+The lead's account: the outcome of the 4th agent is recorded on the task when it is in, as that agent's ruling made on the owner's instruction, not as the owner's own words on the syntax.

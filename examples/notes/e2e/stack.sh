@@ -262,7 +262,7 @@ fi
 # version a project pins is refused its load. A deployment holds few; the
 # stack holds them all.
 export ORDO_VERSIONS_MAX_LOADED=${ORDO_VERSIONS_MAX_LOADED:-16}
-for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR ORDO_DEPLOYMENT_OWNERS; do unset "$v"; done
+for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR; do unset "$v"; done
 # The deployment's people are the identity service's. A person who signed
 # in there with `ordo login` acts on the deployment's own space through
 # this door, as a real developer does.

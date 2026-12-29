@@ -173,10 +173,9 @@ decides what is enforced, with defaults.
 | Deployment owner | Runs the deployment: keys, backups, applying programs, recovery. Not a customer of the app. | `ordo apply`, `ordo keys`, `ordo verify`, environment |
 | Tenant owner | Owns one tenant: its members, invitations, shares and any setting the app developer exposes. | `std.space.invite`, `std.space.share`, `std.space.setAdmission` |
 
-Today a deployment owner is an ordinary principal named in
-`ORDO_DEPLOYMENT_OWNERS` and made owner of the deployment's own space at boot.
-**Ruled 2026-10-01, not built:** the deployment owner signs in separately, through
-the backend, with the console as the tool and its own credentials.
+The deployment owner signs in separately, at the identity service, with
+credentials of their own (`docs/howto-identity.md`). An app owner of the
+deployment's own space holds none of the deployment's own ops.
 
 **Guarantees.** A capability token can never apply a program. Applying needs a
 fresh passkey assertion from a human, so no integration or delegated agent can

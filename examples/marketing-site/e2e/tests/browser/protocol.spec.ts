@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused, deleteTenant, served } from '../support.js';
+import { stack, state, rows, refused, deleteTenant, served, deployment } from '../support.js';
 
 // The second origin is an actual HTTP page, not a mocked Ordo response.
 test('the browser permits an allowed origin and blocks private calls from an unlisted origin', async ({ ownerPage, context }) => {
@@ -108,7 +108,7 @@ test('tenant origin changes grant and remove actual browser access on both repli
   const admin = { Origin: stack().page, Authorization: `Bearer ${saved.token}`, 'X-Ordo-Space': 'system' };
   const principal = readFileSync(`${state}/browser-owner-principal`, 'utf8').trim();
   const tenant = (await rows(await request.post(`${stack().door}/op/std.space.create`, {
-    headers: { ...admin, 'Idempotency-Key': randomUUID() }, data: { name: `Embedded ${randomUUID()}`, owner: principal },
+    headers: { ...await deployment(), 'Idempotency-Key': randomUUID() }, data: { name: `Embedded ${randomUUID()}`, owner: principal },
   })))[0].space as string;
   const scoped = { ...admin, 'X-Ordo-Space': tenant };
   await served(request, scoped);

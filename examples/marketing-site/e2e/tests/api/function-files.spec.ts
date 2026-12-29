@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { test, expect } from '@playwright/test';
-import { owner, rows, refused, stack } from '../support.js';
+import { deployment, owner, rows, refused, stack } from '../support.js';
 
 test('file inspection runs as the caller, records outcomes and refuses a file from another campaign', async ({ request }) => {
   const headers = await owner(request);
@@ -28,20 +28,22 @@ test('file inspection runs as the caller, records outcomes and refuses a file fr
     expect(await good.text()).not.toContain(text);
     await refused(await request.post(url, { headers, data: { campaign: ids[1], file } }), 500, 'function_error');
     await refused(await request.post(url, { data: { campaign: ids[0], file } }), 403, 'access_denied');
+    const admin = await deployment();
     const recorded = await rows(await request.get(`${stack().door}/op/std.deployment.functionRuns`, {
-      headers, params: { function: 'inspectCampaignFile', tenant: 'system', limit: 2 },
+      headers: admin, params: { function: 'inspectCampaignFile', tenant: 'system', limit: 2 },
     }));
     expect(recorded).toHaveLength(2);
     expect(recorded[0].seq).toBeGreaterThan(recorded[1].seq);
     expect(recorded[1]).toMatchObject({ function: 'inspectCampaignFile', outcome: 'ok', wake: 'call' });
     expect(recorded[0].outcome).not.toBe('ok');
     for (const run of recorded) {
-      const detail = await request.get(`${stack().door}/op/std.deployment.functionRun`, { headers, params: { seq: run.seq } });
+      const detail = await request.get(`${stack().door}/op/std.deployment.functionRun`, { headers: admin, params: { seq: run.seq } });
       expect((await rows(detail))[0]).toMatchObject({ seq: run.seq, function: 'inspectCampaignFile' });
       expect(await detail.text()).not.toContain(text);
     }
     await refused(await request.get(`${stack().door}/op/std.deployment.functionRuns`), 403, 'access_denied');
-    await refused(await request.get(`${stack().door}/op/std.deployment.functionRun`, { headers, params: { seq: '999999999' } }), 404, 'not_found');
+    await refused(await request.get(`${stack().door}/op/std.deployment.functionRuns`, { headers }), 403, 'access_denied');
+    await refused(await request.get(`${stack().door}/op/std.deployment.functionRun`, { headers: admin, params: { seq: '999999999' } }), 404, 'not_found');
   } finally {
     for (const id of ids) await rows(await request.delete(`${stack().door}/op/deleteCampaign`, { headers, params: { id } }));
   }

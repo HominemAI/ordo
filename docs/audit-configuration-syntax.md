@@ -47,7 +47,7 @@ Layer is where the owner's principle puts the choice. "Where today" is env unles
 | `ORDO_RESEAL_*`, `ORDO_DECRYPT_SEEN_SECS` | env | deployment | no | Stay out |
 | `ORDO_RECOVERY_*` (delays, approvals, paths, codes) | env, console | tenant, app developer default | no | Declare recovery policy in `auth { recovery ... }`. Tenant tightens |
 | `ORDO_SUCCESSION_ENDS_GRANTS`, `ORDO_TENANT_PAUSE_ROLES`, `_RESUME_ROLES`, `_PAUSE_ANSWERS`, `ORDO_MEMBER_LEFT_NAME`, `ORDO_ACCOUNT_REMOVAL` | env, console | app developer | no | Declare beside `members` and `release member`. These name roles and retention of the app |
-| `ORDO_DELEGABLE_OPS`, `ORDO_DELEGATION_*`, `ORDO_ACCESS_TEMPLATE`, `ORDO_DEPLOYMENT_OWNERS` | env, console | app developer (ops, roles), deployment (owners, caps) | no | Declare `delegable` on the op and the role template in `acl`. Owners and caps stay env |
+| `ORDO_DELEGABLE_OPS`, `ORDO_DELEGATION_*`, `ORDO_ACCESS_TEMPLATE` | env, console | app developer (ops, roles), deployment (caps) | no | Declare `delegable` on the op and the role template in `acl`. Caps stay env |
 | `ORDO_SHARE_LINKS`, `_SHARE_LINK_*`, `ORDO_SHARE_MAX_SECS` | env, console | app developer, tenant | no | Declare per entity or `public` block (on or off, default lifetime, password rules). Lockout numbers stay deployment |
 | `ORDO_PG_HOST/PORT/USER/DB/PASSWORD`, `ORDO_DB_CREDENTIALS`, `_PASSWORD_FILE` | env, env file | deployment | no | Never in the file. Declare `needs database` only |
 | `ORDO_PG_POOL_*`, `_IDLE_SECS`, `_STATEMENT_TIMEOUT_MS`, `_TENANT_DIAL_*`, `_SPACE_RESERVE` | env, console | deployment | no | Stay out. Capacity tuning |

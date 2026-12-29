@@ -2,11 +2,16 @@
 //! nobody apply, and `ordo apply` names the settings that turn the identity
 //! service on (owner, 2026-12-27: the old paths are cleaned up). `--direct`
 //! stays as break-glass. And the commands that read a deployment, over the
-//! deployment as it boots.
+//! deployment as it boots, signed in through the identity service.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
 mod support;
+
+/// The identity service that signs the deployment owner in.
+#[allow(dead_code)]
+#[path = "../../ordo-host/tests/authz_support/identity.rs"]
+mod identity;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -35,7 +40,7 @@ op listNotes unbounded =
   note[title]
 "#;
 
-fn config(dir: &std::path::Path, db: &str, owners: &[&str]) -> RuntimeConfig {
+fn config(dir: &std::path::Path, db: &str) -> RuntimeConfig {
     let key = dir.join("master.key");
     let pass = dir.join("pass");
     std::fs::write(&pass, PASSPHRASE).expect("passphrase");
@@ -80,7 +85,7 @@ fn config(dir: &std::path::Path, db: &str, owners: &[&str]) -> RuntimeConfig {
         version_moves: Default::default(),
         delegable: Default::default(),
         access_template: Default::default(),
-        deployment_owners: owners.iter().map(|o| o.to_string()).collect(),
+        deployment_owners: Vec::new(),
         provisioning: Default::default(),
         recovery: Default::default(),
         second_factor: Default::default(),
@@ -150,11 +155,16 @@ impl Fresh {
         }
     }
 
-    fn boot(&self, owners: &[&str]) -> Booted {
+    fn boot(&self, identity: Option<&identity::Issuer>) -> Booted {
         let booted = self.server.block_on(async {
-            let rt = runtime::assemble(config(&self.dir, &self.db, owners))
+            let rt = runtime::assemble(config(&self.dir, &self.db))
                 .await
                 .expect("assembles");
+            if let Some(issuer) = identity {
+                let keys = issuer.keys();
+                keys.boot().await.expect("the identity service's keys");
+                rt.access.wire_identity_keys(keys);
+            }
             let app = runtime::door(&rt);
             // The served process beside it: its listener swaps the program in.
             tokio::spawn(runtime::serve(rt));
@@ -210,8 +220,8 @@ impl Fresh {
         deployment::run("apply", &args)
     }
 
-    /// Ask until the door answers `ask` with success: a named owner's row is
-    /// written on the swap the first program triggers.
+    /// Ask until the door answers `ask` with success: the running node serves
+    /// the first program some moments after it is applied.
     fn until_ok(&self, ask: impl Fn() -> Outcome) -> Outcome {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -230,14 +240,13 @@ fn refused_with(done: &Outcome, code: &str) {
     assert!(done.report.contains(code), "{}", done.report);
 }
 
-/// Nobody applies the first program through the door, an owner
-/// `ORDO_DEPLOYMENT_OWNERS` names included, and the refusal names the
-/// settings to set. Break-glass still works, and that owner's row comes
-/// with the program it applies.
+/// Nobody applies the first program through the door, and the refusal names
+/// the settings to set. Break-glass still works, and an app owner of the
+/// deployment's own space, just signed in, still applies nothing.
 #[test]
 fn without_the_identity_service_the_first_apply_is_refused_naming_its_settings() {
     let fresh = Fresh::new("refused");
-    let at = fresh.boot(&[OWNER]);
+    let at = fresh.boot(None);
     let owner = session(OWNER, Some(0));
     for who in [&owner, &session(STRANGER, Some(0))] {
         let refused = fresh.apply(&at, who, &["--no-wait"]);
@@ -259,7 +268,21 @@ fn without_the_identity_service_the_first_apply_is_refused_naming_its_settings()
 
     let first = fresh.apply_direct(&["--wait-secs", "60"]);
     assert_eq!(first.code, 0, "{}", first.report);
-    fresh.until_ok(|| fresh.apply(&at, &owner, &["--no-wait"]));
+    let pg = Pg {
+        db: fresh.db.clone(),
+        ..Pg::default()
+    };
+    pg.exec(&format!(
+        "INSERT INTO members (\"$space\", id, rev, principal, \"displayName\", kind, \
+         \"memberCount\", role, status, joined) VALUES \
+         ('{HOME}', 'mem_app_owner', 1, '{OWNER}', 'Ada', 'principal', 1, 'owner', 'active', \
+         CURRENT_DATE)"
+    ))
+    .expect("an app owner of the home space");
+    // A boot reads the row, so the refusal is the door's rule and not a
+    // membership it has not seen.
+    let at = fresh.boot(None);
+    refused_with(&fresh.apply(&at, &owner, &["--no-wait"]), "[access_denied]");
 }
 
 /// A program whose version declares one listener.
@@ -289,8 +312,9 @@ routine follow {
 fn the_commands_that_read_a_deployment_read_it_through_its_door() {
     let fresh = Fresh::new("reads");
     std::fs::write(&fresh.program, LISTENING).expect("program");
-    let at = fresh.boot(&[OWNER]);
-    let owner = session(OWNER, Some(0));
+    let issuer = identity::Issuer::start();
+    let at = fresh.boot(Some(&issuer));
+    let owner = issuer.person_fresh();
     let applied = fresh.apply_direct(&["--wait-secs", "60"]);
     assert_eq!(applied.code, 0, "{}", applied.report);
 

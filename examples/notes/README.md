@@ -667,9 +667,8 @@ a restart, and several can go in one restart.
 8. Restart, and read the startup log: `passkey relying party inf.smg.icu`,
    `provisioning self-serve on-signup`, and no `door:` line naming a tenant.
 
-**The program and the first owner.** Applying is step-up gated, so it needs a
-deployment owner's passkey token, and the first owner cannot exist before
-somebody signs in. So the order that needs no exception is:
+**The program and the first owner.** Applying over the door takes the
+deployment owner, signed in at the identity service (`docs/howto-identity.md`).
 
 1. Apply the program once through the database, the path
    `deploying.md` §4c gives for a first deployment:
@@ -679,9 +678,9 @@ somebody signs in. So the order that needs no exception is:
    account** with your account id, `usr_…`. (If you sign up before step 1, the
    sign-in works, no tenant is made, and the page shows the same id in its
    message.)
-3. Set `ORDO_DEPLOYMENT_OWNERS=<that id>` and restart. From now on
+3. Sign in as the deployment owner with `ordo login`. From now on
    `ordo apply examples/notes --host ordo.inf.smg.icu --space <the deployment's
-   own space> --token <your passkey token>` works over the door.
+   own space>` works over the door.
 
 **The page (N7).**
 

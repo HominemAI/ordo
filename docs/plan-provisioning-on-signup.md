@@ -1,5 +1,9 @@
 # Provisioning on sign-up: a tenant of one's own
 
+> **Superseded 2026-12-28:** `ORDO_DEPLOYMENT_OWNERS` (P0) is removed. Deployment
+> people sign in at the identity service, and they admit an app's first owner
+> (`howto-identity.md`, "Name an app's first owner").
+
 > **Answered 2026-09-29:** 60 sign-ups an hour and 5 per address by default, configurable; tenants of people who never return are kept, and deleting them is the app developer's decision. Section 6 is answered.
 
 Checklist `11-15` (the provisioning lifecycle). `bootstrap.md` §3.2, the

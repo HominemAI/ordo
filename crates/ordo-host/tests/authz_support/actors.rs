@@ -687,35 +687,28 @@ fn actor(token: &str, space: &str) -> Actor {
 
 /// Make every actor and object. Order matters only where one thing needs
 /// another; nothing here is spent by the matrix that runs after.
-pub fn build(d: &mut Deployment) -> World {
-    // ── the deployment owner ──
-    // `ORDO_DEPLOYMENT_OWNERS` names a principal, and a principal is minted
-    // when a person registers (`deploying.md`): Dana registers on the app's
-    // page, the deployment is restarted naming her, and she signs in to the
-    // deployment's own space.
-    let ddev = device(1, "deployment-owner");
+pub fn build(d: &mut Deployment, issuer: &super::identity::Issuer) -> World {
+    // ── the owner of the deployment's own space ──
+    // Dana registers on the app's page, the deployment owner admits her as
+    // an owner of that space, and she signs in there. She owns the app's
+    // data there and nothing of the deployment (4.3).
+    let ddev = device(1, "home-owner");
     let first = register(d, &ddev, "Dana", json!({}));
     assert_eq!(first.status, 200, "Dana registers: {}", first.text());
     let first = tenant_ready(d, first.json());
     let principal = principal_of(first["token"].as_str().expect("token"));
-    // A door with the identity service ignores the setting (step 8), so
-    // she is named on a boot without it, as before the cut-over; the
-    // next boot, with it, keeps her row as an owner of the home space.
-    d.restart(&[
-        ("ORDO_DEPLOYMENT_OWNERS", &principal),
-        ("ORDO_IDENTITY_URL", ""),
-    ]);
+    let admitted = op(
+        d,
+        HOME,
+        &issuer.person_fresh(),
+        "POST",
+        "std.space.admit",
+        &json!({"principal": principal, "role": "owner"}),
+    );
+    assert_eq!(admitted.status, 200, "Dana admitted: {}", admitted.text());
     // The removed claim code, with a value the old door refused: the
     // door boots and names it as ignored (owner, 2026-10-30).
-    d.restart(&[
-        ("ORDO_DEPLOYMENT_OWNERS", &principal),
-        ("ORDO_AUTH_CLAIM_CODE", "sometimes"),
-    ]);
-    assert!(
-        d.log()
-            .contains("ORDO_DEPLOYMENT_OWNERS is set and ignored"),
-        "the boot with the identity service does not name the ignored setting"
-    );
+    d.restart(&[("ORDO_AUTH_CLAIM_CODE", "sometimes")]);
     assert!(
         d.log().contains("ORDO_AUTH_CLAIM_CODE is set and ignored"),
         "the boot does not name the ignored claim code"
@@ -982,7 +975,7 @@ pub fn build(d: &mut Deployment) -> World {
     actors.insert("owner_stale", actor(&without_presence(&olga.token), &t1));
     actors.insert("manager_stale", actor(&without_presence(&max.token), &t1));
     actors.insert("t2_owner", actor(&carl.token, &t2));
-    actors.insert("deployment_owner", actor(&dana.token, HOME));
+    actors.insert("home_owner", actor(&dana.token, HOME));
     actors.insert("agent", actor(&tok_agent, &t1));
     actors.insert("expired", actor(&tok_expired, &t1));
     actors.insert("foreign_key", actor(&tok_foreign, &t1));

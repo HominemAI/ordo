@@ -137,11 +137,11 @@ async function person(name, { space } = {}) {
 async function ownerCmd() {
   const name = 'Olive (owner)';
   if (loadKeys()[name]) fail(`${name} is already in ${KEYS}. Delete the data directory to start again.`);
-  // No `space`: she is the owner because the server names her, not because
-  // the tenant admitted her.
+  // No `space`: she is not a member yet. serve.sh has the deployment owner
+  // admit her next.
   const p = await person(name);
   writeFileSync(join(DATA, 'owner'), p.principal);
-  console.log(`Registered ${name} as ${p.principal}; the door restarts with her as a deployment owner.`);
+  console.log(`Registered ${name} as ${p.principal}.`);
 }
 
 // ── data ───────────────────────────────────────────────────────────────────

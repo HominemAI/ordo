@@ -59,7 +59,7 @@ export ORDO_ACCESS_TEMPLATE='reportByProject=owner,manager; reportByPerson=owner
 export ORDO_MAIL_KIND=smtp ORDO_MAIL_FROM=teamspace@example.com ORDO_MAIL_HOST=localhost
 export ORDO_MAIL_PORT="$smtp_port" ORDO_MAIL_TLS=none ORDO_MAIL_SEND_SECS=1
 export ORDO_EGRESS_PRIVATE_HOSTS=localhost
-for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR ORDO_DEPLOYMENT_OWNERS; do unset "$v"; done
+for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR; do unset "$v"; done
 export ORDO_IDENTITY_URL="http://127.0.0.1:$identity_port" ORDO_IDENTITY_ORIGIN="http://localhost:$identity_port"
 export ORDO_IDENTITY_DEPLOYMENT=main
 start_door

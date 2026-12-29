@@ -21,11 +21,11 @@ export async function withDeployment(request: APIRequestContext, info: TestInfo,
   const isolated = `${state}-deploy`;
   await mkdir(isolated, { recursive: true });
   const ports = new Set<string>();
-  while (ports.size < 3) ports.add(await freePort());
-  const [door, doorB, page] = [...ports];
+  while (ports.size < 4) ports.add(await freePort());
+  const [door, doorB, page, identity] = [...ports];
   const fd = openSync(`${isolated}/stack.log`, 'w');
   const child = spawn('bash', ['stack.sh'], { cwd: here, detached: true, stdio: ['ignore', fd, fd], env: {
-    ...process.env, E2E_STATE: isolated, E2E_DOOR_PORT: door, E2E_DOOR_B_PORT: doorB, E2E_PAGE_PORT: page, ...env,
+    ...process.env, E2E_STATE: isolated, E2E_DOOR_PORT: door, E2E_DOOR_B_PORT: doorB, E2E_PAGE_PORT: page, E2E_IDENTITY_PORT: identity, ...env,
   } });
   closeSync(fd);
   const done = new Promise<void>((resolve, reject) => { child.once('exit', () => resolve()); child.once('error', reject); });
@@ -50,7 +50,7 @@ export async function withDeployment(request: APIRequestContext, info: TestInfo,
       const pids = await readFile(`${isolated}/host-pids`, 'utf8').catch(() => '');
       await mkdir(state, { recursive: true });
       await appendFile(`${state}/host-pids`, pids);
-      for (const log of ['stack', 'apply', 'door', 'door-b']) {
+      for (const log of ['stack', 'apply', 'identity', 'door', 'door-b']) {
         const body = await readFile(`${isolated}/${log}.log`).catch(() => undefined);
         if (body) await info.attach(`isolated-${log}`, { body, contentType: 'text/plain' });
       }

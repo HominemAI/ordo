@@ -4,8 +4,8 @@
 //! The site is public (`docs/howto-public.md`): a page with no sign-in reads
 //! four public ops, and its contact form is a public write. The test acts as
 //! `dev/serve.sh`, `dev/seed` and the page do. The site owner signs in as a
-//! guest, is named in `ORDO_DEPLOYMENT_OWNERS` on the next start, and writes
-//! the content into the deployment's own space. A visitor then calls the
+//! guest, is admitted by the deployment owner as the owner of the deployment's
+//! own space, and writes the content into it. A visitor then calls the
 //! door with no token at all.
 //!
 //! What it proves:
@@ -43,6 +43,14 @@ const PAGE_KEY: &str = "66666666666666666666666666666666666666666666666666666666
 
 /// The page, as it runs locally: Vite's dev server on the example's port.
 const PAGE: &str = "http://localhost:5183";
+
+/// The identity service that signs the deployment owner in.
+#[allow(dead_code)]
+#[path = "authz_support/identity.rs"]
+mod identity;
+
+static ISSUER: std::sync::LazyLock<identity::Issuer> =
+    std::sync::LazyLock::new(identity::Issuer::start);
 
 /// Every test boots a whole deployment with its own pools.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -131,13 +139,12 @@ async fn deployment_with_site(db: &str) {
 }
 
 /// A running deployment. Killed when dropped; its databases are dropped
-/// too unless it is being restarted.
+/// too.
 struct Deployment {
     port: u16,
     child: Child,
     db: String,
     log: std::path::PathBuf,
-    keep: bool,
 }
 
 impl Deployment {
@@ -194,7 +201,7 @@ impl Deployment {
             .env_remove("ORDO_CHECKPOINT_KEY")
             .env_remove("ORDO_SECURITY_CHECKPOINT_KEY")
             .env_remove("ORDO_EXIT_BUNDLE_DIR")
-            .env_remove("ORDO_DEPLOYMENT_OWNERS")
+            .envs(ISSUER.settings())
             .env_remove("ORDO_PUBLIC_HUMAN_CHECK")
             .env_remove("ORDO_PUBLIC_HUMAN_SECRET_FILE")
             .env_remove("ORDO_AUTH_HUMAN_CHECK_SECRET_FILE")
@@ -212,17 +219,24 @@ impl Deployment {
             child,
             db: db.to_string(),
             log,
-            keep: false,
         }
     }
 
-    /// Stop and start again on the same database, as a deployment owner who
-    /// edits a setting does.
-    fn restart(mut self, extra: &[(&str, &str)]) -> Deployment {
-        self.keep = true;
-        let db = self.db.clone();
-        drop(self);
-        Deployment::start(&db, extra)
+    /// The deployment owner admits `principal` to the deployment's own space
+    /// as its owner, as `ordo call std.space.admit` does.
+    fn admit_owner(&self, principal: &str) {
+        let bearer = format!("Bearer {}", ISSUER.person_fresh());
+        let sent = self.send(
+            "POST",
+            "/op/std.space.admit",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("X-Ordo-Space", HOME),
+                ("Content-Type", "application/json"),
+            ],
+            &json!({"principal": principal, "role": "owner"}).to_string(),
+        );
+        assert_eq!(sent.0, 200, "std.space.admit: {sent:?}");
     }
 
     /// What the server has printed so far.
@@ -275,9 +289,10 @@ impl Deployment {
     }
 
     /// How many requests the server has slowed in `window`, from its own
-    /// `ordo_public_slowed_total` counter, read as the owner.
-    fn slowed(&self, o: &Owner, window: &str) -> u64 {
-        let bearer = format!("Bearer {}", o.token);
+    /// `ordo_public_slowed_total` counter, read as the
+    /// deployment owner.
+    fn slowed(&self, window: &str) -> u64 {
+        let bearer = format!("Bearer {}", ISSUER.person_fresh());
         let (status, _, text) = self.send_text(
             "GET",
             "/metrics",
@@ -371,9 +386,6 @@ impl Drop for Deployment {
             eprintln!("--- the server log is in ordo-site-last.log ---");
         }
         let _ = std::fs::remove_file(&self.log);
-        if self.keep {
-            return;
-        }
         // Every person's tenant has a database of its own.
         let control = Pg {
             db: self.db.clone(),
@@ -435,8 +447,7 @@ fn names(rows: &[Value], key: &str) -> Vec<String> {
         .collect()
 }
 
-/// The site owner: a guest whose principal the next start names in
-/// `ORDO_DEPLOYMENT_OWNERS`, as `dev/seed` and `dev/serve.sh` do.
+/// The site owner: a guest the deployment owner admits, as `dev/seed` does.
 struct Owner {
     token: String,
     principal: String,
@@ -476,18 +487,19 @@ fn write(d: &Deployment, o: &Owner, op: &str, params: Value) -> String {
         .to_string()
 }
 
-/// Boot, sign the owner in, and start again naming them, as `dev/seed`
-/// does.
+/// Boot, sign the owner in, and have the deployment owner admit them, as
+/// `dev/seed` does.
 async fn owned_site(db: &str, extra: &[(&str, &str)]) -> (Deployment, Owner) {
-    let first = Deployment::boot(db, extra).await;
-    let owner = sign_in_owner(&first);
-    let mut settings: Vec<(&str, &str)> = extra.to_vec();
-    settings.push(("ORDO_DEPLOYMENT_OWNERS", &owner.principal));
-    let d = first.restart(&settings);
+    let d = Deployment::boot(db, extra).await;
+    let owner = sign_in_owner(&d);
+    d.admit_owner(&owner.principal);
     eventually("the owner may write the deployment's space", || {
         let (status, _) = d.op(&owner.token, "GET", "enquiryList", json!({}));
         (status == 200).then_some(())
     });
+    // They own the site, and nothing of the deployment.
+    let (status, out) = d.op(&owner.token, "GET", "std.deployment.tenants", json!({}));
+    assert_eq!(status, 403, "{out}");
     (d, owner)
 }
 
@@ -653,7 +665,7 @@ async fn the_human_check_is_on_unless_the_deployment_turns_it_off() {
 async fn proxy_mode_slows_a_busy_visitor_through_the_real_socket() {
     let _serial = SERIAL.lock().await;
     const DELAY: Duration = Duration::from_millis(500);
-    let (d, owner) = owned_site(
+    let (d, _owner) = owned_site(
         "ordo_site_proxy",
         &[
             ("ORDO_PROXY_HEADER", "X-Forwarded-For"),
@@ -673,20 +685,12 @@ async fn proxy_mode_slows_a_busy_visitor_through_the_real_socket() {
     for _ in 0..2 {
         timed("203.0.113.9");
     }
-    assert_eq!(
-        d.slowed(&owner, "visit"),
-        0,
-        "two visits are within the limit"
-    );
+    assert_eq!(d.slowed("visit"), 0, "two visits are within the limit");
     let took = timed("203.0.113.9");
-    assert_eq!(d.slowed(&owner, "visit"), 1, "the third is slowed");
+    assert_eq!(d.slowed("visit"), 1, "the third is slowed");
     assert!(took >= DELAY, "slowed, still served: {took:?}");
     timed("203.0.113.10");
-    assert_eq!(
-        d.slowed(&owner, "visit"),
-        1,
-        "another visitor is not slowed"
-    );
+    assert_eq!(d.slowed("visit"), 1, "another visitor is not slowed");
     d.stop_quietly();
 }
 
@@ -697,7 +701,7 @@ async fn proxy_mode_slows_a_busy_visitor_through_the_real_socket() {
 async fn the_address_limits_slow_and_never_refuse_in_proxy_mode() {
     let _serial = SERIAL.lock().await;
     const DELAY: Duration = Duration::from_millis(500);
-    let (d, owner) = owned_site(
+    let (d, _owner) = owned_site(
         "ordo_site_limits",
         &[
             ("ORDO_PROXY_HEADER", "X-Forwarded-For"),
@@ -727,37 +731,21 @@ async fn the_address_limits_slow_and_never_refuse_in_proxy_mode() {
         let (status, _, _) = post("/auth/link", wrong.clone(), "203.0.113.9");
         assert_eq!(status, 403);
     }
-    assert_eq!(
-        d.slowed(&owner, "link_miss"),
-        0,
-        "two misses are within the limit"
-    );
+    assert_eq!(d.slowed("link_miss"), 0, "two misses are within the limit");
     let (status, answer, took) = post("/auth/link", wrong.clone(), "203.0.113.9");
     assert_eq!(status, 403, "the same refusal, never 429: {answer}");
-    assert_eq!(d.slowed(&owner, "link_miss"), 1, "the third miss is slowed");
+    assert_eq!(d.slowed("link_miss"), 1, "the third miss is slowed");
     assert!(took >= DELAY, "slowed: {took:?}");
     post("/auth/link", wrong, "203.0.113.10");
-    assert_eq!(
-        d.slowed(&owner, "link_miss"),
-        1,
-        "another address is not slowed"
-    );
+    assert_eq!(d.slowed("link_miss"), 1, "another address is not slowed");
 
     let begin = json!({"method": "passkey"});
     let (status, answer, _) = post("/auth/register", begin.clone(), "198.51.100.7");
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(
-        d.slowed(&owner, "signup"),
-        0,
-        "the first sign-up is not slowed"
-    );
+    assert_eq!(d.slowed("signup"), 0, "the first sign-up is not slowed");
     let (status, answer, took) = post("/auth/register", begin, "198.51.100.7");
     assert_eq!(status, 200, "slowed, still served: {answer}");
-    assert_eq!(
-        d.slowed(&owner, "signup"),
-        1,
-        "the second sign-up is slowed"
-    );
+    assert_eq!(d.slowed("signup"), 1, "the second sign-up is slowed");
     assert!(took >= DELAY, "slowed: {took:?}");
     d.stop_quietly();
 }

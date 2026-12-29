@@ -18,7 +18,7 @@ import { promisify } from 'node:util';
 import { expect, test, type APIRequestContext, type TestInfo } from '@playwright/test';
 import { withDeployment } from '../deployment.js';
 import { sql } from '../reads.js';
-import { owner, rows, stack, state } from '../support.js';
+import { deployment, owner, rows, stack, state } from '../support.js';
 
 const exec = promisify(execFile);
 const LISTENER = 'stampPageEdits:marketing.pageEdits.created';
@@ -30,7 +30,7 @@ type Site = {
   s: ReturnType<typeof stack>;
   /** The deployment owner, in `system`. */
   admin: Record<string, string>;
-  /** The same person, in the test's own tenant. */
+  /** The site's owner, in the test's own tenant. */
   member: Record<string, string>;
   /** The tenant. Its database has the same name. */
   space: string;
@@ -40,8 +40,9 @@ type Site = {
 
 async function withSite(request: APIRequestContext, info: TestInfo, env: Record<string, string>, use: (site: Site) => Promise<void>) {
   await withDeployment(request, info, async s => {
-    const admin = await owner(request, 'owner', { state: isolated, door: s.door, page: s.page });
-    const site = await tenant({ s, admin, member: admin, space: 'system', doors: [s.door, s.doorB], request });
+    const admin = await deployment({ state: isolated, page: s.page });
+    const member = await owner(request, 'owner', { state: isolated, door: s.door, page: s.page });
+    const site = await tenant({ s, admin, member, space: 'system', doors: [s.door, s.doorB], request });
     await ticks(site, 2);
     await use(site);
   }, { E2E_NO_BROWSER: '1', ...env });
@@ -53,7 +54,7 @@ async function tenant(site: Site): Promise<Site> {
   const space = (await rows(await site.request.post(`${site.s.door}/op/std.space.create`, {
     headers: { ...site.admin, 'Idempotency-Key': randomUUID() }, data: { name: `Runs ${randomUUID()}`, owner: principal },
   })))[0]!.space as string;
-  const made = { ...site, space, member: { ...site.admin, 'X-Ordo-Space': space } };
+  const made = { ...site, space, member: { ...site.member, 'X-Ordo-Space': space } };
   for (const door of made.doors) {
     await expect.poll(async () => (await made.request.get(`${door}/op/pageEditList`, { headers: made.member })).status()).toBe(200);
   }
@@ -180,11 +181,11 @@ async function holdUpdates(site: Site, table: 'pageEdits' | '$logconsumers') {
   };
 }
 
-/** The host processes: stack.sh writes the bootstrap host, then replica A, then B. */
-async function hosts(): Promise<[number, number, number]> {
+/** The host processes: stack.sh writes replica A, then B. */
+async function hosts(): Promise<[number, number]> {
   const pids = (await readFile(`${isolated}/host-pids`, 'utf8')).trim().split('\n').map(Number);
-  expect(pids).toHaveLength(3);
-  return pids as [number, number, number];
+  expect(pids).toHaveLength(2);
+  return pids as [number, number];
 }
 
 // Before the fix (`open_window`, table `$triggerdrains`), 2 replicas that read
@@ -211,7 +212,7 @@ test('one change starts one run while 2 replicas drain together', async ({ reque
     await drained(site);
     expect(await stamps(site)).toEqual(once(ids));
 
-    const [, , b] = await hosts();
+    const [, b] = await hosts();
     let paused = false;
     let hold: Awaited<ReturnType<typeof holdUpdates>> | undefined;
     try {
@@ -281,7 +282,7 @@ test('changes batched in the same second each get their run', async ({ request }
 test('a run held by a replica that is killed is finished by the other, once', async ({ request }, info) => {
   test.setTimeout(300_000);
   await withSite(request, info, { ORDO_TRIGGERS_LEASE_SECS: '15' }, async site => {
-    const [first, a, b] = await hosts();
+    const [a, b] = await hosts();
     let restarted: ReturnType<typeof spawn> | undefined;
     let ended: Promise<void> | undefined;
     let paused = false;
@@ -346,7 +347,7 @@ test('a run held by a replica that is killed is finished by the other, once', as
         if (log) await info.attach('isolated-door-a-restarted', { body: log, contentType: 'text/plain' });
       }
       // A killed host writes no coverage profile, so it is not listed for one.
-      await writeFile(`${isolated}/host-pids`, [first, b, ...(restarted?.pid ? [restarted.pid] : [])].join('\n') + '\n');
+      await writeFile(`${isolated}/host-pids`, [b, ...(restarted?.pid ? [restarted.pid] : [])].join('\n') + '\n');
     }
   });
 });
@@ -356,8 +357,7 @@ test('a run held by a replica that is killed is finished by the other, once', as
 // for its own edits to age past it, then prunes them away.
 test('after a prune, a change runs once and nothing is run again', async ({ request }, info) => {
   test.setTimeout(300_000);
-  // The owner here is a guest session, which cannot give the reauth a prune asks for.
-  const env = { ORDO_STEP_UP_EXEMPT_OPS: 'std.deployment.pruneLog', ORDO_LOG_UNDO_HORIZON_SECS: '60', ORDO_CHECKPOINT_KEY: '3'.repeat(64), ORDO_CHECKPOINT_KEY_ID: 'e2e' };
+  const env = { ORDO_LOG_UNDO_HORIZON_SECS: '60', ORDO_CHECKPOINT_KEY: '3'.repeat(64), ORDO_CHECKPOINT_KEY_ID: 'e2e' };
   await withSite(request, info, env, async site => {
     const hostEnv = JSON.parse(await readFile(`${isolated}/host-env.json`, 'utf8')) as Record<string, string>;
     const ordo = async (...args: string[]) => (await exec(site.s.ordo, args, { env: { ...process.env, ...hostEnv }, timeout: 240_000 })).stdout;

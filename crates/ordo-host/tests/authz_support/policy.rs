@@ -224,7 +224,7 @@ pub const ACTORS: &[(&str, Kind)] = &[
         },
     ),
     (
-        "deployment_owner",
+        "home_owner",
         Kind::Role {
             role: Role::Owner,
             fresh: true,
@@ -244,7 +244,7 @@ pub const ACTORS: &[(&str, Kind)] = &[
 /// The actors whose op cells run in the home space and in a tenant, since
 /// the realm table answers differently in each.
 pub fn in_both_spaces(actor: &str) -> bool {
-    actor.starts_with("deployment_") && actor != "deployment_owner" || actor == "machine_key"
+    actor.starts_with("deployment_") || actor == "machine_key"
 }
 
 pub fn kind_of(actor: &str) -> Kind {
@@ -280,10 +280,11 @@ pub enum OpClass {
     Admin,
     /// The tenant owner alone.
     OwnerOnly,
-    /// The deployment's own: the door lets an owner of any space through
+    /// The deployment's own: the door lets the owner of a tenant through
     /// (the role profile is deployment-wide, `lib.rs` §8r) and the op
-    /// answers only in the deployment's own space. The rows in `rows.rs`
-    /// call the reads for real in a tenant.
+    /// answers only in the deployment's own space, where the door refuses
+    /// every app session. The rows in `rows.rs` call the reads for real in a
+    /// tenant.
     Deployment,
     /// Served to nobody here: not wired in this configuration (exit,
     /// import, attestation, buckets) or closed to every role until the app
@@ -436,6 +437,18 @@ fn role_reaches(class: OpClass, role: Role) -> bool {
     }
 }
 
+/// An act on the deployment, not on a space. `std.peer.setGrantee` is a
+/// space owner's own, and runs in the space the person is in.
+fn the_deployments_own(name: &str, class: OpClass) -> bool {
+    class == OpClass::Deployment && name != "std.peer.setGrantee"
+        || [
+            "std.space.create",
+            "std.space.reap",
+            "std.space.succeedOwner",
+        ]
+        .contains(&name)
+}
+
 /// The door's answer to a probe of `op` (an unknown parameter, so nothing
 /// runs) by `actor` in its own space.
 pub fn expect_op(name: &str, kind: ordo_api::OpKind, actor: &str) -> (Expect, Mark) {
@@ -521,6 +534,11 @@ pub fn expect_op_in(
 ) -> (Expect, Mark) {
     let class = op_class(name).expect("the guard checked every op has a class");
     let holds = |e| (e, Mark::Holds);
+    // An app owner of the deployment's own space is no deployment person, and
+    // a reauth would not make them one (4.3).
+    if actor == "home_owner" && the_deployments_own(name, class) {
+        return holds(Expect::Denied);
+    }
     match kind_of(actor) {
         k @ (Kind::Deployment { .. } | Kind::Machine) => {
             holds(deployment_op(name, kind, k, space == HOME))
@@ -570,8 +588,8 @@ pub enum RouteRule {
     /// The matrix's live persons carry sign-in presence, which the op path
     /// accepts and these routes do not, so this is the stable answer.
     NeedsPresence,
-    /// The deployment owner in the deployment's own space gets `pass`;
-    /// everybody else `Denied` (`lib.rs`: the deployment's own surfaces).
+    /// A deployment person or a machine key gets `pass`; everybody else
+    /// `Denied`, an app owner of the deployment's own space included.
     DeploymentOwner(Expect),
     /// A door route; the probe's expectation is computed per actor in
     /// [`expect_route`].
@@ -720,15 +738,13 @@ pub fn expect_route(method: &str, path: &str, actor: &str) -> (Expect, Mark) {
         } else {
             Expect::Unauth
         }),
-        RouteRule::DeploymentOwner(e) => holds(
-            if actor == "deployment_owner"
-                || matches!(kind, Kind::Deployment { .. } | Kind::Machine)
-            {
+        RouteRule::DeploymentOwner(e) => {
+            holds(if matches!(kind, Kind::Deployment { .. } | Kind::Machine) {
                 e
             } else {
                 Expect::Denied
-            },
-        ),
+            })
+        }
         RouteRule::Door => expect_door_route(method, path, actor, kind),
     }
 }
@@ -743,7 +759,7 @@ fn expect_door_route(method: &str, path: &str, actor: &str, kind: Kind) -> (Expe
         Kind::Role { role, .. } => Some(role),
         _ => None,
     };
-    let in_t1 = !["t2_owner", "deployment_owner"].contains(&actor);
+    let in_t1 = !["t2_owner", "home_owner"].contains(&actor);
     // A deployment token reaches no app route (plan 4.3: any app op, any
     // space, denied). `/security/events` is a platform surface on the
     // open tenant list: the realm table decides it.

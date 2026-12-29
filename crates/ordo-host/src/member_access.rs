@@ -105,7 +105,7 @@ impl AccessChecker for MemberAccess {
     fn versions_disagree(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
         None
     }
-    fn no_identity_service(&self, _token: &str) -> Option<String> {
+    fn needs_deployment_token(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {
         None
     }
     fn grant_killed(&self, _token: &str, _space: &str, _op: &str) -> Option<String> {

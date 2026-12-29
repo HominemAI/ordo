@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { expect, type APIRequestContext, type APIResponse } from '@playwright/test';
+import { deploymentToken } from '../../../e2e-common/deployment-owner.mjs';
 export const state = process.env['E2E_STATE'] ?? fileURLToPath(new URL('../.stack', import.meta.url));
 export const stack = (): { door: string; doorB: string; page: string; ordo: string; psql: string; program: string; pg: { host: string; port: string; user: string; db: string } } => JSON.parse(readFileSync(`${state}/stack.json`, 'utf8'));
 export async function owner(request: APIRequestContext, account = 'owner', from: { state: string; door: string; page: string } = { state, ...stack() }) {
@@ -10,6 +11,15 @@ export async function owner(request: APIRequestContext, account = 'owner', from:
   });
   expect(response.status(), await response.text()).toBe(200);
   return { Origin: from.page, Authorization: `Bearer ${(await response.json()).token}`, 'X-Ordo-Space': 'system' };
+}
+/**
+ * The deployment owner, signed in at the identity service, in the
+ * deployment's own space. The site's owners own the app's data there and
+ * nothing of the deployment.
+ */
+export async function deployment(from: { state: string; page: string } = { state, ...stack() }) {
+  const token = await deploymentToken(`${from.state}/deployment-owner.json`);
+  return { Origin: from.page, Authorization: `Bearer ${token}`, 'X-Ordo-Space': 'system' };
 }
 export async function rows(response: APIResponse): Promise<Record<string, any>[]> {
   expect(response.status(), await response.text()).toBe(200);

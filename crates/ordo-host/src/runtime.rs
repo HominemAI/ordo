@@ -58,7 +58,7 @@ mod serving;
 mod supervisor;
 
 pub use access::{refresh_access, refresh_access_for, SwappableAccess};
-pub use assemble::{assemble, assemble_embedded, Runtime, TriggerWiring};
+pub use assemble::{assemble, assemble_dev, assemble_embedded, Runtime, TriggerWiring};
 pub use blob::blob_from_env;
 pub(crate) use blob::blob_needed;
 pub use config::{

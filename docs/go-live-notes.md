@@ -82,13 +82,14 @@ You should see: `https://notes.inf.smg.icu` loads the sign-in page. A build with
 
 ## 7. Sign in as the first owner
 
-1. Open `https://notes.inf.smg.icu` and sign up with a passkey.
-2. Find **About this account** and copy the account id, `usr_...`.
-3. Add `ORDO_DEPLOYMENT_OWNERS=<your-usr-id>` to the environment and restart.
-4. From now on you can apply over the door:
-   `ordo apply examples/notes --host ordo.inf.smg.icu --space <the-deployment-space> --token <your-passkey-token>`
+1. Open `https://notes.inf.smg.icu` and sign up with a passkey. That is your
+   own notes account, like anyone's.
+2. Sign in as the deployment owner at the identity service: `ordo login`
+   (`howto-identity.md`, section 7).
+3. From now on you can apply over the door:
+   `ordo apply examples/notes --host ordo.inf.smg.icu --space <the-deployment-space>`
 
-You should see: the page shows your `usr_...` id, and the restart log shows no error.
+You should see: `ordo whoami` names you, and the apply runs.
 
 ## 8. Smoke test
 

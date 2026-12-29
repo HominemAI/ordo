@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
-import { stack, state, rows, refused, deleteTenant, served } from '../support.js';
+import { stack, state, rows, refused, deleteTenant, served, deployment } from '../support.js';
 
 test('a tenant owner adds, rotates and retires a sign-in connection without exposing its secret', async ({ ownerPage, request }) => {
   const saved = await ownerPage.evaluate(() => JSON.parse(sessionStorage.getItem('lumen.studio')!));
   const admin = { Origin: stack().page, Authorization: `Bearer ${saved.token}`, 'X-Ordo-Space': 'system' };
   const principal = readFileSync(`${state}/browser-owner-principal`, 'utf8').trim();
   const tenant = (await rows(await request.post(`${stack().door}/op/std.space.create`, {
-    headers: { ...admin, 'Idempotency-Key': randomUUID() }, data: { name: `Identity ${randomUUID()}`, owner: principal },
+    headers: { ...await deployment(), 'Idempotency-Key': randomUUID() }, data: { name: `Identity ${randomUUID()}`, owner: principal },
   })))[0].space as string;
   const headers = { ...admin, 'X-Ordo-Space': tenant };
   await served(request, headers);

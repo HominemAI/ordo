@@ -961,12 +961,6 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
-        "ORDO_DEPLOYMENT_OWNERS",
-        "Enrolment and admission",
-        r#"none"#,
-        r#""#,
-    ),
-    s(
         "ORDO_APEX_DOMAIN",
         "Passkeys and presence",
         r#"none, required with passkey"#,

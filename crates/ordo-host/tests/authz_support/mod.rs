@@ -577,7 +577,6 @@ fn spawn(
         )
         .env("ORDO_SHARE_LINK_PASSWORD_TRIES", LINK_TRIES.to_string())
         .env("ORDO_SHARE_LINK_PASSWORD_LOCK_SECS", "900")
-        .env_remove("ORDO_DEPLOYMENT_OWNERS")
         .env_remove("ORDO_PG_ROUTING")
         .env_remove("ORDO_TENANT_CREDENTIALS")
         .env_remove("ORDO_TENANT_CREDENTIALS_DIR")

@@ -6,29 +6,6 @@ use std::sync::Arc;
 
 use super::config::{required, BlobRouting, BootRefusal, RuntimeConfig};
 
-/// One line per named deployment owner, so the log says what the boot did.
-pub(super) fn report_deployment_owners(
-    done: Vec<(String, crate::provision::OwnerOutcome)>,
-    home: &str,
-) {
-    use crate::provision::OwnerOutcome;
-    for (principal, outcome) in done {
-        match outcome {
-            OwnerOutcome::Added => {
-                println!("deployment owner {principal}: added to `{home}` as owner")
-            }
-            OwnerOutcome::AlreadyOwner => {}
-            OwnerOutcome::Kept { role, status } => println!(
-                "deployment owner {principal}: already holds a {status} `{role}` row in \
-                 `{home}` and it was left alone"
-            ),
-            OwnerOutcome::Waiting(why) => {
-                println!("deployment owner {principal}: not written yet, {why}")
-            }
-        }
-    }
-}
-
 /// Which tenant credential provider the deployment configured:
 /// `ORDO_TENANT_CREDENTIALS`.
 ///

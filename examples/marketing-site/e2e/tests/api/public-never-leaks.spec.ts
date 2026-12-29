@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { test, expect, type APIRequestContext } from '@playwright/test';
-import { stack, owner, rows, refused, sameRefusal, normalize } from '../support.js';
+import { deployment, stack, owner, rows, refused, sameRefusal, normalize } from '../support.js';
 const unique = (word: string) => `${word}-${randomUUID()}`;
 const contact = () => ({ name: unique('Visitor'), email: `${randomUUID()}@example.org`, company: 'Public test', message: unique('Original message') });
 const read = (request: APIRequestContext, op: string) => request.get(`${stack().door}/op/${op}`);
@@ -92,7 +92,7 @@ test('a signed-in owner calling a public op gets the ordinary path', async ({ re
 // One worker, no retries, and a unique product argument keep counter deltas
 // isolated. This suite deliberately does not consume the 1000-write quota.
 test('public requests are counted, and an unknown op mints no series', async ({ request }) => {
-  const headers = await owner(request);
+  const headers = await deployment();
   const metrics = async () => {
     const response = await request.get(`${stack().door}/metrics`, { headers });
     expect(response.status(), await response.text()).toBe(200);

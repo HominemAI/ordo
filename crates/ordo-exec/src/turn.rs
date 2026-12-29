@@ -512,7 +512,7 @@ pub(crate) struct Opened {
     /// What its first statement said, for the caller to handle on `tx`.
     pub(crate) read: Result<(), PoolError>,
     /// Whose way it is in until it ends, if anyone's. It then has a limit
-    ([`InTheWay::most`]).
+    /// ([`InTheWay::most`]).
     pub(crate) in_the_way: Option<InTheWay>,
     /// Set when it holds up others of the tenant. To be kept until `tx` has
     /// ended.

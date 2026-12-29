@@ -654,7 +654,8 @@ fn door_of(
     let Some(space) = text(bound, "space").filter(|s| !s.trim().is_empty()) else {
         return Err(crate::environments::EnvironmentRefusal::Door(
             "an address needs the space that deployment answers its deploy ops in: \
-             `--space <its ORDO_SPACE>`"
+             `ordo environments door <name> <address> <its ORDO_SPACE> \
+             --reason \"...\"`"
                 .to_string(),
         ));
     };

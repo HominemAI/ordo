@@ -274,7 +274,7 @@ impl Target {
             return Err(WindowRefusal::Input(format!(
                 "a window lists at most {max} tenants (windows.max_tenants); this one lists \
                  {n}. Use `except` with the tenants left out, or `all`, or raise it with \
-                 `ordo versions set windows.max_tenants <n>`"
+                 `ordo versions set windows.max_tenants <n> --reason \"...\"`"
             )));
         }
         Ok(())
@@ -452,7 +452,7 @@ impl std::fmt::Display for WindowRefusal {
             WindowRefusal::Input(why) => write!(f, "window refused: {why}"),
             WindowRefusal::UnknownTenants(ids) => write!(
                 f,
-                "no tenant {}: {}. `ordo space list` names the tenants there are",
+                "no tenant {}: {}. `ordo fleet` names the tenants there are",
                 if ids.len() == 1 { "is" } else { "are" },
                 ids.join(", ")
             ),
@@ -496,7 +496,7 @@ pub fn check_message(text: &str, max: usize) -> Result<String, WindowRefusal> {
     if n > max {
         return Err(WindowRefusal::Input(format!(
             "a message is at most {max} characters (windows.max_message_chars); this one is \
-             {n}. `ordo versions set windows.max_message_chars <n>` raises it"
+             {n}. `ordo versions set windows.max_message_chars <n> --reason \"...\"` raises it"
         )));
     }
     Ok(text.to_string())
@@ -574,7 +574,7 @@ pub fn check_schedule(s: &Schedule, now: i64, limits: &WindowLimits) -> Result<(
                 return Err(WindowRefusal::Input(format!(
                     "a cron window gives at most {max} times (windows.max_times_per_window) in \
                      the {} months the list covers (windows.list_months back and ahead); \
-                     `{cron}` gives {n}. `ordo versions set windows.max_times_per_window <n>` \
+                     `{cron}` gives {n}. `ordo versions set windows.max_times_per_window <n> --reason \"...\"` \
                      raises it",
                     limits.list_months * 2
                 )));
@@ -796,7 +796,7 @@ impl<'a> Windows<'a> {
             Some(r) if r.chars().count() > limits.max_reason_chars => {
                 return Err(WindowRefusal::Input(format!(
                     "a skip's reason is at most {} characters (windows.max_reason_chars); this \
-                     one is {}. `ordo versions set windows.max_reason_chars <n>` raises it",
+                     one is {}. `ordo versions set windows.max_reason_chars <n> --reason \"...\"` raises it",
                     limits.max_reason_chars,
                     r.chars().count()
                 )))

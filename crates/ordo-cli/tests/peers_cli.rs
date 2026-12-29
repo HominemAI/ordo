@@ -5,10 +5,12 @@
 //! these commands call.
 //!
 //! A regression looks like a command that runs with no host, or accepts a
-//! flag it does not read.
+//! flag it does not read, or an apply that registers a registered key again.
 
 mod support;
+use serde_json::json;
 use support::deployment;
+use support::fake_door::{row, serve};
 
 #[test]
 fn peers_refuses_what_it_cannot_do_and_names_the_fix() {
@@ -188,4 +190,77 @@ fn rotate_key_sends_no_identity_token() {
         "{}",
         out.report
     );
+}
+
+/// `ordo apply --host` of a file with a `peer` block registers the grantee
+/// key with the token it holds when the deployment says it is not
+/// registered, and a later apply only asks (G9).
+#[test]
+fn apply_registers_the_grantee_key_once() {
+    std::env::remove_var("ORDO_HOST");
+    let dir = std::env::temp_dir().join(format!("ordo-peers-apply-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("viewer.ordo");
+    std::fs::write(
+        &file,
+        "domain viewer @ 1.0.0\n\npeer journal {\n  std.notes.list\n}\n",
+    )
+    .expect("write program");
+
+    let registered = std::sync::atomic::AtomicBool::new(false);
+    let door = serve(move |c| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if c.op() == ordo_host::peer_ops::KEY_STATUS {
+            row(json!({ "registered": registered.load(SeqCst) }))
+        } else if c.op() == ordo_host::peer_ops::REGISTER_KEY {
+            registered.store(true, SeqCst);
+            row(json!({
+                "granteeKey": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "version": 1,
+                "registered": true,
+            }))
+        } else if c.op() == ordo_host::apply_op::APPLY {
+            row(json!({
+                "version": "1.0.0", "ordinal": 1, "notes": [],
+                "schema": { "state": "matches", "pending": 0 }, "stored": "written",
+                "activation": { "state": "alreadyActive", "version": "1.0.0" },
+                "tenants": { "advanced": 0, "current": 0, "held": [] },
+            }))
+        } else {
+            row(json!({}))
+        }
+    });
+    let apply = || deployment::run("apply", &door.args(&[file.to_str().unwrap(), "--no-wait"]));
+    let registrations = || {
+        door.seen()
+            .into_iter()
+            .filter(|c| c.op() == ordo_host::peer_ops::REGISTER_KEY)
+            .collect::<Vec<_>>()
+    };
+
+    let out = apply();
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report.starts_with(
+            "peer key    registered grantee key v1 (bbbbbbbb) at the identity service\n"
+        ),
+        "{}",
+        out.report
+    );
+    let sent = registrations();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["token"], "t", "{}", sent[0].body);
+
+    let out = apply();
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert!(!out.report.contains("peer key"), "{}", out.report);
+    assert_eq!(registrations().len(), 1, "a registered key is only asked");
+
+    let out = deployment::run("peers", &door.args(&["register-key"]));
+    assert_eq!(out.code, 0, "{}", out.report);
+    assert_eq!(
+        out.report,
+        "peer key    already registered at the identity service\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1809,7 +1809,6 @@ except its `DOOR` address.
 | `ORDO_AUTH_PROVISIONING` | `auto-onboard` | `auto-onboard` when strangers may sign up. `invite-only` (the default) when every person arrives by invitation. |
 | `ORDO_PROVISION_SELF_SERVE` | `on-signup` | `on-signup` for a tenant per person. `off` (the default) when you place people in tenants yourself. |
 | `ORDO_AUTH_SECOND_FACTOR` | unset (`enabled`) | `off`, `enabled`, `required` or `required-for-non-passkey`. Passkey sign-in works with the default. |
-| `ORDO_DEPLOYMENT_OWNERS` | unset | Your own account id (`usr_...`), set after you have signed up once. It lets you apply a program over the door as yourself. |
 
 Two more changes are not sign-in settings. The page needs its door address
 at build time, and the deployment needs real keys and a real database
@@ -1818,9 +1817,12 @@ step-by-step for the notes app, and it checks each step with what you
 should see. `docs/deploying.md` §4c has the full first-deployment sequence,
 §5 the sign-in routes and §5b the CORS rules.
 
-Find your account id for `ORDO_DEPLOYMENT_OWNERS` the way the notes page
-does: it prints it under "About this account", read from the token by
-`principalOf` in `web/src/token.ts`.
+You deploy as the deployment owner, who signs in at the identity service and
+is no user of the app (`docs/howto-identity.md`). To make a user of the app
+an owner of the deployment's own space, see "Name an app's first owner"
+there. It takes the user's account id (`usr_...`). The notes page prints it
+under "About this account", read from the token by `principalOf` in
+`web/src/token.ts`.
 
 Before you go live, run through the notes smoke test in
 `docs/go-live-notes.md` step 8. Sign up as a second person in a private

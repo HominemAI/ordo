@@ -321,6 +321,8 @@ standard input, never from the command line:
 ordo secret set openaiKey --host <h> --space <s> < openai-key.txt
 ```
 
+- Under `ordo dev`, add `--token` with the `deployment token` it printed
+  (`deploying.md` 1b).
 - The value is sealed under the deployment's keys in `$secrets`, in the
   control database.
 - Each set is a new version.

@@ -53,9 +53,8 @@ PGPASSWORD=${ORDO_PG_PASSWORD:-} "$psql" -h "$pg_host" -p "$pg_port" -U "$pg_use
 while IFS= read -r -d '' assignment; do export "$assignment"; done < <(
   node -e 'for (const [k,v] of Object.entries(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")))) process.stdout.write(`${k}=${v}\0`)' "$state/host-env.json"
 )
-# The console calls the host the supervisor runs: the one wired to the
-# identity service. Hosts A and B keep ORDO_DEPLOYMENT_OWNERS for the other
-# journeys; a host with the identity service ignores it.
+# The console calls the host the supervisor runs, with an identity service of
+# its own, which the supervisor runs too. Hosts A and B keep the stack's.
 export ORDO_CONSOLE_DATABASE_URL="$(value databaseUrl)"
 export ORDO_CONSOLE_ORIGIN="$(value url)"
 export ORDO_CONSOLE_LISTEN="127.0.0.1:$port"
@@ -64,7 +63,7 @@ export ORDO_CONSOLE_PAGE_DIR="$state/console-page"
 export ORDO_CONSOLE_DEPLOYMENT=main
 export ORDO_CONSOLE_DOOR_URL="$(value runtimeDoor)"
 export ORDO_CONSOLE_DOOR_SPACE=system
-unset ORDO_CONSOLE_SUPERVISOR_SOCKET ORDO_IDENTITY_URL ORDO_DEPLOYMENT_OWNERS
+unset ORDO_CONSOLE_SUPERVISOR_SOCKET ORDO_IDENTITY_URL ORDO_IDENTITY_ORIGIN ORDO_IDENTITY_DEPLOYMENT
 mkdir -p "$state/identity-data"
 export ORDO_IDENTITY_DATABASE_URL="$(value identityDatabaseUrl)"
 export ORDO_IDENTITY_DATA_DIR="$state/identity-data"

@@ -575,7 +575,7 @@ fn access_refusal(state: &ApiState, token: &str, space: &str, op: &str) -> ApiEr
     if let Some(r) = state.access.peer_refused(token, space, op) {
         return ApiError::new(r.code, r.why).with_op(op);
     }
-    if let Some(why) = state.access.no_identity_service(token) {
+    if let Some(why) = state.access.needs_deployment_token(token, space, op) {
         return ApiError::new(ErrorCode::AccessDenied, why).with_op(op);
     }
     match state.access.not_ready(token, space) {

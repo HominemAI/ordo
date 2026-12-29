@@ -7,7 +7,6 @@ use crate::deploy::{self, Swapped};
 use super::access::{refresh_access, refresh_access_for};
 use super::assemble::Runtime;
 use super::blob::blob_needed;
-use super::credentials::report_deployment_owners;
 use super::now_secs;
 
 /// Listen for deploy notifications and swap what they name.
@@ -118,7 +117,6 @@ struct Listening {
     has_store: bool,
     delegations: Arc<crate::delegation::PgDelegationRegistry>,
     credentials: Arc<dyn ordo_exec::route::DbCredentials>,
-    deployment_owners: Vec<String>,
     pg_bus: Arc<crate::invalidation::PgInvalidationBus>,
     public: ordo_api::public::PublicPath,
     catchup: Arc<crate::tenant_forward::CatchUp>,
@@ -143,7 +141,6 @@ impl Listening {
         let has_store = rt.blobs.is_some();
         let delegations = rt.delegations.clone();
         let credentials = rt.credentials.clone();
-        let deployment_owners = rt.deployment_owners.clone();
         let pg_bus = rt.pg_bus.clone();
         let public = rt.api.public.clone();
         let catchup = rt.catchup.clone();
@@ -165,7 +162,6 @@ impl Listening {
             has_store,
             delegations,
             credentials,
-            deployment_owners,
             pg_bus,
             public,
             catchup,
@@ -611,17 +607,9 @@ async fn on_installed(l: &Listening, from: String, to: String) {
     node_status.serving(&to).await;
 }
 
-/// The system space's founding row and the deployment owners, written on
-/// the first apply.
+/// The system space's founding row, written on the first apply.
 async fn ensure_founding_rows(l: &Listening) {
-    let Listening {
-        pool,
-        keys,
-        space,
-        access,
-        deployment_owners,
-        ..
-    } = l;
+    let Listening { pool, keys, .. } = l;
     // 17v: the first `ordo apply` is what creates `members`,
     // so it is also the moment the system space's founding
     // row becomes writable on a deployment that booted
@@ -644,21 +632,5 @@ async fn ensure_founding_rows(l: &Listening) {
                              member row",
             crate::provision::SYSTEM_SPACE
         ),
-    }
-    // P0: the same first `apply` is when the deployment
-    // owners the environment names can be written, on a
-    // deployment that booted against an empty database.
-    match crate::provision::ensure_deployment_owners(
-        pool,
-        keys.as_ref(),
-        &space.0,
-        deployment_owners,
-        Some(access.recorder.as_ref()),
-        now_secs(),
-    )
-    .await
-    {
-        Ok(done) => report_deployment_owners(done, &space.0),
-        Err(e) => eprintln!("deployment owners: not completed ({e})"),
     }
 }

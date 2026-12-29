@@ -162,9 +162,12 @@ ordo-host 0.1.0  addr=127.0.0.1:4000  space=dev
   leaving     a member who leaves keeps their name (the default)
   accounts    a deleted account's data is kept (the default)
   ...
-  token       Bearer djR8bWVtX2Rldnw5MjIzMzcyMDM2ODU0Nzc1ODA3fHx8fHw.fGAgYA3BxsbYLg-vJsWOcmejxW5PfsJZkF_jSDIDrNg
-              local only — signed by a key that dies with this process
+  app token   Bearer djR8bWVtX2Rldnw5MjIzMzcyMDM2ODU0Nzc1ODA3fHx8fHw.fGAgYA3BxsbYLg-vJsWOcmejxW5PfsJZkF_jSDIDrNg
+              for the app's own ops; local only: its key dies with this process
   try it      curl -H "authorization: Bearer djR8bWVt…" -H "x-ordo-space: dev" http://127.0.0.1:4000/op/<yourOp>
+  deployment token  eyJhbGciOiJFZERTQSIs…
+              for the deployment's own commands; only this `ordo dev` takes it
+  try it      ordo secret set <name> --host http://127.0.0.1:4000 --space dev --token eyJhbGci…
 ```
 
 The `reset` line ends `(seeded)` instead when a `seed.sql` sits beside your
@@ -195,15 +198,16 @@ all, needs a caller who holds a `members` row in the space: membership and
 row-level guards are separate layers, and membership is the outer one.
 `ordo dev` seeds one for you, on every full reset, before it prints
 anything else: a principal named `mem_dev`, an `owner` of the `dev` space,
-the same `dev` your program always serves in. The `token` line in the
+the same `dev` your program always serves in. The `app token` line in the
 transcript above is a bearer token minted for exactly that principal.
 Copy it and there is nothing left to set up.
 
 That token is signed under a key generated fresh for this process and
 dies with it; the row it names lives only in the database this loop just
 reset. Neither travels, on purpose. See **Where this is thin** for what
-that means for a real deployment. A script that wants a token good across
-restarts can set `ORDO_TOKEN_KEY` (64 hex characters, `openssl rand -hex
+that means for a real deployment. The `deployment token` below it is for
+commands that act on the deployment, such as `ordo secret set`. A script
+that wants an app token good across restarts can set `ORDO_TOKEN_KEY` (64 hex characters, `openssl rand -hex
 32`) before starting the loop; `ordo dev` signs against that instead of
 the ephemeral key.
 
@@ -244,7 +248,7 @@ $ curl -s -X POST http://127.0.0.1:4000/op/addNote \
 {"error":{"code":"access_denied","message":"missing bearer token","op":"addNote"}}
 ```
 
-With the token `ordo dev` printed at startup (`mem_dev`, the principal it
+With the app token `ordo dev` printed at startup (`mem_dev`, the principal it
 seeded for you, §2), the same call answers:
 
 ```

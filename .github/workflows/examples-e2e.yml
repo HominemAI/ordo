@@ -375,7 +375,7 @@ jobs:
 
       - name: Build ordo-host and ordo
         if: env.REACHED == 'true'
-        run: cargo build -p ordo-host -p ordo-cli
+        run: cargo build -p ordo-host -p ordo-cli -p ordo-identity-service
 
       - name: Install the page and the tests
         if: env.REACHED == 'true'

@@ -11,7 +11,7 @@
 #   2. A mail catcher (mail-catcher.mjs), so emailed codes can be read.
 #   3. `ordo-host`: the bench's settings, then `backend/deploy.env`, then the
 #      bench's settings again, so the bench's always win.
-#   4. `ordo apply backend`.
+#   4. `ordo apply backend --direct`.
 #   5. The page: `vite build`, then `vite preview` on http://localhost:5310.
 #
 # When the page answers, the stack is up. It writes <state>/stack.json.
@@ -129,7 +129,7 @@ if [ -f "$ws/backend/deploy.env" ]; then
   done <"$ws/backend/deploy.env"
   bench_settings
 fi
-for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR ORDO_DEPLOYMENT_OWNERS; do unset "$v"; done
+for v in ORDO_PG_ROUTING ORDO_TENANT_CREDENTIALS ORDO_TENANT_CREDENTIALS_DIR; do unset "$v"; done
 env | grep '^ORDO_' | grep -v 'KEY=' | sort >"$state/door.env"
 
 RUST_LOG=${RUST_LOG:-info} "$host" >"$state/door.log" 2>&1 &
@@ -137,7 +137,9 @@ last=$!
 pids="$pids $last"
 wait_for "ordo-host" "$door/health/live" "$last"
 
-"$ordo" apply "$ws/backend" --as bench >"$state/apply.log" 2>&1 ||
+# The app has its own people and no deployment person, so there is no identity
+# service here: the apply goes to the database.
+"$ordo" apply "$ws/backend" --as bench --direct >"$state/apply.log" 2>&1 ||
   { cat "$state/apply.log" >&2; echo "stack: ordo apply failed" >&2; exit 1; }
 
 # ── 4. The page ────────────────────────────────────────────────────────────

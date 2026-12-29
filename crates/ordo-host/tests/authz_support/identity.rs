@@ -6,20 +6,29 @@
 //! `iss` and which `aud` to expect. Every token here is a real 3 segment
 //! JWS the door verifies against the published set. The tokens that must
 //! fail each break one thing and keep the rest right.
+//!
+//! Other suites sign their deployment people in with it too: a host binary
+//! by [`Issuer::settings`], a door built in the process by
+//! [`Issuer::keys`].
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use ordo_identity::deployment_token::{self, DeploymentClaims, Kind, ROLE_ADMIN};
 use serde_json::json;
 
-use super::actors::now_secs;
+use ordo_host::identity_keys::{IdentityKeyStore, IdentityKeys, IdentitySettings};
+use ordo_host::runtime::now_secs;
 
 /// The `iss` the host is told (`ORDO_IDENTITY_ORIGIN`).
 pub const ISS: &str = "https://id.matrix.example";
 /// The handle the host is told (`ORDO_IDENTITY_DEPLOYMENT`).
 pub const HANDLE: &str = "matrix";
+/// The deployment person and the machine key the tokens name.
+pub const PERSON: &str = "p_matrix_ada";
+pub const MACHINE: &str = "m_matrix_ci";
 
 /// How long ago a stale touch was: well past every touch window.
 const STALE_SECS: u64 = 7_200;
@@ -69,11 +78,24 @@ impl Issuer {
         ]
     }
 
+    /// This issuer's keys, for a door built in this process.
+    pub fn keys(&self) -> Arc<IdentityKeys> {
+        Arc::new(IdentityKeys::new(
+            IdentitySettings {
+                url: ordo_host::identity_keys::service_url(&self.url, false).expect("url"),
+                issuer: ISS.into(),
+                audience: deployment_token::audience(HANDLE),
+            },
+            IdentityKeyStore::memory(),
+            Arc::new(now_secs),
+        ))
+    }
+
     fn claims(kind: Kind, touched_at: Option<u64>) -> DeploymentClaims {
         let now = now_secs();
         let (sub, client) = match kind {
-            Kind::Person => ("p_matrix_ada", "console"),
-            Kind::Machine => ("m_matrix_ci", "ci"),
+            Kind::Person => (PERSON, "console"),
+            Kind::Machine => (MACHINE, "ci"),
             Kind::Breakglass => ("breakglass:root", "host"),
         };
         DeploymentClaims {

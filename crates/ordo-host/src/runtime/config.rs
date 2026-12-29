@@ -204,9 +204,8 @@ pub struct RuntimeConfig {
     /// tenant that has not changed it (`ORDO_ACCESS_TEMPLATE`). The default
     /// names no op. See [`crate::access_template`].
     pub access_template: crate::access_template::AccessTemplate,
-    /// The principals made owners of the deployment's own space at boot:
-    /// `ORDO_DEPLOYMENT_OWNERS`. Empty is the default. See
-    /// [`crate::provision::ensure_deployment_owners`].
+    /// Read by nothing, and no setting fills it: the setting it held is
+    /// gone. `tests/routines.rs` still names it; delete both together.
     pub deployment_owners: Vec<String>,
     /// What the environment says about self-serve provisioning and its two
     /// limits. It seeds the stored setting on a boot that finds none. See
@@ -1105,7 +1104,6 @@ impl RuntimeConfig {
         let auth = Self::auth_from_env()?;
 
         let Accounts {
-            deployment_owners,
             provisioning,
             mail,
             sync,
@@ -1139,7 +1137,7 @@ impl RuntimeConfig {
             version_moves,
             delegable,
             access_template,
-            deployment_owners,
+            deployment_owners: Vec::new(),
             provisioning,
             recovery,
             second_factor,
@@ -1616,27 +1614,13 @@ fn policies_from_env() -> Result<Policies, BootRefusal> {
 
 /// What [`accounts_from_env`] reads.
 struct Accounts {
-    deployment_owners: Vec<String>,
     provisioning: crate::self_serve::SelfServeConfig,
     mail: Option<crate::mail::MailChannel>,
     sync: ordo_api::SyncPacing,
 }
 
-/// The deployment owners, self-serve provisioning, the mail channel and the
-/// sync pacing.
+/// Self-serve provisioning, the mail channel and the sync pacing.
 fn accounts_from_env() -> Result<Accounts, BootRefusal> {
-    // The deployment owners, named on the server (`plan-provisioning-on-
-    // signup.md` §3). Parsed here so a malformed id refuses the boot
-    // before the dial, like every other setting.
-    // With the identity service the setting is not read at all, so it
-    // never refuses a boot; the boot log names it (step 8).
-    let deployment_owners =
-        crate::provision::deployment_owners_from(&|k: &str| std::env::var(k).ok()).map_err(
-            |detail| BootRefusal::Invalid {
-                var: crate::provision::DEPLOYMENT_OWNERS_ENV,
-                detail,
-            },
-        )?;
     let provisioning = crate::self_serve::SelfServeConfig::from_env()
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
     // The mail channel (`plan-auth-federated.md` §7.6). Off unless
@@ -1647,7 +1631,6 @@ fn accounts_from_env() -> Result<Accounts, BootRefusal> {
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?;
     let sync = sync_pacing_from(&|k: &str| std::env::var(k).ok())?;
     Ok(Accounts {
-        deployment_owners,
         provisioning,
         mail,
         sync,

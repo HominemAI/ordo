@@ -8,14 +8,13 @@
 # testimonials through the ops, in the deployment's own space, `system`. Visitors
 # read them with no token.
 #
-# The site owner must be an owner of `system`. The first run saves the owner's
-# principal id in dev/.data/owner-principal and, if the write is refused, says
-# so. Stop and start serve.sh (it reads that file into ORDO_DEPLOYMENT_OWNERS),
-# then run seed again.
+# The site owner must be an owner of `system`. The deployment owner admits them
+# as one, with the machine key serve.sh keeps in dev/.data. The site owner's
+# principal id is saved in dev/.data/owner-principal.
 #
 # Run it again and it adds nothing twice: products converge on their slug.
 #
-# Needs: `serve.sh` running, curl, python3.
+# Needs: `serve.sh` running, python3, node.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,8 +25,10 @@ mkdir -p "$(dirname "$secret_file")"
 
 export SEED_DOOR="$door" SEED_PAGE="$page" SEED_SECRET_FILE="$secret_file"
 export SEED_PRINCIPAL_FILE="$(dirname "$secret_file")/owner-principal"
+export SEED_KEY_FILE="$(dirname "$secret_file")/deployment-owner.json"
+export SEED_OWNER_SCRIPT="$here/../../e2e-common/deployment-owner.mjs"
 exec python3 - <<'PY'
-import json, os, sys, time, urllib.request, urllib.error
+import json, os, subprocess, sys, time, urllib.request, urllib.error
 
 DOOR, PAGE, SECRET_FILE = os.environ["SEED_DOOR"], os.environ["SEED_PAGE"], os.environ["SEED_SECRET_FILE"]
 PRINCIPAL_FILE = os.environ["SEED_PRINCIPAL_FILE"]
@@ -77,6 +78,10 @@ if not os.path.exists(PRINCIPAL_FILE):
     fields = base64.urlsafe_b64decode(payload).decode().split("|")
     with open(PRINCIPAL_FILE, "w") as f:
         f.write(fields[1])
+# The deployment owner makes them an owner of `system`. Already one: no change.
+if subprocess.call(["node", os.environ["SEED_OWNER_SCRIPT"], "admit", os.environ["SEED_KEY_FILE"], DOOR, SPACE,
+                    open(PRINCIPAL_FILE).read().strip()]):
+    sys.exit("the deployment owner could not admit the site owner (is serve.sh running?)")
 
 # serve.sh applies the program. A visitor's read needs no token.
 for _ in range(300):
@@ -94,9 +99,7 @@ def write(op, params):
     n[0] += 1
     status, out = call("POST", "/op/" + op, params, token=token, space=SPACE, key="seed-%d-%d" % (os.getpid(), n[0]))
     if status != 200:
-        sys.exit("%s failed: %s %s\nIf it was refused, the site owner is not yet an owner of `system`.\n"
-                 "The owner's principal id is saved in %s when the door gives one:\n"
-                 "stop and start serve.sh, then run seed again." % (op, status, out, PRINCIPAL_FILE))
+        sys.exit("%s failed: %s %s" % (op, status, out))
     return out["rows"][0]["created"]
 
 

@@ -1,5 +1,9 @@
 # The first program: a notes app with passkey sign-in
 
+> **Superseded 2026-12-28:** `ORDO_DEPLOYMENT_OWNERS` (P0) is removed. Deployment
+> people sign in at the identity service, and they admit an app's first owner
+> (`howto-identity.md`, "Name an app's first owner").
+
 Checklist `17ae`. Ruled 2026-09-28: *"a note taking app that stores notes.
 You type a note, it stores it and makes sure theres users that can login
 with a passkey."* Recorded in `corpus-rulings.md` (2026-09-28, ruling 5), and

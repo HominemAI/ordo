@@ -180,8 +180,7 @@ You should see: the door reachable. The console manages the deployment
 through the supervisor, and calls the door with your own token.
 
 Deployment people live in the identity service. Invite more with
-`ordo-identity-service invite` or `ordo people invite`. The door ignores
-`ORDO_DEPLOYMENT_OWNERS` here and its boot log says so.
+`ordo-identity-service invite` or `ordo people invite`.
 
 ## 7. Deploy a first program
 

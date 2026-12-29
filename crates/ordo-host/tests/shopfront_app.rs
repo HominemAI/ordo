@@ -7,8 +7,8 @@
 //! `ORDO_AUTH_ORIGINS` and `ORDO_CORS_ORIGINS`, the shop and the console in
 //! `ORDO_AUTH_RETURN_URLS`, admission allowed (`auto-onboard`) and no tenant of
 //! one's own (`ORDO_PROVISION_SELF_SERVE=off`). The test then acts as the
-//! pages and `dev/seed.mjs` do: the owner signs up, is named in
-//! `ORDO_DEPLOYMENT_OWNERS`, the door restarts, and the owner opens the tenant
+//! pages and `dev/seed.mjs` do: the owner signs up, the
+//! deployment owner admits her as the tenant's owner, and she opens the tenant
 //! to customers at role `editor` and opens the shop.
 //!
 //! What it proves:
@@ -52,6 +52,14 @@ const PAGE_KEY: &str = "88888888888888888888888888888888888888888888888888888888
 const LOGIN: &str = "http://localhost:5180";
 const SHOP: &str = "http://localhost:5181";
 const ADMIN: &str = "http://localhost:5182";
+
+/// The identity service that signs the deployment owner in.
+#[allow(dead_code)]
+#[path = "authz_support/identity.rs"]
+mod identity;
+
+static ISSUER: std::sync::LazyLock<identity::Issuer> =
+    std::sync::LazyLock::new(identity::Issuer::start);
 
 /// Every test boots a whole deployment with its own pools.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -149,13 +157,12 @@ struct Deployment {
 }
 
 impl Deployment {
-    /// The settings `examples/shopfront/dev/serve.sh` gives, with `owners` in
-    /// `ORDO_DEPLOYMENT_OWNERS` when there are any.
+    /// The settings `examples/shopfront/dev/serve.sh` gives.
     async fn boot(db: &str) -> Deployment {
         deployment_with_shopfront(db).await;
         let log = std::env::temp_dir().join(format!("ordo-shopfront-{db}.log"));
         let _ = std::fs::remove_file(&log);
-        let (child, port) = spawn(db, &log, None);
+        let (child, port) = spawn(db, &log);
         Deployment {
             port,
             child,
@@ -164,14 +171,21 @@ impl Deployment {
         }
     }
 
-    /// Stop the binary and start it again on the same database, with `owner`
-    /// named as a deployment owner: what the README tells the app developer
-    /// to do once the owner has signed up.
-    fn restart_with_owner(&mut self, owner: &str) {
-        stop(&mut self.child);
-        let (child, port) = spawn(&self.db, &self.log, Some(owner));
-        self.child = child;
-        self.port = port;
+    /// The deployment owner admits `principal` to the deployment's own space
+    /// as its owner, as `ordo call std.space.admit` does.
+    fn admit_owner(&self, principal: &str) {
+        let bearer = format!("Bearer {}", ISSUER.person_fresh());
+        let sent = self.send(
+            "POST",
+            "/op/std.space.admit",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("X-Ordo-Space", HOME),
+                ("Content-Type", "application/json"),
+            ],
+            &json!({"principal": principal, "role": "owner"}).to_string(),
+        );
+        assert_eq!(sent.0, 200, "std.space.admit: {sent:?}");
     }
 
     fn log(&self) -> String {
@@ -292,7 +306,7 @@ fn is_read(name: &str) -> bool {
     )
 }
 
-fn spawn(db: &str, log: &std::path::Path, owner: Option<&str>) -> (Child, u16) {
+fn spawn(db: &str, log: &std::path::Path) -> (Child, u16) {
     let port = free_port();
     let base = PoolConfig::from_env();
     // The server writes to a file, so a full pipe never stops it and a
@@ -325,7 +339,7 @@ fn spawn(db: &str, log: &std::path::Path, owner: Option<&str>) -> (Child, u16) {
         .env("ORDO_AUTH_RETURN_URLS", format!("{SHOP},{ADMIN}"))
         .env("ORDO_AUTH_PROVISIONING", "auto-onboard")
         .env("ORDO_PROVISION_SELF_SERVE", "off")
-        .env_remove("ORDO_DEPLOYMENT_OWNERS")
+        .envs(ISSUER.settings())
         .env_remove("ORDO_WILDCARD_ORIGINS")
         .env_remove("ORDO_PG_ROUTING")
         .env_remove("ORDO_TENANT_CREDENTIALS")
@@ -335,9 +349,6 @@ fn spawn(db: &str, log: &std::path::Path, owner: Option<&str>) -> (Child, u16) {
         .env_remove("ORDO_EXIT_BUNDLE_DIR")
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
-    if let Some(o) = owner {
-        c.env("ORDO_DEPLOYMENT_OWNERS", o);
-    }
     let mut child = c.spawn().expect("spawn");
     wait_for_live(port, &mut child, log);
     (child, port)
@@ -641,13 +652,13 @@ impl Shop {
 }
 
 async fn open_shop(db: &str) -> Shop {
-    let mut d = Deployment::boot(db).await;
+    let d = Deployment::boot(db).await;
 
-    // The owner signs up on the login page. No tenant admits her yet: she is
-    // named on the server, and the door restarts.
+    // The owner signs up on the login page. No tenant admits her yet: the
+    // deployment owner does.
     let olive_device = device(31, "olive");
     let first = register(&d, &olive_device, "Olive", None);
-    d.restart_with_owner(&first.principal);
+    d.admit_owner(&first.principal);
     let olive = sign_in(&d, &olive_device);
     assert_eq!(olive.principal, first.principal);
 

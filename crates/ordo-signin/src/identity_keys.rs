@@ -456,11 +456,21 @@ struct Held {
     last_kid_fetch: Option<u64>,
 }
 
-/// The one client. Share it as an `Arc`.
-pub struct IdentityKeys {
-    settings: IdentitySettings,
+/// Where a set comes from again: the service, and the copy kept of its last
+/// answer.
+struct Service {
     store: IdentityKeyStore,
     client: DoorClient,
+}
+
+/// The one client. Share it as an `Arc`.
+pub struct IdentityKeys {
+    /// The `iss` and `aud` every token must carry.
+    issuer: String,
+    audience: String,
+    /// `None` for [`ProcessIssuer`]'s one key, which nothing serves: it is
+    /// never fetched and never stored.
+    service: Option<Service>,
     held: RwLock<Held>,
     /// One fetch at a time.
     fetching: tokio::sync::Mutex<()>,
@@ -472,7 +482,10 @@ pub struct IdentityKeys {
 
 impl fmt::Debug for IdentityKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "IdentityKeys({})", self.settings.url.display())
+        match &self.service {
+            Some(s) => write!(f, "IdentityKeys({})", s.client.url().display()),
+            None => write!(f, "IdentityKeys(this process)"),
+        }
     }
 }
 
@@ -482,11 +495,13 @@ impl IdentityKeys {
         store: IdentityKeyStore,
         now: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> IdentityKeys {
-        let client = DoorClient::new(settings.url.clone());
         IdentityKeys {
-            settings,
-            store,
-            client,
+            issuer: settings.issuer,
+            audience: settings.audience,
+            service: Some(Service {
+                store,
+                client: DoorClient::new(settings.url),
+            }),
             held: RwLock::new(Held::default()),
             fetching: tokio::sync::Mutex::new(()),
             fetches: AtomicU64::new(0),
@@ -494,8 +509,10 @@ impl IdentityKeys {
         }
     }
 
-    pub fn settings(&self) -> &IdentitySettings {
-        &self.settings
+    /// Is the key trusted here this process's own ([`ProcessIssuer`])? Only
+    /// `ordo dev` makes one.
+    pub fn of_this_process(&self) -> bool {
+        self.service.is_none()
     }
 
     /// How many keys the door holds now.
@@ -513,8 +530,10 @@ impl IdentityKeys {
     /// fatal; the caller logs it. A failed read of the store is answered
     /// the same way, after the fetch was tried.
     pub async fn boot(&self) -> Result<(), IdentityKeysError> {
-        let source = self.settings.url.display();
-        let stored = self.store.load(&source).await;
+        let Some(service) = &self.service else {
+            return Ok(());
+        };
+        let stored = service.store.load(&service.client.url().display()).await;
         if let Ok(Some((text, at))) = &stored {
             if let Ok((jwks, _)) = usable_set(text.as_bytes()) {
                 let mut held = self.held.write().expect("identity keys");
@@ -545,9 +564,12 @@ impl IdentityKeys {
     }
 
     async fn fetch_and_keep(&self) -> Result<(), IdentityKeysError> {
+        let Some(service) = &self.service else {
+            return Ok(());
+        };
         let at = (self.now)();
-        let url = self.settings.url.display();
-        let body = self.fetch().await?;
+        let url = service.client.url().display();
+        let body = read_set(&service.client, max_set_bytes(), fetch_timeout()).await?;
         let (jwks, text) = usable_set(&body).map_err(|why| IdentityKeysError::Unusable {
             url: url.clone(),
             why,
@@ -557,7 +579,8 @@ impl IdentityKeys {
             held.jwks = Some(Arc::new(jwks));
             held.fetched_at = at;
         }
-        self.store
+        service
+            .store
             .save(&url, &text, at)
             .await
             .map_err(IdentityKeysError::Store)
@@ -605,8 +628,8 @@ impl IdentityKeys {
             token,
             &jwks,
             &Expect {
-                issuer: &self.settings.issuer,
-                audience: &self.settings.audience,
+                issuer: &self.issuer,
+                audience: &self.audience,
                 now,
                 leeway_secs: deployment_token::DEFAULT_LEEWAY_SECS,
             },
@@ -652,11 +675,101 @@ impl IdentityKeys {
             }
         })
     }
+}
 
-    async fn fetch(&self) -> Result<Vec<u8>, IdentityKeysError> {
-        read_set(&self.client, max_set_bytes(), fetch_timeout()).await
+// ── `ordo dev`'s own issuer ──────────────────────────────────────────────
+
+/// How long the token `ordo dev` prints lasts. The key dies with the
+/// process, long before this.
+const PROCESS_TOKEN_SECS: u64 = 365 * 24 * 3600;
+
+/// A signing key of this process, for `ordo dev` (owner, 2026-12-28). Its
+/// host trusts it as the identity service's, for this run only.
+///
+/// It is made here from fresh randomness and never leaves: it is not
+/// written, not logged, and not read from a setting. The one way to give it
+/// to a host is a call in the same process
+/// (`ordo_host::runtime::assemble_dev`), which the `ordo-host` binary does
+/// not make. The issuer's name holds the key's id, so no two runs share one.
+pub struct ProcessIssuer {
+    key: ed25519_dalek::SigningKey,
+}
+
+impl ProcessIssuer {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> ProcessIssuer {
+        ProcessIssuer {
+            key: ed25519_dalek::SigningKey::from_bytes(&ordo_identity::codes::random_bytes()),
+        }
+    }
+
+    fn kid(&self) -> String {
+        deployment_token::key_id(&self.key.verifying_key())
+    }
+
+    fn issuer(&self) -> String {
+        format!("ordo-dev:{}", self.kid())
+    }
+
+    /// Do `bytes` hold the private key, raw, in hex or in base64url? For the
+    /// test that it is written nowhere: the key itself is never handed out.
+    pub fn secret_appears_in(&self, bytes: &[u8]) -> bool {
+        let raw = self.key.to_bytes();
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let b64 = ordo_identity::webauthn::b64url_encode(&raw);
+        [&raw[..], hex.as_bytes(), b64.as_bytes()]
+            .iter()
+            .any(|n| bytes.windows(n.len()).any(|w| w == *n))
+    }
+
+    /// A machine key's token with the grant `deployment`: the deployment's
+    /// own ops in its own space, no reauth asked, as of any machine key.
+    pub fn token(&self, now: u64) -> String {
+        deployment_token::sign(
+            &DeploymentClaims {
+                iss: self.issuer(),
+                aud: deployment_token::audience(DEV_DEPLOYMENT),
+                sub: "m_dev".into(),
+                kind: deployment_token::Kind::Machine,
+                role: deployment_token::ROLE_ADMIN.into(),
+                client: "ordo-dev".into(),
+                sid: "s_dev".into(),
+                touched_at: None,
+                grants: vec![deployment_token::GRANT_DEPLOYMENT.into()],
+                iat: now,
+                exp: now + PROCESS_TOKEN_SECS,
+                jti: "j_dev".into(),
+            },
+            &self.kid(),
+            &self.key,
+        )
+    }
+
+    /// The set a door in this process verifies with: this key's public half,
+    /// held from the start.
+    pub fn keys(&self, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> IdentityKeys {
+        let set = serde_json::json!({
+            "keys": [deployment_token::public_jwk(&self.kid(), &self.key.verifying_key())]
+        });
+        let (jwks, _) = usable_set(set.to_string().as_bytes()).expect("a key made here");
+        IdentityKeys {
+            issuer: self.issuer(),
+            audience: deployment_token::audience(DEV_DEPLOYMENT),
+            service: None,
+            held: RwLock::new(Held {
+                jwks: Some(Arc::new(jwks)),
+                fetched_at: now(),
+                last_kid_fetch: None,
+            }),
+            fetching: tokio::sync::Mutex::new(()),
+            fetches: AtomicU64::new(0),
+            now,
+        }
     }
 }
+
+/// The handle `ordo dev`'s own tokens name.
+const DEV_DEPLOYMENT: &str = "dev";
 
 /// `GET` the set, at most `max` bytes of it, in at most `limit`. A status
 /// other than 200 is [`IdentityKeysError::Answered`].

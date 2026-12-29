@@ -26,6 +26,14 @@ const MASTER: &str = "an-operator-master-key-for-r1-tests";
 const TOKEN_KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const PAGE_KEY: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
+/// The identity service that signs the deployment owner in.
+#[allow(dead_code)]
+#[path = "authz_support/identity.rs"]
+mod identity;
+
+static ISSUER: std::sync::LazyLock<identity::Issuer> =
+    std::sync::LazyLock::new(identity::Issuer::start);
+
 /// The **test's own** pool, beside the one the spawned server holds.
 ///
 /// 2 rather than 4 for the child's reason: nothing in this file exercises
@@ -216,6 +224,7 @@ fn host(db: &str, port: u16) -> Command {
         // `local` is development only (S6-009), so a test that boots one
         // says so. The refusal tests below remove this again.
         .env("ORDO_DEV_UNSAFE_TEST_KEYS", "1")
+        .envs(ISSUER.settings())
         .env_remove("ORDO_CHECKPOINT_KEY")
         .env_remove("ORDO_SECURITY_CHECKPOINT_KEY")
         .env_remove("ORDO_EXIT_BUNDLE_DIR")
@@ -589,7 +598,7 @@ async fn a_running_deployment_on_local_serves_and_warns() {
         "/health/deep",
         &[(
             "authorization",
-            &format!("Bearer {}", token_for("mem_o", true)),
+            &format!("Bearer {}", ISSUER.person_fresh()),
         )],
         "",
     );
@@ -1313,7 +1322,7 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// `GET /health/ready` as the space's owner (`mem_o`), who reads its detail.
+/// `GET /health/ready` as the deployment owner, who reads its detail.
 fn ready_as_owner(port: u16) -> (u16, String) {
     request(
         port,
@@ -1321,7 +1330,7 @@ fn ready_as_owner(port: u16) -> (u16, String) {
         "/health/ready",
         &[(
             "authorization",
-            &format!("Bearer {}", token_for("mem_o", true)),
+            &format!("Bearer {}", ISSUER.person_fresh()),
         )],
         "",
     )
@@ -2982,7 +2991,12 @@ async fn a_booted_deployment_serves_the_deployment_owners_recovery_ops() {
     let body =
         serde_json::json!({"principal": "usr_nobody", "evidence": "host-break-glass"}).to_string();
     for (presence, want) in [(false, 403), (true, 404)] {
-        let bearer = format!("Bearer {}", token_for("mem_o", presence));
+        let owner = if presence {
+            ISSUER.person_fresh()
+        } else {
+            ISSUER.person_stale()
+        };
+        let bearer = format!("Bearer {owner}");
         let (status, out) = request(
             port,
             "POST",
@@ -2999,6 +3013,21 @@ async fn a_booted_deployment_serves_the_deployment_owners_recovery_ops() {
             assert!(out.contains("no such principal"), "{out}");
         }
     }
+    // The space's own owner, just as present, is no deployment person.
+    let bearer = format!("Bearer {}", token_for("mem_o", true));
+    let (status, out) = request(
+        port,
+        "POST",
+        "/op/std.identity.recover",
+        &[
+            ("x-ordo-space", SPACE),
+            ("authorization", &bearer),
+            ("content-type", "application/json"),
+        ],
+        &body,
+    );
+    assert_eq!(status, 403, "{out}");
+    assert!(out.contains("access_denied"), "{out}");
     kill(&mut child, "TERM");
     let _ = child.wait_with_output().expect("wait");
 }

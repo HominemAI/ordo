@@ -29,6 +29,10 @@ use authz_support::{Answer, Deployment, HOME, PAGE};
 use ordo_conformance::Pg;
 use serde_json::{json, Value};
 
+/// The identity service that signs the deployment owner in.
+static ISSUER: std::sync::LazyLock<authz_support::identity::Issuer> =
+    std::sync::LazyLock::new(authz_support::identity::Issuer::start);
+
 /// The session deny list's refresh, in seconds. Low, so the test sees it.
 const REFRESH_SECS: u64 = 1;
 /// What a refusal may take to cross: the refresh, a worker pass and slack.
@@ -41,7 +45,6 @@ struct Pair {
     a: Deployment,
     b: Deployment,
     /// The deployment owner's device, to sign in to the deployment's space.
-    dana: ordo_identity::software_authenticator::TestAuthenticator,
     olga: Person,
     space: String,
 }
@@ -60,45 +63,23 @@ impl Pair {
     /// ([`a_tenant_made_after_the_second_instance_booted_is_served_by_it`]).
     /// Everything the scenarios share exists before B starts.
     async fn boot<T>(db: &str, cast: impl FnOnce(&Deployment, &Person) -> T) -> (Pair, T) {
-        let mut a = Deployment::boot_with(
-            db,
-            &[
-                ("ORDO_REPLICA_ID", "rep-a"),
-                ("ORDO_SESSION_REFRESH_SECS", &REFRESH_SECS.to_string()),
-                (
-                    "ORDO_PG_POOL_SIZE",
-                    &std::env::var("TWO_POOL").unwrap_or("6".into()),
-                ),
-            ],
-        )
-        .await;
-        // The deployment owner is named by principal, and a principal is
-        // minted when a person registers: register, then restart naming her
-        // (the authorization matrix does the same).
-        let dana = actors::device(1, "deployment-owner");
-        let first = actors::register(&a, &dana, "Dana", json!({}));
-        assert_eq!(first.status, 200, "Dana registers: {}", first.text());
-        let principal = actors::principal_of(first.json()["token"].as_str().expect("token"));
-        a.restart(&[("ORDO_DEPLOYMENT_OWNERS", &principal)]);
+        // Both trust the identity service the deployment owner signs in to.
+        let identity = ISSUER.settings();
+        let mut settings: Vec<(&str, &str)> =
+            identity.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let refresh = REFRESH_SECS.to_string();
+        let pool = std::env::var("TWO_POOL").unwrap_or("6".into());
+        settings.extend([
+            ("ORDO_REPLICA_ID", "rep-a"),
+            ("ORDO_SESSION_REFRESH_SECS", refresh.as_str()),
+            ("ORDO_PG_POOL_SIZE", pool.as_str()),
+        ]);
+        let a = Deployment::boot_with(db, &settings).await;
         let olga = actors::found(&a, 2, "Olga");
         let space = olga.space.clone();
         let cast = cast(&a, &olga);
-        let b = a
-            .replica(&[
-                ("ORDO_REPLICA_ID", "rep-b"),
-                ("ORDO_DEPLOYMENT_OWNERS", &principal),
-            ])
-            .await;
-        (
-            Pair {
-                a,
-                b,
-                dana,
-                olga,
-                space,
-            },
-            cast,
-        )
+        let b = a.replica(&[("ORDO_REPLICA_ID", "rep-b")]).await;
+        (Pair { a, b, olga, space }, cast)
     }
 
     /// A session of `p` on B (the one `p.token` is on A).
@@ -133,27 +114,9 @@ impl Pair {
         }
     }
 
-    /// The deployment owner's bearer on `d`.
-    fn dana_token(&self, d: &Deployment) -> String {
-        let started = Instant::now();
-        loop {
-            let a = actors::sign_in(d, &self.dana, json!({"space": HOME}));
-            if a.status == 200 {
-                return a.json()["token"].as_str().expect("token").to_string();
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "Dana cannot sign in: {} {}",
-                a.status,
-                a.text()
-            );
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
-
     /// `/health/deep` on `d`, as the deployment owner.
-    fn health(&self, d: &Deployment, token: &str) -> Value {
-        let bearer = format!("Bearer {token}");
+    fn health(&self, d: &Deployment) -> Value {
+        let bearer = format!("Bearer {}", ISSUER.person_fresh());
         let a = d.send(
             "GET",
             "/health/deep",
@@ -1419,12 +1382,11 @@ async fn an_ended_session_is_refused_on_the_other_instance() {
 #[ignore = "boots two servers; scripts/two-instances.sh"]
 async fn leader_only_workers_run_on_one_instance() {
     let (pair, ()) = Pair::boot("ordo_two_leader", |_, _| ()).await;
-    let (ta, tb) = (pair.dana_token(&pair.a), pair.dana_token(&pair.b));
 
     // One leader, once the contention settles.
     let started = Instant::now();
     let (ha, hb) = loop {
-        let (ha, hb) = (pair.health(&pair.a, &ta), pair.health(&pair.b, &tb));
+        let (ha, hb) = (pair.health(&pair.a), pair.health(&pair.b));
         let lead = |h: &Value| h["supervisor"]["leadership"]["leader"] == json!(true);
         if lead(&ha) != lead(&hb) {
             break (ha, hb);
@@ -1486,19 +1448,14 @@ async fn leader_only_workers_run_on_one_instance() {
         .expect("the lock is taken")
         .expect("the lock is free");
     let hold = Duration::from_secs(3);
-    let (target, dana, token) = if a_leads {
-        (&pair.b, &pair.dana, &tb)
-    } else {
-        (&pair.a, &pair.dana, &ta)
-    };
+    let target = if a_leads { &pair.b } else { &pair.a };
     let sent = Instant::now();
     let done = std::thread::scope(|s| {
         let h = s.spawn(|| {
-            let present = actors::step_up(target, dana, token);
             let a = actors::op(
                 target,
                 HOME,
-                &present,
+                &ISSUER.person_fresh(),
                 "POST",
                 "std.deployment.apply",
                 &json!({"program": authz_support::SOURCE}),

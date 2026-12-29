@@ -278,7 +278,7 @@ async fn authorization_matrix() {
     let settings = issuer.settings();
     let extra: Vec<(&str, &str)> = settings.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let mut d = Deployment::boot_with("ordo_authz_matrix", &extra).await;
-    let mut w = actors::build(&mut d);
+    let mut w = actors::build(&mut d, &issuer);
     actors::add_deployment_actors(&mut w, &issuer);
     eprintln!("world built in {:?}", t0.elapsed());
 

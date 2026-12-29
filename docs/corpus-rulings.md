@@ -12758,3 +12758,11 @@ What led to it (my account, not the owner's words): closing the deployment's own
 Asked on the board (`a-projection-with-2-equal-names`, ask 1): "Should the language refuse a projection, or 2 group keys, that give 2 outputs one name, with the fix `[groupName: group.displayName]`?" The owner: "ok".
 
 What led to it (my account): `groupMembers[member.displayName, group.displayName]` was accepted, a walked field is named by its last part, and the later value silently replaced the earlier (confirmed by test, PR 279). The SDK's generated type named the property twice. The same refusal was built for aggregates in PR 276. Our own examples and docs that used the form are renamed in the same pull request.
+
+## 2026-12-29: the slow last-try write is closed as not reachable between tenants
+
+The owner, on the board task `last-try-write-blocks-every-tenant`, ask 1 ("No tenant can stall another, since each has its own database. Close this as not reachable between tenants?"): "You confirmed this? if so this is good to close."
+
+Earlier the same day, in conversation: "well 2 writes can't collide because tenants don't share databases.. .Correct?"
+
+The lead's account, not the owner's words: it is confirmed in code. `target_for` in `crates/ordo-host/src/tenant_ops/create.rs` makes each tenant's database name from its id, and `ORDO_PG_ROUTING` was removed on 2026-10-06 ("Every tenant has a database of its own"). The lock in question (`"$renames"`) and the collisions measured are per database. The stall and the losses were measured between 2 spaces that a host test put in one database. The lead had filed the defect as "blocks every tenant" without checking that. One part helps a single tenant and is kept: a write lets go of its database's lock at once when its caller leaves.

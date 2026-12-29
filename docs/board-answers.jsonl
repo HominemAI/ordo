@@ -2286,5 +2286,6 @@
 {"seq": 2289, "item": "host-tests-two-timing-flakes", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "yes (to: merge pull requests 274 and 279 into bleeding now, then 278 and 275 one at a time, each after its CI passes on top of what merged before it)", "source": "record", "read": true}
 {"seq": 2290, "item": "last-try-write-blocks-every-tenant", "ask": 1, "at": "2026-12-29T07:38:58Z", "status": "open", "text": "why are the writes not concurrent?", "source": "page", "read": true}
 {"seq": 2291, "item": "host-tests-two-timing-flakes", "ask": 0, "at": "2026-12-28", "status": "decided", "text": "Merge. (to: merge pull request 280, remove the empty field, and pull request 282, the cache test fix, into bleeding)", "source": "record", "read": true}
-{"seq": 2292, "item": "last-try-write-blocks-every-tenant", "ask": 1, "at": "2026-12-29T22:20:39Z", "status": "open", "text": "You confirmed this? if so this is good to close.", "source": "page", "read": false}
-{"seq": 2293, "item": "last-try-write-blocks-every-tenant", "ask": 0, "at": "2026-12-29T22:20:34Z", "status": "decided", "text": "", "source": "page", "read": false}
+{"seq": 2292, "item": "last-try-write-blocks-every-tenant", "ask": 1, "at": "2026-12-29T22:20:39Z", "status": "open", "text": "You confirmed this? if so this is good to close.", "source": "page", "read": true}
+{"seq": 2293, "item": "last-try-write-blocks-every-tenant", "ask": 0, "at": "2026-12-29T22:20:34Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2294, "item": "last-try-write-blocks-every-tenant", "ask": 1, "at": "2026-12-29", "status": "decided", "text": "You confirmed this? if so this is good to close.", "source": "record", "read": true}

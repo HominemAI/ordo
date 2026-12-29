@@ -640,19 +640,21 @@ impl<T> Running<T> {
     /// a late cancel would end someone else's statement.
     async fn give_way(&mut self) {
         self.stop = None;
-        loop {
-            if let Err(e) = self.cancel.cancel().await {
-                eprintln!(
-                    "a write that was stopped still holds up its tenant's others: it could \
-                     not be cancelled, trying again: {e}"
-                );
-            }
-            if tokio::time::timeout(CANCEL_AGAIN, &mut self.task)
-                .await
-                .is_ok()
-            {
-                return;
-            }
+        cancel_until(&self.cancel, &mut self.task).await;
+    }
+}
+
+/// Cancel what a transaction is in, again and again, until it has `ended`.
+async fn cancel_until<F: std::future::Future + Unpin>(cancel: &Canceller, mut ended: F) {
+    loop {
+        if let Err(e) = cancel.cancel().await {
+            eprintln!(
+                "a write that was stopped still holds up others: it could not be \
+                 cancelled, trying again: {e}"
+            );
+        }
+        if tokio::time::timeout(CANCEL_AGAIN, &mut ended).await.is_ok() {
+            return;
         }
     }
 }
@@ -689,7 +691,6 @@ static GIVING_WAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 impl<T: Send + 'static> Drop for Body<T> {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::SeqCst;
         let Some(mut running) = self.running.take() else {
             return;
         };
@@ -698,12 +699,54 @@ impl<T: Send + 'static> Drop for Body<T> {
         if !self.alone {
             return;
         }
-        if let Ok(on) = tokio::runtime::Handle::try_current() {
-            GIVING_WAY.fetch_add(1, SeqCst);
-            on.spawn(async move {
-                running.give_way().await;
-                GIVING_WAY.fetch_sub(1, SeqCst);
-            });
+        give_way_behind(async move { running.give_way().await });
+    }
+}
+
+/// Let a dropped write give way after its caller has gone ([`gave_way`]).
+fn give_way_behind(giving: impl std::future::Future<Output = ()> + Send + 'static) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if let Ok(on) = tokio::runtime::Handle::try_current() {
+        GIVING_WAY.fetch_add(1, SeqCst);
+        on.spawn(async move {
+            giving.await;
+            GIVING_WAY.fetch_sub(1, SeqCst);
+        });
+    }
+}
+
+/// A write's transaction after its body and before its commit: the overlays,
+/// the lease and the log. Its statements can wait too, for the tenant's log
+/// above all, and one that is only dropped goes on in the database.
+struct Closing {
+    /// `None` once it is at its commit, or has given way.
+    tx: Option<TxConn>,
+    /// As [`Body::alone`].
+    alone: bool,
+}
+
+impl Closing {
+    fn tx(&self) -> &TxConn {
+        self.tx.as_ref().expect("there until it is taken")
+    }
+
+    /// The transaction, to commit or roll back.
+    fn take(mut self) -> TxConn {
+        self.tx.take().expect("there until it is taken")
+    }
+
+    /// Roll back at once, whatever statement is in flight. The connection is
+    /// not used again, as in [`Running::give_way`].
+    async fn give_way(tx: TxConn) {
+        let cancel = tx.canceller();
+        cancel_until(&cancel, std::pin::pin!(tx.rows("ROLLBACK"))).await;
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let (Some(tx), true) = (self.tx.take(), self.alone) {
+            give_way_behind(Closing::give_way(tx));
         }
     }
 }
@@ -1208,6 +1251,7 @@ impl Executor {
         } = turn::open(&self.pool, alone, append_to.as_ref())
             .await
             .map_err(ExecFail::Pool)?;
+        let opened = std::time::Instant::now();
         let renames = match read {
             Ok(()) => overlay::renames_in(&tx).await,
             Err(e) => Err(e),
@@ -1372,20 +1416,22 @@ impl Executor {
             let capture = db.row_capture.into_inner().expect("seal capture");
             (out, db.tx, scratch, capture)
         });
+        let holds_up = gate.is_some() || in_the_way == Some(InTheWay::OfTheDatabase);
         let mut body = Body {
             running: Some(Running {
                 stop: Some(stop),
                 cancel,
                 task,
             }),
-            alone: gate.is_some() || in_the_way == Some(InTheWay::OfTheDatabase),
+            alone: holds_up,
         };
         // A body may take any time: a run's, a guard's reads of a peer, an
         // import's batch. The limit is on being in the way of others' writes
         // and not on the body: a try that gives way may take longer.
         let limit = in_the_way.map(|whom| (whom, whom.most(&self.pool.limits())));
+        let left = |most: std::time::Duration| most.saturating_sub(opened.elapsed());
         let ended = match limit {
-            Some((_, most)) => body.within(most).await,
+            Some((_, most)) => body.within(left(most)).await,
             None => body.ended().await,
         };
         let Some(ended) = ended else {
@@ -1428,131 +1474,44 @@ impl Executor {
         }
         match result {
             Ok(v) => {
-                // The overlays below never scan a table
-                // (`overlay::scans_off`): a scan under SERIALIZABLE reads
-                // every other writer's rows.
-                let scans = if capture.is_empty() {
-                    None
-                } else {
-                    match overlay::scans_off(&tx).await {
-                        Ok(prev) => Some(prev),
-                        Err(e) => {
-                            let _ = tx.rollback().await;
-                            return Err(ExecFail::Pool(e));
-                        }
-                    }
+                // The rest up to the commit, which can wait as a body can:
+                // for the tenant's log while a prune or a checkpoint verifies
+                // it, or for 1 statement a row in a seal. Its caller rolls
+                // back.
+                let closing = Closing {
+                    tx: Some(tx),
+                    alone: holds_up,
                 };
-                // **The move overlay** (increment 11a): the other version's
-                // columns and guards on every row this write touched, in
-                // this transaction, before the chain append. A row it
-                // refuses refuses the whole write.
-                if let (Some(overlay), Some(group)) = (run, scratch.pending()) {
-                    let written: Vec<(String, String)> = group
-                        .commands
-                        .iter()
-                        .filter(|c| c.kind != ordo_commandlog::CommandKind::Delete)
-                        .map(|c| (c.entity.clone(), c.row_id.clone()))
-                        .collect();
-                    if let Err(e) = overlay
-                        .apply(&tx, &self.space.0, &written, &mut capture)
-                        .await
-                    {
-                        let _ = tx.rollback().await;
-                        return Err(match e {
-                            overlay::OverlayError::Refused(r) => ExecFail::Compile(r.to_string()),
-                            overlay::OverlayError::Duplicate(d) => ExecFail::Compile(d.to_string()),
-                            overlay::OverlayError::Pool(p) => ExecFail::Pool(p),
-                        });
-                    }
-                }
-                // **An entity rename's dual writes**: every row this
-                // version wrote to a renamed entity is copied whole into
-                // the other name's table, and every row it deleted is
-                // deleted there, in this transaction. Read from `$renames`
-                // whether or not the tenant is in a move: both tables stay
-                // current until the rename lands.
-                if let (false, Some(group)) = (mirrors.is_empty(), scratch.pending()) {
-                    let (deleted, written): (Vec<_>, Vec<_>) = group
-                        .commands
-                        .iter()
-                        .partition(|c| c.kind == ordo_commandlog::CommandKind::Delete);
-                    let pairs = |cs: Vec<&ordo_commandlog::Command>| -> Vec<(String, String)> {
-                        cs.into_iter()
-                            .map(|c| (c.entity.clone(), c.row_id.clone()))
-                            .collect()
-                    };
-                    if let Err(e) = overlay::apply_mirrors(
-                        &tx,
-                        &self.space.0,
-                        &mirrors,
-                        &pairs(written.clone()),
-                        &pairs(deleted),
-                        &pairs(
-                            written
-                                .into_iter()
-                                .filter(|c| c.kind == ordo_commandlog::CommandKind::Create)
-                                .collect(),
-                        ),
-                        &capture,
-                    )
-                    .await
-                    {
-                        let _ = tx.rollback().await;
-                        return Err(match e {
-                            overlay::OverlayError::Refused(r) => ExecFail::Compile(r.to_string()),
-                            overlay::OverlayError::Duplicate(d) => ExecFail::Compile(d.to_string()),
-                            overlay::OverlayError::Pool(p) => ExecFail::Pool(p),
-                        });
-                    }
-                }
-                // **An entity split's dual writes**: the part kept current
-                // from the whole by the version before, the whole's moved
-                // columns from the part by the version after, in this
-                // transaction, until the split's soak closes. The grants
-                // the mirror copied go on the log after this write's group.
-                let mut mirrored_grants = Vec::new();
-                if let (false, Some(group)) = (splits.is_empty(), scratch.pending()) {
-                    let at = group
-                        .commands
-                        .first()
-                        .map_or(ordo_commandlog::Timestamp(0), |c| c.at);
-                    let (deleted, written): (Vec<_>, Vec<_>) = group
-                        .commands
-                        .iter()
-                        .partition(|c| c.kind == ordo_commandlog::CommandKind::Delete);
-                    let pairs = |cs: &[&ordo_commandlog::Command]| -> Vec<(String, String)> {
-                        cs.iter()
-                            .map(|c| (c.entity.clone(), c.row_id.clone()))
-                            .collect()
-                    };
-                    // Each deleted part row's link, from its before image.
-                    let links: Vec<(String, String)> = deleted
-                        .iter()
-                        .filter_map(|c| {
-                            let m = splits.iter().find(|m| m.reverse && m.part == c.entity)?;
-                            match c.before.as_ref()?.get(&m.link)? {
-                                ordo_commandlog::Value::Id(s) | ordo_commandlog::Value::Text(s) => {
-                                    Some((c.entity.clone(), s.clone()))
-                                }
-                                _ => None,
+                let rest = async {
+                    let tx = closing.tx();
+                    // The overlays below never scan a table
+                    // (`overlay::scans_off`): a scan under SERIALIZABLE reads
+                    // every other writer's rows.
+                    let scans = if capture.is_empty() {
+                        None
+                    } else {
+                        match overlay::scans_off(tx).await {
+                            Ok(prev) => Some(prev),
+                            Err(e) => {
+                                return Err(ExecFail::Pool(e));
                             }
-                        })
-                        .collect();
-                    match overlay::apply_splits(
-                        &tx,
-                        &self.space.0,
-                        &splits,
-                        &pairs(&written),
-                        &pairs(&deleted),
-                        &links,
-                        &capture,
-                        at,
-                    )
-                    .await
-                    {
-                        Ok(groups) => mirrored_grants = groups,
-                        Err(e) => {
-                            let _ = tx.rollback().await;
+                        }
+                    };
+                    // **The move overlay** (increment 11a): the other version's
+                    // columns and guards on every row this write touched, in
+                    // this transaction, before the chain append. A row it
+                    // refuses refuses the whole write.
+                    if let (Some(overlay), Some(group)) = (run, scratch.pending()) {
+                        let written: Vec<(String, String)> = group
+                            .commands
+                            .iter()
+                            .filter(|c| c.kind != ordo_commandlog::CommandKind::Delete)
+                            .map(|c| (c.entity.clone(), c.row_id.clone()))
+                            .collect();
+                        if let Err(e) = overlay
+                            .apply(tx, &self.space.0, &written, &mut capture)
+                            .await
+                        {
                             return Err(match e {
                                 overlay::OverlayError::Refused(r) => {
                                     ExecFail::Compile(r.to_string())
@@ -1564,189 +1523,325 @@ impl Executor {
                             });
                         }
                     }
-                }
-                // **A move through a link that is not unique**: each group
-                // of rows the version before wrote takes what its rule
-                // gives, in this transaction, until the soak closes.
-                if let (false, Some(group)) = (picks.is_empty(), scratch.pending()) {
-                    let written: Vec<(String, String)> = group
-                        .commands
-                        .iter()
-                        .filter(|c| c.kind != ordo_commandlog::CommandKind::Delete)
-                        .map(|c| (c.entity.clone(), c.row_id.clone()))
-                        .collect();
-                    // The link each row of `many` held before this write.
-                    let before: Vec<(String, String)> = group
-                        .commands
-                        .iter()
-                        .filter_map(|c| {
-                            let p = picks.iter().find(|p| p.many == c.entity)?;
-                            match c.before.as_ref()?.get(&p.link)? {
-                                ordo_commandlog::Value::Id(s) | ordo_commandlog::Value::Text(s) => {
-                                    Some((c.entity.clone(), s.clone()))
+                    // **An entity rename's dual writes**: every row this
+                    // version wrote to a renamed entity is copied whole into
+                    // the other name's table, and every row it deleted is
+                    // deleted there, in this transaction. Read from `$renames`
+                    // whether or not the tenant is in a move: both tables stay
+                    // current until the rename lands.
+                    if let (false, Some(group)) = (mirrors.is_empty(), scratch.pending()) {
+                        let (deleted, written): (Vec<_>, Vec<_>) = group
+                            .commands
+                            .iter()
+                            .partition(|c| c.kind == ordo_commandlog::CommandKind::Delete);
+                        let pairs = |cs: Vec<&ordo_commandlog::Command>| -> Vec<(String, String)> {
+                            cs.into_iter()
+                                .map(|c| (c.entity.clone(), c.row_id.clone()))
+                                .collect()
+                        };
+                        if let Err(e) = overlay::apply_mirrors(
+                            tx,
+                            &self.space.0,
+                            &mirrors,
+                            &pairs(written.clone()),
+                            &pairs(deleted),
+                            &pairs(
+                                written
+                                    .into_iter()
+                                    .filter(|c| c.kind == ordo_commandlog::CommandKind::Create)
+                                    .collect(),
+                            ),
+                            &capture,
+                        )
+                        .await
+                        {
+                            return Err(match e {
+                                overlay::OverlayError::Refused(r) => {
+                                    ExecFail::Compile(r.to_string())
                                 }
-                                _ => None,
-                            }
-                        })
-                        .collect();
-                    if let Err(e) =
-                        pick::apply_picks(&tx, &self.space.0, &picks, &written, &before, &capture)
-                            .await
-                    {
-                        let _ = tx.rollback().await;
-                        return Err(ExecFail::Pool(e));
-                    }
-                }
-                // **The seal overlay** (increment 13): a field this version
-                // writes as plaintext while a stored step seals it, or as
-                // sealed while one indexes it, gets the column the worker
-                // fills, on every row written, in this transaction.
-                let sealing = overlay::seals_for(&self.schema, &seals);
-                if let (false, Some(group)) = (sealing.is_empty(), scratch.pending()) {
-                    let written: Vec<(String, String)> = group
-                        .commands
-                        .iter()
-                        .filter(|c| c.kind != ordo_commandlog::CommandKind::Delete)
-                        .map(|c| (c.entity.clone(), c.row_id.clone()))
-                        .collect();
-                    if let Err(e) = overlay::apply_seals(
-                        &tx,
-                        &self.schema,
-                        self.keys.as_ref(),
-                        &self.space.0,
-                        &sealing,
-                        &written,
-                        &mut capture,
-                    )
-                    .await
-                    {
-                        let _ = tx.rollback().await;
-                        return Err(match e {
-                            overlay::SealOverlayError::Pool(p) => ExecFail::Pool(p),
-                            k @ overlay::SealOverlayError::Keys(_) => {
-                                ExecFail::Compile(k.to_string())
-                            }
-                        });
-                    }
-                }
-                if let Some(prev) = scans {
-                    if let Err(e) = overlay::scans_back(&tx, &prev).await {
-                        let _ = tx.rollback().await;
-                        return Err(ExecFail::Pool(e));
-                    }
-                }
-                // The completion record joins the effect in this
-                // transaction. Commit publishes both or neither.
-                // Invalidation and deferred work ride the SAME transaction
-                // as the effect, which is the whole of "fires only on
-                // commit": a rollback below un-enqueues them, and a commit
-                // publishes work and effect in one instant. The signal
-                // names the entity, never the rows — subscribers refetch
-                // through their own guarded read.
-                // The summary names what an op wrote. A routine's run answers
-                // a summary of its own (`{rows, more}`), so the command group
-                // the write built is read too: without it a routine's writes
-                // reached no live reader (notes v2's reminders, 2026-10-22).
-                // Only when the summary named nothing: an op's own summary
-                // already names its entities, and the group also holds rows
-                // an op never answers for, such as an acl create's access
-                // row, which no reader subscribes to.
-                let mut entities = touched(&v);
-                if entities.is_empty() {
-                    if let Some(group) = scratch.pending() {
-                        for c in &group.commands {
-                            if !entities.contains(&c.entity) {
-                                entities.push(c.entity.clone());
-                            }
-                        }
-                    }
-                }
-                for entity in entities {
-                    tx.enqueue("invalidate", &entity)
-                        .await
-                        .map_err(ExecFail::Pool)?;
-                    tx.notify("ordo.invalidate", &entity)
-                        .await
-                        .map_err(ExecFail::Pool)?;
-                }
-                if let Some((key, _)) = &lease {
-                    if !tx
-                        .complete_lease(key, generation)
-                        .await
-                        .map_err(ExecFail::Pool)?
-                    {
-                        // Fenced: another holder took this lease over while
-                        // we worked. Our effect must not commit — it would
-                        // be work nobody can attribute, under a key someone
-                        // else now owns.
-                        let _ = tx.rollback().await;
-                        return Err(ExecFail::Compile(format!(
-                            "lease_fenced: `{key}` was taken over by a newer holder; \
-                             this attempt's work was rolled back"
-                        )));
-                    }
-                }
-                // The durable append, INSIDE the transaction that produced
-                // the effect and under the per-space chain lock. This is
-                // the last statement before commit — the lock is held for
-                // the hash and the insert and nothing else, which is
-                // `implementation.md`'s "taken as late as possible".
-                // No pending group means the protocol built no command: a
-                // bulk `set`/`del` whose condition described zero rows. That
-                // is "the ordinary vacuous no-op" (`definition-language.md`
-                // G11), and a no-op changes nothing, so it records nothing:
-                // `CommandGroup::validate` refuses an empty group, and a
-                // group in the chain asserts that a write happened.
-                let pending = scratch.pending().cloned();
-                if let (Some(space), Some(group)) = (&append_to, pending) {
-                    // The executor serves one space; a group whose commands
-                    // name a different one must not join this chain. The
-                    // group already refuses to be mixed-space
-                    // (`validate`), so this is the other half: single-space
-                    // AND the space we are entitled to write.
-                    let group_space = group
-                        .validate()
-                        .map_err(|e| ExecFail::Compile(format!("log_append_failed: {e}")))?;
-                    if group_space != space {
-                        let _ = tx.rollback().await;
-                        return Err(ExecFail::Compile(format!(
-                            "log_append_failed: this executor logs to `{space}`, the group is \
-                             for `{group_space}`"
-                        )));
-                    }
-                    if let Err(e) = tx.append_group(&group).await {
-                        // A chain that will not take the group means the
-                        // effect must not land either: an unrecorded write
-                        // is exactly the hole the log exists to close.
-                        let _ = tx.rollback().await;
-                        // A serialization conflict here is retryable and
-                        // must surface as one. Two spaces take different
-                        // append locks and write disjoint rows, and they
-                        // still share `$commandlog`, so SSI raises `40001`
-                        // between them. Reported as `Compile` it reaches
-                        // the caller as a permanent failure and
-                        // `write_retrying` never sees it, which refuses one
-                        // tenant's good write because a different tenant
-                        // wrote at the same instant. Found by
-                        // `ordo-exec/tests/spaces.rs::two_spaces_append_at_once`.
-                        return Err(append_failed(e));
-                    }
-                    // The grants a split's mirror copied, changed or
-                    // revoked, each on the log as a grant is, the actor
-                    // naming the step (owner, 2026-11-29).
-                    for g in &mirrored_grants {
-                        if let Err(e) = tx.append_group(g).await {
-                            let _ = tx.rollback().await;
-                            return Err(match append_failed(e) {
-                                // Its correlation is not the write's.
-                                ExecFail::AlreadyLogged(e) => {
-                                    ExecFail::Compile(format!("log_append_failed: {e}"))
+                                overlay::OverlayError::Duplicate(d) => {
+                                    ExecFail::Compile(d.to_string())
                                 }
-                                other => other,
+                                overlay::OverlayError::Pool(p) => ExecFail::Pool(p),
                             });
                         }
                     }
+                    // **An entity split's dual writes**: the part kept current
+                    // from the whole by the version before, the whole's moved
+                    // columns from the part by the version after, in this
+                    // transaction, until the split's soak closes. The grants
+                    // the mirror copied go on the log after this write's group.
+                    let mut mirrored_grants = Vec::new();
+                    if let (false, Some(group)) = (splits.is_empty(), scratch.pending()) {
+                        let at = group
+                            .commands
+                            .first()
+                            .map_or(ordo_commandlog::Timestamp(0), |c| c.at);
+                        let (deleted, written): (Vec<_>, Vec<_>) = group
+                            .commands
+                            .iter()
+                            .partition(|c| c.kind == ordo_commandlog::CommandKind::Delete);
+                        let pairs = |cs: &[&ordo_commandlog::Command]| -> Vec<(String, String)> {
+                            cs.iter()
+                                .map(|c| (c.entity.clone(), c.row_id.clone()))
+                                .collect()
+                        };
+                        // Each deleted part row's link, from its before image.
+                        let links: Vec<(String, String)> = deleted
+                            .iter()
+                            .filter_map(|c| {
+                                let m = splits.iter().find(|m| m.reverse && m.part == c.entity)?;
+                                match c.before.as_ref()?.get(&m.link)? {
+                                    ordo_commandlog::Value::Id(s)
+                                    | ordo_commandlog::Value::Text(s) => {
+                                        Some((c.entity.clone(), s.clone()))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .collect();
+                        match overlay::apply_splits(
+                            tx,
+                            &self.space.0,
+                            &splits,
+                            &pairs(&written),
+                            &pairs(&deleted),
+                            &links,
+                            &capture,
+                            at,
+                        )
+                        .await
+                        {
+                            Ok(groups) => mirrored_grants = groups,
+                            Err(e) => {
+                                return Err(match e {
+                                    overlay::OverlayError::Refused(r) => {
+                                        ExecFail::Compile(r.to_string())
+                                    }
+                                    overlay::OverlayError::Duplicate(d) => {
+                                        ExecFail::Compile(d.to_string())
+                                    }
+                                    overlay::OverlayError::Pool(p) => ExecFail::Pool(p),
+                                });
+                            }
+                        }
+                    }
+                    // **A move through a link that is not unique**: each group
+                    // of rows the version before wrote takes what its rule
+                    // gives, in this transaction, until the soak closes.
+                    if let (false, Some(group)) = (picks.is_empty(), scratch.pending()) {
+                        let written: Vec<(String, String)> = group
+                            .commands
+                            .iter()
+                            .filter(|c| c.kind != ordo_commandlog::CommandKind::Delete)
+                            .map(|c| (c.entity.clone(), c.row_id.clone()))
+                            .collect();
+                        // The link each row of `many` held before this write.
+                        let before: Vec<(String, String)> = group
+                            .commands
+                            .iter()
+                            .filter_map(|c| {
+                                let p = picks.iter().find(|p| p.many == c.entity)?;
+                                match c.before.as_ref()?.get(&p.link)? {
+                                    ordo_commandlog::Value::Id(s)
+                                    | ordo_commandlog::Value::Text(s) => {
+                                        Some((c.entity.clone(), s.clone()))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .collect();
+                        if let Err(e) = pick::apply_picks(
+                            tx,
+                            &self.space.0,
+                            &picks,
+                            &written,
+                            &before,
+                            &capture,
+                        )
+                        .await
+                        {
+                            return Err(ExecFail::Pool(e));
+                        }
+                    }
+                    // **The seal overlay** (increment 13): a field this version
+                    // writes as plaintext while a stored step seals it, or as
+                    // sealed while one indexes it, gets the column the worker
+                    // fills, on every row written, in this transaction.
+                    let sealing = overlay::seals_for(&self.schema, &seals);
+                    if let (false, Some(group)) = (sealing.is_empty(), scratch.pending()) {
+                        let written: Vec<(String, String)> = group
+                            .commands
+                            .iter()
+                            .filter(|c| c.kind != ordo_commandlog::CommandKind::Delete)
+                            .map(|c| (c.entity.clone(), c.row_id.clone()))
+                            .collect();
+                        if let Err(e) = overlay::apply_seals(
+                            tx,
+                            &self.schema,
+                            self.keys.as_ref(),
+                            &self.space.0,
+                            &sealing,
+                            &written,
+                            &mut capture,
+                        )
+                        .await
+                        {
+                            return Err(match e {
+                                overlay::SealOverlayError::Pool(p) => ExecFail::Pool(p),
+                                k @ overlay::SealOverlayError::Keys(_) => {
+                                    ExecFail::Compile(k.to_string())
+                                }
+                            });
+                        }
+                    }
+                    if let Some(prev) = scans {
+                        if let Err(e) = overlay::scans_back(tx, &prev).await {
+                            return Err(ExecFail::Pool(e));
+                        }
+                    }
+                    // The completion record joins the effect in this
+                    // transaction. Commit publishes both or neither.
+                    // Invalidation and deferred work ride the SAME transaction
+                    // as the effect, which is the whole of "fires only on
+                    // commit": a rollback below un-enqueues them, and a commit
+                    // publishes work and effect in one instant. The signal
+                    // names the entity, never the rows — subscribers refetch
+                    // through their own guarded read.
+                    // The summary names what an op wrote. A routine's run answers
+                    // a summary of its own (`{rows, more}`), so the command group
+                    // the write built is read too: without it a routine's writes
+                    // reached no live reader (notes v2's reminders, 2026-10-22).
+                    // Only when the summary named nothing: an op's own summary
+                    // already names its entities, and the group also holds rows
+                    // an op never answers for, such as an acl create's access
+                    // row, which no reader subscribes to.
+                    let mut entities = touched(&v);
+                    if entities.is_empty() {
+                        if let Some(group) = scratch.pending() {
+                            for c in &group.commands {
+                                if !entities.contains(&c.entity) {
+                                    entities.push(c.entity.clone());
+                                }
+                            }
+                        }
+                    }
+                    for entity in entities {
+                        tx.enqueue("invalidate", &entity)
+                            .await
+                            .map_err(ExecFail::Pool)?;
+                        tx.notify("ordo.invalidate", &entity)
+                            .await
+                            .map_err(ExecFail::Pool)?;
+                    }
+                    if let Some((key, _)) = &lease {
+                        if !tx
+                            .complete_lease(key, generation)
+                            .await
+                            .map_err(ExecFail::Pool)?
+                        {
+                            // Fenced: another holder took this lease over while
+                            // we worked. Our effect must not commit — it would
+                            // be work nobody can attribute, under a key someone
+                            // else now owns.
+                            return Err(ExecFail::Compile(format!(
+                                "lease_fenced: `{key}` was taken over by a newer holder; \
+                             this attempt's work was rolled back"
+                            )));
+                        }
+                    }
+                    // The durable append, INSIDE the transaction that produced
+                    // the effect and under the per-space chain lock. This is
+                    // the last statement before commit — the lock is held for
+                    // the hash and the insert and nothing else, which is
+                    // `implementation.md`'s "taken as late as possible".
+                    // No pending group means the protocol built no command: a
+                    // bulk `set`/`del` whose condition described zero rows. That
+                    // is "the ordinary vacuous no-op" (`definition-language.md`
+                    // G11), and a no-op changes nothing, so it records nothing:
+                    // `CommandGroup::validate` refuses an empty group, and a
+                    // group in the chain asserts that a write happened.
+                    let pending = scratch.pending().cloned();
+                    if let (Some(space), Some(group)) = (&append_to, pending) {
+                        // The executor serves one space; a group whose commands
+                        // name a different one must not join this chain. The
+                        // group already refuses to be mixed-space
+                        // (`validate`), so this is the other half: single-space
+                        // AND the space we are entitled to write.
+                        let group_space = group
+                            .validate()
+                            .map_err(|e| ExecFail::Compile(format!("log_append_failed: {e}")))?;
+                        if group_space != space {
+                            return Err(ExecFail::Compile(format!(
+                                "log_append_failed: this executor logs to `{space}`, the group is \
+                             for `{group_space}`"
+                            )));
+                        }
+                        if let Err(e) = tx.append_group(&group).await {
+                            // A chain that will not take the group means the
+                            // effect must not land either: an unrecorded write
+                            // is exactly the hole the log exists to close.
+                            // A serialization conflict here is retryable and
+                            // must surface as one. Two spaces take different
+                            // append locks and write disjoint rows, and they
+                            // still share `$commandlog`, so SSI raises `40001`
+                            // between them. Reported as `Compile` it reaches
+                            // the caller as a permanent failure and
+                            // `write_retrying` never sees it, which refuses one
+                            // tenant's good write because a different tenant
+                            // wrote at the same instant. Found by
+                            // `ordo-exec/tests/spaces.rs::two_spaces_append_at_once`.
+                            return Err(append_failed(e));
+                        }
+                        // The grants a split's mirror copied, changed or
+                        // revoked, each on the log as a grant is, the actor
+                        // naming the step (owner, 2026-11-29).
+                        for g in &mirrored_grants {
+                            if let Err(e) = tx.append_group(g).await {
+                                return Err(match append_failed(e) {
+                                    // Its correlation is not the write's.
+                                    ExecFail::AlreadyLogged(e) => {
+                                        ExecFail::Compile(format!("log_append_failed: {e}"))
+                                    }
+                                    other => other,
+                                });
+                            }
+                        }
+                    }
+                    // A link's check that a rename put off to the commit is made
+                    // here, so that a wait in it has the limit too.
+                    if in_the_way == Some(InTheWay::OfTheDatabase) {
+                        tx.rows("SET CONSTRAINTS ALL IMMEDIATE")
+                            .await
+                            .map_err(ExecFail::Pool)?;
+                    }
+                    Ok(())
+                };
+                // Every tenant waits for all of it, so what the body left of
+                // the time is all there is. A write in its own tenant's way
+                // only has the bound of each statement here.
+                let ended = match limit {
+                    Some((whom @ InTheWay::OfTheDatabase, most)) => {
+                        tokio::time::timeout(left(most), rest)
+                            .await
+                            .map_err(|_| turn::held_too_long(whom, most))
+                    }
+                    _ => Ok(rest.await),
+                };
+                match ended {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        let _ = closing.take().rollback().await;
+                        return Err(e);
+                    }
+                    Err(late) => {
+                        // Not in this call's time to be dropped halfway.
+                        let gave = tokio::spawn(Closing::give_way(closing.take()));
+                        let _ = gave.await;
+                        return Err(ExecFail::Pool(late));
+                    }
                 }
+                let tx = closing.take();
                 tx.commit().await.map_err(ExecFail::Pool)?;
                 // Committed — only NOW does the group enter the process's
                 // in-memory mirror. The durable link above landed with the

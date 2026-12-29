@@ -422,7 +422,7 @@ pub struct PoolLimits {
     pub write_retry_max: Duration,
     /// [`WRITE_ALONE_WAIT_ENV`]: how long a request's write that lost to
     /// others waits to hold them up, before it goes on beside them. Also how
-    /// long the body of its last try may hold up every tenant's.
+    /// long its last try may hold up every tenant's.
     pub write_alone_wait: Duration,
     /// [`WRITE_ALONE_MAX_ENV`]: how long the body of a run's write may hold
     /// up its tenant's other writes.
@@ -564,8 +564,8 @@ impl PoolLimits {
     pub const MAX_WRITE_RETRY_MAX_MS: u64 = 10_000;
     /// A quarter second: many short writes one after another, and about as
     /// long as another tenant can wait unnoticed. On a request's last try
-    /// every tenant in the database waits behind it, while it asks and again
-    /// while its body runs.
+    /// every tenant in the database waits behind it, while it asks and
+    /// again until its commit.
     pub const DEFAULT_WRITE_ALONE_WAIT: Duration = Duration::from_millis(250);
     /// The range of [`WRITE_ALONE_WAIT_ENV`]. Below 10 ms not even 1 short
     /// write ends in time.

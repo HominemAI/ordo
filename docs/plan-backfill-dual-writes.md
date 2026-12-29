@@ -820,8 +820,10 @@ are 7000 tenants?"
   snapshot (`overlay::take_turn`): the writes in flight end, new ones wait,
   and it cannot lose to them. Since 2026-12-26 each comes only if it is free
   within `ORDO_WRITE_ALONE_WAIT_MS`, because a slow run may be in flight (`turn::open`). Since 2026-12-28
-  the body of the last try also has only that long, because every tenant
-  waits for it. A slower one goes on with its tenant's gate.
+  the last try also has only that long up to its commit, because every
+  tenant waits for it. A slower one is made again with its tenant's gate, if
+  that comes in time, else beside the tenant's runs or beside everyone. It can
+  then lose.
   Guarded by
   `sealed_backfill::writes_during_the_seal_land_sealed_and_none_is_lost`
   and `backoff_tests::a_write_that_lost_twice_runs_alone`.

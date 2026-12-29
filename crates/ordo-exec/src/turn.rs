@@ -187,8 +187,9 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 /// The gate cannot stop a write of another tenant from making it lose: they
 /// share `$commandlog` and index pages, and Postgres cancels 1 of 2 writes
 /// that each read what the other wrote there. Every tenant waits meanwhile, so
-/// its body has `ORDO_WRITE_ALONE_WAIT_MS`. A slower one is made again with
-/// its own tenant held up. It held up every tenant until its commit.
+/// it has `ORDO_WRITE_ALONE_WAIT_MS` up to its commit. A slower one is made
+/// again with its own tenant held up, and can lose there. It held up every
+/// tenant for as long as it took.
 ///
 /// **Beside a slow run the gate does not come in time.** The run shares it
 /// for as long as it takes. A request that keeps losing then holds up the
@@ -420,7 +421,8 @@ pub(crate) enum InTheWay {
 }
 
 impl InTheWay {
-    /// How long a write's body may be in the way. Every tenant waits no longer
+    /// How long a write may be in the way: its body in its tenant's, and all of
+    /// it up to the commit in every tenant's. Every tenant waits no longer
     /// for a write that has the database than for one that asks for it.
     pub(crate) fn most(self, limits: &crate::PoolLimits) -> Duration {
         match self {
@@ -509,8 +511,8 @@ pub(crate) struct Opened {
     pub(crate) tx: TxConn,
     /// What its first statement said, for the caller to handle on `tx`.
     pub(crate) read: Result<(), PoolError>,
-    /// Whose way it is in until it ends, if anyone's. Its body then has a
-    /// limit ([`InTheWay::most`]).
+    /// Whose way it is in until it ends, if anyone's. It then has a limit
+    ([`InTheWay::most`]).
     pub(crate) in_the_way: Option<InTheWay>,
     /// Set when it holds up others of the tenant. To be kept until `tx` has
     /// ended.

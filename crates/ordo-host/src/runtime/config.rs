@@ -204,9 +204,6 @@ pub struct RuntimeConfig {
     /// tenant that has not changed it (`ORDO_ACCESS_TEMPLATE`). The default
     /// names no op. See [`crate::access_template`].
     pub access_template: crate::access_template::AccessTemplate,
-    /// Read by nothing, and no setting fills it: the setting it held is
-    /// gone. `tests/routines.rs` still names it; delete both together.
-    pub deployment_owners: Vec<String>,
     /// What the environment says about self-serve provisioning and its two
     /// limits. It seeds the stored setting on a boot that finds none. See
     /// [`crate::self_serve`].
@@ -1137,7 +1134,6 @@ impl RuntimeConfig {
             version_moves,
             delegable,
             access_template,
-            deployment_owners: Vec::new(),
             provisioning,
             recovery,
             second_factor,

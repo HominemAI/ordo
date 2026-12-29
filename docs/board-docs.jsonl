@@ -41,6 +41,7 @@
 {"file": "plan-console.md", "kind": "plan", "what": "The plan for the Ordo console (18o): screens and the ops each calls, the gaps, stack, shipping, security, build order, and owner decisions"}
 {"file": "plan-delegation-surface.md", "kind": "plan", "what": "The delegation surface."}
 {"file": "plan-dev-loop.md", "kind": "plan", "what": "ordo dev: the sub-second local loop."}
+{"file": "plan-each-list-parameter.md", "kind": "plan", "what": "The ruling on each over a list parameter (4th agent, on the owner's instruction, 2026-12-29): spelling, rules, what is left out, build steps"}
 {"file": "plan-editor-tooling.md", "kind": "plan", "what": "Editor tooling."}
 {"file": "plan-enrolment.md", "kind": "plan", "what": "How a person gets a credential and becomes a member."}
 {"file": "plan-environments.md", "kind": "plan", "what": "Dev, staging and production as things Ordo supports: apply promotion, dev branches as tenants, staging clones, per-tenant rollout, seeding"}

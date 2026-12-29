@@ -39,7 +39,7 @@ that R-G3 does not admit (`guards-conformance.md` §0).
 | `projection_unknown_field` | projection names a field outside the callee's output shape, or two sources of one multi-source list project the same output name (`a[note] b[note]`; rename one, `b[n2: note]`). Ruled 2026-10-05 |
 | `not_a_ref` | dot-path continues through a value-typed output field |
 | `bare_field_in_group` | per-row field inside `{ }` after group/reduce |
-| `duplicate_output_name` | two aggregates of one `group`/`reduce` block have one name, or an aggregate has the name of a group key. The message gives both lines. Rename the aggregate |
+| `duplicate_output_name` | two outputs have one name: two items of one projection, two group keys, two aggregates of one `group`/`reduce` block, or an aggregate and a group key. The message gives both places and the rename to write (`definition-language.md` §5, Projection). Ruled 2026-12-28. Two *sources* projecting one name stay `projection_unknown_field` |
 | `append_misalignment` | append columns differ by name or exact type |
 | `fan_out` | more than one independent many-path in a pipeline (composed sources included) |
 | `let_scalar_requires_reduce` | scalar reference to a let whose body does not end in `reduce` |

@@ -76,9 +76,9 @@ op groups unbounded =
 # Who is in which group. `group.displayName` walks the platform ref named
 # `group`; `match groupMembers.group` keeps the rows whose group exists.
 op groupRoster unbounded =
-  groupMembers[member.displayName, group.displayName]
+  groupMembers[memberName: member.displayName, groupName: group.displayName]
   match groupMembers.group
-  sort group.displayName, member.displayName
+  sort groupName, memberName
 
 op addNote($body: text) =
   set notes { author: $caller, body: $body }

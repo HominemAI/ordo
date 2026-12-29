@@ -246,7 +246,7 @@ unfiltered entity still *examines* everything (finding X-068).
 
 ```
 op openOrders unbounded =                        # status is not unique: the
-  workOrders(status == "open")[opened, priority, descr, location.name, location.property.name]
+  workOrders(status == "open")[opened, priority, descr, locationName: location.name, propertyName: location.property.name]
   sort priority, opened                          #   match set grows with the space
 ```
 
@@ -265,7 +265,7 @@ op recentOrders =                                # BOUNDED, and this is how: an
 
 ```
 op vacantUnits unbounded =                       # anti-join: filter by absence
-  units[name, property.name]
+  units[name, propertyName: property.name]
   match none leases(status == "active")
 ```
 
@@ -359,7 +359,7 @@ op vendorsBillingLag =                           # TWO independently grouped
 op expiringSoon =                                # since + dot-paths through links
   leases(status == "active"                      # a step ends at END OF LINE unless
          and end is not null                     # a delimiter is open (G6), so both
-         and end <= 2026-12-31)[start, end, rent, unit.name, unit.property.name]
+         and end <= 2026-12-31)[start, end, rent, unitName: unit.name, propertyName: unit.property.name]
   sort end                                       # breaks above are inside the parens
 # The projection belongs to the source and cannot begin a line of its own. Drop it
 # and `leases(…)` is still a complete step (one that reads the WHOLE row), so a
@@ -787,8 +787,8 @@ op allLeases unguarded unbounded =           # admin/reporting op: guards skippe
 
 ```
 op myUnits unbounded =
-  leaseParties(person == $caller)[lease.unit.name, lease.unit.property.name]
-  sort name
+  leaseParties(person == $caller)[unitName: lease.unit.name, propertyName: lease.unit.property.name]
+  sort unitName
 # `$caller` scoping is authorization, not a cardinality bound: the compiler
 # cannot prove how many units any given caller holds, so the acknowledgment
 # stands even though the result is small in practice.

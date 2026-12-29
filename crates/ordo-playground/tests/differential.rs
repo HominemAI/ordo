@@ -362,7 +362,7 @@ fn an_ordering_decompiles_to_the_same_sequence() {
 
 /// A refusal has to be refusing something.
 ///
-/// `SELECT *` and a duplicated output name are refused rather than
+/// `SELECT *` and the rest of these are refused rather than
 /// approximated — but a refusal is only honest if the approximation really
 /// would have returned different rows. So the translation the emitter used
 /// to produce is written out by hand here and run against its SQL: if it
@@ -383,11 +383,6 @@ fn what_is_refused_is_refused_because_it_diverges() {
             "SELECT * FROM orgs",
             "orgs",
             "even with no sealed field, `$space`/`$rev`/`id` are columns Ordo's whole-row form does not carry",
-        ),
-        (
-            "SELECT p.name, sp.name FROM projects p LEFT JOIN people sp ON p.sponsor = sp.id",
-            "projects[name, sponsor.name]",
-            "two columns named `name` come back as one",
         ),
         (
             // `sum cond(x is null -> 0, 1)` is `count(x)` only where the

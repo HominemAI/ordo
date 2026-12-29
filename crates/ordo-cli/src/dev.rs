@@ -1275,7 +1275,7 @@ op listWidgets unbounded =
     /// `oneshot` call proves the router; this proves the wire the
     /// quickstart's `curl` line actually uses.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_printed_tokens_each_do_their_own_part_over_real_http() {
+    async fn the_printed_token_calls_a_real_op_over_real_http() {
         let db = "ordo_cli_dev_wall_test";
         let pg = ordo_conformance::Pg::named(db);
         pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")

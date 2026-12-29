@@ -404,9 +404,8 @@ fn same(a: &Expr, b: &Expr) -> Option<bool> {
 /// Is `e` a parameter that defaults to `null`? No other parameter can be
 /// null: the door reads `null` as absent, and refuses an absent one.
 fn may_be_null(e: &Expr, params: &[ParamDecl]) -> bool {
-    matches!(e, Expr::Param { name, .. } if params.iter().any(|p| {
-        p.name.name == *name && matches!(p.default, Some(Expr::NullLit { .. }))
-    }))
+    matches!(e, Expr::Param { name, .. } if ordo_syntax::declared_param(params, name)
+        .is_some_and(|p| matches!(p.default, Some(Expr::NullLit { .. }))))
 }
 
 /// A parameter here is one that [`may_be_null`] has let through.

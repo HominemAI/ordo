@@ -721,87 +721,22 @@ pub fn op_artifact(schema: &Schema, registry: &Registry, name: &str) -> Result<V
         .params
         .iter()
         .map(|p| {
-            json!({
-                "name": p.name.name,
-                "type": p.ty.as_str(),
-                // The currency's places on a `money(p)` and the scale on a
-                // `decimal(p)`; `null` for every other type (27ak). A
-                // client needs it to spell the value: `"29.99"` is what a
-                // `money(2)` parameter takes on the wire, and the door
-                // refuses a value with more places than this.
-                "places": p.ty.places(),
-                "required": p.default.is_none(),
-                // `null` for every non-`id` parameter, and for an `id`
-                // parameter the body never compares to an id-typed column —
-                // an unaddressed id is a legitimate shape (an id passed to a
-                // routine, say) and guessing an entity for it would invent a
-                // row action that does not apply.
-                "id_entity": match sites.id.get(&p.name.name) {
-                    Some(Some(e)) => Value::from(e.clone()),
-                    _ => Value::Null,
-                },
-                // The **declared field this parameter fills** — `{entity,
-                // field}` — or `null` where the body never lands it in one,
-                // or lands it in two different ones.
-                //
-                // It is here because the descriptor's readers kept needing a
-                // fact the type alone could not give: `entities[].fields[]`
-                // carries `enum_values`, and `interface.rs` says of them that
-                // "a dropdown is derivable from this and nothing else" — but
-                // the parameter that fills such a field is spelled `text`,
-                // with no link back, so a form generator had to join through
-                // `statements[].entity` and a same-named field and refuse on
-                // ambiguity. That join is this fact, computed once by the one
-                // producer that holds both the AST and the schema, instead of
-                // re-derived by every consumer from a name collision.
-                //
-                // **Declared fields only.** `id`, `rev` and `depth` are the
-                // platform's and are not in `entities[].fields`, so naming
-                // one here would point a reader at a field the document does
-                // not carry.
-                "field_ref": match sites.field.get(&p.name.name) {
-                    Some(Some((e, f))) => json!({ "entity": e, "field": f }),
-                    _ => Value::Null,
-                },
-                // The declared `<=` bound, as digits, never prose. It is
-                // on the artifact because it is load-bearing twice over:
-                // the door refuses a value above it, and (for a `take $n`)
-                // the row bound below was PROVED from it — so loosening a
-                // bound must appear in a deploy diff exactly as loosening a
-                // `take` would.
-                //
-                // For a `text(64)` parameter the bound is the length in
-                // characters — the same key, because it is the same fact
-                // (`api-engine-design.md` §5: "`text(n)` … > n chars ⇒
-                // `bound_violation`") and the door refuses above it the
-                // same way.
-                "max": match (&p.max, p.text_max) {
-                    (Some(ordo_syntax::Expr::IntLit { value, .. }), _) => Value::from(value.to_string()),
-                    (Some(ordo_syntax::Expr::DecimalLit { digits, .. }), _) => Value::from(digits.clone()),
-                    (Some(ordo_syntax::Expr::DateLit { y, m, d, .. }), _) =>
-                        Value::from(format!("{y:04}-{m:02}-{d:02}")),
-                    (None, Some(n)) => Value::from(n.to_string()),
-                    _ => Value::Null,
-                },
-                // DL §2 Parameters, "`filled` — the SDK-supplied marker":
-                // the generated client fills this value when the caller
-                // does not. Still `required` on the wire; the door does
-                // not fill, the SDK does.
-                "filled": p.filled,
-                // The **derived floor on a take count** — the other half of
-                // the pair `ordo_api::Bounds` has always carried and this
-                // document never did. There is no `>=` in the language
-                // (X-077's range form is proposed, not settled), so this is
-                // never a transcription of a declaration: it is derived from
-                // the CONSTRUCT by [`take_count_param`], which is also the
-                // producer `ordo_host::param_bounds` reads, so the number the
-                // door refuses below and the number this document states are
-                // one number rather than two spellings of one intent.
-                "min": match take_count_param(op, &p.name.name) {
-                    true => Value::from("0"),
-                    false => Value::Null,
-                },
-            })
+            let mut d = param_facts(op, &sites, p, &p.name.name);
+            // Added on a list only, so every other op's document, and the
+            // version hashed from it, is what it was.
+            if let Some(list) = &p.list {
+                d["type"] = Value::from("list");
+                d["max"] = list.max.map_or(Value::Null, |n| Value::from(n.to_string()));
+                d["fields"] = list
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let key = ordo_syntax::element_param(&p.name.name, &f.name.name);
+                        param_facts(op, &sites, f, &key)
+                    })
+                    .collect();
+            }
+            d
         })
         .collect();
 
@@ -1045,7 +980,7 @@ pub fn op_artifact(schema: &Schema, registry: &Registry, name: &str) -> Result<V
                         WriteStmt::Del { entity, .. } => (&entity.name, "del"),
                     };
                     let label = stmt_label(schema, s);
-                    json!({
+                    let mut out = json!({
                         "entity": entity,
                         "verb": verb,
                         "label": label,
@@ -1075,7 +1010,13 @@ pub fn op_artifact(schema: &Schema, registry: &Registry, name: &str) -> Result<V
                         // to find the rev parameter by NAME — a heuristic in
                         // the one document that exists so renderers need none.
                         "cas_param": cas_param(s),
-                    })
+                    });
+                    // The list it runs once per element of. Absent when it
+                    // runs once, so no other op's version moves.
+                    if let Some(each) = s.each() {
+                        out["each"] = Value::from(each.list.name.clone());
+                    }
+                    out
                 })
                 .collect();
             (
@@ -2061,6 +2002,97 @@ pub fn take_count_param(op: &ordo_syntax::decl::OpDecl, pname: &str) -> bool {
             })
     }
     op.read_pipeline().is_some_and(|pl| walk(pl, pname))
+}
+
+/// One parameter's facts, or one field's of a list's element. `key` is the
+/// name the body uses for it: `id`, or `lines.product`.
+fn param_facts(
+    op: &ordo_syntax::OpDecl,
+    sites: &ParamSites,
+    p: &ordo_syntax::ParamDecl,
+    key: &str,
+) -> Value {
+    json!({
+        "name": p.name.name,
+        "type": p.ty.as_str(),
+        // The currency's places on a `money(p)` and the scale on a
+        // `decimal(p)`; `null` for every other type (27ak). A
+        // client needs it to spell the value: `"29.99"` is what a
+        // `money(2)` parameter takes on the wire, and the door
+        // refuses a value with more places than this.
+        "places": p.ty.places(),
+        "required": p.default.is_none(),
+        // `null` for every non-`id` parameter, and for an `id`
+        // parameter the body never compares to an id-typed column —
+        // an unaddressed id is a legitimate shape (an id passed to a
+        // routine, say) and guessing an entity for it would invent a
+        // row action that does not apply.
+        "id_entity": match sites.id.get(key) {
+            Some(Some(e)) => Value::from(e.clone()),
+            _ => Value::Null,
+        },
+        // The **declared field this parameter fills** — `{entity,
+        // field}` — or `null` where the body never lands it in one,
+        // or lands it in two different ones.
+        //
+        // It is here because the descriptor's readers kept needing a
+        // fact the type alone could not give: `entities[].fields[]`
+        // carries `enum_values`, and `interface.rs` says of them that
+        // "a dropdown is derivable from this and nothing else" — but
+        // the parameter that fills such a field is spelled `text`,
+        // with no link back, so a form generator had to join through
+        // `statements[].entity` and a same-named field and refuse on
+        // ambiguity. That join is this fact, computed once by the one
+        // producer that holds both the AST and the schema, instead of
+        // re-derived by every consumer from a name collision.
+        //
+        // **Declared fields only.** `id`, `rev` and `depth` are the
+        // platform's and are not in `entities[].fields`, so naming
+        // one here would point a reader at a field the document does
+        // not carry.
+        "field_ref": match sites.field.get(key) {
+            Some(Some((e, f))) => json!({ "entity": e, "field": f }),
+            _ => Value::Null,
+        },
+        // The declared `<=` bound, as digits, never prose. It is
+        // on the artifact because it is load-bearing twice over:
+        // the door refuses a value above it, and (for a `take $n`)
+        // the row bound below was PROVED from it — so loosening a
+        // bound must appear in a deploy diff exactly as loosening a
+        // `take` would.
+        //
+        // For a `text(64)` parameter the bound is the length in
+        // characters — the same key, because it is the same fact
+        // (`api-engine-design.md` §5: "`text(n)` … > n chars ⇒
+        // `bound_violation`") and the door refuses above it the
+        // same way.
+        "max": match (&p.max, p.text_max) {
+            (Some(ordo_syntax::Expr::IntLit { value, .. }), _) => Value::from(value.to_string()),
+            (Some(ordo_syntax::Expr::DecimalLit { digits, .. }), _) => Value::from(digits.clone()),
+            (Some(ordo_syntax::Expr::DateLit { y, m, d, .. }), _) =>
+                Value::from(format!("{y:04}-{m:02}-{d:02}")),
+            (None, Some(n)) => Value::from(n.to_string()),
+            _ => Value::Null,
+        },
+        // DL §2 Parameters, "`filled` — the SDK-supplied marker":
+        // the generated client fills this value when the caller
+        // does not. Still `required` on the wire; the door does
+        // not fill, the SDK does.
+        "filled": p.filled,
+        // The **derived floor on a take count** — the other half of
+        // the pair `ordo_api::Bounds` has always carried and this
+        // document never did. There is no `>=` in the language
+        // (X-077's range form is proposed, not settled), so this is
+        // never a transcription of a declaration: it is derived from
+        // the CONSTRUCT by [`take_count_param`], which is also the
+        // producer `ordo_host::param_bounds` reads, so the number the
+        // door refuses below and the number this document states are
+        // one number rather than two spellings of one intent.
+        "min": match take_count_param(op, key) {
+            true => Value::from("0"),
+            false => Value::Null,
+        },
+    })
 }
 
 /// Parameter name → the entity whose typed id it addresses, and the declared

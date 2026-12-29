@@ -202,6 +202,64 @@ fn the_generated_ts_type_of_a_json_field_is_json_value() {
 ///
 /// Half a generated package is worse than none: the next `tsc` fails
 /// somewhere unrelated, and the author looks for the bug in TypeScript.
+/// A list parameter reaches the descriptor with its element's fields, and
+/// the client as a typed array of objects: the ref by its branded id, the
+/// field with a default optional. An op without a list says nothing of one,
+/// so its version did not move when lists arrived.
+#[test]
+fn a_list_parameter_is_a_typed_array_in_the_descriptor_and_the_client() {
+    let program = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/syntax/22-list-parameters.ordo"
+    );
+    let s = Sources::from_parts(vec![(
+        "shop.ordo".into(),
+        std::fs::read_to_string(program).expect("the example"),
+    )]);
+    let doc: serde_json::Value =
+        serde_json::from_str(&ordo_cli::interface_json(&s).expect("describes")).expect("json");
+    let op = |name: &str| {
+        let ops = doc["ops"].as_array().expect("ops");
+        ops.iter()
+            .find(|o| o["op"] == name)
+            .expect("the op")
+            .clone()
+    };
+    let place = op("placeOrder");
+    let lines = &place["params"][2];
+    assert_eq!(lines["type"], "list", "{lines}");
+    assert_eq!(lines["max"], "100", "{lines}");
+    assert_eq!(lines["required"], true, "{lines}");
+    let fields = lines["fields"].as_array().expect("the element");
+    assert_eq!(fields[0]["name"], "product", "{lines}");
+    assert_eq!(fields[0]["id_entity"], "products", "{lines}");
+    assert_eq!(fields[1]["max"], "1000", "{lines}");
+    assert_eq!(fields[1]["required"], false, "{lines}");
+    assert_eq!(place["statements"][1]["each"], "lines", "{place}");
+    let refusals = place["refusals"].to_string();
+    for class in [
+        "bound_violation",
+        "invalid_param",
+        "missing_param",
+        "unknown_param",
+    ] {
+        assert!(refusals.contains(class), "`{class}` in {refusals}");
+    }
+    let plain = op("std.products.create");
+    assert!(plain["params"][0].get("fields").is_none(), "{plain}");
+    assert!(plain["statements"][0].get("each").is_none(), "{plain}");
+
+    let dir = tempdir("gen-ts-list");
+    generate_ts(&s, &dir).expect("generates");
+    let ops =
+        std::fs::read_to_string(dir.join("clients/ordo-sdk/src/generated/ops.ts")).expect("ops.ts");
+    let want = "readonly lines: ReadonlyArray<{ readonly product: Ids.ProductsId; \
+                readonly qty?: number }>;";
+    assert!(ops.contains(want), "{ops}");
+    assert!(ops.contains("at most 100 elements"), "{ops}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn a_program_that_does_not_compile_generates_nothing() {
     let dir = tempdir("gen-ts-refuses");

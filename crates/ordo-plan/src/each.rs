@@ -174,6 +174,7 @@ pub fn check_op(
             text_max: None,
             default: None,
             filled: false,
+            list: None,
             span: r.span,
         });
     }

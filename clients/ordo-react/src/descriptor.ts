@@ -46,6 +46,9 @@ export type OrdoType =
   | 'id'
   | 'duration'
   | 'decimal'
+  // A write op's `list of { … }`: an array of objects, whose fields the
+  // parameter's `fields` describe. A parameter's type only.
+  | 'list'
   // Content types (DL §2). `blob` is what makes a **file input** derivable:
   // §1 pins the format-hint vocabulary to the type inventory rather than
   // opening a second metadata channel, so until the inventory had a member
@@ -186,8 +189,8 @@ export interface ParamDescriptor {
   readonly type: OrdoType;
   readonly required: boolean;
   /**
-   * Declared `<=` ceiling, or a platform op's `text(n)` length. `null` when
-   * unbounded.
+   * Declared `<=` ceiling, a platform op's `text(n)` length, or a list's
+   * own limit on its elements. `null` when unbounded.
    *
    * **Always a string**, never a number: the emitter canonicalises every
    * bound to exact digits (`"100"`, `"12.50"`, `"2026-03-01"`) because a
@@ -196,6 +199,8 @@ export interface ParamDescriptor {
    * numeric branch of every consumer check was dead code that looked live.
    */
   readonly max: string | null;
+  /** A `list` parameter's element, each field described as a parameter is. */
+  readonly fields?: readonly ParamDescriptor[];
   /**
    * The places of a `money(p)` parameter, or the scale of a `decimal(p)`;
    * `null` for other types. Optional so an older document still reads.

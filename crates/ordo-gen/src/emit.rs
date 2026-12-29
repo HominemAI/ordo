@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 use ordo_syntax::decl::{
     AggDecl, CheckDecl, DomainDecl, EditionDecl, EntityDecl, ExternalDecl, ExternalField,
     FieldDecl, FieldKind, FunctionDecl, FunctionHost, FunctionLimits, GrantDecl, GuardAtom,
-    GuardClause, GuardExpr, LetDecl, MatchKind, OpBody, OpDecl, OpFlags, ParamDecl, PeerAt,
+    GuardClause, GuardExpr, LetDecl, ListTy, MatchKind, OpBody, OpDecl, OpFlags, ParamDecl, PeerAt,
     PeerDecl, PeerUse, Pipeline, ProjItem, ReassignTarget, ReleaseDecl, ReleaseEffect, ReleaseMode,
     RoutineDecl, RoutineNotify, RoutineTrigger, ScalarTy, SecretDecl, Source, SourceArg, Step,
     TakeCount, WriteStmt,
@@ -80,6 +80,7 @@ const IMPORTABLE: &[&str] = &[
     "fx",
     "g",
     "key",
+    "list",
     "lit",
     "minus",
     "named",
@@ -138,6 +139,7 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
     let needs_secret = !secrets.is_empty();
     let needs_function = !functions.is_empty();
     let needs_edition = edition.is_some();
+    let needs_list = ops.iter().flat_map(|o| &o.params).any(|p| p.list.is_some());
 
     if let Some(DomainDecl {
         name,
@@ -280,6 +282,9 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
             } else if *n == "edition" {
                 // Also a field name (`edition: t.int()`); its use is a call.
                 needs_edition
+            } else if *n == "list" {
+                // An op or a field is often called `list` too.
+                needs_list
             } else {
                 mentioned
             }
@@ -565,6 +570,8 @@ struct Emitter {
     /// error rather than a silent one; it is written down here because the
     /// NEXT ambient parameter will look exactly as surprising.
     declared: std::collections::BTreeSet<String>,
+    /// The list whose block is being emitted: `$lines.qty` is `e.qty` there.
+    element_of: Option<String>,
 }
 
 impl Emitter {
@@ -1163,10 +1170,25 @@ impl Emitter {
         let body = match body {
             OpBody::Read(pipe) => self.pipeline(pipe, "b")?,
             OpBody::Write(stmts) => {
-                let out: Vec<String> = stmts
-                    .iter()
-                    .map(|w| self.write(w))
-                    .collect::<Result<_, _>>()?;
+                let mut out: Vec<String> = Vec::new();
+                for block in stmts.chunk_by(|a, b| a.each() == b.each()) {
+                    let each = block[0].each();
+                    self.element_of = each.map(|e| e.list.name.clone());
+                    let writes: Vec<String> = block
+                        .iter()
+                        .map(|w| self.write(w))
+                        .collect::<Result<_, _>>()?;
+                    match each {
+                        None => out.extend(writes),
+                        // `$lines each ->`.
+                        Some(e) => out.push(format!(
+                            "each(p{}, (e) => [\n      {},\n    ])",
+                            ts::access(&e.list.name),
+                            writes.join(",\n      ")
+                        )),
+                    }
+                }
+                self.element_of = None;
                 format!("[\n    {},\n  ]", out.join(",\n    "))
             }
         };
@@ -1331,8 +1353,22 @@ impl Emitter {
             text_max,
             default,
             filled,
+            list,
             span: _,
         } = p;
+        // `$lines: list of { … } <= 100`.
+        if let Some(ListTy { fields, max }) = list {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|f| self.param(f))
+                .collect::<Result<_, _>>()?;
+            let max = max.map_or(String::new(), |n| format!(", {{ max: {n} }}"));
+            return Ok(format!(
+                "{}: list({{ {} }}{max})",
+                ts::key(&name.name),
+                fields.join(", ")
+            ));
+        }
         let mut s = self.typed(*ty, *text_max)?;
         if let Some(m) = max {
             s.push_str(&format!(".max({})", self.expr(m)?));
@@ -1728,7 +1764,12 @@ impl Emitter {
             Expr::BoolLit { value, span: _ } => format!("lit({value})"),
             Expr::NullLit { span: _ } => "nul()".to_string(),
             Expr::Param { name, span: _ } => {
-                if self.declared.contains(name) {
+                let element = name
+                    .split_once('.')
+                    .filter(|(l, _)| self.element_of.as_deref() == Some(l));
+                if let Some((_, field)) = element {
+                    format!("e{}", ts::access(field))
+                } else if self.declared.contains(name) {
                     format!("p{}", ts::access(name))
                 } else {
                     format!("param({})", ts::str_lit(name))

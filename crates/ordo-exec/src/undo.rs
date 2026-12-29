@@ -2645,6 +2645,13 @@ async fn apply(
     let mut unverified = Vec::new();
     let mut restored: Vec<(String, String)> = Vec::new();
     let mut judged = judge_deletes(db, schema, custody, space, plan, principal, &rescaled).await?;
+    // A group may write one row more than once (2 elements of a list, a
+    // create and a converge under its key). Undoing the later write moves
+    // the row's `rev` on, so the earlier one finds it past the revision its
+    // image records, by exactly this much. Anybody else's write since still
+    // shows: the first undo of the row compares against the group's last
+    // image, and the row is locked from there on.
+    let mut moved: std::collections::HashMap<(String, String), i64> = Default::default();
     for (idx, cmd) in plan.commands.iter().enumerate() {
         let entity = &cmd.entity;
         let row_id = &cmd.row_id;
@@ -2680,7 +2687,21 @@ async fn apply(
             // left to ask here is what only the moment of deletion can
             // answer: that no plain reference still points in.
             CommandKind::Delete => {
-                let (current, doomed) = judged.remove(&idx).expect("every delete is judged");
+                let (mut current, doomed) = judged.remove(&idx).expect("every delete is judged");
+                if moved.contains_key(&(entity.clone(), row_id.clone())) {
+                    // Judged as the group left it; a later write to it has
+                    // been undone since, and the record says what was deleted.
+                    current = require_row(
+                        db,
+                        schema,
+                        custody,
+                        space,
+                        &plan.correlation,
+                        entity,
+                        row_id,
+                    )
+                    .await?;
+                }
                 refuse_plain_referrers(db, schema, space, &doomed).await?;
                 let doomed = delete_order(db, schema, space, doomed).await?;
                 let mut nth = 0;
@@ -2736,13 +2757,11 @@ async fn apply(
                     row_id,
                 )
                 .await?;
-                same_revision(
-                    &current,
-                    cmd.before.as_ref(),
-                    entity,
-                    row_id,
-                    rescaled.shift(entity),
-                )?;
+                let shift = moved
+                    .get(&(entity.clone(), row_id.clone()))
+                    .copied()
+                    .unwrap_or_else(|| rescaled.shift(entity));
+                same_revision(&current, cmd.before.as_ref(), entity, row_id, shift)?;
                 require_writable(db, schema, space, entity, row_id, principal, REVERT_OP).await?;
                 let target = cmd.after.as_ref().expect("a converge has an after-image");
                 // The sealed half of the target, opened under the revert's
@@ -2806,6 +2825,9 @@ async fn apply(
                     "the reverted row",
                 )
                 .await?;
+                if let Some(by) = moved_by(target, &after) {
+                    moved.insert((entity.clone(), row_id.clone()), by);
+                }
                 recorded.push(id(CommandKind::Converge, Some(current), Some(after)));
             }
             // Undo of a delete: the id must still be free, and the row the
@@ -2871,6 +2893,9 @@ async fn apply(
                 // rows that are restored a moment later in this same
                 // transaction. Any refusal rolls the whole revert back.
                 restored.push((entity.clone(), row_id.clone()));
+                if let Some(by) = moved_by(target, &after) {
+                    moved.insert((entity.clone(), row_id.clone()), by);
+                }
                 recorded.push(id(CommandKind::Create, None, Some(after)));
             }
         }
@@ -2969,9 +2994,16 @@ async fn judge_deletes(
             row_id,
         )
         .await?;
+        // As the group left the row: by its last write to it, which is the
+        // first the plan undoes, and may be a converge after this create.
+        let last = plan
+            .commands
+            .iter()
+            .find(|c| c.entity == *entity && c.row_id == *row_id)
+            .unwrap_or(cmd);
         same_revision(
             &current,
-            cmd.before.as_ref(),
+            last.before.as_ref(),
             entity,
             row_id,
             rescaled.shift(entity),
@@ -2994,6 +3026,14 @@ async fn judge_deletes(
         judged.insert(idx, (current, doomed));
     }
     Ok(judged)
+}
+
+/// How far past the revision `target` records the restored row now is.
+fn moved_by(target: &Image, after: &Image) -> Option<i64> {
+    match (target.get("rev"), after.get("rev")) {
+        (Some(Value::Int(was)), Some(Value::Int(is))) => Some(is - was),
+        _ => None,
+    }
 }
 
 /// `rev` as a stated belief about the row (§6 rule 9). The inverse was

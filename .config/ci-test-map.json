@@ -219,6 +219,7 @@
       "blob_door",
       "cost_class",
       "deployment",
+      "each_list",
       "email_outbox",
       "functions",
       "guess_limits",

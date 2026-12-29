@@ -544,19 +544,16 @@ equality, uniqueness, and **blind indexes** operate on canonical bytes
 identity; without it, case-variant duplicates are legal).
 
 [lean] `enum("open", "done", "void")` as a field type, for validation, migration
-checks, and generated-UI dropdowns. [lean] list params + `each` for atomic batches:
-`$lines: list of { descr: text, amount: money }` consumed by
-`set invoiceLines each $lines { invoice: $inv, descr: item.descr, … }`. This is the one
-iteration construct, param-driven only, with all rows in the op's single command
-group.
+checks, and generated-UI dropdowns.
 
-> **Not built yet [2026-10-04]: the compiler refuses `enum(...)`, `list of
-> {...}` and `set ... each $list` today.** `enum` and `list` answer "the type
-> set is closed"; the param-driven `each` write has no parser arm. (`each ->`
-> inside a routine, which emits writes per row of a read, is built: see
-> `howto-routines.md`.) The idiom that compiles
-> for a closed set of words is a defaulted `text` plus a `check` listing them
+> **Not built yet [2026-10-04]: the compiler refuses `enum(...)` today**, with
+> "the type set is closed". The idiom that compiles for a closed set of words is
+> a defaulted `text` plus a `check` listing them
 > (`examples/syntax/04-enum-like-values.ordo`).
+
+A write op's parameter may be a list, `$lines: list of { product: id, qty: int }`.
+It is a parameter's type only, never a field's. See "`each` over a list
+parameter" in §3.
 
 ### JSON documents [built 2026-10-08, 28b]
 
@@ -641,6 +638,10 @@ $min: int <= 100        $since: date        $payee: text(64)
 Bounds are enforced at the door, before planning. `text(64)` counts
 characters, and a longer parameter is `bound_violation`. On a field the same
 bound is a row invariant, and a longer value is `check_violation`.
+
+A write op also takes a list, `$shares: list of { member: id, weight: int = 1 } <= 100`.
+Its elements are checked one by one, as parameters are. See "`each` over a list
+parameter" in §3.
 
 **`filled`, the SDK-supplied marker [settled].** A parameter may be marked
 `filled`, meaning the caller *may* supply it and the generated client fills it
@@ -947,8 +948,8 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
     name in this language. An unrecognised mode is a **compile error**, never a
     silent fall back to the default: the third argument position is a mode and
     nothing else, so a misspelling cannot be read as a field.
-  - **Where it is legal:** inside an `each` emission over a **list parameter**.
-    `weights` is written as the element field (`item.weight`); the function reads
+  - **Where it is legal:** inside `$list each ->`, over a **list parameter**.
+    `weights` is written as the element's field (`$shares.weight`); the function reads
     that field across **all** elements of the list and returns **this element's
     part**. The whole weight vector is a parameter, fully known at the door
     before planning, so this is arithmetic over bounded input, not inter-row
@@ -958,30 +959,28 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
   ```
   op splitBill($bill: id, $shares: list of { member: id, weight: int },
                $total: money) =
-    set billShares each $shares {
-      bill:   $bill,
-      member: item.member,
-      amount: allocate($total, item.weight)   # this element's part; parts sum to $total
-    }
+    $shares each ->
+      set billShares {
+        bill:   $bill,
+        member: $shares.member,
+        amount: allocate($total, $shares.weight)   # this element's part; parts sum to $total
+      }
 
   # …and with the residual party named, because the contract named one:
   op splitFee($fee: id, $shares: list of { party: id, weight: int },
               $total: money) =
-    set feeShares each $shares {
-      fee:    $fee,
-      party:  item.party,
-      amount: allocate($total, item.weight, last)
-    }
+    $shares each ->
+      set feeShares {
+        fee:    $fee,
+        party:  $shares.party,
+        amount: allocate($total, $shares.weight, last)
+      }
   ```
 
-  (`each` over a list parameter is **[lean]**, not settled; see §2, Types. The
-  allocation semantics above are settled; the spelling lands with that
-  construct, and if `each` changes shape `allocate` moves with it.)
-
-  > **Not built yet: the compiler refuses this today.** `list of {...}` and
-  > `set … each` do not parse. Every `allocate` the compiler sees is outside
-  > an `each`, so every one is `invalid_allocate`, in a read and in a write's
-  > braces alike.
+  > **Not built yet: the compiler refuses this today.** `$shares each ->` is
+  > built ("`each` over a list parameter"). `allocate` inside it is not, so
+  > every `allocate` is `invalid_allocate`, in a read, in a write's braces and
+  > in a block alike.
 
   Stated limitation: splitting by **query-derived** weights (allocate across the
   rows a pipeline produced) is not expressible, for the same reason running
@@ -2007,6 +2006,81 @@ This closes the shape every multi-tenant author reaches for first (create a
 thing, immediately say who else may touch it) and the general
 create-parent-then-child case, without reopening the ordering questions that
 kept writes out of expression position.
+
+### `each` over a list parameter [ruled and built 2026-12-29]
+
+A write op may take many rows in one call and write them all in one command
+group.
+
+```
+op placeOrder($customer: id, $date: date,
+              $lines: list of { product: id, qty: int <= 1000 = 1 } <= 100) =
+  let order = set orders { customer: $customer, placed: $date }
+  $lines each ->
+    set orderLines { order: order.id, product: $lines.product, qty: $lines.qty }
+    set products   { id: $lines.product, stock: stock - $lines.qty }
+```
+
+**The parameter.**
+
+- `list of { name: type, … }`. Each field takes a scalar type, a bound
+  (`<= 1000`, `text(64)`) and a default (`= 1`), spelled as on a parameter.
+- `<= 100` after the brace is the op's own limit on the number of elements.
+- The deployment has a limit too, `ORDO_LIST_MAX_ELEMENTS` (default 500, at
+  most 10000). The smaller of the two is in force.
+- A list is always required. `[]` is a value: the block then runs 0 times, and
+  the statements before it still run.
+- `json` and `blob` are not element types. A list does not hold a list.
+
+**The block.**
+
+- `$lines each ->` starts it, and its statements are indented under it.
+- They run once for each element, in the order sent.
+- `$lines.qty` is this element's field. A bare name is still a column of the
+  row being written, so `stock - $lines.qty` reads both.
+- Statements that run once go before the first block. An op may hold several
+  blocks, and they run in the order written.
+- A `let` inside a block names that element's row, and ends with the element.
+  A `let` before the block is in scope inside it.
+- An element sees what earlier elements wrote. 2 elements naming the same
+  product take from its stock twice.
+
+**What a block may hold.** Each statement writes at most 1 row for each
+element: a `set` that creates, a `set` addressed by `id` or by a unique key, and
+a `del { id: … }`. A `set e(cond)`, a `del e(cond)` and a `del … subtree` are
+refused.
+
+**All or nothing.** The call is one command group in one transaction. One bad
+element refuses the whole call, and nothing is written. One revert undoes all
+of it. An `Idempotency-Key` covers the whole call.
+
+**What a refusal names.** Elements count from 0.
+
+| What is wrong | Class | `param` |
+|---|---|---|
+| not an array | `invalid_param` | `lines` |
+| too many elements | `bound_violation` | `lines` |
+| an element is not an object | `invalid_param` | `lines[2]` |
+| a field the element does not have | `unknown_param` | `lines[2].qyt` |
+| a required field is absent or `null` | `missing_param` | `lines[2].product` |
+| a wrong type | `invalid_param` | `lines[2].qty` |
+| over the field's bound | `bound_violation` | `lines[2].qty` |
+| the write is refused for this element | the write's own class | `lines[2]` |
+
+**What does not compile** is `invalid_each`:
+
+- a list on a read op, a routine, a `function` or a `public` op;
+- a list no block runs over;
+- `$lines.qty` outside `$lines each ->`, or `$lines` with no field;
+- a field the element does not have, or `$x.f` where `$x` is not a list;
+- a statement in a block that may write many rows.
+
+A routine runs over rows it reads, not over a list it is sent: `<pipeline>
+each ->` (§8). Splitting a total over a list's weights is `allocate`
+("Expression functions"), which is not built inside a block yet.
+
+Example: `examples/syntax/22-list-parameters.ordo`. Design:
+`docs/plan-each-list-parameter.md`.
 
 ### Indexes [settled]
 Ref fields index automatically: one `(space, ref)` index per ref, named
@@ -3905,7 +3979,8 @@ different operation. No `add`, no `ensure`, no `one`.
 A registered write op is **atomic across all its statements**: a transfer is one
 op containing two addressed `set` calls, and both land or neither does. Commands from
 one invocation form a **command group** (shared correlation id) committed in a
-single database transaction. **Triggers and live-query invalidations fire only
+single database transaction. A block over a list parameter (`$lines each ->`) is
+part of it: every element's writes land, or none do. **Triggers and live-query invalidations fire only
 on commit**, so intermediate states are unobservable, and revert operates on whole
 groups. Routine proposal batches apply identically.
 
@@ -4163,6 +4238,10 @@ is the row now. Carry a per-row value into an emission by putting it in the
 group key, which is the same rule as §5's "only aggregates and renames of
 aggregates are legal inside `{ }`". `$trigger` and the run's own `$params`
 remain in scope throughout, as parameters always are.
+
+A write op's `$lines each ->` is the other `each`. It runs over the elements of
+a list parameter, and names them `$lines.qty` (§3, "`each` over a list
+parameter").
 
 ```
 routine cohortDigest in reading {
@@ -5118,6 +5197,10 @@ The three blessed homes for neighbor-math:
    client accumulation within the page.
 3. **Rule-materialized state** for durable derived series (balances, baselines,
    session tables), which is attributed, revertible, and queryable as plain fields.
+
+`$lines each ->` does not reopen this. Its elements are what the caller sent,
+not rows a query produced, and one element's statement has no name for another
+element.
 
 ## 12. Next artifact [settled]
 

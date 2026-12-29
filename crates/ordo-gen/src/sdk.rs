@@ -216,6 +216,36 @@ fn value_type(ty: &str, id_entity: Option<&str>, enum_values: Option<&Value>) ->
     }
 }
 
+/// A parameter's TypeScript type. A list's is an array of its element, whose
+/// fields are typed as parameters are; the one with a default may be left out.
+fn param_type(p: &Value) -> String {
+    if let Some(fields) = p["fields"].as_array() {
+        let fields: Vec<String> = fields
+            .iter()
+            .map(|f| {
+                let optional = !f["required"].as_bool().unwrap_or(true);
+                format!(
+                    "readonly {}{}: {}",
+                    ts::key(f["name"].as_str().unwrap_or("")),
+                    if optional { "?" } else { "" },
+                    param_type(f)
+                )
+            })
+            .collect();
+        return format!("ReadonlyArray<{{ {} }}>", fields.join("; "));
+    }
+    let ent = p["id_entity"].as_str();
+    let t = value_type(
+        p["type"].as_str().unwrap_or("text"),
+        ent,
+        Some(&p["enum_values"]),
+    );
+    if t.ends_with("Id") && ent.is_some() && p["enum_values"].as_array().is_none() {
+        return format!("Ids.{t}");
+    }
+    t
+}
+
 // ── specs ────────────────────────────────────────────────────────────────
 
 /// The op table: every fact the static core needs to make a call, as data.
@@ -676,11 +706,7 @@ fn ops_file(ops: &[Value], entities: &[Value]) -> String {
             for p in &params {
                 let pname = p["name"].as_str().unwrap_or("");
                 let pty = p["type"].as_str().unwrap_or("text");
-                let ent = p["id_entity"].as_str();
-                let mut t = value_type(pty, ent, Some(&p["enum_values"]));
-                if t.ends_with("Id") && ent.is_some() && p["enum_values"].as_array().is_none() {
-                    t = format!("Ids.{t}");
-                }
+                let t = param_type(p);
                 let required = p["required"].as_bool().unwrap_or(true);
                 let mut notes = vec![format!("`{pty}`")];
                 if let Some(fr) = p["field_ref"].as_object() {
@@ -698,6 +724,8 @@ fn ops_file(ops: &[Value], entities: &[Value]) -> String {
                     // an ordering, so it is said as one.
                     if pty == "text" {
                         notes.push(format!("at most {max} characters"));
+                    } else if pty == "list" {
+                        notes.push(format!("at most {max} elements"));
                     } else {
                         notes.push(format!("<= {max}"));
                     }

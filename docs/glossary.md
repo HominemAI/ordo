@@ -520,9 +520,10 @@ than one minor unit from its exact share" guarantee hold for all of them. **A
 mode may depend only on `(total, weights)`**, which is why *rotation* (evening
 the penny out across successive invoices) is not one. It has to remember what it
 did last time, and that is application state. **Where it is legal is narrow:**
-inside an `each` emission over a **list parameter**, with the weight written as
-the element field (`allocate($total, item.weight)` returns *this* element's
-part, reading the whole weight vector from the parameter). Anywhere else is
+inside `$shares each ->`, over a **list parameter**, with the weight written as
+the element's field (`allocate($total, $shares.weight)` returns *this* element's
+part, reading the whole weight vector from the parameter). That home is not
+built yet, so every `allocate` is refused today. Anywhere else is
 `invalid_allocate`. Splitting by query-derived weights is not expressible at
 all, because it is neighbor-math over result rows, declined for the same reason
 running totals are.

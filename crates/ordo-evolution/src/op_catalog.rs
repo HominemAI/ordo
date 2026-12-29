@@ -453,18 +453,23 @@ fn op_version(f: &Fixture, name: &str, op: &impl std::fmt::Debug) -> String {
 /// enforcing. One producer, two readers — the rule the field-scope manifest
 /// follows, applied to the other half of a bound.
 fn param_bounds(op: &ordo_syntax::OpDecl, p: &ordo_syntax::ParamDecl) -> Option<ordo_api::Bounds> {
-    let max = p.max.as_ref().map(|e| match e {
-        ordo_syntax::Expr::IntLit { value, .. } => value.to_string(),
-        ordo_syntax::Expr::DecimalLit { digits, .. } => digits.clone(),
-        ordo_syntax::Expr::DateLit { y, m, d, .. } => format!("{y:04}-{m:02}-{d:02}"),
-        // `param_bound` in the parser admits no other literal shape.
-        other => unreachable!("a parameter bound is an int, decimal or date literal: {other:?}"),
-    });
+    let max = declared_max(p);
     let min = ordo_plan::artifact::take_count_param(op, &p.name.name).then(|| "0".to_string());
     if max.is_none() && min.is_none() {
         return None;
     }
     Some(ordo_api::Bounds { min, max })
+}
+
+/// A declared `<=` bound as the canonical string the door compares.
+fn declared_max(p: &ordo_syntax::ParamDecl) -> Option<String> {
+    p.max.as_ref().map(|e| match e {
+        ordo_syntax::Expr::IntLit { value, .. } => value.to_string(),
+        ordo_syntax::Expr::DecimalLit { digits, .. } => digits.clone(),
+        ordo_syntax::Expr::DateLit { y, m, d, .. } => format!("{y:04}-{m:02}-{d:02}"),
+        // `param_bound` in the parser admits no other literal shape.
+        other => unreachable!("a parameter bound is an int, decimal or date literal: {other:?}"),
+    })
 }
 
 /// The declared type of a parameter, as the door's inventory spells it.
@@ -497,6 +502,26 @@ pub fn param_ty_of(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
 }
 
 fn param_ty(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
+    if let Some(list) = &p.list {
+        return Some(ParamTy::List {
+            fields: list
+                .fields
+                .iter()
+                .map(|f| {
+                    Some(ParamSpec {
+                        name: f.name.name.clone(),
+                        ty: param_ty(f)?,
+                        required: f.default.is_none(),
+                        bounds: declared_max(f).map(|max| ordo_api::Bounds {
+                            min: None,
+                            max: Some(max),
+                        }),
+                    })
+                })
+                .collect::<Option<_>>()?,
+            max: list.max,
+        });
+    }
     Some(match &p.ty {
         // `$payee: text(64)` — the declared length bound rides to the
         // door, which counts characters and answers `bound_violation`

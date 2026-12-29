@@ -1,0 +1,4 @@
+op openWorkOrder($location: id, $opened: date, $descr: text, $items: list of { descr: text, cost: money = null } <= 200) =
+  let job = set workOrders { location: $location, opened: $opened, descr: $descr }
+  $items each ->
+    set workItems { workOrder: job.id, descr: $items.descr, cost: $items.cost }

@@ -639,6 +639,16 @@ fn param_descriptor(p: &Value, entities: &[Value]) -> Value {
         "enum_values".into(),
         enum_values_for(&p["field_ref"], entities),
     );
+    // A list's element fields are described as parameters are.
+    if let Some(fields) = p["fields"].as_array() {
+        m.insert(
+            "fields".into(),
+            fields
+                .iter()
+                .map(|f| param_descriptor(f, entities))
+                .collect(),
+        );
+    }
     Value::Object(m)
 }
 
@@ -913,6 +923,12 @@ fn id_types(ops: &[Value], entities: &[Value]) -> Value {
     let mut names: std::collections::BTreeSet<String> = Default::default();
     for o in ops {
         for p in o["params"].as_array().cloned().unwrap_or_default() {
+            // A list's elements name ids too (`$lines.product`).
+            for f in p["fields"].as_array().into_iter().flatten() {
+                if let Some(e) = f["id_entity"].as_str() {
+                    names.insert(e.to_string());
+                }
+            }
             if let Some(e) = p["id_entity"].as_str() {
                 names.insert(e.to_string());
             }
@@ -1048,6 +1064,14 @@ fn refusals(m: &Value, entities: &[Value], ops: &[Value]) -> Value {
         .any(|p| !p["max"].is_null() || !p["min"].is_null())
     {
         out.insert("bound_violation");
+    }
+    // A list always has a limit, and each element is checked as the
+    // parameters are: its keys, its required fields, its types, its bounds.
+    if params.iter().any(|p| p["type"] == "list") {
+        out.insert("bound_violation");
+        out.insert("invalid_param");
+        out.insert("missing_param");
+        out.insert("unknown_param");
     }
     // Opening a sealed envelope is a step that can fail, and only an op with
     // a key release ever takes it.

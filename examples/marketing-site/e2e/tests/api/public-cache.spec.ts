@@ -156,7 +156,7 @@ const scans = async () => {
   return n;
 };
 const settle = async () => { let a = await scans(); for (;;) { await wait(11_000); const b = await scans(); if (a === b) return b; a = b; } };
-for (const lead of [28, 28, 25, 5]) test(`DIAG old measurement, rollup at start+${lead}`, async ({ request, plans }) => {
+for (const lead of [28, 26, 24, 5]) test(`DIAG old measurement, rollup at start+${lead}`, async ({ request, plans }) => {
   test.setTimeout(300_000);
   let at = await due(); while (at - lead * 1000 < Date.now()) at += 60_000;
   await wait(at - lead * 1000 - Date.now());

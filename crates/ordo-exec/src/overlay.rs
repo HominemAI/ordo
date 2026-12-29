@@ -929,7 +929,8 @@ pub async fn renames_in(tx: &TxConn) -> Result<Vec<Rename>, PoolError> {
 /// other writes ([`crate::Executor`]'s retry loop), as the last of its
 /// tries, and waits for it for at most `wait` ([`PoolError::LockTimeout`]
 /// past it): every tenant's new writes stand behind this one while it waits,
-/// and a write in flight can be a slow run's. Without a turn, a stream of
+/// and a write in flight can be a slow run's. It keeps the turn for as long
+/// again at most (`turn::InTheWay`). Without a turn, a stream of
 /// writes could cancel the same write on every try. Writes during a seal
 /// did: the seal overlay ([`apply_seals`]) reads back each row it wrote
 /// through the primary key, Postgres locks that read at the index page, and

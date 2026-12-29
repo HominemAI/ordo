@@ -49,7 +49,7 @@ pub use secevent::SecurityLogTx;
 
 use std::sync::Arc;
 
-use turn::Alone;
+use turn::{Alone, InTheWay};
 
 // ── the read executor ────────────────────────────────────────────────────
 
@@ -621,8 +621,9 @@ const CANCEL_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
 struct Body<T: Send + 'static> {
     /// `None` once it has ended.
     running: Option<Running<T>>,
-    /// Whether it holds up its tenant's other writes. If so it is made to
-    /// give way when the write is dropped, by a lost lease or a shutdown.
+    /// Whether it holds up its tenant's other writes, or every tenant's. If so
+    /// it is made to give way when the write is dropped: a caller that left, a
+    /// lost lease, a shutdown.
     alone: bool,
 }
 
@@ -822,7 +823,7 @@ impl BlockingTx {
             return Err(STOPPED.to_string().into());
         }
         self.handle.block_on(self.tx.rows(sql)).map_err(|e| {
-            if e.is_retryable() || turn::made_again(&e) {
+            if e.is_retryable() || turn::made_again(&e).is_some() {
                 self.conflict
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1015,11 +1016,17 @@ impl Executor {
         let attempts = self.pool.write_attempts();
         let mut last = None;
         for n in 1..=attempts {
-            let mut made = attempt(alone(n, attempts)).await;
-            if matches!(&made, Err(ExecFail::Pool(e)) if turn::made_again(e)) {
-                // It was in the way of others while it waited for a run's row,
-                // or was slow. Out of their way it may take as long as it does.
-                made = attempt(Alone::GivesWay).await;
+            let mut way = alone(n, attempts);
+            let mut made = attempt(way).await;
+            // It was in the way of others while it waited for a run's row, or
+            // was slow. Out of their way it may take as long as it does. Twice
+            // at most: from every tenant's way to its own tenant's, to nobody's.
+            while let (Err(ExecFail::Pool(e)), true) = (&made, way != Alone::GivesWay) {
+                let Some(next) = turn::made_again(e) else {
+                    break;
+                };
+                way = next;
+                made = attempt(way).await;
             }
             match made {
                 Err(ExecFail::Pool(e)) if e.is_retryable() => {
@@ -1371,19 +1378,20 @@ impl Executor {
                 cancel,
                 task,
             }),
-            alone: gate.is_some(),
+            alone: gate.is_some() || in_the_way == Some(InTheWay::OfTheDatabase),
         };
         // A body may take any time: a run's, a guard's reads of a peer, an
-        // import's batch. The limit is on being in the way of the tenant's
-        // writes and not on the body: a try that gives way may take longer.
-        let most = self.pool.limits().write_alone_max;
-        let ended = match in_the_way {
-            true => body.within(most).await,
-            false => body.ended().await,
+        // import's batch. The limit is on being in the way of others' writes
+        // and not on the body: a try that gives way may take longer.
+        let limit = in_the_way.map(|whom| (whom, whom.most(&self.pool.limits())));
+        let ended = match limit {
+            Some((_, most)) => body.within(most).await,
+            None => body.ended().await,
         };
         let Some(ended) = ended else {
+            let (whom, most) = limit.expect("only a body with a limit is over it");
             if alone != Alone::InTenant {
-                return Err(ExecFail::Pool(turn::held_too_long(most)));
+                return Err(ExecFail::Pool(turn::held_too_long(whom, most)));
             }
             return Err(ExecFail::Pool(PoolError::Serialization(
                 format!(
@@ -1410,7 +1418,7 @@ impl Executor {
                 return Err(match e {
                     ordo_write::write::WriteFail::Store(f)
                         if pool_cause(f)
-                            .is_some_and(|e| e.is_retryable() || turn::made_again(e)) =>
+                            .is_some_and(|e| e.is_retryable() || turn::made_again(e).is_some()) =>
                     {
                         ExecFail::of_write(e)
                     }

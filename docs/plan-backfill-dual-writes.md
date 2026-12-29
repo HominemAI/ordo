@@ -819,7 +819,9 @@ are 7000 tenants?"
   try, and on its last it takes `"$renames"` in `EXCLUSIVE` mode before its
   snapshot (`overlay::take_turn`): the writes in flight end, new ones wait,
   and it cannot lose to them. Since 2026-12-26 each comes only if it is free
-  within `ORDO_WRITE_ALONE_WAIT_MS`, because a slow run may be in flight (`turn::open`).
+  within `ORDO_WRITE_ALONE_WAIT_MS`, because a slow run may be in flight (`turn::open`). Since 2026-12-28
+  the body of the last try also has only that long, because every tenant
+  waits for it. A slower one goes on with its tenant's gate.
   Guarded by
   `sealed_backfill::writes_during_the_seal_land_sealed_and_none_is_lost`
   and `backoff_tests::a_write_that_lost_twice_runs_alone`.

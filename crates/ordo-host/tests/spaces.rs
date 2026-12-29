@@ -2179,3 +2179,113 @@ async fn pages_get_in_while_runs_of_2_replicas_wait_behind_a_slow_write() {
         "{longest:?}"
     );
 }
+
+/// How often a write's body began, and how often it came to its end.
+#[derive(Default)]
+struct Bodies {
+    begun: std::sync::atomic::AtomicUsize,
+    ended: std::sync::atomic::AtomicUsize,
+}
+
+impl Bodies {
+    fn seen(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.begun.load(SeqCst), self.ended.load(SeqCst))
+    }
+}
+
+type Written = tokio::task::JoinHandle<Result<(), ordo_exec::ExecFail>>;
+
+/// A request's write in `TWIN` that loses its first try, so its second is its
+/// last. That one's body takes `naps` times 100 ms.
+fn a_slow_last_try(h: &Arc<Harness>, naps: usize) -> (Written, Arc<Bodies>) {
+    use ordo_write::write::WriteDb;
+    use std::sync::atomic::Ordering::SeqCst;
+    let (h, bodies) = (h.clone(), Arc::new(Bodies::default()));
+    let seen = bodies.clone();
+    let wrote = tokio::spawn(async move {
+        let bound = h.spaces.resolve(TWIN).await.expect("resolves");
+        let exec = &bound.view.exec;
+        exec.import_batch(bound.log.clone(), None, "slow".into(), move |db, _| {
+            if seen.begun.fetch_add(1, SeqCst) == 0 {
+                db.rows("DO $$ BEGIN RAISE EXCEPTION 'lost' USING ERRCODE = '40001'; END $$")?;
+            }
+            for _ in 0..naps {
+                db.rows("SELECT pg_sleep(0.1)")?;
+            }
+            seen.ended.fetch_add(1, SeqCst);
+            Ok(Value::Null)
+        })
+        .await
+        .map(drop)
+    });
+    (wrote, bodies)
+}
+
+fn two_tries() -> ordo_exec::PoolLimits {
+    ordo_exec::PoolLimits {
+        write_retries: 1,
+        ..Default::default()
+    }
+}
+
+/// A request on its last try holds up every tenant's writes, so that none can
+/// make it lose. Its body does so for `ORDO_WRITE_ALONE_WAIT_MS` at most, and
+/// a slow one goes on holding up its own tenant only. It held up every tenant
+/// until it committed: here for all of its 3 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_last_try_does_not_hold_up_another_tenant() {
+    let h = one_doc("ordo_host_spaces_last_try", two_tries()).await;
+    assert_eq!(retitle(&h, "before").await.0, 200);
+    let (slow, bodies) = a_slow_last_try(&h, 30);
+    let (mut longest, mut n) = (std::time::Duration::ZERO, 0);
+    while !slow.is_finished() {
+        let sent = std::time::Instant::now();
+        let (status, _, body) = retitle(&h, &format!("beside {n}")).await;
+        assert_eq!(status, 200, "{body}");
+        longest = longest.max(sent.elapsed());
+        n += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    println!("MEASURED last try: {n} pages, the longest waited {longest:?}");
+    slow.await.unwrap().expect("the slow write commits");
+    // The lost try, with every tenant held up, and with its own held up.
+    assert_eq!(bodies.seen(), (3, 1));
+    assert!(
+        longest < std::time::Duration::from_millis(1500),
+        "{longest:?}"
+    );
+}
+
+/// The same write when it is also over `ORDO_WRITE_ALONE_MAX_SECS`, the most it
+/// may hold up its own tenant: it is made once more out of everyone's way, and
+/// commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_try_slower_than_every_limit_still_commits() {
+    let limits = ordo_exec::PoolLimits {
+        write_alone_max: std::time::Duration::from_secs(1),
+        ..two_tries()
+    };
+    let h = one_doc("ordo_host_spaces_last_try_slowest", limits).await;
+    let (slow, bodies) = a_slow_last_try(&h, 20);
+    slow.await.unwrap().expect("the slow write commits");
+    assert_eq!(bodies.seen(), (4, 1));
+}
+
+/// A last try that ends in time still has the whole database for itself: a
+/// write of another tenant waits until its body is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_last_try_is_alone_in_the_database() {
+    let limits = ordo_exec::PoolLimits {
+        write_alone_wait: std::time::Duration::from_secs(5),
+        ..two_tries()
+    };
+    let h = one_doc("ordo_host_spaces_last_try_quick", limits).await;
+    let (last, bodies) = a_slow_last_try(&h, 10);
+    while bodies.seen().0 < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(retitle(&h, "beside").await.0, 200);
+    assert_eq!(bodies.seen(), (2, 1), "a write went beside it");
+    last.await.unwrap().expect("it commits");
+}

@@ -113,8 +113,9 @@ pub(crate) enum Alone {
     /// Those of its own tenant. It waits for the gate.
     InTenant,
     /// Those of every tenant in the database (`overlay::take_turn`), if that
-    /// comes within `ORDO_WRITE_ALONE_WAIT_MS`. Otherwise
-    /// the tenant's other requests, as [`Alone::InTenantSoon`].
+    /// comes within `ORDO_WRITE_ALONE_WAIT_MS`, and for as long at most.
+    /// Otherwise the tenant's other requests, as [`Alone::InTenantSoon`]. One
+    /// that was over it is made again as that ([`made_again`]).
     InDatabaseSoon,
 }
 
@@ -182,6 +183,13 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 /// snapshot from before the wait, and loses to the write it waited for.
 /// `LOCK TABLE` takes no snapshot, but there is no table for each tenant.
 ///
+/// **On a request's last try the lock is `"$renames"`, for every tenant.**
+/// The gate cannot stop a write of another tenant from making it lose: they
+/// share `$commandlog` and index pages, and Postgres cancels 1 of 2 writes
+/// that each read what the other wrote there. Every tenant waits meanwhile, so
+/// its body has `ORDO_WRITE_ALONE_WAIT_MS`. A slower one is made again with
+/// its own tenant held up. It held up every tenant until its commit.
+///
 /// **Beside a slow run the gate does not come in time.** The run shares it
 /// for as long as it takes. A request that keeps losing then holds up the
 /// tenant's other requests only ([`ahead_within`]). It went on beside them,
@@ -230,7 +238,12 @@ pub(crate) async fn open_within(
         let tx = begin(pool).await?;
         match overlay::take_turn(&tx, soon).await {
             Err(e) if e.is_lock_timeout() => tx.rollback().await?,
-            took => return Ok(Opened::beside(tx, took)),
+            took => {
+                return Ok(Opened {
+                    in_the_way: Some(InTheWay::OfTheDatabase),
+                    ..Opened::beside(tx, took)
+                })
+            }
         }
     }
     let Some(space) = space else {
@@ -285,7 +298,7 @@ pub(crate) async fn open_within(
             }
         } else if let Look::Through(tx, read) = look(pool, &share, "false", rows).await? {
             return Ok(Opened {
-                in_the_way: rows.is_some(),
+                in_the_way: rows.map(|_| InTheWay::OfTheTenant),
                 ..Opened::beside(*tx, read)
             });
         }
@@ -346,7 +359,7 @@ async fn ahead_within(
                 return Ok(Ahead::Got(Box::new(Opened {
                     tx: *tx,
                     read,
-                    in_the_way: true,
+                    in_the_way: Some(InTheWay::OfTheTenant),
                     alone: Some(Held { _place: place }),
                 })));
             }
@@ -367,32 +380,66 @@ fn lock_timeout(wait: Duration) -> String {
     format!("SET LOCAL lock_timeout = {}", wait.as_millis().max(1))
 }
 
-/// Whether a request was in the way of its tenant's others for too long: it
-/// waited for a row, or its body was slow ([`Opened::in_the_way`]). The same
-/// try is then made again as [`Alone::GivesWay`]. A wait at the gate itself,
-/// which the caller is told of, has no cause under it.
-pub(crate) fn made_again(e: &PoolError) -> bool {
-    matches!(e, PoolError::LockTimeout(d) if d.cause().is_some())
+/// How the same try of a request is made again, when it was in the way of
+/// others for too long: it waited for a row, or its body was slow
+/// ([`Opened::in_the_way`]). One that was in every tenant's way goes on in its
+/// own tenant's, and one that was in its tenant's gives way. `None` for any
+/// other error. A wait at the gate itself, which the caller is told of, has no
+/// cause under it.
+pub(crate) fn made_again(e: &PoolError) -> Option<Alone> {
+    let PoolError::LockTimeout(d) = e else {
+        return None;
+    };
+    match d.cause()?.downcast_ref() {
+        Some(HeldTooLong(InTheWay::OfTheDatabase)) => Some(Alone::InTenantSoon),
+        _ => Some(Alone::GivesWay),
+    }
 }
 
-/// The answer of a request that was in their way for all of `most`. See
-/// [`made_again`].
-pub(crate) fn held_too_long(most: Duration) -> PoolError {
+/// The answer of a request that was in the way of `whom` for all of `most`.
+/// See [`made_again`].
+pub(crate) fn held_too_long(whom: InTheWay, most: Duration) -> PoolError {
+    let others = match whom {
+        InTheWay::OfTheTenant => "its tenant's other requests",
+        InTheWay::OfTheDatabase => "every tenant's writes",
+    };
     PoolError::LockTimeout(crate::DbDetail::caused_by(
-        format!(
-            "it was in the way of its tenant's other requests for {} s",
-            most.as_secs()
-        ),
-        HeldTooLong,
+        format!("it was in the way of {others} for {most:?}"),
+        HeldTooLong(whom),
     ))
 }
 
+/// Whose writes cannot do what they want until a write ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InTheWay {
+    /// Its tenant's: they wait for it, or it shares what one of them wants for
+    /// itself ([`Alone::No`]).
+    OfTheTenant,
+    /// Every tenant's: it has `"$renames"` for itself.
+    OfTheDatabase,
+}
+
+impl InTheWay {
+    /// How long a write's body may be in the way. Every tenant waits no longer
+    /// for a write that has the database than for one that asks for it.
+    pub(crate) fn most(self, limits: &crate::PoolLimits) -> Duration {
+        match self {
+            InTheWay::OfTheTenant => limits.write_alone_max,
+            InTheWay::OfTheDatabase => limits.write_alone_wait,
+        }
+    }
+}
+
 #[derive(Debug)]
-struct HeldTooLong;
+struct HeldTooLong(InTheWay);
 
 impl std::fmt::Display for HeldTooLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "past {}", crate::WRITE_ALONE_MAX_ENV)
+        let setting = match self.0 {
+            InTheWay::OfTheTenant => crate::WRITE_ALONE_MAX_ENV,
+            InTheWay::OfTheDatabase => crate::WRITE_ALONE_WAIT_ENV,
+        };
+        write!(f, "past {setting}")
     }
 }
 
@@ -440,7 +487,7 @@ async fn alone_within(
                 return Ok(Some(Opened {
                     tx: *tx,
                     read,
-                    in_the_way: true,
+                    in_the_way: Some(InTheWay::OfTheTenant),
                     alone: Some(Held { _place: place }),
                 }))
             }
@@ -462,10 +509,9 @@ pub(crate) struct Opened {
     pub(crate) tx: TxConn,
     /// What its first statement said, for the caller to handle on `tx`.
     pub(crate) read: Result<(), PoolError>,
-    /// Whether others of the tenant cannot do what they want until it ends:
-    /// they wait for it, or it shares what one of them wants for itself
-    /// ([`Alone::No`]). Its body then has a limit.
-    pub(crate) in_the_way: bool,
+    /// Whose way it is in until it ends, if anyone's. Its body then has a
+    /// limit ([`InTheWay::most`]).
+    pub(crate) in_the_way: Option<InTheWay>,
     /// Set when it holds up others of the tenant. To be kept until `tx` has
     /// ended.
     pub(crate) alone: Option<Held>,
@@ -476,7 +522,7 @@ impl Opened {
         Opened {
             tx,
             read,
-            in_the_way: false,
+            in_the_way: None,
             alone: None,
         }
     }
@@ -552,7 +598,23 @@ async fn queue(pool: &Pool, key: &str, wait: Duration) -> Result<bool, PoolError
 
 #[cfg(test)]
 mod tests {
-    use super::Alone;
+    use super::{held_too_long, made_again, Alone, InTheWay};
+    use std::time::Duration;
+
+    /// A slow last try of a request leaves every tenant's way first, then its
+    /// own tenant's, and has the setting that ended each hold in its error.
+    #[test]
+    fn a_slow_request_goes_out_of_the_way_step_by_step() {
+        let over = |whom| held_too_long(whom, Duration::from_millis(250));
+        let database = over(InTheWay::OfTheDatabase);
+        assert_eq!(made_again(&database), Some(Alone::InTenantSoon));
+        let cause = std::error::Error::source(&database).expect("a cause");
+        assert!(cause.to_string().contains("ORDO_WRITE_ALONE_WAIT_MS"));
+        let tenant = over(InTheWay::OfTheTenant);
+        assert_eq!(made_again(&tenant), Some(Alone::GivesWay));
+        let at_the_gate = crate::PoolError::LockTimeout("told to the caller".into());
+        assert_eq!(made_again(&at_the_gate), None);
+    }
 
     /// A run gives way on every try but its last, and never holds up another
     /// tenant.

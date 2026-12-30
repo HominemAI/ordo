@@ -4422,7 +4422,6 @@ impl Fixture {
         let bound = ordo_sema::write_value_expr(
             &self.schema,
             &e.name,
-            &e.name,
             expr,
             params,
             &|name| params.part(name),

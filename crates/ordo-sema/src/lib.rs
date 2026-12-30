@@ -1388,9 +1388,9 @@ pub struct WriteValue {
 /// §3, "Legal anywhere expressions are: projections, write RHS (per-row
 /// values in bulk writes and rules), aggregate arguments, sort keys").
 ///
-/// The scope is one entity — the row being written — under `alias`, which
-/// the write path sets to the table name so the rendered SQL reads
-/// `"teams"."used"` and needs no `FROM`. A one-segment path is therefore a
+/// The scope is one entity — the row being written — under the
+/// table's own name, so the rendered SQL reads `"teams"."used"` and needs
+/// no `FROM`. A one-segment path is therefore a
 /// column of that row and nothing else.
 ///
 /// Everything about *what an expression means* is the read path's, reached
@@ -1428,7 +1428,6 @@ pub struct WriteValue {
 pub fn write_value_expr(
     schema: &Schema,
     entity: &str,
-    alias: &str,
     value: &Expr,
     params: &[(String, Expr)],
     money: &dyn Fn(&str) -> Option<u8>,
@@ -1496,14 +1495,14 @@ pub fn write_value_expr(
     }
     let scope = Scope::Entity {
         entity: entity.to_string(),
-        alias: alias.to_string(),
+        alias: entity.to_string(),
     };
     let mut q = Query {
         not_null: None,
         externals: None,
         from: From::Table {
             entity: entity.to_string(),
-            alias: alias.to_string(),
+            alias: entity.to_string(),
         },
         joins: Vec::new(),
         filters: Vec::new(),

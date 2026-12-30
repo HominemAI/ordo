@@ -255,7 +255,6 @@ fn a_write_expression_renders_exactly_as_the_same_read_expression() {
     let bound = ordo_sema::write_value_expr(
         &f.schema,
         "teams",
-        "teams",
         value,
         &[],
         &|_| None,

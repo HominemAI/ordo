@@ -17,13 +17,19 @@
 //! `triggers`, `undo`), which the workers call too.
 //!
 //! A prune destroys audit evidence for good, so it asks a reauth where
-//! deleting a tenant does (`platform_ops::families`). Retiring a
-//! listener and a revert ask where a deploy does.
+//! deleting a tenant does (`platform_ops::families`). So do the revert and
+//! its plan: they change a tenant's data and show its values. Retiring a
+//! listener asks where a deploy does.
 //!
 //! **A revert** runs on the version and keys the tenant is served with
-//! (owner, 2026-12-29). The tenant's log and the security stream both name
-//! the caller. The tenant's write guards are still asked: about `$as`, a
-//! member of it, or about the caller when `$as` is absent.
+//! (owner, 2026-12-29). Its plan is the same revert, rolled back, so a plan
+//! is never shown for a revert that would be refused. The plan is no read,
+//! though it changes nothing: it shows a tenant's values, so it is a POST
+//! that asks as the revert does.
+//!
+//! Both are recorded, done or refused. The tenant's write guards are asked
+//! about `$as`, a current member of it, or about the caller when `$as` is
+//! absent; the tenant's log names both.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -42,7 +48,7 @@ use ordo_exec::prune::{self, ConsumerKind, Floor, PruneRefusal, Pruned};
 use ordo_exec::route::PoolResolver;
 use ordo_exec::triggers::{self, RunStanding};
 use ordo_exec::undo::{self, RevertFailure};
-use ordo_exec::{Pool, PoolError};
+use ordo_exec::{Pool, PoolError, SecurityLogTx};
 use serde_json::{json, Value};
 
 /// `std.deployment.pruneFloor($tenant)`.
@@ -55,7 +61,7 @@ pub const LOG_CONSUMERS: &str = "std.deployment.logConsumers";
 pub const RETIRE_LISTENER: &str = "std.deployment.retireListener";
 /// `std.deployment.routineRun($tenant, $run)`.
 pub const ROUTINE_RUN: &str = "std.deployment.routineRun";
-/// `std.deployment.planRevert($tenant, $group)`.
+/// `std.deployment.planRevert($tenant, $group, $as?)`.
 pub const PLAN_REVERT: &str = "std.deployment.planRevert";
 /// `std.deployment.revertGroup($tenant, $group, $as?)`.
 pub const REVERT_GROUP: &str = "std.deployment.revertGroup";
@@ -65,6 +71,8 @@ pub const REVERT_GROUP: &str = "std.deployment.revertGroup";
 pub const RETIRE_RECORD: &str = "ordo.triggers.deregister";
 /// The act on the record of a prune.
 pub const PRUNE_ACT: &str = "command-log-pruned";
+/// The act on the record of a plan, which showed a tenant's row values.
+pub const PLAN_REVERT_ACT: &str = "command-group-revert-shown";
 /// The act on the record of a revert.
 pub const REVERT_ACT: &str = "command-group-reverted";
 
@@ -176,8 +184,9 @@ impl LogOp {
             }
             LogOp::PlanRevert => {
                 params.push(param("group", text(512), true));
-                fields.extend(["tenant", "group", "revert", "changes"]);
-                OpKind::Read
+                params.push(param("as", text(128), false));
+                fields.extend(["tenant", "group", "revert", "changes", "by", "as"]);
+                OpKind::Write
             }
             LogOp::RevertGroup => {
                 params.push(param("group", text(512), true));
@@ -297,14 +306,28 @@ impl CommandLogOps {
         }
         let op = LogOp::named(name)?;
         let tenant = SpaceId(given(bound, "tenant").to_string());
-        let pool = self.log_of(&tenant).await?;
+        let pool = match self.log_of(&tenant).await {
+            Ok(pool) => pool,
+            Err(e) => {
+                // No tenant's stream to write to: the deployment's has it.
+                if let LogOp::PlanRevert | LogOp::RevertGroup = op {
+                    let act = match op {
+                        LogOp::RevertGroup => REVERT_ACT,
+                        _ => PLAN_REVERT_ACT,
+                    };
+                    let words = RevertCall::of(bound, caller).words(&tenant, "result=refused");
+                    self.record_here(act, caller, words, (self.now)());
+                }
+                return Err(e);
+            }
+        };
         let rows = match op {
             LogOp::PruneFloor => vec![self.floor(&pool, &tenant).await?],
             LogOp::PruneLog => vec![self.prune(&pool, &tenant, bound, caller).await?],
             LogOp::LogConsumers => self.consumers(&pool, &tenant).await?,
             LogOp::RetireListener => vec![self.retire(&pool, &tenant, bound, caller).await?],
             LogOp::RoutineRun => vec![self.run(&pool, &tenant, bound).await?],
-            LogOp::PlanRevert => vec![self.plan_revert(&tenant, bound, caller).await?],
+            LogOp::PlanRevert => vec![self.plan_revert(&pool, &tenant, bound, caller).await?],
             LogOp::RevertGroup => vec![self.revert(&tenant, bound, caller).await?],
         };
         Ok(ExecResult {
@@ -380,17 +403,35 @@ impl CommandLogOps {
         let key = self.key(bound)?;
         let policy = policy()?;
         let now = (self.now)();
-        let done = prune::prune(pool, tenant, &key, &policy, now).await;
-        let result = match &done {
-            Ok(Pruned::Removed { floor, entries, .. }) => {
-                format!("entries={entries} below={} result=pruned", floor.position)
-            }
-            Ok(Pruned::NothingToPrune { .. }) => "result=unchanged".to_string(),
-            Err(PruneRefusal::Store(_)) => "result=failed".to_string(),
-            Err(_) => "result=refused".to_string(),
+        let words = |result: String| format!("space={tenant} key={} {result}", key.key_id());
+        let removed = |p: &Pruned| match p {
+            Pruned::Removed { floor, entries, .. } => words(format!(
+                "entries={entries} below={} result=pruned",
+                floor.position
+            )),
+            Pruned::NothingToPrune { .. } => words("result=unchanged".into()),
         };
-        let detail = format!("space={tenant} key={} {result}", key.key_id());
-        self.record(PRUNE_ACT, tenant, caller, detail, now);
+        // The delete and the tenant's record of it commit together.
+        let entries = |p: &Pruned| in_tenant(PRUNE_ACT, tenant, caller, removed(p), now);
+        let done = prune::prune_recorded(pool, tenant, &key, &policy, now, Some(&entries)).await;
+        match &done {
+            Ok(p @ Pruned::Removed { .. }) => self.record_here(PRUNE_ACT, caller, removed(p), now),
+            Ok(p) => self.record(PRUNE_ACT, tenant, caller, removed(p), now),
+            Err(PruneRefusal::Store(_)) => self.record(
+                PRUNE_ACT,
+                tenant,
+                caller,
+                words("result=failed".into()),
+                now,
+            ),
+            Err(_) => self.record(
+                PRUNE_ACT,
+                tenant,
+                caller,
+                words("result=refused".into()),
+                now,
+            ),
+        }
         match done {
             Ok(Pruned::Removed {
                 floor,
@@ -435,25 +476,88 @@ impl CommandLogOps {
         );
     }
 
-    /// What undoing `$group` would write. Nothing is written, and nobody's
-    /// write access is asked.
+    /// One act, on the deployment's own security stream alone.
+    fn record_here(&self, act: &'static str, caller: &str, detail: String, at: u64) {
+        let Some(stream) = self.stream.as_deref() else {
+            return;
+        };
+        crate::enrolment::record(
+            stream,
+            &crate::enrolment::Act {
+                act,
+                detail,
+                by: Some(caller),
+                tenant: None,
+                deployment: true,
+                at,
+            },
+        );
+    }
+
+    /// The version `tenant` is served with, for a revert or its plan. A
+    /// paused tenant's data stands still, so it answers neither.
+    async fn revertible(
+        &self,
+        tenant: &SpaceId,
+        call: &RevertCall<'_>,
+    ) -> Result<crate::spaces::Bound, RevertStop> {
+        crate::pause::held(&self.spaces, &tenant.0).map_err(RevertStop::Space)?;
+        if call.who.for_member == Some(crate::provision::SYSTEM_MEMBER_ID) {
+            return Err(RevertStop::Revert(RevertFailure::Refused(format!(
+                "not_a_member: `{}` is Ordo's own seat, not a person. Name an active member",
+                crate::provision::SYSTEM_MEMBER_ID
+            ))));
+        }
+        self.spaces
+            .resolve_waking(&tenant.0)
+            .await
+            .map_err(|e| RevertStop::Space(crate::executor::space_refusal(e)))
+    }
+
+    /// What undoing `$group` would write, from the revert itself, rolled
+    /// back. It shows a tenant's row values, so the tenant's record of that
+    /// is stored before the answer leaves.
     async fn plan_revert(
         &self,
+        pool: &Pool,
         tenant: &SpaceId,
         bound: &BoundParams,
         caller: &str,
     ) -> Result<Value, ExecError> {
-        let group = CorrelationId(given(bound, "group").to_string());
-        let at = self
-            .spaces
-            .resolve_waking(&tenant.0)
+        let call = RevertCall::of(bound, caller);
+        let now = (self.now)();
+        let shown = async {
+            let at = self.revertible(tenant, &call).await?;
+            undo::plan_revert_served(
+                &at.view.exec,
+                self.pipeline.as_deref(),
+                &call.group,
+                call.who,
+                Timestamp(now),
+            )
             .await
-            .map_err(crate::executor::space_refusal)?;
-        let now = Timestamp((self.now)());
-        let plan = undo::plan_revert_served(&at.view.exec, &group, caller, now)
-            .await
-            .map_err(revert_refusal)?;
-        Ok(reverted_json(tenant, &group, &plan))
+            .map_err(RevertStop::Revert)
+        }
+        .await;
+        let plan = match shown {
+            Ok(plan) => plan,
+            Err(stop) => {
+                return Err(self
+                    .stopped(PLAN_REVERT_ACT, tenant, &call, stop, now)
+                    .await)
+            }
+        };
+        let words = call.words(tenant, "values=shown result=planned");
+        store_entries(
+            pool,
+            &in_tenant(PLAN_REVERT_ACT, tenant, caller, words.clone(), now),
+        )
+        .await?;
+        self.record_here(PLAN_REVERT_ACT, caller, words, now);
+        let mut row = reverted_json(tenant, &call.group, &plan);
+        row["by"] = json!(caller);
+        row["as"] = json!(call.who.for_member);
+        Ok(row)
     }
 
     /// Undo `$group` as new history, and record it: done, refused or failed.
@@ -463,64 +567,41 @@ impl CommandLogOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<Value, ExecError> {
-        // A paused tenant's data stands still. Showing the plan still works.
-        crate::pause::held(&self.spaces, &tenant.0)?;
-        let group = CorrelationId(given(bound, "group").to_string());
-        let named = Some(given(bound, "as")).filter(|a| !a.is_empty());
-        let guards_as = named.unwrap_or(caller);
-        let at = self
-            .spaces
-            .resolve_waking(&tenant.0)
-            .await
-            .map_err(crate::executor::space_refusal)?;
+        let call = RevertCall::of(bound, caller);
         let now = (self.now)();
-        let done = undo::revert_served(
-            &at.view.exec,
-            self.pipeline.as_deref(),
-            self.stream.as_deref(),
-            &group,
-            undo::Reverter {
-                by: caller,
-                guards_as,
-            },
-            Timestamp(now),
-        )
+        let done = |index: &usize| {
+            call.words(
+                tenant,
+                &format!("entry={index} values=shown result=reverted"),
+            )
+        };
+        // The revert and the tenant's record of it commit together.
+        let entries = |index: &usize| in_tenant(REVERT_ACT, tenant, caller, done(index), now);
+        let reverted = async {
+            let at = self.revertible(tenant, &call).await?;
+            undo::revert_served(
+                &at.view.exec,
+                self.pipeline.as_deref(),
+                self.stream.as_deref(),
+                &call.group,
+                call.who,
+                Timestamp(now),
+                &entries,
+            )
+            .await
+            .map_err(RevertStop::Revert)
+        }
         .await;
-        let result = match &done {
-            Ok(r) => format!("entry={} result=reverted", r.index),
-            Err(RevertFailure::Store(_)) => "result=failed".to_string(),
-            Err(_) => "result=refused".to_string(),
-        };
-        let detail = format!(
-            "space={tenant} group={} as={} {result}",
-            crate::direct_uses::clean(&group.0),
-            crate::direct_uses::clean(guards_as),
-        );
-        self.record(REVERT_ACT, tenant, caller, detail, now);
-        let r = match done {
+        let r = match reverted {
             Ok(r) => r,
-            Err(e) => {
-                // Another node moved the tenant to a newer version. The pin
-                // is read again, so the same call lands on that version.
-                if matches!(&e, RevertFailure::Store(PoolError::PinMoved { .. })) {
-                    self.spaces.reload_pin(&tenant.0).await;
-                }
-                let mut e = revert_refusal(e);
-                if named.is_none() && e.message.starts_with("access_guard") {
-                    e.message.push_str(
-                        ". The tenant's write rules were asked about you. Name a member whose \
-                         write access covers these rows with `$as` (`--as`); the record still \
-                         names you",
-                    );
-                }
-                return Err(e);
-            }
+            Err(stop) => return Err(self.stopped(REVERT_ACT, tenant, &call, stop, now).await),
         };
-        let mut row = reverted_json(tenant, &group, &r.group);
+        self.record_here(REVERT_ACT, caller, done(&r.index), now);
+        let mut row = reverted_json(tenant, &call.group, &r.group);
         row["entry"] = json!(r.index);
         row["hash"] = json!(r.hash.to_string());
         row["by"] = json!(caller);
-        row["as"] = json!(guards_as);
+        row["as"] = json!(call.who.for_member);
         row["unverified"] = r
             .unverified
             .iter()
@@ -534,6 +615,39 @@ impl CommandLogOps {
             })
             .collect();
         Ok(row)
+    }
+
+    /// A revert or a plan that did not run: recorded, then answered.
+    async fn stopped(
+        &self,
+        act: &'static str,
+        tenant: &SpaceId,
+        call: &RevertCall<'_>,
+        stop: RevertStop,
+        now: u64,
+    ) -> ExecError {
+        let result = match &stop {
+            RevertStop::Revert(RevertFailure::Store(_)) => "result=failed",
+            _ => "result=refused",
+        };
+        self.record(act, tenant, call.who.by, call.words(tenant, result), now);
+        let e = match stop {
+            RevertStop::Space(e) => return e,
+            RevertStop::Revert(e) => e,
+        };
+        // Another node moved the tenant to a newer version. The pin is read
+        // again, so the same call lands on that version.
+        if matches!(&e, RevertFailure::Store(PoolError::PinMoved { .. })) {
+            self.spaces.reload_pin(&tenant.0).await;
+        }
+        let mut e = revert_refusal(e);
+        if call.who.for_member.is_none() && e.message.starts_with("access_guard") {
+            e.message.push_str(
+                ". The tenant's write rules were asked about you. Name a member whose write \
+                 access covers these rows with `$as` (`--as`); the record still names you",
+            );
+        }
+        e
     }
 
     /// How a cursor of `kind` stands. `None` for one that is no listener's.
@@ -710,6 +824,82 @@ fn floor_json(f: &Floor, policy: &LogPolicy) -> Value {
             "idleSecs": e.idle_for,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// What a revert and its plan are asked.
+struct RevertCall<'a> {
+    group: CorrelationId,
+    who: undo::Reverter<'a>,
+}
+
+impl<'a> RevertCall<'a> {
+    fn of(bound: &'a BoundParams, caller: &'a str) -> RevertCall<'a> {
+        RevertCall {
+            group: CorrelationId(given(bound, "group").to_string()),
+            who: undo::Reverter {
+                by: caller,
+                for_member: Some(given(bound, "as")).filter(|a| !a.is_empty()),
+            },
+        }
+    }
+
+    /// The line both records carry.
+    fn words(&self, tenant: &SpaceId, result: &str) -> String {
+        use crate::direct_uses::clean;
+        let member = self.who.for_member.map_or("-".to_string(), clean);
+        format!(
+            "space={} group={} as={member} {result}",
+            clean(&tenant.0),
+            clean(&self.group.0)
+        )
+    }
+}
+
+/// Why a revert or a plan did not run.
+enum RevertStop {
+    /// The tenant is paused, or this node cannot serve it.
+    Space(ExecError),
+    Revert(RevertFailure),
+}
+
+/// One act on `tenant`'s log, as the entries of the tenant's own security
+/// stream, for a transaction to append.
+fn in_tenant(
+    act: &'static str,
+    tenant: &SpaceId,
+    caller: &str,
+    detail: String,
+    at: u64,
+) -> Vec<ordo_secevent::StreamEntry> {
+    let recorder = ordo_secevent::Recorder::default();
+    crate::enrolment::record(
+        &recorder,
+        &crate::enrolment::Act {
+            act,
+            detail,
+            by: Some(caller),
+            tenant: Some(&tenant.0),
+            deployment: false,
+            at,
+        },
+    );
+    recorder.drain_all(Timestamp(at))
+}
+
+/// Append `entries` in a transaction of their own.
+async fn store_entries(
+    pool: &Pool,
+    entries: &[ordo_secevent::StreamEntry],
+) -> Result<(), ExecError> {
+    let tx = pool.begin().await.map_err(crate::op_store_unavailable)?;
+    tx.append_security_entries(entries).await.map_err(|e| {
+        ExecError::new(
+            ErrorCode::SpaceUnavailable,
+            format!("the record could not be written ({e}), so no values are shown"),
+        )
+        .with_words(ordo_fault::Words::Database)
+    })?;
+    tx.commit().await.map_err(crate::op_store_unavailable)
 }
 
 fn revert_refusal(e: RevertFailure) -> ExecError {

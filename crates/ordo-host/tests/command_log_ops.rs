@@ -192,8 +192,30 @@ async fn a_prune_is_checked_with_a_key_and_leaves_a_record() {
     assert_eq!(e.code, ErrorCode::TenantRefused);
     assert!(records(&stream).contains("result=refused"));
 
-    // The deployment's own key, given by nobody.
+    // The deployment's own key, given by nobody. The delete and the
+    // tenant's record are 1 transaction: with nowhere to write the record,
+    // nothing is deleted.
     let (keyed, stream) = ops(&pool, true);
+    let count = |table: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let sql = format!("SELECT count(*) FROM \"{table}\"");
+            pool.rows(&sql).await.unwrap()[0][0].clone().unwrap()
+        }
+    };
+    let kept = count("$commandlog").await;
+    let rename = |from: &str, to: &str| format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+    pool.rows(&rename("$secevents", "$secevents_away"))
+        .await
+        .unwrap();
+    let e = keyed.execute(PRUNE_LOG, HOME, &ask, OWNER).await;
+    pool.rows(&rename("$secevents_away", "$secevents"))
+        .await
+        .unwrap();
+    e.expect_err("no record, no prune");
+    assert_eq!(count("$commandlog").await, kept);
+    assert!(records(&stream).contains("result=failed"));
+    pool.rows("DELETE FROM \"$secevents\"").await.unwrap();
     let done = keyed
         .execute(PRUNE_LOG, HOME, &ask, OWNER)
         .await
@@ -201,6 +223,11 @@ async fn a_prune_is_checked_with_a_key_and_leaves_a_record() {
     assert_eq!(done.rows[0]["pruned"], true, "{:?}", done.rows);
     assert_eq!(done.rows[0]["entries"], 4);
     assert_eq!(done.rows[0]["verifiableFrom"], 4);
+    assert_eq!(
+        count("$secevents").await,
+        "1",
+        "stored in the tenant's stream"
+    );
     let text = records(&stream);
     for part in [
         PRUNE_ACT,

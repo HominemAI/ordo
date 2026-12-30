@@ -9,7 +9,8 @@
 //! **Where the record goes, and why a table.** The security stream is a
 //! signed chain with one writer, the running host. A second writer from the
 //! CLI would fork it, and when the CLI runs there may be no host. So the
-//! CLI writes a row to `$direct_uses` in the control database, and the next
+//! CLI writes a row to `$direct_uses` in the control database (it refuses a
+//! tenant's own, `ordo-cli`'s `direct.rs`), and the next
 //! boot ([`drain`], called from `runtime`) turns each row into a `deploy`
 //! event with the act `direct-cli` on the security stream. A row is deleted
 //! only once its event is in the stored stream ([`confirm`]): the recorder

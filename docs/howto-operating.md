@@ -25,7 +25,8 @@ ordo apply ./myprogram.ordo --direct --as my-service
 
 `--direct` records its use in the database `--control-db <name>` names, else the
 one `--db <name>` names; without either, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER
-and ORDO_PG_DB do. Set those first. The next boot reads the control database only.
+and ORDO_PG_DB do. Set those first. The next boot reads the control database only,
+so a tenant's own database is refused there, naming the flag to add.
 
 A program with a `peer` block calls another deployment. `--direct` checks it
 against each granter's grant as the door does: an op the granter does not grant

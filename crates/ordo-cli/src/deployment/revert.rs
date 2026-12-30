@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 /// The deployment runs it on the version and keys it serves the tenant
 /// with, so the command takes no program. The record names the person signed
 /// in; `--as` names the member whose write access the tenant's guards are
-/// asked about, and defaults to that person.
+/// asked about, and defaults to that person. The plan makes the revert's
+/// own checks, asks the reauth it asks, and is recorded: it shows a
+/// tenant's values.
 pub(super) async fn revert(flags: Flags) -> Outcome {
     if let Err(e) = flags.only(&[
         "--space",
@@ -44,11 +46,11 @@ pub(super) async fn revert(flags: Flags) -> Outcome {
     };
     let dry = flags.has("--dry-run");
     let mut params = json!({ "tenant": space, "group": group });
-    if let (false, Some(member)) = (dry, flags.named_value("--as")) {
+    if let Some(member) = flags.named_value("--as") {
         params["as"] = json!(member);
     }
     let op = if dry { PLAN_REVERT } else { REVERT_GROUP };
-    let row = match crate::wire::door_op_in(&host, &flags, &home, op, params, !dry).await {
+    let row = match crate::wire::door_op_in(&host, &flags, &home, op, params, true).await {
         Ok(r) => r,
         Err(o) => return o,
     };
@@ -56,7 +58,7 @@ pub(super) async fn revert(flags: Flags) -> Outcome {
     let revert = text(&row["revert"]);
     if dry {
         return Outcome::ok(format!(
-            "{head}PLAN    {revert} — nothing applied; write access is checked when it runs\n{}",
+            "{head}PLAN    {revert} — every check of the revert passed; nothing applied\n{}",
             changes(&row)
         ));
     }
@@ -64,7 +66,7 @@ pub(super) async fn revert(flags: Flags) -> Outcome {
         "{head}by      {}\nas      {}\nREVERTED as new history: group `{revert}` at chain index {} \
          = {}\n{}{}",
         text(&row["by"]),
-        text(&row["as"]),
+        row["as"].as_str().unwrap_or("-"),
         row["entry"],
         text(&row["hash"]),
         changes(&row),

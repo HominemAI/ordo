@@ -9,7 +9,7 @@
 //! |---|---|---|---|
 //! | Deploying, versions, deployment settings | off | off | on |
 //! | Creating a tenant | off | off | on |
-//! | Deleting or reaping a tenant | off | on | on |
+//! | Deleting or reaping a tenant, pruning its log, undoing a change in it | off | on | on |
 //! | Breaking glass on the rehearsal gate | on | on | on |
 //! | API keys | off | on | on |
 //! | Export and import | off | on | on |
@@ -192,7 +192,9 @@ impl Situation {
         match self {
             Situation::Deploying => "deploying, versions, deployment settings",
             Situation::CreatingTenant => "creating a tenant",
-            Situation::DeletingTenant => "deleting or reaping a tenant, pruning its command log",
+            Situation::DeletingTenant => {
+                "deleting or reaping a tenant, pruning its command log, undoing a change in it"
+            }
             Situation::BreakingGlass => "breaking glass on the rehearsal gate",
             Situation::ApiKeys => "API keys",
             Situation::ExportImport => "export and import",

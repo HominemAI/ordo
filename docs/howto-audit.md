@@ -94,11 +94,11 @@ The platform cannot rewrite history. It can only append. To undo a group, it app
 
 The inverse is a new group with:
 - **Correlation ID** = `rev-` + original correlation ID
-- **Actor** = the person calling revert (not the original actor, and not the member `--as` names)
+- **Actor** = the person calling revert, not the original actor. With `--as` it names both: `agent:<caller> on behalf of user:<member>`
 - **Commands** = inverted sequence, with each command ID prefixed `rev-`
 - **Timestamp** = now (not the original timestamp)
 
-`ordo revert --space <tenant> --group <id>` runs it through the door, for the deployment owner only. Add `--dry-run` to see the rows and fields first. `--as <member>` names the member of the tenant whose write access is asked. Each run, done or refused, is on the security streams as `command-group-reverted`.
+`ordo revert --space <tenant> --group <id>` runs it through the door, for the deployment owner only. Add `--dry-run` to see the rows and fields first. `--as <member>` names the member of the tenant whose write access is asked. It asks for a reauth. Each run, done or refused, is on the security streams as `command-group-reverted`, and each `--dry-run` as `command-group-revert-shown`. A group that changed members, roles or groups is refused (`unrevertable_platform`).
 
 This new group is appended to the chain like any other. A client verifying the chain sees both the original group and the revert; the history shows what was done and what was undone.
 

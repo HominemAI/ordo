@@ -161,7 +161,7 @@ pub fn gate(cmd: &str, flags: &mut Flags) -> Result<Via, Outcome> {
         }
         Route::Either => {
             if direct {
-                record(&what, recorded_in(flags))?;
+                record(&what, cmd, flags)?;
                 return Ok(Via::Direct);
             }
             if host {
@@ -176,7 +176,7 @@ pub fn gate(cmd: &str, flags: &mut Flags) -> Result<Via, Outcome> {
         }
         Route::Direct => {
             if direct {
-                record(&what, recorded_in(flags))?;
+                record(&what, cmd, flags)?;
                 return Ok(Via::Direct);
             }
             Err(Outcome::usage(format!(
@@ -189,23 +189,34 @@ pub fn gate(cmd: &str, flags: &mut Flags) -> Result<Via, Outcome> {
     }
 }
 
-/// The database a use is recorded in: the control database when the command
-/// names it (`--control-db`), because the next boot reads the uses there and
-/// not in a tenant's own database.
-fn recorded_in(flags: &Flags) -> Option<&str> {
-    flags
-        .named_value("--control-db")
-        .or_else(|| flags.named_value("--db"))
+/// Do `cmd`'s own flags include `--control-db`? The rest act on the control
+/// database, which their `--db` names.
+fn takes_control_db(cmd: &str) -> bool {
+    matches!(cmd, "verify" | "checkpoint" | "restore")
 }
 
-/// Write the use to `$direct_uses` in `db`, the database [`recorded_in`]
-/// names, else the one `ORDO_PG_*` names. The refusal says which one it
-/// tried.
+/// Is this a tenant's own database: the app's tables, and no list of
+/// tenants? The control database has the list from the first `ordo apply`
+/// or boot on, and one with neither is new, or only held keys.
+async fn is_a_tenants(pool: &ordo_exec::Pool) -> Result<bool, ordo_exec::PoolError> {
+    Ok(pool.table_exists("members").await? && !pool.table_exists("$spaces").await?)
+}
+
+/// Write the use to `$direct_uses` in the control database, the one the
+/// next boot reads: `--control-db`, else `--db`, else the one `ORDO_PG_*`
+/// names. A refusal says which one it tried.
+///
+/// **A tenant's own database is refused**, naming the flag: no boot reads a
+/// row there, so the use would never reach the security log. The one way
+/// past is to name it as `--control-db`, for a deployment whose control
+/// database is lost. That runs, and says on stderr that it is on no log.
 ///
 /// Sync, with a runtime of its own, because `keys` and `identity` run on
 /// stores that build theirs. A use that cannot be recorded is refused:
 /// an unrecorded direct use is what the flag exists to prevent.
-fn record(what: &str, db: Option<&str>) -> Result<(), Outcome> {
+fn record(what: &str, cmd: &str, flags: &Flags) -> Result<(), Outcome> {
+    let control = flags.named_value("--control-db");
+    let db = control.or_else(|| flags.named_value("--db"));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -240,6 +251,28 @@ fn record(what: &str, db: Option<&str>) -> Result<(), Outcome> {
                  ORDO_PG_DB pick the rest. Nothing was run\n"
             ))
         })?;
+        let tenants = is_a_tenants(&pool)
+            .await
+            .map_err(|e| Outcome::failed(format!("REFUSED  the {tried}: {e}\n")))?;
+        if tenants && control.is_none() {
+            let fix = if takes_control_db(cmd) {
+                "add `--control-db <name>`, the deployment's own database"
+            } else {
+                "this command acts on the deployment's own database, so name that one with `--db`"
+            };
+            return Err(Outcome::usage(format!(
+                "`{FLAG}` could not be recorded: the {tried} is a tenant's own, and the next \
+                 boot reads the uses in the control database only. Fix: {fix}. Nothing was \
+                 run\n"
+            )));
+        }
+        if tenants {
+            eprintln!(
+                "NOT ON THE SECURITY LOG  `{what} {FLAG}` is recorded in the {tried}, which is a \
+                 tenant's own. No boot reads it there. Name the deployment's own database with \
+                 `--control-db` when it can be reached"
+            );
+        }
         ordo_host::direct_uses::record(&pool, what, &by, &machine, at)
             .await
             .map_err(|e| {

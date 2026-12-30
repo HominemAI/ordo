@@ -517,9 +517,12 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       History is never rewritten. The deployment owner runs it, and the
       space's log and the security log name them. Every touched row is
       checked against a WRITE guard before and after: `--as` names the
-      member whose access is asked, and without it yours is. `--dry-run`
-      shows the rows and fields it would write. `--space` names the
-      tenant; `--home` or ORDO_SPACE is the deployment's own space.
+      member whose access is asked, and without it yours is. A group that
+      changed members, roles or groups is refused: those have their own
+      commands. `--dry-run` makes every check and shows the rows and
+      fields it would write. Both ask you to reauth, and both are on the
+      security log, because they show the space's values. `--space` names
+      the tenant; `--home` or ORDO_SPACE is the deployment's own space.
 
 limits and metering:
   ordo quota set  --space <spc> --quantity <requests|rows_returned>

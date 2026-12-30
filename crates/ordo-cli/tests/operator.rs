@@ -3015,6 +3015,9 @@ fn the_three_commands_compose_the_way_a_deployment_owner_uses_them() {
             .clone()
     };
     let plan = revert(DEP_OWNER, &["--dry-run"]);
+    assert_eq!(plan.code, 1, "refused as the revert is: {}", plan.report);
+    assert!(plan.report.contains("`--as`"), "{}", plan.report);
+    let plan = revert(DEP_OWNER, &["--dry-run", "--as", "mem_1"]);
     assert_eq!(plan.code, 0, "{}", plan.report);
     assert!(
         plan.report.contains("nothing applied")
@@ -3263,6 +3266,73 @@ fn attestation_at(
             Timestamp(at),
         )),
     }
+}
+
+/// The next boot reads the `--direct` uses in the control database only. So
+/// one that names a tenant's own database is refused, naming the flag. With
+/// the control database lost, naming the tenant's as `--control-db` runs,
+/// and says it is on no security log.
+#[test]
+fn a_direct_use_is_recorded_where_the_boot_reads_it_or_refused() {
+    let (own, control) = ("ordo_op_tenants_own", "ordo_op_tenants_control");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (pool, ..) = seeded(own).await;
+        for t in ["$direct_uses", "$spaces", "$artifacts"] {
+            pool.rows(&format!("DROP TABLE IF EXISTS \"{t}\" CASCADE"))
+                .await
+                .unwrap();
+        }
+        let pool = fresh(control).await;
+        ordo_host::tenants::ensure_table(&pool).await.unwrap();
+        ordo_host::direct_uses::ensure_table(&pool).await.unwrap();
+        pool.rows("DELETE FROM \"$direct_uses\"").await.unwrap();
+    });
+    let uses = |db: &'static str| {
+        rt.block_on(async {
+            let pool = Pool::connect(PoolConfig {
+                db: db.into(),
+                size: 1,
+                ..PoolConfig::from_env()
+            })
+            .await
+            .unwrap();
+            if !pool.table_exists("$direct_uses").await.unwrap() {
+                return 0;
+            }
+            ordo_host::direct_uses::pending(&pool).await.unwrap().len()
+        })
+    };
+    let space = space().0;
+    let ask = ["verify", "--direct", "--space", &space, "--db", own];
+    for cmd in ["verify", "checkpoint", "restore"] {
+        let mut ask = ask;
+        ask[0] = cmd;
+        let (out, err, code) = ordo(&ask);
+        assert_eq!(code, 2, "{cmd}: {out}{err}");
+        for word in ["--control-db", own, "Nothing was run"] {
+            assert!(format!("{out}{err}").contains(word), "{cmd}: {out}{err}");
+        }
+    }
+    let (out, err, _) = ordo(&["keys", "status", "--direct", "--db", own]);
+    assert!(
+        format!("{out}{err}").contains("name that one with `--db`"),
+        "{out}{err}"
+    );
+    assert_eq!((uses(own), uses(control)), (0, 0));
+
+    let with = |db| {
+        let mut all = ask.to_vec();
+        all.extend(["--control-db", db]);
+        ordo(&all)
+    };
+    let (out, err, code) = with(control);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("NOT ON THE SECURITY LOG"), "{err}");
+    assert_eq!((uses(own), uses(control)), (0, 1));
+    let (out, err, code) = with(own);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.contains("NOT ON THE SECURITY LOG"), "{err}");
 }
 
 /// **`ordo verify --control-db` catches a whole-database restore that the

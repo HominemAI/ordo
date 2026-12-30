@@ -22,7 +22,7 @@ use ordo_api::ApiState;
 use ordo_commandlog::{CorrelationId, SpaceId, Timestamp};
 use ordo_conformance::{Fixture, FIXTURE, SEED};
 use ordo_exec::{undo, Pool, PoolConfig};
-use refine_support::{call, door_over};
+use refine_support::{call, door_over, encode};
 use serde_json::{json, Value};
 
 const PROGRAM: &str = r#"
@@ -58,6 +58,80 @@ op bump($bumps: list of { counter: id, n: int }) =
 op retag($tags: list of { name: text, n: int }) =
   $tags each ->
     set tags { name: $tags.name, n: $tags.n }
+
+entity squads {
+  name:  text
+  owner -> members
+  access read   open
+  access write  seats(member == $caller) or owner == $caller
+}
+
+entity seats {
+  squad  -> squads
+  member -> members
+  access read   open
+  access write  squad.owner == $caller
+}
+
+op moveThenClaim($moves: list of { seat: id, squad: id }, $claims: list of { squad: id }) =
+  $moves each ->
+    set seats { id: $moves.seat, squad: $moves.squad }
+  $claims each ->
+    set squads { id: $claims.squad, owner: $caller }
+
+op moveAndClaim($seat: id, $squad: id) =
+  set seats { id: $seat, squad: $squad }
+  set squads { id: $squad, owner: $caller }
+
+op moveSeat($seat: id, $squad: id) =
+  set seats { id: $seat, squad: $squad }
+
+op rename($edits: list of { squad: id, name: text }) =
+  $edits each ->
+    set squads { id: $edits.squad, name: $edits.name }
+
+op seatAll($rows: list of { squad: id, member: id }) =
+  $rows each ->
+    set seats { squad: $rows.squad, member: $rows.member }
+
+op unseat($gone: list of { seat: id }) =
+  $gone each ->
+    del seats { id: $gone.seat }
+
+op setThenDrop($sets: list of { tag: id, n: int }, $gone: list of { tag: id }) =
+  $sets each ->
+    set tags { id: $sets.tag, n: $sets.n }
+  $gone each ->
+    del tags { id: $gone.tag }
+
+op keyThenDrop($sets: list of { name: text, n: int }, $gone: list of { tag: id }) =
+  $sets each ->
+    set tags { name: $sets.name, n: $sets.n }
+  $gone each ->
+    del tags { id: $gone.tag }
+
+op keyThenRekey($sets: list of { name: text, n: int }, $to: list of { tag: id, name: text }) =
+  $sets each ->
+    set tags { name: $sets.name, n: $sets.n }
+  $to each ->
+    set tags { id: $to.tag, name: $to.name }
+
+op keyThenDropOne($name: text, $tag: id) =
+  set tags { name: $name, n: 5 }
+  del tags { id: $tag }
+
+op dropThenSetOne($tag: id) =
+  del tags { id: $tag }
+  set tags { id: $tag, n: 5 }
+
+op twice($c: id) =
+  set counters { id: $c, n: n + 1 }
+  set counters { id: $c, n: n + 10 }
+
+op twiceEach($rows: list of { counter: id }) =
+  $rows each ->
+    set counters { id: $rows.counter, n: n + 1 }
+    set counters { id: $rows.counter, n: n + 10 }
 
 op shareList =
   shares[owner, weight, note]
@@ -336,4 +410,333 @@ async fn a_sealed_value_that_arrives_in_a_list_is_nowhere_in_clear() {
     for needle in [note, code] {
         assert_eq!(holding(needle).await, Vec::<String>::new(), "`{needle}`");
     }
+}
+
+// ── each element is authorized as a call of its own ─────────────────────
+
+/// `mem_1` owns squad `sq_a` and sits in it; `mem_2` owns `sq_b`. One more
+/// squad and its seat are another tenant's.
+async fn squads(pool: &Pool) {
+    let mine = ordo_host::DEFAULT_SPACE;
+    pool.rows(&format!(
+        "INSERT INTO squads (\"$space\", id, name, owner) VALUES \
+         ('{mine}', 'sq_a', 'a', 'mem_1'), ('{mine}', 'sq_b', 'b', 'mem_2')"
+    ))
+    .await
+    .expect("squads");
+    pool.rows(&format!(
+        "INSERT INTO seats (\"$space\", id, squad, member) VALUES \
+         ('{mine}', 'st_1', 'sq_a', 'mem_1'), ('{mine}', 'st_2', 'sq_b', 'mem_2')"
+    ))
+    .await
+    .expect("seats");
+}
+
+async fn cells(pool: &Pool, sql: &str) -> Vec<String> {
+    pool.rows(sql)
+        .await
+        .expect("reads")
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|c| c.unwrap_or("-".into()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+/// A pure delete is a `DELETE`: its list rides the query, as JSON text.
+async fn unseat(state: &ApiState, gone: &Value) -> (StatusCode, Value) {
+    let path = format!("/op/unseat?gone={}", encode(&gone.to_string()));
+    call(state, "DELETE", &path, None).await
+}
+
+const SQUADS: &str = "SELECT id, name, owner FROM squads ORDER BY id";
+const SEATS: &str = "SELECT id, squad FROM seats ORDER BY id";
+
+/// The attack: an element moves my seat into a squad that is not mine,
+/// which no single write may do, and a later one claims the squad through
+/// that seat. Once claimed, the move would look allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_element_cannot_use_authority_an_earlier_one_was_not_allowed_to_take() {
+    let (state, _, pool) = door("ordo_each_door_claim").await;
+    squads(&pool).await;
+    let whole = json!({
+        "moves": [{"seat": "st_1", "squad": "sq_b"}],
+        "claims": [{"squad": "sq_b"}],
+    });
+    let one = json!({"seat": "st_1", "squad": "sq_b"});
+    for (op, body, param) in [
+        ("moveSeat", one.clone(), Value::Null),
+        ("moveAndClaim", one, Value::Null),
+        ("moveThenClaim", whole, json!("moves[0]")),
+    ] {
+        let (status, body) = post(&state, op, body).await;
+        assert!(status.is_client_error(), "{op}: {body}");
+        assert_eq!(body["error"]["code"], "access_guard", "{op}: {body}");
+        assert_eq!(body["error"]["param"], param, "{op}: {body}");
+        assert_eq!(cells(&pool, SQUADS).await, ["sq_a a mem_1", "sq_b b mem_2"]);
+        assert_eq!(cells(&pool, SEATS).await, ["st_1 sq_a", "st_2 sq_b"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_element_that_names_another_members_row_or_another_tenants_is_refused() {
+    let (state, _, pool) = door("ordo_each_door_authz").await;
+    squads(&pool).await;
+    pool.rows(
+        "INSERT INTO members (\"$space\", id, principal, \"displayName\", kind, \
+         \"memberCount\", role, status, joined) \
+         SELECT 'elsewhere', 'mem_far', 'mem_1', \"displayName\", kind, \"memberCount\", role, \
+         status, joined FROM members WHERE id = 'mem_1'",
+    )
+    .await
+    .expect("a member elsewhere");
+    pool.rows("INSERT INTO squads (\"$space\", id, name, owner) VALUES ('elsewhere', 'sq_far', 'far', 'mem_far')")
+        .await
+        .expect("a squad elsewhere");
+    pool.rows("INSERT INTO seats (\"$space\", id, squad, member) VALUES ('elsewhere', 'st_far', 'sq_far', 'mem_far')")
+        .await
+        .expect("a seat elsewhere");
+    let squads_before = cells(&pool, SQUADS).await;
+    let seats_before = cells(&pool, SEATS).await;
+
+    for (op, body, code, param) in [
+        (
+            "rename",
+            json!({"edits": [{"squad": "sq_a", "name": "x"}, {"squad": "sq_b", "name": "x"}]}),
+            "access_guard",
+            "edits[1]",
+        ),
+        (
+            "rename",
+            json!({"edits": [{"squad": "sq_a", "name": "x"}, {"squad": "sq_far", "name": "x"}]}),
+            "not_found",
+            "edits[1]",
+        ),
+        (
+            "seatAll",
+            json!({"rows": [{"squad": "sq_a", "member": "mem_3"}, {"squad": "sq_b", "member": "mem_3"}]}),
+            "access_guard",
+            "rows[1]",
+        ),
+        (
+            "unseat",
+            json!({"gone": [{"seat": "st_1"}, {"seat": "st_2"}]}),
+            "access_guard",
+            "gone[1]",
+        ),
+        (
+            "unseat",
+            json!({"gone": [{"seat": "st_1"}, {"seat": "st_far"}]}),
+            "not_found",
+            "gone[1]",
+        ),
+    ] {
+        let (status, answer) = if op == "unseat" {
+            unseat(&state, &body["gone"]).await
+        } else {
+            post(&state, op, body.clone()).await
+        };
+        assert!(status.is_client_error(), "{op} {body}: {answer}");
+        assert_eq!(answer["error"]["code"], code, "{op} {body}: {answer}");
+        assert_eq!(answer["error"]["param"], param, "{op} {body}: {answer}");
+        assert_eq!(cells(&pool, SQUADS).await, squads_before, "{op} {body}");
+        assert_eq!(cells(&pool, SEATS).await, seats_before, "{op} {body}");
+    }
+
+    // The same ops over rows that are the caller's.
+    let (status, body) = post(
+        &state,
+        "seatAll",
+        json!({"rows": [{"squad": "sq_a", "member": "mem_3"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = unseat(&state, &json!([{"seat": "st_1"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// ── a row a call writes more than once ──────────────────────────────────
+
+async fn tag(pool: &Pool, id: &str, name: &str) {
+    pool.rows(&format!(
+        "INSERT INTO tags (\"$space\", id, name, n) VALUES ('{}', '{id}', '{name}', 1)",
+        ordo_host::DEFAULT_SPACE
+    ))
+    .await
+    .expect("a tag");
+}
+
+const TAGS: &str = "SELECT id, name, n FROM tags ORDER BY id";
+
+/// A block that deletes or re-keys what an earlier block wrote is served,
+/// and one revert puts the row back as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_block_may_delete_or_rekey_what_an_earlier_one_wrote() {
+    let (state, f, pool) = door("ordo_each_door_blocks").await;
+    tag(&pool, "tag_1", "a").await;
+    let none: &[&str] = &[];
+    for (op, body, after) in [
+        (
+            "setThenDrop",
+            json!({"sets": [{"tag": "tag_1", "n": 5}], "gone": [{"tag": "tag_1"}]}),
+            none,
+        ),
+        (
+            "keyThenDrop",
+            json!({"sets": [{"name": "a", "n": 5}], "gone": [{"tag": "tag_1"}]}),
+            none,
+        ),
+        (
+            "keyThenRekey",
+            json!({"sets": [{"name": "a", "n": 5}], "to": [{"tag": "tag_1", "name": "b"}]}),
+            &["tag_1 b 5"],
+        ),
+        // The same in an ordinary op.
+        ("keyThenDropOne", json!({"name": "a", "tag": "tag_1"}), none),
+    ] {
+        let (status, answer) = post(&state, op, body).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {answer}");
+        assert_eq!(cells(&pool, TAGS).await, after, "{op}");
+        revert_last(&f, &pool).await.expect(op);
+        assert_eq!(cells(&pool, TAGS).await, ["tag_1 a 1"], "{op}, reverted");
+    }
+
+    let (status, answer) = post(&state, "dropThenSetOne", json!({"tag": "tag_1"})).await;
+    assert!(status.is_client_error(), "{answer}");
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    assert_eq!(cells(&pool, TAGS).await, ["tag_1 a 1"]);
+}
+
+/// Two statements on one row, in an ordinary op and in one element: each
+/// command holds its own step, so the group can be taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_that_writes_one_row_twice_can_be_reverted() {
+    let (state, f, pool) = door("ordo_each_door_twice").await;
+    let (_, body) = post(&state, "std.counters.create", json!({})).await;
+    let id = body["rows"][0]["created"].as_str().expect("an id");
+    for (op, body, n) in [
+        ("twice", json!({"c": id}), "11"),
+        (
+            "twiceEach",
+            json!({"rows": [{"counter": id}, {"counter": id}]}),
+            "22",
+        ),
+    ] {
+        let (status, answer) = post(&state, op, body).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {answer}");
+        assert_eq!(cells(&pool, "SELECT n FROM counters").await, [n], "{op}");
+        revert_last(&f, &pool).await.expect(op);
+        assert_eq!(cells(&pool, "SELECT n FROM counters").await, ["0"], "{op}");
+    }
+}
+
+// ── the call around the list ────────────────────────────────────────────
+
+/// [`post`] under an `Idempotency-Key`.
+async fn post_keyed(state: &ApiState, op: &str, key: &str, body: Value) -> (StatusCode, Value) {
+    use tower::util::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/op/{op}"))
+        .header("x-ordo-space", ordo_host::DEFAULT_SPACE)
+        .header("authorization", "Bearer member:mem_1")
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("a request");
+    let resp = ordo_api::router(state.clone())
+        .oneshot(req)
+        .await
+        .expect("answers");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("a body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idempotency_key_covers_the_whole_list() {
+    let (state, _, pool) = door("ordo_each_door_idem").await;
+    let two = json!({"shares": [{"owner": "cust_1"}, {"owner": "cust_1"}]});
+    let (status, first) = post_keyed(&state, "anySplit", "k-1", two.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, again) = post_keyed(&state, "anySplit", "k-1", two).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(first["rows"], again["rows"], "the first answer, replayed");
+    assert_eq!(count(&pool, "shares").await, "2");
+
+    let three = json!({"shares": vec![json!({"owner": "cust_1"}); 3]});
+    let (status, body) = post_keyed(&state, "anySplit", "k-1", three).await;
+    assert!(status.is_client_error(), "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_mismatch", "{body}");
+    assert_eq!(count(&pool, "shares").await, "2", "nothing more is written");
+}
+
+/// An element's text is one spelling, as a parameter's is: `e` with a
+/// combining accent and `\u{e9}` name one tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_elements_text_is_normalised() {
+    let (state, _, pool) = door("ordo_each_door_nfc").await;
+    let tags = json!([{"name": "caf\u{e9}", "n": 1}, {"name": "cafe\u{301}", "n": 2}]);
+    let (status, body) = post(&state, "retag", json!({ "tags": tags })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        cells(&pool, "SELECT name, n FROM tags").await,
+        ["caf\u{e9} 2"]
+    );
+}
+
+/// The retry is the whole call again: the attempt that lost its race
+/// leaves neither an element's write nor a group.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_race_runs_the_whole_list_again() {
+    let (state, _, pool) = door("ordo_each_door_retry").await;
+    let (_, body) = post(&state, "std.counters.create", json!({})).await;
+    let id = body["rows"][0]["created"].as_str().expect("an id");
+    let groups: usize = count(&pool, "$commandlog").await.parse().expect("a count");
+    // The second update ever made loses, once. A sequence keeps its count
+    // through the rollback.
+    for sql in [
+        "CREATE SEQUENCE tries",
+        "CREATE FUNCTION lose_one() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF nextval('tries') = 2 THEN \
+         RAISE EXCEPTION 'lost' USING ERRCODE = '40001'; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER lose_one BEFORE UPDATE ON counters \
+         FOR EACH ROW EXECUTE FUNCTION lose_one()",
+    ] {
+        pool.rows(sql).await.expect(sql);
+    }
+    let bumps = json!([
+        {"counter": id, "n": 1}, {"counter": id, "n": 2}, {"counter": id, "n": 4},
+    ]);
+    let (status, body) = post(&state, "bump", json!({ "bumps": bumps })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(cells(&pool, "SELECT n, rev FROM counters").await, ["7 4"]);
+    assert_eq!(
+        cells(&pool, "SELECT last_value FROM tries").await,
+        ["5"],
+        "2 updates in the lost attempt, then all 3"
+    );
+    assert_eq!(count(&pool, "$commandlog").await, (groups + 1).to_string());
+}
+
+/// At the default limit a call is served whole. The time is printed, not
+/// judged: it is the machine's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_at_the_default_limit_is_served() {
+    let (state, _, pool) = door("ordo_each_door_500").await;
+    let max = ordo_schema::list_limit::DEFAULT_MAX_ELEMENTS;
+    let shares = vec![json!({"owner": "cust_1"}); max];
+    let at = std::time::Instant::now();
+    let (status, body) = post(&state, "anySplit", json!({ "shares": shares })).await;
+    println!("{max} elements in {:?}", at.elapsed());
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count(&pool, "shares").await, max.to_string());
 }

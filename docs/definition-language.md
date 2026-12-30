@@ -2044,6 +2044,10 @@ op placeOrder($customer: id, $date: date,
   A `let` before the block is in scope inside it.
 - An element sees what earlier elements wrote. 2 elements naming the same
   product take from its stock twice.
+- Each element is checked as a call of its own would be, before the next one
+  is read: its guard, and the write guard again on the row as it then is. So
+  no element can use access an earlier one was not allowed to take.
+- A later block may delete or re-key a row an earlier block wrote.
 - `rev: $lines.rev` asserts that element's own row, and a stale one refuses the
   whole call as `cas_miss`.
 

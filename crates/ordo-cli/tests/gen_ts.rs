@@ -207,7 +207,9 @@ fn an_elements_revision_is_not_the_calls() {
         "todos.ordo".into(),
         "domain todos\n\nentity items {\n  title: text\n}\n\n\
          op retitle($edits: list of { item: id, rev: int, title: text }) =\n  $edits each ->\n    \
-         set items { id: $edits.item, rev: $edits.rev, title: $edits.title }\n"
+         set items { id: $edits.item, rev: $edits.rev, title: $edits.title }\n\n\
+         op stamp($rev: int, $edits: list of { item: id }) =\n  $edits each ->\n    \
+         set items { id: $edits.item, rev: $rev, title: \"x\" }\n"
             .into(),
     )]);
     let doc: serde_json::Value =
@@ -217,6 +219,13 @@ fn an_elements_revision_is_not_the_calls() {
     assert!(op["statements"][0]["cas_param"].is_null(), "{op}");
     assert_eq!(op["statements"][0]["cas_field"], "rev", "{op}");
     assert_eq!(op["call"]["cas"], false, "{op}");
+    assert!(op["refusals"].to_string().contains("cas_miss"), "{op}");
+
+    // The call's own `$rev`, read inside a block, is the call's.
+    let op = ops.iter().find(|o| o["op"] == "stamp").expect("the op");
+    assert_eq!(op["statements"][0]["cas_param"], "rev", "{op}");
+    assert!(op["statements"][0]["cas_field"].is_null(), "{op}");
+    assert_eq!(op["call"]["cas"], true, "{op}");
     assert!(op["refusals"].to_string().contains("cas_miss"), "{op}");
 }
 

@@ -57,7 +57,7 @@ import {
   type FunctionCallOptions,
   type FunctionResponse,
 } from '@hominemai/ordo-sdk/core/function.js';
-import type { JsonValue } from '@hominemai/ordo-sdk/core/json.js';
+import { queryText, type JsonValue } from '@hominemai/ordo-sdk/core/json.js';
 
 // Plain wire types, the answer's shape and the download helpers are the
 // SDK's (owner ruling, 2026-10-23: ordo-react imports ordo-sdk's code and
@@ -302,7 +302,7 @@ export class DescriptorClient {
     const q = new URLSearchParams({ live: '1' });
     for (const [k, v] of Object.entries(options.params ?? {})) {
       if (v === null || v === undefined) continue;
-      q.set(k, String(v));
+      q.set(k, queryText(v));
     }
     const refine = liveRefine(op, options.refine);
     if (refine) q.set('$refine', JSON.stringify(refine));
@@ -363,7 +363,7 @@ export class DescriptorClient {
     const params: Record<string, ParamValue> = {};
     for (const [k, v] of Object.entries(options.params ?? {})) {
       if (v === null || v === undefined) continue;
-      params[k] = String(v);
+      params[k] = queryText(v);
     }
     const refine = liveRefine(op, options.refine);
     const init: RequestInit = {
@@ -511,7 +511,7 @@ export class DescriptorClient {
       const q = new URLSearchParams();
       for (const [k, v] of Object.entries(params)) {
         if (v === null || v === undefined) continue;
-        q.set(k, String(v));
+        q.set(k, queryText(v));
       }
       if (refine) q.set('$refine', JSON.stringify(refine));
       const qs = q.toString();

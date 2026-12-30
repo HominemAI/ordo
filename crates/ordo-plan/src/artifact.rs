@@ -1121,12 +1121,11 @@ fn stmt_summary(label: &str) -> Value {
 /// `null` too for `rev: $lines.rev` in a block: the key names a parameter of
 /// the call, and each element carries its own row's revision as a field the
 /// list already requires. A client told to pass `lines.rev` would refuse
-/// every call.
+/// every call. `rev: $rev` in a block is the call's own parameter still.
 fn cas_param(stmt: &WriteStmt) -> Value {
-    match (stmt.each(), rev_param(stmt)) {
-        (None, Some(name)) => Value::from(name),
-        _ => Value::Null,
-    }
+    rev_param(stmt)
+        .filter(|name| !name.contains('.'))
+        .map_or(Value::Null, Value::from)
 }
 
 /// The parameter a `set` writes as the row's `rev`: `rev`, or `lines.rev`.

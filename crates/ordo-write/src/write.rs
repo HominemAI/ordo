@@ -1041,16 +1041,14 @@ impl Fixture {
         // ── plan every statement's mutations, then run them as one batch ─
         //
         // One pass for an ordinary op. A `$list each ->` block adds one
-        // pass per element, each planned after the one before it has run:
-        // an element's reads (its row's image, its guard, the row a key
-        // names) see what earlier elements wrote. All of them are one
-        // group in one transaction.
+        // pass per element. A pass is planned, run, checked and imaged
+        // before the next is planned, so an element's guard only ever
+        // reads rows an approved write left: the list writes what one
+        // call per element, in order, would. All passes are one group in
+        // one transaction, so a refusal at any of them undoes them all.
         let passes = crate::each_list::passes(&op, stmts, params)?;
         let mut batch = Batch::default();
-        let mut group_cmds = Vec::new();
-        // The pass each row owed a post-image check came from.
-        let mut post: Vec<(PostRow, usize)> = Vec::new();
-        for (i, pass) in passes.iter().enumerate() {
+        for pass in &passes {
             // A name an element binds is that element's own.
             let outer = batch.bound.len();
             self.run_pass(db, log, pass, caller, &mut batch)
@@ -1058,25 +1056,8 @@ impl Fixture {
             if pass.element.is_some() {
                 batch.bound.truncate(outer);
             }
-            post.extend(std::mem::take(&mut batch.post).into_iter().map(|p| (p, i)));
-            // The last pass's images are read below, once its rows have
-            // passed the check: an ordinary op keeps its order.
-            if i + 1 < passes.len() {
-                let commands = std::mem::take(&mut batch.commands);
-                group_cmds.extend(self.landed(db, log, commands).map_err(|e| pass.placed(e))?);
-            }
         }
-        // The post-image obligation: the write guard must still hold for
-        // every row as it now IS. A caller who moved a row into a parent
-        // they do not control fails here, and (on the transactional path)
-        // the whole group rolls back — so the escalation never lands.
-        for (row, i) in &post {
-            self.check_post(db, row, caller)
-                .map_err(|e| passes[*i].placed(e))?;
-        }
-
-        // ── after-images for converges, then the group append ───────────
-        group_cmds.extend(self.landed(db, log, batch.commands)?);
+        let group_cmds = batch.landed;
         let summaries = batch.summaries;
         if !group_cmds.is_empty() {
             let group = CommandGroup {
@@ -1134,7 +1115,11 @@ impl Fixture {
         Ok(Value::Array(summaries))
     }
 
-    /// Plan one pass's statements in order, then run what they planned.
+    /// Plan one pass's statements in order, run what they planned, then
+    /// check and image the rows.
+    ///
+    /// Every guard is evaluated before any of the pass's SQL runs, so no
+    /// statement of an op can use authority another one's write gave it.
     fn run_pass(
         &self,
         db: &dyn WriteDb,
@@ -1144,7 +1129,8 @@ impl Fixture {
         batch: &mut Batch,
     ) -> Result<(), WriteFail> {
         let params = &pass.params;
-        let mut mutation_sql: Vec<String> = Vec::new();
+        let first = batch.landed.len();
+        let mut planned: Vec<PlannedStmt> = Vec::new();
         for stmt in &pass.stmts {
             // Substituted BEFORE planning, so the whole write protocol —
             // guards, refs, images, the command log — sees a statement
@@ -1189,14 +1175,46 @@ impl Fixture {
                     .bound
                     .push((name.name.clone(), descriptor(id, fields)));
             }
+            planned.push(s);
+        }
+        for mut s in planned {
+            // A row this pass already wrote: that write is checked and
+            // imaged before this one changes the row again.
+            if s.commands
+                .iter()
+                .any(|c| batch.commands.iter().any(|w| w.is_on(c)))
+            {
+                self.settle(db, log, caller, batch)?;
+            }
+            follow(&batch.landed[first..], &mut s.commands)?;
+            for sql in &s.sql {
+                db.rows(sql)?;
+            }
             batch.summaries.push(s.summary);
-            mutation_sql.extend(s.sql);
             batch.commands.extend(s.commands);
             batch.post.extend(s.post);
         }
-        for stmt in &mutation_sql {
-            db.rows(stmt)?;
+        self.settle(db, log, caller, batch)
+    }
+
+    /// Check and image every write that has run and is still owed both.
+    ///
+    /// The post-image obligation: the write guard must still hold for
+    /// every row as it now IS. A caller who moved a row into a parent they
+    /// do not control fails here, and (on the transactional path) the whole
+    /// group rolls back, so the escalation never lands.
+    fn settle(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        caller: &str,
+        batch: &mut Batch,
+    ) -> Result<(), WriteFail> {
+        for row in std::mem::take(&mut batch.post) {
+            self.check_post(db, &row, caller)?;
         }
+        let commands = std::mem::take(&mut batch.commands);
+        batch.landed.extend(self.landed(db, log, commands)?);
         Ok(())
     }
 
@@ -5069,8 +5087,10 @@ impl Upsert {
 #[derive(Default)]
 struct Batch {
     summaries: Vec<Value>,
-    /// Commands whose after-images are not read yet.
+    /// Commands that have run and whose after-images are not read yet.
     commands: Vec<PendingCommand>,
+    /// Commands whose rows are checked and imaged.
+    landed: Vec<Command>,
     post: Vec<PostRow>,
     /// `let x = set E { … }`: the row descriptors bound by the statements
     /// planned so far (DL §3, "Naming a freshly created row in the same
@@ -5092,6 +5112,42 @@ struct PendingCommand {
     kind: CommandKind,
     before: Option<Image>,
     after: Option<Image>,
+}
+
+impl PendingCommand {
+    fn is_on(&self, other: &PendingCommand) -> bool {
+        self.row_id == other.row_id && self.entity_name == other.entity_name
+    }
+}
+
+/// Make a statement's commands follow the ones its pass already landed.
+///
+/// Before-images are read while planning, ahead of any SQL. Where an
+/// earlier statement of the pass wrote the row since, that write's
+/// after-image is the row this command changes, and a revert steps back
+/// through the two in turn.
+fn follow(landed: &[Command], commands: &mut Vec<PendingCommand>) -> Result<(), WriteFail> {
+    if landed.is_empty() {
+        return Ok(());
+    }
+    let mut kept = Vec::with_capacity(commands.len());
+    for mut c in std::mem::take(commands) {
+        let earlier = landed
+            .iter()
+            .rev()
+            .find(|l| l.row_id == c.row_id && l.entity == c.entity_name);
+        match (earlier.map(|l| &l.after), c.kind) {
+            (None, _) => {}
+            // Deleted already: a second delete changes nothing and is not
+            // recorded; a converge has no row to land on.
+            (Some(None), CommandKind::Delete) => continue,
+            (Some(None), _) => return Err(NOT_FOUND.into()),
+            (Some(Some(image)), _) => c.before = Some(image.clone()),
+        }
+        kept.push(c);
+    }
+    *commands = kept;
+    Ok(())
 }
 
 /// A condition that is nothing but `field == <literal or param>`

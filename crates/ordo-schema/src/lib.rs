@@ -42,6 +42,7 @@ pub mod image;
 pub mod json;
 pub mod prev;
 pub mod routine;
+pub mod temporal;
 
 pub use ddl::{ddl_for, SPACE_COLUMN};
 pub use diff::{diff, diff_with, Change, Class, LiveColumn, LiveShape, LiveTable, PlacesChoice};

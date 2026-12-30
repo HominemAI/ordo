@@ -45,7 +45,8 @@ use ordo_plan::plan;
 use ordo_schema::{Entity, FieldTy};
 use ordo_sema::ir::{BCond, BExpr, From as QFrom, Query};
 use ordo_sema::{
-    bind_as, create_write_query, fold_neg_lit, guard_filter_query, CreateGate, CreateVal,
+    bind_write_range, create_write_query, fold_neg_lit, guard_filter_query, param_literal,
+    CreateGate, CreateVal,
 };
 use ordo_syntax::{
     parse_pipeline, Condition, DefaultWord, Expr, OpBody, Pipeline, ProjItem, ScalarTy, Source,
@@ -1074,7 +1075,12 @@ impl Fixture {
             let SourceArg::Named { name, value, .. } = a else {
                 return Err("unbound_required_param: write calls bind by name".into());
             };
-            params.push((name.name.clone(), fold_neg_lit(value)));
+            let mut value = fold_neg_lit(value);
+            if let Some(p) = op.params.iter().find(|p| p.name.name == name.name) {
+                value = param_literal(&value, p.ty)
+                    .map_err(|e| format!("{}: `${}`: {}", e.code, name.name, e.message))?;
+            }
+            params.push((name.name.clone(), value));
         }
         for p in &op.params {
             if params.iter().any(|(n, _)| n == &p.name.name) {
@@ -1090,7 +1096,9 @@ impl Fixture {
                             let e = self.entity_taking(stmts, &p.name.name)?;
                             default_word(w, e, log, d.span())
                         }
-                        None => d.clone(),
+                        None => param_literal(&fold_neg_lit(d), p.ty).map_err(|e| {
+                            format!("{}: `${}`: {}", e.code, p.name.name, e.message)
+                        })?,
                     };
                     params.push((p.name.name.clone(), v))
                 }
@@ -3013,7 +3021,7 @@ impl Fixture {
             steps: Vec::new(),
             span,
         };
-        let mut q = bind_as(
+        let mut q = bind_write_range(
             &self.schema,
             &self.registry,
             &pl,
@@ -5613,10 +5621,10 @@ fn folded_literal(
                 span,
             }
         }
-        // **Scoped out, by name rather than by a wrong literal.** A
-        // computed `datetime` has no spelling the database's answer
-        // round-trips through (a written literal is held, `eval_expr`
-        // renders it), and `blob`/`uri` are content:
+        // `created + 7d`, as the literal a written one would have been.
+        Datetime => crate::routine::row_value(Some(v), Datetime, span)?,
+        // **Scoped out, by name rather than by a wrong literal.**
+        // `blob`/`uri` are content:
         // a handle is minted by an upload and an address is validated at
         // the door, so neither is something an expression may compute.
         // `decimal` is expression-only (DL §2) and is never a column, so

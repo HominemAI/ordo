@@ -33,13 +33,19 @@ pub fn unit_ms(u: DurationUnit) -> Option<i128> {
 /// A duration column stores its **declared** unit, so `cadence: duration(ms)
 /// = 7d` must land as 604800000 and not as 7. Dropping the literal's unit was
 /// a real bug: seven days became seven milliseconds, and the DDL looked fine.
+/// Months convert to years and back, and never to an exact unit.
 pub fn convert_duration(n: i128, from: DurationUnit, to: DurationUnit) -> Option<i128> {
-    let (f, t) = (unit_ms(from)?, unit_ms(to)?);
-    let ms = n.checked_mul(f)?;
-    if ms % t != 0 {
+    let months = |u| if u == DurationUnit::Y { 12 } else { 1 };
+    let (f, t) = match (unit_ms(from), unit_ms(to)) {
+        (Some(f), Some(t)) => (f, t),
+        (None, None) => (months(from), months(to)),
+        _ => return None,
+    };
+    let total = n.checked_mul(f)?;
+    if total % t != 0 {
         return None; // not representable in the declared unit without loss
     }
-    Some(ms / t)
+    Some(total / t)
 }
 
 /// Quote an identifier for Postgres.
@@ -123,6 +129,8 @@ pub fn literal(e: &Expr) -> Result<String, SchemaError> {
         } => {
             format!("TIMESTAMPTZ '{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z'")
         }
+        // The count alone: every duration is a count below the binder, and its
+        // type carries the unit. Beside a date, `crate::temporal` renders it.
         Expr::DurationLit { n, .. } => n.to_string(),
         Expr::Neg { expr, .. } => format!("-{}", literal(expr)?),
         other => {

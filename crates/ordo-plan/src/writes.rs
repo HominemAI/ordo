@@ -24,7 +24,7 @@
 //! misses), a bare `id == <literal or $param>` is addressed, and every
 //! other condition ranges.
 
-use ordo_schema::Schema;
+use ordo_schema::{temporal, Schema};
 use ordo_sema::{Registry, SemaError};
 use ordo_syntax::decl::{OpBody, ScalarTy, WriteStmt};
 use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
@@ -752,6 +752,56 @@ fn check_json_slot(
     })
 }
 
+/// Dates and durations in a write's braces and condition
+/// ([`ordo_schema::temporal`]): a combination with no meaning is refused
+/// here, by the table the binder reads, and not on the first call. `lets`
+/// is the entity each bound row name stands for.
+fn check_time_arithmetic(
+    schema: &Schema,
+    op: &ordo_syntax::OpDecl,
+    stmt: &WriteStmt,
+    lets: &[(&str, &str)],
+) -> Result<(), SemaError> {
+    let (entity, cond, fields) = match stmt {
+        WriteStmt::Set {
+            entity,
+            cond,
+            fields,
+            ..
+        } => (entity, cond.as_ref(), fields.as_slice()),
+        WriteStmt::Del { entity, cond, .. } => (entity, Some(cond), &[][..]),
+    };
+    let field = |entity: &str, name: &str| Some(schema.entity(entity)?.field(name)?.ty.value_ty());
+    let leaf = |e: &Expr| match e {
+        Expr::Param { name, .. } => op
+            .params
+            .iter()
+            .find(|p| p.name.name == *name)
+            .map(|p| p.ty),
+        Expr::Path { segments, .. } => match segments.as_slice() {
+            [one] => field(&entity.name, &one.name),
+            [row, member] => {
+                let (_, of) = lets.iter().find(|(n, _)| *n == row.name)?;
+                field(of, &member.name)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let refused = |(why, span): (temporal::Refusal, Span)| SemaError {
+        code: why.code,
+        message: format!("`{}`: {}", op.name.name, why.message),
+        span,
+    };
+    if let Some(c) = cond {
+        temporal::check_cond(c, &leaf).map_err(refused)?;
+    }
+    for (_, v) in fields {
+        temporal::type_of(v, &leaf).map_err(refused)?;
+    }
+    Ok(())
+}
+
 pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaError> {
     let mut names: Vec<&String> = registry.names().collect();
     names.sort();
@@ -766,8 +816,18 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         check_bindings(schema, stmts)?;
         check_platform_entities(schema, stmts)?;
         check_subtree_targets(schema, stmts)?;
+        let mut lets = Vec::new();
         for stmt in stmts {
             check_default_words(schema, stmt)?;
+            check_time_arithmetic(schema, op, stmt, &lets)?;
+            if let WriteStmt::Set {
+                binding: Some(row),
+                entity,
+                ..
+            } = stmt
+            {
+                lets.push((row.name.as_str(), entity.name.as_str()));
+            }
             check_computed_rhs(schema, name, stmt)?;
             check_allocate_site(name, stmt)?;
         }

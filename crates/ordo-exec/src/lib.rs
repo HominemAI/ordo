@@ -1171,17 +1171,20 @@ impl Executor {
     }
 
     /// **The pin fence** ([`PIN_FENCE_DDL`]), inside the write's own
-    /// transaction. A handle with no epoch, or charged to no space, checks
-    /// nothing.
+    /// transaction. A handle charged to no space checks nothing. A handle
+    /// with no epoch belongs to a node that has read no pin of the space: it
+    /// writes while the space has no fence, which is a deployment that never
+    /// evolved, and is refused once one is there.
     ///
     /// Read without a lock. Under SERIALIZABLE a write that read the old
     /// epoch while a newer writer raised it is ordered before that writer,
     /// which is a write made before the pin moved; a write that starts
     /// after a newer writer committed reads its epoch and is refused.
     async fn check_pin_fence(&self, tx: &TxConn) -> Result<(), PoolError> {
-        let (Some(held), Some(space)) = (self.pool.pin_epoch(), self.pool.charged_space()) else {
+        let Some(space) = self.pool.charged_space() else {
             return Ok(());
         };
+        let held = self.pool.pin_epoch();
         let rows = tx
             .rows(&format!(
                 "SELECT \"epoch\" FROM \"$pin_fence\" WHERE \"space\" = {}",
@@ -1192,16 +1195,18 @@ impl Executor {
             .first()
             .and_then(|r| r.first().cloned().flatten())
             .and_then(|e| e.parse().ok());
-        match fence {
-            Some(f) if f > held => Err(PoolError::PinMoved {
+        match (fence, held) {
+            // `None` is below every epoch.
+            (Some(f), _) if held < Some(f) => Err(PoolError::PinMoved {
                 space: space.to_string(),
                 held,
                 fence: f,
             }),
-            Some(f) if f == held => Ok(()),
+            (_, None) => Ok(()),
+            (Some(f), Some(held)) if f == held => Ok(()),
             // None, or older: this node is the first to write under its
             // epoch, and raises the fence for every node after it.
-            _ => tx
+            (_, Some(held)) => tx
                 .rows(&format!(
                     "INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {held}) \
                      ON CONFLICT (\"space\") DO UPDATE \
@@ -1362,6 +1367,17 @@ impl Executor {
         // than one another node already wrote under writes nothing.
         if let Err(e) = self.check_pin_fence(&tx).await {
             let _ = tx.rollback().await;
+            if e.is_missing_table() {
+                self.pool
+                    .ensure_ddl(PIN_FENCE_DDL)
+                    .await
+                    .map_err(ExecFail::Pool)?;
+                return Err(ExecFail::Pool(PoolError::Serialization(
+                    "the pin fence table was just made; the write runs again"
+                        .to_string()
+                        .into(),
+                )));
+            }
             return Err(ExecFail::Pool(e));
         }
         // Read the journal INSIDE the transaction that will write the
@@ -2064,29 +2080,92 @@ impl Executor {
     /// rows predate. One REPEATABLE READ, read-only transaction gives both
     /// statements one snapshot, and a read-only transaction at that level
     /// cannot fail to serialize.
+    ///
+    /// **The snapshot also says whether this version may read the rows.** A
+    /// step that converts amounts raises the pin fence in the conversion's
+    /// transaction. So a snapshot with the fence above this handle's epoch
+    /// may hold amounts at other places than this version declares, and one
+    /// that does is refused ([`PoolError::PinMoved`]) and never answered
+    /// 10^n off. A node a pin behind whose amounts did not move still
+    /// answers.
     async fn rows_at_position(&self, sql: &str) -> Result<(Vec<TextRow>, Option<u64>), ExecFail> {
+        match self.rows_in_snapshot(sql).await {
+            // A database made before the fence: made now, as a write does.
+            Err(ExecFail::Pool(e)) if e.is_missing_table() => {
+                self.pool
+                    .ensure_ddl(PIN_FENCE_DDL)
+                    .await
+                    .map_err(ExecFail::Pool)?;
+                self.rows_in_snapshot(sql).await
+            }
+            read => read,
+        }
+    }
+
+    async fn rows_in_snapshot(&self, sql: &str) -> Result<(Vec<TextRow>, Option<u64>), ExecFail> {
         let tx = self
             .pool
             .begin_for(OpClass::SnapshotRead)
             .await
             .map_err(ExecFail::Pool)?;
-        let rows = match tx.rows(sql).await {
-            Ok(rows) => rows,
+        match self.read_in(&tx, sql).await {
+            Ok(read) => {
+                tx.commit().await.map_err(ExecFail::Pool)?;
+                Ok(read)
+            }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(ExecFail::Pool(e));
+                Err(ExecFail::Pool(e))
             }
+        }
+    }
+
+    async fn read_in(
+        &self,
+        tx: &TxConn,
+        sql: &str,
+    ) -> Result<(Vec<TextRow>, Option<u64>), PoolError> {
+        let rows = tx.rows(sql).await?;
+        let fence = match self.pool.charged_space() {
+            Some(space) => format!(
+                "(SELECT \"epoch\" FROM \"$pin_fence\" WHERE \"space\" = {})",
+                sql_lit(space)
+            ),
+            None => "NULL".into(),
         };
-        let position = tx
+        let head = tx
             .rows(&format!(
-                "SELECT COALESCE(max(\"idx\") + 1, 0) FROM \"$commandlog\" WHERE \"space\" = {}",
+                "SELECT COALESCE(max(\"idx\") + 1, 0), {fence} FROM \"$commandlog\" \
+                 WHERE \"space\" = {}",
                 sql_lit(&self.space.0)
             ))
-            .await
-            .ok()
-            .and_then(|r| r.first().and_then(|row| row.first().cloned().flatten()))
-            .and_then(|s| s.parse().ok());
-        tx.commit().await.map_err(ExecFail::Pool)?;
+            .await;
+        let cell =
+            |r: &[TextRow], i: usize| r.first().and_then(|row| row.get(i).cloned().flatten());
+        let head = match head {
+            Ok(head) => head,
+            // With no fence to read, the position alone could not be read.
+            Err(_) if self.pool.charged_space().is_none() => return Ok((rows, None)),
+            Err(e) => return Err(e),
+        };
+        let position = cell(&head, 0).and_then(|s| s.parse().ok());
+        let fence: Option<i64> = cell(&head, 1).and_then(|s| s.parse().ok());
+        if let (Some(space), Some(fence)) = (self.pool.charged_space(), fence) {
+            let held = self.pool.pin_epoch();
+            if held < Some(fence)
+                && !places_history::places_moved(
+                    &self.schema,
+                    &places_history::held_places_at(tx).await?,
+                )
+                .is_empty()
+            {
+                return Err(PoolError::PinMoved {
+                    space: space.to_string(),
+                    held,
+                    fence,
+                });
+            }
+        }
         Ok((rows, position))
     }
 }
@@ -2194,6 +2273,12 @@ impl Executor {
         // Same resolution the unpaged read does, and for the same reason:
         // the digest is computed here, after the door, behind a release.
         let mut q = q;
+        let key_places = ordo_plan::order_key_places(&q);
+        let after = match after {
+            Some(keys) => Some(cursor_at_places(keys, &key_places)?),
+            None => None,
+        };
+        let after = after.as_deref();
         ordo_plan::artifact::filter_row_key(&mut q, row_key)
             .map_err(|e| ExecFail::Compile(format!("bind: {e}")))?;
         ordo_plan::blind::resolve(&mut q, self.keys.as_ref(), &self.space, &[])
@@ -2309,7 +2394,10 @@ impl Executor {
                         ),
                         None => keys.push(h.next().flatten()),
                     }
-                    let _ = i;
+                    // An amount's place in the list holds at its places.
+                    if let (Some(Some(p)), Some(Some(k))) = (key_places.get(i), keys.last_mut()) {
+                        k.push_str(&format!("@{p}"));
+                    }
                 }
                 keys
             })
@@ -2346,6 +2434,33 @@ impl Executor {
             position,
         })
     }
+}
+
+/// A cursor's keys as the seek compares them. A money key was minted as
+/// `minor units@places`: at other places than the program declares now, it
+/// names another place in the list, so the list starts again
+/// (`version_skew`). A key with no places was minted before they were kept.
+fn cursor_at_places(
+    keys: &[Option<String>],
+    places: &[Option<u8>],
+) -> Result<Vec<Option<String>>, ExecFail> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let (Some(now), Some(text)) = (places.get(i).copied().flatten(), key) else {
+                return Ok(key.clone());
+            };
+            match text.split_once('@') {
+                Some((units, at)) if at == now.to_string() => Ok(Some(units.to_string())),
+                None => Ok(key.clone()),
+                Some(_) => Err(ExecFail::Compile(
+                    "version_skew: $page token was minted while this list's amounts had another \
+                     number of places. Restart from page one"
+                        .into(),
+                )),
+            }
+        })
+        .collect()
 }
 
 /// For each order key, the output name carrying it, or `None` when it

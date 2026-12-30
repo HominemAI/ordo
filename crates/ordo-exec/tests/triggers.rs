@@ -379,7 +379,9 @@ async fn held_up_drain(
     let (log, l) = (pool.clone(), l.clone());
     let drain = tokio::spawn(async move {
         let store = PgStore::new(log.clone(), tokio::runtime::Handle::current());
-        triggers::drain_listener_to(&log, &store, &narrow, &space(), &l, 256, 100).await
+        triggers::drain_listener_to(&log, &store, &narrow, &space(), &l, 256, 100)
+            .await
+            .map_err(triggers::DrainFault::into_error)
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     (gate, drain)

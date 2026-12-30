@@ -663,8 +663,6 @@ impl ReleaseOps {
             ));
         };
         let own = self.own_tenant(space, &principal).await?;
-        let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
-        let f = bound.view.fixture.clone();
         let leaver = Leaver {
             space,
             caller,
@@ -674,7 +672,7 @@ impl ReleaseOps {
 
         // Retried on a serialization conflict, from scratch: the decision
         // and the write are one attempt, so a retry decides again.
-        let (summaries, verdict) = self.decide_and_write(&leaver, &bound, &f).await?;
+        let (summaries, verdict) = self.decide_and_write(&leaver).await?;
 
         let (rule, program) = match verdict {
             Verdict::Released { rule, program } => (rule, program),
@@ -709,14 +707,10 @@ impl ReleaseOps {
     }
 
     /// One leave decided and written in one transaction, tried again from
-    /// scratch on a serialization conflict, up to 3 tries. The protocol's
+    /// scratch on a serialization conflict or a pin that moved, up to 3
+    /// tries, each under the version the tenant is served then. The protocol's
     /// summaries (`Null` when it stopped before writing) and the verdict.
-    async fn decide_and_write(
-        &self,
-        leaver: &Leaver<'_>,
-        bound: &crate::spaces::Bound,
-        f: &Arc<Fixture>,
-    ) -> Result<(Value, Verdict), ExecError> {
+    async fn decide_and_write(&self, leaver: &Leaver<'_>) -> Result<(Value, Verdict), ExecError> {
         let Leaver {
             space,
             caller,
@@ -726,6 +720,7 @@ impl ReleaseOps {
         let mut tries = 0;
         let decided = loop {
             tries += 1;
+            let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
             let slot: Arc<Mutex<Option<Verdict>>> = Arc::new(Mutex::new(None));
             // Whether the release's writes were refused by a foreign key or
             // a unique constraint, from the database's typed error
@@ -733,7 +728,7 @@ impl ReleaseOps {
             let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let work = {
                 let attempt = Attempt {
-                    f: f.clone(),
+                    f: bound.view.fixture.clone(),
                     slot: slot.clone(),
                     held: held.clone(),
                     space: space.to_string(),
@@ -762,6 +757,11 @@ impl ReleaseOps {
                 // Anything else did not commit, a `Released` slot included:
                 // the protocol finished and the append or the commit did not.
                 (Err(ordo_exec::ExecFail::Pool(PoolError::Serialization(_))), _) if tries < 3 => {
+                    continue;
+                }
+                (Err(e), _)
+                    if self.spaces.hears_pin_moved(space, e.pool_error()).await && tries < 3 =>
+                {
                     continue;
                 }
                 // A foreign key or a unique constraint refused the release's

@@ -48,7 +48,7 @@ use ordo_exec::prune::{self, ConsumerKind, Floor, PruneRefusal, Pruned};
 use ordo_exec::route::PoolResolver;
 use ordo_exec::triggers::{self, RunStanding};
 use ordo_exec::undo::{self, RevertFailure};
-use ordo_exec::{Pool, PoolError, SecurityLogTx};
+use ordo_exec::{Pool, SecurityLogTx};
 use serde_json::{json, Value};
 
 /// `std.deployment.pruneFloor($tenant)`.
@@ -637,8 +637,8 @@ impl CommandLogOps {
         };
         // Another node moved the tenant to a newer version. The pin is read
         // again, so the same call lands on that version.
-        if matches!(&e, RevertFailure::Store(PoolError::PinMoved { .. })) {
-            self.spaces.reload_pin(&tenant.0).await;
+        if let RevertFailure::Store(p) = &e {
+            self.spaces.hears_pin_moved(&tenant.0, Some(p)).await;
         }
         let mut e = revert_refusal(e);
         if call.who.for_member.is_none() && e.message.starts_with("access_guard") {

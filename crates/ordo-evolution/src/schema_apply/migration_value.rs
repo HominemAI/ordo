@@ -4,8 +4,11 @@ use ordo_syntax::ScalarTy;
 
 /// The migration day, in UTC: the day the row's chunk ran.
 const TODAY_SQL: &str = "(now() AT TIME ZONE 'UTC')::date";
-/// The time the row's chunk began.
-const NOW_SQL: &str = "now()";
+/// The time the row's chunk began, in whole seconds, as a create writes
+/// `now`.
+const NOW_SQL: &str = "date_trunc('second', now())";
+/// [`NOW_SQL`] as a plan stored before it was cut to seconds holds it.
+const OLD_NOW_SQL: &str = "now()";
 
 /// One word: its name, the type it fits, its SQL for a row of an entity.
 type Word = (&'static str, ScalarTy, fn(&ordo_schema::Entity) -> String);
@@ -54,7 +57,7 @@ pub(super) fn migration_value(
 /// another value each time it runs, so a row that holds one keeps it, and
 /// verify compares nothing with it.
 pub(super) fn is_migration_value(sql: &str) -> bool {
-    sql == TODAY_SQL || sql == NOW_SQL || ordo_write::is_minted_id_sql(sql)
+    [TODAY_SQL, NOW_SQL, OLD_NOW_SQL].contains(&sql) || ordo_write::is_minted_id_sql(sql)
 }
 
 /// The migration's own value for a default worked out at the write, as the
@@ -64,4 +67,20 @@ pub(super) fn word_of(default: &str) -> Option<&'static str> {
         .iter()
         .map(|(w, ..)| *w)
         .find(|w| *w == default.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A create writes `now` in whole seconds, so a fill does too, and a
+    /// plan stored before that still reads as the migration's own value.
+    #[test]
+    fn a_fill_of_now_is_whole_seconds() {
+        let now = WORDS.iter().find(|(w, ..)| *w == "now").expect("now");
+        assert!(now.1 == ScalarTy::Datetime);
+        assert!(NOW_SQL.starts_with("date_trunc('second',"), "{NOW_SQL}");
+        assert!(is_migration_value(NOW_SQL));
+        assert!(is_migration_value("now()"));
+    }
 }

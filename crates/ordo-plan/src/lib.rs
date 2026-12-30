@@ -1285,6 +1285,24 @@ pub fn order_key_outputs(query: &Query) -> Vec<Option<String>> {
         .collect()
 }
 
+/// The places of each order key that is a money amount, in order-key order;
+/// `None` for any other key. Such a key's cursor text is whole minor units,
+/// which name a place in the list only at these places.
+pub fn order_key_places(query: &Query) -> Vec<Option<u8>> {
+    let mut p = Planner::for_query(Space::Slot, query);
+    p.sealed = Planner::sealed_of(query);
+    let Ok(terms) = p.order_terms(query) else {
+        return Vec::new();
+    };
+    terms
+        .iter()
+        .map(|(_, key, _)| match key.ty() {
+            ordo_syntax::ScalarTy::Money(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The output that already projects this order key, if any. One
 /// definition, used by both `plan_paged` and `order_key_outputs`, so the
 /// executor's cursor reader and the SQL can never disagree about which

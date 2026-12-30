@@ -90,7 +90,7 @@ mod tests {
             (
                 PoolError::PinMoved {
                     space: "s".into(),
-                    held: 1,
+                    held: Some(1),
                     fence: 2,
                 },
                 ErrorCode::ServerBusy,

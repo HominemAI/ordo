@@ -423,7 +423,11 @@ A node can serve more than one version at once. The active version is the one an
   - `max-concurrent-loads`, default `1`: versions one node compiles at once.
   - A refused value names the setting, its form and the command.
 - **How long a move soaks.** `ordo versions set soak.length <length>`, default `7d`, `0` to close at the switch. A rollout's moves soak this long, and so does a move with no `--soak` of its own.
-- **The pin fence.** Each tenant's own database records the newest epoch any node wrote under (`$pin_fence`). A node whose pin is older has its write refused, reads the pin again and writes once more. The caller sees one answer.
+- **The pin fence.** Each tenant's own database records the newest epoch any node wrote under (`$pin_fence`). A node whose pin is older, or that has read none, has its write refused, reads the pin again and writes once more. The caller sees one answer. An upload is the exception: it answers "try again", because its bytes were spent, and the SDK sends it again.
+  - An import and a clone write under the pin they began with, so a move fences them too. An import that is stopped says how many rows it wrote. When the move has ended, move the space back with the command the refusal names (`ordo versions pin <tenant> <version>`, or `ordo evolve` when the move converted amounts). Then send the same bundle under the same name. Sent before that, it is refused (`space_not_empty`) and no pin moves.
+  - While a step converts amounts, a read on the version before is answered nothing (`503`, retried) and never a wrong amount. An export on that version is refused until the move ends. A list read page by page starts again after a move that converts amounts (`version_skew`).
+  - A node that is refused reads the pin again once for that fence. After that the pin stream tells it, at the latest within `ORDO_PINS_RECONCILE_SECS`.
+- **A tenant that stays closed after a stopped move.** A move that converts amounts closes the tenant until its version matches them. If the process dies or a later step is refused, run the same command again: `ordo evolve --tenant <id> --to <version>`. It ends the step that was cut off, its indexes included, and opens the tenant on the version its amounts are at, even when a later step stops again. The answer names what stopped it and the command.
 - **Which moves wait for a maintenance window.** A move off a revoked version (above) and a rollout's move. An activation and a pin move a tenant at once, whatever its window says.
 - **The version settings live in Ordo**, not the environment (owner, 2026-11-05). They are stored in the control database with who set each, when and why. Every node reads the one stored value.
   - Read them: `ordo versions settings` (or `std.deployment.versionSettings`, or the console's Deploys screen). It prints each and the recent changes.
@@ -464,9 +468,18 @@ Point a Kubernetes readiness probe at this endpoint (see
     **swap** can change after boot is whether the live program declares a
     non-inline `blob` field with no store attached, so that is what this
     asks.
-  - `workers`: the workers this process must run are running (none
-    quarantined). A process with no supervisor has nothing required, so
-    it passes.
+  - `workers`: the 4 lists the door answers from are fresh: ended sessions,
+    members, paused tenants and second-step levels. A list is stale past
+    `ORDO_SESSIONS_STALE_SECS`, `ORDO_MEMBERS_STALE_SECS`,
+    `ORDO_PAUSES_STALE_SECS` or `ORDO_SECOND_STEP_STALE_SECS` (300 s each by
+    default), and from the start when the boot could not read it. A stale
+    replica fails this check only while another replica serves: ready by
+    every other check, with all 4 lists fresh. A process whose
+    `ORDO_WORKERS` leaves one of the 4 refresh workers out never counts as
+    one. If no other serves, this one keeps serving and `/health/deep` says
+    `degraded`. `ORDO_SERVE_WHEN_STALE=on` keeps it
+    serving in every case. Any other failing worker is named here and fails
+    nothing. A process with no supervisor passes.
   - `deploy_path`: the database role this deployment connects as can
     create tables (`has_database_privilege(..., 'CREATE')`), which is
     what a first `ordo apply` needs to do.
@@ -504,7 +517,11 @@ Point a Kubernetes readiness probe at this endpoint (see
   - The deployment's key provider type (e.g., `TestProvider`).
   - Whether the database and key provider are reachable.
   - `database.busy`: `null`, or since when the database has been busy for the background workers of this server, and which ones. It appears after `ORDO_WORKER_BUSY_RAISE_SECS` (60 s by default), with one line in the service log that starts `database busy:`. A second line says when it is over. `status` is `degraded` meanwhile. `/health/ready` has no such entry, and its own database check is unchanged.
+  - `stale_lists`: each list the door answers from that is past its age, with `list`, `job`, `age_secs`, `limit_secs`, `setting` and `reason`. `age_secs` is `null` for a list that was never read since the boot. Empty is the ordinary answer. The deployment's security events have a `door-list` entry when a list goes stale and one when it recovers. Between the 2, that replica may have served somebody who was signed out or removed elsewhere.
+  - `status` is `degraded` while a list is stale or any worker is `quarantined`.
   - Each worker's own counts under `workers`. `busy` is how many of its passes a busy database turned away. Those are tried again, are not in `failures`, and never quarantine the worker. A pass that failed while the database was away or read-only is in `failures`, and does not count toward quarantine either.
+    - `quarantined` is `true` for a worker that failed `ORDO_WORKER_QUARANTINE_AFTER` times in a row (10 by default). It keeps trying, each wait twice the one before, up to `ORDO_WORKER_RETRY_MAX_SECS` (900 s by default). `reason` is the last error, `failing_since_secs` when the failures began and `next_try_secs` when it tries next, both in Unix seconds. One pass that works clears all of it. The service log has a line for each slow try and one when it works again. **You need no restart.** Mend the cause and wait for the next try. With `ORDO_WORKER_RETRY_MAX_SECS=0` the worker stops instead, `enabled` is `false`, and only a restart starts it. The 4 workers that re-read the lists the door answers from never stop.
+    - `not_done` lists the tenants a worker set aside because their own work fails: `space`, `since_secs`, `next_try_secs` and `reason`. The other tenants are served. Each is tried again up to every `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60 s by default). It is absent when there are none. A fault of the deployment's own database is not a tenant's: the worker itself fails, with the reason.
   - The current program version and op count.
   - Shape verification status: which ops were verified, which have no result shape (writes, deletes), which could not be posed to the database, and any live-schema drift.
 - If drift is present, the deployment is serving but the database schema does not match what the program asserts. This happens if a deployment was pinned (booted directly without a registry) and later the database drifted, or if a schema change was applied after the program was deployed.
@@ -519,6 +536,7 @@ Point a Kubernetes readiness probe at this endpoint (see
 - `ordo_shape_verification_failures_total`: times the load gate refused a registry.
 - `ordo_invalidations_total{source}`: staleness signals published.
 - `ordo_worker_runs_total{worker, outcome}`: passes of the background workers. `outcome` is `ok`, `error`, `panic`, or `busy` for a pass a busy database turned away.
+- `ordo_worker_tenants_set_aside{worker}`: how many tenants a worker set aside because their own work fails.
 - `ordo_worker_database_busy_raised_total`: how many times a busy database was raised.
 - `ordo_metrics_series_dropped_total`: series refused by cardinality cap (if principals or ops exceed the limit).
 - Histograms: `ordo_chain_append_lock_wait_seconds` (time blocked on the per-space advisory lock), `ordo_chain_append_seconds` (time inside the append critical section), and `ordo_op_duration_seconds{op,outcome}` (per-op service latency), all on a shared bucket ladder.
@@ -611,8 +629,9 @@ over-quota space is answered `access_denied`, identically to a non-member
 of any other space.
 
 **The check is synchronous and reads a snapshot, never the database on
-the request path.** `usage.flush` refreshes the snapshot on every tick,
-after writing this replica's own `$usage_replica` rows. It builds the snapshot from `$quotas`
+the request path.** `quotas.refresh` reloads the snapshot as soon as
+`usage.flush` has written this replica's own `$usage_replica` rows, and at
+least every `ORDO_USAGE_FLUSH_SECS`. It builds the snapshot from `$quotas`
 plus `SUM`s over `$usage_replica` for each configured `(space, quantity)`'s
 own period, plus the live, not-yet-flushed counters `Metrics` is already
 holding. A limit a replica's own traffic just crossed takes effect on its

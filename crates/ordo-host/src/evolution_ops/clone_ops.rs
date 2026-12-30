@@ -477,6 +477,11 @@ async fn land(
         .pin(id, version, actor, at)
         .await
         .map_err(|e| CloneRefusal::Data(format!("pinning the clone to {version}: {e}")))?;
+    // Its rows go in under that pin, fenced as a request's are.
+    let space_pool = crate::versions::Versions::on(pool)
+        .handle_of(&space_pool, &sid, &artifact.version)
+        .await
+        .map_err(|e| CloneRefusal::Data(format!("the clone's pin: {e}")))?;
 
     let compiled = crate::Fixture::from_source(&artifact.source, "")
         .map_err(|e| CloneRefusal::Data(format!("{version} does not compile here: {e}")))?;

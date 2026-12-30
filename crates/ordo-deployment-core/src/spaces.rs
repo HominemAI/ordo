@@ -430,6 +430,9 @@ pub struct Spaces {
     /// `(space, version, pin epoch)` whose kept blind indexes were asked
     /// about on this node ([`Spaces::kept_indexes`]).
     kept: Mutex<HashSet<(String, String, i64)>>,
+    /// The fence each space was last refused under when its pin was read
+    /// again ([`Spaces::hears_pin_moved`]).
+    fence_asked: Mutex<HashMap<String, i64>>,
     /// `(serving, recorded)` pairs and whether the database is ahead by a
     /// reindex only ([`Spaces::ahead_by_reindex`]).
     ahead: Mutex<HashMap<(String, String), bool>>,
@@ -468,6 +471,7 @@ impl Spaces {
             pause_answers: Mutex::new(crate::pause_state::PauseAnswers::default()),
             fits: Mutex::new(HashSet::new()),
             kept: Mutex::new(HashSet::new()),
+            fence_asked: Mutex::new(HashMap::new()),
             ahead: Mutex::new(HashMap::new()),
             waker: std::sync::OnceLock::new(),
         })
@@ -1366,6 +1370,11 @@ impl Spaces {
     /// holds changed. What this node learned of the tenant's database is
     /// forgotten first ([`Spaces::forget_shape`]).
     pub async fn reload_pin(&self, space: &str) -> bool {
+        self.pin_read_again(space).await.unwrap_or(false)
+    }
+
+    /// [`Spaces::reload_pin`]; `None` when the pin could not be read.
+    async fn pin_read_again(&self, space: &str) -> Option<bool> {
         self.forget_shape(space);
         // The tenant's move with dual writes rides its pin (increment 11a):
         // read first, so a write under the new pin carries its overlay.
@@ -1385,19 +1394,49 @@ impl Spaces {
             Err(e) => eprintln!("space {space}: the grants moves killed were not read ({e})"),
         }
         match ordo_evolution::versions::Versions::on(self.witness.pool())
-            .pin_of(space)
+            .served_pin(space)
             .await
         {
-            Ok(Some(ordo_evolution::versions::Pin {
-                version: Some(v),
-                epoch,
-            })) => self.deployment.note_pin(space, &v, epoch, 0),
-            Ok(_) => false,
+            Ok(Some((v, epoch))) => Some(self.deployment.note_pin(space, &v, epoch, 0)),
+            Ok(None) => Some(false),
             Err(e) => {
                 eprintln!("space {space}: its pin could not be read again ({e})");
-                false
+                None
             }
         }
+    }
+
+    /// **Whether the space's pin moved past the one `e` was refused under**,
+    /// so the act is worth making again: the next [`Spaces::resolve`] is of
+    /// the version it names now. Every act that resolves a space and then
+    /// reads or writes it asks this of a failure, so none waits for the pin
+    /// stream.
+    ///
+    /// The pin is read again ([`Spaces::reload_pin`]) once per fence. While
+    /// a step converts amounts the fence is raised and the pin has not
+    /// moved: every refusal then has the same answer, and the pin stream
+    /// (`ORDO_PINS_RECONCILE_SECS` at the latest) tells when it does.
+    pub async fn hears_pin_moved(&self, space: &str, e: Option<&ordo_exec::PoolError>) -> bool {
+        let Some(ordo_exec::PoolError::PinMoved { held, fence, .. }) = e else {
+            return false;
+        };
+        let moved = || self.deployment.pin_of(space).map(|(_, epoch)| epoch) > *held;
+        if moved() {
+            return true;
+        }
+        let asked = self
+            .fence_asked
+            .lock()
+            .expect("fence cache")
+            .insert(space.to_string(), *fence);
+        if asked == Some(*fence) {
+            return false;
+        }
+        if self.pin_read_again(space).await.is_none() {
+            // Not answered: the next refusal asks again.
+            self.fence_asked.lock().expect("fence cache").remove(space);
+        }
+        moved()
     }
 
     /// This space's write log, minted on first use.

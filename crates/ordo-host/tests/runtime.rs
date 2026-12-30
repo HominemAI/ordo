@@ -9,12 +9,17 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+mod test_ports;
+use test_ports::{free_port, BOUND};
+
 use ordo_crypto::{KeyProvider as _, SpaceId};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::CommandLogTx;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::os::fd::OwnedFd;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,41 +52,6 @@ fn cfg(db: &str) -> PoolConfig {
         size: 2,
         ..PoolConfig::from_env()
     }
-}
-
-/// A free port for one spawned server, never handed out twice by this
-/// process.
-///
-/// The probe listener closes before the child binds, so the kernel may
-/// give the same number to a later `bind(:0)`. macOS counts up and does
-/// not; Linux starts each search at a random port, so on CI two of this
-/// file's ~45 servers, booting in parallel, could be handed the same port.
-/// One server then failed to bind, while `wait_for_live` saw the other's
-/// socket open and the test's requests reached a deployment that was not
-/// its own. CI for 782a8b86: an upload answered with an empty 404, which is
-/// axum's answer for a route that is not mounted, from a server booted
-/// without a blob store. The window is not microseconds either:
-/// `a_program_with_a_stored_blob_field_needs_a_store` holds its port across
-/// two refused boots before it binds.
-///
-/// Every test binds its children through this, so remembering every port
-/// handed out closes the race inside this file's process, and cargo runs
-/// test binaries one at a time.
-fn free_port() -> u16 {
-    static HANDED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    for _ in 0..1000 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-        let port = l.local_addr().expect("addr").port();
-        if HANDED
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(port)
-        {
-            return port;
-        }
-    }
-    panic!("no port this process has not handed out already in 1000 tries");
 }
 
 /// A deployment an operator has already `apply`d and `keys init`ed: the
@@ -313,11 +283,12 @@ fn json_body(raw: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// Wait for the door to answer, or give up loudly. Thirty seconds: a
-/// sealed master file runs its key derivation before binding, and under a
-/// loaded machine (a full workspace run beside other builds) that alone
-/// passed ten.
+/// Wait for this child to serve on `port`, or give up loudly. Thirty
+/// seconds: a sealed master file runs its key derivation before binding,
+/// and under a loaded machine (a full workspace run beside other builds)
+/// that alone passed ten.
 fn wait_for_live(port: u16, child: &mut Child) {
+    let bound = watch_for_bound(child);
     for _ in 0..600 {
         if let Ok(Some(status)) = child.try_wait() {
             let mut err = String::new();
@@ -330,7 +301,7 @@ fn wait_for_live(port: u16, child: &mut Child) {
             }
             panic!("the binary exited before serving: {status}\n{out}\n{err}");
         }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if bound.load(Ordering::SeqCst) && TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -341,6 +312,29 @@ fn wait_for_live(port: u16, child: &mut Child) {
         let _ = e.read_to_string(&mut err);
     }
     panic!("the binary never bound {port} in 30 s\n{err}");
+}
+
+/// Set once the child prints [`BOUND`]. Its stdout is passed on, whole,
+/// through a second pipe that takes its place, so a test still reads it.
+fn watch_for_bound(child: &mut Child) -> Arc<AtomicBool> {
+    let bound = Arc::new(AtomicBool::new(false));
+    let from = child.stdout.take().expect("a piped stdout");
+    let (reader, mut writer) = std::io::pipe().expect("a pipe");
+    child.stdout = Some(ChildStdout::from(OwnedFd::from(reader)));
+    let seen = bound.clone();
+    std::thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        let mut line = Vec::new();
+        while matches!(from.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            if line.starts_with(BOUND.as_bytes()) {
+                seen.store(true, Ordering::SeqCst);
+            }
+            // A test that dropped its end still has the child drained.
+            let _ = writer.write_all(&line);
+            line.clear();
+        }
+    });
+    bound
 }
 
 fn kill(child: &mut Child, signal: &str) {
@@ -2745,6 +2739,183 @@ async fn a_second_replica_stops_serving_an_ended_session_without_a_restart() {
         "ten seconds after another replica ended the session, this one still served it"
     );
     let _ = out;
+}
+
+/// A limit a list would pass between 2 good reads refuses the boot, and says
+/// which setting and what to set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_limit_under_2_reads_refuses_the_boot_by_name() {
+    const DB: &str = "ordo_rt_host_stale_limit";
+    let _pool = deployment_ready(DB).await;
+    let mut c = host(DB, free_port());
+    c.env("ORDO_MEMBERS_STALE_SECS", "59");
+    let out = c.output().expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("ORDO_MEMBERS_STALE_SECS is 59") && stderr.contains("set 60 or more"),
+        "{stderr}"
+    );
+}
+
+/// 3 processes of one deployment: 2 with a door, and one that runs a single
+/// job and takes no traffic. One door's deny list goes stale. It leaves
+/// traffic while the other door serves, and comes back the moment that one
+/// begins to stop, though the third process is still up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process() {
+    const DB: &str = "ordo_rt_host_two_doors";
+    // The view below stays behind in the database.
+    let _ = (Pg {
+        db: DB.into(),
+        ..Pg::default()
+    })
+    .exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    custody_only(DB).await;
+    let start = |name: &str, stale_secs: &str, timeout_ms: &str, workers: Option<&str>| {
+        let port = free_port();
+        let mut c = host(DB, port);
+        c.env("ORDO_REPLICA_ID", name)
+            .env("ORDO_AUTH_METHODS", "password")
+            .env("ORDO_PG_POOL_SIZE", "4")
+            .env("ORDO_NODE_BEAT_SECS", "1")
+            .env("ORDO_WORKER_SESSIONS_REFRESH_TICK_MS", "200")
+            .env("ORDO_SESSIONS_STALE_SECS", stale_secs)
+            .env("ORDO_PG_STATEMENT_TIMEOUT_MS", timeout_ms);
+        if let Some(workers) = workers {
+            c.env("ORDO_WORKERS", workers);
+        }
+        let mut child = c.spawn().expect("spawn");
+        wait_for_live(port, &mut child);
+        (port, child)
+    };
+    let (stale, mut stale_child) = start("stale", "2", "1000", None);
+    let (good, mut good_child) = start("good", "20", "30000", None);
+    let (_, mut jobs_child) = start("jobs", "20", "30000", Some("usage.rollup"));
+    let ready = |port| request(port, "GET", "/health/ready", &[], "").0;
+    assert_eq!((ready(stale), ready(good)), (200, 200));
+
+    // The deny list takes 1.5 s to read, longer than 1 replica waits.
+    let pool = Pool::connect(cfg(DB)).await.expect("pool");
+    pool.rows(
+        "ALTER TABLE \"$sessionrevocation\" RENAME TO \"sessions_real\"; \
+         CREATE VIEW \"$sessionrevocation\" AS \
+           WITH slow AS MATERIALIZED (SELECT pg_sleep(1.5)) \
+           SELECT r.* FROM slow LEFT JOIN \"sessions_real\" r ON true",
+    )
+    .await
+    .expect("the slow list");
+    let becomes = |port, status: u16| {
+        let until = Instant::now() + Duration::from_secs(40);
+        while ready(port) != status {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    };
+    let left = becomes(stale, 503);
+    let other = ready(good);
+    kill(&mut good_child, "TERM");
+    let _ = good_child.wait();
+    let back = becomes(stale, 200);
+    // Still so when the row of the one that stopped is long gone.
+    std::thread::sleep(Duration::from_secs(6));
+    let stays = ready(stale);
+    let up = jobs_child.try_wait().expect("asked").is_none();
+    for child in [&mut stale_child, &mut jobs_child] {
+        kill(child, "TERM");
+        let _ = child.wait();
+    }
+    assert!(left, "the stale replica never left traffic");
+    assert_eq!(other, 200, "the fresh replica serves");
+    assert!(back, "nobody serves");
+    assert_eq!(stays, 200, "it left traffic to a process with no door");
+    assert!(up, "the job process stopped by itself");
+}
+
+/// **What tidies does not stop what protects.** The sweep of idle renewals
+/// fails, no expired row can be deleted, and the quotas cannot be read. The
+/// deny list still picks up a session another replica ended, and usage is
+/// still written. Each fault is on the job it belongs to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_sweep_does_not_stop_the_lists_the_door_answers_from() {
+    const DB: &str = "ordo_rt_host_split_jobs";
+    custody_only(DB).await;
+    let port = free_port();
+    let mut c = host(DB, port);
+    c.env("ORDO_AUTH_METHODS", "password")
+        .env("ORDO_USAGE_LEDGER", "on");
+    for job in ["SESSIONS_REFRESH", "SESSIONS_SWEEP", "USAGE_FLUSH"] {
+        c.env(format!("ORDO_WORKER_{job}_TICK_MS"), "200");
+    }
+    let mut child = c.spawn().expect("spawn");
+    wait_for_live(port, &mut child);
+
+    let pool = Pool::connect(cfg(DB)).await.expect("pool");
+    pool.rows(
+        "DROP TABLE IF EXISTS \"renewal_gone\", \"quotas_gone\"; \
+         ALTER TABLE \"$renewal\" RENAME TO \"renewal_gone\"; \
+         ALTER TABLE \"$quotas\" RENAME TO \"quotas_gone\"; \
+         INSERT INTO \"$sessionrevocation\" (\"session_id\", \"revoked_at\", \"until\") \
+           VALUES ('ses_long_past', 1, 2) ON CONFLICT DO NOTHING; \
+         CREATE OR REPLACE FUNCTION no_delete() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'no delete'; END $$; \
+         CREATE OR REPLACE TRIGGER no_delete BEFORE DELETE ON \"$sessionrevocation\" \
+           FOR EACH ROW EXECUTE FUNCTION no_delete()",
+    )
+    .await
+    .expect("the faults");
+
+    let id = ordo_identity::SessionId::mint();
+    let bearer = session_token_for("usr_ana", &id);
+    let auth = format!("Bearer {bearer}");
+    let refresh = || {
+        let headers = [("authorization", auth.as_str())];
+        request(port, "POST", "/auth/refresh", &headers, "").0
+    };
+    let owner = format!("Bearer {}", ISSUER.person_fresh());
+    let deep = || {
+        let headers = [("authorization", owner.as_str())];
+        json_body(&request(port, "GET", "/health/deep", &headers, "").1)
+    };
+    assert_eq!(refresh(), 200, "a live session refreshes");
+    // The other replica's words, as its store writes them.
+    pool.rows(&format!(
+        "INSERT INTO \"$sessionrevocation\" (\"session_id\", \"revoked_at\", \"until\") \
+         VALUES ('{}', 1, 99999999999)",
+        id.0
+    ))
+    .await
+    .expect("ended elsewhere");
+
+    let failures = |job: &str| deep()["workers"][job]["failures"].as_u64();
+    let mut ended = false;
+    for _ in 0..75 {
+        ended = ended || refresh() == 401;
+        if ended && failures("sessions.sweep") >= Some(2) && failures("quotas.refresh") >= Some(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let shown = deep();
+    kill(&mut child, "TERM");
+    let _ = child.wait_with_output();
+    let workers = &shown["workers"];
+    assert!(ended, "the ended session is still served: {workers}");
+    for (job, fails) in [
+        ("sessions.refresh", false),
+        ("usage.flush", false),
+        ("live-updates.refresh", false),
+        ("access.refresh", false),
+        ("sessions.sweep", true),
+        ("quotas.refresh", true),
+    ] {
+        let n = workers[job]["failures"].as_u64();
+        let n = n.unwrap_or_else(|| panic!("{job} is not on health: {workers}"));
+        assert_eq!(n > 0, fails, "{job}: {}", workers[job]);
+    }
 }
 
 // ── the presence setting ─────────────────────────────────────────────────

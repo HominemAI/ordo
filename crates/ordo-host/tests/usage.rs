@@ -205,6 +205,11 @@ async fn usage_flush_supervisor(
     replica: &str,
     period: Duration,
 ) -> Supervisor {
+    let worker = UsageFlush::new(metrics.clone(), replica.to_string(), period);
+    usage_flush_over(db, metrics, Arc::new(worker)).await
+}
+
+async fn usage_flush_over(db: &str, metrics: Arc<Metrics>, worker: Arc<UsageFlush>) -> Supervisor {
     let pool = raw_pool(db).await;
     let space = ordo_crypto::SpaceId("spc_usage_worker_space".into());
     let keys: Arc<dyn ordo_crypto::KeyProvider> =
@@ -212,12 +217,6 @@ async fn usage_flush_supervisor(
     let deployment =
         ordo_host::deploy::Deployment::empty(space.clone(), pool.clone(), keys.clone())
             .expect("an empty deployment");
-    let worker = Arc::new(UsageFlush {
-        metrics: metrics.clone(),
-        replica: replica.to_string(),
-        period,
-        quotas: None,
-    });
     Supervisor::start(
         pool.clone(),
         keys,
@@ -394,6 +393,166 @@ async fn a_flush_writes_one_open_row_per_space_and_closes_the_previous_period() 
     assert_eq!(open.rows_returned, 5);
 
     sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// `$usage_replica` over an empty table, which refuses each row of
+/// `refused`: at once, or `at_commit`.
+async fn refusing_usage(db: &str, refused: &str, at_commit: bool) -> Pool {
+    let pool = raw_pool(db).await;
+    let (kind, when) = match at_commit {
+        true => (
+            "CONSTRAINT TRIGGER refuse AFTER",
+            "DEFERRABLE INITIALLY DEFERRED",
+        ),
+        false => ("TRIGGER refuse BEFORE", ""),
+    };
+    pool.rows(&format!(
+        "TRUNCATE \"$usage_replica\", \"$usage_gaps\"; \
+         DROP TRIGGER IF EXISTS refuse ON \"$usage_replica\"; \
+         CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.\"space\" = '{refused}' THEN RAISE EXCEPTION 'refused'; END IF; \
+           RETURN NEW; END $$; \
+         CREATE {kind} INSERT OR UPDATE ON \"$usage_replica\" {when} \
+           FOR EACH ROW EXECUTE FUNCTION refuse()"
+    ))
+    .await
+    .expect("the trigger");
+    pool
+}
+
+/// The requests written for each space, over every period.
+async fn requests_written(pool: &Pool, spaces: [&str; 3]) -> [u64; 3] {
+    let mut all = [0; 3];
+    for (n, space) in all.iter_mut().zip(spaces) {
+        let (_, rows) = usage::between(pool, space, 0, u64::MAX).await.unwrap();
+        *n = rows.iter().flat_map(|r| r.requests.values()).sum();
+    }
+    all
+}
+
+/// The second of 3 rows cannot be written. Its counts and the third's were
+/// lost: the ledger was already empty when the write failed. Now each total
+/// is exact once the write works, however many passes failed before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_that_could_not_be_written_are_written_later_and_once() {
+    const SPACES: [&str; 3] = ["spc_a", "spc_b", "spc_c"];
+    for (db, at_commit) in [
+        ("ordo_usage_put_back", false),
+        ("ordo_usage_put_back_commit", true),
+    ] {
+        let pool = refusing_usage(db, "spc_b", at_commit).await;
+        let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+        for (n, space) in SPACES.iter().enumerate() {
+            for _ in 0..=n {
+                metrics.usage_request(space, ordo_api::CostClass::Sql, Some(1));
+            }
+        }
+        let tick = Duration::from_secs(1);
+        let sup = usage_flush_supervisor(db, metrics.clone(), "r-put-back", tick).await;
+        // A commit that fails is the whole flush's failure. A refused row is
+        // its own space's.
+        let failed = poll(WAIT, || async {
+            let shown = &sup.health()["usage.flush"];
+            let failed = match at_commit {
+                true => shown["failures"].as_u64() >= Some(2),
+                false => shown["not_done"][0]["space"] == "spc_b",
+            };
+            failed.then_some(())
+        })
+        .await;
+        assert!(failed.is_some(), "{}", sup.health());
+        // A quota still sees what is not written.
+        let unseen = metrics.usage_peek("spc_b").requests.get("sql").copied();
+        assert_eq!(unseen, Some(2), "at_commit: {at_commit}");
+
+        pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
+            .await
+            .unwrap();
+        poll(WAIT, || async {
+            let done = requests_written(&pool, SPACES).await == [1, 2, 3];
+            done.then_some(())
+        })
+        .await;
+        sup.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(
+            requests_written(&pool, SPACES).await,
+            [1, 2, 3],
+            "at_commit: {at_commit}"
+        );
+    }
+}
+
+/// One space's row is refused. The others' periods close and the quotas are
+/// told, and health names the one: the whole pass failed for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
+    let db = "ordo_usage_one_refused";
+    let pool = refusing_usage(db, "spc_b", false).await;
+    let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+    let worker = Arc::new(UsageFlush::new(
+        metrics.clone(),
+        "r-one".into(),
+        Duration::from_secs(1),
+    ));
+    let written = worker.written();
+    let sup = usage_flush_over(db, metrics.clone(), worker).await;
+    for space in ["spc_a", "spc_b"] {
+        metrics.usage_request(space, ordo_api::CostClass::Sql, Some(1));
+    }
+    let shown = || sup.health()["usage.flush"].clone();
+    let named = poll(WAIT, || async {
+        (shown()["not_done"][0]["space"] == "spc_b").then_some(())
+    })
+    .await;
+    assert!(named.is_some(), "{}", shown());
+    // One is kept from any pass before this, and the next is this one's.
+    for _ in 0..2 {
+        let told = tokio::time::timeout(WAIT, written.notified()).await;
+        assert!(told.is_ok(), "the quotas are not told");
+    }
+    let closed = poll(WAIT, || async {
+        let sql = "SELECT 1 FROM \"$usage_replica\" WHERE \"space\" = 'spc_a' \
+                   AND \"state\" <> 'open'";
+        (pool.rows(sql).await.unwrap().len() == 1).then_some(())
+    })
+    .await;
+    assert!(closed.is_some(), "no period closes");
+    assert_eq!(shown()["failures"], 0, "{}", shown());
+
+    pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
+        .await
+        .unwrap();
+    let done = poll(WAIT, || async {
+        let all = requests_written(&pool, ["spc_a", "spc_b", "spc_c"]).await;
+        (all == [1, 1, 0] && shown()["not_done"].as_array().is_none_or(Vec::is_empty)).then_some(())
+    })
+    .await;
+    assert!(done.is_some(), "{}", shown());
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// A replica that stops with counts it cannot write says which spaces they
+/// are missing from.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_still_unwritten_at_shutdown_are_a_gap() {
+    let db = "ordo_usage_shutdown_gap";
+    let pool = refusing_usage(db, "spc_b", false).await;
+    let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+    let tick = Duration::from_secs(3600);
+    let sup = usage_flush_supervisor(db, metrics.clone(), "r-gap", tick).await;
+    metrics.usage_request("spc_a", ordo_api::CostClass::Sql, Some(1));
+    metrics.usage_request("spc_b", ordo_api::CostClass::Sql, Some(4));
+    sup.shutdown(Duration::from_secs(5)).await;
+    let written = requests_written(&pool, ["spc_a", "spc_b", "spc_c"]).await;
+    assert_eq!(written, [1, 0, 0]);
+    let gaps = usage::gaps_between(&pool, "spc_b", 0, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].target, "replica r-gap");
+    assert!(gaps[0].reason.contains("4 rows"), "{gaps:?}");
+    let none = usage::gaps_between(&pool, "spc_a", 0, u64::MAX).await;
+    assert!(none.unwrap().is_empty());
 }
 
 /// Two replicas flushing the same space in the same period are two rows,
@@ -652,16 +811,12 @@ async fn a_periods_rows_reconstruct_what_the_test_issued() {
         .expect("an empty deployment");
     let spaces = ordo_host::spaces::Spaces::new(deployment.clone());
 
-    let flush = Arc::new(UsageFlush {
-        metrics: metrics.clone(),
-        replica: "r-rollup-reconstruct".into(),
-        period: Duration::from_secs(1),
-        quotas: None,
-    });
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let flush = Arc::new(UsageFlush::new(
+        metrics.clone(),
+        "r-rollup-reconstruct".into(),
+        Duration::from_secs(1),
+    ));
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let sup = usage_supervisor(
         DB,
         pool.clone(),
@@ -730,10 +885,7 @@ async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
     let deployment = ordo_host::deploy::Deployment::empty(space_id, pool.clone(), keys)
         .expect("an empty deployment");
     let spaces = ordo_host::spaces::Spaces::new(deployment.clone());
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(DB, pool.clone(), deployment, metrics, vec![rollup]).await;
 
@@ -904,10 +1056,7 @@ async fn bytes_stored_names_its_method_and_the_estimated_column_alone_is_estimat
         .unwrap();
 
     let spaces = ordo_host::spaces::Spaces::new(deployment.clone());
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(DB, pool.clone(), deployment, metrics, vec![rollup]).await;
 
@@ -1034,10 +1183,7 @@ async fn the_rollup_walks_every_attached_target() {
         resolver,
         ordo_exec::witness::Witness::new(control.clone()),
     );
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(
         CONTROL_DB,
@@ -1165,10 +1311,7 @@ async fn an_unreachable_target_leaves_a_gap_not_a_zero() {
         resolver,
         ordo_exec::witness::Witness::new(control.clone()),
     );
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(
         CONTROL_DB,
@@ -1218,6 +1361,94 @@ async fn an_unreachable_target_leaves_a_gap_not_a_zero() {
         "a gap is not a zero-filled row: {unreachable_rows:?}"
     );
 
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// A tenant whose own database answers and cannot be measured has a gap for
+/// the period, and the tenants after it are rolled up. Its fault ended the
+/// pass, and the next one was a whole period later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_that_cannot_be_measured_leaves_a_gap_and_the_others_a_row() {
+    const CONTROL_DB: &str = "ordo_usage_one_fails_control";
+    const BROKEN: &str = "spc_usage_one_a_broken";
+    const FINE: &str = "spc_usage_one_b_fine";
+    let control = raw_pool_with_empty_schema(CONTROL_DB).await;
+    spacedb::ensure_table(&control).await.expect("table");
+    let env = PoolConfig::from_env();
+    for (i, space) in [BROKEN, FINE].into_iter().enumerate() {
+        let own = raw_pool_with_empty_schema(space).await;
+        let tx = own.begin().await.unwrap();
+        tx.append_group(&rollup_group(space, i, 2)).await.unwrap();
+        tx.commit().await.unwrap();
+        if space == BROKEN {
+            own.rows("ALTER TABLE \"members\" RENAME TO \"gone\"")
+                .await
+                .unwrap();
+        }
+        spacedb::attach(
+            &control,
+            &ordo_crypto::SpaceId(space.into()),
+            &DbAttachment {
+                host: env.host.clone(),
+                port: env.port,
+                user: env.user.clone(),
+                db: space.into(),
+                credential: "local".into(),
+                custody: DbCustody::PlatformManaged,
+                attached_at: 1,
+                attached_by: "mem_owner".into(),
+            },
+        )
+        .await
+        .expect("attached");
+    }
+    let resolver: Arc<dyn PoolResolver> = Arc::new(AttachedPools::new(
+        control.clone(),
+        control.clone(),
+        PoolConfig {
+            size: 2,
+            ..PoolConfig::from_env()
+        },
+        Arc::new(Installed::new().as_configured("local")),
+    ));
+    let id = ordo_crypto::SpaceId("spc_usage_one_deploy".into());
+    let keys: Arc<dyn ordo_crypto::KeyProvider> =
+        Arc::new(ordo_crypto::TestProvider::with_space(&id.0));
+    let deployment = ordo_host::deploy::Deployment::empty(id, control.clone(), keys)
+        .expect("an empty deployment");
+    let spaces = ordo_host::spaces::Spaces::routed(
+        deployment.clone(),
+        resolver,
+        ordo_exec::witness::Witness::new(control.clone()),
+    );
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(3600)));
+    let metrics = Arc::new(Metrics::new());
+    let sup = usage_supervisor(
+        CONTROL_DB,
+        control.clone(),
+        deployment,
+        metrics,
+        vec![rollup],
+    )
+    .await;
+
+    let gap = poll(WAIT, || async {
+        let g = usage::gaps_between(&control, BROKEN, 0, u64::MAX).await;
+        g.unwrap().into_iter().next()
+    })
+    .await;
+    let gap = gap.unwrap_or_else(|| panic!("no gap: {}", sup.health()));
+    assert!(gap.reason.contains("members"), "{gap:?}");
+    let row = poll(WAIT, || async {
+        let (rows, _) = usage::between(&control, FINE, 0, u64::MAX).await.unwrap();
+        rows.into_iter().next()
+    })
+    .await
+    .expect("the other tenant is rolled up");
+    assert_eq!(row.writes, 1, "{row:?}");
+    let shown = sup.health()["usage.rollup"].clone();
+    assert_eq!(shown["failures"], 0, "{shown}");
+    assert_eq!(shown["not_done"][0]["space"], BROKEN, "{shown}");
     sup.shutdown(Duration::from_secs(5)).await;
 }
 

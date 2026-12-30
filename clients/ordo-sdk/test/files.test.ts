@@ -172,6 +172,43 @@ describe('uploadFile', () => {
     expect((err as OrdoRefusal).class).toBe('access_guard');
   });
 
+  it('sends an XMLHttpRequest upload again on server_busy, as an upload with no progress', async () => {
+    const { client } = door(() => new Response(null, { status: 204 }));
+    const sent: Blob[] = [];
+    const make = (): XhrLike => {
+      const xhr: XhrLike = {
+        open() {},
+        setRequestHeader() {},
+        send(body) {
+          sent.push(body);
+          queueMicrotask(() => {
+            const busy = sent.length === 1;
+            (xhr as { status: number }).status = busy ? 503 : 204;
+            (xhr as { responseText: string }).responseText = busy
+              ? JSON.stringify({ error: { code: 'server_busy', message: 'again' } })
+              : '';
+            xhr.upload.onprogress?.({ loaded: 5, total: 5, lengthComputable: true });
+            xhr.onload?.();
+          });
+        },
+        abort() {},
+        getAllResponseHeaders: () => 'content-type: application/json\r\nretry-after: 0\r\n',
+        upload: { onprogress: null },
+        onload: null,
+        onerror: null,
+        onabort: null,
+        status: 0,
+        responseText: '',
+      };
+      return xhr;
+    };
+    const file = new Blob(['hello']);
+    const marks: FileProgress[] = [];
+    await uploadFile(client, { entity: 'e', field: 'f', id: 'i' }, file, { onProgress: (p) => marks.push(p), xhr: make });
+    expect(sent).toEqual([file, file]);
+    expect(marks.at(-1)!.fraction).toBe(1);
+  });
+
   it('aborts an XMLHttpRequest upload with the caller signal', async () => {
     const { client } = door(() => new Response(null, { status: 204 }));
     const xhr: XhrLike = {

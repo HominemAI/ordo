@@ -109,6 +109,8 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   to a pass (`entity x { read: int }` is legal).
   After a dot, a reserved word is a path segment (`groupMembers.group`): nothing
   but a segment can follow a dot, so the position decides there too.
+  `principal` also heads a path with no dot (`members[id, principal]`): it
+  names `members.principal`, and it still cannot be declared as a field.
 - **String literals**: double quotes; escapes exactly `\" \\ \n \t`, a closed
   set. No other escapes, no single quotes, no interpolation (concatenation
   is `+`).
@@ -133,7 +135,8 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   steps is a `let` first.
 - **`since` anchor precision**: `since` on a `date` field compares against the
   execution-time UTC **date**; on a `datetime` field against the
-  execution-time UTC **instant**.
+  execution-time UTC **instant**. Not built yet for `datetime`: the anchor is
+  the date, and a unit under a day (`since 2h`) is refused.
 - **`since <months>` clamping [settled]**: `since 1mo` means "at or after
   (execution anchor − 1mo)", and the subtraction uses the **same clamping rule
   as all month arithmetic** (see Duration semantics): the day-of-month is
@@ -414,6 +417,7 @@ same.
 | Expression | Gives |
 |---|---|
 | `date ± duration`, `duration + date` | `date` |
+| `date ± int`, `int + date` | `date`, the `int` counting days |
 | `datetime ± duration`, `duration + datetime` | `datetime` |
 | `date - date` | `duration(d)` |
 | `datetime - datetime` | `duration(ms)` |
@@ -795,8 +799,10 @@ the command, so history never depends on knowing what a default used to be.
 - **A revert, a restore and an import** write the recorded values back. They
   work nothing out.
 - A field that reads another (`until: due`) reads the value the row gets.
-- A derived `std` create or put takes the default for a parameter left out. A
-  put that finds the row writes it too, as it does any default.
+- A derived `std` create or put that leaves a parameter out leaves the field
+  out. A put that finds the row keeps what the row holds. The default applies
+  only to the row it creates. A unique key left out takes its default, and
+  that value addresses the row.
 - **Rows already there** when such a field is added get no default, and the
   step that adds it does not run until the stored plan says what they hold:
   see **A new required field over rows** under `prev`.

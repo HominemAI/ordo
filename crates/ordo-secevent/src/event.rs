@@ -809,6 +809,15 @@ pub enum EventKind {
         host: String,
         reason: String,
     },
+    /// A list a replica's door answers from (ended sessions, members, paused
+    /// tenants, second-step levels) passed the age it may have (`stale`), or
+    /// was read again (`recovered`). Until then that replica may have served
+    /// somebody it should have refused. `detail` is one line of `key=value`
+    /// pairs naming the list, the replica and the ages (owner, 2026-12-30).
+    DoorList {
+        act: String,
+        detail: String,
+    },
 }
 
 impl EventKind {
@@ -852,6 +861,7 @@ impl EventKind {
             EventKind::Deploy { .. } => "deploy",
             EventKind::Secret { .. } => "secret",
             EventKind::EgressBlocked { .. } => "egress-blocked",
+            EventKind::DoorList { .. } => "door-list",
         }
     }
 

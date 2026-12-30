@@ -274,7 +274,7 @@ impl PgQuotas {
     }
 
     /// Reload the configured limits and their durable usage sums. Called by
-    /// [`crate::workers::UsageFlush`] on every tick, **after** it writes this
+    /// [`crate::workers::QuotasRefresh`] as soon as `usage.flush` wrote this
     /// replica's rows — so a limit this replica's own traffic just crossed
     /// is visible on the very next request, not one flush interval later.
     pub async fn refresh(&self, pool: &Pool, now_secs: u64) -> Result<(), PoolError> {

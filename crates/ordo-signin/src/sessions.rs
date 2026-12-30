@@ -145,29 +145,31 @@ impl PgSessionRevocations {
         Ok(store)
     }
 
-    /// Re-read the outstanding revocations, and drop the expired rows while
-    /// there.
+    /// Drop the expired rows, which is what keeps [`Self::refresh`] cheap. A
+    /// job of its own: a delete that fails must not keep this replica from
+    /// learning who was signed out.
+    pub async fn sweep(&self) -> Result<(), RevocationStoreError> {
+        let now = (self.now)();
+        for table in ["$sessionrevocation", "$principalepoch"] {
+            self.pool
+                .rows(&format!(r#"DELETE FROM "{table}" WHERE "until" <= {now}"#))
+                .await
+                .map_err(store_error)?;
+        }
+        Ok(())
+    }
+
+    /// Re-read the outstanding revocations. It writes nothing.
     ///
     /// Runs on a cadence from the runtime's worker set rather than on the
-    /// request path. It is the answer to the staleness the module doc names
-    /// and it is the sweep at the same time, because the two read the same
-    /// table and the sweep is what keeps the read cheap.
-    ///
-    /// **Delete first, then load.** The other order would load a row this
-    /// call is about to delete and hold it in memory until the next
-    /// refresh, which is harmless but is a deny list that is a cadence
-    /// behind its own table for no reason.
+    /// request path. It is the answer to the staleness the module doc names.
     pub async fn refresh(&self) -> Result<(), RevocationStoreError> {
         let now = (self.now)();
-        self.pool
-            .rows(&format!(
-                r#"DELETE FROM "$sessionrevocation" WHERE "until" <= {now}"#
-            ))
-            .await
-            .map_err(store_error)?;
         let rows = self
             .pool
-            .rows(r#"SELECT "session_id" FROM "$sessionrevocation""#)
+            .rows(&format!(
+                r#"SELECT "session_id" FROM "$sessionrevocation" WHERE "until" > {now}"#
+            ))
             .await
             .map_err(store_error)?;
         let mut next = BTreeSet::new();
@@ -178,16 +180,12 @@ impl PgSessionRevocations {
         }
         *self.live.write().expect("revocations") = next;
 
-        // The epochs, the same way: drop what cannot matter, then load.
-        self.pool
-            .rows(&format!(
-                r#"DELETE FROM "$principalepoch" WHERE "until" <= {now}"#
-            ))
-            .await
-            .map_err(store_error)?;
+        // The epochs, the same way.
         let rows = self
             .pool
-            .rows(r#"SELECT "principal", "not_before" FROM "$principalepoch""#)
+            .rows(&format!(
+                r#"SELECT "principal", "not_before" FROM "$principalepoch" WHERE "until" > {now}"#
+            ))
             .await
             .map_err(store_error)?;
         let mut epochs = BTreeMap::new();

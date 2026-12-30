@@ -314,6 +314,14 @@ pub enum ExportError {
         version: String,
         drift: Vec<Drift>,
     },
+    /// The stored amounts are at other places than the version declares:
+    /// the space is moving to another version. Exporting anyway would
+    /// record each one 10^n off.
+    PlacesMoved {
+        version: String,
+        entity: String,
+        column: String,
+    },
     /// A sealed value did not open under the space's keys, in a mode that
     /// promised plaintext.
     SealedUnopened {
@@ -342,6 +350,16 @@ impl std::fmt::Display for ExportError {
                     .map(|d| format!("  {d}"))
                     .collect::<Vec<_>>()
                     .join("\n")
+            ),
+            ExportError::PlacesMoved {
+                version,
+                entity,
+                column,
+            } => write!(
+                f,
+                "pin_moved: the space is moving off version `{version}`, and the amounts of \
+                 `{entity}`.`{column}` are already at another number of places than it \
+                 declares, so each would be exported wrong. Ask again when the move has ended"
             ),
             ExportError::SealedUnopened {
                 entity,
@@ -939,6 +957,7 @@ pub async fn export_space(
     // First, and before a single row is read: is this database the shape
     // the artifact says it is? See the module doc.
     assert_no_drift(pool, req.artifact).await?;
+    assert_places(pool, req).await?;
 
     // Every member passes through the digester on its way out, so the
     // manifest can name what it is attesting. See `DigestingSink`.
@@ -1056,6 +1075,9 @@ pub async fn export_space(
         serde_json::to_string_pretty(&manifest).expect("a Value always serialises") + "\n";
     let manifest_sha256 = bundle_digest(manifest_bytes.as_bytes());
     put(sink, &mut members, "manifest.json", &manifest_bytes)?;
+
+    // Asked again: no amount moved while the bundle was written.
+    assert_places(pool, req).await?;
 
     Ok(ExportReport {
         space: req.space.0.clone(),
@@ -1187,6 +1209,22 @@ async fn assert_no_drift(pool: &Pool, artifact: &Artifact) -> Result<(), ExportE
         });
     }
     Ok(())
+}
+
+/// Refused while an amount is at other places than the version declares.
+async fn assert_places(pool: &Pool, req: &ExportRequest<'_>) -> Result<(), ExportError> {
+    let held = crate::migrate::held_places(pool).await?;
+    match crate::migrate::places_moved(req.schema, &held)
+        .into_iter()
+        .next()
+    {
+        Some(m) => Err(ExportError::PlacesMoved {
+            version: req.artifact.version.clone(),
+            entity: m.entity,
+            column: m.column,
+        }),
+        None => Ok(()),
+    }
 }
 
 fn encoding_name(e: Encoding) -> &'static str {

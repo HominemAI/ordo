@@ -980,6 +980,32 @@ are 7000 tenants?"
   it (Q4). "Active" waits for the activation. A node still on the version
   before is told the pin moved (503, retried); the new version's writes
   land sealed.
+- **Converted amounts end the same way** (2026-12-30). A money rescale, or
+  a decimal at fewer places, converts every row at once, and no row says
+  which places it is at. So the conversion's own transaction takes
+  `"$renames"` in `EXCLUSIVE` mode and raises the pin fence, before the
+  rows are read: a write in flight lands first and is converted, and one
+  after it is told the pin moved. The own space, or the tenant, then moves
+  as for a seal. Such a step holds no backfill (`places_need_own_step`).
+  Steps may follow it on a tenant's path (`every_tenant::walk`): they run
+  with the version before fenced, and the pin follows the last. A path that
+  stops after the conversion pins the tenant to the version its database is
+  at. A node that has read no pin of the space is refused too, once the
+  fence is there. A run after a crash finds a tenant whose database is past
+  its version (`every_tenant::stopped`), ends the step, its indexes
+  included (`evolve::finish_started`), and pins it. An import and a clone
+  write under a pin (`Versions::handle_of`). A read whose snapshot holds
+  the fence and moved amounts is refused (`Executor::rows_at_position`),
+  and so is an export (`ExportError::PlacesMoved`). A page token's money key
+  carries its places, so page 2 never seeks 2999 among 299900s
+  (`cursor_at_places`). Tests: `stored_plans.rs`
+  (`a_rescale_run_directly_leaves_no_amount_at_the_old_places`,
+  `a_tenants_rescale_leaves_no_amount_at_the_old_places`,
+  `a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes`,
+  `a_run_after_a_crash_opens_the_tenant_even_when_it_stops_again`,
+  `an_import_across_a_rescale_writes_no_amount_at_the_old_places`,
+  `a_read_under_a_moved_pin_never_answers_converted_amounts`), and
+  `rescale_hosts.rs` with whole hosts.
 - Tests: `sealed_backfill.rs`
   (`sealed_unique_by_backfill_refuses_duplicates_by_row_then_lands`,
   `a_new_normalize_computes_every_index_again_under_live_writes`,

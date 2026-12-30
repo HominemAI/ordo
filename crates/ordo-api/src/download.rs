@@ -767,19 +767,11 @@ impl Civil {
     }
 }
 
-/// Days to a date: Howard Hinnant's `civil_from_days`.
+/// Unix seconds as a UTC date and time.
 fn civil(secs: u64) -> Civil {
-    let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = (yoe + era * 400 + i64::from(month <= 2)) as u32;
+    let (y, m, d) = ordo_schema::temporal::civil_from_days((secs / 86_400) as i64);
+    let (year, month, day) = (y as u32, u32::from(m), u32::from(d));
     Civil {
         year,
         month,

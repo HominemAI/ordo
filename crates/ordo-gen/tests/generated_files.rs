@@ -164,3 +164,38 @@ fn the_generator_speaks_the_descriptors_version() {
         doc["schema_version"]
     );
 }
+
+/// A list parameter is typed as an array of its element, and an element field
+/// that may be left out is optional. The descriptor is the shopfront
+/// example's, the one checked in with a list in it.
+#[test]
+fn a_list_parameter_is_a_readonly_array_of_its_element() {
+    const SHOPFRONT: &str = include_str!("../../../examples/shopfront/web/src/interface.json");
+    fn typed(doc: &Value) -> String {
+        ordo_gen::generate(doc)
+            .expect("the generator runs")
+            .into_iter()
+            .find(|f| f.path.ends_with("ops.ts"))
+            .expect("an ops.ts")
+            .contents
+    }
+    let mut doc: Value = serde_json::from_str(SHOPFRONT).expect("the descriptor is JSON");
+    let ops = typed(&doc);
+    assert!(
+        ops.contains("readonly lines: ReadonlyArray<{ readonly product: Ids.ProductsId; readonly quantity: number }>"),
+        "{ops}"
+    );
+
+    // The same list with `quantity` defaulted.
+    let lines = doc["ops"]
+        .as_array_mut()
+        .expect("ops")
+        .iter_mut()
+        .find(|o| o["op"] == "placeOrder")
+        .and_then(|o| o["params"].as_array_mut())
+        .and_then(|ps| ps.iter_mut().find(|p| p["name"] == "lines"))
+        .expect("placeOrder($lines)");
+    lines["fields"][1]["required"] = Value::Bool(false);
+    let ops = typed(&doc);
+    assert!(ops.contains("readonly quantity?: number }>"), "{ops}");
+}

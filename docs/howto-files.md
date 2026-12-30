@@ -123,6 +123,8 @@ the token and gives an object URL. Call `release()` when done.
 
 Progress uses `XMLHttpRequest`, the only way a browser reports upload
 progress. Without it (Node), `onProgress` is called with 0 and then 100%.
+A busy door is asked again, as with any call, and the progress starts over
+for the new attempt.
 
 There is no deadline on a file call, because a large upload on a slow line
 needs longer than any fixed one. Pass a `signal` to stop it.

@@ -379,6 +379,20 @@ pub fn column_default(f: &Field) -> Result<Option<String>, SchemaError> {
     }
 }
 
+/// Why [`column_default`] answered none, as a refusal says it after "is
+/// required and". A field that declares `= today` has a default, only none
+/// its column can hold.
+pub fn no_column_default(f: &Field) -> String {
+    match &f.default {
+        Some(d) if ordo_syntax::DefaultWord::of(d).is_some() => format!(
+            "its default (`= {}`) is worked out at each write, so its column holds none",
+            crate::diff::render_default(d)
+        ),
+        Some(_) => "its column holds no default".into(),
+        None => "has no default".into(),
+    }
+}
+
 /// `ALTER TABLE … ADD COLUMN` for one declared field: its value column,
 /// and its blind-index column when the field is `sealed indexed`.
 ///

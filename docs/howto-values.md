@@ -114,6 +114,12 @@ op addItem($price: money(2)) =
 
 - `rescale` multiplies or divides every stored amount by 10^n. 29.99 stays 29.99.
 - `keep` leaves the stored numbers as written. 2999 at `money(2)` then reads 0.2999 at `money(4)`.
+- `ordo evolve --run` with `rescale` moves the deployment's own space to the new version in the same command. `ordo evolve --tenant <id>` moves the tenant. The version before would write 29.99 as 2999 beside amounts at 4 places, so its next write is refused with `pin_moved` and is made again under the new version. "Active" waits for the activation.
+- A host restarted between the run and the activation boots. The active version still serves the tenants on it, each from its own database. A database that fits neither version is refused.
+- If the run stops after the amounts are converted, writes to the own space are refused until the step ends. The error says so and gives the command that ends it.
+- A tenant several versions behind goes through a rescale in the middle of its path in one command, one rollout or one catch-up. If a later step fails, the tenant is served the version its amounts are at.
+- A `decimal` at fewer places does the same. The column would round what the version before writes.
+- Change places in a version of its own. A step that also fills a field, or renames, splits or merges, is refused, class `places_need_own_step`: make 2 versions. For a step an older Ordo stored, the refusal lists the commands that go round it.
 
 **A revert past a rescale** (ruled 2026-10-06, 25ad). An old image holds the old minor units, so the revert converts them.
 
@@ -171,6 +177,12 @@ allocate(100.00, (1, 1, 1))  # → 33.34 / 33.33 / 33.33, sums to 100.00
 
 ---
 
+## Adding days to a date
+
+A whole number added to or taken from a `date` counts days: `due + 7` is the same day as `due + 7d`. A `datetime` takes a duration only (`sent + 3d`).
+
+---
+
 ## `since` anchors to execution time
 
 `orders(placed since 30d)[total]` on 2026-06-01 shows orders from 2026-05-02 onward. The same op on 2026-07-01 shows orders from 2026-06-01 onward. The window moves with the clock.
@@ -183,7 +195,7 @@ orders(placed since 30d)[total]
 # On 2026-06-01: placed >= DATE '2026-05-02'
 ```
 
-The window is a date (`since 30d`) or a datetime (`since 2h`), depending on the type of the field being filtered. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
+Write the window in `d`, `w`, `mo` or `y`. It is anchored to the execution date, on a `datetime` field too. A shorter unit (`since 2h`) is refused: it is not built yet. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
 
 **Why:** dashboards and routine triggers need a moving window. An export or audit trail needs the same data every time, so `since` is forbidden in an op marked `reproducible` (class `reproducible_clock`). Use explicit bounds or parameters there instead. The binding-time folding is what makes this safe: the plan is reproducible because the window is data, not a function call.
 

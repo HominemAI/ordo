@@ -2157,7 +2157,7 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_TRIGGERS_MAX_ROUNDS",
         "Workers and periods",
         r#"20"#,
-        r#"1 to 1000"#,
+        r#"0 to 1000"#,
     ),
     s(
         "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
@@ -2188,6 +2188,48 @@ pub static REGISTRY: &[Setting] = &[
         "Workers and periods",
         r#"10"#,
         r#"2 to 1000"#,
+    ),
+    s(
+        "ORDO_WORKER_RETRY_MAX_SECS",
+        "Workers and periods",
+        r#"900 s"#,
+        r#"0 or 5 to 86400"#,
+    ),
+    s(
+        "ORDO_SESSIONS_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_MEMBERS_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_PAUSES_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_SECOND_STEP_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_SERVE_WHEN_STALE",
+        "Workers and periods",
+        r#"off"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_WORKER_TENANT_RETRY_MAX_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"1 to 86400"#,
     ),
     s(
         "ORDO_WORKER_BUSY_RAISE_SECS",

@@ -53,6 +53,7 @@
 {"file": "plan-federation-grants.md", "kind": "plan", "what": "Federation through the door: grants between Ordo deployments, design agreed 2026-11-26, build steps G1 to G8"}
 {"file": "plan-federation-service-spaces.md", "kind": "plan", "what": "Plan, nothing built: how a call with no person reaches a tenant's space at the granter. 1 list at the granter, opt-in grant line, 8 increments"}
 {"file": "plan-first-program.md", "kind": "plan", "what": "The first program: a notes app signed in to with a passkey, its program, page, deployment and measurements (17ae)."}
+{"file": "plan-host-jobs.md", "kind": "plan", "what": "Host background jobs: how one failure is kept from stopping the rest, the records kept of skipped work, retries, and behaviour across replicas. Session 1 built (PR 302); session 2 listed."}
 {"file": "plan-host-split.md", "kind": "plan", "what": "How ordo-host is split into crates behind interfaces: the mail split's steps, traps, numbers, and the checklist for evolution and auth"}
 {"file": "plan-idempotency.md", "kind": "plan", "what": "Durable idempotency's last window (8q)."}
 {"file": "plan-identity-service.md", "kind": "plan", "what": "Ordo's own minimal identity service: a third service in the one image for deployment people, the CLI and machines"}

@@ -1178,7 +1178,13 @@ impl RunMove<'_> {
         // drift.
         if m.phase == MovePhase::Expanding && !expanded(target, overlay).await? {
             if let Some(e) = Box::pin(crate::evolve::expand_step(
-                cx.control, target, tenant, plan, actor,
+                cx.control,
+                target,
+                tenant,
+                plan,
+                actor,
+                // No move converts amounts (`places_need_own_step`).
+                &[],
             ))
             .await?
             {

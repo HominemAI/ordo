@@ -309,7 +309,8 @@ impl CatchUp {
         // The tenant's pin, read from the control database and not from
         // this node's copy, which may not yet hold a fresh tenant's pin.
         // A database on its own pin is not behind.
-        match crate::versions::Versions::on(&self.control)
+        // One on the serving version fences a node that has not read it.
+        let pinned = match crate::versions::Versions::on(&self.control)
             .pin_of(space)
             .await
         {
@@ -319,10 +320,13 @@ impl CatchUp {
                 self.spaces.reconcile(space).await;
                 return Caught::Pinned(v);
             }
-            Ok(_) => {}
-            Err(e) if e.is_missing_table() => {}
+            Ok(Some(crate::versions::Pin {
+                version: Some(_), ..
+            })) => vec![space.to_string()],
+            Ok(_) => Vec::new(),
+            Err(e) if e.is_missing_table() => Vec::new(),
             Err(e) => return Caught::Waiting(e.to_string()),
-        }
+        };
         if let Some(why) = self.spaces.refused_at(space, &program.version) {
             return Caught::Refused(why);
         }
@@ -342,9 +346,7 @@ impl CatchUp {
             &self.control,
             &pool,
             space,
-            // Already pinned to the serving version: no pin follows, so a
-            // seal raises no fence.
-            &[],
+            &pinned,
             &program,
             ACTOR,
             &ctx,
@@ -565,6 +567,13 @@ impl CatchUp {
         let erased = erased_labels(&occupants, &deleted);
         let OpenMoves { moves, dual } = self.open_moves(&program, &mut out).await;
         let movers = movers_by_database(&occupants, &moves, &mut out);
+        let mut by_label: HashMap<String, Vec<String>> = HashMap::new();
+        for (space, a) in &occupants {
+            by_label
+                .entry(ordo_exec::route::target_label(&a.host, a.port, &a.db))
+                .or_default()
+                .push(space.0.clone());
+        }
         let pinned = self.pinned_versions(occupants, &moves, &dual, &program);
         let targets: Vec<_> = targets
             .into_iter()
@@ -577,6 +586,7 @@ impl CatchUp {
             pinned,
             moving_labels,
             movers,
+            occupants: by_label,
         };
         // Databases that hold the serving version after this sweep, and
         // those that did not take it, with whether asking again may help.
@@ -832,18 +842,44 @@ impl CatchUp {
         plan: &SweepPlan<'_>,
     ) -> Vec<sa::TenantApply> {
         let SweepPlan {
-            program, movers, ..
+            program,
+            movers,
+            occupants,
+            ..
         } = plan;
         let ctx = self.step_context().await;
         futures::future::join_all(behind.into_iter().map(|t| async {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
-            let tenants = movers.get(&t.label).cloned().unwrap_or_default();
+            let tenants = match movers.get(&t.label) {
+                Some(moving) => moving.clone(),
+                None => {
+                    self.pinned_to(&program.version, occupants.get(&t.label))
+                        .await
+                }
+            };
             let d = self.forward_target(t, &tenants, program, &ctx).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             d
         }))
         .await
+    }
+
+    /// Which of a database's tenants are pinned to `version` already, read
+    /// under the lock the caller holds. A pin that is not read is said, and
+    /// its tenant is brought forward with no fence.
+    async fn pinned_to(&self, version: &str, tenants: Option<&Vec<String>>) -> Vec<String> {
+        let versions = crate::versions::Versions::on(&self.control);
+        let mut out = Vec::new();
+        for space in tenants.into_iter().flatten() {
+            match versions.pin_of(space).await {
+                Ok(Some(p)) if p.version.as_deref() == Some(version) => out.push(space.clone()),
+                Ok(_) => {}
+                Err(e) if e.is_missing_table() => {}
+                Err(e) => eprintln!("tenant catch-up: the pin of {space} was not read ({e})"),
+            }
+        }
+        out
     }
 
     /// Every hold this node keeps for a database that is now current is
@@ -928,6 +964,8 @@ struct SweepPlan<'a> {
     moving_labels: HashSet<String>,
     /// Those tenants, by database label.
     movers: HashMap<String, Vec<String>>,
+    /// Every tenant, by database label.
+    occupants: HashMap<String, Vec<String>>,
 }
 
 /// What a sweep's batches found, for the moves it decided.

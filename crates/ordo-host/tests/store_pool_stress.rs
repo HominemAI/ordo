@@ -30,6 +30,9 @@
 
 mod mail_support;
 
+mod test_ports;
+use test_ports::free_port;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -145,11 +148,6 @@ async fn deployment_with_notes(db: &str) {
     )
     .await
     .expect("activate");
-}
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    l.local_addr().expect("addr").port()
 }
 
 /// One HTTP/1.1 request: `(status, body)`. Status 0 is no answer within

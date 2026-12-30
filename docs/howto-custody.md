@@ -142,6 +142,8 @@ This mints the next DEK (random, wrapped under the SMK, never derived from it) a
 
 Nothing else changes at that moment: every existing value still opens, because the old DEK is still there. Blind-index digests do not move at all, at rotation or during the pass; they are derived from the SMK, not from any epoch, so `sealed indexed unique` holds continuously.
 
+Two rotations run at the same time mint two epochs, each with its own pass. Neither replaces the other's key, so nothing sealed under either is lost.
+
 ### Watch the pass
 
 The `keys.reseal` worker runs on every deployment, leader-only, and moves one chunk per tick (`ORDO_RESEAL_CHUNK` rows, default 256; `ORDO_RESEAL_PAUSE_MS` between chunks, default 250). It needs no write barrier: writes always seal under the newest epoch, and every update the pass makes is a compare-and-set on the old envelope bytes, so a row written while the pass runs is skipped rather than overwritten.
@@ -181,6 +183,18 @@ to proceed: add `--confirm acme:3`
 ```
 
 The token names the space and the epoch, so a command copied from another space refuses. With the token, the wrapped DEK is deleted, and every envelope still sealed under it anywhere (a captured copy, an old backup) can never be opened again: this is the post-compromise recovery the envelope design exists for, and the same property that makes losing key material unrecoverable. The destruction is recorded in the space's security-event stream.
+
+### A tenant with a database of its own
+
+Counting and re-sealing a tenant's own database is not built yet. The keys are in the control database and such a tenant's rows are not, so these commands cannot tell what is still under an old epoch. Each says so and names the tenant's database:
+
+| Command | What it does for such a tenant |
+|---|---|
+| `status` | lists the epochs, and gives no counts and no standing |
+| `reseal` | refuses, and enqueues nothing |
+| `destroy` | refuses, and destroys nothing |
+
+`rotate` mints the next epoch and new writes seal under it. The pass it enqueues does not move the tenant's rows, and the counts it prints are not the tenant's. Keep every epoch: the old ones are still needed to read the rows.
 
 ### What the pass never does
 

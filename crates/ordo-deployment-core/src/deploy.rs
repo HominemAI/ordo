@@ -840,31 +840,23 @@ pub fn places_drift(
     schema: &ordo_schema::Schema,
     held: &std::collections::BTreeMap<(String, String), u8>,
 ) -> Vec<Drift> {
-    let mut out = Vec::new();
-    for e in &schema.entities {
-        for f in e.declared() {
-            let Some((money, declared)) = ordo_schema::diff::declared_places(f) else {
-                continue;
-            };
-            let Some(&at) = held.get(&(e.name.clone(), f.name.clone())) else {
-                continue;
-            };
-            if at != declared {
-                let ty = if money { "money" } else { "decimal" };
-                out.push(Drift {
-                    table: e.name.clone(),
-                    column: Some(f.column()),
-                    object: None,
-                    detail: format!(
-                        "places: the artifact says {ty}({declared}), the stored amounts are \
-                         held at {ty}({at}) (`$places`); activate the version that declares \
-                         {ty}({at})"
-                    ),
-                });
+    ordo_exec::migrate::places_moved(schema, held)
+        .into_iter()
+        .map(|m| {
+            let ty = if m.money { "money" } else { "decimal" };
+            let (declared, at) = (m.declared, m.at);
+            Drift {
+                table: m.entity,
+                column: Some(m.column),
+                object: None,
+                detail: format!(
+                    "places: the artifact says {ty}({declared}), the stored amounts are \
+                     held at {ty}({at}) (`$places`); activate the version that declares \
+                     {ty}({at})"
+                ),
             }
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// `ordo dev` (`plan-dev-loop.md` D3), a single-program self-host: a
@@ -989,6 +981,14 @@ async fn gate_fixture(
 }
 
 /// Load and gate whatever version the registry currently points at.
+///
+/// **Between a direct run and its activation** (`ordo evolve --run` of a
+/// step that converts amounts or seals a field) the deployment's own
+/// database holds the version its own space is pinned to, and not the
+/// active one. The active version still serves the tenants on it, each from
+/// its own database. So when the pinned version fits this database, the
+/// active one is loaded as a version served beside it ([`load_pinned`]).
+/// When it does not fit either, the first refusal stands.
 pub async fn load_active(
     pool: &Pool,
     cfg: &PoolConfig,
@@ -999,7 +999,21 @@ pub async fn load_active(
         return Err(LoadRefusal::NoActiveVersion);
     };
     check_digest(pool, &stored).await?;
-    verify_candidate(&stored, pool, cfg, keys, space).await
+    let refused = match verify_candidate(&stored, pool, cfg, keys.clone(), space.clone()).await {
+        Err(e @ LoadRefusal::SchemaDrift { .. }) => e,
+        done => return done,
+    };
+    let Some((_, pinned, _)) = Versions::on(pool).own_pin().await? else {
+        return Err(refused);
+    };
+    if pinned == stored.version
+        || load_version(pool, cfg, &pinned, keys.clone(), space.clone())
+            .await
+            .is_err()
+    {
+        return Err(refused);
+    }
+    load_pinned(pool, cfg, &stored.version, keys, space).await
 }
 
 /// **Digest at load** (`plan-versions.md` §1.4 step 4, §6 conflict 4).

@@ -392,6 +392,11 @@ fn encode_kind(out: &mut Vec<u8>, kind: &EventKind) {
             put_str(out, host);
             put_str(out, reason);
         }
+        EventKind::DoorList { act, detail } => {
+            out.push(27);
+            put_str(out, act);
+            put_str(out, detail);
+        }
     }
 }
 
@@ -745,6 +750,11 @@ fn decode_kind(r: &mut Reader<'_>) -> Result<EventKind, DecodeError> {
             let host = r.str()?;
             let reason = r.str()?;
             EventKind::EgressBlocked { host, reason }
+        }
+        27 => {
+            let act = r.str()?;
+            let detail = r.str()?;
+            EventKind::DoorList { act, detail }
         }
         other => return Err(r.unknown(DecodeError::BadTag(other))),
     })

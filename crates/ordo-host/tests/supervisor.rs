@@ -2850,6 +2850,17 @@ async fn a_leader_whose_job_keeps_failing_gives_the_lead_to_another() {
         second.overview()
     );
     assert!(second.is_leader() && !first.is_leader());
+    // It reads who took the lead at its next look.
+    let mut acts = Vec::new();
+    for _ in 0..50 {
+        acts.extend(both.acts(0));
+        if !acts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(TICK).await;
+    }
+    let moved = "leadership-given-away to r1 over test.leads";
+    assert!(acts.len() == 1 && acts[0].contains(moved), "{acts:?}");
     // The one that failed says nothing of it now: it does not run the job,
     // and it has worked where the lead went.
     let shown = || first.health()["test.leads"].clone();
@@ -2860,9 +2871,6 @@ async fn a_leader_whose_job_keeps_failing_gives_the_lead_to_another() {
     assert!(shown()["not_done"].is_null(), "{}", shown());
     let gap = gap();
     assert!(gap < HANDOVER, "nobody led for {gap:?}");
-    let acts = both.acts(0);
-    let moved = "leadership-given-away to r1 over test.leads";
-    assert!(acts.len() == 1 && acts[0].contains(moved), "{acts:?}");
     both.stop().await;
 }
 

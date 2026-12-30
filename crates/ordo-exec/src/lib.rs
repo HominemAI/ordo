@@ -13,6 +13,7 @@ pub mod bucket;
 pub mod cadence;
 pub mod chain_agreement;
 pub mod commandlog;
+pub mod creators;
 pub mod creds;
 pub mod erase;
 pub mod export;

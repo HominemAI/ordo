@@ -209,8 +209,19 @@ pub(super) async fn forget_held(pool: &Pool, held: &[Held]) -> Result<(), PoolEr
 }
 
 /// **A fill's record leaves `$fills`** once its `NOT NULL` has landed.
-/// Nothing when none was recorded.
+/// Nothing when none was recorded. A field required again (B5) is no longer
+/// one a version made optional (B6), so that record leaves `$held` too.
 pub(super) async fn forget_fills(pool: &Pool, fills: &[BackfillStep]) -> Result<(), PoolError> {
+    for b in fills.iter().filter(|b| b.code == "B5") {
+        match pool
+            .rows(&super::relax::forget_sql(&b.entity, &b.column))
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.is_missing_table() => break,
+            Err(e) => return Err(e),
+        }
+    }
     for b in fills.iter().filter(|b| b.code != "B4") {
         match pool
             .rows(&format!(

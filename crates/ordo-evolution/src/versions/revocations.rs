@@ -8,7 +8,9 @@ use ordo_exec::registry;
 use ordo_exec::{sql_lit, Pool, PoolError};
 
 use super::pin_lock::{active_in, pin_lock_sql, repin, repin_sql, PINNED_STATES};
+use super::pins::repin_own_in;
 use super::*;
+use crate::tree_places;
 
 /// The most tenants [`Versions::pinned_to_revoked`] names for one version.
 /// The count is always whole.
@@ -322,6 +324,28 @@ impl<'a> Versions<'a> {
             None => None,
         };
         ensure_revocations(self.pool).await?;
+        // A revoke moves every tenant in one transaction and holds no
+        // write, so it takes none to a version that needs a hold
+        // (`crate::tree_places`).
+        if let (Some(to), true) = (
+            &move_to,
+            self.active_version().await?.as_deref() == Some(version.as_str()),
+        ) {
+            let mut on: std::collections::BTreeSet<String> =
+                self.all_pins().await?.0.into_iter().map(|p| p.1).collect();
+            on.insert(version.clone());
+            on.remove(to);
+            if let Some(flat) = tree_places::first_to_hold(self.pool, to, &on).await? {
+                return Err(VersionRefusal::MoveTo(format!(
+                    "{} makes a tree of rows {} still writes flat, gives `acl` to rows it writes \
+                     without, or requires a value it may leave out, and a revoke does not hold \
+                     their writes to see to those rows. Activate {to} first (`ordo rollback \
+                     --version {to}`), then revoke {version}",
+                    self.named(to).await?,
+                    self.named(&flat).await?
+                )));
+            }
+        }
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, &version).await? {
@@ -363,6 +387,7 @@ impl<'a> Versions<'a> {
                 };
                 registry::record_activation(&tx, &to, actor, Timestamp(at)).await?;
                 repin(&tx, &repin_sql(&to, actor, cause, at, None)).await?;
+                repin_own_in(&tx, &to, actor, cause, at, None, None).await?;
                 Some((version.clone(), to))
             }
             (false, Some(to)) if to == version => {

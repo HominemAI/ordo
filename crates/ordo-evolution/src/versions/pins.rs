@@ -11,6 +11,7 @@ use super::pin_lock::{active_in, pin_lock_sql, repin, repin_sql, PINNED_STATES};
 use super::revocations::{ensure_revocations, mark_in};
 use super::settings::settings_in;
 use super::*;
+use crate::tree_places::{self, HeldPlaces, Moving};
 
 /// Who a pin change made at boot, by no person, is recorded as.
 pub const SYSTEM_ACTOR: &str = "ordo:versions";
@@ -274,6 +275,26 @@ impl<'a> Versions<'a> {
         actor: &str,
         at: u64,
     ) -> Result<bool, VersionRefusal> {
+        let held = self.hold_places(version, Moving::Own).await?;
+        let moved = self
+            .pin_own_held(space, version, rollout, actor, at)
+            .await?;
+        if let Some(held) = held {
+            self.release_places(held).await?;
+        }
+        Ok(moved)
+    }
+
+    /// [`Versions::pin_own`] for a caller that holds the writes itself: a
+    /// move's own switch (`crate::dual_writes::move_own_space`).
+    pub(crate) async fn pin_own_held(
+        &self,
+        space: &str,
+        version: &str,
+        rollout: i64,
+        actor: &str,
+        at: u64,
+    ) -> Result<bool, VersionRefusal> {
         ensure_revocations(self.pool).await?;
         if self.pool.rows(OWN_PIN_DDL).await.is_err() {
             self.pool.rows(OWN_PIN_DDL).await?;
@@ -362,6 +383,7 @@ impl<'a> Versions<'a> {
         if self.pool.rows(OWN_PIN_DDL).await.is_err() {
             self.pool.rows(OWN_PIN_DDL).await?;
         }
+        let held = self.hold_places(version, Moving::Own).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -371,6 +393,9 @@ impl<'a> Versions<'a> {
         let moved =
             repin_own_in(&tx, version, actor, PinCause::Move, at, None, Some(space)).await?;
         tx.commit().await?;
+        if let Some(held) = held {
+            self.release_places(held).await?;
+        }
         Ok(moved)
     }
 
@@ -412,6 +437,7 @@ impl<'a> Versions<'a> {
         at: u64,
     ) -> Result<Option<PinChange>, VersionRefusal> {
         ensure_revocations(self.pool).await?;
+        let held = self.hold_places(version, Moving::Tenant(space)).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -422,14 +448,14 @@ impl<'a> Versions<'a> {
             tx.rollback().await?;
             return Err(e);
         }
-        let held = tx
+        let row = tx
             .rows(&format!(
                 "SELECT \"version\" FROM \"$spaces\" \
                  WHERE \"$space\" = {} AND \"state\" IN {PINNED_STATES}",
                 sql_lit(space)
             ))
             .await?;
-        let Some(row) = held.first() else {
+        let Some(row) = row.first() else {
             tx.rollback().await?;
             return Err(VersionRefusal::NoTenant {
                 space: space.to_string(),
@@ -454,6 +480,9 @@ impl<'a> Versions<'a> {
         ))
         .await?;
         tx.commit().await?;
+        if let Some(held) = held {
+            self.release_places(held).await?;
+        }
         if moved.is_empty() {
             return Ok(None);
         }
@@ -493,6 +522,10 @@ impl<'a> Versions<'a> {
     /// person is left; so is every tenant while a rollout is open. The
     /// deployment's own space follows when it is among them. The tenants
     /// moved.
+    ///
+    /// One at a time, each behind its own hold when `version` requires what
+    /// the rollout's may leave out (`crate::tree_places`). One the hold
+    /// refuses stays, and the next dry run says why.
     pub async fn pin_back_from_rollout(
         &self,
         spaces: &[String],
@@ -504,6 +537,41 @@ impl<'a> Versions<'a> {
             return Ok(Vec::new());
         }
         ensure_build_tables(self.pool).await?;
+        let own = self.own_pin().await?.map(|(own, _, _)| own);
+        let mut back = Vec::new();
+        for space in spaces {
+            let moving = if own.as_deref() == Some(space) {
+                Moving::Own
+            } else {
+                Moving::Tenant(space)
+            };
+            let held = match self.hold_places(version, moving).await {
+                Ok(held) => held,
+                Err(VersionRefusal::Places(e)) => {
+                    eprintln!("rollback to {version}: `{space}` stays where it is: {e}");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            back.extend(
+                self.pin_back_held(std::slice::from_ref(space), version, actor, at)
+                    .await?,
+            );
+            if let Some(held) = held {
+                self.release_places(held).await?;
+            }
+        }
+        Ok(back)
+    }
+
+    /// The pins of [`Versions::pin_back_from_rollout`], in one transaction.
+    async fn pin_back_held(
+        &self,
+        spaces: &[String],
+        version: &str,
+        actor: &str,
+        at: u64,
+    ) -> Result<Vec<String>, VersionRefusal> {
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if open_rollout_in(&tx).await?.is_some()
@@ -717,6 +785,12 @@ impl<'a> Versions<'a> {
         self.require_arrival(&version).await?;
         ensure_revocations(self.pool).await?;
         ensure_build_tables(self.pool).await?;
+        // A restored database holds the places its backup was taken with,
+        // and serves nothing until this pin.
+        let held = match cause {
+            PinCause::Restore => None,
+            _ => self.hold_places(&version, Moving::Tenant(space)).await?,
+        };
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, &version).await? {
@@ -730,14 +804,14 @@ impl<'a> Versions<'a> {
             tx.rollback().await?;
             return Err(e);
         }
-        let held = tx
+        let row = tx
             .rows(&format!(
                 "SELECT \"version\", \"pin_epoch\" FROM \"$spaces\" \
                  WHERE \"$space\" = {} AND \"state\" IN {PINNED_STATES}",
                 sql_lit(space)
             ))
             .await?;
-        let Some(row) = held.first() else {
+        let Some(row) = row.first() else {
             tx.rollback().await?;
             return Err(VersionRefusal::NoTenant {
                 space: space.to_string(),
@@ -788,6 +862,9 @@ impl<'a> Versions<'a> {
             .await?;
         }
         tx.commit().await?;
+        if let Some(held) = held {
+            self.release_places(held).await?;
+        }
         let epoch = self.pin_of(space).await?.map(|p| p.epoch).unwrap_or(0);
         Ok(PinChange {
             seq: 0,
@@ -799,6 +876,75 @@ impl<'a> Versions<'a> {
             cause: cause.as_str().to_string(),
             at,
         })
+    }
+
+    /// The tenants in the deployment's own database, with their versions:
+    /// every pinned tenant with no database of its own.
+    pub(crate) async fn shared_spaces(&self) -> Result<Vec<(String, String)>, VersionRefusal> {
+        let own: std::collections::BTreeSet<String> = match ordo_exec::spacedb::all(self.pool).await
+        {
+            Ok(a) => a.into_iter().map(|(s, _)| s.0).collect(),
+            Err(e) if e.is_missing_table() => Default::default(),
+            Err(e) => return Err(e.into()),
+        };
+        let (pins, _) = self.all_pins().await?;
+        Ok(pins
+            .into_iter()
+            .filter(|(s, _, _)| !own.contains(s))
+            .map(|(s, v, _)| (s, v))
+            .collect())
+    }
+
+    /// The spaces `moving` names that are not on `to` yet, `(space,
+    /// version)`. The own space with no pin of its own is on the active
+    /// version and has no name here.
+    async fn spaces_off(
+        &self,
+        to: &str,
+        moving: Moving<'_>,
+    ) -> Result<Vec<(String, String)>, VersionRefusal> {
+        let own = match self.own_pin().await? {
+            Some((space, version, _)) => Some((space, version)),
+            None => self.active_version().await?.map(|a| (String::new(), a)),
+        };
+        let mut out = match moving {
+            Moving::Own => own.into_iter().collect(),
+            Moving::Tenant(space) => match self.pin_of(space).await?.and_then(|p| p.version) {
+                Some(version) => vec![(space.to_string(), version)],
+                None => Vec::new(),
+            },
+            Moving::Shared => {
+                // A tenant in a move with dual writes keeps its pin.
+                let in_a_move: std::collections::BTreeSet<String> = match self.dual_moves().await {
+                    Ok(m) => m.into_iter().map(|m| m.space).collect(),
+                    Err(e) if e.is_missing_table() => std::collections::BTreeSet::new(),
+                    Err(e) => return Err(e),
+                };
+                let mut all = self.shared_spaces().await?;
+                all.retain(|(s, _)| !in_a_move.contains(s));
+                all.extend(own.filter(|(s, _)| s.is_empty()));
+                all
+            }
+        };
+        out.retain(|(_, version)| version != to);
+        Ok(out)
+    }
+
+    /// **Hold the writes and place the rows** of the spaces `moving` names,
+    /// before their pins go to `to` (`crate::tree_places::hold`).
+    pub(super) async fn hold_places(
+        &self,
+        to: &str,
+        moving: Moving<'_>,
+    ) -> Result<Option<HeldPlaces>, VersionRefusal> {
+        let spaces = self.spaces_off(to, moving).await?;
+        Ok(tree_places::hold(self.pool, self.pools, to, moving, spaces).await?)
+    }
+
+    /// The pins moved: the fences rise and the writes go on.
+    pub(super) async fn release_places(&self, held: HeldPlaces) -> Result<(), VersionRefusal> {
+        let (pins, _) = self.all_pins().await?;
+        Ok(held.release(pins).await?)
     }
 
     /// **Every pin now**, for a node's whole read (boot, the reconcile

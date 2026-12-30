@@ -51,7 +51,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ordo_commandlog::{read_group, Actor, CommandGroup, CommandKind, CorrelationId, SpaceId};
+use ordo_commandlog::{
+    read_group, Actor, CommandGroup, CommandKind, CorrelationId, SpaceId, REVERT_PREFIX,
+};
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
 use sha2::{Digest, Sha256};
 
@@ -85,11 +87,6 @@ pub struct Event {
     pub event_id: String,
     pub at: u64,
 }
-
-/// The prefix `ordo_commandlog::revert_correlation` puts on the inverse of a
-/// group. Named here rather than spelled inline because the two ends must
-/// agree, and this is the reading end.
-const REVERT_PREFIX: &str = "rev-";
 
 /// The prefix that makes a `source:` principal a **feed** rather than an
 /// ordinary mail slot — §7's `source:feed-*`.

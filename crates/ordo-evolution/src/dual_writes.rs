@@ -94,7 +94,7 @@
 //! computes it again ([`catch_up`]): once before the switch while the
 //! version before still writes, and once after it, when it writes no more,
 //! with verify. The fill holds no write. At the switch alone the tenant's
-//! writes are held ([`hold_writes`], owner ruling 2026-12-02, ask 5) while
+//! writes are held (`crate::held_fills`, owner ruling 2026-12-02, ask 5) while
 //! one more catch-up fills the rows written since the one before, so the
 //! new version never serves an empty required field. The hold is bounded
 //! by `backfill.switch_hold_max` (`switch_hold_exceeded`). A held write
@@ -151,6 +151,9 @@ use ordo_schema::ddl::q;
 use serde_json::{json, Value};
 
 use crate::evolve::{EvolveRefusal, StepContext, StoredPlan};
+use crate::held_fills::{
+    catch_up, hold_and_catch_up, raise_fences, reopen, to_the_end, CatchUp, NotHeld,
+};
 use crate::schema_apply::{self as sa, BackfillStep, Program};
 use crate::versions::{Move, MovePhase, PinChange, Versions};
 
@@ -257,8 +260,9 @@ fn function_entity(
     Some(e)
 }
 
-/// The fills a move runs with a backend function, from its overlays:
-/// each with the entity it reads.
+/// The fills a move computes at its catch-ups, from its overlays: a
+/// backend function's and a tree's ([`sa::FillMapping::by_catch_up`]), each
+/// with the entity it reads.
 fn function_fills(
     x: &Program,
     y: &Program,
@@ -275,7 +279,7 @@ fn function_fills(
         .into_iter()
         .flatten()
         .filter_map(BackfillStep::from_json)
-        .filter(|b| matches!(b.mapping, sa::FillMapping::Function { .. }))
+        .filter(|b| b.mapping.by_catch_up())
         .filter_map(|b| {
             let e = function_entity(x, y, &b.entity, &maps)?;
             Some((b, e))
@@ -313,152 +317,10 @@ fn reverse_fills(
     out
 }
 
-/// The settings a pass that must reach the end runs with: the move's,
-/// with no budget.
-fn to_the_end(ctx: &StepContext) -> crate::backfill::BackfillSettings {
-    let mut s = ctx.settings.clone();
-    s.budget = None;
-    s
-}
-
-/// **One walk of each function fill over the rows still waiting**, to the
-/// end (owner ruling 2026-11-30, ask 1): the move's catch-up. A row the
-/// version before wrote after the copy was emptied by its write and is
-/// computed now from what it holds. With `verify`, each is verified under
-/// live writes and closed; a fill already closed is left. A row the
-/// function fails on is listed, and the walk refuses as build 1's does.
-async fn catch_up(
-    target: &Pool,
-    step: &str,
-    to: &str,
-    fills: &[(BackfillStep, ordo_schema::Entity)],
-    ctx: &StepContext,
-    at: CatchUp,
-    space: Option<&str>,
-) -> Result<Vec<Value>, crate::backfill::BackfillRefusal> {
-    let verify = at == CatchUp::After;
-    let settings = to_the_end(ctx);
-    let mut reports = Vec::new();
-    for (bf, entity) in fills {
-        let worker = crate::backfill::Backfill {
-            pool: target,
-            step,
-            version: to,
-            fill: bf,
-            entity,
-            settings: &settings,
-            functions: ctx.functions.clone(),
-            keys: ctx.keys.clone(),
-            space,
-        };
-        if worker.ensure().await?.finished() {
-            continue;
-        }
-        worker.restart().await?;
-        let progress = Box::pin(worker.run()).await?;
-        let mut report = json!({
-            "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
-            "audit": bf.audit.as_str(), "progress": progress.to_json(),
-            "catchUp": at.as_str(),
-        });
-        if let Some(s) = space {
-            report["space"] = json!(s);
-        }
-        if verify {
-            let verified = Box::pin(worker.verify_live_and_close()).await?;
-            report["verified"] = json!({
-                "rows": verified.rows,
-                "already": verified.already,
-                "spaces": verified.spaces.iter().map(|s| json!({
-                    "space": s.space, "rows": s.rows, "content": s.content,
-                })).collect::<Vec<_>>(),
-            });
-        }
-        reports.push(report);
-    }
-    Ok(reports)
-}
-
-/// Which of a move's catch-ups runs ([`catch_up`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CatchUp {
-    /// While the version before still writes, no write held.
-    Before,
-    /// At the switch, the tenant's writes held ([`hold_writes`]).
-    Held,
-    /// After the switch, verified.
-    After,
-}
-
-impl CatchUp {
-    fn as_str(self) -> &'static str {
-        match self {
-            CatchUp::Before => "before the switch",
-            CatchUp::Held => "at the switch, writes held",
-            CatchUp::After => "after the switch",
-        }
-    }
-}
-
-/// **Hold the tenant's writes for the switch** (owner ruling 2026-12-02,
-/// board task `backfill-functions-the-10-choices-left` ask 5): take
-/// `"$renames"` in `EXCLUSIVE` mode in the tenant's database. Every write
-/// takes it in `ROW SHARE` mode as its first statement
-/// (`ordo_exec::overlay::renames_in`), so this waits for the writes in
-/// flight to end and holds each new one at its first statement, before its
-/// snapshot, until the transaction ends. On a database of the tenant's own
-/// only its writes wait. On the deployment's own database every space
-/// there waits too: a write takes no lock of its own space before its
-/// snapshot. The bound is the same. The backfill's own chunks do not take
-/// the lock and run.
-///
-/// The wait for the lock is bounded by `max` too. Ending the transaction,
-/// or dropping it, releases every write held.
-async fn hold_writes(
-    target: &Pool,
-    max: std::time::Duration,
-) -> Result<ordo_exec::TxConn, ordo_exec::PoolError> {
-    target.rows(ordo_exec::overlay::RENAMES_DDL).await?;
-    let tx = target.begin().await?;
-    let ms = max.as_millis().max(1);
-    tx.rows(&format!("SET LOCAL lock_timeout = {ms}")).await?;
-    tx.rows(&format!("SET LOCAL statement_timeout = {ms}"))
-        .await?;
-    tx.rows("LOCK TABLE \"$renames\" IN EXCLUSIVE MODE").await?;
-    Ok(tx)
-}
-
-/// Each fill's walk started over, so the next switch's catch-up reads
-/// every row again: a revert hands the rows back to the version before.
-async fn reopen(
-    target: &Pool,
-    step: &str,
-    to: &str,
-    fills: &[(BackfillStep, ordo_schema::Entity)],
-    ctx: &StepContext,
-    space: Option<&str>,
-) -> Result<(), crate::backfill::BackfillRefusal> {
-    for (bf, entity) in fills {
-        let worker = crate::backfill::Backfill {
-            pool: target,
-            step,
-            version: to,
-            fill: bf,
-            entity,
-            settings: &ctx.settings,
-            functions: ctx.functions.clone(),
-            keys: ctx.keys.clone(),
-            space,
-        };
-        worker.ensure().await?;
-        worker.restart().await?;
-    }
-    Ok(())
-}
-
 /// Render the move's overlays and what its close needs, as `$moves.overlay`
 /// keeps them. A function fill has no per-row mapping: the forward
-/// overlay empties its column on each write, for the catch-up. `None`
+/// overlay empties its column on each write, for the catch-up. So has a
+/// tree's path. `None`
 /// when the receipt names a field the versions do not declare.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -531,8 +393,10 @@ pub fn render(
         // made required (B5) keeps what the version before writes; an
         // empty one is filled at the catch-up. Nothing is guarded: the new
         // version's `required` waits for the catch-up and the close.
-        if matches!(bf.mapping, sa::FillMapping::Function { .. }) {
-            if bf.code != "B5" {
+        // A tree's path is the same: emptied, and worked out again.
+        // An `acl` step fills no column: the creator is on the log.
+        if bf.mapping.by_catch_up() {
+            if bf.code != "B5" && bf.creator().is_none() {
                 slot(&mut forward, &bf.entity)
                     .1
                     .push(json!([bf.column, "NULL"]));
@@ -543,7 +407,9 @@ pub fn render(
         let col = q(&bf.column);
         let set = match bf.code {
             // An optional field made required keeps what a row holds.
+            // So does a value the migration makes: another each time.
             "B5" => format!("coalesce({col}, ({sql}))"),
+            _ if bf.is_migration_value() => format!("coalesce({col}, ({sql}))"),
             _ => format!("({sql})"),
         };
         let e = slot(&mut forward, &bf.entity);
@@ -612,6 +478,26 @@ pub fn render(
             orphans.push(json!({
                 "entity": m.entity, "field": f, "columns": [old.column()],
                 "sealed": old.sealed || old.private,
+            }));
+        }
+    }
+    // A field Y makes optional and X requires (B6): X is held to its own
+    // rule, which the database no longer holds, and through the soak so is
+    // Y, so a revert finds a value in every row.
+    for e in &y.schema.entities {
+        let Some(was) = x.schema.native(&e.name) else {
+            continue;
+        };
+        for f in e.declared().filter(|f| f.optional) {
+            if !was.field(&f.name).is_some_and(|o| !o.optional) {
+                continue;
+            }
+            let holds = format!("{} IS NOT NULL", q(&f.column()));
+            slot(&mut forward, &e.name).2.push(json!({
+                "holds": holds, "field": f.name, "rule": ordo_exec::overlay::RELAXED_RULE,
+            }));
+            slot(&mut reverse, &e.name).2.push(json!({
+                "holds": holds, "field": f.name, "rule": "is required",
             }));
         }
     }
@@ -824,6 +710,10 @@ async fn expanded(target: &Pool, overlay: &Value) -> Result<bool, EvolveRefusal>
         .flatten()
         .filter_map(BackfillStep::from_json)
         .all(|bf| {
+            // An `acl` step makes its access table; the entity was there.
+            if let Some(g) = bf.creator() {
+                return live.table(&g.access.link).is_some();
+            }
             live.table(&bf.entity).is_some_and(|t| {
                 bf.copy_from().is_some()
                     || bf.part_of().is_some()
@@ -838,20 +728,9 @@ async fn expanded(target: &Pool, overlay: &Value) -> Result<bool, EvolveRefusal>
 /// Raise the pin fence in the tenant's database to `epoch`: a node still
 /// under an older pin, with the older overlays, writes nothing more there.
 pub async fn raise_fence(target: &Pool, space: &str, epoch: i64) -> Result<(), EvolveRefusal> {
-    target
-        .rows(ordo_exec::PIN_FENCE_DDL)
+    raise_fences(target, &[(space.to_string(), epoch)])
         .await
-        .map_err(|e| EvolveRefusal::Store(ordo_exec::store_fault(e)))?;
-    target
-        .rows(&format!(
-            "INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {epoch}) \
-             ON CONFLICT (\"space\") DO UPDATE \
-             SET \"epoch\" = GREATEST(\"$pin_fence\".\"epoch\", EXCLUDED.\"epoch\")",
-            sql_lit(space)
-        ))
-        .await
-        .map_err(|e| EvolveRefusal::Store(ordo_exec::store_fault(e)))?;
-    Ok(())
+        .map_err(|e| EvolveRefusal::Store(ordo_exec::store_fault(e)))
 }
 
 // ── the move ─────────────────────────────────────────────────────────────
@@ -1131,11 +1010,13 @@ impl RunMove<'_> {
             .flatten()
             .filter_map(|s| s.as_str().map(String::from))
             .collect();
+        let backfills = crate::creator_lineage::with_origins(cx.control, &x, backfills).await?;
         let held = crate::evolve::held_of(&receipt);
         let maps = sa::MapStep::all_of(&receipt);
-        let entities = crate::evolve::entity_renames(&receipt);
+        let entities = crate::creator_lineage::entity_renames(&receipt);
         self.probe_unparsed(&y, &backfills, &maps).await?;
         self.probe_unmatched(&backfills).await?;
+        self.probe_trees(&backfills).await?;
         let Some(overlay) = render(
             &x,
             &y,
@@ -1256,6 +1137,24 @@ impl RunMove<'_> {
         Ok(())
     }
 
+    /// An entity that becomes a tree (`forward-gaps` ask 5): a row that
+    /// reaches no root stops the move before it opens.
+    async fn probe_trees(&self, backfills: &[BackfillStep]) -> Result<(), EvolveRefusal> {
+        for t in backfills.iter().filter_map(BackfillStep::tree) {
+            let probed = Box::pin(t.probe(self.target))
+                .await
+                .map_err(|e| self.fail(e.into()))?;
+            if let sa::Probe::Dirty { lines, .. } = probed {
+                return Err(self.fail(crate::backfill::BackfillRefusal::TreeBroken {
+                    entity: t.entity.to_string(),
+                    lines,
+                    fix: t.fix(),
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// The expand, the held indexes and checks, and the move into
     /// `backfilling`.
     async fn expand(
@@ -1363,9 +1262,9 @@ impl RunMove<'_> {
     ) -> Result<bool, EvolveRefusal> {
         let (tenant, plan, ctx, v, target) =
             (self.tenant, self.plan, self.ctx, self.v, self.target);
-        let by_function = matches!(bf.mapping, sa::FillMapping::Function { .. });
+        let by_catch_up = bf.mapping.by_catch_up();
         // A function reads the old fields of a split it fills a part of.
-        let Some(entity) = (if by_function {
+        let Some(entity) = (if by_catch_up {
             function_entity(x, y, &bf.entity, maps)
         } else {
             y.schema.native(&bf.entity).cloned()
@@ -1381,11 +1280,12 @@ impl RunMove<'_> {
             settings: &ctx.settings,
             functions: ctx.functions.clone(),
             keys: ctx.keys.clone(),
-            // A function walks the tenant's rows alone; an expression's
-            // copy runs once for the database (`$fills` keeps the rest).
-            space: if by_function { self.walk_space() } else { None },
+            // A function, or a tree, walks the tenant's rows alone; an
+            // expression's copy runs once for the database (`$fills` keeps
+            // the rest).
+            space: if by_catch_up { self.walk_space() } else { None },
         };
-        let progress = match Box::pin(worker.run()).await {
+        let progress = match Box::pin(worker.run_with(&ctx.creators)).await {
             Ok(p) => p,
             Err(e) => {
                 let _ = v
@@ -1402,7 +1302,7 @@ impl RunMove<'_> {
             reports.push(report);
             return Ok(false);
         }
-        if by_function {
+        if by_catch_up {
             // Verified after the switch, at the catch-up: a row the
             // version before wrote since the copy waits for it.
             report["catchUp"] = json!("the copy");
@@ -1554,93 +1454,45 @@ impl RunMove<'_> {
         let hold = if fills.is_empty() {
             None
         } else {
-            let max = ctx.settings.switch_hold_max;
-            let started = std::time::Instant::now();
-            let exceeded = || {
-                cx.err(
-                    tenant,
-                    &plan.from,
-                    &plan.to,
+            let refused =
+                |class, why, transient| cx.err(tenant, &plan.from, &plan.to, class, why, transient);
+            let (held, caught) = hold_and_catch_up(
+                target,
+                &plan.digest,
+                &plan.to,
+                fills,
+                ctx,
+                self.walk_space(),
+            )
+            .await
+            .map_err(|e| match e {
+                NotHeld::Exceeded(max) => refused(
                     "switch_hold_exceeded",
                     format!(
                         "the switch held the tenant's writes for {}s, the most \
-                         `{}` allows, and the last catch-up had not ended. The writes \
+                         `{setting}` allows, and the last catch-up had not ended. The writes \
                          were released and the tenant serves `{}`. Run the move again \
                          (`ordo evolve --tenant {tenant} --to {}`), or raise the bound \
-                         (`ordo versions set {} 30s --reason \"...\"`)",
+                         (`ordo versions set {setting} 30s --reason \"...\"`)",
                         max.as_secs(),
-                        crate::backfill::SWITCH_HOLD_MAX_SETTING,
                         plan.from,
                         plan.to,
-                        crate::backfill::SWITCH_HOLD_MAX_SETTING,
+                        setting = crate::backfill::SWITCH_HOLD_MAX_SETTING,
                     ),
                     true,
-                )
-            };
-            // A bound at or above the statement timeout (stored before the
-            // timeout was lowered) would time held writes out: refused,
-            // nothing held, the tenant on the version before.
-            crate::backfill::check_hold_under_timeout(max, target.limits().statement_timeout)
-                .map_err(|e| {
-                    cx.err(
-                        tenant,
-                        &plan.from,
-                        &plan.to,
-                        "invalid_param",
-                        e.to_string(),
-                        false,
-                    )
-                })?;
-            let held = match hold_writes(target, max).await {
-                Ok(tx) => tx,
-                Err(e)
-                    if e.is_lock_timeout()
-                        || matches!(e, ordo_exec::PoolError::StatementTimeout(_)) =>
-                {
-                    return Err(exceeded())
-                }
-                Err(e) => {
-                    return Err(cx.err(
-                        tenant,
-                        &plan.from,
-                        &plan.to,
-                        "store_failed",
-                        format!("holding the tenant's writes for the switch: {e}"),
-                        true,
-                    ))
-                }
-            };
-            let left = max.saturating_sub(started.elapsed());
-            let caught = tokio::time::timeout(
-                left,
-                Box::pin(catch_up(
-                    target,
-                    &plan.digest,
-                    &plan.to,
-                    fills,
-                    ctx,
-                    CatchUp::Held,
-                    self.walk_space(),
-                )),
-            )
-            .await;
-            match caught {
-                Ok(Ok(mut caught)) => {
-                    let ms = started.elapsed().as_millis() as u64;
-                    for r in &mut caught {
-                        r["heldMs"] = json!(ms);
-                    }
-                    reports.extend(caught);
-                }
-                Ok(Err(e)) => {
-                    let _ = held.rollback().await;
-                    return Err(fail(e));
-                }
-                Err(_) => {
-                    let _ = held.rollback().await;
-                    return Err(exceeded());
-                }
-            }
+                ),
+                // A bound at or above the statement timeout (stored before
+                // the timeout was lowered) would time held writes out:
+                // refused, nothing held, the tenant on the version before.
+                NotHeld::Bound(e) => refused("invalid_param", e.to_string(), false),
+                NotHeld::Fill(e) => fail(e),
+                NotHeld::Store(e) => refused(
+                    "store_failed",
+                    format!("holding the tenant's writes for the switch: {e}"),
+                    true,
+                ),
+            })?;
+            reports.extend(caught);
             Some(held)
         };
         Ok(hold)
@@ -1744,6 +1596,24 @@ pub fn has_reverse_function(m: &Move) -> bool {
                 .flatten()
                 .filter_map(sa::MapStep::from_json)
                 .any(|m| m.reverse.iter().any(|r| r.function().is_some()))
+        })
+        .unwrap_or(false)
+}
+
+/// Whether a move's step has a fill its catch-ups make
+/// ([`sa::FillMapping::by_catch_up`]): once its revert is over, the fill is
+/// opened again and an `acl` step's grants are taken back
+/// ([`after_revert`]).
+pub fn has_catch_up(m: &Move) -> bool {
+    serde_json::from_str::<Value>(&m.overlay)
+        .ok()
+        .map(|o| {
+            o["backfills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(BackfillStep::from_json)
+                .any(|b| b.mapping.by_catch_up())
         })
         .unwrap_or(false)
 }
@@ -1922,7 +1792,8 @@ async fn reverse_walk(
 /// What a revert does once the pin is back: the last reverse walk, over
 /// the rows the new version wrote while the first ran, and each function
 /// fill opened again, so the next switch's catch-up reads every row: the
-/// version before writes them again. Run again, it does the same.
+/// version before writes them again. An `acl` step's own grants go
+/// ([`crate::backfill::Backfill::take_back`]). Run again, it does the same.
 async fn after_revert(
     target: &Pool,
     m: &Move,
@@ -1932,6 +1803,20 @@ async fn after_revert(
     space: Option<&str>,
 ) -> Result<(), crate::backfill::BackfillRefusal> {
     reverse_walk(target, m, reverses, ctx, space).await?;
+    for (bf, entity) in fills {
+        let worker = crate::backfill::Backfill {
+            pool: target,
+            step: &m.step,
+            version: &m.to,
+            fill: bf,
+            entity,
+            settings: &ctx.settings,
+            functions: None,
+            keys: None,
+            space,
+        };
+        worker.take_back().await?;
+    }
     reopen(target, &m.step, &m.to, fills, ctx, space).await
 }
 
@@ -2100,7 +1985,7 @@ pub async fn move_own_space(
             let Some(bf) = BackfillStep::from_json(r) else {
                 continue;
             };
-            if !matches!(bf.mapping, sa::FillMapping::Function { .. }) {
+            if !bf.mapping.by_catch_up() {
                 continue;
             }
             if !rm.backfill_one(&x, &y, &maps, &bf, &mut reports).await? {
@@ -2111,7 +1996,7 @@ pub async fn move_own_space(
             .await?;
         let hold = rm.hold_for_switch(&fills, &mut reports).await?;
         let at = ordo_exec::clock::now_secs();
-        let epoch = match v.pin_own(home, &plan.to, rollout, actor, at).await {
+        let epoch = match v.pin_own_held(home, &plan.to, rollout, actor, at).await {
             Ok(_) => v.own_pin().await?.map(|(_, _, e)| e).unwrap_or(0),
             Err(e) => {
                 if let Some(h) = hold {
@@ -2153,7 +2038,9 @@ impl OwnBack {
     /// the `to` of a step from `version` a tenant on the deployment's own
     /// database soaks on, and the step's reverse is a backend function, the
     /// first walk over its rows. `None` when there is nothing to put back
-    /// this way. With no functions on the node, refused by name.
+    /// this way. With no functions on the node, refused by name. A step with
+    /// a fill its catch-ups make and no reverse function has only the part
+    /// after ([`OwnBack::after`]).
     pub async fn before(
         control: &Pool,
         version: &str,
@@ -2178,10 +2065,14 @@ impl OwnBack {
                 && m.to == on
                 && m.phase == MovePhase::Soaking
                 && shared.contains(&m.space)
-                && has_reverse_function(m)
+                && (has_reverse_function(m) || has_catch_up(m))
         }) else {
             return Ok(None);
         };
+        // Nothing to compute: what is left runs after the pin moves.
+        if !has_reverse_function(&m) {
+            return Ok(Some(OwnBack { home, m }));
+        }
         let Some(ctx) = ctx.filter(|c| c.functions.is_some()) else {
             return Err(EvolveRefusal::Run {
                 database: home.clone(),
@@ -2531,13 +2422,26 @@ impl Closing<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         for (bf, _) in fills {
+            // An `acl` step leaves no column empty: what it has not given
+            // out is the rows of a space whose own walk has not ended.
+            let empty = match bf.creator() {
+                None => format!("{} IS NULL", q(&bf.column)),
+                Some(_) => format!(
+                    "NOT EXISTS (SELECT 1 FROM \"$backfills\" b WHERE b.\"step\" = {} AND \
+                     b.\"entity\" = {} AND b.\"field\" = {} AND b.\"space\" = {t}.{sp} AND \
+                     b.\"state\" = 'done')",
+                    sql_lit(&self.m.step),
+                    sql_lit(&bf.entity),
+                    sql_lit(&bf.field),
+                    t = q(&bf.entity),
+                ),
+            };
             let rows = self
                 .target
                 .rows(&format!(
-                    "SELECT {sp}, count(*) FROM {t} WHERE {c} IS NULL AND {sp} NOT IN ({closing}) \
+                    "SELECT {sp}, count(*) FROM {t} WHERE {empty} AND {sp} NOT IN ({closing}) \
                      GROUP BY {sp} ORDER BY {sp} LIMIT 5",
                     t = q(&bf.entity),
-                    c = q(&bf.column),
                 ))
                 .await
                 .map_err(|e| self.run_err("internal", format!("`{}`: {e}", bf.entity)))?;
@@ -2869,8 +2773,7 @@ fn spaces_count(n: usize) -> String {
 
 /// Whether two pools reach one database.
 pub fn same_database(a: &Pool, b: &Pool) -> bool {
-    let (a, b) = (a.config(), b.config());
-    a.host == b.host && a.port == b.port && a.db == b.db
+    a.same_database(b)
 }
 
 /// **A fill on the deployment's own database keeps every space current**
@@ -2915,8 +2818,8 @@ async fn record_fills(target: &Pool, overlay: &Value, from: &str, to: &str) -> R
                 // A field a backend function fills is emptied by each
                 // write of a space still on the version before, never
                 // required of it: that space's own move computes it.
-                let function = matches!(b.mapping, sa::FillMapping::Function { .. });
-                let (required, absent) = if function {
+                // So does its move work out a tree's path.
+                let (required, absent) = if b.mapping.by_catch_up() {
                     (false, b.code == "B12")
                 } else if b.code == "B12" {
                     let guarded = e["guards"]
@@ -3192,17 +3095,7 @@ async fn land_uniques(
 /// The tenants in the deployment's own database, with their versions:
 /// every pinned tenant with no database of its own.
 pub(crate) async fn shared_spaces(control: &Pool) -> Result<Vec<(String, String)>, EvolveRefusal> {
-    let own: std::collections::BTreeSet<String> = match ordo_exec::spacedb::all(control).await {
-        Ok(a) => a.into_iter().map(|(s, _)| s.0).collect(),
-        Err(e) if e.is_missing_table() => Default::default(),
-        Err(e) => return Err(EvolveRefusal::Store(ordo_exec::store_fault(e))),
-    };
-    let (pins, _) = Versions::on(control).all_pins().await?;
-    Ok(pins
-        .into_iter()
-        .filter(|(s, _, _)| !own.contains(s))
-        .map(|(s, v, _)| (s, v))
-        .collect())
+    Ok(Versions::on(control).shared_spaces().await?)
 }
 
 /// Every soak of `m`'s step on the deployment's own database: they close

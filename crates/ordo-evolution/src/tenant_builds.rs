@@ -346,7 +346,7 @@ impl<'a> TenantBuilds<'a> {
     ) -> Result<Moved, BuildRefusal> {
         let name = check_name(name)?;
         let reason = crate::versions::check_reason(reason)?;
-        let versions = Versions::on(self.pool());
+        let versions = Versions::on(self.pool()).reaching(self.ops.pools.as_ref());
         let version = versions.resolve(version).await?;
         versions.require_arrival(&version).await?;
         let existing = match self.get(&name).await {
@@ -417,7 +417,7 @@ impl<'a> TenantBuilds<'a> {
             }
             None => {}
         }
-        let versions = Versions::on(self.pool());
+        let versions = Versions::on(self.pool()).reaching(self.ops.pools.as_ref());
         // A tenant there is, serving: its pin answers.
         if versions.pin_of(space).await?.is_none() {
             return Err(VersionRefusal::NoTenant {
@@ -463,7 +463,7 @@ impl<'a> TenantBuilds<'a> {
                 space: space.to_string(),
             });
         };
-        let versions = Versions::on(self.pool());
+        let versions = Versions::on(self.pool()).reaching(self.ops.pools.as_ref());
         let Some(active) = versions.active_version().await? else {
             return Err(VersionRefusal::NotStored {
                 asked: "the active version".into(),
@@ -483,7 +483,20 @@ impl<'a> TenantBuilds<'a> {
             .await
         {
             Ok(_) | Err(VersionRefusal::NoTenant { .. }) => {}
-            Err(e) => return Err(e.into()),
+            // It still serves the build's version, so the build keeps it.
+            Err(e) => {
+                self.pool()
+                    .rows(&format!(
+                        "INSERT INTO \"$tenant_build_members\" (\"space\", \"build\", \
+                         \"actor\", \"at\") VALUES ({}, {}, {}, {at}) \
+                         ON CONFLICT (\"space\") DO NOTHING",
+                        sql_lit(space),
+                        sql_lit(&build),
+                        sql_lit(actor),
+                    ))
+                    .await?;
+                return Err(e.into());
+            }
         }
         Ok(Moved {
             build,
@@ -564,7 +577,15 @@ impl<'a> TenantBuilds<'a> {
             Err(e) => return Err(e.into()),
         };
         if spaces.iter().any(|s| !own.contains(s)) {
-            match sa::schema_state(self.pool(), &program.schema).await {
+            match sa::state_of(
+                self.pool(),
+                self.pool(),
+                version,
+                Some(spaces),
+                &program.schema,
+            )
+            .await
+            {
                 Ok(sa::SchemaState::Matches { .. }) => {}
                 Ok(other) => {
                     return Err(BuildRefusal::DeploymentBehind {
@@ -604,7 +625,7 @@ impl<'a> TenantBuilds<'a> {
             sa::bring_forward_from(&target, Some(self.pool()), &program, actor, op)
                 .await
                 .map_err(|e| behind(format!("{}: {}", e.class, e.why), e.transient))?;
-            match sa::schema_state(&target, &program.schema).await {
+            match sa::state_of(&target, self.pool(), version, None, &program.schema).await {
                 Ok(sa::SchemaState::Matches { .. }) => {}
                 Ok(other) => return Err(behind(format!("still_behind: {other:?}"), false)),
                 Err(e) => return Err(behind(format!("it cannot be read ({e})"), true)),

@@ -10,6 +10,7 @@ use ordo_exec::{sql_lit, PoolError};
 use super::pin_lock::{active_in, pin_lock_sql, repin, repin_sql, PINNED_STATES};
 use super::revocations::{ensure_revocations, mark_in, mark_sql};
 use super::*;
+use crate::tree_places::{Moving, PlacesRefusal};
 
 /// Where an open move stands (`$moves.phase`, §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +328,46 @@ impl<'a> Versions<'a> {
         if spaces.is_empty() {
             return Ok(vec![]);
         }
+        // A tenant whose database makes a tree of rows its version writes
+        // flat: its writes are held while its pin moves, one database at a
+        // time. One that cannot be held says why on its move and stays.
+        let mut moved = Vec::new();
+        let mut rest = Vec::new();
+        for space in spaces {
+            match self.hold_places(to, Moving::Tenant(space)).await {
+                Ok(None) => rest.push(space.clone()),
+                Ok(Some(held)) => {
+                    moved.extend(
+                        self.finish_moves_in(std::slice::from_ref(space), to, actor, at)
+                            .await?,
+                    );
+                    self.release_places(held).await?;
+                }
+                Err(VersionRefusal::Places(e)) => {
+                    let phase = if e.transient() {
+                        MovePhase::Waiting
+                    } else {
+                        MovePhase::Refused
+                    };
+                    self.note_move(space, to, phase, &e.to_string()).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !rest.is_empty() {
+            moved.extend(self.finish_moves_in(&rest, to, actor, at).await?);
+        }
+        Ok(moved)
+    }
+
+    /// The pins of [`Versions::finish_moves`], in one transaction.
+    async fn finish_moves_in(
+        &self,
+        spaces: &[String],
+        to: &str,
+        actor: &str,
+        at: u64,
+    ) -> Result<Vec<String>, VersionRefusal> {
         ensure_revocations(self.pool).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
@@ -755,6 +796,21 @@ impl<'a> Versions<'a> {
     ) -> Result<MovedOff, VersionRefusal> {
         ensure_revocations(self.pool).await?;
         ensure_build_tables(self.pool).await?;
+        // Where it goes, read before the pin lock: a hold is taken first.
+        let peek = self.pool.begin().await?;
+        let on = self.pin_of(space).await?.and_then(|p| p.version);
+        let mark = match &on {
+            Some(v) => mark_in(&peek, v).await?,
+            None => None,
+        };
+        let aimed = Self::move_target_in(&peek, space, mark.as_ref())
+            .await?
+            .map(|t| t.version);
+        peek.rollback().await?;
+        let places = match &aimed {
+            Some(to) => self.hold_places(to, Moving::Tenant(space)).await?,
+            None => None,
+        };
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         // A tenant build moves its own tenants (increment 16).
@@ -812,6 +868,14 @@ impl<'a> Versions<'a> {
                 stored: vec![],
             });
         };
+        if aimed.as_ref() != Some(&target.version) {
+            // Its target changed since it was read above. Asked again, the
+            // move reads the new one.
+            tx.rollback().await?;
+            return Err(VersionRefusal::Places(Box::new(
+                PlacesRefusal::TargetChanged,
+            )));
+        }
         if let Some(bad) = mark_in(&tx, &target.version).await? {
             tx.rollback().await?;
             return Err(VersionRefusal::TargetRevoked {
@@ -843,6 +907,9 @@ impl<'a> Versions<'a> {
         )
         .await?;
         tx.commit().await?;
+        if let Some(places) = places {
+            self.release_places(places).await?;
+        }
         let epoch = self.pin_of(space).await?.map(|p| p.epoch).unwrap_or(0);
         Ok(MovedOff {
             change: PinChange {

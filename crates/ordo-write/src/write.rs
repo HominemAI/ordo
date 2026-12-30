@@ -53,6 +53,7 @@ use ordo_syntax::{
 };
 use serde_json::{json, Value};
 
+use crate::creator_access::{members_sql, CreatorAccess};
 use crate::refuse;
 pub use crate::write_fail::WriteFail;
 use crate::Fixture;
@@ -403,6 +404,25 @@ enum Minting {
     },
 }
 
+/// The part of [`minted_id_sql`] that follows the entity's key.
+const MINTED_SQL: &str = "lpad(to_hex((extract(epoch FROM clock_timestamp()) * 1000)::bigint), \
+                          12, '0') || left(gen_random_uuid()::text, 8) \
+                          || left(gen_random_uuid()::text, 8) || '_000000000001'";
+
+/// **A fresh id of `key`'s kind as SQL**, another for each row: what a
+/// serving log's `mint` gives a create, for a statement that
+/// fills many rows at once (a migration's `newid`). The time in
+/// milliseconds, then 64 random bits where a log has its prefix, then the
+/// count: each row reads as the first id of a log of its own.
+pub fn minted_id_sql(key: &str) -> String {
+    format!("'{}_w' || {MINTED_SQL}", key.replace('\'', "''"))
+}
+
+/// Whether `sql` is [`minted_id_sql`] of some key.
+pub fn is_minted_id_sql(sql: &str) -> bool {
+    sql.ends_with(MINTED_SQL)
+}
+
 impl WriteLog {
     pub fn new() -> WriteLog {
         WriteLog {
@@ -597,7 +617,8 @@ impl WriteLog {
     /// minted in one log sort in the order they were minted, and an id
     /// minted a millisecond later in any log sorts after. Two logs in the
     /// same millisecond order by prefix, as two UUIDv7s in one millisecond
-    /// order by their random bits.
+    /// order by their random bits. [`minted_id_sql`] gives the same shape in
+    /// SQL: change the two together.
     pub(crate) fn mint(&mut self) -> String {
         let n = self.next();
         match &self.minting {
@@ -2619,42 +2640,20 @@ impl Fixture {
             None => false,
             Some(_) => self.caller_is_space_member(db, caller)?,
         };
-        if let Some(levels) = acl_root.filter(|_| grants) {
-            let top = levels.last().expect("acl has levels").clone();
-            let access = format!("{entity}Access");
-            let back = entity.strip_suffix('s').unwrap_or(entity).to_string();
-            let ae = self
-                .schema
-                .entity(&access)
-                .ok_or_else(|| format!("derived `{access}` missing"))?;
-            let aid = format!("{}_w{}", ae.key, log.mint());
+        if grants {
+            let access = CreatorAccess::of(&self.schema, entity)
+                .ok_or_else(|| format!("derived access entity of `{entity}` missing"))?;
+            let aid = format!("{}_w{}", access.key, log.mint());
             sql.push(format!(
-                "INSERT INTO {} ({}, {}, {}, {}, {}, {}) VALUES ({}, {}, {}, {}, {}, 1);",
-                q_ident(&access),
-                q_ident(ordo_schema::SPACE_COLUMN),
-                q_ident("id"),
-                q_ident(&back),
-                q_ident("member"),
-                q_ident("level"),
-                q_ident("rev"),
-                self.space_lit(),
-                sql_str(&aid),
-                sql_str(&id),
-                sql_str(caller),
-                sql_str(&top),
+                "{};",
+                access.insert_sql(&self.space().0, &[(&aid, &id, caller)])
             ));
-            let mut aimg: Image = BTreeMap::new();
-            aimg.insert("id".into(), LogValue::Id(aid.clone()));
-            aimg.insert("rev".into(), LogValue::Int(1));
-            aimg.insert(back, LogValue::Id(id.clone()));
-            aimg.insert("member".into(), LogValue::Id(caller.to_string()));
-            aimg.insert("level".into(), LogValue::Text(top));
             commands.push(PendingCommand {
-                entity_name: access,
-                row_id: aid,
+                row_id: aid.clone(),
+                entity_name: access.link.clone(),
                 kind: CommandKind::Create,
                 before: None,
-                after: Some(aimg),
+                after: Some(access.image(&aid, &id, caller)),
             });
         }
 
@@ -4033,14 +4032,7 @@ impl Fixture {
         if caller.is_empty() {
             return Ok(false);
         }
-        let rows = db.rows(&format!(
-            "SELECT {r} FROM {} WHERE {sp} AND {} = {} AND {r} IS NOT NULL",
-            q_ident("members"),
-            q_ident("id"),
-            sql_str(caller),
-            r = q_ident("role"),
-            sp = self.space_pred(),
-        ))?;
+        let rows = db.rows(&members_sql(&self.space().0, &[caller]))?;
         Ok(!rows.is_empty())
     }
 

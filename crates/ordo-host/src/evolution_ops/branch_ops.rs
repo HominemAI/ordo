@@ -250,6 +250,7 @@ pub async fn apply(
         ))
     })?;
     let moved = versions
+        .reaching(ops.pools.as_ref())
         .pin(&space, &version, caller, at)
         .await
         .map_err(|e| BranchRefusal::Tenant(format!("pinning the branch to {version}: {e}")))?;

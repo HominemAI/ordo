@@ -1673,6 +1673,12 @@ impl Pool {
         self.shared.cfg.clone()
     }
 
+    /// Whether two pools reach one database.
+    pub fn same_database(&self, other: &Pool) -> bool {
+        let (a, b) = (&self.shared.cfg, &other.shared.cfg);
+        a.host == b.host && a.port == b.port && a.db == b.db
+    }
+
     /// The observer this handle reports to, if any.
     pub fn observer(&self) -> Option<&dyn crate::metrics::AppendObserver> {
         self.observer.as_deref()

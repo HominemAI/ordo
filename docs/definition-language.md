@@ -715,7 +715,9 @@ the command, so history never depends on knowing what a default used to be.
 the set but the write path does not resolve them yet, so `ordo check` refuses
 them with `unsupported_default` (it used to accept them and fail when the
 schema was applied). Give the field its value on the statement that creates
-the row.
+the row. The rows already there when such a field is added get theirs from
+the stored plan (built 2026-12-29): see **A new required field over rows**
+under `prev`.
 
 ### Row invariants: `check` [settled]
 A shape may declare row-level invariants, compiled to database CHECK
@@ -2193,6 +2195,96 @@ entity customers (key: cust, prev: clients) {
   apply`. A level removed that rows still hold is refused, listing the
   value and its row count: map those rows to a level the new version
   keeps, through the app's own ops, first.
+- **A new required field over rows.** Ordo never chooses what the rows
+  already there get. The stored plan states it, and with no choice the step
+  is refused, naming the field and the flag:
+
+  | `--fill` | What each old row gets |
+  |---|---|
+  | `note.due=today` | the migration day, in UTC (a `date` field) |
+  | `note.seen=now` | the time of the migration (a `datetime` field) |
+  | `note.code=newid` | a fresh id of its own, like the ids a create gives (an `id` field) |
+  | `note.due=2026-01-01` or `note.heading=title` | the value you state, or one from the row's own fields |
+  | `note.heading=fn headline` | what a backend function answers |
+
+  - `today`, `now` and `newid` were built 2026-12-29. The day is the one the
+    row was filled on, so a fill that runs past midnight UTC gives 2 days.
+  - A row that has a value keeps it. A row the version before adds while a
+    tenant moves gets its value when it is written.
+  - The receipt marks these 3 as not reproducible: staging gets other values.
+  - A field of the row named `today`, `now` or `newid` is read as that field.
+- **A required field becomes optional** (built 2026-12-29). Add the `?` and
+  apply. No row changes, so `ordo apply` makes the change itself.
+  - While 2 versions serve, each keeps its own rule. The version before still
+    refuses a write that leaves the field empty.
+  - Going back to a version that requires the field is refused while a row
+    holds no value. The refusal names the tenant, how many rows, the query
+    that lists them, and the fix.
+  - Each tenant is asked for its own rows. After an aborted rollout, one
+    tenant's empty rows do not hold back another.
+  - The rows are asked again with the database's writes held, and the pin
+    moves behind that hold, so no empty row arrives in between
+    (`backfill.switch_hold_max`).
+  - A later version that requires it again is a new required field over rows:
+    state `--fill`.
+- **`acl` is added to an entity that has rows** (built 2026-12-29). Add the
+  `acl` line and run the stored plan (`ordo evolve`, a tenant's move or a
+  rollout).
+  - Each row's creator gets the top level on it, as at a create (§acl,
+    "Bootstrap"). The creator is read from the tenant's command log, under
+    each name the entity had and the entity it was split from.
+  - These rows get no access row, so only the tenant's owners reach them: a
+    row whose creation is pruned from the log, one made by an import, a
+    routine or the system, and one made by a person who is not a member now
+    (a guest, or one who left or was erased).
+  - The receipt counts those rows and lists each with why. The pre-check
+    gives the counts per tenant. Neither names a person.
+  - Who made the row is all the step asks. A creator the app no longer shows
+    a row to, because it was reassigned or a custom guard hides it, gets the
+    top level on it again. The pre-check says so. Remove those access rows
+    after the move.
+  - A suspended member gets their rows. The suspension is what stops them.
+  - Each grant is on the tenant's log, by the system and the step.
+  - A log that does not verify stops its own tenant and no other: each
+    tenant is moved singly, in its own database.
+  - The log is checked from its first stored entry: each entry must follow
+    the one before. No signature is read, so an altered entry is found, and
+    a tail cut off or a log written over whole is not. A row whose creation
+    was cut off goes to the owners. `ordo verify` holds the log against its
+    signed checkpoints; run it first if the database may have been touched.
+  - After `ordo evolve --run`, or after a rollback, the version before
+    serves. Rows it adds are given out when the pin moves to the version
+    with `acl`, with the writes of the database held, as for a tree.
+  - A revert in the soak takes back what the step granted. A grant a person
+    made or changed stays. Access taken away from a creator does not come
+    back at the next move, whether a person, a routine or a function took it.
+    A row split off another counts what was taken on the whole.
+  - The version before still deletes a row that has access rows. They go with
+    it.
+- **An entity becomes a tree** (built 2026-12-29). Declare the parent ref
+  first, without `tree`, and set it on the rows. Then add `tree` in the next
+  version:
+
+  ```
+  parent -> category?        # 1.0.0
+  parent -> category? tree   # 1.1.0
+  ```
+
+  - Each row's path and depth are worked out from its parent. A row with no
+    parent is a root.
+  - The rules are the ones a write meets: no cycle, a parent that exists, at
+    most 64 levels. The pre-check lists the rows that break one, with why,
+    and the step waits until they are fixed through the app's own ops.
+  - It runs from a stored plan (`ordo evolve`, a tenant's move or a
+    rollout). While a tenant moves, the version before keeps writing.
+    Moving one row places its whole subtree again before the switch.
+  - After `ordo evolve --run` the version before still serves, until the
+    activation, the rollout's step or the pin. That change holds the writes
+    of the database, works every place out again, and moves the pin. It is
+    refused with `tree_rows_broken` when a row reaches no root.
+  - A revert in the soak loses nothing: both versions keep the parent.
+  - A change made to its rows before the step can no longer be undone
+    (`unrevertable_tree`). The receipt says so.
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:
@@ -2470,6 +2562,14 @@ serving, nothing is checked and the program is created as declared:
 | `split_default_required` | a moved field required with no default |
 | `split_needs_stored_plan`, `split_needs_move` | an entity split through `ordo apply`, or `ordo evolve --run` |
 | `entity_split_needs_whole` | two or more entities `(prev: x)` with `x` gone |
+| `fill_required` | a new required field whose default is worked out at the write (a sealed field's is), with no `--fill` for the rows already there |
+| `acl_needs_stored_plan` | `acl` added through `ordo apply` to an entity with rows |
+| `acl_with_rename` | `acl` added to an entity the same version renames |
+| `creator_log_unread` | `acl` added, and a tenant's command log does not verify |
+| `tree_parent_required` | `tree` on an entity that had no parent ref in the version before |
+| `tree_needs_stored_plan` | an entity made a tree through `ordo apply` |
+| `tree_rows_broken` | a row in a cycle, under a parent that is not there, or more than 64 levels down, written since the pre-check |
+| `tree_places_unheld` | a pin onto a tree from a command that does not reach the tenant's own database, so its writes cannot be held |
 | `map_fill_required` | a split's or a merge's new field with no `--fill` |
 | `one_way_unconfirmed` | an old field with no `--reverse`, and no `--one-way` |
 | `map_needs_stored_plan`, `map_needs_move` | a split or a merge through `ordo apply`, or `ordo evolve --run` |

@@ -144,6 +144,14 @@ Nothing else changes at that moment: every existing value still opens, because t
 
 Two rotations run at the same time mint two epochs, each with its own pass. Neither replaces the other's key, so nothing sealed under either is lost.
 
+**Running servers follow without a restart.** The command runs in a process of its own, so each server learns of the new epoch in one of three ways:
+
+- **A notice.** The rotation notifies every server as it commits. Each reads the space's keys again on their next use.
+- **A refresh.** Every server reads all wrapped keys again every `ORDO_KEYS_REFRESH_SECS` (30 s), so a missed notice costs at most that long.
+- **A look before a refusal.** A value under an epoch a server does not hold makes it read the keys again once. Only then does it say the epoch is not available.
+
+A destroyed epoch reaches the servers by the same notice and the same refresh.
+
 ### Watch the pass
 
 The `keys.reseal` worker runs on every deployment, leader-only, and moves one chunk per tick (`ORDO_RESEAL_CHUNK` rows, default 256; `ORDO_RESEAL_PAUSE_MS` between chunks, default 250). It needs no write barrier: writes always seal under the newest epoch, and every update the pass makes is a compare-and-set on the old envelope bytes, so a row written while the pass runs is skipped rather than overwritten.
@@ -182,6 +190,8 @@ destroyed. Destroy only after a backup taken since the re-seal completed.
 to proceed: add `--confirm acme:3`
 ```
 
+Wait longer than `ORDO_KEYS_REFRESH_SECS` between a rotation and destroying the epoch it replaced. A server that missed the notice seals under the old epoch until its next refresh, and `destroy` cannot see a value that is written after it counted.
+
 The token names the space and the epoch, so a command copied from another space refuses. With the token, the wrapped DEK is deleted, and every envelope still sealed under it anywhere (a captured copy, an old backup) can never be opened again: this is the post-compromise recovery the envelope design exists for, and the same property that makes losing key material unrecoverable. The destruction is recorded in the space's security-event stream.
 
 ### A tenant with a database of its own
@@ -193,8 +203,9 @@ Counting and re-sealing a tenant's own database is not built yet. The keys are i
 | `status` | lists the epochs, and gives no counts and no standing |
 | `reseal` | refuses, and enqueues nothing |
 | `destroy` | refuses, and destroys nothing |
+| `rotate` | mints the next epoch, and says it cannot count what is under the old one |
 
-`rotate` mints the next epoch and new writes seal under it. The pass it enqueues does not move the tenant's rows, and the counts it prints are not the tenant's. Keep every epoch: the old ones are still needed to read the rows.
+New writes seal under the epoch `rotate` minted. The pass it enqueues does not move the tenant's rows. Keep every epoch: the old ones are still needed to read the rows.
 
 ### What the pass never does
 

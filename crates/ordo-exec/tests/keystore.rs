@@ -390,9 +390,7 @@ fn seal(p: &LocalKeyProvider, space: &SpaceId, value: &[u8]) -> Vec<u8> {
     .expect("sealed")
 }
 
-/// Open with a provider that starts from the rows alone.
-fn open_afresh(db: &str, space: &SpaceId, sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
-    let p = provider(db);
+fn open(p: &LocalKeyProvider, space: &SpaceId, sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
     let lease = p.release(space, Purpose::Read, "once").expect("lease");
     p.open_at(
         &lease,
@@ -401,6 +399,11 @@ fn open_afresh(db: &str, space: &SpaceId, sealed: &[u8]) -> Result<Vec<u8>, KeyE
         ordo_crypto::Anchor::Row("r1"),
         sealed,
     )
+}
+
+/// Open with a provider that starts from the rows alone.
+fn open_afresh(db: &str, space: &SpaceId, sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
+    open(&provider(db), space, sealed)
 }
 
 /// What runs between a store's first look for an SMK and its answer.
@@ -618,4 +621,145 @@ async fn an_erasure_that_waited_for_a_rotation_leaves_no_key() {
         "a key outlived the erasure"
     );
     p.create_space(&space).expect("the id takes custody again");
+}
+
+// ── a rotation reaches the replicas that are running (2026-12-30) ────────
+
+/// Two replicas over one database. One rotates and seals; the other was open
+/// before that, and holds a cache that ends at epoch 1. It answered "epoch 2
+/// is not available", which reads as a destroyed key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_store_opens_what_another_sealed_after_a_rotation() {
+    const DB: &str = "ordo_rt_keystore_rotated_open";
+    prepared(DB).await;
+    let space = SpaceId("acme".into());
+    let rotating = provider(DB);
+    rotating.create_space(&space).expect("custody");
+    let running = provider(DB);
+    assert_eq!(running.current_epoch(&space).expect("epoch"), 1);
+
+    assert_eq!(rotating.rotate(&space, "test").expect("rotates"), 2);
+    let sealed = seal(&rotating, &space, b"under 2");
+
+    assert_eq!(open(&running, &space, &sealed).expect("opens"), b"under 2");
+    // And what it seals from here is under the new epoch too.
+    let mine = seal(&running, &space, b"mine");
+    assert_eq!(ordo_crypto::envelope_epoch(&mine), Some(2));
+
+    // An epoch nobody holds is still refused, as itself.
+    rotating.destroy_epoch(&space, 1).expect("destroyed");
+    let mut gone = sealed.clone();
+    gone[0] = 9;
+    assert!(matches!(
+        open(&running, &space, &gone),
+        Err(KeyError::UnknownEpoch(9))
+    ));
+}
+
+/// A replica as the host runs one: on a shared pool, reading the whole table
+/// again every `every`.
+fn replica(pool: &Pool, every: std::time::Duration) -> LocalKeyProvider {
+    let store = PgKeyStore::open_on(pool.clone(), every).expect("the store opens");
+    LocalKeyProvider::new(MASTER, Box::new(store))
+}
+
+/// Wait up to 10 seconds for `space`'s current epoch to be `epoch` here.
+async fn reaches(p: &LocalKeyProvider, space: &SpaceId, epoch: u8) {
+    let started = std::time::Instant::now();
+    while p.current_epoch(space).expect("epoch") != epoch {
+        assert!(started.elapsed().as_secs() < 10, "never reached {epoch}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// With no notice heard, the refresh alone brings a rotation to a running
+/// replica, and takes away the key of an epoch destroyed elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_store_seals_under_the_new_epoch_after_its_refresh() {
+    const DB: &str = "ordo_rt_keystore_refresh";
+    let pool = prepared(DB).await;
+    let space = SpaceId("acme".into());
+    let command = provider(DB);
+    command.create_space(&space).expect("custody");
+    let running = replica(&pool, std::time::Duration::from_millis(100));
+    let old = seal(&running, &space, b"old");
+    assert_eq!(ordo_crypto::envelope_epoch(&old), Some(1));
+
+    command.rotate(&space, "test").expect("rotates");
+    reaches(&running, &space, 2).await;
+    let new = seal(&running, &space, b"new");
+    assert_eq!(ordo_crypto::envelope_epoch(&new), Some(2));
+
+    command.destroy_epoch(&space, 1).expect("destroyed");
+    let started = std::time::Instant::now();
+    while open(&running, &space, &old).is_ok() {
+        assert!(started.elapsed().as_secs() < 10, "epoch 1 still opens");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(matches!(
+        open(&running, &space, &old),
+        Err(KeyError::UnknownEpoch(1))
+    ));
+}
+
+/// A rotation and a destruction each announce the space, and a store that
+/// forgets it on that notice answers with the keys as they are now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_and_a_destruction_are_announced() {
+    const DB: &str = "ordo_rt_keystore_announced";
+    prepared(DB).await;
+    let space = SpaceId("acme".into());
+    let command = provider(DB);
+    command.create_space(&space).expect("custody");
+    let running = provider(DB);
+    let (_listener, mut heard) =
+        ordo_exec::jobs::listen(&cfg(DB), &[ordo_exec::jobs::KEYS_CHANNEL])
+            .await
+            .expect("listens");
+    let ten = std::time::Duration::from_secs(10);
+
+    command.rotate(&space, "test").expect("rotates");
+    let note = tokio::time::timeout(ten, heard.recv()).await;
+    assert_eq!(note.expect("in time").expect("a notice").payload, "acme");
+    running.forget(&space);
+    let sealed = seal(&running, &space, b"new");
+    assert_eq!(ordo_crypto::envelope_epoch(&sealed), Some(2));
+
+    command.destroy_epoch(&space, 1).expect("destroyed");
+    let note = tokio::time::timeout(ten, heard.recv()).await;
+    assert_eq!(note.expect("in time").expect("a notice").payload, "acme");
+}
+
+/// `ordo keys rewrap-master` leaves a running replica working. It holds the
+/// old master, so a refresh that took the new wrapping would stop every
+/// sealed read until a restart. It still learns of a rotation made under the
+/// new master, and of a space erased and made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_master_rewrap_leaves_a_running_store_working() {
+    const DB: &str = "ordo_rt_keystore_rewrap_running";
+    const NEW: &[u8] = b"the-master-key-after-the-rewrap-act";
+    let pool = prepared(DB).await;
+    let space = SpaceId("acme".into());
+    provider(DB).create_space(&space).expect("custody");
+    let running = replica(&pool, std::time::Duration::from_millis(100));
+    let sealed = seal(&running, &space, b"before");
+
+    let derive = ordo_crypto::master::derive_from_secret;
+    keystore::rewrap_master(&pool, &derive(MASTER), &derive(NEW), false)
+        .await
+        .expect("re-wrapped");
+    let command = LocalKeyProvider::new(NEW, Box::new(store(DB)));
+    command.rotate(&space, "test").expect("rotates");
+    reaches(&running, &space, 2).await;
+    assert_eq!(open(&running, &space, &sealed).expect("opens"), b"before");
+    running.forget(&space);
+    let mine = seal(&running, &space, b"after");
+    assert_eq!(open(&command, &space, &mine).expect("opens"), b"after");
+
+    // A new SMK is not the old one in another wrapping: this replica's
+    // master does not open it, and it must not go on under the erased one.
+    command.destroy_space(&space).expect("erased");
+    command.create_space(&space).expect("made again");
+    running.forget(&space);
+    assert!(matches!(open(&running, &space, &mine), Err(KeyError::Seal)));
 }

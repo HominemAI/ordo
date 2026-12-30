@@ -415,6 +415,7 @@ pub static NUMBERS: &[Number] = &[
     ordo_exec::settings::WRITE_ALONE_MAX,
     ordo_exec::settings::ERASE_WAIT,
     ordo_exec::settings::REGEX_MAX_LEN,
+    ordo_exec::settings::KEYS_REFRESH,
     ordo_exec::dial_gate::TENANT_DIAL_CONCURRENCY,
     ordo_exec::dial_gate::TENANT_DIAL_WAIT,
     ordo_metrics::observed_cost::MAX_OPS,

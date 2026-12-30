@@ -445,6 +445,16 @@ A node can serve more than one version at once. The active version is the one an
 - **A stored problem never stops a boot.** If a stored setting no longer fits what is applied, boot logs it, naming the setting, and serves on (owner, 2026-11-02: an upgrade never stops a running deployment).
 - **Per-node health.** `/health/deploy`, read with the deployment owner's token, lists each node with `alsoServing` (versions served beside the active one), `newTenant` (`versions.new_tenant` as that node last read it), and `notLoaded`: each version a pin names that the node could not load, with why. Their tenants are closed on that node until it loads. `loading` lists the versions the node is loading now, apart from the ones it serves.
 
+## Rotating Keys
+
+`ordo keys rotate` and `ordo keys destroy` need no restart. [How to Use Sealed Fields and Key Custody](howto-custody.md#key-rotation-and-crypto-erasure) has the commands.
+
+- **How a server learns of it.** The change notifies every server as it commits. Each server also reads all wrapped keys again every `ORDO_KEYS_REFRESH_SECS` (30 s, from 1 to 3600), so a missed notice costs at most that long.
+- **Values from another server.** A server that meets a value under an epoch it does not hold reads the keys again once before it refuses the value.
+- **If the read fails.** The server goes on with the keys it holds, logs `keys: not read again`, and tries at the next refresh.
+- **Before you destroy an epoch.** Wait longer than `ORDO_KEYS_REFRESH_SECS` after the rotation that replaced it. Until then a server that missed the notice may still seal under it.
+- **After `ordo keys rewrap-master`.** Running servers keep working with the master key they started with, and still follow rotations. Give them the new master before their next restart. A tenant made after the re-wrap opens on them only after that restart.
+
 ## Health Endpoints
 
 **`/health/live`**: process liveness.

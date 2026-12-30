@@ -733,11 +733,30 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         Err(e) => return Outcome::failed(format!("{e}\n")),
     };
     let old = new - 1;
-    let left = match s
-        .rt
-        .block_on(reseal::remaining(&s.pool, &schema, &s.space, old))
-    {
-        Ok(v) => v,
+    let pass = match s.rt.block_on(reseal::countable(&s.pool, &s.space)) {
+        Ok(()) => match s
+            .rt
+            .block_on(reseal::remaining(&s.pool, &schema, &s.space, old))
+        {
+            Ok(left) => format!(
+                "pass     enqueued: payloads {}, columns {}, blobrefs {}, objects {}\n{}\
+                 note     the deployment's keys.reseal worker moves them; \
+                 `ordo keys status --space {}` reports progress\n",
+                left.payloads,
+                left.columns,
+                left.blobrefs,
+                left.objects,
+                note.map(|n| format!("note     {n}\n")).unwrap_or_default(),
+                s.space.0,
+            ),
+            Err(e) => return Outcome::failed(format!("counting epoch {old}: {e}\n")),
+        },
+        Err(reseal::ResealError::RowsElsewhere { space, db }) => format!(
+            "pass     not counted: the rows of `{space}` are in its own database `{db}`, and \
+             this command reads only the database the keys are in\n\
+             note     re-sealing a tenant's own database is not built yet, so what is under \
+             epoch {old} stays there. Keep every epoch\n"
+        ),
         Err(e) => return Outcome::failed(format!("counting epoch {old}: {e}\n")),
     };
     let recorded = s.rt.block_on(record_custody(
@@ -748,18 +767,9 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         &format!("epoch_rotated {old}->{new} reason={reason}"),
     ));
     Outcome::ok(format!(
-        "space    {}\nrotated  {old} -> {new}\nreason   {reason}\npass     enqueued: \
-         payloads {}, columns {}, blobrefs {}, objects {}\n{}as       {}\naudit    {recorded}\n\
-         note     the deployment's keys.reseal worker moves them; \
-         `ordo keys status --space {}` reports progress\n",
-        s.space.0,
-        left.payloads,
-        left.columns,
-        left.blobrefs,
-        left.objects,
-        note.map(|n| format!("note     {n}\n")).unwrap_or_default(),
-        s.actor,
-        s.space.0,
+        "space    {}\nrotated  {old} -> {new}\nreason   {reason}\n{pass}as       {}\n\
+         audit    {recorded}\n",
+        s.space.0, s.actor,
     ))
 }
 

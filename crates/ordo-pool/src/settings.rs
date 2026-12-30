@@ -72,3 +72,10 @@ pub const ERASE_WAIT: Number = Number::new(
 )
 .at_least(*PoolLimits::ERASE_WAIT_SECS.start())
 .at_most(*PoolLimits::ERASE_WAIT_SECS.end());
+/// How often a running server reads every tenant's wrapped keys again
+/// ([`crate::keystore`]), whatever it was told. Floor 1: it is a query of the
+/// whole table. Cap an hour: for as long as this, a replica that missed the
+/// notice goes on sealing under the epoch a rotation replaced.
+pub const KEYS_REFRESH: Number = Number::new("ORDO_KEYS_REFRESH_SECS", Unit::Secs, 30)
+    .at_least(1)
+    .at_most(3_600);

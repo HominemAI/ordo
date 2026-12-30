@@ -856,6 +856,23 @@ fn status_counts_nothing_for_a_tenant_whose_rows_are_in_its_own_database() {
     t.says_why(&status.report);
 }
 
+/// `rotate` printed "payloads 0, columns 0" for the same tenant, over a live
+/// value. It rotates, and says that it cannot count there.
+#[test]
+fn rotate_says_it_cannot_count_a_tenant_whose_rows_are_in_its_own_database() {
+    let t = OwnDatabase::new("own_rotate");
+    let rotated = t.keys("rotate", &["--reason", "again"]);
+    assert_eq!(rotated.code, 0, "{}", rotated.report);
+    for needle in ["rotated  2 -> 3", "not counted", &t.own, "Keep every epoch"] {
+        assert!(
+            rotated.report.contains(needle),
+            "{needle}: {}",
+            rotated.report
+        );
+    }
+    assert!(!rotated.report.contains("payloads"), "{}", rotated.report);
+}
+
 // ── seal-master --from-env ───────────────────────────────────────────────
 //
 // A deployment that ran on `ORDO_KEY_PROVIDER=local` moves to `sealed-master`

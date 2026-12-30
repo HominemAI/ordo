@@ -228,7 +228,10 @@ pub(super) fn build_custody(
     open_custody(
         &cfg.custody,
         &cfg.space,
-        || ordo_exec::keystore::PgKeyStore::open_on(store_pool),
+        || {
+            let refresh_every = ordo_exec::settings::KEYS_REFRESH.checked_duration();
+            ordo_exec::keystore::PgKeyStore::open_on(store_pool, refresh_every)
+        },
         true,
     )
 }

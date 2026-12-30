@@ -756,12 +756,13 @@ pub trait KeyProvider: Send + Sync {
     /// so twice is not an error.
     fn destroy_space(&self, space: &SpaceId) -> Result<(), KeyError>;
 
-    /// Drop whatever this process holds of `space`'s keys in memory, so the
-    /// next use reads the store again. Destroys nothing.
+    /// Stop using whatever this process holds of `space`'s keys in memory:
+    /// the next use reads the store again. Destroys nothing.
     ///
-    /// The other replicas' half of [`KeyProvider::destroy_space`]: the
-    /// replica that erased a space cleared its own cache, and every other
-    /// replica learns of the erasure by the announcement and forgets here.
+    /// The other replicas' half of [`KeyProvider::destroy_space`],
+    /// [`KeyProvider::rotate`] and [`KeyProvider::destroy_epoch`]: the
+    /// process that acted changed its own cache, and every other one learns
+    /// of it by the announcement and forgets here.
     /// A space that still has custody is read again on its next use.
     ///
     /// Defaulted because a provider with no cache has nothing to forget. A
@@ -792,6 +793,13 @@ pub trait WrappedKeyStore: Send + Sync {
     fn mint(&self, space: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError>;
     /// Wrapped DEKs by epoch, ascending.
     fn deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError>;
+    /// [`Self::deks`], read past any cache. Asked once when a payload names
+    /// an epoch the space does not seem to have: another process may have
+    /// rotated, and "not available" is read as a destroyed key. A store that
+    /// caches nothing has nothing else to say.
+    fn reread_deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
+        self.deks(space)
+    }
     /// Add one epoch's wrapped DEK to a space that has an SMK. `false` when
     /// the epoch is taken or the SMK is gone: nothing was written, and the
     /// next [`Self::deks`] answers what the backing store holds, so the
@@ -811,8 +819,8 @@ pub trait WrappedKeyStore: Send + Sync {
     /// backed by a database makes this one statement pair in one
     /// transaction; the in-memory one takes both locks.
     fn drop_space(&self, space: &SpaceId) -> Result<(), KeyError>;
-    /// Drop any cached copy of `space`'s wrapped keys, so the next read
-    /// asks the backing store ([`KeyProvider::forget`]). A store that
+    /// Stop answering from any cached copy of `space`'s wrapped keys: the
+    /// next read asks the backing store ([`KeyProvider::forget`]). A store that
     /// caches nothing has nothing to do.
     fn forget(&self, _space: &SpaceId) {}
 }
@@ -1008,14 +1016,19 @@ impl LocalKeyProvider {
     }
 
     fn dek_of(&self, space: &SpaceId, epoch: Epoch) -> Result<[u8; 32], KeyError> {
-        let smk = self.smk_of(space)?;
-        let wrapped = self
-            .store
-            .deks(space)?
-            .into_iter()
-            .find(|(e, _)| *e == epoch)
-            .map(|(_, w)| w)
-            .ok_or(KeyError::UnknownEpoch(epoch))?;
+        let named = |deks: Vec<(Epoch, Vec<u8>)>| {
+            deks.into_iter().find(|(e, _)| *e == epoch).map(|(_, w)| w)
+        };
+        let mut smk = self.smk_of(space)?;
+        let wrapped = match named(self.store.deks(space)?) {
+            Some(wrapped) => wrapped,
+            None => {
+                // Another process may have rotated since the store last read.
+                let wrapped = named(self.store.reread_deks(space)?);
+                smk = self.smk_of(space)?;
+                wrapped.ok_or(KeyError::UnknownEpoch(epoch))?
+            }
+        };
         self.unwrap_key(&smk, &wrapped, "dek", &format!("{}:{epoch}", space.0))
     }
 }

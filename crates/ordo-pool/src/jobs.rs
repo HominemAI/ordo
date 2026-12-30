@@ -275,6 +275,13 @@ pub const INVALIDATE_CHANNEL: &str = "ordo.invalidate";
 /// itself — so it is there for the log line an operator reads.
 pub const MEMBERS_CHANNEL: &str = "ordo.members";
 
+/// The channel that says a space's data keys changed: an epoch was added by
+/// a rotation, or destroyed. The payload is the space id. Sent by the key
+/// store in the statement that changes them ([`crate::keystore`]); a replica
+/// that hears it reads that space's keys again on their next use. Apart from
+/// [`MEMBERS_CHANNEL`], which rebuilds the door.
+pub const KEYS_CHANNEL: &str = "ordo.keys";
+
 /// One delivered `NOTIFY`, as the listener saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {

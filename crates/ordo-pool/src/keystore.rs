@@ -42,19 +42,31 @@
 //!   one round trip per field per row is the cost that rules out a
 //!   KMS-native provider, and it would rule this one out too. The cache is
 //!   loaded once at [`PgKeyStore::open`] and written through on every
-//!   mutation, so it is exact for everything this process did.
+//!   mutation.
 //! - **Writes block the calling thread on a round trip.** Every caller is
-//!   an operator act — provision a space, rotate an epoch, erase — never
-//!   the request path. Blocking there is a millisecond somebody asked for.
+//!   a deployment owner's act: provision a space, rotate an epoch, erase.
+//!   None is the request path, so blocking there is a millisecond somebody
+//!   asked for.
 //!
-//! The staleness this admits is named in [`PgKeyStore::refresh`], and it
-//! is the benign direction: a second replica that rotates adds an epoch
-//! this process has not seen, so this process keeps sealing under the
-//! older one — which stays readable by construction, since a rotation
-//! retires nothing. It is wasteful until a refresh or a restart, not
-//! wrong. The direction that would be wrong — a process opening under a
-//! key that no longer exists — is a `DELETE`, and a deleted epoch is
-//! `UnknownEpoch` on both sides of the cache.
+//! # How a running process learns of another's change
+//!
+//! `ordo keys rotate` and `ordo keys destroy` are always another process,
+//! so the cache goes stale in ordinary use. Until 2026-12-30 it stayed so
+//! until a restart. It is brought up to date three ways, as the pins are:
+//!
+//! - **On the notice.** Adding or deleting an epoch notifies
+//!   [`crate::jobs::KEYS_CHANNEL`] in the same statement. A server that hears
+//!   it calls [`WrappedKeyStore::forget`], and the next use reads again.
+//! - **On the tick.** A store opened with a refresh interval
+//!   ([`PgKeyStore::open_on`], [`crate::settings::KEYS_REFRESH`]) reads the
+//!   whole table that often, so a missed notice costs at most one interval.
+//! - **On a miss.** A value under an epoch the cache does not hold is looked
+//!   up once before it is refused ([`WrappedKeyStore::reread_deks`]). "Not
+//!   available" is read as destroyed, so a cache alone may not say it.
+//!
+//! **One thread applies every change.** A statement and what it does to the
+//! cache are one [`Job`], and jobs run one after another. A read that began
+//! before a change can therefore never overwrite what the change left.
 //!
 //! A stale cache may therefore choose what to write, and never what to
 //! overwrite: every write of a key is insert-if-absent, decided by Postgres
@@ -63,7 +75,8 @@
 //! stays the same.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use ordo_crypto::{Epoch, KeyError, SpaceId, WrappedKeyStore};
 use ordo_fault::FaultClass;
@@ -110,11 +123,56 @@ pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
     Ok(())
 }
 
-/// One statement handed to the store's own thread, and where its answer
-/// goes.
-struct Job {
-    sql: String,
-    reply: std::sync::mpsc::SyncSender<Result<Vec<TextRow>, PoolError>>,
+/// One space's wrapped keys, as one read of the table found them.
+#[derive(Default, Clone)]
+struct SpaceKeys {
+    smk: Option<Vec<u8>>,
+    deks: BTreeMap<Epoch, Vec<u8>>,
+    /// Another process may have changed them ([`WrappedKeyStore::forget`]),
+    /// so the next use reads the table before it answers.
+    stale: bool,
+}
+
+impl SpaceKeys {
+    /// These keys, just read, taking the place of `held`.
+    ///
+    /// **The held wrapping of the SMK is kept while the SMK is the same
+    /// one.** `ordo keys rewrap-master` wraps every SMK under a new master,
+    /// and a server that is running still holds the old one: the new wrapping
+    /// is one it cannot open, and taking it would stop every sealed read
+    /// until a restart. A DEK is wrapped under its space's SMK, so a DEK row
+    /// that has not changed says the SMK inside has not either. After an
+    /// erasure and a new provision every DEK differs, and the new SMK is
+    /// taken.
+    fn replacing(mut self, held: Option<&SpaceKeys>) -> SpaceKeys {
+        if let Some(held) = held {
+            let same_smk = self.deks.iter().any(|(e, w)| held.deks.get(e) == Some(w));
+            if same_smk && self.smk.is_some() && held.smk.is_some() {
+                self.smk.clone_from(&held.smk);
+            }
+        }
+        self
+    }
+
+    fn deks(&self) -> Vec<(Epoch, Vec<u8>)> {
+        self.deks.iter().map(|(e, w)| (*e, w.clone())).collect()
+    }
+}
+
+/// Every space's wrapped keys.
+type Cache = BTreeMap<SpaceId, SpaceKeys>;
+
+/// What a statement's answer does to the cache, and to whoever waits for it.
+type Apply = Box<dyn FnOnce(Result<Vec<TextRow>, PoolError>, &RwLock<Cache>) + Send>;
+
+/// One act on the store's own thread.
+enum Job {
+    Sql {
+        sql: String,
+        apply: Apply,
+    },
+    /// Mark a space's keys stale once every read already under way is done.
+    Forget(SpaceId),
 }
 
 /// `LocalKeyProvider`'s Postgres-backed store.
@@ -123,13 +181,12 @@ pub struct PgKeyStore {
     /// thread. Joining while still holding a sender is a deadlock, and it
     /// is the kind that only shows up when somebody drops a store.
     jobs: Option<tokio::sync::mpsc::UnboundedSender<Job>>,
+    /// Dropped with `jobs`: it ends a refresh that is waiting on Postgres.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Wrapped SMKs by space. Mirrors `MemoryKeyStore`'s shape on purpose:
-    /// the two stores must be substitutable, and two different in-memory
-    /// layouts is one more thing that can differ between what tests
-    /// exercise and what deployments run.
-    smks: RwLock<BTreeMap<SpaceId, Vec<u8>>>,
-    deks: RwLock<BTreeMap<(SpaceId, Epoch), Vec<u8>>>,
+    cache: Arc<RwLock<Cache>>,
+    /// [`crate::jobs::KEYS_CHANNEL`] as this deployment spells it.
+    channel: String,
 }
 
 /// Where the store's connection comes from: one it dials, or one shared
@@ -162,7 +219,7 @@ impl PgKeyStore {
         // One connection: every statement this store issues is serialized
         // through its single job loop anyway, so a larger pool would only
         // hold sockets open.
-        PgKeyStore::start(Source::Dial(PoolConfig { size: 1, ..cfg }))
+        PgKeyStore::start(Source::Dial(PoolConfig { size: 1, ..cfg }), None)
     }
 
     /// The same, **on a connection somebody else owns**: the one the
@@ -177,14 +234,21 @@ impl PgKeyStore {
     /// can finish. `acquire_timeout` turns the hang into `Saturated` for
     /// everyone, which is load-triggered and gets worse as the pool grows.
     /// The pool passed here is a separate one (`ORDO_PG_STORE_POOL_SIZE`).
-    pub fn open_on(pool: Pool) -> Result<PgKeyStore, KeyError> {
-        PgKeyStore::start(Source::Shared(pool))
+    ///
+    /// This is the constructor of a process that keeps running, so it takes
+    /// how often to read the whole table again
+    /// ([`crate::settings::KEYS_REFRESH`]).
+    pub fn open_on(pool: Pool, refresh_every: Duration) -> Result<PgKeyStore, KeyError> {
+        PgKeyStore::start(Source::Shared(pool), Some(refresh_every))
     }
 
     /// The one thread, runtime and job loop both constructors use.
-    fn start(source: Source) -> Result<PgKeyStore, KeyError> {
+    fn start(source: Source, refresh_every: Option<Duration>) -> Result<PgKeyStore, KeyError> {
         let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
-        let (ready, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), KeyError>>(1);
+        let (ready, ready_rx) = std::sync::mpsc::sync_channel::<Result<String, KeyError>>(1);
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let cache = Arc::new(RwLock::new(Cache::new()));
+        let held = cache.clone();
 
         let thread = std::thread::Builder::new()
             .name("ordo-keystore".into())
@@ -214,7 +278,7 @@ impl PgKeyStore {
                             }
                         },
                     };
-                    let _ = ready.send(Ok(()));
+                    let _ = ready.send(Ok(pool.channel(crate::jobs::KEYS_CHANNEL)));
                     // `recv().await` rather than a blocking receive. When
                     // this store dials its own connection the driver task
                     // lives on this runtime, so a thread parked in a
@@ -223,9 +287,39 @@ impl PgKeyStore {
                     // dialled it, and this loop must still await, because
                     // the pool's futures resolve only when that runtime
                     // drives them.
-                    while let Some(job) = rx.recv().await {
-                        let out = pool.rows(&job.sql).await;
-                        let _ = job.reply.send(out);
+                    let mut tick = refresh_every.map(|every| {
+                        let first = tokio::time::Instant::now() + every;
+                        let mut tick = tokio::time::interval_at(first, every);
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        tick
+                    });
+                    loop {
+                        let job = tokio::select! {
+                            job = rx.recv() => job,
+                            () = ticked(&mut tick) => {
+                                let sql = select_sql(None);
+                                let read = tokio::select! {
+                                    read = pool.rows(&sql) => read,
+                                    _ = &mut stopped => break,
+                                };
+                                if let Err(e) = read.map_err(store_error).and_then(|rows| {
+                                    take_all(&rows, &mut held.write().expect("key store"))
+                                }) {
+                                    eprintln!(
+                                        "keys: not read again ({e}); this process goes on with \
+                                         the keys it holds, and the next refresh tries again"
+                                    );
+                                }
+                                continue;
+                            }
+                        };
+                        match job {
+                            Some(Job::Sql { sql, apply }) => apply(pool.rows(&sql).await, &held),
+                            Some(Job::Forget(space)) => {
+                                mark_stale(&mut held.write().expect("key store"), &space)
+                            }
+                            None => break,
+                        }
                     }
                 });
             })
@@ -233,61 +327,27 @@ impl PgKeyStore {
                 KeyError::caused_by(FaultClass::Broken, format!("key store thread: {e}"), e)
             })?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
+        let channel = match ready_rx.recv() {
+            Ok(Ok(channel)) => channel,
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(KeyError::broken("key store thread died")),
-        }
+        };
 
         let store = PgKeyStore {
             jobs: Some(jobs),
+            stop: Some(stop),
             thread: Some(thread),
-            smks: RwLock::new(BTreeMap::new()),
-            deks: RwLock::new(BTreeMap::new()),
+            cache,
+            channel,
         };
         store.refresh()?;
         Ok(store)
     }
 
-    /// Re-read every wrapped key from Postgres.
-    ///
-    /// The answer to the staleness the module doc names: another replica's
-    /// `rotate`, or an `ordo keys init` that ran after this process
-    /// started. Cheap — one query, a handful of rows per space — and it is
-    /// a `Worker`-shaped act rather than something the seal path pays for.
+    /// Re-read every wrapped key from Postgres. One query, a handful of rows
+    /// per space. A store opened with a refresh interval does it by itself.
     pub fn refresh(&self) -> Result<(), KeyError> {
-        let rows = self.sql(
-            r#"SELECT "space", "kind", "epoch", encode("wrapped", 'hex') FROM "$keycustody""#,
-        )?;
-        let mut smks = BTreeMap::new();
-        let mut deks = BTreeMap::new();
-        for r in rows {
-            let space = SpaceId(col(&r, 0)?.to_string());
-            let kind = col(&r, 1)?.to_string();
-            let epoch: u32 = col(&r, 2)?
-                .parse()
-                .map_err(|_| KeyError::broken("$keycustody: epoch is not a number"))?;
-            let wrapped = unhex(col(&r, 3)?)?;
-            match kind.as_str() {
-                "smk" => {
-                    smks.insert(space, wrapped);
-                }
-                "dek" => {
-                    let epoch = u8::try_from(epoch).map_err(|_| {
-                        KeyError::broken(format!("$keycustody: epoch {epoch} is out of range"))
-                    })?;
-                    deks.insert((space, epoch), wrapped);
-                }
-                other => {
-                    return Err(KeyError::broken(format!(
-                        "$keycustody: unknown key kind `{other}`"
-                    )))
-                }
-            }
-        }
-        *self.smks.write().expect("key store") = smks;
-        *self.deks.write().expect("key store") = deks;
-        Ok(())
+        self.act(select_sql(None), |rows, cache| take_all(&rows, cache))
     }
 
     /// Does any wrapped value the cache holds equal `needle`, byte for byte?
@@ -301,35 +361,131 @@ impl PgKeyStore {
     /// because the boot assertion runs once, right after `open`, and a scan
     /// of what is already in hand needs no round trip.
     pub fn holds_bytes(&self, needle: &[u8]) -> bool {
-        self.smks
-            .read()
-            .expect("key store")
-            .values()
-            .any(|w| w.as_slice() == needle)
-            || self
-                .deks
-                .read()
-                .expect("key store")
-                .values()
+        self.cache.read().expect("key store").values().any(|keys| {
+            keys.smk
+                .iter()
+                .chain(keys.deks.values())
                 .any(|w| w.as_slice() == needle)
+        })
     }
 
-    /// Run one statement on the store's own connection and wait for it.
-    fn sql(&self, sql: &str) -> Result<Vec<TextRow>, KeyError> {
+    /// Run one statement on the store's own connection, change the cache by
+    /// its answer, and wait for both.
+    fn act<T: Send + 'static>(
+        &self,
+        sql: String,
+        apply: impl FnOnce(Vec<TextRow>, &mut Cache) -> Result<T, KeyError> + Send + 'static,
+    ) -> Result<T, KeyError> {
+        let closed = || KeyError::broken("key store is closed");
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        let apply: Apply = Box::new(move |rows, cache| {
+            let out = rows
+                .map_err(store_error)
+                .and_then(|rows| apply(rows, &mut cache.write().expect("key store")));
+            let _ = reply.send(out);
+        });
         self.jobs
             .as_ref()
-            .ok_or_else(|| KeyError::broken("key store is closed"))?
-            .send(Job {
-                sql: sql.to_string(),
-                reply,
-            })
-            .map_err(|_| KeyError::broken("key store is closed"))?;
-        match crate::bridge::wait(&rx) {
-            Ok(Ok(rows)) => Ok(rows),
-            Ok(Err(e)) => Err(store_error(e)),
-            Err(_) => Err(KeyError::broken("key store is closed")),
+            .ok_or_else(closed)?
+            .send(Job::Sql { sql, apply })
+            .map_err(|_| closed())?;
+        crate::bridge::wait(&rx).map_err(|_| closed())?
+    }
+
+    /// The space's keys: from the cache when it holds any that nothing has
+    /// marked stale and `enough` accepts, from the table otherwise.
+    fn keys_of(
+        &self,
+        space: &SpaceId,
+        enough: impl FnOnce(&SpaceKeys) -> bool,
+    ) -> Result<SpaceKeys, KeyError> {
+        if let Some(keys) = self.cache.read().expect("key store").get(space) {
+            if !keys.stale && enough(keys) {
+                return Ok(keys.clone());
+            }
         }
+        self.load(space)
+    }
+
+    /// Read one space's keys past the cache, and leave the cache holding
+    /// them. The answer is what this read found.
+    fn load(&self, space: &SpaceId) -> Result<SpaceKeys, KeyError> {
+        let wanted = space.clone();
+        self.act(select_sql(Some(space)), move |rows, cache| {
+            let read = parse(&rows)?.remove(&wanted);
+            let held = cache.remove(&wanted);
+            let Some(keys) = read else {
+                return Ok(SpaceKeys::default());
+            };
+            let keys = keys.replacing(held.as_ref());
+            cache.insert(wanted, keys.clone());
+            Ok(keys)
+        })
+    }
+}
+
+/// The next tick, or never for a store with no refresh interval.
+async fn ticked(tick: &mut Option<tokio::time::Interval>) {
+    match tick {
+        Some(tick) => {
+            tick.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Every wrapped key, or one space's.
+fn select_sql(space: Option<&SpaceId>) -> String {
+    let only = space
+        .map(|s| format!(r#" WHERE "space" = {}"#, sql_lit(&s.0)))
+        .unwrap_or_default();
+    format!(r#"SELECT "space", "kind", "epoch", encode("wrapped", 'hex') FROM "$keycustody"{only}"#)
+}
+
+fn parse(rows: &[TextRow]) -> Result<Cache, KeyError> {
+    let mut out = Cache::new();
+    for r in rows {
+        let keys = out.entry(SpaceId(col(r, 0)?.to_string())).or_default();
+        let epoch: u32 = col(r, 2)?
+            .parse()
+            .map_err(|_| KeyError::broken("$keycustody: epoch is not a number"))?;
+        let wrapped = unhex(col(r, 3)?)?;
+        match col(r, 1)? {
+            "smk" => keys.smk = Some(wrapped),
+            "dek" => {
+                let epoch = Epoch::try_from(epoch).map_err(|_| {
+                    KeyError::broken(format!("$keycustody: epoch {epoch} is out of range"))
+                })?;
+                keys.deks.insert(epoch, wrapped);
+            }
+            other => {
+                return Err(KeyError::broken(format!(
+                    "$keycustody: unknown key kind `{other}`"
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Take a read of the whole table. A read that does not parse changes
+/// nothing.
+fn take_all(rows: &[TextRow], cache: &mut Cache) -> Result<(), KeyError> {
+    let read = parse(rows)?;
+    let held = std::mem::take(cache);
+    *cache = read
+        .into_iter()
+        .map(|(space, keys)| {
+            let keys = keys.replacing(held.get(&space));
+            (space, keys)
+        })
+        .collect();
+    Ok(())
+}
+
+fn mark_stale(cache: &mut Cache, space: &SpaceId) {
+    if let Some(keys) = cache.get_mut(space) {
+        keys.stale = true;
     }
 }
 
@@ -383,6 +539,7 @@ impl Drop for PgKeyStore {
         // which is what a test that drops a store and immediately opens
         // another against the same database needs.
         self.jobs.take();
+        self.stop.take();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -391,24 +548,11 @@ impl Drop for PgKeyStore {
 
 impl WrappedKeyStore for PgKeyStore {
     fn smk(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, KeyError> {
-        if let Some(w) = self.smks.read().expect("key store").get(space) {
-            return Ok(Some(w.clone()));
-        }
         // A miss is either a space with no custody — the refusal path,
         // where one query costs nothing — or an `ordo keys init` that ran
         // in another process after this one started. Looking once turns
         // the second case into an answer instead of a restart.
-        let Some(wrapped) = self.read_smk(space)? else {
-            return Ok(None);
-        };
-        self.smks
-            .write()
-            .expect("key store")
-            .insert(space.clone(), wrapped.clone());
-        // The DEKs arrived with it, or this process would hold an SMK it
-        // cannot derive an epoch under.
-        self.load_deks(space)?;
-        Ok(Some(wrapped))
+        Ok(self.keys_of(space, |keys| keys.smk.is_some())?.smk)
     }
 
     fn mint(&self, space: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
@@ -420,7 +564,7 @@ impl WrappedKeyStore for PgKeyStore {
         // Postgres first, cache second. A failed write must never leave a
         // process believing it holds custody the database does not have —
         // it would seal under a key no restart can find.
-        let rows = self.sql(&format!(
+        let sql = format!(
             r#"WITH "minted" AS (
                  INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
                  SELECT {space}, 'smk', 0, {smk}
@@ -433,30 +577,26 @@ impl WrappedKeyStore for PgKeyStore {
             space = sql_lit(&space.0),
             smk = bytea(smk),
             dek = bytea(dek),
-        ))?;
-        if rows.is_empty() {
-            // The cache holds nothing of what this caller drew. `smk` and
-            // `deks` look again, and find the keys that are there.
-            return Ok(false);
-        }
-        let mut smks = self.smks.write().expect("key store");
-        let mut deks = self.deks.write().expect("key store");
-        smks.insert(space.clone(), smk.to_vec());
-        deks.insert((space.clone(), 1), dek.to_vec());
-        Ok(true)
+        );
+        let minted = SpaceKeys {
+            smk: Some(smk.to_vec()),
+            deks: BTreeMap::from([(1, dek.to_vec())]),
+            stale: false,
+        };
+        let space = space.clone();
+        self.act(sql, move |rows, cache| {
+            // Nothing written: the cache holds nothing of what this caller
+            // drew. `smk` and `deks` look again, and find the keys that are
+            // there.
+            if rows.is_empty() {
+                return Ok(false);
+            }
+            cache.insert(space, minted);
+            Ok(true)
+        })
     }
 
     fn deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
-        let cached = |deks: &BTreeMap<(SpaceId, Epoch), Vec<u8>>| -> Vec<(Epoch, Vec<u8>)> {
-            deks.iter()
-                .filter(|((s, _), _)| s == space)
-                .map(|((_, e), v)| (*e, v.clone()))
-                .collect()
-        };
-        let found = cached(&self.deks.read().expect("key store"));
-        if !found.is_empty() {
-            return Ok(found);
-        }
         // A miss is looked up, as `smk` looks one up. `current_epoch` is
         // the first question `Spaces::resolve` asks, and it reads only the
         // DEKs: answered from the cache alone, a tenant created on another
@@ -464,50 +604,64 @@ impl WrappedKeyStore for PgKeyStore {
         // something else happened to call `smk` for it. A replica that
         // serves no request for the tenant (only its routines) never did,
         // so every routine run it claimed failed.
-        self.load_deks(space)?;
-        Ok(cached(&self.deks.read().expect("key store")))
+        Ok(self.keys_of(space, |keys| !keys.deks.is_empty())?.deks())
+    }
+
+    fn reread_deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
+        Ok(self.load(space)?.deks())
     }
 
     fn add_dek(&self, space: &SpaceId, epoch: Epoch, wrapped: &[u8]) -> Result<bool, KeyError> {
         // The lock on the SMK row makes this wait for an erasure under way,
-        // and then find no row to hang a DEK on.
-        let rows = self.sql(&format!(
-            r#"INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
-               SELECT "space", 'dek', {epoch}, {} FROM "$keycustody"
-               WHERE "space" = {} AND "kind" = 'smk' FOR KEY SHARE
-               ON CONFLICT ("space", "kind", "epoch") DO NOTHING
-               RETURNING "epoch""#,
+        // and then find no row to hang a DEK on. The notice is part of the
+        // statement, so it is sent when the epoch lands and only then.
+        let sql = format!(
+            r#"WITH "added" AS (
+                 INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
+                 SELECT "space", 'dek', {epoch}, {} FROM "$keycustody"
+                 WHERE "space" = {} AND "kind" = 'smk' FOR KEY SHARE
+                 ON CONFLICT ("space", "kind", "epoch") DO NOTHING
+                 RETURNING "space")
+               SELECT pg_notify({}, "space") FROM "added""#,
             bytea(wrapped),
             sql_lit(&space.0),
-        ))?;
-        if rows.is_empty() {
+            sql_lit(&self.channel),
+        );
+        let (to, wrapped) = (space.clone(), wrapped.to_vec());
+        let added = self.act(sql, move |rows, cache| {
+            // Only beside the space's other keys: an entry of this epoch
+            // alone would hide the ones before it.
+            if let (false, Some(keys)) = (rows.is_empty(), cache.get_mut(&to)) {
+                keys.deks.insert(epoch, wrapped);
+            }
+            Ok(!rows.is_empty())
+        })?;
+        if !added {
             // The epoch is taken, by a rotation this cache has not seen, or
             // the space was erased elsewhere. Either way the cache is what
             // was wrong, so it is read again before the caller asks it.
-            if self.read_smk(space)?.is_none() {
-                self.forget(space);
-            } else {
-                self.load_deks(space)?;
-            }
-            return Ok(false);
+            self.load(space)?;
         }
-        self.deks
-            .write()
-            .expect("key store")
-            .insert((space.clone(), epoch), wrapped.to_vec());
-        Ok(true)
+        Ok(added)
     }
 
     fn drop_dek(&self, space: &SpaceId, epoch: Epoch) -> Result<(), KeyError> {
-        self.sql(&format!(
-            r#"DELETE FROM "$keycustody" WHERE "space" = {} AND "kind" = 'dek' AND "epoch" = {epoch}"#,
-            sql_lit(&space.0)
-        ))?;
-        self.deks
-            .write()
-            .expect("key store")
-            .remove(&(space.clone(), epoch));
-        Ok(())
+        let sql = format!(
+            r#"WITH "gone" AS (
+                 DELETE FROM "$keycustody"
+                 WHERE "space" = {} AND "kind" = 'dek' AND "epoch" = {epoch}
+                 RETURNING "space")
+               SELECT pg_notify({}, "space") FROM "gone""#,
+            sql_lit(&space.0),
+            sql_lit(&self.channel),
+        );
+        let space = space.clone();
+        self.act(sql, move |_, cache| {
+            if let Some(keys) = cache.get_mut(&space) {
+                keys.deks.remove(&epoch);
+            }
+            Ok(())
+        })
     }
 
     fn drop_space(&self, space: &SpaceId) -> Result<(), KeyError> {
@@ -524,58 +678,35 @@ impl WrappedKeyStore for PgKeyStore {
         // waited for it would still delete by what it saw before the wait:
         // the new DEK would outlive its SMK. At READ COMMITTED the `DELETE`
         // looks again after the lock is granted.
-        self.sql(&format!(
+        let sql = format!(
             r#"SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
                SELECT 1 FROM "$keycustody"
                WHERE "space" = {0} AND "kind" = 'smk' FOR UPDATE;
                DELETE FROM "$keycustody" WHERE "space" = {0}"#,
             sql_lit(&space.0)
-        ))?;
+        );
         // Database first here too, and for the sharper version of the same
         // reason: a cache cleared before a failed delete would report a
         // space erased that a restart brings back.
-        let mut smks = self.smks.write().expect("key store");
-        let mut deks = self.deks.write().expect("key store");
-        deks.retain(|(s, _), _| s != space);
-        smks.remove(space);
-        Ok(())
+        let space = space.clone();
+        self.act(sql, move |_, cache| {
+            cache.remove(&space);
+            Ok(())
+        })
     }
 
     fn forget(&self, space: &SpaceId) {
-        // Cache only. The next `smk` or `deks` misses and reads
-        // `$keycustody`, which answers none for a space another replica
-        // erased, and the same keys again for one that still has custody.
-        self.deks
-            .write()
-            .expect("key store")
-            .retain(|(s, _), _| s != space);
-        self.smks.write().expect("key store").remove(space);
-    }
-}
-
-impl PgKeyStore {
-    /// The space's wrapped SMK as the table holds it, past the cache.
-    fn read_smk(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, KeyError> {
-        let rows = self.sql(&format!(
-            r#"SELECT encode("wrapped", 'hex') FROM "$keycustody" WHERE "space" = {} AND "kind" = 'smk'"#,
-            sql_lit(&space.0)
-        ))?;
-        rows.first().map(|row| unhex(col(row, 0)?)).transpose()
-    }
-
-    fn load_deks(&self, space: &SpaceId) -> Result<(), KeyError> {
-        let rows = self.sql(&format!(
-            r#"SELECT "epoch", encode("wrapped", 'hex') FROM "$keycustody" WHERE "space" = {} AND "kind" = 'dek'"#,
-            sql_lit(&space.0)
-        ))?;
-        let mut deks = self.deks.write().expect("key store");
-        for r in rows {
-            let epoch: u8 = col(&r, 0)?
-                .parse()
-                .map_err(|_| KeyError::broken("$keycustody: epoch is not an epoch"))?;
-            deks.insert((space.clone(), epoch), unhex(col(&r, 1)?)?);
+        // Cache only. The next `smk` or `deks` reads `$keycustody`, which
+        // answers none for a space another replica erased, and the keys as
+        // they are now for one that still has custody. The entry stays until
+        // then because that read needs it (`SpaceKeys::replacing`).
+        //
+        // Marked now for the next use, and again behind the reads under way:
+        // one that began before the change would clear the mark.
+        mark_stale(&mut self.cache.write().expect("key store"), space);
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::Forget(space.clone()));
         }
-        Ok(())
     }
 }
 

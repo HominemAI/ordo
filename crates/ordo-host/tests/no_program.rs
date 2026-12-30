@@ -201,16 +201,66 @@ fn a_deployment_with_no_program_refuses_the_app_until_one_is_applied() {
     assert!(ran.success(), "{ran}");
 }
 
-async fn with_passkeys() {
-    const DB: &str = "ordo_noprog_door";
+/// `db`, made again with nothing in it. The answer talks to the server.
+fn empty_database(db: &str) -> Pg {
     let admin = Pg {
         db: "postgres".into(),
         ..Pg::default()
     };
-    let _ = admin.exec(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"));
+    let _ = admin.exec(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"));
     admin
-        .exec(&format!("CREATE DATABASE {DB}"))
+        .exec(&format!("CREATE DATABASE {db}"))
         .expect("an empty database");
+    admin
+}
+
+/// Wait until the server on `db` hears notices: `ordo_pins` is the last
+/// channel it listens on.
+async fn listens(admin: &Pg, db: &str) {
+    let listening = format!(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = '{db}' AND query = 'LISTEN \"ordo_pins\"'"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while admin.query(&listening).expect("activity")[0][0].as_deref() == Some("0") {
+        assert!(std::time::Instant::now() < deadline, "no deploy channel");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A key rotated by another process, as `ordo keys rotate` is, reaches a
+/// server that is running. It hears the notice: the refresh
+/// (`ORDO_KEYS_REFRESH_SECS`) is 30 seconds away. It went on sealing under
+/// the old epoch until a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_server_hears_a_key_rotation() {
+    use ordo_crypto::KeyProvider;
+    const DB: &str = "ordo_noprog_rotation";
+    let admin = empty_database(DB);
+    seal();
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let keys = rt.keys.clone();
+    let space = ordo_crypto::SpaceId(ordo_host::provision::SYSTEM_SPACE.into());
+    assert_eq!(keys.current_epoch(&space).expect("custody"), 1);
+    tokio::spawn(runtime::serve(rt));
+    listens(&admin, DB).await;
+
+    let master = ordo_crypto::master::open_sealed_master(&key_file(), PASSPHRASE.as_bytes());
+    let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
+    let command =
+        ordo_crypto::LocalKeyProvider::from_master(master.expect("opens"), Box::new(store));
+    assert_eq!(command.rotate(&space, "test").expect("rotates"), 2);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while keys.current_epoch(&space).expect("custody") != 2 {
+        assert!(std::time::Instant::now() < deadline, "still on epoch 1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn with_passkeys() {
+    const DB: &str = "ordo_noprog_door";
+    let admin = empty_database(DB);
     seal();
     let mut cfg = config(DB);
     cfg.auth = RuntimeConfig::auth_from_env().expect("passkey sign-in");
@@ -225,15 +275,7 @@ async fn with_passkeys() {
     tokio::spawn(runtime::serve(rt));
     // An apply is heard only once the channel is open, which over HTTP is
     // before the first request is answered.
-    let listening = format!(
-        "SELECT count(*) FROM pg_stat_activity \
-         WHERE datname = '{DB}' AND query = 'LISTEN \"ordo_pins\"'"
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while admin.query(&listening).expect("activity")[0][0].as_deref() == Some("0") {
-        assert!(std::time::Instant::now() < deadline, "no deploy channel");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    listens(&admin, DB).await;
 
     let call = |method: &'static str, path: &'static str, body: Option<Value>| {
         let (app, token) = (app.clone(), token.clone());

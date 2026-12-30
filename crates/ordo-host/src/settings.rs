@@ -1068,6 +1068,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"none, required"#,
         r#""#,
     ),
+    s(
+        "ORDO_KEYS_REFRESH_SECS",
+        "Custody and keys",
+        r#"30 s"#,
+        r#"1 to 3600"#,
+    ),
     s("ORDO_MASTER_KEY", "Custody and keys", r#"none"#, r#""#),
     s(
         "ORDO_MASTER_KEY_PASSPHRASE",

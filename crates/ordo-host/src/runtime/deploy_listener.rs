@@ -86,6 +86,12 @@ pub(super) async fn spawn_deploy_listener(
                 }
                 continue;
             }
+            // A tenant's keys were rotated or an epoch destroyed: they are
+            // read again on their next use.
+            if note.channel == ordo_exec::jobs::KEYS_CHANNEL {
+                l.keys.forget(&ordo_crypto::SpaceId(note.payload.clone()));
+                continue;
+            }
             // A new tenant, not a new version. The door is rebuilt and
             // nothing else is: no artifact is loaded, no version changes,
             // and `Deployment::swap` is not called, because the program

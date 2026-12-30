@@ -1330,6 +1330,13 @@ effective design."
 - A follower's leader-only workers are not quarantined. The replica that
   leads runs them and says how they do.
 
+**One tenant fails alone.** A worker that walks tenants sets aside the one
+whose work fails, tries it again more and more slowly up to
+`ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60), names it as `not_done` on
+`/health/deep`, and serves the others (`set_aside.rs`). The worker fails only
+when the deployment's database does not answer, or when every tenant is set
+aside for a fault other than its own database being away.
+
 The design is `docs/plan-host-jobs.md`.
 
 **The metrics**, on the existing registry. The first four are the counters the
@@ -1341,6 +1348,7 @@ was written:
 |---|---|---|
 | `ordo_worker_runs_total` | `worker`, `outcome` = `ok`/`error`/`panic` | is it running, and is it working |
 | `ordo_worker_restarts_total` | `worker`, `reason` = `error`/`panic` | obligation 7 |
+| `ordo_worker_tenants_set_aside` | `worker` | how many tenants it left aside because their own work fails |
 | `ordo_worker_units_total` | `worker` | is it making progress, as distinct from merely running |
 | `ordo_trigger_deadletters_total` | `listener` | §3.6 |
 | `ordo_supervisor_leadership_changes_total` | `to` = `leader`/`follower` | a flapping leader, which a scrape interval can miss on the gauge alone |

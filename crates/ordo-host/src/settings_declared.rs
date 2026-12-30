@@ -177,6 +177,12 @@ pub const WORKER_RETRY_MAX: Number = Number::new("ORDO_WORKER_RETRY_MAX_SECS", U
     .at_most(DAY)
     .or_zero()
     .hint("0 stops a worker that keeps failing until the next restart");
+/// The longest wait between two tries of a tenant a worker set aside
+/// (`crate::set_aside`).
+pub const WORKER_TENANT_RETRY_MAX: Number =
+    Number::new("ORDO_WORKER_TENANT_RETRY_MAX_SECS", Unit::Secs, 60)
+        .at_least(1)
+        .at_most(DAY);
 pub const WORKER_BUSY_RAISE: Number = Number::new("ORDO_WORKER_BUSY_RAISE_SECS", Unit::Secs, 60)
     .at_least(5)
     .at_most(3600);
@@ -356,6 +362,7 @@ pub static NUMBERS: &[Number] = &[
     TRIGGERS_TURN_WAIT,
     WORKER_QUARANTINE_AFTER,
     WORKER_RETRY_MAX,
+    WORKER_TENANT_RETRY_MAX,
     WORKER_BUSY_RAISE,
     WORKER_SHUTDOWN_GRACE,
     SHARE_MAX,

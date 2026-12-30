@@ -1,0 +1,237 @@
+//! The tenants a worker leaves aside while the others are served
+//! (`docs/plan-host-jobs.md`, C3).
+//!
+//! A worker that walks tenants meets faults that are one tenant's: an entry
+//! of its log that does not decode, a database of its own that went away.
+//! Such a tenant is set aside, tried again more and more slowly up to
+//! [`WORKER_TENANT_RETRY_MAX`], and named on `/health/deep` under the worker.
+//! The pass goes on with the others. The worker itself fails only for what is
+//! not one tenant's: the deployment's own database does not answer
+//! ([`SetAside::take`]), or no tenant's work can be done
+//! ([`SetAside::holds_all`]).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use ordo_exec::{triggers, Pool, PoolError};
+use ordo_fault::FaultClass;
+
+use crate::settings_declared::WORKER_TENANT_RETRY_MAX;
+
+/// Whether `pool`'s database answers now, and takes writes. One that is
+/// read-only after a failover fails every worker that writes, and comes back
+/// as one that was away does.
+pub(crate) async fn answers(pool: &Pool) -> bool {
+    let writes = "SELECT 1 WHERE current_setting('transaction_read_only') = 'off'";
+    tokio::time::timeout(Duration::from_secs(2), pool.rows(writes))
+        .await
+        .is_ok_and(|r| r.is_ok_and(|rows| !rows.is_empty()))
+}
+
+/// Why a tenant's work was not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// Its share of the pool, or its pool, was full. Tried again next second.
+    Busy,
+    /// Its own database does not answer: its outage, and no fault of the
+    /// work's.
+    Away,
+    Broken,
+}
+
+#[derive(Debug, Clone)]
+struct Aside {
+    since: u64,
+    tries: i32,
+    next_at: u64,
+    reason: String,
+    why: Why,
+    /// It was logged, so its return is too.
+    said: bool,
+}
+
+/// The tenants one worker set aside, in memory. An entry goes with the
+/// tenant's next pass that works, or with the tenant.
+pub struct SetAside {
+    worker: &'static str,
+    /// [`WORKER_TENANT_RETRY_MAX`].
+    longest: u64,
+    all: Mutex<BTreeMap<String, Aside>>,
+    /// Every tenant was set aside at the last look, so the fault is the
+    /// worker's. Its own slower tries are then the pace, and each visits
+    /// them all.
+    everyone: AtomicBool,
+}
+
+impl SetAside {
+    pub fn new(worker: &'static str) -> SetAside {
+        SetAside {
+            worker,
+            longest: WORKER_TENANT_RETRY_MAX.checked(),
+            all: Mutex::default(),
+            everyone: AtomicBool::new(false),
+        }
+    }
+
+    fn all(&self) -> MutexGuard<'_, BTreeMap<String, Aside>> {
+        self.all.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Is `space` set aside, and its next try not due?
+    pub fn rests(&self, space: &str, now: u64) -> bool {
+        !self.everyone.load(Ordering::Relaxed)
+            && self.all().get(space).is_some_and(|a| a.next_at > now)
+    }
+
+    /// The tenants set aside: those that [rest](SetAside::rests) at `now`,
+    /// and those whose next try is this pass.
+    pub fn split(&self, now: u64) -> (Vec<String>, Vec<String>) {
+        let all: Vec<String> = self.all().keys().cloned().collect();
+        all.into_iter().partition(|s| self.rests(s, now))
+    }
+
+    /// `space`'s work failed with `e`, over its `own` database when that is
+    /// not known to be the deployment's. Set it aside, or answer `e` back:
+    /// the deployment's database does not answer, so the fault is not this
+    /// tenant's.
+    pub async fn take(
+        &self,
+        control: &Pool,
+        own: Option<&Pool>,
+        space: &str,
+        e: PoolError,
+        now: u64,
+    ) -> Result<(), PoolError> {
+        if !answers(control).await {
+            return Err(e);
+        }
+        let why = match (e.class(), own) {
+            (FaultClass::Busy, _) => Why::Busy,
+            (_, Some(own)) if !answers(own).await => Why::Away,
+            _ => Why::Broken,
+        };
+        self.put(space, e.to_string(), why, now);
+        Ok(())
+    }
+
+    /// `space`'s own database could not be reached at all.
+    pub fn unreached(&self, space: &str, reason: String, now: u64) {
+        self.put(space, reason, Why::Away, now);
+    }
+
+    fn put(&self, space: &str, reason: String, why: Why, now: u64) {
+        let mut all = self.all();
+        let a = all.entry(space.to_string()).or_insert(Aside {
+            since: now,
+            tries: 0,
+            next_at: now,
+            reason: String::new(),
+            why,
+            said: false,
+        });
+        a.why = why;
+        if why == Why::Busy {
+            a.next_at = now + 1;
+        } else {
+            a.tries = a.tries.saturating_add(1);
+            a.next_at = now + triggers::backoff_secs(a.tries, self.longest);
+            // Once, and not at each try: `/health/deep` has the rest.
+            if !a.said {
+                a.said = true;
+                eprintln!(
+                    "worker {}: {space} is set aside and tried again up to every {} s ({}). \
+                     The other tenants go on — {reason}",
+                    self.worker, self.longest, WORKER_TENANT_RETRY_MAX.name
+                );
+            }
+        }
+        a.reason = reason;
+    }
+
+    /// `space`'s work was done.
+    pub fn works(&self, space: &str) {
+        if self.all().remove(space).is_some_and(|a| a.said) {
+            eprintln!("worker {}: {space} is served again", self.worker);
+        }
+    }
+
+    /// Forget every tenant that is not one of `spaces`.
+    pub fn keep<'a>(&self, spaces: impl IntoIterator<Item = &'a str>) {
+        let spaces: std::collections::BTreeSet<&str> = spaces.into_iter().collect();
+        self.all().retain(|s, _| spaces.contains(s.as_str()));
+    }
+
+    /// Is every one of `spaces` set aside, for a fault that is not its own
+    /// database being away? Then the fault is no one tenant's.
+    pub fn holds_all<'a>(&self, spaces: impl IntoIterator<Item = &'a str>) -> bool {
+        let all = self.all();
+        let mut spaces = spaces.into_iter().peekable();
+        let everyone = spaces.peek().is_some()
+            && spaces.all(|s| all.get(s).is_some_and(|a| a.why != Why::Away));
+        self.everyone.store(everyone, Ordering::Relaxed);
+        everyone
+    }
+
+    pub fn len(&self) -> usize {
+        self.all().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.all().is_empty()
+    }
+
+    /// `/health/deep`'s `not_done` under the worker.
+    pub fn json(&self) -> serde_json::Value {
+        let all = self.all();
+        let entry = |(space, a): (&String, &Aside)| {
+            serde_json::json!({
+                "space": space,
+                "since_secs": a.since,
+                "next_try_secs": a.next_at,
+                "reason": a.reason,
+            })
+        };
+        all.iter().map(entry).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tenant_set_aside_is_tried_more_and_more_slowly_and_forgotten_once_it_works() {
+        let a = SetAside::new("test.walks");
+        let mut now = 100;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            a.put("t1", "broken".into(), Why::Broken, now);
+            let due = (now..).find(|&at| !a.rests("t1", at)).unwrap();
+            waits.push(due - now);
+            now = due;
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(a.json()[0]["since_secs"], 100);
+        assert!(!a.rests("t2", now), "another tenant is not held up");
+        a.works("t1");
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_fault_of_every_tenant_is_the_workers_and_an_outage_of_theirs_is_not() {
+        let a = SetAside::new("test.walks");
+        assert!(!a.holds_all([]), "no tenant is no fault");
+        a.put("t1", "broken".into(), Why::Broken, 100);
+        assert!(!a.holds_all(["t1", "t2"]));
+        assert!(a.rests("t1", 101));
+        a.put("t2", "full".into(), Why::Busy, 100);
+        assert!(a.holds_all(["t1", "t2"]));
+        assert!(!a.rests("t1", 101), "the worker's own pace holds now");
+        a.unreached("t2", "gone".into(), 100);
+        assert!(!a.holds_all(["t1", "t2"]));
+        a.keep(["t2"]);
+        assert_eq!(a.len(), 1);
+    }
+}

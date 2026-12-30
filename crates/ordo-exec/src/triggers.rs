@@ -375,7 +375,29 @@ pub async fn fire_due(
     listeners: &[Listener],
     now: u64,
 ) -> Result<Vec<String>, PoolError> {
-    fire_due_holding(tx, listeners, now, &[]).await
+    fire_due_holding(tx, listeners, now, &[]).await?.keys()
+}
+
+/// What firing did for the tenants it had work for. One tenant's failure
+/// undoes its own rows and no other's.
+#[derive(Debug, Default)]
+pub struct Fired {
+    /// The tenant and the key of each run enqueued.
+    pub runs: Vec<(SpaceId, String)>,
+    /// Each tenant whose run could not be enqueued, with why. Its batch or
+    /// its schedule's tick is as it was.
+    pub failed: Vec<(SpaceId, PoolError)>,
+}
+
+impl Fired {
+    /// The keys alone, for a caller that serves one tenant: its failure is
+    /// the caller's.
+    fn keys(self) -> Result<Vec<String>, PoolError> {
+        match self.failed.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(self.runs.into_iter().map(|(_, k)| k).collect()),
+        }
+    }
 }
 
 /// [`fire_due`], with the batches of `held` spaces left where they are: a
@@ -388,8 +410,8 @@ pub async fn fire_due_holding(
     listeners: &[Listener],
     now: u64,
     held: &[SpaceId],
-) -> Result<Vec<String>, PoolError> {
-    let mut fired = Vec::new();
+) -> Result<Fired, PoolError> {
+    let mut fired = Fired::default();
     for l in listeners {
         let key = l.key();
         let rows = tx
@@ -410,32 +432,54 @@ pub async fn fire_due_holding(
             if !batch_due(&l.modifiers, &b, now) {
                 continue;
             }
-            if l.modifiers.coalesce && pending_run(tx, &b.space, &key).await? {
-                continue;
+            match tx.attempt(enqueue_batch(tx, l, &b)).await? {
+                Ok(Some(run_key)) => fired.runs.push((b.space, run_key)),
+                Ok(None) => {}
+                Err(e) => fired.failed.push((b.space, e)),
             }
-            let run_key = format!("{}:{}@{}", b.batch, l.routine, l.version);
-            let payload = encode_payload(&b);
-            tx.rows(&format!(
-                "INSERT INTO \"$triggerruns\" \
-                   (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\") \
-                 VALUES ({}, {}, {}, {}, {DB_NOW}) \
-                 ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
-                sql_lit(&b.space.0),
-                sql_lit(&run_key),
-                sql_lit(&key),
-                sql_lit(&payload),
-            ))
-            .await?;
-            tx.rows(&format!(
-                "DELETE FROM \"$triggerbatches\" WHERE \"space\" = {} AND \"listener\" = {}",
-                sql_lit(&b.space.0),
-                sql_lit(&key),
-            ))
-            .await?;
-            fired.push(run_key);
         }
     }
     Ok(fired)
+}
+
+/// Turn the batch `b` of `l` into a run. `None` when `l` coalesces and a run
+/// of it is still queued: the batch stays.
+async fn enqueue_batch(tx: &TxConn, l: &Listener, b: &Batch) -> Result<Option<String>, PoolError> {
+    let key = l.key();
+    if l.modifiers.coalesce && pending_run(tx, &b.space, &key).await? {
+        return Ok(None);
+    }
+    let run_key = format!("{}:{}@{}", b.batch, l.routine, l.version);
+    enqueue(tx, &b.space, &run_key, &key, &encode_payload(b)).await?;
+    tx.rows(&format!(
+        "DELETE FROM \"$triggerbatches\" WHERE \"space\" = {} AND \"listener\" = {}",
+        sql_lit(&b.space.0),
+        sql_lit(&key),
+    ))
+    .await?;
+    Ok(Some(run_key))
+}
+
+/// Queue one run in `space`. A run already queued under `run_key` stands.
+async fn enqueue(
+    tx: &TxConn,
+    space: &SpaceId,
+    run_key: &str,
+    listener: &str,
+    payload: &str,
+) -> Result<(), PoolError> {
+    tx.rows(&format!(
+        "INSERT INTO \"$triggerruns\" \
+           (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\") \
+         VALUES ({}, {}, {}, {}, {DB_NOW}) \
+         ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
+        sql_lit(&space.0),
+        sql_lit(run_key),
+        sql_lit(listener),
+        sql_lit(payload),
+    ))
+    .await
+    .map(drop)
 }
 
 async fn pending_run(tx: &TxConn, space: &SpaceId, listener: &str) -> Result<bool, PoolError> {
@@ -1300,7 +1344,9 @@ pub async fn fire_clock(
     routines: &[ClockRoutine],
     now: u64,
 ) -> Result<Vec<String>, PoolError> {
-    fire_clock_in(pool, std::slice::from_ref(space), routines, now).await
+    fire_clock_in(pool, std::slice::from_ref(space), routines, now)
+        .await?
+        .keys()
 }
 
 /// Is any of `routines` due at `now`? One read of `$schedules`, so the
@@ -1329,39 +1375,60 @@ pub async fn clock_due(
 /// is a property of the program, so it fires once for the deployment, and
 /// a run is a property of a tenant, so each tenant's run retries and
 /// dead-letters on its own.
+///
+/// A tenant whose run cannot be queued does not keep the others from theirs.
+/// When no tenant's can be, the schedule is not claimed, so it stays due.
 pub async fn fire_clock_in(
     pool: &Pool,
     spaces: &[SpaceId],
     routines: &[ClockRoutine],
     now: u64,
-) -> Result<Vec<String>, PoolError> {
-    let mut fired = Vec::new();
+) -> Result<Fired, PoolError> {
+    let mut fired = Fired::default();
     for r in routines {
         let tx = pool.begin().await?;
         let due = tx
             .claim_schedule(&r.key(), now as i64, r.schedule.period_secs() as i64)
             .await?;
-        if due {
-            let run_key = format!("clock-{now}:{}@{}", r.routine, r.version);
-            for space in spaces {
-                tx.rows(&format!(
-                    "INSERT INTO \"$triggerruns\" \
-                       (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\") \
-                     VALUES ({}, {}, {}, {}, {DB_NOW}) \
-                     ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
-                    sql_lit(&space.0),
-                    sql_lit(&run_key),
-                    sql_lit(&r.key()),
-                    // A clock run's payload has a batch id and no ids and no
-                    // events — §7's "Clock-fired runs get an empty id set",
-                    // written down rather than arrived at.
-                    sql_lit(&format!("clock-{now}{SEP}{SEP}")),
-                ))
-                .await?;
-            }
-            fired.push(run_key);
+        if !due {
+            tx.commit().await?;
+            continue;
         }
-        tx.commit().await?;
+        let run_key = format!("clock-{now}:{}@{}", r.routine, r.version);
+        let listener = r.key();
+        // A clock run's payload has a batch id and no ids and no events:
+        // §7's "Clock-fired runs get an empty id set", written down rather
+        // than arrived at.
+        let payload = format!("clock-{now}{SEP}{SEP}");
+        let queue = |space| enqueue(&tx, space, &run_key, &listener, &payload);
+        let all = async {
+            for space in spaces {
+                queue(space).await?;
+            }
+            Ok(())
+        };
+        let mut failed = Vec::new();
+        // Together first, and one by one only when that fails: a savepoint
+        // for each tenant is 2 statements more for each.
+        if tx.attempt(all).await?.is_err() {
+            for space in spaces {
+                if let Err(e) = tx.attempt(queue(space)).await? {
+                    failed.push((space.clone(), e));
+                }
+            }
+        }
+        if !failed.is_empty() && failed.len() == spaces.len() {
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+            let queued = spaces
+                .iter()
+                .filter(|s| !failed.iter().any(|(f, _)| f == *s));
+            fired
+                .runs
+                .extend(queued.map(|s| (s.clone(), run_key.clone())));
+        }
+        fired.failed.append(&mut failed);
     }
     Ok(fired)
 }

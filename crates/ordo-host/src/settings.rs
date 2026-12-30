@@ -2196,6 +2196,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"0 or 5 to 86400"#,
     ),
     s(
+        "ORDO_WORKER_TENANT_RETRY_MAX_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
         "ORDO_WORKER_BUSY_RAISE_SECS",
         "Workers and periods",
         r#"60 s"#,

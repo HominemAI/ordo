@@ -658,10 +658,7 @@ async fn a_periods_rows_reconstruct_what_the_test_issued() {
         period: Duration::from_secs(1),
         quotas: None,
     });
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let sup = usage_supervisor(
         DB,
         pool.clone(),
@@ -730,10 +727,7 @@ async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
     let deployment = ordo_host::deploy::Deployment::empty(space_id, pool.clone(), keys)
         .expect("an empty deployment");
     let spaces = ordo_host::spaces::Spaces::new(deployment.clone());
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(DB, pool.clone(), deployment, metrics, vec![rollup]).await;
 
@@ -904,10 +898,7 @@ async fn bytes_stored_names_its_method_and_the_estimated_column_alone_is_estimat
         .unwrap();
 
     let spaces = ordo_host::spaces::Spaces::new(deployment.clone());
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(DB, pool.clone(), deployment, metrics, vec![rollup]).await;
 
@@ -1034,10 +1025,7 @@ async fn the_rollup_walks_every_attached_target() {
         resolver,
         ordo_exec::witness::Witness::new(control.clone()),
     );
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(
         CONTROL_DB,
@@ -1165,10 +1153,7 @@ async fn an_unreachable_target_leaves_a_gap_not_a_zero() {
         resolver,
         ordo_exec::witness::Witness::new(control.clone()),
     );
-    let rollup = Arc::new(UsageRollup {
-        spaces,
-        period: Duration::from_secs(1),
-    });
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let metrics = Arc::new(Metrics::new());
     let sup = usage_supervisor(
         CONTROL_DB,
@@ -1218,6 +1203,94 @@ async fn an_unreachable_target_leaves_a_gap_not_a_zero() {
         "a gap is not a zero-filled row: {unreachable_rows:?}"
     );
 
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// A tenant whose own database answers and cannot be measured has a gap for
+/// the period, and the tenants after it are rolled up. Its fault ended the
+/// pass, and the next one was a whole period later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_that_cannot_be_measured_leaves_a_gap_and_the_others_a_row() {
+    const CONTROL_DB: &str = "ordo_usage_one_fails_control";
+    const BROKEN: &str = "spc_usage_one_a_broken";
+    const FINE: &str = "spc_usage_one_b_fine";
+    let control = raw_pool_with_empty_schema(CONTROL_DB).await;
+    spacedb::ensure_table(&control).await.expect("table");
+    let env = PoolConfig::from_env();
+    for (i, space) in [BROKEN, FINE].into_iter().enumerate() {
+        let own = raw_pool_with_empty_schema(space).await;
+        let tx = own.begin().await.unwrap();
+        tx.append_group(&rollup_group(space, i, 2)).await.unwrap();
+        tx.commit().await.unwrap();
+        if space == BROKEN {
+            own.rows("ALTER TABLE \"members\" RENAME TO \"gone\"")
+                .await
+                .unwrap();
+        }
+        spacedb::attach(
+            &control,
+            &ordo_crypto::SpaceId(space.into()),
+            &DbAttachment {
+                host: env.host.clone(),
+                port: env.port,
+                user: env.user.clone(),
+                db: space.into(),
+                credential: "local".into(),
+                custody: DbCustody::PlatformManaged,
+                attached_at: 1,
+                attached_by: "mem_owner".into(),
+            },
+        )
+        .await
+        .expect("attached");
+    }
+    let resolver: Arc<dyn PoolResolver> = Arc::new(AttachedPools::new(
+        control.clone(),
+        control.clone(),
+        PoolConfig {
+            size: 2,
+            ..PoolConfig::from_env()
+        },
+        Arc::new(Installed::new().as_configured("local")),
+    ));
+    let id = ordo_crypto::SpaceId("spc_usage_one_deploy".into());
+    let keys: Arc<dyn ordo_crypto::KeyProvider> =
+        Arc::new(ordo_crypto::TestProvider::with_space(&id.0));
+    let deployment = ordo_host::deploy::Deployment::empty(id, control.clone(), keys)
+        .expect("an empty deployment");
+    let spaces = ordo_host::spaces::Spaces::routed(
+        deployment.clone(),
+        resolver,
+        ordo_exec::witness::Witness::new(control.clone()),
+    );
+    let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(3600)));
+    let metrics = Arc::new(Metrics::new());
+    let sup = usage_supervisor(
+        CONTROL_DB,
+        control.clone(),
+        deployment,
+        metrics,
+        vec![rollup],
+    )
+    .await;
+
+    let gap = poll(WAIT, || async {
+        let g = usage::gaps_between(&control, BROKEN, 0, u64::MAX).await;
+        g.unwrap().into_iter().next()
+    })
+    .await;
+    let gap = gap.unwrap_or_else(|| panic!("no gap: {}", sup.health()));
+    assert!(gap.reason.contains("members"), "{gap:?}");
+    let row = poll(WAIT, || async {
+        let (rows, _) = usage::between(&control, FINE, 0, u64::MAX).await.unwrap();
+        rows.into_iter().next()
+    })
+    .await
+    .expect("the other tenant is rolled up");
+    assert_eq!(row.writes, 1, "{row:?}");
+    let shown = sup.health()["usage.rollup"].clone();
+    assert_eq!(shown["failures"], 0, "{shown}");
+    assert_eq!(shown["not_done"][0]["space"], BROKEN, "{shown}");
     sup.shutdown(Duration::from_secs(5)).await;
 }
 

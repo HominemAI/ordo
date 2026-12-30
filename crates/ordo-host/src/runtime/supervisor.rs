@@ -147,9 +147,9 @@ fn tenant_workers(rt: &Runtime, census: &mut Census) {
     // a person's own tenant and keeps trying them, under a lease so two
     // servers never run one. It also reports a stuck one.
     if let Some(signup) = rt.platform.auth.as_ref().and_then(|a| a.signup()) {
-        workers.push(Arc::new(crate::tenant_setup::TenantSetupSweep {
-            ops: signup.tenants.clone(),
-        }));
+        workers.push(Arc::new(crate::tenant_setup::TenantSetupSweep::new(
+            signup.tenants.clone(),
+        )));
     }
 
     // 25i: a tenant's database follows the program. Every replica runs it,
@@ -426,7 +426,8 @@ async fn trigger_workers(
             // The program's routines: every tenant known now gets a cursor
             // at the head of its chain, before the door opens.
             Some(tenants) => {
-                for space in tenants.list(&rt.pool).await {
+                let all = tenants.list(&rt.pool).await;
+                for space in all.map_err(|e| BootRefusal::Database(e.to_string()))? {
                     let pool = match tenants.spaces.pool_of(&space).await {
                         Ok(p) => p,
                         Err(e) => {
@@ -434,10 +435,11 @@ async fn trigger_workers(
                             continue;
                         }
                     };
-                    tenants
-                        .register(&pool, &space, listeners, true, now)
-                        .await
-                        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+                    // The drain registers it when it next reaches it, and
+                    // sets it aside while that fails.
+                    if let Err(e) = tenants.register(&pool, &space, listeners, true, now).await {
+                        eprintln!("triggers: tenant {space} not registered at boot: {e}");
+                    }
                 }
             }
             None => {
@@ -461,9 +463,7 @@ async fn trigger_workers(
                 tokio::runtime::Handle::current(),
             ),
         }));
-        workers.push(Arc::new(TriggersBatch {
-            live: rt.routines.clone(),
-        }));
+        workers.push(Arc::new(TriggersBatch::new(rt.routines.clone())));
     }
 
     // The `ORDO_TRIGGERS_*` settings and `ORDO_PG_QUEUE_POOL_SIZE`, refused
@@ -507,9 +507,7 @@ async fn trigger_workers(
                 .await
                 .map_err(|e| BootRefusal::Database(e.to_string()))?;
         }
-        workers.push(Arc::new(TriggersClock {
-            live: rt.routines.clone(),
-        }));
+        workers.push(Arc::new(TriggersClock::new(rt.routines.clone())));
     }
     Ok(())
 }
@@ -736,10 +734,10 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
             period: rt.usage_flush,
             quotas: rt.quotas.clone(),
         }));
-        workers.push(Arc::new(UsageRollup {
-            spaces: rt.spaces.clone(),
-            period: rt.usage_rollup,
-        }));
+        workers.push(Arc::new(UsageRollup::new(
+            rt.spaces.clone(),
+            rt.usage_rollup,
+        )));
     } else {
         disabled.push(("usage.flush".into(), "ORDO_USAGE_LEDGER is off".into()));
         disabled.push(("usage.rollup".into(), "ORDO_USAGE_LEDGER is off".into()));

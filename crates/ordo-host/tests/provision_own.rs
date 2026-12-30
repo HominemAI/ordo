@@ -1710,6 +1710,49 @@ mod signup {
         drop_database(&id);
     }
 
+    /// One setup that cannot be marked stuck ended the sweep, so the others
+    /// were neither marked nor started, and the not-ready map kept its old
+    /// answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_that_cannot_be_marked_stuck_keeps_no_other_back() {
+        let _serial = crate::SERIAL.lock().await;
+        let s = setup("ordo_pown_su_unmarked", Some(SelfServe::OnSignup)).await;
+        let old = 3_600;
+        let bad = stalled_row(&s, "bad", old + 1).await;
+        let good = stalled_row(&s, "good", old).await;
+        s.own
+            .pool
+            .rows(&format!(
+                "CREATE FUNCTION no_mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                   IF NEW.\"$space\" = '{bad}' AND NEW.\"stuck_at\" <> OLD.\"stuck_at\" \
+                   THEN RAISE EXCEPTION 'not this one'; END IF; RETURN NEW; END $$; \
+                 CREATE TRIGGER no_mark BEFORE UPDATE ON \"$spaces\" \
+                   FOR EACH ROW EXECUTE FUNCTION no_mark()"
+            ))
+            .await
+            .expect("the trigger");
+        let now = ordo_host::runtime::now_secs();
+        let swept = s
+            .own
+            .ops
+            .sweep_setups(now)
+            .await
+            .expect("the sweep goes on");
+        assert_eq!((swept.in_progress, swept.stuck), (2, 2), "{swept:?}");
+        assert_eq!(swept.started, 2, "both are still tried");
+        assert_eq!(swept.unmarked.len(), 1, "{swept:?}");
+        assert_eq!(swept.unmarked[0].0, bad);
+        for (id, marked) in [(&good, true), (&bad, false)] {
+            let t = tenants::lookup(&s.own.pool, id).await.unwrap().unwrap();
+            assert_eq!(t.stuck_at > 0, marked, "{t:?}");
+            assert_eq!(
+                until_active(&s.own.pool, id).await.state,
+                tenants::State::Active
+            );
+            drop_database(id);
+        }
+    }
+
     /// A setup that fails is never given up on: the row stays
     /// `provisioning`, the next try waits out a growing pause, and nothing is
     /// marked failed or deleted.

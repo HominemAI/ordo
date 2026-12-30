@@ -65,11 +65,12 @@ use ordo_exec::{Pool, PoolConfig};
 use crate::busy_database::BusyDatabase;
 use crate::deploy::Deployment;
 use crate::metrics::Metrics;
+use crate::set_aside::answers;
 
 // The worker contract lives in the leaf `crate::worker`; its old paths stay.
 pub use crate::worker::{
     BoxFut, Cadence, Cancel, Progress, RunHandler, Start, Timing, Worker, WorkerCtx, WorkerError,
-    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED,
+    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED, WORKER_TENANTS_SET_ASIDE,
 };
 // ── metrics ──────────────────────────────────────────────────────────────
 
@@ -662,6 +663,9 @@ impl Supervisor {
             if waits > 0 {
                 v["waits_on_newer_entry"] = serde_json::json!(waits);
             }
+            if let Some(aside) = r.worker.set_aside().filter(|a| !a.is_empty()) {
+                v["not_done"] = aside.json();
+            }
             for (field, gauge) in [
                 ("claims_failing", crate::worker::TRIGGER_CLAIMS_FAILING),
                 ("runs_losing", crate::worker::TRIGGER_RUNS_LOSING),
@@ -1060,6 +1064,14 @@ async fn worker_loop(
             not_busy(&ctx, name);
         }
 
+        if let Some(aside) = worker.set_aside() {
+            ctx.metrics.gauge(
+                WORKER_TENANTS_SET_ASIDE,
+                &[("worker", name)],
+                aside.len() as u64,
+            );
+        }
+
         let failed = match outcome {
             Ok(Ok(progress)) => {
                 status.runs.fetch_add(1, Ordering::Relaxed);
@@ -1302,16 +1314,6 @@ fn not_busy(ctx: &WorkerCtx, name: &'static str) {
     if let Some(line) = ctx.busy.answered(name) {
         eprintln!("{line}");
     }
-}
-
-/// Whether the deployment's database answers now, and takes writes. One that
-/// is read-only after a failover fails every worker that writes, and comes
-/// back as one that was away does.
-async fn answers(pool: &Pool) -> bool {
-    let writes = "SELECT 1 WHERE current_setting('transaction_read_only') = 'off'";
-    tokio::time::timeout(Duration::from_secs(2), pool.rows(writes))
-        .await
-        .is_ok_and(|r| r.is_ok_and(|rows| !rows.is_empty()))
 }
 
 /// How long a failed worker waits before its next attempt: the backoff,

@@ -140,14 +140,21 @@ Ordered by impact removed per effort. Sizes are agent sessions (AGENTS.md "Sizin
 - Removes the restart from every finding.
 
 ### C3. One tenant fails alone in the jobs that walk tenants. Size M.
-- `triggers.drain`: a tenant's error becomes a miss for that tenant, which is put on its own backoff through the pace map already there (`routines.rs:528`). The others are drained. The pass fails only when every visited tenant failed, which is `blob.gc`'s rule (`workers.rs:1224`).
-- `usage.rollup`: a tenant whose read fails gets a `$usage_gaps` row (`ordo-pool/src/usage.rs:140`, already used for an unreachable target) and the loop goes on.
-- `triggers.batch`: one transaction per tenant. A batch row that does not parse is counted and named on health.
-- `triggers.clock`: `Tenants::list` returns its error. The clock does not claim a schedule when it could not read the tenants.
-- `tenants.setup.sweep`: a failed `mark_stuck` is that tenant's miss.
-- A tenant set aside is named on `/health/deep` under the job (`not_done: [{space, since, reason}]`), logged when the set changes and not each pass (F8), and counted in a gauge, as `newer_entry_waits` is now (`ordo-host/src/worker.rs:241`).
-- Files: `ordo-host/src/routines.rs`, `ordo-host/src/workers.rs`, `ordo-exec/src/triggers.rs`, `ordo-host/src/tenant_ops/create.rs`.
-- Tests: 3 tenants, the middle one's log read fails; the other 2 drain, the job stays healthy, health names the middle one. All 3 fail; the pass fails. The registry read fails; no schedule row moves. One tenant's usage read fails; the other 2 get a row and the failed one a gap.
+As built. The rule is in one place, `ordo-host/src/set_aside.rs`.
+
+- A tenant whose work fails is set aside and tried again after 2, 4, 8 s and on, up to `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60, floor 1, cap 86400). A tenant turned away because its pool is full is tried again the next second.
+- The pass fails for 2 reasons only. The deployment's own database does not answer. Or every tenant is set aside, for a fault that is not its own database being away.
+- "Every visited tenant failed" was the first rule, and it is wrong for the drain. An idle tenant is visited less often, so the broken one can be the only one visited.
+- `triggers.drain`: proven before the change with an entry that does not decode, and with a tenant database that stopped taking connections. Each ended the pass.
+- `usage.rollup`: a tenant that cannot be read gets a `$usage_gaps` row and the loop goes on.
+- `triggers.batch` and `triggers.clock`: still one transaction. Each tenant's part has a savepoint (`TxConn::attempt`), so its failure undoes its own rows. When no tenant's run can be queued the schedule is not claimed.
+- A batch row that does not parse is not handled, because there is none: every column of `$triggerbatches` is NOT NULL and typed.
+- `Tenants::list` returns its error. It was read as "no other tenant", so a clock tick was claimed and lost for every tenant left out.
+- `tenants.setup.sweep`: a setup that cannot be marked stuck is named, and still tried.
+- At boot, a tenant whose listeners cannot be registered is logged and left to the drain. It refused the boot before.
+- `/health/deep` has `not_done: [{space, since_secs, next_try_secs, reason}]` under the job. The gauge is `ordo_worker_tenants_set_aside{worker}`. The log has one line when a tenant is set aside and one when it is served again.
+- Files: `ordo-host/src/set_aside.rs`, `ordo-host/src/routines.rs`, `ordo-host/src/workers.rs`, `ordo-exec/src/triggers.rs`, `ordo-host/src/tenant_ops/create.rs`, `ordo-pool/src/lib.rs`.
+- Tests: `one_tenants_fault_does_not_keep_the_drain_from_the_others`, `a_fault_that_is_no_one_tenants_fails_the_drain`, `one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back` (`tests/routines.rs`), `a_tenant_that_cannot_be_measured_leaves_a_gap_and_the_others_a_row` (`tests/usage.rs`), `a_setup_that_cannot_be_marked_stuck_keeps_no_other_back` (`tests/provision_own.rs`).
 - Removes F1's cause and the first half of F3.
 
 ### C4. Split what protects from what tidies. Size S.
@@ -224,7 +231,7 @@ C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. 
 | C2 | Retry storm as a database returns | Waits are spread by 20%. A job past the limit makes 1 pass per wait |
 | C2 | A job retrying forever hides that it is broken | `failing_since` on health, the gauge, `degraded`, and C9 on every replica |
 | C2 | The ceiling makes a short fault cost 15 minutes | The wait grows by doubling from the tick. 15 minutes is reached only after about 15 minutes of failing |
-| C3 | A fault in every tenant now looks like N small misses | The pass fails when every visited tenant failed, so it still counts |
+| C3 | A fault in every tenant now looks like N small misses | The pass fails when every tenant is set aside, so it still counts |
 | C3 | The set-aside list grows forever | It is in memory, one entry per tenant, removed on that tenant's next good pass or when the tenant is deleted |
 | C3 | A tenant set aside for days pins its log | Only in its own database. Health shows `since`. Stated, not fixed |
 | C4 | More jobs, more rows on health | 3 more rows. Accepted |

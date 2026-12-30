@@ -21,6 +21,7 @@ use ordo_fault::{FaultClass, Faulty, StoreFault};
 use crate::busy_database::BusyDatabase;
 use crate::deploy::Deployment;
 use crate::metrics::{Metrics, NEWER_ENTRY_WAITS};
+use crate::set_aside::SetAside;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -45,6 +46,10 @@ pub const TRIGGER_CLAIMS_FAILING: &str = "ordo_trigger_claims_failing";
 /// `ordo_trigger_repeats_refused_total{listener}`: executions of a run whose
 /// write was already in the command log. They wrote nothing.
 pub const TRIGGER_REPEATS_REFUSED: &str = "ordo_trigger_repeats_refused_total";
+
+/// `ordo_worker_tenants_set_aside{worker}`: how many tenants a worker left
+/// aside because their own work fails, while the others go on.
+pub const WORKER_TENANTS_SET_ASIDE: &str = "ordo_worker_tenants_set_aside";
 
 // ── the contract ─────────────────────────────────────────────────────────
 
@@ -279,6 +284,10 @@ pub trait Worker: Send + Sync + 'static {
     /// read whose age matters: the lists the door answers from.
     fn keeps_its_period(&self) -> bool {
         false
+    }
+    /// The tenants this worker left aside, for one that walks tenants.
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        None
     }
     /// One unit of work. Returns what it did and whether there is more —
     /// **never loops internally**, or the cancellation token cannot reach

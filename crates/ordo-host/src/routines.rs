@@ -42,6 +42,7 @@ use ordo_exec::triggers::{self, ClockRoutine, Listener, Run};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_syntax::{RoutineDecl, RoutineTrigger};
 
+use crate::set_aside::SetAside;
 use crate::spaces::{SpaceRefusal, Spaces};
 use crate::woken::{settle, woken_peers, RowBound, NOTHING_CHANGED};
 use crate::worker::{BoxFut, RunHandler, Start, WorkerCtx, TRIGGER_REPEATS_REFUSED};
@@ -230,6 +231,8 @@ pub struct Tenants {
     /// Per tenant, the cursors a routine left under an earlier trigger,
     /// waiting for the new cursor to pass them.
     stale: Mutex<HashMap<String, Vec<Stale>>>,
+    /// The tenants the drain set aside.
+    aside: Mutex<Arc<SetAside>>,
 }
 
 /// Version name to the listener and clock keys that version declares.
@@ -288,8 +291,6 @@ pub struct DrainPass {
     pub more: bool,
     /// `(tenant, cursor)` for each cursor retired.
     pub retired: Vec<(String, String)>,
-    /// Tenants whose database could not be reached, with why.
-    pub misses: Vec<String>,
     /// Every listener that waits at an entry a newer Ordo wrote, in every
     /// tenant served, visited on this pass or not.
     pub waiting: Vec<String>,
@@ -338,6 +339,7 @@ impl Tenants {
             idle_max: DEFAULT_IDLE_MAX_SECS,
             pace: Mutex::new(HashMap::new()),
             stale: Mutex::new(HashMap::new()),
+            aside: Mutex::new(Arc::new(SetAside::new("triggers.drain"))),
         }
     }
 
@@ -406,6 +408,12 @@ impl Tenants {
         *self.pace.lock().expect("pace is not poisoned") = pace;
         let stale = prev.stale.lock().expect("stale is not poisoned").clone();
         *self.stale.lock().expect("stale is not poisoned") = stale;
+        *self.aside.lock().expect("aside is not poisoned") = prev.aside();
+    }
+
+    /// The tenants the drain set aside because their own work fails.
+    pub fn aside(&self) -> Arc<SetAside> {
+        self.aside.lock().expect("aside is not poisoned").clone()
     }
 
     /// Set the idle ceiling, in seconds. Zero is taken as 1.
@@ -423,6 +431,10 @@ impl Tenants {
     /// a routine's cursor under an earlier trigger is retired once the
     /// routine's new cursor has passed it. A replica still on the earlier
     /// version retires nothing, because its listeners are the old ones.
+    ///
+    /// A tenant whose own work fails is set aside ([`Tenants::aside`]) and
+    /// the pass goes on. The pass fails when the deployment's database does
+    /// not answer, or when no tenant can be drained.
     pub async fn drain_pass(
         &self,
         control: &Pool,
@@ -432,76 +444,52 @@ impl Tenants {
         now: u64,
     ) -> Result<DrainPass, PoolError> {
         let mut pass = DrainPass::default();
-        let tenants = self.list_created(control).await;
+        let tenants = self.list_created(control).await?;
+        let aside = self.aside();
+        aside.keep(tenants.iter().map(|t| t.id.as_str()));
+        let mut last = None;
         for tenant in &tenants {
-            let space = tenant.id.clone();
+            let space = &tenant.id;
             // A paused tenant is not drained: its listeners hold their
             // position, and nothing is accumulated that the runner would
             // then have to skip. The first pass after the resume reads on
             // from where each cursor stopped (`plan-tenant-pause.md` §5).
-            if self.spaces.paused_record(&space).is_some() {
-                pass.held.push(space);
+            if self.spaces.paused_record(space).is_some() {
+                pass.held.push(space.clone());
                 continue;
             }
-            if !self.due(&space, now) {
+            if !self.due(space, now) || aside.rests(space, now) {
                 continue;
             }
             pass.visited.push(space.clone());
             // Each tenant's chain is in its own database; the batches and
             // runs are on the control database, where they are claimed.
             // One unreachable tenant does not stop the rest.
-            let pool = match self.spaces.pool_of(&space).await {
+            let pool = match self.spaces.pool_of(space).await {
                 Ok(p) => p,
                 Err(e) => {
-                    pass.misses.push(format!("{space}: {e}"));
+                    aside.unreached(space, e.to_string(), now);
                     continue;
                 }
             };
-            // Only the listeners the tenant's own version declares
-            // (§1.10). A tenant whose version is not loaded here keeps its
-            // cursors where they are until it is.
-            if !self.wired(&space) {
-                continue;
-            }
-            let mine = self.listeners_for(&space, listeners);
-            let listeners = &mine[..];
-            self.register_on_reach(control, &pool, tenant, listeners, now)
-                .await?;
-            let id = LogSpace(space.clone());
-            let store = ordo_exec::commandlog::PgStore::new(
-                pool.clone(),
-                tokio::runtime::Handle::current(),
-            );
-            let head = store.try_head(&id).await?;
-            if self.unmoved(&space, head) {
-                self.back_off(&space, now);
-                continue;
-            }
-            let mut more = false;
-            let mut waiting = Vec::new();
-            for l in listeners {
-                let drained =
-                    triggers::drain_listener_to(&pool, &store, control, &id, l, limit, now).await;
-                let read = match drained {
-                    Ok(read) => read,
-                    // This listener waits at an entry a newer Ordo wrote. The
-                    // other listeners and tenants go on.
-                    Err(e @ PoolError::NewerForm(_)) => {
-                        waiting.push(format!("{space}: listener `{}`: {e}", l.key()));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                pass.units += read as u64;
-                more |= read == limit;
-            }
-            pass.more |= more;
-            if live_version == self.version {
-                for old in self.retire_caught_up(&pool, &id, now).await? {
-                    pass.retired.push((space.clone(), old));
+            let retire = live_version == self.version;
+            let drained = self
+                .drain_tenant(
+                    control, &pool, tenant, listeners, retire, limit, now, &mut pass,
+                )
+                .await;
+            match drained {
+                Ok(()) => aside.works(space),
+                Err(e) => {
+                    last = Some(e.clone());
+                    aside.take(control, Some(&pool), space, e, now).await?;
                 }
             }
-            self.moved(&space, head, !more, waiting, now);
+        }
+        let served = tenants.iter().map(|t| t.id.as_str());
+        let served = served.filter(|s| !pass.held.iter().any(|h| h == s));
+        if let (true, Some(e)) = (aside.holds_all(served), last) {
+            return Err(e);
         }
         let pace = self.pace.lock().expect("pace is not poisoned");
         pass.waiting = tenants
@@ -511,6 +499,66 @@ impl Tenants {
             .collect();
         drop(pace);
         Ok(pass)
+    }
+
+    /// One visit of [`Tenants::drain_pass`]. An error is this tenant's, as
+    /// far as the visit can tell.
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_tenant(
+        &self,
+        control: &Pool,
+        pool: &Pool,
+        tenant: &Tenant,
+        listeners: &[Listener],
+        retire: bool,
+        limit: usize,
+        now: u64,
+        pass: &mut DrainPass,
+    ) -> Result<(), PoolError> {
+        let space = &tenant.id;
+        // Only the listeners the tenant's own version declares (§1.10). A
+        // tenant whose version is not loaded here keeps its cursors where
+        // they are until it is.
+        if !self.wired(space) {
+            return Ok(());
+        }
+        let listeners = &self.listeners_for(space, listeners)[..];
+        self.register_on_reach(control, pool, tenant, listeners, now)
+            .await?;
+        let id = LogSpace(space.clone());
+        let store =
+            ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+        let head = store.try_head(&id).await?;
+        if self.unmoved(space, head) {
+            self.back_off(space, now);
+            return Ok(());
+        }
+        let mut more = false;
+        let mut waiting = Vec::new();
+        for l in listeners {
+            let drained =
+                triggers::drain_listener_to(pool, &store, control, &id, l, limit, now).await;
+            let read = match drained {
+                Ok(read) => read,
+                // This listener waits at an entry a newer Ordo wrote. The
+                // other listeners and tenants go on.
+                Err(e @ PoolError::NewerForm(_)) => {
+                    waiting.push(format!("{space}: listener `{}`: {e}", l.key()));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            pass.units += read as u64;
+            more |= read == limit;
+        }
+        pass.more |= more;
+        if retire {
+            for old in self.retire_caught_up(pool, &id, now).await? {
+                pass.retired.push((space.clone(), old));
+            }
+        }
+        self.moved(space, head, !more, waiting, now);
+        Ok(())
     }
 
     fn due(&self, space: &str, now: u64) -> bool {
@@ -601,37 +649,39 @@ impl Tenants {
     /// The boot space, then every registry tenant that is `active` or
     /// `paused`, never the system space. A paused tenant is listed: its
     /// runs reach the handler, which skips and records them.
-    pub async fn list(&self, control: &Pool) -> Vec<String> {
-        self.list_created(control)
-            .await
-            .into_iter()
-            .map(|t| t.id)
-            .collect()
+    ///
+    /// An error is the registry's: a caller that took it for "no other
+    /// tenant" would leave them all out and say nothing.
+    pub async fn list(&self, control: &Pool) -> Result<Vec<String>, PoolError> {
+        let all = self.list_created(control).await?;
+        Ok(all.into_iter().map(|t| t.id).collect())
     }
 
     /// [`Tenants::list`], with each tenant's creation time.
-    pub async fn list_created(&self, control: &Pool) -> Vec<Tenant> {
+    pub async fn list_created(&self, control: &Pool) -> Result<Vec<Tenant>, PoolError> {
         let mut out = vec![Tenant {
             id: self.boot.clone(),
             created_at: None,
         }];
         // No registry table is a deployment that has created no tenant
         // through the platform, which is the single-tenant case.
-        if let Ok(all) = crate::tenants::all(control).await {
-            for t in all {
-                if !matches!(
-                    t.state,
-                    crate::tenants::State::Active | crate::tenants::State::Paused
-                ) {
-                    continue;
-                }
-                match out.iter_mut().find(|o| o.id == t.id) {
-                    Some(o) => o.created_at = Some(t.created_at),
-                    None => out.push(Tenant {
-                        id: t.id,
-                        created_at: Some(t.created_at),
-                    }),
-                }
+        let all = match crate::tenants::all(control).await {
+            Err(e) if e.is_missing_table() => Vec::new(),
+            all => all?,
+        };
+        for t in all {
+            if !matches!(
+                t.state,
+                crate::tenants::State::Active | crate::tenants::State::Paused
+            ) {
+                continue;
+            }
+            match out.iter_mut().find(|o| o.id == t.id) {
+                Some(o) => o.created_at = Some(t.created_at),
+                None => out.push(Tenant {
+                    id: t.id,
+                    created_at: Some(t.created_at),
+                }),
             }
         }
         out.retain(|s| s.id != crate::provision::SYSTEM_SPACE);
@@ -640,7 +690,7 @@ impl Tenants {
         // them when the deletion is announced.
         let keys = self.spaces.deployment().current().exec.keys.clone();
         out.retain(|s| !crate::custody_gone(keys.as_ref(), &s.id));
-        out
+        Ok(out)
     }
 
     /// When the served version was activated, in seconds. Read from the

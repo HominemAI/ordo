@@ -2146,6 +2146,22 @@ impl TxConn {
         ))
     }
 
+    /// Run `work`, statements of this transaction, so that a failure undoes
+    /// them alone and the transaction goes on. The outer error is the
+    /// transaction's own end.
+    pub async fn attempt<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, PoolError>>,
+    ) -> Result<Result<T, PoolError>, PoolError> {
+        self.rows("SAVEPOINT ordo_attempt").await?;
+        let done = work.await;
+        if done.is_err() {
+            self.rows("ROLLBACK TO SAVEPOINT ordo_attempt").await?;
+        }
+        self.rows("RELEASE SAVEPOINT ordo_attempt").await?;
+        Ok(done)
+    }
+
     /// Commit and return the connection to the pool.
     pub async fn commit(mut self) -> Result<(), PoolError> {
         let client = self.client.take().expect("live until consumed");

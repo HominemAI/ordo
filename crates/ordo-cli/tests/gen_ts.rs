@@ -198,6 +198,28 @@ fn the_generated_ts_type_of_a_json_field_is_json_value() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `rev: $edits.rev` asserts each element's own row. The call has no
+/// revision parameter then, so the client asks for none, and the op can
+/// still answer `cas_miss`.
+#[test]
+fn an_elements_revision_is_not_the_calls() {
+    let s = Sources::from_parts(vec![(
+        "todos.ordo".into(),
+        "domain todos\n\nentity items {\n  title: text\n}\n\n\
+         op retitle($edits: list of { item: id, rev: int, title: text }) =\n  $edits each ->\n    \
+         set items { id: $edits.item, rev: $edits.rev, title: $edits.title }\n"
+            .into(),
+    )]);
+    let doc: serde_json::Value =
+        serde_json::from_str(&ordo_cli::interface_json(&s).expect("describes")).expect("json");
+    let ops = doc["ops"].as_array().expect("ops");
+    let op = ops.iter().find(|o| o["op"] == "retitle").expect("the op");
+    assert!(op["statements"][0]["cas_param"].is_null(), "{op}");
+    assert_eq!(op["statements"][0]["cas_field"], "rev", "{op}");
+    assert_eq!(op["call"]["cas"], false, "{op}");
+    assert!(op["refusals"].to_string().contains("cas_miss"), "{op}");
+}
+
 /// A program that does not compile generates nothing.
 ///
 /// Half a generated package is worse than none: the next `tsc` fails

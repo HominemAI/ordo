@@ -2044,6 +2044,8 @@ op placeOrder($customer: id, $date: date,
   A `let` before the block is in scope inside it.
 - An element sees what earlier elements wrote. 2 elements naming the same
   product take from its stock twice.
+- `rev: $lines.rev` asserts that element's own row, and a stale one refuses the
+  whole call as `cas_miss`.
 
 **What a block may hold.** Each statement writes at most 1 row for each
 element: a `set` that creates, a `set` addressed by `id` or by a unique key, and

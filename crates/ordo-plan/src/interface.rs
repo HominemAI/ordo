@@ -1114,10 +1114,10 @@ fn refusals(m: &Value, entities: &[Value], ops: &[Value]) -> Value {
     // listing the class on `std.E.delete($id)` was an affordance — a
     // refetch-and-remerge dialog — for a conflict that op cannot produce.
     // A declared assertion is a stated declaration; "is a mutation" is not.
-    if m["statements"]
-        .as_array()
-        .is_some_and(|ss| ss.iter().any(|st| st["cas_param"].is_string()))
-    {
+    if m["statements"].as_array().is_some_and(|ss| {
+        ss.iter()
+            .any(|st| st["cas_param"].is_string() || st["cas_field"].is_string())
+    }) {
         out.insert("cas_miss");
     }
     out.insert("access_guard");

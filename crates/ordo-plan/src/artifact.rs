@@ -1015,6 +1015,10 @@ pub fn op_artifact(schema: &Schema, registry: &Registry, name: &str) -> Result<V
                     // runs once, so no other op's version moves.
                     if let Some(each) = s.each() {
                         out["each"] = Value::from(each.list.name.clone());
+                        // The element's field that is the row's revision.
+                        out["cas_field"] = rev_param(s)
+                            .and_then(|n| n.split_once('.'))
+                            .map_or(Value::Null, |(_, f)| Value::from(f));
                     }
                     out
                 })
@@ -1113,18 +1117,28 @@ fn stmt_summary(label: &str) -> Value {
 /// from the fetched row?"*, and a statement pinned to a constant revision
 /// asks the caller for nothing. It is also a form no document spells and no
 /// fixture writes — recorded as a boundary rather than guessed at.
+///
+/// `null` too for `rev: $lines.rev` in a block: the key names a parameter of
+/// the call, and each element carries its own row's revision as a field the
+/// list already requires. A client told to pass `lines.rev` would refuse
+/// every call.
 fn cas_param(stmt: &WriteStmt) -> Value {
+    match (stmt.each(), rev_param(stmt)) {
+        (None, Some(name)) => Value::from(name),
+        _ => Value::Null,
+    }
+}
+
+/// The parameter a `set` writes as the row's `rev`: `rev`, or `lines.rev`.
+fn rev_param(stmt: &WriteStmt) -> Option<&str> {
     let WriteStmt::Set { fields, .. } = stmt else {
-        return Value::Null;
+        return None;
     };
-    fields
-        .iter()
-        .find(|(n, _)| n.name == "rev")
-        .and_then(|(_, v)| match v {
-            Expr::Param { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .map_or(Value::Null, Value::from)
+    let (_, v) = fields.iter().find(|(n, _)| n.name == "rev")?;
+    match v {
+        Expr::Param { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 /// The parts of an op's artifact that only a read has. `default()` is the

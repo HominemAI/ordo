@@ -304,6 +304,7 @@ export interface CallContract {
   readonly terminal: readonly TerminalVerb[];
   /**
    * **Asserts a revision** — true iff some statement declares a `cas_param`.
+   * A list's elements each carry their own (`cas_field`), so it is false there.
    * In `/1` this was `kind !== 'read'`, so a `std.E.delete($id)` claimed CAS
    * it could not perform and this package had to detect the real thing from
    * the parameter list.
@@ -383,6 +384,10 @@ export interface StatementDescriptor {
    * name.
    */
   readonly cas_param: string | null;
+  /** The list this statement runs once per element of. Absent when it runs once. */
+  readonly each?: string;
+  /** With `each`: the element's field that is the row's revision, or `null`. */
+  readonly cas_field?: string | null;
 }
 
 /**

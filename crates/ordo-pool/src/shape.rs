@@ -389,6 +389,16 @@ struct Obj {
     def: String,
 }
 
+/// A required field a later version made optional (B6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relaxed {
+    pub entity: String,
+    pub field: String,
+    pub column: String,
+    /// The version that made it optional.
+    pub to: String,
+}
+
 /// Whether a live object is the one the artifact declares.
 ///
 /// The same text, or, for a reference while an entity rename runs
@@ -489,6 +499,7 @@ impl Pool {
     pub async fn live_drift(&self, shadow: &str, live: &str) -> Result<Vec<Drift>, PoolError> {
         let want = self.columns_of(shadow).await?;
         let have = self.columns_of(live).await?;
+        let relaxed = self.relaxed_in(live).await?;
         let mut drift = Vec::new();
         let live_tables: std::collections::BTreeSet<&str> =
             have.iter().map(|c| c.0.as_str()).collect();
@@ -521,7 +532,11 @@ impl Pool {
                 ("nullability", &w.4, &h.4),
                 ("collation", &w.5, &h.5),
             ] {
-                if asserted != actual {
+                // A required field a later version made optional (B6): the
+                // host holds this version's writes to it instead.
+                let given_up = what == "nullability"
+                    && relaxed.iter().any(|r| r.entity == h.0 && r.column == h.1);
+                if asserted != actual && !(given_up && actual == "YES") {
                     drift.push(Drift::column(
                         &h.0,
                         &h.1,
@@ -569,6 +584,37 @@ impl Pool {
             }
         }
         Ok(drift)
+    }
+
+    /// Each field of `schema` a step made optional (B6), with its column
+    /// and the version that did: the `$held` rows whose rule is
+    /// [`crate::platform_ddl::RELAXED_RULE`]. Empty with no `$held`.
+    pub async fn relaxed_in(&self, schema: &str) -> Result<Vec<Relaxed>, PoolError> {
+        use crate::platform_ddl::{RELAXED_RULE, RELAXED_SUFFIX};
+        match self
+            .rows(&format!(
+                "SELECT \"entity\", \"field\", \"name\", \"to\" FROM \"{}\".\"$held\" \
+                 WHERE \"rule\" = {} ORDER BY 1, 2",
+                schema.replace('"', "\"\""),
+                crate::sql_lit(RELAXED_RULE)
+            ))
+            .await
+        {
+            Ok(rows) => Ok(rows
+                .into_iter()
+                .filter_map(|r| {
+                    let mut it = r.into_iter();
+                    Some(Relaxed {
+                        entity: it.next()??,
+                        field: it.next()??,
+                        column: it.next()??.strip_suffix(RELAXED_SUFFIX)?.to_string(),
+                        to: it.next()??,
+                    })
+                })
+                .collect()),
+            Err(e) if e.is_missing_table() => Ok(Default::default()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The entity renames `schema` is in the middle of (`$renames` rows

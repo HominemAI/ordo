@@ -44,6 +44,8 @@ use ordo_exec::Pool;
 use ordo_schema::diff::Change;
 use serde_json::{json, Value};
 
+use crate::creator_grants::{self, CreatorGrants};
+pub use crate::data_fix::data_fix;
 use crate::evolve::{EvolveRefusal, StoredPlan};
 use crate::schema_apply::{self as sa, Probe, Program};
 
@@ -87,76 +89,6 @@ impl Issue {
         }
         s.push_str(&format!(". Fix: {}", self.fix));
         s
-    }
-}
-
-/// What a data issue's fix is, in Ordo's terms. Ordo never picks which row
-/// survives, so every fix is the developer's act on their own data, or a
-/// change to the version.
-pub fn data_fix(c: &Change, to: &str) -> String {
-    let to_version = to;
-    match c {
-        Change::AddUnique { entity, field, .. } => format!(
-            "make `{entity}`.`{field}` distinct in each space listed, through the app's own \
-             ops, or leave `unique` out of `{to}`. Ordo does not choose which row survives"
-        ),
-        Change::AddCompositeUnique { entity, key, .. } => format!(
-            "make `{entity}` ({}) distinct in each space listed, through the app's own ops, \
-             or leave the `unique` out of `{to}`",
-            key.join(", ")
-        ),
-        Change::AddEnum {
-            entity,
-            field,
-            values,
-            ..
-        } => format!(
-            "map each listed value of `{entity}`.`{field}` to one of {}, or add it to the set \
-             in `{to}`",
-            values.join(", ")
-        ),
-        Change::AddForeignKey {
-            entity,
-            field,
-            target,
-            ..
-        } => format!(
-            "point the listed `{entity}` rows' `{field}` at a `{target}` that exists in the \
-             same space, or clear it if the field is optional"
-        ),
-        Change::AddCheck { entity, source, .. } => format!(
-            "change the listed `{entity}` rows so `check {source}` holds, or loosen the check \
-             in `{to}`"
-        ),
-        Change::RequireField { entity, field } | Change::AddRequiredField { entity, field } => {
-            format!(
-                "give every listed `{entity}` row a `{field}`, or keep `{field}` optional in \
-                 `{to}`"
-            )
-        }
-        Change::Normalize { entity, field, .. } => format!(
-            "merge or rename the colliding `{entity}`.`{field}` values in each space listed"
-        ),
-        Change::ChangePlaces { entity, field, .. } => format!(
-            "correct the listed `{entity}`.`{field}` amounts, or state the other choice: \
-             `--places {entity}.{field}=rescale` or `--places {entity}.{field}=keep`"
-        ),
-        Change::MapFields { entity, to, .. } => format!(
-            "change the listed `{entity}` rows so the mapping parses them, through the app's \
-             own ops; or state another mapping (`--fill {entity}.<field>=<expression>`), or \
-             declare {} optional in `{to}`. Ordo does not guess a value",
-            to.iter()
-                .map(|t| format!("`{t}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            to = to_version
-        ),
-        Change::MoveFields { entity, from, .. } => format!(
-            "add a rule the listed rows meet (a last rule with no `where` meets every row), \
-             or change the listed rows through the app's own ops, then render the step again; \
-             Ordo does not guess where their values go between `{from}` and `{entity}`"
-        ),
-        _ => "correct the listed rows, or render the change in two versions".into(),
     }
 }
 
@@ -824,15 +756,92 @@ async fn previews(pool: &Pool, label: &str, p: &sa::Plan, show: bool) -> Vec<Pre
     out
 }
 
+/// **What an `acl` step gives each tenant's rows** on this database (A6):
+/// counts, by why, and nobody's name, whatever `preview.values` says. A
+/// tenant whose log does not say who made its rows is the issue's line.
+async fn access_counts(
+    pool: &Pool,
+    label: &str,
+    g: &CreatorGrants,
+) -> (Option<Preview>, Option<Issue>) {
+    let change = format!("`{}` gains `acl`", g.entity);
+    let issue = |what: String, lines: Vec<String>, fix: &str| Issue {
+        database: label.to_string(),
+        kind: "data",
+        code: "A6".into(),
+        change: change.clone(),
+        what,
+        lines,
+        fix: fix.into(),
+    };
+    let counts = match creator_grants::count(pool, g).await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                None,
+                Some(issue(
+                    format!("the database could not be asked: {e}"),
+                    Vec::new(),
+                    "bring the database back and run the step's `ordo evolve` again",
+                )),
+            )
+        }
+    };
+    let (mut rows, mut broken) = (Vec::new(), Vec::new());
+    for c in counts {
+        match c {
+            Ok(n) => rows.push(n.line(&g.entity)),
+            Err(why) => broken.push(why),
+        }
+    }
+    if !rows.is_empty() {
+        rows.push(creator_grants::MAKERS_REGAIN.to_string());
+    }
+    let preview = (!rows.is_empty()).then(|| Preview {
+        database: label.to_string(),
+        change: change.clone(),
+        rows,
+        values: false,
+        hidden: None,
+    });
+    let broken = (!broken.is_empty()).then(|| {
+        issue(
+            format!(
+                "who made each `{}` row is read from the tenant's command log, and it cannot be \
+                 trusted",
+                g.entity
+            ),
+            broken,
+            "check each log with `ordo verify` and run the newest Ordo; until its log verifies, \
+             leave the tenant on the version it serves",
+        )
+    });
+    (preview, broken)
+}
+
+/// What every database is asked: the step, and whether values are shown.
+struct Asked<'a> {
+    x: &'a Program,
+    y: &'a Program,
+    options: &'a sa::Choices,
+    plan: &'a StoredPlan,
+    grants: &'a [CreatorGrants],
+    show: bool,
+}
+
 async fn check_one(
     label: String,
     pool: Result<Pool, String>,
-    x: &Program,
-    y: &Program,
-    options: &sa::Choices,
-    plan: &StoredPlan,
-    show: bool,
+    asked: &Asked<'_>,
 ) -> (String, Answer) {
+    let Asked {
+        x,
+        y,
+        options,
+        plan,
+        grants,
+        show,
+    } = *asked;
     let pool = match pool {
         Ok(p) => p,
         Err(why) => {
@@ -894,8 +903,13 @@ async fn check_one(
             for a in &mut p.assessed {
                 crate::evolve::release_held(a, &options.held);
             }
-            let issues = issues_of(&label, &p, &plan.to);
-            let preview = Box::pin(previews(&pool, &label, &p, show)).await;
+            let mut issues = issues_of(&label, &p, &plan.to);
+            let mut preview = Box::pin(previews(&pool, &label, &p, show)).await;
+            for g in grants {
+                let (given, broken) = Box::pin(access_counts(&pool, &label, g)).await;
+                preview.extend(given);
+                issues.extend(broken);
+            }
             let freeze = p
                 .assessed
                 .iter()
@@ -947,6 +961,17 @@ pub async fn precheck(
         .into_iter()
         .map(|h| h.name)
         .collect();
+    let fills = receipt["backfills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(sa::BackfillStep::from_json)
+        .collect();
+    let grants: Vec<CreatorGrants> = crate::creator_lineage::with_origins(registry, &x, fills)
+        .await?
+        .iter()
+        .filter_map(|b| b.creator().cloned())
+        .collect();
     // A split's or a merge's preview shows values where `preview.values`
     // is on: off in production unless set (15b).
     let show = crate::environments::Environments::on(registry)
@@ -957,8 +982,16 @@ pub async fn precheck(
     let targets = resolver.targets().await.map_err(|e| {
         EvolveRefusal::Store(ordo_exec::store_fault_in("could not list the databases", e))
     })?;
+    let asked = Asked {
+        x: &x,
+        y: &y,
+        options: &options,
+        plan,
+        grants: &grants,
+        show,
+    };
     let mut answers: Vec<(String, Answer)> = futures::stream::iter(targets)
-        .map(|t| check_one(t.label, t.pool, &x, &y, &options, plan, show))
+        .map(|t| check_one(t.label, t.pool, &asked))
         .buffer_unordered(resolver.walk_concurrency().max(1))
         .collect()
         .await;

@@ -1002,7 +1002,7 @@ pub async fn fills_in(tx: &TxConn) -> Result<Vec<Fill>, PoolError> {
         .collect())
 }
 
-pub use ordo_pool::platform_ddl::HELD_DDL;
+pub use ordo_pool::platform_ddl::{HELD_DDL, RELAXED_RULE, RELAXED_SUFFIX};
 
 /// One row of `$held`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1014,6 +1014,14 @@ pub struct HeldCheck {
     pub rule: String,
     pub from: String,
     pub to: String,
+}
+
+impl HeldCheck {
+    /// Whether this row records a required field that became optional
+    /// (B6), and not a check the version after adds.
+    pub fn relaxed(&self) -> bool {
+        self.rule == RELAXED_RULE
+    }
 }
 
 /// Read `$held`. Run after [`renames_in`], whose lock fences this table
@@ -1661,6 +1669,18 @@ pub struct Refused {
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.rule == RELAXED_RULE {
+            // B6: the database no longer holds the version before to its
+            // own rule, so the host does.
+            return write!(
+                f,
+                "check_violation: `{}.{}` is required in the version this space serves, and this \
+                 write leaves row `{}` without it. Nothing was written. Give `{}` a value, or \
+                 move this space to `{}`, which makes it optional (`ordo evolve --tenant <id>`, \
+                 or a rollout)",
+                self.entity, self.field, self.row, self.field, self.other,
+            );
+        }
         if self.rule != "is required" && !self.moving {
             // A space on the version before, in a database a move holds to
             // the version after's check (11b).
@@ -1872,7 +1892,12 @@ impl MoveOverlay {
         // A check the version after adds, held to the close: every space
         // here writes under it, whatever version it serves (11b).
         for h in held {
-            if schema.native(&h.entity).is_none() {
+            let Some(e) = schema.native(&h.entity) else {
+                continue;
+            };
+            // A field that became optional (B6) binds only a version that
+            // requires it.
+            if h.relaxed() && e.field(&h.field).is_none_or(|f| f.optional) {
                 continue;
             }
             if out.serving.is_empty() {

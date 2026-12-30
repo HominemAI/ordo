@@ -272,7 +272,6 @@ test('editorial review runs as the caller and a stale approval leaves no history
       id,
       rev: before.rev,
       note: 'Editorial approval',
-      at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
     };
     // The second write fails after the campaign update: neither may land.
     await refused(
@@ -293,6 +292,8 @@ test('editorial review runs as the caller and a stale approval leaves no history
     );
     expect(history).toHaveLength(1);
     expect(history[0].note).toBe('Editorial approval');
+    // `at: datetime = now`: the server dates the approval.
+    expect(Math.abs(Date.now() - Date.parse(history[0].at as string))).toBeLessThan(5 * 60_000);
     const after = (await rows(await request.get(`${stack().door}/op/campaignList`, { headers }))).find(
       (r) => r.id === id,
     )!;

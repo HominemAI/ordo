@@ -805,7 +805,6 @@ function CampaignDetail(ctx: Context & { row: Row; close: () => void }) {
               id: campaign,
               rev: Number(latest['rev']),
               note,
-              at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
             }),
           );
         }}

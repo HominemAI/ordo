@@ -214,8 +214,9 @@ Duration semantics), `id`, `json` (a JSON document, stored as `jsonb`; see
 first-class (`everyDays: duration = 7d`).
 
 > **Not built yet [2026-10-04]: bare `duration` does not parse.** This is
-> settled and owed by the compiler. The compiler requires `duration(<unit>)`
-> and stores one unit per field. It has no calendar class, no
+> settled and owed by the compiler. The compiler requires `duration(<unit>)`,
+> any of the eight units, and stores one unit per field: a whole count of it.
+> It has no calendar class, no
 > `incomparable_duration` and no `duration_unit_class`. Building bare
 > `duration` means building the two-component model in Duration semantics
 > below, which replaces the engine's duration type
@@ -231,7 +232,8 @@ declaration form, and it never lands anywhere by itself: every decimal that
 reaches a `money`/`int` field, projection, or write RHS must be converted by an
 explicit `round(x, n)` / `floor(x)` / `ceil(x)` (see Numeric semantics). Date
 arithmetic is blessed in
-expressions (`date ± duration`, `int * duration`), pure and deterministic.
+expressions (`date ± duration`, `datetime ± duration`, `int * duration`), pure
+and deterministic; the table is in "Date and duration arithmetic" below.
 Execution-relative dates are passed as parameters (`$today: date`, SDK-fillable)
 and never computed in queries. There is no `now`; `since` remains the only nondeterminism.
 
@@ -391,7 +393,51 @@ Everything else follows:
   and the language does not hide it: **write the arithmetic in one step when you
   mean one step.** Millisecond-component arithmetic is associative and exact.
 - Month clamping is the same rule everywhere it appears: `+`/`-` on dates,
-  `since <months>`, and any `duration` default.
+  and `since <months>`.
+
+**Date and duration arithmetic [built 2026-12-29].** One table, for reads,
+writes, `check` rules, backfill mappings, routines and a call's constants. A
+constant worked out at check time and a value worked out by Postgres are the
+same.
+
+| Expression | Gives |
+|---|---|
+| `date ± duration`, `duration + date` | `date` |
+| `datetime ± duration`, `duration + datetime` | `datetime` |
+| `date - date` | `duration(d)` |
+| `datetime - datetime` | `duration(ms)` |
+| `duration ± duration`, one unit | `duration` in that unit |
+| `int * duration`, `duration * int` | `duration` in the same unit |
+
+- **`mo` and `y` move the calendar** and clamp to the month's last day.
+  `2024-02-29 + 1y` is `2025-02-28`, and `2026-03-31 - 1mo` is `2026-02-28`.
+- **Every other unit is an exact length.** On a `datetime`, `1d` is 24 hours in
+  UTC, whatever time zone the database session has.
+- **A field or a parameter counts in its own unit.** `next + cadence` with
+  `cadence: duration(w)` holding 2 moves two weeks.
+- **A literal takes the unit beside it when it is exact there**: `7d` beside a
+  `duration(ms)` is 604,800,000. This holds in a comparison, an `in` list, the
+  arms of a `cond`, a default, a parameter and a written field. `1y` is exact
+  in `mo`; `1mo` is exact in no unit but `mo` and `y`.
+- **A `date` has no time of day.** A duration written beside one must be whole
+  days: `due + 24h` is a day, and `due + 12h` is refused. A duration that
+  comes from a field or a parameter is not known at check time. The move then
+  starts at midnight UTC and gives the day it lands in, so 36 hours after
+  `2026-01-31` is `2026-02-01`, and 36 hours before it is `2026-01-29`.
+
+What has no meaning is refused at check:
+
+| Class | When | Write instead |
+|---|---|---|
+| `duration_unit_mismatch` | `due + 12h` on a `date` | whole days, or a `datetime` field |
+| `duration_unit_mismatch` | two units that do not convert: `1mo + 2d`, `cadence < 1mo` on a `duration(d)` | one unit; to move by both, `due + 1mo + 2d` |
+| `argument_type_mismatch` | `due + due`, `due * 2`, `7d - due`, `sent + 3` on a `datetime` | a duration: `sent + 3d` |
+| `argument_type_mismatch` | a date compared with a duration: `due <= 7d` | what it counts from: `due <= $today + 7d` |
+
+`due + 1mo + 2d` applies the month first, then the days, because `+` reads left
+to right. One duration holding both (`(1mo + 2d)`) waits for bare `duration`.
+A `check` rule and a backfill mapping take a duration literal only beside a
+date or a datetime.
 
 **Content types [settled]:** `blob` is managed binary content. The row stores a
 reference (blob id, mime, size, sealed integrity hash); bytes live in object
@@ -710,11 +756,44 @@ Closed default expression set: literals plus `today`, `now`, `newid`. No arbitra
 computation in defaults. On insert, resolved values (not "default") are recorded in
 the command, so history never depends on knowing what a default used to be.
 
-**Built today (2026-09-29):** literals only. `now`, `today` and `newid` are in
-the set but the write path does not resolve them yet, so `ordo check` refuses
-them with `unsupported_default` (it used to accept them and fail when the
-schema was applied). Give the field its value on the statement that creates
-the row.
+| Word | Field type | Value |
+|---|---|---|
+| `today` | `date` | the UTC day of the write |
+| `now` | `datetime` | the time of the write, UTC, to the second |
+| `newid` | `id` | a fresh id for each row, with the entity's key as its prefix, minted as row ids are |
+
+(Built 2026-12-29.) The rules:
+
+- **Only a create applies a default**, and only for a field the statement does
+  not give. A converge and an update never do. An explicit `null` on an
+  optional field is a value given.
+- **Ordo works the value out, not the database.** The column has no `DEFAULT`.
+  The value is in the `INSERT` and in the command.
+- **One write has one now.** Every row it creates holds the same instant, and
+  its commands are stamped with it. In a routine it is the run's `$now`.
+- **A write that runs again** after a conflict works the values out again. The
+  row and the log hold the ones of the try that committed.
+- **A revert, a restore and an import** write the recorded values back. They
+  work nothing out.
+- A field that reads another (`until: due`) reads the value the row gets.
+- A derived `std` create or put takes the default for a parameter left out. A
+  put that finds the row writes it too, as it does any default.
+- **Rows already there** when such a field is added get no default, and the
+  step that adds it does not run until the stored plan says what they hold:
+  see **A new required field over rows** under `prev`.
+- A renamed field (`prev(old)`) that is required needs a literal default: while
+  both versions write, the database fills the column.
+
+Refused at `ordo check`:
+
+- `default_type_mismatch`: a word on another type or on a ref, or a literal
+  that is not of the field's type. `int = "3"`, `int = 1.5`,
+  `text(8) = "longer than eight"`, `date = "2026-01-31"` and `null` on a
+  required field are refused. A sealed field follows the same rule.
+- `default_word_on_param`: a word as a parameter's default.
+- `default_word_in_op`: a word in an op. Declare `$today: date filled` or
+  `$now: datetime filled` and use that.
+- `unsupported_default`: anything else in a default, such as `today + 7d`.
 
 ### Row invariants: `check` [settled]
 A shape may declare row-level invariants, compiled to database CHECK
@@ -891,7 +970,7 @@ the profile-template consequences live in `std-library.md`.)
 ### Expression functions [settled]
 Closed list, legal anywhere fields are. No user-defined functions ever
 (extensibility lives in routines, not expressions). All pure and deterministic:
-`now`/`today` exist only in shape defaults. Relative time in queries is
+`now`/`today` exist only in shape defaults (`default_word_in_op`). Relative time in queries is
 exclusively `since` or a parameter, so nondeterminism has one keyword.
 
 - Date parts (bucketing): `year(d) month(d) week(d) day(d) hour(t)`, which are sortable
@@ -2206,6 +2285,96 @@ entity customers (key: cust, prev: clients) {
   apply`. A level removed that rows still hold is refused, listing the
   value and its row count: map those rows to a level the new version
   keeps, through the app's own ops, first.
+- **A new required field over rows.** Ordo never chooses what the rows
+  already there get. The stored plan states it, and with no choice the step
+  is refused, naming the field and the flag:
+
+  | `--fill` | What each old row gets |
+  |---|---|
+  | `note.due=today` | the migration day, in UTC (a `date` field) |
+  | `note.seen=now` | the time of the migration (a `datetime` field) |
+  | `note.code=newid` | a fresh id of its own, like the ids a create gives (an `id` field) |
+  | `note.due=2026-01-01` or `note.heading=title` | the value you state, or one from the row's own fields |
+  | `note.heading=fn headline` | what a backend function answers |
+
+  - `today`, `now` and `newid` were built 2026-12-29. The day is the one the
+    row was filled on, so a fill that runs past midnight UTC gives 2 days.
+  - A row that has a value keeps it. A row the version before adds while a
+    tenant moves gets its value when it is written.
+  - The receipt marks these 3 as not reproducible: staging gets other values.
+  - A field of the row named `today`, `now` or `newid` is read as that field.
+- **A required field becomes optional** (built 2026-12-29). Add the `?` and
+  apply. No row changes, so `ordo apply` makes the change itself.
+  - While 2 versions serve, each keeps its own rule. The version before still
+    refuses a write that leaves the field empty.
+  - Going back to a version that requires the field is refused while a row
+    holds no value. The refusal names the tenant, how many rows, the query
+    that lists them, and the fix.
+  - Each tenant is asked for its own rows. After an aborted rollout, one
+    tenant's empty rows do not hold back another.
+  - The rows are asked again with the database's writes held, and the pin
+    moves behind that hold, so no empty row arrives in between
+    (`backfill.switch_hold_max`).
+  - A later version that requires it again is a new required field over rows:
+    state `--fill`.
+- **`acl` is added to an entity that has rows** (built 2026-12-29). Add the
+  `acl` line and run the stored plan (`ordo evolve`, a tenant's move or a
+  rollout).
+  - Each row's creator gets the top level on it, as at a create (§acl,
+    "Bootstrap"). The creator is read from the tenant's command log, under
+    each name the entity had and the entity it was split from.
+  - These rows get no access row, so only the tenant's owners reach them: a
+    row whose creation is pruned from the log, one made by an import, a
+    routine or the system, and one made by a person who is not a member now
+    (a guest, or one who left or was erased).
+  - The receipt counts those rows and lists each with why. The pre-check
+    gives the counts per tenant. Neither names a person.
+  - Who made the row is all the step asks. A creator the app no longer shows
+    a row to, because it was reassigned or a custom guard hides it, gets the
+    top level on it again. The pre-check says so. Remove those access rows
+    after the move.
+  - A suspended member gets their rows. The suspension is what stops them.
+  - Each grant is on the tenant's log, by the system and the step.
+  - A log that does not verify stops its own tenant and no other: each
+    tenant is moved singly, in its own database.
+  - The log is checked from its first stored entry: each entry must follow
+    the one before. No signature is read, so an altered entry is found, and
+    a tail cut off or a log written over whole is not. A row whose creation
+    was cut off goes to the owners. `ordo verify` holds the log against its
+    signed checkpoints; run it first if the database may have been touched.
+  - After `ordo evolve --run`, or after a rollback, the version before
+    serves. Rows it adds are given out when the pin moves to the version
+    with `acl`, with the writes of the database held, as for a tree.
+  - A revert in the soak takes back what the step granted. A grant a person
+    made or changed stays. Access taken away from a creator does not come
+    back at the next move, whether a person, a routine or a function took it.
+    A row split off another counts what was taken on the whole.
+  - The version before still deletes a row that has access rows. They go with
+    it.
+- **An entity becomes a tree** (built 2026-12-29). Declare the parent ref
+  first, without `tree`, and set it on the rows. Then add `tree` in the next
+  version:
+
+  ```
+  parent -> category?        # 1.0.0
+  parent -> category? tree   # 1.1.0
+  ```
+
+  - Each row's path and depth are worked out from its parent. A row with no
+    parent is a root.
+  - The rules are the ones a write meets: no cycle, a parent that exists, at
+    most 64 levels. The pre-check lists the rows that break one, with why,
+    and the step waits until they are fixed through the app's own ops.
+  - It runs from a stored plan (`ordo evolve`, a tenant's move or a
+    rollout). While a tenant moves, the version before keeps writing.
+    Moving one row places its whole subtree again before the switch.
+  - After `ordo evolve --run` the version before still serves, until the
+    activation, the rollout's step or the pin. That change holds the writes
+    of the database, works every place out again, and moves the pin. It is
+    refused with `tree_rows_broken` when a row reaches no root.
+  - A revert in the soak loses nothing: both versions keep the parent.
+  - A change made to its rows before the step can no longer be undone
+    (`unrevertable_tree`). The receipt says so.
 - **Splits and merges** (built 2026-11-25, increment 15b). Two or more
   fields each `prev(name)` split `name`; one field `prev(a, b)` merges two.
   The rule for each value is the stored plan's, never guessed:
@@ -2483,6 +2652,14 @@ serving, nothing is checked and the program is created as declared:
 | `split_default_required` | a moved field required with no default |
 | `split_needs_stored_plan`, `split_needs_move` | an entity split through `ordo apply`, or `ordo evolve --run` |
 | `entity_split_needs_whole` | two or more entities `(prev: x)` with `x` gone |
+| `fill_required` | a new required field whose default is worked out at the write (a sealed field's is), with no `--fill` for the rows already there |
+| `acl_needs_stored_plan` | `acl` added through `ordo apply` to an entity with rows |
+| `acl_with_rename` | `acl` added to an entity the same version renames |
+| `creator_log_unread` | `acl` added, and a tenant's command log does not verify |
+| `tree_parent_required` | `tree` on an entity that had no parent ref in the version before |
+| `tree_needs_stored_plan` | an entity made a tree through `ordo apply` |
+| `tree_rows_broken` | a row in a cycle, under a parent that is not there, or more than 64 levels down, written since the pre-check |
+| `tree_places_unheld` | a pin onto a tree from a command that does not reach the tenant's own database, so its writes cannot be held |
 | `map_fill_required` | a split's or a merge's new field with no `--fill` |
 | `one_way_unconfirmed` | an old field with no `--reverse`, and no `--one-way` |
 | `map_needs_stored_plan`, `map_needs_move` | a split or a merge through `ordo apply`, or `ordo evolve --run` |
@@ -3246,7 +3423,7 @@ Rulings on existing syntax the corpora kept re-hitting. They add no new construc
 - **Field-to-field comparisons** are legal in conditions and cond-arms:
   `commitDate < receiptDate`, `amount > account.limit`. Both sides may be any
   row-scoped expression.
-- **`date - date → duration`**, `datetime - datetime → duration`; date-part
+- **`date - date → duration(d)`**, `datetime - datetime → duration(ms)`; date-part
   functions accept datetime (`day(ts) → date`, `month(ts) → month`).
 - **Expression keys**: `group`, `take[…]`, and `sort` keys accept the closed
   expression grammar (`group month(placed)`, `take[week(at)] 1`,

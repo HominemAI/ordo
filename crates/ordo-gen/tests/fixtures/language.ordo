@@ -38,6 +38,10 @@ entity samples {
   tags: json = []
   extra: json? = null
   meta: json = {}
+  due: date = today
+  seen: datetime = now
+  code: id = newid
+  opened: date sealed = today
   access read team
   access write team.teamMembers(member == $caller) or owner
 }
@@ -158,6 +162,13 @@ op everyType($t: text = "x", $i: int <= 9 = 1, $m: money, $r: decimal(4) <= 1.5,
              $j: json) =
   samples(label == $t and count < $i and cost < $m and rate < $r and flag == $b and
           day == $d and taken > $at and wait > $w and id == $k and home == $u and tags == $j)[id]
+
+# Dates and datetimes moved by a duration, in every unit and on either side.
+op moved($today: date, $now: datetime) unbounded =
+  samples(day <= $today + 1mo and taken > $now - 90m and $today - day <= 2w)[
+    a: day + 1y, b: 1w + day, c: day - wait, d: day + 2 * 1mo, e: taken + 500ms, f: taken - 30s,
+    g: taken + 12h, h: taken + (-7d)
+  ]
 
 # Lists: every bound and default an element's field takes, a field with a
 # method's name, a write that runs once, two blocks, and two lists.

@@ -33,6 +33,17 @@ entity entries (key: en) {
   price: money(2) = 0
   day:  date?
 }
+
+entity stamps (key: st) {
+  who:  text
+  due:  date = today
+  seen: datetime = now
+  code: id = newid unique
+}
+
+entity plans (key: pl) {
+  next: date
+}
 "#;
 
 fn program(ops: &str) -> Result<Fixture, String> {
@@ -281,6 +292,12 @@ op restock($label: text, $rows: list of { name: text, n: int = 1, price: money(2
     set entries { crate: b.id, n: $rows.n, price: $rows.price, day: $rows.day, note: $rows.note }
     set entries { crate: head.id, n: $rows.n }
 
+op stamp($rows: list of { who: text }) =
+  $rows each -> set stamps { who: $rows.who }
+
+op schedule($rows: list of { day: date, wait: duration(mo) }) =
+  $rows each -> set plans { next: $rows.day + $rows.wait }
+
 op tidy($gone: list of { id: id }, $keep: list of { name: text, n: int }) =
   $gone each ->
     del bins { id: $gone.id }
@@ -359,6 +376,46 @@ fn each_element_runs_its_writes_with_its_own_let_and_the_ops() {
     assert_eq!(log.len(), before + 1, "one group for the call");
     let g = log.last().expect("the call's group");
     assert_eq!(g.commands.len(), 7, "1 head, then 3 writes for each of 2");
+}
+
+/// The default is the created row's: each element's row has its own
+/// `newid`, and the one call has one `now`.
+#[test]
+fn each_element_takes_its_rows_defaults() {
+    let (f, pg, mut log) = fresh("ordo_each_list_words");
+    let l = list(serde_json::json!([{"who": "a"}, {"who": "b"}, {"who": "c"}]));
+    write(&f, &pg, &mut log, &format!("stamp($rows: {l})")).expect("applies");
+    assert_eq!(
+        rows(
+            &pg,
+            "SELECT count(*), count(DISTINCT code), count(DISTINCT seen), \
+             bool_and(due = (seen AT TIME ZONE 'UTC')::date), \
+             bool_and(code LIKE 'st\\_w%' AND code <> id) FROM stamps"
+        ),
+        ["3 3 1 t t"]
+    );
+    let g = log.last().expect("the call's group");
+    let codes: std::collections::BTreeSet<_> = g
+        .commands
+        .iter()
+        .map(|c| format!("{:?}", c.after.as_ref().expect("a create")["code"]))
+        .collect();
+    assert_eq!(codes.len(), 3, "the log holds each row's own: {codes:?}");
+}
+
+/// An element's date moved by an element's duration keeps the unit.
+#[test]
+fn an_elements_duration_keeps_its_unit() {
+    let (f, pg, mut log) = fresh("ordo_each_list_months");
+    let l = list(serde_json::json!([
+        {"day": "2026-01-31", "wait": "1mo"},
+        {"day": "2026-01-31", "wait": "1y"},
+    ]));
+    write(&f, &pg, &mut log, &format!("schedule($rows: {l})")).expect("applies");
+    assert_eq!(
+        rows(&pg, "SELECT next FROM plans ORDER BY next"),
+        ["2026-02-28", "2027-01-31"]
+    );
 }
 
 #[test]
@@ -474,4 +531,60 @@ fn weights_with_nothing_to_split_among_are_refused_without_the_door() {
         assert!(e.starts_with(says), "{e}");
     }
     assert!(rows(&pg, "SELECT id FROM entries").is_empty());
+}
+
+/// **A list write on an entity with `acl` gives the creator each row**, as
+/// one call per row would: one access row per element, on the log beside
+/// the row it opens. A row an element converges on gets none, and neither
+/// does a guest's. A regression leaves rows only the owners reach.
+#[test]
+fn each_created_row_with_acl_is_its_creators() {
+    let f = Fixture::from_source(
+        "domain desk @ 1.0.0\n\nentity note (key: nt) {\n  title: text unique\n  n: int = 0\n  \
+         acl (read, write, admin)\n}\n\n\
+         entity memo {\n  title: text\n  acl (read, write, admin)\n}\n\n\
+         op addAll($rows: list of { title: text, n: int }) =\n  $rows each ->\n    \
+         set note { title: $rows.title, n: $rows.n }\n\n\
+         op addMemos($rows: list of { title: text, n: int }) =\n  $rows each ->\n    \
+         set memo { title: $rows.title }\n",
+        "",
+    )
+    .expect("the program checks");
+    let pg = Pg::scoped("ordo_each_list_acl");
+    f.reset(&pg).expect("fresh database");
+    for (id, role) in [("mem_1", "'editor'"), ("mem_g", "NULL")] {
+        pg.exec(&format!(
+            "INSERT INTO members (\"$space\", id, rev, principal, \"displayName\", kind, \
+             \"memberCount\", role, status, joined) VALUES ('{}', '{id}', 1, 'p_{id}', '{id}', \
+             'principal', 1, {role}, 'active', '2024-03-01')",
+            f.space().0
+        ))
+        .expect("a member");
+    }
+    let mut log = WriteLog::new();
+    let mut add = |who: &str, op: &str, titles: &[&str]| {
+        let l: Vec<_> = titles
+            .iter()
+            .enumerate()
+            .map(|(n, t)| serde_json::json!({ "title": t, "n": n }))
+            .collect();
+        let call = format!("{op}($rows: {})", list(Value::Array(l)));
+        f.run_write_as(&pg, &mut log, &call, Some(who))
+            .expect("applies");
+        let g = log.last().expect("the call's group");
+        g.commands
+            .iter()
+            .map(|c| c.entity.clone())
+            .collect::<Vec<_>>()
+    };
+    let access = "SELECT n.title, n.n, a.member, a.level FROM note n \
+                  LEFT JOIN \"noteAccess\" a ON a.note = n.id ORDER BY n.title";
+    // `b` twice: made by its first element, converged by its second.
+    assert_eq!(
+        add("mem_1", "addAll", &["a", "b", "b"]),
+        ["note", "noteAccess", "note", "noteAccess", "note"]
+    );
+    assert_eq!(add("mem_g", "addMemos", &["c", "d"]), ["memo", "memo"]);
+    assert_eq!(rows(&pg, access), ["a 0 mem_1 admin", "b 2 mem_1 admin"]);
+    assert_eq!(rows(&pg, "SELECT count(*) FROM \"memoAccess\""), ["0"]);
 }

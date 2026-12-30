@@ -133,6 +133,21 @@ impl Actor {
             _ => Err(e),
         })
     }
+
+    /// The person a write is attributed to: `$caller` when it was made
+    /// (DL §acl, bootstrap rule 1). A call by an agent on behalf of a
+    /// person is that person's. A routine, a function a trigger woke, a
+    /// source and the system name nobody.
+    pub fn person(&self) -> Option<&str> {
+        match self {
+            Actor::User(id) | Actor::AgentOnBehalfOf { user: id, .. } => Some(id),
+            Actor::Routine(_)
+            | Actor::Function(_)
+            | Actor::Source(_)
+            | Actor::System(_)
+            | Actor::Unknown(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for Actor {

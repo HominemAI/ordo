@@ -77,7 +77,8 @@ how a closed set stops being closed.
 | `unknown_unique_key_field` | `unique (a, b)` names a field the entity does not have |
 | `unsupported_index` | `index (…)` over a `sealed` field: the stored bytes are an envelope with a fresh nonce, so an index over them orders and matches nothing |
 | `unsupported_unique_key` | a composite `unique` this slice cannot lower |
-| `unsupported_default` | a default outside the closed set the DDL can carry (only literals are lowered) |
+| `unsupported_default` | a field's default outside the closed set: a literal, `today`, `now` or `newid`. Give the field its value on the statement that creates the row |
+| `default_type_mismatch` | `today` on a field that is not a `date`, `now` on one that is not a `datetime`, or `newid` on one that is not an `id` (a ref included: a new id names no row). Also a literal that is not of the field's type: a quoted number, a fraction on an `int`, a text over its bound, `null` on a required field. The message gives the type and the default |
 | `auth_unknown_method` | an `auth` method that is not built in and names no `provider` (`definition-language.md`, "Sign-in: the `auth` block") |
 | `auth_unused_provider` | an `auth` `provider` no `methods` line names |
 | `auth_unknown_preset` | a provider preset the host does not ship (`discord`, `github`, `google`, `microsoft`) |
@@ -100,14 +101,16 @@ how a closed set stops being closed.
 | `ambiguous_match` | more than one ref connects two entities, so the join is not determined; name the one meant |
 | `no_match_path` | no ref connects them at all |
 | `non_boolean_condition` | a bare field in condition position that is not `bool`. **Not `parse_error`**: the grammar read it perfectly well and the defect is its type, which is the parse/bind boundary ruling applied (2026-08-30, `corpus-rulings.md`) |
-| `argument_type_mismatch` | an expression function applied to an argument outside its domain, or `least`/`greatest`/`coalesce` given two types that do not agree. Absorbs the former `type_error`, whose name could not predict where to look |
+| `argument_type_mismatch` | an expression function applied to an argument outside its domain, or `least`/`greatest`/`coalesce` given two types that do not agree; or an operator over a date, a datetime and a duration that has no meaning (`due + due`, `due <= 7d`), see `definition-language.md` §2, "Date and duration arithmetic". Absorbs the former `type_error`, whose name could not predict where to look |
 | `bad_aggregate` | an aggregate's own argument is wrong for it, such as `percentile` without a fraction strictly between 0 and 1 |
 | `empty_projection` | a query that would produce no output field at all |
 | `unpageable` | a page token requested for a plan with no ordering to seek within |
-| `duration_unit_mismatch` | a comparison or binding across two duration units. See `definition-language.md` §1–2 for the type system this implements, and the divergence recorded in `audit-doc-contradictions.md` |
+| `duration_unit_mismatch` | a comparison, sum or default across two duration units that do not convert exactly, or a duration that is not whole days written beside a `date` (`due + 12h`). See `definition-language.md` §1–2 for the type system this implements, and the divergence recorded in `audit-doc-contradictions.md` |
 | `money_places_mismatch` | two `money` values with different places meet: compared, added, chosen between, or bound into a slot (`money(2)` beside `money(0)`). Different places almost always mean different currencies, and the compiler knows no exchange rate, so it converts nothing on its own (27ak, ruled 2026-10-04) |
 | `reproducible_clock` | an op marked `reproducible` reads the clock: a `since` window in its own pipeline, or a `filled` parameter (the generated client fills it from the caller's clock). `definition-language.md` §13 (the op wrapper: "`reproducible` (forbids `since`)"), §4 "`since` and reproducibility", §2 Parameters ("`filled`"). Bound the window with a date parameter instead |
 | `filled_type` | a parameter marked `filled` whose type is not `date` or `datetime`. The generated client fills a filled parameter from the caller's clock and can produce no other value on its own. `definition-language.md` §2 Parameters ("`filled`"), ruled 2026-10-05. Drop `filled` and let the caller pass the value |
+| `default_word_in_op` | an op uses `today`, `now` or `newid` in a condition, a projection or a `set`, and the row has no field of that name. The message names the parameter to declare (`$today: date filled`) |
+| `default_word_on_param` | `today`, `now` or `newid` as a parameter's default. They are defaults of a field (`definition-language.md` §3). Declare it there, or mark the parameter `filled` |
 | `invalid_each` | `list of { … }` or `$list each ->` where it may not be: a list on a read op, a routine, a function or a public op; a list no block runs over; an element's field outside its block, or one the element does not have; `$x.f` where `$x` is not a list; or a statement in a block that may write many rows. `definition-language.md` §3 ("`each` over a list parameter") |
 | `reserved_param` | a declared parameter named `caller`: `$caller` is a session slot the door fills, never something a call site may supply (`guards-conformance.md` R-G13) |
 

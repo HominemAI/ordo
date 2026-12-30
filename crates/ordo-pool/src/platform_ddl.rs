@@ -294,6 +294,12 @@ CREATE TABLE IF NOT EXISTS \"$fills\" ( \
 ///
 /// `holds` is SQL over the row's own columns in `"<entity>"`; `rule` and
 /// `field` are the words a refusal uses.
+///
+/// **A required field that became optional** (B6) is recorded here too,
+/// with the rule [`RELAXED_RULE`] and the name `<column>$required`: the
+/// column lost its `NOT NULL`, and a version that requires the field is
+/// still held to it, by the host. This row stays until a version requires
+/// the field again. The load gate reads it ([`crate::Pool::live_drift`]).
 pub const HELD_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$held\" ( \
   \"entity\" text NOT NULL, \
@@ -305,6 +311,12 @@ CREATE TABLE IF NOT EXISTS \"$held\" ( \
   \"to\" text NOT NULL, \
   PRIMARY KEY (\"entity\", \"name\") \
 )";
+
+/// The `rule` of a `$held` row that records a relaxed column (B6).
+pub const RELAXED_RULE: &str = "became optional";
+
+/// What a relaxed column's `$held` row is named after its column.
+pub const RELAXED_SUFFIX: &str = "$required";
 
 // From `ordo_exec::overlay`.
 /// **`$seals`**: the sealed backfills a database is in the middle of

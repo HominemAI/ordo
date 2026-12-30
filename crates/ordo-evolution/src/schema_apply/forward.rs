@@ -6,7 +6,7 @@ use super::planning::{plan_with, Plan};
 use super::program::Program;
 use super::recording::{record, Record};
 use super::seal::{as_kept, kept_indexes_due};
-use super::state::{schema_state, SchemaState};
+use super::state::SchemaState;
 use ordo_exec::migrate;
 use ordo_exec::Pool;
 use ordo_schema::diff::PlacesChoice;
@@ -195,7 +195,39 @@ pub async fn bring_forward_from(
         .await
         .map_err(|e| internal(e.to_string()))?;
     // A drop is left pending here as on the deployment's own database.
-    let plan = without_drops(&plan).into_owned();
+    let mut plan = without_drops(&plan).into_owned();
+    // **Back over a field a later version made optional** (B6): refused
+    // while a row here holds no value, naming the rows' tenant and the fix.
+    // With none, the version is what the database holds already.
+    if let Some(registry) = registry {
+        let stored = |e: ordo_fault::StoreFault| internal(e.to_string());
+        let asked: Vec<_> = plan
+            .changes()
+            .filter(|c| plan.live.gave_up(c))
+            .cloned()
+            .collect();
+        let left = super::still_missing(pool, registry, &program.version, None, asked.clone())
+            .await
+            .map_err(stored)?;
+        if left.is_empty() {
+            plan.assessed.retain(|a| !asked.contains(&a.change));
+        } else {
+            let rows = super::no_value_in(pool, &program.version, &program.schema, None)
+                .await
+                .map_err(stored)?;
+            if !rows.is_empty() {
+                return Err(ForwardRefused {
+                    class: "rows_without_a_value",
+                    why: rows
+                        .iter()
+                        .map(|r| r.to_string())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    transient: false,
+                });
+            }
+        }
+    }
     let statements = match apply_planned(pool, &plan, actor, op).await {
         Ok(Applied::Additive { steps, .. }) => steps.len(),
         Ok(Applied::Created(c)) => c.tables,
@@ -204,7 +236,15 @@ pub async fn bring_forward_from(
     };
     // What was just applied is checked rather than assumed, because the
     // record written below says the database holds this version.
-    match schema_state(pool, &program.schema).await {
+    match super::state_of(
+        pool,
+        registry.unwrap_or(pool),
+        &program.version,
+        None,
+        &program.schema,
+    )
+    .await
+    {
         Ok(SchemaState::Matches { .. }) => {}
         Ok(other) => {
             return Err(ForwardRefused {

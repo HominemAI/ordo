@@ -61,7 +61,7 @@ server.
 | `title contains $q` | compiles, as a `sql` read. Not run on text | not used for text: the device filters what it holds. On a `json` array `contains` is used, by `notesTagged` |
 | `notes(id == $id)[id, rev, title, body]` | compiles, `rows <= 1`. Not run | not used: the list already holds every field |
 | `std.notesAccess.list` | derived, compiles, and answers: the owner sees the `admin` row and each guest's `read` row | the page lists who can read a note, and its member ids are the seats |
-| `created: datetime = now` as a shape default | passed `ordo check` and was refused when the DDL was lowered. Since 2026-09-29 `ordo check` refuses it (`unsupported_default`): `now` is in the language's default set and is not built | a `created: datetime` field with no default, and `createNote` takes it as a `datetime` parameter. The door binds `YYYY-MM-DDTHH:MM:SSZ`. It answers `2026-09-29 10:00:00+00` |
+| `created: datetime = now` as a shape default | passed `ordo check` and was refused when the DDL was lowered. Since 2026-09-29 `ordo check` refuses it (`unsupported_default`). Built 2026-12-29: `= now` is the time of the write | a `created: datetime` field with no default, and `createNote` takes it as a `datetime` parameter. The door binds `YYYY-MM-DDTHH:MM:SSZ`. It answers `2026-09-29 10:00:00+00` |
 
 Ordering needed a stamp: the ids the platform minted did not sort by age past
 nine (`note_…_9` sorted after `note_…_10`). Since 2026-10-06 a minted id
@@ -499,8 +499,9 @@ fixed when the app was built. Those marked fixed were closed afterwards
    `session.raw.space`, where the door puts it.
 7. **Fixed (2026-09-29): a `datetime = now` shape default passed `ordo check`
    and the DDL refused it** (§1). `ordo check` now refuses it
-   (`unsupported_default`). `now` itself is not built, so the page still
-   stamps `created`.
+   (`unsupported_default`). `= now` is built since 2026-12-29. The page still
+   stamps `created`: it is when the person wrote the note, which may be before
+   the write reaches the door.
 8. **The door answers `access_denied`, never `not_found`, for a tenant that
    does not exist and for one a person is not in**, and the two answers are
    byte-identical. The plan says `not_found`.

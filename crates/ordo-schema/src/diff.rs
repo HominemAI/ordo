@@ -114,9 +114,20 @@ pub struct LiveShape {
     /// field no places change has touched; the declared places of the
     /// version the data was written under then decide.
     pub places: BTreeMap<(String, String), u8>,
+    /// Each field a step made optional (B6), `(entity, field)`, with the
+    /// version that did: its `$held` row. A version before that one still
+    /// requires the field, over a column that no longer does.
+    pub relaxed: BTreeMap<(String, String), String>,
 }
 
 impl LiveShape {
+    /// Whether this is only a required field over the column a step made
+    /// optional (B6): what the version before that step finds.
+    pub fn gave_up(&self, c: &Change) -> bool {
+        matches!(c, Change::RequireField { entity, field }
+            if self.relaxed.contains_key(&(entity.clone(), field.clone())))
+    }
+
     pub fn table(&self, name: &str) -> Option<&LiveTable> {
         self.tables.get(name)
     }

@@ -33,13 +33,19 @@ pub fn unit_ms(u: DurationUnit) -> Option<i128> {
 /// A duration column stores its **declared** unit, so `cadence: duration(ms)
 /// = 7d` must land as 604800000 and not as 7. Dropping the literal's unit was
 /// a real bug: seven days became seven milliseconds, and the DDL looked fine.
+/// Months convert to years and back, and never to an exact unit.
 pub fn convert_duration(n: i128, from: DurationUnit, to: DurationUnit) -> Option<i128> {
-    let (f, t) = (unit_ms(from)?, unit_ms(to)?);
-    let ms = n.checked_mul(f)?;
-    if ms % t != 0 {
+    let months = |u| if u == DurationUnit::Y { 12 } else { 1 };
+    let (f, t) = match (unit_ms(from), unit_ms(to)) {
+        (Some(f), Some(t)) => (f, t),
+        (None, None) => (months(from), months(to)),
+        _ => return None,
+    };
+    let total = n.checked_mul(f)?;
+    if total % t != 0 {
         return None; // not representable in the declared unit without loss
     }
-    Some(ms / t)
+    Some(total / t)
 }
 
 /// Quote an identifier for Postgres.
@@ -101,9 +107,9 @@ pub fn column_ty(f: &Field) -> String {
     }
 }
 
-/// Render a literal default. Only literals are accepted: a default that is a
-/// call or a path (`= today`) is execution-time behaviour, which belongs to
-/// the writer in P5, not to a column default.
+/// Render a literal default. Only literals are accepted: `today`, `now` and
+/// `newid` are worked out by the write path when it creates the row
+/// ([`ordo_syntax::DefaultWord`]), never by a column default.
 pub fn literal(e: &Expr) -> Result<String, SchemaError> {
     Ok(match e {
         Expr::IntLit { value, .. } => value.to_string(),
@@ -123,15 +129,15 @@ pub fn literal(e: &Expr) -> Result<String, SchemaError> {
         } => {
             format!("TIMESTAMPTZ '{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z'")
         }
+        // The count alone: every duration is a count below the binder, and its
+        // type carries the unit. Beside a date, `crate::temporal` renders it.
         Expr::DurationLit { n, .. } => n.to_string(),
         Expr::Neg { expr, .. } => format!("-{}", literal(expr)?),
         other => {
             return Err(SchemaError {
                 code: "unsupported_default",
-                message: "only literal defaults are lowered to a column default. `now`, \
-                          `today` and `newid` are in the language's default set \
-                          (definition-language.md, defaults) and are not built yet: give the \
-                          field its value on the statement that creates the row"
+                message: "only a literal is a column default: give the field its value on the \
+                          statement that creates the row"
                     .into(),
                 span: other.span(),
             })
@@ -344,32 +350,31 @@ pub fn ddl_for(schema: &Schema) -> Result<String, SchemaError> {
 /// Only the DEFAULT clause is decided here, because rendering a literal
 /// can fail and a column list cannot. A sealed field's default is a
 /// plaintext value; sealing it is F0's job, so it cannot become a column
-/// default.
+/// default. Nor can one worked out at the write ([`ordo_syntax::DefaultWord`]).
 fn column_def(pc: &PhysicalColumn<'_>) -> Result<String, SchemaError> {
     let mut col = format!("{} {}", q(&pc.name), pc.ty);
     if pc.not_null {
         col.push_str(" NOT NULL");
     }
     if let ColumnRole::Field(f) = pc.role {
-        if f.name == "rev" {
-            col.push_str(" DEFAULT 1");
-        } else if let Some(d) = &f.default {
-            if !f.sealed {
-                col.push_str(&format!(" DEFAULT {}", default_literal(f, d)?));
-            }
+        if let Some(d) = column_default(f)? {
+            col.push_str(&format!(" DEFAULT {d}"));
         }
     }
     Ok(col)
 }
 
 /// The literal of a field's column `DEFAULT`, as [`column_def`] writes it,
-/// or none when the column has none (no default, or a sealed field).
+/// or none when the column has none (no default, a sealed field, or a
+/// default worked out at the write).
 pub fn column_default(f: &Field) -> Result<Option<String>, SchemaError> {
     if f.name == "rev" {
         return Ok(Some("1".into()));
     }
     match &f.default {
-        Some(d) if !f.sealed => default_literal(f, d).map(Some),
+        Some(d) if !f.sealed && ordo_syntax::DefaultWord::of(d).is_none() => {
+            default_literal(f, d).map(Some)
+        }
         _ => Ok(None),
     }
 }

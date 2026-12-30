@@ -40,6 +40,7 @@ pub mod public;
 pub mod rewake;
 pub mod whole;
 pub mod writes;
+use ordo_schema::temporal::{time_op, TimeOp};
 use ordo_schema::SchemaError;
 use ordo_sema::ir::{
     BCond, BExpr, ExternalRead, ExternalReads, From, Limit, OutField, Query, Sort,
@@ -2406,6 +2407,26 @@ impl Planner {
         Ok(s.trim_end().to_string())
     }
 
+    /// An operand of date arithmetic, with its type said where the SQL
+    /// alone does not say it. Postgres would read a bare `$1` or a quoted
+    /// instant beside an `interval` as an interval.
+    fn typed(&mut self, e: &BExpr) -> Result<String, PlanError> {
+        let sql = self.expr(e)?;
+        let untyped = matches!(
+            e,
+            BExpr::Param { .. }
+                | BExpr::Lit {
+                    value: ordo_syntax::Expr::StrLit { .. },
+                    ..
+                }
+        );
+        Ok(if untyped {
+            format!("{sql}::{}", e.ty().sql_type())
+        } else {
+            sql
+        })
+    }
+
     fn expr(&mut self, e: &BExpr) -> Result<String, PlanError> {
         Ok(match e {
             BExpr::Col { alias, column, .. } => format!("{}.{}", q(alias), q(column)),
@@ -2421,6 +2442,12 @@ impl Planner {
             BExpr::Neg { expr, .. } => format!("(-{})", self.expr(expr)?),
             BExpr::DocPath { doc, keys, ty } => doc_read(&doc_at(&self.expr(doc)?, keys), *ty),
             BExpr::Binary { op, lhs, rhs, ty } => {
+                if let Ok(Some(t @ (TimeOp::Shift { .. } | TimeOp::Between { .. }))) =
+                    time_op(*op, lhs.ty(), rhs.ty())
+                {
+                    let (l, r) = (self.typed(lhs)?, self.typed(rhs)?);
+                    return Ok(t.sql(*op, &l, &r));
+                }
                 let l = self.expr(lhs)?;
                 let r = self.expr(rhs)?;
                 if matches!(op, BinOp::Div) {

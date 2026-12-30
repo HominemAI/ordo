@@ -215,6 +215,14 @@ fn element(list: &ParamDecl, i: usize, item: &Value) -> Result<Bound, String> {
                 ))
             }
         };
+        // In the declared unit, as any parameter's value is bound. The text
+        // is this module's own: the binder's repeats the value.
+        let value = ordo_sema::param_literal(&value, f.ty).map_err(|_| {
+            format!(
+                "invalid_param: parameter `{name}[{i}].{field}` has no exact value in `{}`",
+                f.ty.spelled()
+            )
+        })?;
         out.push((element_param(name, field), value));
     }
     Ok(out)
@@ -306,6 +314,29 @@ mod tests {
             assert!(e.starts_with(says), "{a}: {e}");
             assert!(!e.contains("hush"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_duration_is_counted_in_the_unit_the_list_declares() {
+        let p = ordo_syntax::parse_program(
+            "op x($a: list of { w: duration(ms) = 1d }) =\n  $a each -> set t { w: $a.w }\n",
+        )
+        .expect("parses");
+        let of = |item| element(&p.ops[0].params[0], 0, &item);
+        for (item, ms) in [
+            (serde_json::json!({}), 86_400_000),
+            (serde_json::json!({"w": "2h"}), 7_200_000),
+        ] {
+            let got = of(item).expect("a whole count of ms");
+            let unit = ordo_syntax::token::DurationUnit::Ms;
+            assert!(
+                matches!(&got[0].1, Expr::DurationLit { n, unit: u, .. } if *n == ms && *u == unit),
+                "{got:?}"
+            );
+        }
+        let e = of(serde_json::json!({"w": "7mo"})).unwrap_err();
+        assert!(e.starts_with("invalid_param: parameter `a[0].w`"), "{e}");
+        assert!(!e.contains("7mo"), "{e}");
     }
 
     #[test]

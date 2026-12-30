@@ -617,6 +617,16 @@ fn literals_block() -> String {
          /** `null`. */\n\
          export function nul(): Value {\n  return new Val({ k: 'null' });\n}\n\n",
     );
+    // The default words (DL §2), from the compiler's own list.
+    for w in ordo_syntax::DefaultWord::ALL {
+        let (word, fits) = (w.as_str(), w.fits().as_str());
+        s.push_str(&format!(
+            "/** `= {word}`: the default of a field of type `{fits}`, worked out when the row is \
+             created. Not a value anywhere else. */\n\
+             export function {word}(): Value {{\n  \
+             return new Val({{ k: 'path', segments: ['{word}'] }});\n}}\n\n"
+        ));
+    }
     s
 }
 

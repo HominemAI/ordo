@@ -564,6 +564,28 @@ pub fn effective_class(
         .fold(registered, |acc, c| acc.join(c))
 }
 
+/// `today`, `now` or `newid` in an `unbounded` read is refused like any
+/// other (`default_word_in_op`). [`check_row_bounds`] binds the rest and
+/// refuses it there. An `unbounded` read that fails to bind for another
+/// reason is still recorded in its artifact and not refused here.
+fn check_default_words_in_unbounded(schema: &Schema, registry: &Registry) -> Result<(), SemaError> {
+    let mut names: Vec<&String> = registry.names().collect();
+    names.sort();
+    for name in names {
+        let read = registry
+            .get(name)
+            .is_some_and(|op| op.flags.unbounded && op.read_pipeline().is_some());
+        if !read {
+            continue;
+        }
+        match bind_op_generic(schema, registry, name, ordo_sema::Clock::CORPUS) {
+            Err(e) if e.code == "default_word_in_op" => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// EVERY registration gate in one call — the viral acknowledgment rule,
 /// the row-cardinality prover, and the write rules. Embedders must use
 /// this, not the halves: the audit showed the viral rule's self-bounded
@@ -582,12 +604,14 @@ pub fn check_registration(schema: &Schema, registry: &Registry) -> Result<(), Se
     crate::each_list::check_lists(schema, registry)?;
     registry.check_param_places()?;
     registry.check_filled_types()?;
+    registry.check_param_default_words()?;
     registry.check_take_bounds()?;
     registry.check_reproducible()?;
     registry.check_acknowledgments()?;
     check_unguarded(schema, registry)?;
     check_venue(schema, registry)?;
     check_row_bounds(schema, registry)?;
+    check_default_words_in_unbounded(schema, registry)?;
     // The public gate (`plan-syntax-additions.md` §1): what a public op may
     // disclose is proved here, so the public path can skip the guard walk
     // and the audit row at run time.

@@ -84,8 +84,11 @@ use ordo_schema::diff::{Change, Class};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::creator_lineage::{entity_renames, with_origins};
 use crate::schema_apply::{self as sa, Choices, Program};
 pub use crate::step_context::StepContext;
+pub use crate::stored_plans::StoredPlan;
+use crate::stored_plans::{self, plan_row, PLAN_COLUMNS};
 use crate::versions::{Artifact, VersionRefusal, Versions};
 
 /// The receipt's format. A release that changes what a receipt holds moves
@@ -801,6 +804,11 @@ fn refuse_stray_options(
                 entity: e,
                 field: f,
             }
+            | Change::AddExecutionTimeField {
+                entity: e,
+                field: f,
+                ..
+            }
             | Change::RequireField {
                 entity: e,
                 field: f,
@@ -1083,7 +1091,10 @@ fn backfill_receipt(bf: &sa::BackfillStep, y: &Program, functions: &[FnFill]) ->
     }
     // Q14: a function that reads a secret or calls out may
     // give staging and production different values.
-    j["reproducible"] = json!(f.is_none_or(|f| f.secrets.is_empty() && f.hosts.is_empty()));
+    // So does the migration day, its time or a fresh id.
+    j["reproducible"] = json!(
+        f.is_none_or(|f| f.secrets.is_empty() && f.hosts.is_empty()) && !bf.is_migration_value()
+    );
     // D9: what a sealed backfill does with the plaintext.
     if bf.sealing_from.is_some() {
         j["plaintext"] = json!(match &bf.kept_plaintext {
@@ -1135,6 +1146,22 @@ fn backfill_receipt(bf: &sa::BackfillStep, y: &Program, functions: &[FnFill]) ->
              the end, naming the rows, and the constraint lands at the end over \
              the indexes computed"
         );
+    }
+    if let Some(g) = bf.creator() {
+        j["oldValues"] = json!(format!(
+            "none are changed: each `{}` row's creator, read from the tenant's command log, gets \
+             `{}` on it. A row the log names no person for, or a person who is not a member, is \
+             reached by the tenant's owners only, and is listed",
+            g.entity, g.access.level
+        ));
+        return j;
+    }
+    if let Some(t) = bf.tree() {
+        j["oldValues"] = json!(format!(
+            "none are changed: the path and depth are new, and `{}` is kept",
+            t.parent
+        ));
+        return j;
     }
     j["oldValues"] = json!(match bf.audit {
         ordo_commandlog::BackfillAudit::Summarised =>
@@ -1499,11 +1526,28 @@ fn fix_for(c: &Change, class: &str, why: &str) -> String {
             "state it: `--places {entity}.{field}=rescale` or `--places {entity}.{field}=keep`"
         ),
         (
-            Change::AddRequiredField { entity, field } | Change::RequireField { entity, field },
-            "not_class_a" | "mapping_invalid",
+            Change::AddRequiredField { entity, field }
+            | Change::AddExecutionTimeField { entity, field, .. }
+            | Change::RequireField { entity, field },
+            "not_class_a" | "mapping_invalid" | "fill_required",
         ) => format!(
             "state how every existing row gets a value: `--fill {entity}.{field}=<expression>` \
-             over the row's own fields, or `--fill {entity}.{field}=fn <function>`"
+             over the row's own fields, or `--fill {entity}.{field}=fn <function>`. The \
+             migration's own value is `today` for a date, `now` for a datetime and `newid` for \
+             an id"
+        ),
+        (Change::ChangeType { entity, field, .. }, _) => format!(
+            "give the field a new name in `{entity}`, `<new name>: <type> = <value> \
+             prev({field})`, and state the conversion: `--fill {entity}.<new \
+             name>=<conversion of {field}>`, such as `int({field})` or `text({field})`, with \
+             `--reverse {entity}.{field}=<conversion back>` or `--one-way`"
+        ),
+        (Change::AddEntity { .. }, "acl_with_rename") => "rename the entity in this version, and \
+             add `acl` to it in the next"
+            .into(),
+        (Change::MakeTree { entity }, _) => format!(
+            "in a version before this one add the parent ref without `tree`, such as `parent -> \
+             {entity}?`, and set it on each row that is not a root; then add `tree`"
         ),
         (Change::RenameEntity { entity, from }, "rename_entity_reshaped") => format!(
             "rename `{from}` to `{entity}` in one version with the same fields, and change its \
@@ -1607,12 +1651,12 @@ fn fix_for(c: &Change, class: &str, why: &str) -> String {
             from.first().map(|f| f.name.as_str()).unwrap_or_default()
         ),
         _ => match c.class() {
-            Class::B => "the menu does not offer this change yet (increments 10b, 11a); \
-                         split it into an additive version first, or wait for the backfill"
+            Class::B => "keep the old declaration, and add the new shape beside it: an optional \
+                         field, or a new entity, filled through the app's own ops"
                 .into(),
-            Class::C => "remove the constraint in its own version after the one that \
-                         stops declaring it is active"
-                .into(),
+            Class::C => {
+                "keep the rule in this version, or remove it in a version of its own".into()
+            }
             _ => "render the step in two versions".into(),
         },
     }
@@ -1646,6 +1690,21 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
         format!("ALTER TABLE {} DROP CONSTRAINT {};", q(entity), q(object))
     };
     match c {
+        // An entity that gains `acl`. A revert in the soak keeps the table
+        // and takes back what the step granted (`Backfill::take_back`).
+        Change::AddEntity { entity }
+            if ordo_schema::acl_link_root(&y.schema, entity)
+                .is_some_and(|r| x.schema.native(&r).is_some()) =>
+        {
+            (
+                vec![format!("DROP TABLE {};", q(entity))],
+                Some(
+                    "drops every access row, those people granted among them. A revert in the \
+                     soak takes back only what the step granted and nobody changed since"
+                        .into(),
+                ),
+            )
+        }
         Change::AddEntity { entity } => (
             vec![format!("DROP TABLE {};", q(entity))],
             Some("drops the table and every row written to it".into()),
@@ -1710,6 +1769,47 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
         Change::DropField { .. } | Change::DropEntity { .. } => (
             Vec::new(),
             Some("orphaned: the column is kept, so the reverse serves it again".into()),
+        ),
+        Change::AddExecutionTimeField { entity, field, .. } => (
+            y.schema
+                .native(entity)
+                .and_then(|e| e.field(field))
+                .map(|f| {
+                    format!(
+                        "ALTER TABLE {} DROP COLUMN {};",
+                        q(entity),
+                        q(&f.column())
+                    )
+                })
+                .into_iter()
+                .collect(),
+            Some("drops the column and what was written to it".into()),
+        ),
+        // Refused by the database while a row holds none, as the rollback
+        // itself is.
+        Change::RelaxField { entity, field } => (
+            vec![format!(
+                "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL;",
+                q(entity),
+                q(field)
+            )],
+            Some(format!(
+                "going back is refused while a `{entity}` row holds no `{field}`: give each one \
+                 a value first. It is asked of each tenant for its own rows"
+            )),
+        ),
+        // The parent ref is kept by both versions, so the reverse loses
+        // nothing the rows said.
+        Change::MakeTree { entity } => (
+            ["$path", "depth"]
+                .iter()
+                .map(|c| format!("ALTER TABLE {} DROP COLUMN {};", q(entity), q(c)))
+                .collect(),
+            Some(format!(
+                "drops the path and depth; each row keeps its parent. While `{entity}` is a tree, \
+                 a change made to its rows before this step can no longer be undone \
+                 (`unrevertable_tree`)"
+            )),
         ),
         // The rename read backwards: what the new version wrote is copied
         // back into the old column, which was kept, and the new one goes.
@@ -1989,67 +2089,9 @@ fn reader_notices(x: &Program, y: &Program, changes: &[Change]) -> Vec<ReaderNot
 
 // ── the store ───────────────────────────────────────────────────────────
 
-/// One stored plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredPlan {
-    pub seq: i64,
-    pub from: String,
-    pub to: String,
-    pub digest: String,
-    pub options: String,
-    /// The receipt, canonical JSON.
-    pub receipt: String,
-    pub actor: String,
-    pub at: u64,
-}
-
-impl StoredPlan {
-    pub fn to_json(&self) -> Value {
-        json!({
-            "seq": self.seq, "from": self.from, "to": self.to, "digest": self.digest,
-            "options": self.options, "actor": self.actor, "at": self.at,
-            "receipt": serde_json::from_str::<Value>(&self.receipt).unwrap_or(Value::Null),
-        })
-    }
-
-    pub fn from_json(v: &Value) -> Option<StoredPlan> {
-        Some(StoredPlan {
-            seq: v["seq"].as_i64()?,
-            from: v["from"].as_str()?.to_string(),
-            to: v["to"].as_str()?.to_string(),
-            digest: v["digest"].as_str()?.to_string(),
-            options: v["options"].as_str().unwrap_or_default().to_string(),
-            receipt: if v["receipt"].is_null() {
-                String::new()
-            } else {
-                ordo_plan::artifact::to_bytes(&v["receipt"])
-            },
-            actor: v["actor"].as_str().unwrap_or_default().to_string(),
-            at: v["at"].as_u64().unwrap_or(0),
-        })
-    }
-}
-
 /// `$plans`' client. The one reader and writer of the table.
 pub struct Plans<'a> {
     pool: &'a Pool,
-}
-
-const PLAN_COLUMNS: &str =
-    "\"seq\", \"from_version\", \"to_version\", \"digest\", \"options\", \"receipt\", \"actor\", \"at\"";
-
-fn plan_row(r: &[Option<String>]) -> Option<StoredPlan> {
-    let g = |i: usize| r.get(i).cloned().flatten();
-    Some(StoredPlan {
-        seq: g(0)?.parse().ok()?,
-        from: g(1)?,
-        to: g(2)?,
-        digest: g(3)?,
-        options: g(4).unwrap_or_default(),
-        receipt: g(5).unwrap_or_default(),
-        actor: g(6).unwrap_or_default(),
-        at: g(7).and_then(|s| s.parse().ok()).unwrap_or(0),
-    })
 }
 
 impl<'a> Plans<'a> {
@@ -2125,17 +2167,7 @@ impl<'a> Plans<'a> {
     /// Every stored plan, oldest first. A database with no `$plans` has
     /// none.
     pub async fn all(&self) -> Result<Vec<StoredPlan>, EvolveRefusal> {
-        match self
-            .pool
-            .rows(&format!(
-                "SELECT {PLAN_COLUMNS} FROM \"$plans\" ORDER BY \"seq\""
-            ))
-            .await
-        {
-            Ok(rows) => Ok(rows.iter().filter_map(|r| plan_row(r)).collect()),
-            Err(e) if e.is_missing_table() => Ok(Vec::new()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(stored_plans::all(self.pool).await?)
     }
 
     /// The plan an edge runs: the newest stored for it.
@@ -2930,13 +2962,20 @@ impl StepRunCx<'_> {
             .as_array()
             .into_iter()
             .flatten()
-            .any(|r| {
-                r["entity"] == bf.entity.as_str()
-                    && r["field"] == bf.field.as_str()
-                    && r["code"] == "B2"
+            .filter_map(sa::BackfillStep::from_json)
+            .find(|r| {
+                r.entity == bf.entity && r.field == bf.field && matches!(r.code, "B1" | "B2")
             });
-        if rendered_new {
-            bf.code = "B2";
+        if let Some(r) = rendered_new {
+            bf.code = r.code;
+        }
+        if bf.creator().is_some() {
+            let v = crate::versions::Versions::on(self.registry);
+            let x = v.get(&plan.from).await?.ok_or_else(|| {
+                crate::versions::VersionRefusal::UnknownVersion(plan.from.clone())
+            })?;
+            let given = with_origins(self.registry, &compiled(&x)?, vec![bf]).await?;
+            bf = given.into_iter().next().expect("one in, one out");
         }
         let bf = &bf;
         let Some(entity) = y.schema.native(&bf.entity) else {
@@ -2959,7 +2998,9 @@ impl StepRunCx<'_> {
         };
         let bf_err =
             |e: crate::backfill::BackfillRefusal| run_err(e.class(), e.to_string(), e.transient());
-        let progress = Box::pin(worker.run()).await.map_err(bf_err)?;
+        let progress = Box::pin(worker.run_with(&ctx.creators))
+            .await
+            .map_err(bf_err)?;
         let mut report = json!({
             "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
             "audit": bf.audit.as_str(), "progress": progress.to_json(),
@@ -3401,12 +3442,32 @@ pub(crate) fn dual_writes_step(p: &StoredPlan) -> bool {
                 || b["mergeFrom"].is_object()
                 // A backend function: the move's catch-up computes what the
                 // version before writes (owner ruling 2026-11-30, ask 1).
-                || b["function"].is_object()
+                || waits_for_catch_up(b)
         })
 }
 
-/// Whether a stored step fills a field with a backend function, or gives
-/// a split's old field back by one. On the deployment's own database such
+/// A stored backfill no per-row rule keeps current
+/// ([`sa::FillMapping::by_catch_up`]): a backend function's, a tree's, or
+/// the creators of an entity that gains `acl`.
+fn waits_for_catch_up(b: &Value) -> bool {
+    b["function"].is_object() || b["treeOf"].is_string() || b["creatorOf"].is_object()
+}
+
+/// Whether a stored step makes an entity a tree, or gives one `acl`: what
+/// the version before writes after it is brought up at the activation.
+fn tree_step(p: &StoredPlan) -> bool {
+    serde_json::from_str::<Value>(&p.receipt).is_ok_and(|r| {
+        r["backfills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|b| b["treeOf"].is_string() || b["creatorOf"].is_object())
+    })
+}
+
+/// Whether a stored step fills a field with a backend function, gives a
+/// split's old field back by one, makes an entity a tree, or gives an
+/// entity `acl`. On the deployment's own database such
 /// a move walks one tenant's rows (`crate::dual_writes`), and a rollout
 /// does not drive it there.
 pub(crate) fn function_step(p: &StoredPlan) -> bool {
@@ -3417,7 +3478,7 @@ pub(crate) fn function_step(p: &StoredPlan) -> bool {
         .as_array()
         .into_iter()
         .flatten()
-        .any(|b| b["function"].is_object())
+        .any(waits_for_catch_up)
         || sa::MapStep::all_of(&receipt)
             .iter()
             .any(|m| m.reverse.iter().any(|r| r.function().is_some()))
@@ -3443,22 +3504,6 @@ pub(crate) fn entity_moves(receipt: &Value) -> Vec<(String, String)> {
 /// receipt records it.
 pub(crate) fn entity_splits(receipt: &Value) -> Vec<(String, String)> {
     receipt["entitySplits"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            Some((
-                r["entity"].as_str()?.to_string(),
-                r["from"].as_str()?.to_string(),
-            ))
-        })
-        .collect()
-}
-
-/// Each entity a stored step renames, `(new name, old name)`, as its
-/// receipt records it.
-pub(crate) fn entity_renames(receipt: &Value) -> Vec<(String, String)> {
-    receipt["entityRenames"]
         .as_array()
         .into_iter()
         .flatten()
@@ -3578,7 +3623,14 @@ impl RollbackCheck {
 /// version pin does not cover a foreign table or a peer's columns, so the
 /// version a rollback returns to is checked against them as they are now
 /// (`plan-evolution-federation.md` §3.4, §4). Reads; changes nothing.
-pub async fn rollback_check(pool: &Pool, version: &str) -> Result<RollbackCheck, EvolveRefusal> {
+///
+/// A row on the deployment's own database with no value in a field the
+/// version requires is a refusal too, as the rollback itself refuses it.
+pub async fn rollback_check(
+    pool: &Pool,
+    pools: Option<&dyn ordo_exec::route::PoolResolver>,
+    version: &str,
+) -> Result<RollbackCheck, EvolveRefusal> {
     let v = Versions::on(pool);
     let version = v.resolve(version).await?;
     let Some(a) = v.get(&version).await? else {
@@ -3588,11 +3640,19 @@ pub async fn rollback_check(pool: &Pool, version: &str) -> Result<RollbackCheck,
     let report = crate::external_check::check(pool, &program.schema)
         .await
         .map_err(EvolveRefusal::Store)?;
-    let tenants = crate::every_tenant::rollback_tenants(pool, &version).await?;
+    let tenants = crate::every_tenant::rollback_tenants(pool, pools, &version).await?;
+    let active = v.active_version().await?;
+    let mut refusals = report.refusals();
+    if active.as_deref() != Some(version.as_str()) {
+        let rows = sa::no_value_in(pool, &version, &program.schema, None)
+            .await
+            .map_err(EvolveRefusal::Store)?;
+        refusals.extend(rows.iter().map(|r| r.to_string()));
+    }
     Ok(RollbackCheck {
         version,
-        active: v.active_version().await?,
-        refusals: report.refusals(),
+        active,
+        refusals,
         notes: report.notes,
         tenants,
     })
@@ -3758,10 +3818,14 @@ pub async fn execute(
         FAILURES => failures_op(ops, bound).await,
         REVERT_SOAK | CLOSE_SOAK => soak_op(ops, name, bound, caller).await,
         REPLAY => replay_op(ops, bound, caller).await,
-        ROLLBACK_CHECK => Ok(rollback_check(pool, text("version").unwrap_or_default())
-            .await
-            .map_err(|e| e.to_exec_error("the version could not be checked"))?
-            .to_json()),
+        ROLLBACK_CHECK => Ok(rollback_check(
+            pool,
+            Some(ops.pools.as_ref()),
+            text("version").unwrap_or_default(),
+        )
+        .await
+        .map_err(|e| e.to_exec_error("the version could not be checked"))?
+        .to_json()),
         other => Err(ExecError::internal(format!(
             "`{other}` is not an evolve op"
         ))),
@@ -3914,15 +3978,21 @@ async fn run_evolved(
     // version's index on this database until the activation
     // (`sa::reindex_end`): every space here, the own space
     // included, stays on the active version and needs no fence.
+    // **A tree** (B9), or an entity that gains `acl` (A6): the version before serves until the activation, and
+    // what it writes is placed again there with the writes held
+    // (`crate::tree_places`). The own space is served under a pin from
+    // here too, so that activation can fence it.
     let sealing = sealing_step(&done.plan) && !reindex_only(&done.plan);
-    if sealing {
+    if sealing || tree_step(&done.plan) {
         let own = Versions::on(pool)
             .own_pin_made(&ops.home, caller, ordo_exec::clock::now_secs())
             .await
             .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
         if let Some((version, epoch)) = own {
             take_own(ops, &version, epoch, false).await;
-            ctx.fence = Some((ops.home.clone(), epoch + 1));
+            if sealing {
+                ctx.fence = Some((ops.home.clone(), epoch + 1));
+            }
         }
     }
     let ran = Box::pin(run_step_with(
@@ -4322,8 +4392,9 @@ async fn replay_pinned(
         row["pinned"] = Value::Null;
         return Ok(row);
     }
-    holds_version(&v, &target, tenant, &done, &to).await?;
+    holds_version(pool, &target, tenant, &done, &to).await?;
     let moved = v
+        .reaching(ops.pools.as_ref())
         .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
         .await
         .map_err(|e| {
@@ -4360,7 +4431,7 @@ async fn replay_pinned(
 /// The move's own check before the pin: the tenant's database holds
 /// all of the version it is about to serve.
 async fn holds_version(
-    v: &Versions<'_>,
+    control: &Pool,
     target: &Pool,
     tenant: &str,
     done: &Replayed,
@@ -4369,11 +4440,12 @@ async fn holds_version(
     const WHAT: &str = REPLAY_WHAT;
     // The move's own check before the pin: the tenant's database
     // holds all of the version it is about to serve.
-    let program = match v.get(to).await.map_err(|e| e.to_exec_error(WHAT))? {
+    let stored = Versions::on(control).get(to).await;
+    let program = match stored.map_err(|e| e.to_exec_error(WHAT))? {
         Some(a) => compiled(&a).map_err(|e| e.to_exec_error(WHAT))?,
         None => return Err(VersionRefusal::UnknownVersion(to.to_string()).to_exec_error(WHAT)),
     };
-    match sa::schema_state(target, &program.schema).await {
+    match sa::state_of(target, control, to, None, &program.schema).await {
         Ok(sa::SchemaState::Matches { .. }) => {}
         Ok(other) => {
             return Err(EvolveRefusal::Run {

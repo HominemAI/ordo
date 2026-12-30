@@ -36,7 +36,7 @@ pub use command::{
 pub use sign::{CheckpointVerifier, Ed25519Signer, SignerError};
 pub use store::{
     checkpoint, invert_group, revert_correlation, revert_group, AppendError, Checkpoint,
-    CheckpointError, InMemoryStore, RevertError, Signer, Store, VERIFY_BATCH,
+    CheckpointError, InMemoryStore, RevertError, Signer, Store, REVERT_PREFIX, VERIFY_BATCH,
 };
 pub use stored::{
     read_canonical, read_group, verify_rows, verify_stored_from, Intact, NewerForm, OpaqueGroup,

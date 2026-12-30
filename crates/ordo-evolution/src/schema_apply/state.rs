@@ -123,6 +123,32 @@ pub async fn schema_state(
     })
 }
 
+/// [`schema_state`] for a version the registry stores. A field a **later**
+/// version made optional (B6) is not something the database lacks for
+/// `version`, while every row there holds a value: the host holds that
+/// version's writes to it (`$held`). With a row that holds none, the change
+/// is named, as for any version that requires the field
+/// ([`super::still_missing`]).
+pub async fn state_of(
+    pool: &Pool,
+    registry: &Pool,
+    version: &str,
+    spaces: Option<&[String]>,
+    schema: &Schema,
+) -> Result<SchemaState, ordo_fault::StoreFault> {
+    Ok(match schema_state(pool, schema).await? {
+        SchemaState::Behind(changes) => {
+            let left = super::still_missing(pool, registry, version, spaces, changes).await?;
+            if left.is_empty() {
+                SchemaState::Matches { pending: 0 }
+            } else {
+                SchemaState::Behind(left)
+            }
+        }
+        other => other,
+    })
+}
+
 /// Why a database does not hold a stored version ([`holds`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotHeld {
@@ -192,7 +218,10 @@ pub async fn holds(pool: &Pool, registry: &Pool, version: &str) -> Result<(), No
     let schema = ordo_write::Fixture::from_source(&stored.source, "")
         .map_err(|e| NotHeld::Uncompilable(e.to_string()))?
         .schema;
-    match schema_state(pool, &schema).await.map_err(NotHeld::Unread)? {
+    match state_of(pool, registry, version, None, &schema)
+        .await
+        .map_err(NotHeld::Unread)?
+    {
         SchemaState::Matches { .. } => Ok(()),
         SchemaState::Ghost { serving } => Err(NotHeld::Ghost { serving }),
         SchemaState::Empty => Err(NotHeld::Empty),

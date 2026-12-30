@@ -24,7 +24,7 @@
 //! misses), a bare `id == <literal or $param>` is addressed, and every
 //! other condition ranges.
 
-use ordo_schema::Schema;
+use ordo_schema::{temporal, Schema};
 use ordo_sema::{Registry, SemaError};
 use ordo_syntax::decl::{OpBody, OpDecl, ScalarTy, WriteStmt};
 use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
@@ -97,7 +97,7 @@ fn unconverted_decimal(e: &Expr, is_decimal: &dyn Fn(&Expr) -> bool) -> Option<S
 /// the row in three places and it is the same row in all three, so the
 /// statement is row-reading whichever place did the reading.
 ///
-/// Two-segment paths are [`dotted_paths`]' business (a `let` descriptor, or
+/// Two-segment paths are [`stmt_paths`]' business (a `let` descriptor, or
 /// a refusal); nothing here looks at them.
 fn row_paths(e: &Expr) -> Vec<(&Ident, Span)> {
     fn expr<'a>(e: &'a Expr, out: &mut Vec<(&'a Ident, Span)>) {
@@ -333,20 +333,15 @@ fn is_id_addressed(c: &Condition) -> bool {
         && matches!(rhs, Expr::Param { .. } | Expr::StrLit { .. })
 }
 
-/// Every two-segment path in a write statement's braces and condition, in
-/// source order.
+/// Every path in a write statement's braces and condition, in source order.
 ///
-/// A one-segment path in a write RHS is a **column of the row being
-/// written** (`used: used + 1`), so it is not a binding reference and is
-/// not collected. A two-segment path is: nothing else in the write grammar
-/// dots, because a write's right-hand sides are literals, parameters and
-/// `$caller`.
-fn dotted_paths(stmt: &WriteStmt) -> Vec<(&Ident, &Ident, Span)> {
-    fn expr<'a>(e: &'a Expr, out: &mut Vec<(&'a Ident, &'a Ident, Span)>) {
+/// - One segment is a **column of the row being written** (`used: used + 1`).
+/// - Two are a binding reference (`order.id`): nothing else in the write
+///   grammar dots.
+fn stmt_paths(stmt: &WriteStmt) -> Vec<(&[Ident], Span)> {
+    fn expr<'a>(e: &'a Expr, out: &mut Vec<(&'a [Ident], Span)>) {
         match e {
-            Expr::Path { segments, span } if segments.len() == 2 => {
-                out.push((&segments[0], &segments[1], *span))
-            }
+            Expr::Path { segments, span } => out.push((segments, *span)),
             Expr::Binary { lhs, rhs, .. } => {
                 expr(lhs, out);
                 expr(rhs, out);
@@ -363,7 +358,7 @@ fn dotted_paths(stmt: &WriteStmt) -> Vec<(&Ident, &Ident, Span)> {
             _ => {}
         }
     }
-    fn cond<'a>(c: &'a Condition, out: &mut Vec<(&'a Ident, &'a Ident, Span)>) {
+    fn cond<'a>(c: &'a Condition, out: &mut Vec<(&'a [Ident], Span)>) {
         match c {
             Condition::Compare { lhs, rhs, .. } | Condition::Text { lhs, rhs, .. } => {
                 expr(lhs, out);
@@ -403,6 +398,25 @@ fn dotted_paths(stmt: &WriteStmt) -> Vec<(&Ident, &Ident, Span)> {
         WriteStmt::Del { cond: c, .. } => cond(c, &mut out),
     }
     out
+}
+
+/// `today`, `now` or `newid` in a write's condition or braces, on an entity
+/// with no field of that name ([`ordo_sema::default_word_in_op`]).
+fn check_default_words(schema: &Schema, stmt: &WriteStmt) -> Result<(), SemaError> {
+    let (WriteStmt::Set { entity, .. } | WriteStmt::Del { entity, .. }) = stmt;
+    let Some(e) = schema.entity(&entity.name) else {
+        return Ok(()); // `unknown_source` is another check's answer.
+    };
+    for (path, span) in stmt_paths(stmt) {
+        if let [one] = path {
+            if e.field(&one.name).is_none() {
+                if let Some(refused) = ordo_sema::default_word_in_op(&one.name, span) {
+                    return Err(refused);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// **`let x = set …` binds a create, and only a create** — DL §3, "Naming a
@@ -466,7 +480,8 @@ fn check_bindings(schema: &Schema, stmts: &[WriteStmt]) -> Result<(), SemaError>
         }
         // Checked BEFORE this statement's own binding joins the scope: a
         // name is not usable in the statement that produced it.
-        for (head, member, span) in dotted_paths(stmt) {
+        for (path, span) in stmt_paths(stmt) {
+            let [head, member] = path else { continue };
             let Some((_, members)) = in_scope.iter().find(|(n, _)| *n == head.name) else {
                 // Not a binding at all. Two-segment paths have no other
                 // meaning in a write — there is nothing to dot through —
@@ -707,6 +722,56 @@ fn check_json_slot(
     })
 }
 
+/// Dates and durations in a write's braces and condition
+/// ([`ordo_schema::temporal`]): a combination with no meaning is refused
+/// here, by the table the binder reads, and not on the first call. `lets`
+/// is the entity each bound row name stands for.
+fn check_time_arithmetic(
+    schema: &Schema,
+    op: &ordo_syntax::OpDecl,
+    stmt: &WriteStmt,
+    lets: &[(&str, &str)],
+) -> Result<(), SemaError> {
+    let (entity, cond, fields) = match stmt {
+        WriteStmt::Set {
+            entity,
+            cond,
+            fields,
+            ..
+        } => (entity, cond.as_ref(), fields.as_slice()),
+        WriteStmt::Del { entity, cond, .. } => (entity, Some(cond), &[][..]),
+    };
+    let field = |entity: &str, name: &str| Some(schema.entity(entity)?.field(name)?.ty.value_ty());
+    let leaf = |e: &Expr| match e {
+        Expr::Param { name, .. } => op
+            .params
+            .iter()
+            .find(|p| p.name.name == *name)
+            .map(|p| p.ty),
+        Expr::Path { segments, .. } => match segments.as_slice() {
+            [one] => field(&entity.name, &one.name),
+            [row, member] => {
+                let (_, of) = lets.iter().find(|(n, _)| *n == row.name)?;
+                field(of, &member.name)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let refused = |(why, span): (temporal::Refusal, Span)| SemaError {
+        code: why.code,
+        message: format!("`{}`: {}", op.name.name, why.message),
+        span,
+    };
+    if let Some(c) = cond {
+        temporal::check_cond(c, &leaf).map_err(refused)?;
+    }
+    for (_, v) in fields {
+        temporal::type_of(v, &leaf).map_err(refused)?;
+    }
+    Ok(())
+}
+
 pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaError> {
     let mut names: Vec<&String> = registry.names().collect();
     names.sort();
@@ -726,7 +791,18 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         check_bindings(schema, stmts)?;
         check_platform_entities(schema, stmts)?;
         check_subtree_targets(schema, stmts)?;
+        let mut lets = Vec::new();
         for stmt in stmts {
+            check_default_words(schema, stmt)?;
+            check_time_arithmetic(schema, op, stmt, &lets)?;
+            if let WriteStmt::Set {
+                binding: Some(row),
+                entity,
+                ..
+            } = stmt
+            {
+                lets.push((row.name.as_str(), entity.name.as_str()));
+            }
             check_computed_rhs(schema, op, stmt)?;
         }
         for stmt in stmts {

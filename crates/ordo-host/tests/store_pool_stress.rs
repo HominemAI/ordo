@@ -31,7 +31,7 @@
 mod mail_support;
 
 mod test_ports;
-use test_ports::{free_port};
+use test_ports::free_port;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

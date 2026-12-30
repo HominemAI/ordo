@@ -161,7 +161,7 @@ allocate(100.00, (1, 1, 1))  # → 33.34 / 33.33 / 33.33, sums to 100.00
 100.00 / 3 * 3               # → 99.99 (three rounding errors)
 ```
 
-`allocate` is the blessed money-split primitive, and it is legal only inside `$list each ->`, over a list parameter. That is not built yet, so it is refused today and the caller sends the amounts. It distributes the total by largest-remainder, ties by weight order, and is deterministic across venues.
+`allocate` is the blessed money-split primitive, and it is legal only inside `$list each ->`, over a list parameter: `amount: allocate($total, $shares.weight)`. `examples/syntax/22-list-parameters.ordo` has the whole op. It distributes the total by largest-remainder, ties by weight order, and is deterministic across venues.
 
 **Reference:** `definition-language.md` §2, "Numeric semantics [settled]" and "Splitting money is `allocate`, not `/`".
 

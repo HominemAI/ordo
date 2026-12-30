@@ -581,15 +581,11 @@ type Found = Vec<(String, ordo_syntax::Span)>;
 /// Every `$name` a write statement uses, `$list.field` as `list.field`.
 pub fn params_of_write(stmt: &WriteStmt) -> Vec<(String, ordo_syntax::Span)> {
     let mut out = Vec::new();
-    match stmt {
-        WriteStmt::Set { cond, fields, .. } => {
-            fields.iter().for_each(|(_, v)| expr_params(v, &mut out));
-            if let Some(c) = cond {
-                cond_params(c, &mut out);
-            }
+    visit_write(stmt, &mut |x| {
+        if let Expr::Param { name, span } = x {
+            out.push((name.clone(), *span));
         }
-        WriteStmt::Del { cond, .. } => cond_params(cond, &mut out),
-    }
+    });
     out
 }
 
@@ -601,22 +597,52 @@ pub fn params_of_read(pl: &Pipeline) -> Vec<(String, ordo_syntax::Span)> {
 }
 
 fn expr_params(e: &Expr, out: &mut Found) {
-    match e {
-        Expr::Param { name, span } => out.push((name.clone(), *span)),
-        Expr::Neg { expr, .. } => expr_params(expr, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            expr_params(lhs, out);
-            expr_params(rhs, out);
+    visit_expr(e, &mut |x| {
+        if let Expr::Param { name, span } = x {
+            out.push((name.clone(), *span));
         }
-        Expr::FnCall { args, .. } => args.iter().for_each(|a| expr_params(a, out)),
+    });
+}
+
+fn cond_params(c: &Condition, out: &mut Found) {
+    visit_cond(c, &mut |x| {
+        if let Expr::Param { name, span } = x {
+            out.push((name.clone(), *span));
+        }
+    });
+}
+
+/// Every expression in a write statement, each before the ones inside it.
+pub fn visit_write(stmt: &WriteStmt, f: &mut dyn FnMut(&Expr)) {
+    match stmt {
+        WriteStmt::Set { cond, fields, .. } => {
+            fields.iter().for_each(|(_, v)| visit_expr(v, f));
+            if let Some(c) = cond {
+                visit_cond(c, f);
+            }
+        }
+        WriteStmt::Del { cond, .. } => visit_cond(cond, f),
+    }
+}
+
+fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match e {
+        Expr::Neg { expr, .. } => visit_expr(expr, f),
+        Expr::Binary { lhs, rhs, .. } => {
+            visit_expr(lhs, f);
+            visit_expr(rhs, f);
+        }
+        Expr::FnCall { args, .. } => args.iter().for_each(|a| visit_expr(a, f)),
         Expr::Cond { arms, else_, .. } => {
             for a in arms {
-                cond_params(&a.condition, out);
-                expr_params(&a.value, out);
+                visit_cond(&a.condition, f);
+                visit_expr(&a.value, f);
             }
-            expr_params(else_, out);
+            visit_expr(else_, f);
         }
-        Expr::IntLit { .. }
+        Expr::Param { .. }
+        | Expr::IntLit { .. }
         | Expr::DecimalLit { .. }
         | Expr::StrLit { .. }
         | Expr::DateLit { .. }
@@ -628,30 +654,30 @@ fn expr_params(e: &Expr, out: &mut Found) {
     }
 }
 
-fn cond_params(c: &Condition, out: &mut Found) {
+fn visit_cond(c: &Condition, f: &mut dyn FnMut(&Expr)) {
     match c {
         Condition::Compare { lhs, rhs, .. } | Condition::Text { lhs, rhs, .. } => {
-            expr_params(lhs, out);
-            expr_params(rhs, out);
+            visit_expr(lhs, f);
+            visit_expr(rhs, f);
         }
         Condition::In { expr, list, .. } => {
-            expr_params(expr, out);
-            list.iter().for_each(|x| expr_params(x, out));
+            visit_expr(expr, f);
+            list.iter().for_each(|x| visit_expr(x, f));
         }
-        Condition::IsNull { expr, .. } => expr_params(expr, out),
+        Condition::IsNull { expr, .. } => visit_expr(expr, f),
         Condition::Since { expr, dur, .. } => {
-            expr_params(expr, out);
-            expr_params(dur, out);
+            visit_expr(expr, f);
+            visit_expr(dur, f);
         }
         Condition::Under { expr, id, .. } | Condition::Above { expr, id, .. } => {
-            expr_params(expr, out);
-            expr_params(id, out);
+            visit_expr(expr, f);
+            visit_expr(id, f);
         }
-        Condition::BareBool(e) => expr_params(e, out),
+        Condition::BareBool(e) => visit_expr(e, f),
         Condition::And { items, .. } | Condition::Or { items, .. } => {
-            items.iter().for_each(|i| cond_params(i, out))
+            items.iter().for_each(|i| visit_cond(i, f))
         }
-        Condition::Not { inner, .. } => cond_params(inner, out),
+        Condition::Not { inner, .. } => visit_cond(inner, f),
     }
 }
 

@@ -54,7 +54,7 @@ below and "What the compiler does not accept" say that.
 | [19-json-documents.ordo](19-json-documents.ordo) | `json`, `json?`, defaults `{}` and `[]`, `sealed`, whole-document writes, `is null`, filtering on a path inside a document | DL 2 "JSON documents" |
 | [20-routines.ordo](20-routines.ordo) | `routine` with `trigger every`, `every day 09:00Z`, `when ... debounce`; `$now`, `$today`; `each ->` bodies; the change bound | DL 7, 8, docs/howto-routines.md |
 | [21-public.ordo](21-public.ordo) | `public` on a field, `public` / `public*` on an entity, the `public` op flag, and what is refused | DL 3 "`public`", docs/howto-public.md |
-| [22-list-parameters.ordo](22-list-parameters.ordo) | A `list of { … }` parameter and `$lines each ->`, which writes once for each element | DL 3 "`each` over a list parameter" |
+| [22-list-parameters.ordo](22-list-parameters.ordo) | A `list of { … }` parameter and `$lines each ->`, which writes once for each element; `allocate`, which splits a total among them | DL 3 "`each` over a list parameter", "Expression functions" |
 
 DL is `docs/definition-language.md`.
 
@@ -367,7 +367,6 @@ The reference marks these as settled, lean or illustrative. The parser reads
 | `principal`, `client`, `policy`, `channel`, `route`, `app`, `page` | DL 8 | `` `principal` is reserved and not implemented ... `` (one message per word) |
 | `domain finance @ 2.1.0 { shapes ... ops ... }` | DL 8 "Domain package" | `expected a declaration (...), found {` (only `domain name @ version` parses) |
 | `enum("open", "done")` | DL 2 [lean] | `` `enum` takes no parenthesis ``, naming the types that do |
-| `allocate($total, $lines.weight)` inside `$lines each ->` | DL 3 "Expression functions" [settled], owed | `invalid_allocate` (the block itself is built, file 22) |
 | `restock: duration = 7d` (bare `duration`) | DL 2 "Types" [settled], owed | `expected ( , duration declares its unit`; spell `duration(d)` |
 | `check assignee.org == customer.org` | DL 3 "check may walk refs" [settled], owed | `check_beyond_row`: a CHECK sees one row, the ref-walking form is owed |
 | `products[photo.mime, photo.size]` | DL 2 "Content types" [settled], owed | `not_a_ref`: `photo` is not a ref, so `.mime` has nothing to walk to |
@@ -401,8 +400,8 @@ Each entry says where it stands on 2026-10-04.
    parses: a reserved word after a dot is a path segment. File 17.
 6. **`reproducible` refuses `since` and `filled`**, class `reproducible_clock`.
    It looks in the op's reads, `let`s, filters and write conditions. File 14.
-7. **`allocate` in a write's braces** is now `invalid_allocate`. Every read
-   position already refused it.
+7. **`allocate` in a write's braces** is `invalid_allocate` outside
+   `$list each ->`, as in a read. Inside it, it splits a total. File 22.
 8. **The `unbounded` gate.** This finding was half wrong. The gate does apply
    to open fields: an op with no row bound is refused without the word. A
    keyset page counts as a row bound (ruling 2026-09-05), so a plain open

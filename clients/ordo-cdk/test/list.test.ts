@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { each, f, list, lit, op, synth, t } from '../src/index.js';
+import { each, f, fx, list, lit, op, synth, t } from '../src/index.js';
 
 describe('list and each', () => {
   it('prints placeOrder as the language spells it', () => {
@@ -39,6 +39,32 @@ describe('list and each', () => {
         '    del holds { id: $lines.product }',
         '',
       ].join('\n'),
+    );
+  });
+
+  it('prints splitBill as the language spells it', () => {
+    const splitBill = op(
+      'splitBill',
+      {
+        bill: t.id(),
+        shares: list({ member: t.id(), weight: t.int() }, { max: 100 }),
+        total: t.money(2),
+      },
+      (b, p) =>
+        each(p.shares, (s) => [
+          b.set('billShares', {
+            bill: p.bill,
+            member: s.member,
+            amount: fx.allocate(p.total, s.weight),
+          }),
+        ]),
+    );
+    expect(synth(splitBill)).toBe(
+      'op splitBill($bill: id, $shares: list of { member: id, weight: int } <= 100, ' +
+        '$total: money(2)) =\n' +
+        '  $shares each ->\n' +
+        '    set billShares { bill: $bill, member: $shares.member, ' +
+        'amount: allocate($total, $shares.weight) }\n',
     );
   });
 

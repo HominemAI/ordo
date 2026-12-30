@@ -331,23 +331,15 @@ impl AllocateMode {
 /// element gets it. That is the only reading under which the pinned example
 /// has one answer.
 ///
-/// ### There is no caller, and that is the point
+/// ### Where a program calls it
 ///
-/// `allocate` is legal **only** inside `$list each ->`, over a `list of
-/// { … }` parameter, and it is not built there yet — so
-/// no Ordo program can call this, and every site the surface language *can*
-/// express is refused `invalid_allocate` (`ordo-sema`, and the backstop in
-/// [`Planner::function`]). This function is the settled arithmetic, held
-/// executable and pinned against the spec's own example so that the rule
-/// cannot drift while its home is being decided. It is the same arrangement
-/// [`hash64`] is in, one step earlier: a reference implementation beside a
-/// lowering, except that the lowering cannot exist yet.
-///
-/// Note also that `allocate` will never lower through [`Planner::function`]
-/// even once `each` lands: it reads the **whole** weight vector to answer for
-/// one element, so it is a windowed computation over the list relation and
-/// not a scalar expression over the current row. The arm in `function` is a
-/// correct backstop; it is not the slot the lowering will occupy.
+/// `allocate` is legal **only** inside `$list each ->`
+/// ([`each_list::lift_allocates`]). It reads the **whole** weight vector to
+/// answer for one element, so it never lowers to SQL: a call computes the
+/// parts once, before its first statement is planned
+/// ([`each_list::Split::parts`]), and each element's part is bound as a
+/// literal. The arms in `ordo-sema` and [`Planner::function`] refuse it in
+/// every other expression position.
 pub fn allocate(total: i64, weights: &[i64]) -> Result<Vec<i64>, String> {
     allocate_with(total, weights, AllocateMode::LargestRemainder)
 }
@@ -366,11 +358,8 @@ pub fn allocate(total: i64, weights: &[i64]) -> Result<Vec<i64>, String> {
 /// A total finer than the places is refused rather than rounded, class
 /// `implicit_rounding`: `100.005` has no cent value to split.
 ///
-/// Like [`allocate`] it has no caller in a program yet. Its home, an `each`
-/// over a list parameter, is `[lean]`, and when it lands the total is a
-/// `money(p)` value the binder has already put in minor units, so the
-/// lowering reads `p` off the total's type. This is that rule held
-/// executable, so the places cannot be forgotten when the site arrives.
+/// This is what a program's `allocate` runs ([`each_list::Split::parts`]),
+/// with the places of the total's `money(p)`.
 pub fn allocate_at_places(
     total: &str,
     places: u8,
@@ -436,14 +425,12 @@ pub fn allocate_at_places(
 /// case. Returning the ruled class beats the alternative that was here
 /// before, which was a panic in library code on input no document forbids.
 ///
-/// ### Deliberately NOT ruled here
+/// ### Negative weights
 ///
-/// **Negative weights.** No document types the weight vector beyond the
-/// example's `weight: int`, and "in proportion to" has no evident meaning
-/// when a weight is negative. This function computes the stated formula for
-/// whatever integers it is given — both invariants survive — but that is
-/// arithmetic, not a ruling, and no refusal is invented for it. Whether
-/// negative weights are refused is owed with the surface syntax.
+/// A program's call never brings one: the door refuses it (`invalid_param`,
+/// "a weight is 0 or more"), and so does the write path. This function
+/// computes the stated formula for whatever integers it is given; both
+/// invariants survive.
 pub fn allocate_with(total: i64, weights: &[i64], mode: AllocateMode) -> Result<Vec<i64>, String> {
     // Widened before summing: n weights of i64::MAX cannot overflow i128
     // short of 2^64 elements, so this needs no checked arithmetic.
@@ -2644,15 +2631,15 @@ impl Planner {
         let a: Result<Vec<String>, PlanError> = args.iter().map(|x| self.expr(x)).collect();
         let a = a?;
         Ok(match name {
-            // `allocate` is a planner primitive whose only legal home is a
-            // `$list each ->` block; the binder refuses it everywhere as
-            // `invalid_allocate`, because that home is not built yet.
-            // Reaching here means the binder let one through.
+            // `allocate`'s only home is a `$list each ->` block, where it is
+            // a bound value before anything is planned
+            // ([`each_list::lift_allocates`]). Reaching here means the
+            // binder let one through.
             "allocate" => {
                 return Err(PlanError {
                     code: "invalid_allocate",
-                    message: "`allocate` is legal only inside `$list each ->`, and is not \
-                              built there yet (definition-language.md §3)"
+                    message: "`allocate` is legal only inside `$list each ->` \
+                              (definition-language.md §3)"
                         .into(),
                 })
             }

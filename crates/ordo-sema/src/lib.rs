@@ -1420,12 +1420,18 @@ pub struct WriteValue {
 /// message that names the three conversions, and a text reaching an int
 /// slot is `param_type_mismatch`, in both cases without this path knowing
 /// anything about either rule.
+///
+/// `params` are the bound values. `money` answers the places of one that is
+/// money whatever it is used with: an element's part of a total
+/// (`ordo_plan::each_list`). A caller's own money parameter is a literal
+/// here, and becomes money where it meets some.
 pub fn write_value_expr(
     schema: &Schema,
     entity: &str,
     alias: &str,
     value: &Expr,
     params: &[(String, Expr)],
+    money: &dyn Fn(&str) -> Option<u8>,
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
@@ -1467,7 +1473,14 @@ pub fn write_value_expr(
                 format!("`${name}` is bound to something that is not a value"),
             )
         })?;
-        env.insert(name.clone(), BExpr::Lit { value: v, ty });
+        let lit = BExpr::Lit { value: v, ty };
+        // A part is money in arithmetic, as a money field is: its spelling
+        // (`33.34`, a decimal) does not decide that.
+        let lit = match money(name) {
+            Some(p) if is_numeric_lit(&lit) => money_lit(lit, p, span)?,
+            _ => lit,
+        };
+        env.insert(name.clone(), lit);
     }
     if let Some(id) = caller {
         env.insert(
@@ -6547,18 +6560,17 @@ impl<'a> Binder<'a> {
                 // legal home is narrow: inside `$list each ->`, with the
                 // weight written as the element's field. Everywhere else
                 // it is `invalid_allocate` (DL §3, Allocation;
-                // `glossary.md`, "`allocate`"). Expression position is
-                // everywhere else, and its home is not built yet (step 2
-                // of `plan-each-list-parameter.md`), so every site is
-                // refused today.
+                // `glossary.md`, "`allocate`"). A call at the legal site is
+                // a bound parameter before a write is bound here
+                // (`ordo_plan::each_list::lift_allocates`), so whatever
+                // reaches this arm is everywhere else.
                 if name.name == "allocate" {
                     return Err(err(
                         "invalid_allocate",
                         *span,
                         "`allocate(total, weights)` is legal only inside `$list each ->`, \
                          with the weight as the element's field \
-                         (`allocate($total, $list.weight)`), and is not built there yet — \
-                         it splits a total among \
+                         (`allocate($total, $list.weight)`) — it splits a total among \
                          parties, and there is no vector to split among here. The \
                          optional third argument is the mode (who absorbs the odd \
                          minor unit); it does not make a site legal",

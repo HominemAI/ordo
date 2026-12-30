@@ -322,6 +322,11 @@ op addTags($project: id, $tags: list of { label: text(40) } <= 50) =
     set tags { project: $project, label: $tags.label }
 ```
 
+- **Splitting a total**: `amount: allocate($total, $shares.weight)` in a
+  block is this element's part. The parts sum to `$total` exactly; dividing
+  and rounding loses a cent. `$total` is a `money` param, `weight` an `int`
+  field of the element. A third argument names who takes the odd cent:
+  `largestRemainder` (default), `first`, `last`, `largestShare`.
 - A block's statement writes at most 1 row for each element: no
   `set e(condition)` or `del e(condition)` in it. A list is a write op's
   only, and never a `public` op's.

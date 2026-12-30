@@ -563,8 +563,11 @@ not neighbor-math over query results. Anywhere else it is `invalid_allocate`. Sp
 *query-derived* weights (allocate across the rows a pipeline produced) is not
 expressible, for the same reason running totals are not: the caller passes the
 weights it already fetched, or the split is materialized by a rule.
-(Not built yet: `$shares each ->` compiles, and `allocate` inside it is still
-refused as `invalid_allocate`. Until it lands, the caller sends the amounts.)
+
+**A weight is 0 or more, and they may not all be 0.** A negative one is
+`invalid_param`, and `param` names it: `shares[3].weight`. Weights that sum to 0
+are `arithmetic_error`, and so is an empty list, because there is nobody to
+split among. Check for an empty list before you send it.
 
 Two more things about division worth knowing before they find you:
 

@@ -202,8 +202,7 @@ duration comparability is ruled below.)
 > `money(2)` slot. `round(x, n)` lands in `money(p)` when `n <= p`.
 > `allocate` splits in the minor units of the total's places: `100.00` at
 > places 2 is `33.34 / 33.33 / 33.33`, `100` at places 0 is `34 / 33 / 33`.
-> That rule is built as `ordo_plan::allocate_at_places`; its `each` site is
-> still lean, so no program calls it yet.
+> Its one home is `$list each ->` ("Expression functions", §3).
 
 Closed inventory for fields and parameters: `text` (boundable `text(64)`),
 `int`, `money` (with its currency places, `money(2)`; bare `money` is
@@ -908,7 +907,7 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
 - **Allocation: `allocate(total, weights [, mode])` [settled]** is the blessed
   money-split
   primitive, and the answer to "divide this amount among these parties." It
-  splits `total` (a `money` or `int`) in proportion to `weights` and
+  splits `total` (a `money`) in proportion to `weights` and
   **guarantees the parts sum to exactly `total`**: each part is the floor of its
   exact share, and the remaining minor units are handed out by
   **largest-remainder**, ties broken by weight order (deterministic, so both
@@ -932,7 +931,9 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
     only the *order of the queue*. Two properties follow from that and hold for
     every mode: the parts sum to the total exactly, and **no part is more than
     one minor unit from its exact share**. A "mode" that broke either would not
-    be a mode.
+    be a mode. `first` and `last` count every element, one whose weight is 0
+    included, so such an element may get one odd unit. Under the other two it
+    always gets 0.
 
     **A mode may depend only on `(total, weights)`.** That is the whole
     admission test for a new one. It is why **rotation** (spreading the odd
@@ -948,13 +949,27 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
     name in this language. An unrecognised mode is a **compile error**, never a
     silent fall back to the default: the third argument position is a mode and
     nothing else, so a misspelling cannot be read as a field.
-  - **Where it is legal:** inside `$list each ->`, over a **list parameter**.
-    `weights` is written as the element's field (`$shares.weight`); the function reads
-    that field across **all** elements of the list and returns **this element's
-    part**. The whole weight vector is a parameter, fully known at the door
+  - **Where it is legal:** inside `$list each ->`, over a **list parameter**, in
+    a value a `set` writes. `weights` is written as the element's field
+    (`$shares.weight`); the function reads that field across **all** elements of
+    the list and returns **this element's part**. It may sit inside a larger
+    value (`allocate($total, $shares.weight) + $shares.tip`), and in a `cond`'s
+    values but not its conditions. The whole weight vector is a parameter, fully known at the door
     before planning, so this is arithmetic over bounded input, not inter-row
     computation over query results, which stays declined (§11). Anywhere else it
     is `invalid_allocate`.
+  - **What it takes.** `total` is a `money` parameter of the op, or an amount
+    written out, which takes its places from the `money` field it is written to.
+    The weight is an `int` field of the block's own list. Neither may default to
+    `null`. Another shape is `invalid_allocate`. The part is `money` at the
+    total's places, and is written to a `money` field with the same places. A
+    negative total splits as a positive one does, for a refund.
+  - **What a call refuses,** before it writes anything:
+
+    | What is wrong | Class | `param` |
+    | --- | --- | --- |
+    | a weight below 0 | `invalid_param` | `shares[3].weight` |
+    | the weights sum to 0, or the list is empty | `arithmetic_error` | `shares` |
 
   ```
   op splitBill($bill: id, $shares: list of { member: id, weight: int },
@@ -976,11 +991,6 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
         amount: allocate($total, $shares.weight, last)
       }
   ```
-
-  > **Not built yet: the compiler refuses this today.** `$shares each ->` is
-  > built ("`each` over a list parameter"). `allocate` inside it is not, so
-  > every `allocate` is `invalid_allocate`, in a read, in a write's braces and
-  > in a block alike.
 
   Stated limitation: splitting by **query-derived** weights (allocate across the
   rows a pipeline produced) is not expressible, for the same reason running
@@ -2082,8 +2092,10 @@ of it. An `Idempotency-Key` covers the whole call.
 - a statement in a block that may write many rows.
 
 A routine runs over rows it reads, not over a list it is sent: `<pipeline>
-each ->` (§8). Splitting a total over a list's weights is `allocate`
-("Expression functions"), which is not built inside a block yet.
+each ->` (§8).
+
+**Splitting a total** over a list's weights is `allocate($total, $lines.weight)`
+("Expression functions"), which is legal only in a block.
 
 Example: `examples/syntax/22-list-parameters.ordo`. Design:
 `docs/plan-each-list-parameter.md`.

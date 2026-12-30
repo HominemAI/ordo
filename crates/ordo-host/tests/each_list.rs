@@ -133,6 +133,37 @@ op twiceEach($rows: list of { counter: id }) =
     set counters { id: $rows.counter, n: n + 1 }
     set counters { id: $rows.counter, n: n + 10 }
 
+entity bills {
+  squad -> squads
+  rank:   int = 0
+  weight: int = 0
+  amount: money(2)
+  access read  open
+  access write squad.owner == $caller
+}
+
+op splitBill($bill: list of { squad: id, weight: int, rank: int = 0 }, $total: money(2)) =
+  $bill each ->
+    set bills { squad: $bill.squad, rank: $bill.rank, weight: $bill.weight, amount: allocate($total, $bill.weight) }
+
+op splitFirst($bill: list of { squad: id, weight: int }, $total: money(2)) =
+  $bill each ->
+    set bills { squad: $bill.squad, amount: allocate($total, $bill.weight, first) }
+
+op splitLast($bill: list of { squad: id, weight: int }, $total: money(2)) =
+  $bill each ->
+    set bills { squad: $bill.squad, amount: allocate($total, $bill.weight, last) }
+
+op splitLargest($bill: list of { squad: id, weight: int }, $total: money(2)) =
+  $bill each ->
+    set bills { squad: $bill.squad, amount: allocate($total, $bill.weight, largestShare) }
+
+op splitTwice($bill: list of { squad: id, weight: int, tips: int }, $total: money(2), $tip: money(2)) =
+  set tags { name: "head" }
+  $bill each ->
+    set bills { squad: $bill.squad, amount: allocate($total, $bill.weight) + allocate($tip, $bill.tips) }
+    set bills { squad: $bill.squad, rank: 1, amount: allocate(1.00, $bill.weight) }
+
 op shareList =
   shares[owner, weight, note]
   sort weight
@@ -739,4 +770,161 @@ async fn a_list_at_the_default_limit_is_served() {
     println!("{max} elements in {:?}", at.elapsed());
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(count(&pool, "shares").await, max.to_string());
+}
+
+// ── allocate ────────────────────────────────────────────────────────────
+
+const AMOUNTS: &str = "SELECT amount FROM bills ORDER BY rank, id";
+
+/// A bill over squads of `mem_1`, one weight each.
+fn bill(weights: &[i64], total: &str) -> Value {
+    let rows: Vec<Value> = weights
+        .iter()
+        .map(|w| json!({"squad": "sq_a", "weight": w}))
+        .collect();
+    json!({ "bill": rows, "total": total })
+}
+
+/// The parts sum to the total, whatever it is, and go to the elements in
+/// list order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_writes_parts_that_sum_to_the_total() {
+    let (state, f, pool) = door("ordo_each_door_split").await;
+    squads(&pool).await;
+    let many: Vec<i64> = (0..100).map(|i| (i * 7) % 11).collect();
+    let largest = "92233720368547758.07";
+    for (op, weights, total, wants) in [
+        (
+            "splitBill",
+            &[1, 1, 1][..],
+            "100.00",
+            &["3334", "3333", "3333"][..],
+        ),
+        (
+            "splitFirst",
+            &[1, 1, 1],
+            "100.00",
+            &["3334", "3333", "3333"],
+        ),
+        ("splitLast", &[1, 1, 1], "100.00", &["3333", "3333", "3334"]),
+        ("splitBill", &[1, 1, 4], "0.03", &["1", "0", "2"]),
+        ("splitLargest", &[1, 1, 4], "0.03", &["0", "0", "3"]),
+        ("splitBill", &[0, 5, 0], "0.01", &["0", "1", "0"]),
+        (
+            "splitBill",
+            &[1, 1, 1],
+            "-100.00",
+            &["-3333", "-3333", "-3334"],
+        ),
+        ("splitBill", &[7], "0.00", &["0"]),
+        (
+            "splitBill",
+            &[1, 1],
+            largest,
+            &["4611686018427387904", "4611686018427387903"],
+        ),
+        ("splitBill", &many, "99999.99", &[]),
+    ] {
+        let (status, body) = post(&state, op, bill(weights, total)).await;
+        assert_eq!(status, StatusCode::OK, "{op} {total}: {body}");
+        let got = cells(&pool, AMOUNTS).await;
+        assert_eq!(got.len(), weights.len());
+        if !wants.is_empty() {
+            assert_eq!(got, wants, "{op} {total} over {weights:?}");
+        }
+        let sum: i128 = got
+            .iter()
+            .map(|m| m.parse::<i128>().expect("a money"))
+            .sum();
+        let want: i128 = total.replace('.', "").parse().expect("cents");
+        assert_eq!(sum, want, "{op} {total} over {weights:?}");
+        // One revert takes every part back.
+        revert_last(&f, &pool).await.expect("the revert applies");
+        assert_eq!(count(&pool, "bills").await, "0");
+    }
+}
+
+/// Two splits in one element, one of them an amount the op writes out, and
+/// a part inside a larger value.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_element_may_take_a_part_of_more_than_one_total() {
+    let (state, _, pool) = door("ordo_each_door_splits").await;
+    squads(&pool).await;
+    let rows = json!([
+        {"squad": "sq_a", "weight": 1, "tips": 0},
+        {"squad": "sq_a", "weight": 1, "tips": 0},
+        {"squad": "sq_a", "weight": 1, "tips": 9},
+    ]);
+    let body = json!({"bill": rows, "total": "100.00", "tip": "5.01"});
+    let (status, body) = post(&state, "splitTwice", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        cells(&pool, AMOUNTS).await,
+        ["3334", "3333", "3834", "34", "33", "33"]
+    );
+}
+
+/// What cannot be split is refused before anything is written, and the
+/// refusal names the weight or the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn weights_with_nothing_to_split_among_are_refused() {
+    let (state, _, pool) = door("ordo_each_door_weights").await;
+    squads(&pool).await;
+    let groups = count(&pool, "$commandlog").await;
+    for (weights, code, param, says) in [
+        (
+            &[1, 2, 0, -1][..],
+            "invalid_param",
+            "bill[3].weight",
+            "a weight is 0 or more",
+        ),
+        (&[0, 0], "arithmetic_error", "bill", "sum to zero"),
+        (&[], "arithmetic_error", "bill", "sum to zero"),
+    ] {
+        let (status, body) = post(&state, "splitBill", bill(weights, "9.00")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{weights:?}: {body}");
+        assert_eq!(body["error"]["code"], code, "{body}");
+        assert_eq!(body["error"]["param"], param, "{body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(says), "{body}");
+        assert!(message.contains(&format!("`{param}`")), "{body}");
+    }
+    // A total finer than its places never reaches the split.
+    let (status, body) = post(&state, "splitBill", bill(&[1], "9.005")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "total", "{body}");
+    // Nor does a statement that runs once run.
+    let none = json!({"bill": [], "total": "1.00", "tip": "1.00"});
+    let (status, body) = post(&state, "splitTwice", none).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(count(&pool, "tags").await, "0");
+    assert_eq!(count(&pool, "bills").await, "0");
+    assert_eq!(count(&pool, "$commandlog").await, groups);
+}
+
+/// Each element is still a write of its own to the guard: a part for a
+/// squad that is not mine is refused, and mine before it is undone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_checks_every_element_as_a_call_of_its_own() {
+    let (state, _, pool) = door("ordo_each_door_splitauth").await;
+    squads(&pool).await;
+    let mut body = bill(&[1, 1, 1], "100.00");
+    body["bill"][2]["squad"] = json!("sq_b");
+    let (status, answer) = post(&state, "splitBill", body).await;
+    assert!(status.is_client_error(), "{answer}");
+    assert_eq!(answer["error"]["code"], "access_guard", "{answer}");
+    assert_eq!(answer["error"]["param"], "bill[2]", "{answer}");
+    assert_eq!(count(&pool, "bills").await, "0", "the first two are undone");
+}
+
+/// The descriptor says what the door refuses: a weight's floor, and the
+/// split that has no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_descriptor_states_a_weights_floor() {
+    let (_, f, _) = door("ordo_each_door_splitdesc").await;
+    let doc = ordo_plan::artifact::op_artifact(&f.schema, &f.registry, "splitBill").expect("it");
+    let fields = doc["params"][0]["fields"].as_array().expect("fields");
+    let min = |n: &str| fields.iter().find(|f| f["name"] == n).expect(n)["min"].clone();
+    assert_eq!(min("weight"), "0");
+    assert_eq!(min("rank"), Value::Null);
 }

@@ -12,24 +12,58 @@
 //! element by element (`ordo_api::bind`). A caller that is not the door
 //! meets the checks here as refusals, never as a wrong value written. No
 //! refusal here carries a value: one may be bound for a sealed field.
+//!
+//! `allocate` is computed here too, once per split and before the first
+//! statement is planned: it reads every element's weight, and each element
+//! gets its part as one more bound field
+//! ([`ordo_plan::each_list::lift_allocates`]).
 
+use ordo_plan::each_list::Split;
 use ordo_syntax::decl::{OpDecl, ParamDecl, ScalarTy, WriteStmt};
 use ordo_syntax::{element_param, Expr, Span};
 use serde_json::Value;
+
+use crate::write::WriteFail;
+
+/// The bound parameters in scope, and which of them are an element's part of
+/// a total.
+///
+/// A bound money value is spelled in major units (`33.34`), so its literal
+/// reads as a decimal. A part's places are what make it money in an
+/// expression.
+#[derive(Clone, Default)]
+pub(crate) struct Params {
+    values: Vec<(String, Expr)>,
+    parts: Vec<(String, u8)>,
+}
+
+impl Params {
+    /// The places of `name`, when it is a part.
+    pub(crate) fn part(&self, name: &str) -> Option<u8> {
+        self.parts.iter().find(|(n, _)| n == name).map(|(_, p)| *p)
+    }
+}
+
+impl std::ops::Deref for Params {
+    type Target = [(String, Expr)];
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
 
 /// A run of statements planned and run together: the op's once-statements,
 /// or one element's turn through one block.
 pub(crate) struct Pass<'a> {
     pub stmts: Vec<&'a WriteStmt>,
     /// Every parameter in scope, the element's fields included.
-    pub params: Vec<(String, Expr)>,
+    pub params: Params,
     /// The element, for a refusal to name: the list, and its place from 0.
     pub element: Option<(String, usize)>,
 }
 
 impl Pass<'_> {
     /// `fail`, saying which element it was raised for.
-    pub(crate) fn placed(&self, fail: crate::write::WriteFail) -> crate::write::WriteFail {
+    pub(crate) fn placed(&self, fail: WriteFail) -> WriteFail {
         match &self.element {
             Some((list, i)) => fail.for_element(list, *i),
             None => fail,
@@ -38,12 +72,18 @@ impl Pass<'_> {
 }
 
 /// The passes one call of `op` makes over `stmts`. `params` are the call's
-/// bound parameters, a list as the JSON text it rides in.
+/// bound parameters, a list as the JSON text it rides in. `splits` are the
+/// op's own, from [`ordo_plan::each_list::lift_allocates`].
 pub(crate) fn passes<'a>(
     op: &OpDecl,
     stmts: &'a [WriteStmt],
-    mut params: Vec<(String, Expr)>,
-) -> Result<Vec<Pass<'a>>, String> {
+    splits: &[Split],
+    params: Vec<(String, Expr)>,
+) -> Result<Vec<Pass<'a>>, WriteFail> {
+    let mut params = Params {
+        values: params,
+        parts: splits.iter().map(|s| (s.part.clone(), s.places)).collect(),
+    };
     if op.params.iter().all(|p| p.list.is_none()) {
         return Ok(vec![Pass {
             stmts: stmts.iter().collect(),
@@ -52,21 +92,46 @@ pub(crate) fn passes<'a>(
         }]);
     }
     // Out of the environment and into elements: nothing reads a list whole.
-    let mut lists: Vec<(&ParamDecl, Vec<Value>)> = Vec::new();
+    // Each list's elements, as the parameters each one binds.
+    let mut lists: Vec<(&str, Vec<Bound>)> = Vec::new();
     for p in op.params.iter().filter(|p| p.list.is_some()) {
         let name = &p.name.name;
         let at = params
+            .values
             .iter()
             .position(|(n, _)| n == name)
             .ok_or_else(|| format!("missing_param: missing required parameter `{name}`"))?;
-        let items = match params.remove(at).1 {
+        let items = match params.values.remove(at).1 {
             Expr::StrLit { value, .. } => serde_json::from_str::<Vec<Value>>(&value).ok(),
             _ => None,
         };
         let items = items.ok_or_else(|| {
             format!("invalid_param: parameter `{name}` must be an array of objects")
         })?;
-        lists.push((p, items));
+        let mut bound = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            bound.push(element(p, i, item)?);
+        }
+        lists.push((name, bound));
+    }
+    for split in splits {
+        let list = split.list.as_str();
+        let (_, elements) = lists
+            .iter_mut()
+            .find(|(l, _)| *l == list)
+            .ok_or_else(|| format!("internal: a split over `${list}`, which is no list"))?;
+        let weights = weights(split, elements)?;
+        let total = match &split.total {
+            Expr::Param { name, .. } => value_of(&params, name)
+                .ok_or_else(|| format!("missing_param: missing required parameter `{name}`"))?,
+            written => written,
+        };
+        let parts = split
+            .parts(total, &weights)
+            .map_err(|e| WriteFail::from(e).for_list(list))?;
+        for (element, part) in elements.iter_mut().zip(parts) {
+            element.push((split.part.clone(), part));
+        }
     }
 
     let mut out = Vec::new();
@@ -85,13 +150,13 @@ pub(crate) fn passes<'a>(
             continue;
         };
         let list = &each.list.name;
-        let (decl, items) = lists
+        let (_, elements) = lists
             .iter()
-            .find(|(p, _)| p.name.name == *list)
+            .find(|(l, _)| l == list)
             .ok_or_else(|| format!("internal: a block runs over `${list}`, which is no list"))?;
-        for (i, item) in items.iter().enumerate() {
+        for (i, element) in elements.iter().enumerate() {
             let mut params = params.clone();
-            params.extend(element(decl, i, item)?);
+            params.values.extend(element.iter().cloned());
             out.push(Pass {
                 stmts: block.iter().collect(),
                 params,
@@ -102,8 +167,31 @@ pub(crate) fn passes<'a>(
     Ok(out)
 }
 
-/// One element's fields as bound parameters.
-fn element(list: &ParamDecl, i: usize, item: &Value) -> Result<Vec<(String, Expr)>, String> {
+/// One element's fields, as the parameters they are bound as.
+type Bound = Vec<(String, Expr)>;
+
+fn value_of<'a>(params: &'a [(String, Expr)], name: &str) -> Option<&'a Expr> {
+    params.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+}
+
+/// Every element's weight for one split, in list order. The door has
+/// refused a negative one already.
+fn weights(split: &Split, elements: &[Bound]) -> Result<Vec<i64>, String> {
+    let Split { list, weight, .. } = split;
+    let name = element_param(list, weight);
+    let each = elements.iter().enumerate().map(|(i, element)| {
+        let n = match value_of(element, &name) {
+            Some(Expr::IntLit { value, .. }) => i64::try_from(*value).ok(),
+            _ => None,
+        };
+        n.filter(|n| *n >= 0).ok_or_else(|| {
+            format!("invalid_param: parameter `{list}[{i}].{weight}`: a weight is 0 or more")
+        })
+    });
+    each.collect()
+}
+
+fn element(list: &ParamDecl, i: usize, item: &Value) -> Result<Bound, String> {
     let name = &list.name.name;
     let Some(item) = item.as_object() else {
         return Err(format!(
@@ -181,7 +269,8 @@ mod tests {
                 ((*n).to_string(), Expr::StrLit { value, span })
             })
             .collect();
-        Ok(passes(op, stmts, params)?
+        Ok(passes(op, stmts, &[], params)
+            .map_err(|e| e.to_string())?
             .iter()
             .map(|p| {
                 let at = p.element.as_ref().map(|(l, i)| format!("{l}[{i}]"));

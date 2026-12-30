@@ -132,6 +132,18 @@ fn bind_list(op: &OpSpec, p: &ParamSpec, v: &Value) -> Result<Value, ApiError> {
                     );
                 }
                 None => {}
+                // The one floor an element's field has is a weight's:
+                // `allocate` splits by it (DL §3, Allocation).
+                Some(v)
+                    if f.bounds.as_ref().is_some_and(|b| b.min.is_some())
+                        && v.as_i64().is_some_and(|n| n < 0) =>
+                {
+                    return refuse(
+                        ErrorCode::InvalidParam,
+                        named.clone(),
+                        format!("parameter `{named}`: a weight is 0 or more"),
+                    );
+                }
                 Some(v) => {
                     // The one checker, told where the value sits.
                     let at = ParamSpec {

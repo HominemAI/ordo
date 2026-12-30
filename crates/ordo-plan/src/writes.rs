@@ -314,58 +314,6 @@ fn check_computed_rhs(schema: &Schema, decl: &OpDecl, stmt: &WriteStmt) -> Resul
     Ok(())
 }
 
-/// **`allocate` has one legal home, and a write's braces are not it**
-/// (DL §3, Allocation: inside `$list each ->`; anywhere else it is
-/// `invalid_allocate`). That home is step 2 of
-/// `plan-each-list-parameter.md` and is not built yet, so this check exempts
-/// no position today.
-///
-/// The binder refuses `allocate` in every read position and the planner
-/// refuses it at lowering, but a write's right-hand side is bound by the
-/// write protocol's own folder, which
-/// `set p(id == $id) { m: allocate($x, 1) }` sailed through: the call
-/// folds to a constant and the statement registered. This is the gate for
-/// that position. It walks the braces for the call and refuses by the
-/// class DL names.
-fn check_allocate_site(op: &str, stmt: &WriteStmt) -> Result<(), SemaError> {
-    fn find(e: &Expr) -> Option<Span> {
-        match e {
-            Expr::FnCall { name, args, span } => {
-                if name.name == "allocate" {
-                    return Some(*span);
-                }
-                args.iter().find_map(find)
-            }
-            Expr::Binary { lhs, rhs, .. } => find(lhs).or_else(|| find(rhs)),
-            Expr::Neg { expr, .. } => find(expr),
-            Expr::Cond { arms, else_, .. } => arms
-                .iter()
-                .find_map(|a| find(&a.value))
-                .or_else(|| find(else_)),
-            _ => None,
-        }
-    }
-    let WriteStmt::Set { entity, fields, .. } = stmt else {
-        return Ok(());
-    };
-    for (f, v) in fields {
-        if let Some(span) = find(v) {
-            return Err(SemaError {
-                code: "invalid_allocate",
-                message: format!(
-                    "`{op}` writes `{}.{}` from `allocate(…)` — `allocate(total, weights)` is \
-                     legal only inside `$list each ->`, where the weights are the element's \
-                     field (`allocate($total, $list.weight)`), and it is not built there yet; \
-                     a single write has no vector to split among (DL §3, Allocation)",
-                    entity.name, f.name
-                ),
-                span,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// `id == <literal or $param>` and nothing else — the addressed shape,
 /// the compile-time mirror of the executor's `addressed_id`. A condition
 /// that merely *mentions* `id` (`id == $t and status == "open"`) ranges,
@@ -766,8 +714,11 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         let Some(op) = registry.get(name) else {
             continue;
         };
-        // An element's field is a typed parameter from here on.
-        let op = &*crate::each_list::with_element_params(op);
+        // An element's field is a typed parameter from here on, and so is
+        // its part of a total.
+        let mut op = op.clone();
+        let splits = crate::each_list::lift_allocates(schema, &mut op)?;
+        let op = &*crate::each_list::with_element_params(&op, &splits);
         let OpBody::Write(stmts) = &op.body else {
             continue;
         };
@@ -777,7 +728,6 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         check_subtree_targets(schema, stmts)?;
         for stmt in stmts {
             check_computed_rhs(schema, op, stmt)?;
-            check_allocate_site(name, stmt)?;
         }
         for stmt in stmts {
             let WriteStmt::Set {

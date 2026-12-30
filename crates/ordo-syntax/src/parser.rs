@@ -1066,10 +1066,8 @@ impl<'t> Parser<'t> {
     /// `allocate`'s third argument is a **mode name**, not an expression.
     ///
     /// Checked here rather than in the binder because it is a question about
-    /// the written form, and because the answer must be the same wherever
-    /// `allocate` eventually becomes legal — the site is still `[lean]`, and
-    /// a rule that lives in the site's binder would be written by whoever
-    /// lands the site.
+    /// the written form, and because the answer is the same at every site,
+    /// legal or not.
     ///
     /// The refusal carries no class, like every other parse error: the
     /// closed inventory is the *compile* inventory, and a mode name is

@@ -258,6 +258,7 @@ fn a_write_expression_renders_exactly_as_the_same_read_expression() {
         "teams",
         value,
         &[],
+        &|_| None,
         Some("mem_1"),
         ScalarTy::Int,
     )

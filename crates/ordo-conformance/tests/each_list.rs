@@ -173,6 +173,99 @@ fn a_routines_own_each_and_a_plain_op_still_check() {
     .expect("nothing about them changed");
 }
 
+// ── allocate's one home (DL §3, Allocation) ─────────────────────────────
+
+/// `allocate` in a `set` inside the block, over the block's own weights.
+#[test]
+fn allocate_is_legal_over_the_blocks_own_list() {
+    program(
+        "op w($t: money(2), $l: list of { b: id, w: int, v: int = 1 }) =\n  $l each ->\n    \
+         set entries { bin: $l.b, n: 1, price: allocate($t, $l.w) }\n    \
+         set entries { bin: $l.b, n: 1, price: allocate($t, $l.w, last) }\n    \
+         set entries { bin: $l.b, n: 1, price: allocate($t, $l.v) + allocate(5, $l.w) }\n    \
+         set entries { bin: $l.b, n: 1, price: allocate(-10.01, $l.w, largestShare) }\n    \
+         set entries { bin: $l.b, n: 1, price: cond($l.w > 1 -> allocate($t, $l.w), 0) }\n",
+    )
+    .expect("the one legal home");
+}
+
+/// Everywhere else, and every other shape there, is `invalid_allocate`, and
+/// the message shows the form that is legal.
+#[test]
+fn allocate_anywhere_else_or_in_another_shape_is_refused_by_name() {
+    const HEAD: &str = "op w($t: money(2), $i: int, $d: decimal(2), $z: money(2) = null, \
+         $l: list of { b: id, w: int, m: money(2), z: int = null, g: int = -1 }, \
+         $k: list of { w: int }) =\n  $k each ->\n    \
+         set crates { name: \"c\" }\n  $l each ->\n    ";
+    let form = "`allocate($total, $list.weight)`";
+    let price = |v: &str| format!("{HEAD}set entries {{ bin: $l.b, n: 1, price: {v} }}\n");
+    for (v, says) in [
+        // The total.
+        ("allocate($i, $l.w)", "`$i` is not a `money` parameter"),
+        ("allocate($d, $l.w)", "`$d` is not a `money` parameter"),
+        ("allocate($l.m, $l.w)", "`money` parameter"),
+        ("allocate(price, $l.w)", "`money` parameter"),
+        ("allocate($t + 1, $l.w)", "`money` parameter"),
+        ("allocate(\"5\", $l.w)", "`money` parameter"),
+        ("allocate(allocate($t, $l.w), $l.w)", "`money` parameter"),
+        ("allocate($z, $l.w)", "`null`"),
+        // The weights.
+        ("allocate($t, 1)", "`int` field"),
+        ("allocate($t, $i)", "`int` field"),
+        ("allocate($t, $l.m)", "`int` field"),
+        ("allocate($t, $l.w + 1)", "`int` field"),
+        ("allocate($t, n)", "`int` field"),
+        ("allocate($t, $l.z)", "`null`"),
+        ("allocate($t, $l.g)", "below 0"),
+        // Not a value of the row.
+        ("cond(allocate($t, $l.w) > 5 -> $t, 0)", "condition"),
+    ] {
+        refused(&price(v), "invalid_allocate", &[form, says]);
+    }
+    // Another list's weights are that list's elements.
+    refused(
+        &price("allocate($t, $k.w)"),
+        "invalid_each",
+        &["legal after `$k each ->`"],
+    );
+    // A literal takes its places from the money field it lands in.
+    refused(
+        &format!("{HEAD}set entries {{ bin: $l.b, n: allocate(5, $l.w) }}\n"),
+        "invalid_allocate",
+        &[form, "`entries.n` is not `money`"],
+    );
+    refused(
+        &price("allocate(100.005, $l.w)"),
+        "implicit_rounding",
+        &["100.005"],
+    );
+    // Money of other places does not land, as for any money value.
+    refused(
+        &format!("entity yen (key: yn) {{\n  v: money(0)\n}}\n\n{HEAD}set yen {{ v: allocate($t, $l.w) }}\n"),
+        "money_places_mismatch",
+        &[],
+    );
+    refused(
+        &format!("{HEAD}set entries {{ bin: $l.b, n: allocate($t, $l.w) }}\n"),
+        "param_type_mismatch",
+        &["`entries.n`, which is `int`"],
+    );
+    for op in [
+        // Outside the block.
+        "op w($t: money(2), $b: id) =\n  set entries { bin: $b, n: 1, price: allocate($t, 1) }\n",
+        // In a condition.
+        "op w($t: money(2)) unbounded =\n  set entries(price == allocate($t, 1)) { n: 0 }\n",
+        "op w($t: money(2)) unbounded =\n  del entries(price == allocate($t, 1))\n",
+        "op w($t: money(2), $b: id) =\n  \
+         set entries { bin: $b, n: cond(allocate($t, 1) > 5 -> 1, 0) }\n",
+        // A routine's own `each` splits nothing: its rows are not a list.
+        "routine r {\n  trigger every 1h\n  run:\n    entries(n > 9)[id, n] each ->\n      \
+         set entries { id: id, price: allocate(5, n) }\n}\n",
+    ] {
+        refused(op, "invalid_allocate", &[form]);
+    }
+}
+
 const OPS: &str = r#"
 op addBin($name: text) =
   set bins { name: $name }
@@ -193,6 +286,14 @@ op tidy($gone: list of { id: id }, $keep: list of { name: text, n: int }) =
     del bins { id: $gone.id }
   $keep each ->
     set bins { name: $keep.name, n: $keep.n }
+
+op bill($t: money(2), $s: list of { w: int, extra: money(2) = 0 }) =
+  $s each ->
+    set entries { n: $s.w, price: allocate($t, $s.w) + $s.extra }
+
+op floorBill($t: money(2), $s: list of { w: int }) =
+  $s each ->
+    set entries { n: $s.w, price: cond($s.w > 1 -> allocate($t, $s.w), 0) }
 "#;
 
 fn fresh(db: &str) -> (Fixture, Pg, WriteLog) {
@@ -324,4 +425,53 @@ fn a_refused_element_is_named() {
     let l = list(serde_json::json!([{"bin": "bn_nobody", "n": 2}]));
     let e = write(&f, &pg, &mut log, &format!("bump($bumps: {l})")).expect_err("no such bin");
     assert!(e.contains("element 0 of `bumps`: "), "{e}");
+}
+
+/// A part is money, so it may sit inside a larger value (DL §3,
+/// Allocation).
+#[test]
+fn a_part_may_sit_inside_a_larger_value() {
+    let (f, pg, mut log) = fresh("ordo_each_list_split");
+    let l = list(serde_json::json!([{"w": 1}, {"w": 1, "extra": "0.50"}, {"w": 1}]));
+    write(&f, &pg, &mut log, &format!("bill($t: 100.00, $s: {l})")).expect("applies");
+    assert_eq!(
+        rows(&pg, "SELECT price FROM entries ORDER BY id"),
+        ["3334", "3383", "3333"]
+    );
+    pg.query("DELETE FROM entries").expect("cleared");
+
+    // The split is over every weight, whatever an element writes of it.
+    let l = list(serde_json::json!([{"w": 1}, {"w": 3}]));
+    write(&f, &pg, &mut log, &format!("floorBill($t: 10.00, $s: {l})")).expect("applies");
+    assert_eq!(
+        rows(&pg, "SELECT n, price FROM entries ORDER BY n"),
+        ["1 0", "3 750"]
+    );
+}
+
+/// A caller that is not the door meets the same refusals.
+#[test]
+fn weights_with_nothing_to_split_among_are_refused_without_the_door() {
+    let (f, pg, mut log) = fresh("ordo_each_list_weights");
+    for (s, says) in [
+        (serde_json::json!([]), "arithmetic_error: "),
+        (
+            serde_json::json!([{"w": 0}, {"w": 0}]),
+            "arithmetic_error: ",
+        ),
+        (
+            serde_json::json!([{"w": 3}, {"w": -1}]),
+            "invalid_param: parameter `s[1].w`",
+        ),
+    ] {
+        let e = write(
+            &f,
+            &pg,
+            &mut log,
+            &format!("bill($t: 9.00, $s: {})", list(s)),
+        )
+        .expect_err("nothing to split among");
+        assert!(e.starts_with(says), "{e}");
+    }
+    assert!(rows(&pg, "SELECT id FROM entries").is_empty());
 }

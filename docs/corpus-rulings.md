@@ -12820,3 +12820,13 @@ The owner, in conversation, on the board task `a-quarantined-worker-has-no-way` 
 The owner also asked for a design, not yet a ruling on its content: "run an antagonistic agent that takes the conditions under which these jobs affect the system and designs around them where needed to further limit the scope of that impact (even splitting if needed) and making sure that there are records of lost work. [...] Also consider how this works accross replicas."
 
 The lead's account, not the owner's words: the wait, its default and whether any job may stay off are not ruled; they come back as asks from the design.
+
+## 2026-12-30: host jobs, a stale replica leaves traffic and a failing leader steps down
+
+The owner, on the board task `a-quarantined-worker-has-no-way`.
+
+Ask 2 ("A replica whose list of revoked sessions, members or paused tenants is stale: should it stop taking traffic until the list is fresh?", recommendation: yes, with a setting to keep serving): "yes, as long as others are serving correctly."
+
+Ask 3 ("A leader whose leader-only job keeps failing: should it give leadership to another replica?", recommendation: yes, once per replica per job): "yes"
+
+The lead's account, not the owner's words: the condition on ask 2 means a replica leaves traffic only while at least one other replica is fresh; when every replica is stale, or there is 1 replica, it keeps serving and the stale state is recorded. How a replica learns that another is fresh is design work, not ruled.

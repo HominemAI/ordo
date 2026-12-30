@@ -776,10 +776,11 @@ fn check_time_arithmetic(
 /// write.** `price: $a * $b` is a decimal for every amount, so it is refused
 /// here and not at each call.
 ///
-/// The value goes to the binder the call goes to, with a whole amount in
-/// each money parameter, spelled at its places as the wire spells money. A
-/// whole amount is the one that lands most easily, so what it is refused
-/// for, every amount spelled so is refused for.
+/// The value goes to the binder the call goes to, with an amount that uses
+/// all its places in each money parameter: `yen + $a` is refused for
+/// `money(2)` as it is for a `money(2)` field, though `7.00` would fit. A
+/// decimal parameter gets the value that lands most easily, a whole one, so
+/// a value some call can write still registers.
 ///
 /// Only the refusals about types count. The binder says others of a value
 /// the call would have filled in first (`order.id` of a `let`).
@@ -830,16 +831,14 @@ fn check_money_params(
 
 /// A value of `ty` as a call binds one.
 fn sample(ty: ScalarTy, span: Span) -> Expr {
-    let whole = |places: u8| match places {
-        0 => Expr::IntLit { value: 1, span },
-        p => Expr::DecimalLit {
-            digits: format!("1.{}", "0".repeat(p.into())),
+    match ty {
+        ScalarTy::Int | ScalarTy::Decimal(_) | ScalarTy::Money(0) => {
+            Expr::IntLit { value: 1, span }
+        }
+        ScalarTy::Money(p) => Expr::DecimalLit {
+            digits: ordo_syntax::numeric::major_spelling(1, p),
             span,
         },
-    };
-    match ty {
-        ScalarTy::Int => whole(0),
-        ScalarTy::Money(p) | ScalarTy::Decimal(p) => whole(p),
         ScalarTy::Bool => Expr::BoolLit { value: true, span },
         ScalarTy::Date => Expr::DateLit {
             y: 2000,

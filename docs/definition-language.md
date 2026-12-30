@@ -201,12 +201,16 @@ duration comparability is ruled below.)
 > 2), so `round(price * 0.08, 2)` is a tax to the cent and lands in a
 > `money(2)` slot. `round(x, n)` lands in `money(p)` when `n <= p`.
 > In a write's values a `money(p)` parameter, or a list element's `money(p)`
-> field, follows the same rules, however its amount is spelled:
-> `price: $fee * 2` is a money. A whole amount may also meet money of other
-> places, so a bare `money` parameter adds whole dollars to a `money(2)`
-> field (`balance + $amount`). A value that can land for no amount is
-> refused at registration: `price: $a * $b` is `implicit_rounding`, and
-> `price: $dollars + $yen` is `money_places_mismatch`.
+> field, follows the same rules, and its amount means the same however it is
+> spelled: `price: $fee * 2` is a money for `10` and for `10.00`. It does
+> not mix with money of other places, with one exception: a parameter with
+> fewer places than the field fits it, so a bare `money` parameter adds
+> whole dollars to a `money(2)` field (`balance + $amount`). A value of the wrong type is refused at
+> registration: `price: $a * $b` is `implicit_rounding`, and `yen + $a` with
+> `$a: money(2)` is `money_places_mismatch`.
+> `mod(a, b)` of an `int` and a money is the remainder in major units,
+> whichever comes first. Money and a duration do not add or multiply
+> (`argument_type_mismatch`).
 > `allocate` splits in the minor units of the total's places: `100.00` at
 > places 2 is `33.34 / 33.33 / 33.33`, `100` at places 0 is `34 / 33 / 33`.
 > Its one home is `$list each ->` ("Expression functions", §3).

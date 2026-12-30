@@ -1198,6 +1198,10 @@ pub struct Binder<'a> {
     /// ([`temporal::check_written`]) is not asked again: registration asked
     /// it of the author's source (`ordo_plan::writes`).
     source_holds_values: bool,
+    /// A money joined to a text is written in major units. Set for a write's
+    /// value whose money parameters are bound as money
+    /// ([`write_value_expr`]), where the author wrote `10.50`.
+    joins_major: bool,
 }
 
 /// The execution instant a `since` window anchors to.
@@ -1261,6 +1265,7 @@ pub fn bind(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -1321,6 +1326,7 @@ pub fn whole_guard_cond_at(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -1410,9 +1416,12 @@ pub struct WriteValue {
 /// written as, which is how bare `money` meets a `money(2)` field
 /// (`balance + $amount` adds whole dollars). Where that reading is refused
 /// it is read as money of its declared places, so `$fee * 2` is money for
-/// `10.50` as it is for `10`. Both readings are exact, so where both bind
-/// they are the same amount. Where neither binds, the refusal is the
-/// second's: it names the declared type and not how the amount was spelled.
+/// `10.50` as it is for `10`. Where neither binds, the refusal is the
+/// second's: it names the declared type.
+///
+/// A money parameter arrives in its one spelling ([`param_literal`]), so
+/// which reading is taken depends on the program and never on how a caller
+/// wrote an amount.
 pub fn write_value_expr(
     schema: &Schema,
     entity: &str,
@@ -1430,27 +1439,30 @@ pub fn write_value_expr(
         Some(MoneyParam::Part(p) | MoneyParam::Declared(p)) => Some(p),
         None => None,
     };
-    // A bare `money` sent as `7.00` is the amount `7`.
-    let whole: Vec<(String, Expr)> = params
-        .iter()
-        .map(|(name, v)| match (money(name), fold_neg_lit(v)) {
-            (Some(MoneyParam::Declared(0)), v @ Expr::DecimalLit { .. }) => {
-                let span = v.span();
-                let v =
-                    ordo_syntax::numeric::literal_minor_units(&v, 0).map_or(v, |n| Expr::IntLit {
-                        value: n.into(),
-                        span,
-                    });
-                (name.clone(), v)
-            }
-            (_, v) => (name.clone(), v),
-        })
-        .collect();
-    let as_written = write_value_as(schema, entity, value, &whole, &part, caller, declared);
-    if as_written.is_err() && params.iter().any(|(n, _)| part(n) != every(n)) {
-        return write_value_as(schema, entity, value, params, &every, caller, declared);
+    let read = |money: &dyn Fn(&str) -> Option<u8>, joins_major: bool| {
+        write_value_as(
+            schema,
+            entity,
+            value,
+            params,
+            money,
+            joins_major,
+            caller,
+            declared,
+        )
+    };
+    let as_written = read(&part, false);
+    if params.iter().all(|(n, _)| part(n) == every(n)) {
+        return as_written;
     }
-    as_written
+    let as_money = read(&every, true);
+    match (as_written, as_money) {
+        // Two moneys multiply to a decimal at 0 places too, where the
+        // amounts read as whole numbers.
+        (Ok(_), Err(why)) if why.code == "implicit_rounding" => Err(why),
+        (Ok(v), _) => Ok(v),
+        (Err(_), as_money) => as_money,
+    }
 }
 
 /// A parameter that is money, and its places.
@@ -1465,12 +1477,14 @@ pub enum MoneyParam {
 
 /// [`write_value_expr`] under one reading: `money` answers the places of a
 /// parameter bound as money, and any other is typed by its literal.
+#[allow(clippy::too_many_arguments)]
 fn write_value_as(
     schema: &Schema,
     entity: &str,
     value: &Expr,
     params: &[(String, Expr)],
     money: &dyn Fn(&str) -> Option<u8>,
+    joins_major: bool,
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
@@ -1488,6 +1502,7 @@ fn write_value_as(
         unguarded: false,
         body_only: false,
         source_holds_values: true,
+        joins_major,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -1638,6 +1653,7 @@ pub fn guard_filter_query(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -1748,6 +1764,7 @@ pub fn release_query(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: Caller::Slot,
         // No step in a guard walk can fold a window.
@@ -1945,6 +1962,7 @@ pub fn create_write_query(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: Caller::Slot,
         // `since` is a STEP, and neither a guard atom nor a write
@@ -2465,6 +2483,7 @@ fn woken_binder<'a>(
         unguarded,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance,
         // A routine binds no `$caller` — it has no members row. That is a
         // FACT about it and emphatically not the reason it is bounded; see
@@ -2535,6 +2554,7 @@ fn bind_source(
         unguarded: false,
         body_only: false,
         source_holds_values,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -2589,6 +2609,7 @@ pub fn bind_with_params(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -2649,6 +2670,7 @@ pub fn bind_op_generic(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -2722,6 +2744,7 @@ pub fn bind_op_body_only(
         unguarded: true,
         body_only: true,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -2779,6 +2802,7 @@ pub fn bind_op(
         unguarded: false,
         body_only: false,
         source_holds_values: false,
+        joins_major: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -5502,7 +5526,9 @@ impl<'a> Binder<'a> {
                 BExpr::Lit { value, ty } => {
                     let value = param_literal(&value, p.ty)?;
                     let ty = match p.ty {
-                        ScalarTy::Datetime | ScalarTy::Duration(_) => lit_ty(&value).unwrap_or(ty),
+                        ScalarTy::Datetime | ScalarTy::Duration(_) | ScalarTy::Money(_) => {
+                            lit_ty(&value).unwrap_or(ty)
+                        }
                         _ => ty,
                     };
                     BExpr::Lit { value, ty }
@@ -6606,6 +6632,14 @@ impl<'a> Binder<'a> {
 
     /// What an operator over dates and durations does, or its refusal. The
     /// source beside each side says which durations were written there.
+    /// A value joined to a text, as the text it reads as.
+    fn joined(&self, src: &Expr, e: BExpr) -> BExpr {
+        match self.joins_major {
+            true => joined_instant(src, widen(e)),
+            false => joined_instant(src, e),
+        }
+    }
+
     fn time_arith(
         &self,
         op: BinOp,
@@ -6654,8 +6688,8 @@ impl<'a> Binder<'a> {
                 let l = self.expr(lhs, scope, q, env)?;
                 let r = self.expr(rhs, scope, q, env)?;
                 let (l, r) = match (op, l.ty(), r.ty()) {
-                    (BinOp::Add, ScalarTy::Text, _) => (l, joined_instant(rhs, r)),
-                    (BinOp::Add, _, ScalarTy::Text) => (joined_instant(lhs, l), r),
+                    (BinOp::Add, ScalarTy::Text, _) => (l, self.joined(rhs, r)),
+                    (BinOp::Add, _, ScalarTy::Text) => (self.joined(lhs, l), r),
                     _ => (l, r),
                 };
                 refuse_json(&l, *span, "an arithmetic operator")?;
@@ -6702,6 +6736,9 @@ impl<'a> Binder<'a> {
                 for a in args {
                     bs.push(self.expr(a, scope, q, env)?);
                 }
+                if name.name == "text" && self.joins_major {
+                    bs = bs.into_iter().map(widen).collect();
+                }
                 let bs = fn_footing(&name.name, bs, *span)?;
                 check_arg_types(&name.name, &bs, *span)?;
                 let ty = fn_ty(&name.name, &bs);
@@ -6729,7 +6766,7 @@ impl<'a> Binder<'a> {
                 let mut vals = money_footing_all(vals, e.span())?;
                 let e2 = vals.pop().expect("the else arm");
                 let bas: Vec<(BCond, BExpr)> = conds.into_iter().zip(vals).collect();
-                let ty = bas.first().map(|(_, v)| v.ty()).unwrap_or_else(|| e2.ty());
+                let ty = chosen_ty(bas.iter().map(|(_, v)| v).chain([&e2]));
                 BExpr::Cond {
                     arms: bas,
                     else_: Box::new(e2),
@@ -7781,8 +7818,9 @@ fn arith_footing(op: BinOp, l: BExpr, r: BExpr, span: Span) -> Result<(BExpr, BE
 ///
 /// - `least`, `greatest`, `coalesce` choose one of their arguments, so the
 ///   arguments share a footing ([`money_footing_all`]).
-/// - `mod(price, 5)` is the remainder in dollars: the divisor is scaled to
-///   the dividend's places, and two moneys must agree on them.
+/// - `mod(price, 5)` and `mod(5, price)` are the remainder in dollars: the
+///   `int` is scaled to the money's places, and two moneys must agree on
+///   them.
 /// - `round`, `floor` and `ceil` of a `money(p)` work in major units:
 ///   `floor(29.99)` is 29 dollars, never 2999 cents. The argument widens to
 ///   a decimal, and the result lands back in a money slot by the slot's
@@ -7796,9 +7834,11 @@ fn fn_footing(name: &str, mut args: Vec<BExpr>, span: Span) -> Result<Vec<BExpr>
             let r = args.pop().expect("two");
             let l = args.pop().expect("two");
             let (l, r) = match (l.ty(), r.ty()) {
-                (ScalarTy::Money(_), ScalarTy::Int) | (ScalarTy::Money(_), ScalarTy::Money(_)) => {
+                (ScalarTy::Money(_), ScalarTy::Int | ScalarTy::Money(_)) => {
                     unify_money(l, r, span)?
                 }
+                // At 0 places the two already count the same unit.
+                (ScalarTy::Int, ScalarTy::Money(1..)) => unify_money(l, r, span)?,
                 _ => (l, r),
             };
             Ok(vec![l, r])
@@ -7860,11 +7900,29 @@ pub fn fold_neg_lit(e: &Expr) -> Expr {
     }
 }
 
+/// Whole minor units as a literal in major units at `p` places.
+fn major_lit(minor: i128, p: u8, span: Span) -> Expr {
+    match p {
+        0 => Expr::IntLit { value: minor, span },
+        _ => Expr::DecimalLit {
+            digits: ordo_syntax::numeric::major_spelling(minor, p),
+            span,
+        },
+    }
+}
+
 /// A call's value for a `datetime` or `duration` parameter, as the literal
 /// its type means. The door sends both as quoted text, and a text beside a
 /// date joins instead of adding. A duration is counted in the declared unit
 /// (`7d` for a `duration(ms)` is 604,800,000), and one with no exact count
-/// there is refused. Every other value is returned as it is.
+/// there is refused.
+///
+/// A `money(p)` is spelled at its places, as the wire answers it: `10` and
+/// `10.0` for a `money(2)` are both `10.00`. The binder types a number by
+/// its spelling, so one amount has to have one. An amount finer than the
+/// places is left for the slot to refuse.
+///
+/// Every other value is returned as it is.
 ///
 /// The read path (`param_env_with`) and the write path
 /// (`ordo_write::write`) both bind their parameters through here.
@@ -7881,6 +7939,12 @@ pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
         }
         _ => e.clone(),
     };
+    if let ScalarTy::Money(p) = declared {
+        return Ok(match ordo_syntax::numeric::literal_minor_units(&e, p) {
+            Ok(minor) => major_lit(minor.into(), p, span),
+            Err(_) => e,
+        });
+    }
     let ScalarTy::Duration(to) = declared else {
         return Ok(e);
     };
@@ -8243,6 +8307,20 @@ fn fn_ty(name: &str, args: &[BExpr]) -> ScalarTy {
         "bool" => ScalarTy::Bool,
         "date" => ScalarTy::Date,
         "datetime" => ScalarTy::Datetime,
+        "least" | "greatest" | "coalesce" => chosen_ty(args),
         _ => args.first().map(|a| a.ty()).unwrap_or(ScalarTy::Int),
     }
+}
+
+/// The type of a value chosen among `vals`: the first one's, unless a
+/// decimal may be chosen where that is an `int`. `least(3, 2.25)` is a
+/// decimal, whichever side is written first.
+fn chosen_ty<'a>(vals: impl IntoIterator<Item = &'a BExpr>) -> ScalarTy {
+    let mut tys = vals.into_iter().map(BExpr::ty);
+    let first = tys.next().unwrap_or(ScalarTy::Int);
+    tys.fold(first, |a, b| match (a, b) {
+        (ScalarTy::Int, ScalarTy::Decimal(_)) => b,
+        (ScalarTy::Decimal(p), ScalarTy::Decimal(q)) => ScalarTy::Decimal(p.max(q)),
+        _ => a,
+    })
 }

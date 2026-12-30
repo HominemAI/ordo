@@ -506,6 +506,42 @@ fn a_part_may_sit_inside_a_larger_value() {
     );
 }
 
+/// An element's part of a total beside the caller's own money.
+#[test]
+fn a_part_mixes_with_money_parameters() {
+    let pg = Pg::scoped("ordo_each_list_part_money");
+    for (value, want) in [
+        ("allocate($t, $l.n) + $fee", ["350", "684"]),
+        ("allocate($t, $l.n) - $l.price * 2", ["133", "467"]),
+        ("least(allocate($t, $l.n), $fee)", ["17", "17"]),
+        ("mod($l.n, allocate($t, $l.n))", ["100", "200"]),
+    ] {
+        let f = program(&format!(
+            "op split($t: money(2), $fee: money(2), $l: list of {{ n: int, price: money(2) }}) =\n  \
+             $l each ->\n    set entries {{ n: $l.n, price: {value} }}\n"
+        ))
+        .unwrap_or_else(|e| panic!("`{value}`: {e}"));
+        f.reset(&pg).expect("fresh database");
+        let mut log = WriteLog::new();
+        for (t, fee, p) in [("10", "0.17", "1"), ("10.00", "0.170", "1.00")] {
+            let l = list(serde_json::json!([{"n": 1, "price": p}, {"n": 2, "price": p}]));
+            write(
+                &f,
+                &pg,
+                &mut log,
+                &format!("split($t: {t}, $fee: {fee}, $l: {l})"),
+            )
+            .unwrap_or_else(|e| panic!("`{value}`: {e}"));
+            assert_eq!(
+                rows(&pg, "SELECT price FROM entries ORDER BY n"),
+                want,
+                "`{value}`"
+            );
+            pg.query("DELETE FROM entries").expect("cleared");
+        }
+    }
+}
+
 /// An element's money computes as money, as an op's own parameter does.
 #[test]
 fn an_elements_money_computes_as_money() {

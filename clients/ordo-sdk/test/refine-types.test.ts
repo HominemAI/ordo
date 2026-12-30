@@ -127,10 +127,9 @@ describe('a write has no builder', () => {
 describe('clearing an optional field (2026-10-30)', () => {
   const parent = 'cat_1' as Ids.CategoriesId;
 
-  it('a converge must say keep or clear: the current value, or null', () => {
+  it('a put takes a value, null, or nothing: left out, the stored value stays', () => {
     std$categories$put(client, { name: 'Saws', parent });
     std$categories$put(client, { name: 'Saws', parent: null });
-    // @ts-expect-error leaving `parent` out would write its default and clear it.
     std$categories$put(client, { name: 'Saws' });
   });
 
@@ -139,7 +138,7 @@ describe('clearing an optional field (2026-10-30)', () => {
     std$categories$create(client, { name: 'Saws', parent: null });
   });
 
-  it('null travels as null, which the door reads as the default', async () => {
+  it('null travels as null, which the door reads as left out', async () => {
     const door = new MockDoor();
     await std$categories$put(door.client(), { name: 'Saws', parent: null }).commit();
     expect(door.calls[0]?.body).toEqual({ name: 'Saws', parent: null });

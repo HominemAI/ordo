@@ -18,6 +18,7 @@ pub mod caps_in_force;
 pub mod catalog;
 pub mod change_lock;
 pub mod clones;
+pub mod data_fix;
 pub mod deployment_ops;
 pub mod dual_writes;
 pub mod environments;

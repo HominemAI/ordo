@@ -2921,8 +2921,7 @@ fn spaces_count(n: usize) -> String {
 
 /// Whether two pools reach one database.
 pub fn same_database(a: &Pool, b: &Pool) -> bool {
-    let (a, b) = (a.config(), b.config());
-    a.host == b.host && a.port == b.port && a.db == b.db
+    a.same_database(b)
 }
 
 /// **A fill on the deployment's own database keeps every space current**

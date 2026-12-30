@@ -8,7 +8,7 @@
 //! Back is the optional to required change (B5) read from the older side:
 //! refused while a row holds no value (owner, 2026-12-29). The rows are
 //! counted by the function that change's own pre-check counts them with
-//! ([`migrate::nulls`]), and the fix is its fix ([`crate::precheck::data_fix`]).
+//! ([`migrate::nulls`]), and the fix is its fix ([`crate::data_fix::data_fix`]).
 
 use ordo_exec::overlay::{HELD_DDL, RELAXED_RULE, RELAXED_SUFFIX};
 use ordo_exec::{migrate, sql_lit, store_fault_in, Pool};
@@ -81,7 +81,7 @@ impl std::fmt::Display for NoValue {
             q(e),
             sql_lit(&self.space),
             q(&self.column),
-            crate::precheck::data_fix(
+            crate::data_fix::data_fix(
                 &Change::RequireField {
                     entity: e.clone(),
                     field: field.clone(),
@@ -170,7 +170,7 @@ pub async fn still_missing(
     let ordinals = ordo_exec::registry::ordinals(registry)
         .await
         .map_err(read)?;
-    let serving = crate::dual_writes::same_database(pool, registry)
+    let serving = pool.same_database(registry)
         && ordo_exec::registry::active_version(registry)
             .await
             .map_err(read)?

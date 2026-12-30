@@ -212,7 +212,8 @@ pub fn describe(kind: &EventKind) -> (Option<String>, String) {
         | EventKind::UpstreamClaim { act, detail }
         | EventKind::ConsoleKey { act, detail }
         | EventKind::Deploy { act, detail }
-        | EventKind::Secret { act, detail } => (Some(act.clone()), detail.clone()),
+        | EventKind::Secret { act, detail }
+        | EventKind::DoorList { act, detail } => (Some(act.clone()), detail.clone()),
         EventKind::EgressBlocked { host, reason } => (None, format!("host={host} reason={reason}")),
         _ => (None, String::new()),
     }

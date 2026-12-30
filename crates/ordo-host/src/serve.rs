@@ -492,11 +492,11 @@ pub fn deploy_status(version: &str, nodes: &[ordo_exec::nodes::Node]) -> Value {
 ///   program declare a non-inline `blob` field, and if so, is one
 ///   attached. An in-memory schema scan, no I/O, cheap enough for every
 ///   probe.
-/// - **`workers`** — the workers this process must run are running, not
-///   quarantined. Atomic loads over an in-memory census
-///   ([`crate::supervisor::Supervisor::quarantined`]); a process with no
-///   supervisor (the dev embedding, the conformance harness) has nothing
-///   required, so it passes.
+/// - **`workers`** — the lists the door answers from are fresh, or no other
+///   replica's are ([`crate::door_lists`]). In-memory ages, and one read of
+///   `$nodes` only when a list is stale. A failing job is named and fails
+///   nothing; a process with no supervisor (the dev embedding, the
+///   conformance harness) has nothing required, so it passes.
 /// - **`deploy_path`** — the database role this deployment connects as can
 ///   create tables, which is what a first `ordo apply` needs to do. One
 ///   more pooled round trip (`has_database_privilege`), skipped when
@@ -528,7 +528,7 @@ async fn health_ready(State(state): State<PlatformState>, headers: HeaderMap) ->
     let db_ok = check_database(&state, &mut c).await;
     check_custody(&state, &mut c);
     check_config(&state, &live, &mut c);
-    check_workers(&state, &mut c);
+    check_workers(&state, &mut c).await;
     check_deploy_path(&state, db_ok, &mut c).await;
     let held = quarantined_spaces(&state);
     check_continuity(&state, &held, &mut c);
@@ -726,36 +726,39 @@ fn check_config(state: &PlatformState, live: &crate::deploy::Loaded, c: &mut Che
     }
 }
 
-/// `workers`: no supervised worker is quarantined.
-fn check_workers(state: &PlatformState, c: &mut Checks) {
+/// `workers`: the lists the door answers from are fresh enough to serve
+/// from ([`crate::door_lists`]).
+///
+/// A failing job is named here and fails nothing. What it leaves undone is on
+/// `/health/deep`, whose status is then `degraded`: taking a replica out of
+/// traffic because it cannot tidy a table turns a small fault into an outage,
+/// and into one of every replica when the cause is shared.
+async fn check_workers(state: &PlatformState, c: &mut Checks) {
+    use crate::door_lists::Traffic;
     let Checks { checks, failed } = c;
-    // ── workers ──────────────────────────────────────────────────────────
-    match state.supervisor.as_deref() {
-        Some(sup) => {
-            let quarantined = sup.quarantined();
-            if quarantined.is_empty() {
-                ok_check(
-                    checks,
-                    "workers",
-                    "all registered workers running".to_string(),
-                );
-            } else {
-                fail_check(
-                    checks,
-                    failed,
-                    "workers",
-                    format!("quarantined: {}", quarantined.join(", ")),
-                );
-            }
-        }
+    let Some(sup) = state.supervisor.as_deref() else {
         // `null` on `/health/deep`'s own terms: no supervisor in this
         // process is a different fact from every worker being stopped, and
         // there is nothing required here to be not-running.
-        None => ok_check(
+        return ok_check(
             checks,
             "workers",
             "no supervisor in this process".to_string(),
+        );
+    };
+    let failing = sup.quarantined();
+    let and = match failing.is_empty() {
+        true => String::new(),
+        false => format!("; failing and tried again: {}", failing.join(", ")),
+    };
+    match sup.traffic().await {
+        Traffic::Fresh => ok_check(
+            checks,
+            "workers",
+            format!("the lists the door answers from are fresh{and}"),
         ),
+        Traffic::Keeps(why) => ok_check(checks, "workers", format!("{why}{and}")),
+        Traffic::Leaves(why) => fail_check(checks, failed, "workers", format!("{why}{and}")),
     }
 }
 
@@ -944,7 +947,14 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
     // `/health/ready`: the deployment serves, and taking a replica out would
     // give the others its load.
     let busy = state.supervisor.as_ref().and_then(|s| s.busy_database());
-    let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none();
+    // Owner, 2026-12-30: a job that keeps failing colours it too, and so does
+    // a list the door answers from that is past its age. A single failure is
+    // not one: the next try is seconds away.
+    let sup = state.supervisor.as_ref();
+    let failing = sup.is_some_and(|s| !s.quarantined().is_empty());
+    let stale_lists = sup.map_or(json!([]), |s| s.stale_lists());
+    let jobs_ok = !failing && stale_lists.as_array().is_none_or(|l| l.is_empty());
+    let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none() && jobs_ok;
     (
         StatusCode::OK,
         Json(json!({
@@ -955,6 +965,8 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
             // fact from "every worker is stopped", which is what an empty
             // object would say.
             "workers": state.supervisor.as_ref().map(|s| s.health()),
+            // The lists the door answers from that are past their age.
+            "stale_lists": stale_lists,
             // Leadership and the orphaned listener cursors (§3.5, §3.7),
             // `null` on the same terms as `workers`.
             "supervisor": state.supervisor.as_ref().map(|s| s.overview()),

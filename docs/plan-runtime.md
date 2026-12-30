@@ -1330,6 +1330,11 @@ effective design."
 - A follower's leader-only workers are not quarantined. The replica that
   leads runs them and says how they do.
 
+**Readiness asks about the lists the door answers from, not about workers.**
+Until 2026-12-30 any quarantined worker answered 503 on `/health/ready`. Now
+only a list past its age does, and only while another replica is fresh
+(`door_lists.rs`). A quarantined worker makes `/health/deep` say `degraded`.
+
 **One tenant fails alone.** A worker that walks tenants sets aside the one
 whose work fails, tries it again more and more slowly up to
 `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60), names it as `not_done` on

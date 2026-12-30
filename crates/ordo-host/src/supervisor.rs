@@ -64,6 +64,7 @@ use ordo_exec::{Pool, PoolConfig};
 
 use crate::busy_database::BusyDatabase;
 use crate::deploy::Deployment;
+use crate::door_lists::{DoorLists, ListWatch, Traffic};
 use crate::metrics::Metrics;
 use crate::set_aside::answers;
 
@@ -167,7 +168,7 @@ pub struct WorkerStatus {
 }
 
 impl WorkerStatus {
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         self.reason
             .lock()
             .map(|g| g.clone())
@@ -356,6 +357,7 @@ pub struct Supervisor {
     external: Vec<External>,
     /// Workers the census names as not running, with the reason.
     pub disabled: Vec<(String, String)>,
+    lists: Option<Arc<DoorLists>>,
 }
 
 /// What the supervisor was asked to run.
@@ -377,6 +379,9 @@ pub struct Plan {
     /// environment by [`tick_overrides`]; empty means every worker runs its
     /// own default.
     pub ticks: std::collections::HashMap<String, Duration>,
+    /// The watch over the lists the door answers from. `None` in a process
+    /// that serves no door.
+    pub lists: Option<ListWatch>,
 }
 
 /// `ORDO_WORKER_<NAME>_TICK_MS` for each of `names`, where `<NAME>` is the
@@ -538,8 +543,12 @@ impl Supervisor {
         // The first attempt and the first census happen here, before
         // `start` returns, so the startup log and the first `/health/deep`
         // already answer. The overseer repeats both on its slow tick.
+        let lists = plan
+            .lists
+            .map(|w| Arc::new(DoorLists::new(w, &registered, ctx.now())));
         let overseer = Overseer {
             ctx: ctx.clone(),
+            lists: lists.clone(),
             pg,
             lead: lead.clone(),
             leadership: leadership.clone(),
@@ -575,6 +584,7 @@ impl Supervisor {
             dead,
             external: plan.external,
             disabled,
+            lists,
         })
     }
 
@@ -767,6 +777,23 @@ impl Supervisor {
             .collect()
     }
 
+    /// Whether this replica belongs in traffic, by the age of the lists its
+    /// door answers from.
+    pub async fn traffic(&self) -> Traffic {
+        match &self.lists {
+            Some(l) => l.traffic(&self.ctx.pool, self.ctx.now()).await,
+            None => Traffic::Fresh,
+        }
+    }
+
+    /// The door's lists past their limit, for `/health/deep`.
+    pub fn stale_lists(&self) -> serde_json::Value {
+        match &self.lists {
+            Some(l) => l.json(self.ctx.now()),
+            None => serde_json::json!([]),
+        }
+    }
+
     /// §1.5 steps 3 and 5: cancel, let each worker finish its current unit,
     /// run every final act, then release leadership.
     ///
@@ -823,6 +850,7 @@ impl Supervisor {
 /// a leader whose session died stops them before their next unit.
 struct Overseer {
     ctx: Arc<WorkerCtx>,
+    lists: Option<Arc<DoorLists>>,
     pg: PoolConfig,
     lead: Arc<LeaderState>,
     leadership: Arc<tokio::sync::Mutex<Option<Leadership>>>,
@@ -841,6 +869,9 @@ impl Overseer {
             self.ctx.cancel.sleep(tick).await;
             if self.ctx.cancel.is_cancelled() {
                 return;
+            }
+            if let Some(lists) = &self.lists {
+                lists.look(self.ctx.now()).await;
             }
             self.contend().await;
             if last_census.elapsed() >= census_every {
@@ -1145,7 +1176,7 @@ async fn worker_loop(
 ///
 /// `Continuous` blocks on its own source, so its tick is zero and an
 /// override of it would be meaningless.
-fn resolve_tick(cadence: Cadence, override_ms: Option<Duration>) -> Duration {
+pub(crate) fn resolve_tick(cadence: Cadence, override_ms: Option<Duration>) -> Duration {
     match (cadence, override_ms) {
         (Cadence::Continuous, _) => Duration::from_millis(0),
         (_, Some(d)) => d,

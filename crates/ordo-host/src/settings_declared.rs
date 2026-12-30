@@ -177,6 +177,22 @@ pub const WORKER_RETRY_MAX: Number = Number::new("ORDO_WORKER_RETRY_MAX_SECS", U
     .at_most(DAY)
     .or_zero()
     .hint("0 stops a worker that keeps failing until the next restart");
+/// How old the list of ended sessions may be (`crate::door_lists`).
+pub const SESSIONS_STALE: Number = Number::new("ORDO_SESSIONS_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
+/// How old the member list may be.
+pub const MEMBERS_STALE: Number = Number::new("ORDO_MEMBERS_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
+/// How old the list of paused tenants may be.
+pub const PAUSES_STALE: Number = Number::new("ORDO_PAUSES_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
+/// How old the tenants' second-step levels may be.
+pub const SECOND_STEP_STALE: Number = Number::new("ORDO_SECOND_STEP_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
 /// The longest wait between two tries of a tenant a worker set aside
 /// (`crate::set_aside`).
 pub const WORKER_TENANT_RETRY_MAX: Number =
@@ -363,6 +379,10 @@ pub static NUMBERS: &[Number] = &[
     WORKER_QUARANTINE_AFTER,
     WORKER_RETRY_MAX,
     WORKER_TENANT_RETRY_MAX,
+    SESSIONS_STALE,
+    MEMBERS_STALE,
+    PAUSES_STALE,
+    SECOND_STEP_STALE,
     WORKER_BUSY_RAISE,
     WORKER_SHUTDOWN_GRACE,
     SHARE_MAX,

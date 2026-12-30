@@ -31,6 +31,7 @@ impl NodeStatus {
             row: Mutex::new(Node {
                 node,
                 beat_secs: beat.as_secs().max(1),
+                stale_lists: Some(Vec::new()),
                 ..Node::default()
             }),
             writing: tokio::sync::Mutex::new(()),
@@ -89,6 +90,11 @@ impl NodeStatus {
         }
         row.not_loaded = refused;
         true
+    }
+
+    /// The lists this node's door answers from that are past their limit.
+    pub fn stale_lists(&self, names: Vec<String>) {
+        self.row.lock().expect("node row lock").stale_lists = Some(names);
     }
 
     /// `versions.new_tenant` as this node last read it from the control

@@ -383,6 +383,17 @@ fn the_encoding_is_a_decoding() {
             Timestamp(26),
             cor(18),
         ),
+        StreamEntry::single(
+            Scope::Deployment,
+            Subject::platform("supervisor"),
+            "door.lists",
+            EventKind::DoorList {
+                act: "stale".into(),
+                detail: "list=members node=a age_secs=301 limit_secs=300".into(),
+            },
+            Timestamp(27),
+            cor(19),
+        ),
     ];
     for e in entries {
         let bytes = encode_entry(&e);

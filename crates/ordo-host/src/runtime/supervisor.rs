@@ -89,6 +89,28 @@ pub(super) async fn start_supervisor(
         });
     }
 
+    let mut limits = std::collections::HashMap::new();
+    for list in &crate::door_lists::DOOR_LISTS {
+        let given = list.limit.read_given()?;
+        let Some(job) = workers.iter().find(|w| w.name() == list.job) else {
+            continue;
+        };
+        let every = crate::supervisor::resolve_tick(job.cadence(), ticks.get(list.job).copied());
+        let limit = list
+            .limit_for(given, every)
+            .map_err(|detail| BootRefusal::Invalid {
+                var: list.limit.name,
+                detail,
+            })?;
+        limits.insert(list.job, limit);
+    }
+    let serve = ordo_env::switch(crate::door_lists::SERVE_WHEN_STALE, false).map_err(|detail| {
+        BootRefusal::Invalid {
+            var: crate::door_lists::SERVE_WHEN_STALE,
+            detail,
+        }
+    })?;
+
     crate::supervisor::Supervisor::start(
         rt.pool.clone(),
         rt.keys.clone(),
@@ -102,6 +124,12 @@ pub(super) async fn start_supervisor(
             disabled,
             external,
             listeners: listeners.iter().map(|l| l.key()).collect(),
+            lists: Some(crate::door_lists::ListWatch {
+                limits,
+                serve,
+                node: rt.node_status.clone(),
+                stream: rt.access.recorder.clone(),
+            }),
             timing: crate::supervisor::Timing {
                 quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
                 retry_max: crate::settings_declared::WORKER_RETRY_MAX.read_duration()?,

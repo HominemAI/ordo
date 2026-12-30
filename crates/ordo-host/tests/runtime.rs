@@ -2747,6 +2747,23 @@ async fn a_second_replica_stops_serving_an_ended_session_without_a_restart() {
     let _ = out;
 }
 
+/// A limit a list would pass between 2 good reads refuses the boot, and says
+/// which setting and what to set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_limit_under_2_reads_refuses_the_boot_by_name() {
+    const DB: &str = "ordo_rt_host_stale_limit";
+    let _pool = deployment_ready(DB).await;
+    let mut c = host(DB, free_port());
+    c.env("ORDO_MEMBERS_STALE_SECS", "59");
+    let out = c.output().expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("ORDO_MEMBERS_STALE_SECS is 59") && stderr.contains("set 60 or more"),
+        "{stderr}"
+    );
+}
+
 /// **What tidies does not stop what protects.** The sweep of idle renewals
 /// fails, no expired row can be deleted, and the quotas cannot be read. The
 /// deny list still picks up a session another replica ended, and usage is

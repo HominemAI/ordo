@@ -1831,6 +1831,267 @@ async fn a_database_busy_past_the_setting_is_raised_once_shown_on_health_deep_an
     sup.shutdown(Duration::from_secs(5)).await;
 }
 
+/// A worker under a name of the test's choosing, which fails while `broken`.
+struct Named {
+    name: &'static str,
+    broken: std::sync::atomic::AtomicBool,
+}
+
+impl Named {
+    fn new(name: &'static str, broken: bool) -> Arc<Named> {
+        let broken = broken.into();
+        Arc::new(Named { name, broken })
+    }
+}
+
+impl Worker for Named {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(100))
+    }
+    fn keeps_its_period(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if self.broken.load(Ordering::SeqCst) {
+                ctx.pool.rows("SELECT 1 FROM \"no_such_table\"").await?;
+            }
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// The door of `rt` with `sup` behind its health answers.
+async fn door_over(
+    rt: &mut runtime::Runtime,
+    sup: Arc<Supervisor>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    rt.platform = rt.platform.clone().with_supervisor(sup);
+    let app = runtime::door(rt);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = tcp.local_addr().expect("addr");
+    let server = tokio::spawn(async move { axum::serve(tcp, app).await.expect("serves") });
+    (addr, server)
+}
+
+/// A job that only tidies is past the failure limit. It took the replica out
+/// of traffic, and with a shared cause every replica at once. Now health says
+/// `degraded` and the replica serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_job_that_protects_nothing_leaves_the_replica_in_traffic() {
+    const DB: &str = "ordo_rt_sup_ready_tidies";
+    deployment_ready(DB).await;
+    let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    with_identity(&rt).await;
+    let sweep = Named::new("auth.ceremony.sweep", true);
+    let (_, _, sup) = on_one_connection(DB, vec![sweep.clone()], Duration::from_secs(60)).await;
+    let (addr, server) = door_over(&mut rt, sup.clone()).await;
+    let shown = || sup.health()["auth.ceremony.sweep"].clone();
+    let past = wait_for(Duration::from_secs(30), || shown()["quarantined"] == true).await;
+    assert!(past, "{}", shown());
+
+    let owner = ISSUER.person_fresh();
+    let (status, body) = http(addr, "GET", "/health/ready", Some(&owner), "").await;
+    assert_eq!(status, 200, "{body}");
+    let detail = json_of(&body)["checks"]["workers"]["detail"].to_string();
+    assert!(detail.contains("auth.ceremony.sweep"), "{detail}");
+    let (_, deep) = http(addr, "GET", "/health/deep", Some(&owner), "").await;
+    assert_eq!(json_of(&deep)["status"], "degraded", "{deep}");
+
+    sweep.broken.store(false, Ordering::SeqCst);
+    let back = wait_for(Duration::from_secs(20), || shown()["quarantined"] == false).await;
+    assert!(back, "{}", shown());
+    let (_, deep) = http(addr, "GET", "/health/deep", Some(&owner), "").await;
+    assert_eq!(json_of(&deep)["status"], "ok", "{deep}");
+    server.abort();
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// A supervisor that runs `jobs` and watches the door's lists, each of which
+/// may be 1 s old.
+async fn watching(
+    rt: &runtime::Runtime,
+    db: &str,
+    jobs: Vec<Arc<dyn Worker>>,
+    serve: bool,
+    stream: Arc<ordo_secevent::Recorder>,
+) -> Arc<Supervisor> {
+    use ordo_host::door_lists::{ListWatch, DOOR_LISTS};
+    let plan = Plan {
+        workers: jobs,
+        timing: ordo_host::supervisor::Timing {
+            backoff_unit: Duration::from_millis(5),
+            leader_tick: Duration::from_millis(100),
+            ..Default::default()
+        },
+        lists: Some(ListWatch {
+            limits: DOOR_LISTS.iter().map(|l| (l.job, 1)).collect(),
+            serve,
+            node: rt.node_status.clone(),
+            stream,
+        }),
+        ..Plan::default()
+    };
+    let sup = Supervisor::start(
+        rt.pool.clone(),
+        rt.keys.clone(),
+        rt.deployment.clone(),
+        rt.metrics.clone(),
+        rt.space.clone(),
+        pg_cfg(db),
+        plan,
+    )
+    .await;
+    Arc::new(sup.expect("the supervisor starts"))
+}
+
+/// Owner, 2026-12-30: a replica whose list is stale stops taking traffic,
+/// "as long as others are serving correctly". So it leaves only while a row
+/// in `$nodes` says another replica is fresh. Going stale and recovering are
+/// 1 security event each, however long it lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh() {
+    use ordo_exec::nodes;
+    const DB: &str = "ordo_rt_sup_stale_list";
+    deployment_ready(DB).await;
+    let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    with_identity(&rt).await;
+    nodes::ensure_table(&rt.pool).await.expect("$nodes");
+    rt.pool.rows("TRUNCATE \"$nodes\"").await.unwrap();
+    let revoked = Named::new("sessions.refresh", false);
+    let members = Named::new("access.refresh", false);
+    let stream = Arc::new(ordo_secevent::Recorder::default());
+    let jobs: Vec<Arc<dyn Worker>> = vec![revoked.clone(), members];
+    let sup = watching(&rt, DB, jobs, false, stream.clone()).await;
+    let (addr, server) = door_over(&mut rt, sup.clone()).await;
+    let owner = ISSUER.person_fresh();
+    let ready = || async {
+        let (status, body) = http(addr, "GET", "/health/ready", Some(&owner), "").await;
+        let detail = json_of(&body)["checks"]["workers"]["detail"].to_string();
+        (status, detail)
+    };
+    let deep = || async {
+        let (_, body) = http(addr, "GET", "/health/deep", Some(&owner), "").await;
+        json_of(&body)
+    };
+    let me = rt.node_status.node();
+    let says = || async {
+        let all = nodes::live(&rt.pool).await.expect("read");
+        let mine = all.into_iter().find(|n| n.node == me);
+        mine.and_then(|n| n.stale_lists)
+    };
+    // Past the limit, and nothing is wrong while the reads work.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(ready().await.0, 200);
+    assert_eq!(deep().await["stale_lists"], serde_json::json!([]));
+
+    // Alone, it keeps serving and says so.
+    revoked.broken.store(true, Ordering::SeqCst);
+    let is_stale = || sup.stale_lists()[0]["list"] == "revoked-sessions";
+    assert!(wait_for(Duration::from_secs(20), is_stale).await);
+    let (status, detail) = ready().await;
+    assert_eq!(status, 200, "{detail}");
+    assert!(detail.contains("no other replica is known"), "{detail}");
+    let shown = deep().await;
+    assert_eq!(shown["status"], "degraded", "{shown}");
+    let list = &shown["stale_lists"][0];
+    assert_eq!(list["setting"], "ORDO_SESSIONS_STALE_SECS", "{shown}");
+    assert!(list["reason"].as_str().unwrap().contains("no_such_table"));
+
+    // Another replica that does not say, or is stale too, is no reason to
+    // leave. One that is fresh is.
+    let other = |stale_lists| nodes::Node {
+        node: "another".into(),
+        beat_secs: 600,
+        stale_lists,
+        ..nodes::Node::default()
+    };
+    for (lists, expected) in [
+        (None, 200),
+        (Some(vec!["members".to_string()]), 200),
+        (Some(vec![]), 503),
+    ] {
+        nodes::beat(&rt.pool, &other(lists.clone())).await.unwrap();
+        let (status, detail) = ready().await;
+        assert_eq!(status, expected, "{lists:?}: {detail}");
+        if status == 503 {
+            assert!(detail.contains("ORDO_SESSIONS_STALE_SECS"), "{detail}");
+            assert!(detail.contains("ORDO_SERVE_WHEN_STALE"), "{detail}");
+        }
+    }
+    let (anyone, _) = http(addr, "GET", "/health/ready", None, "").await;
+    assert_eq!(anyone, 503, "a load balancer asks with no token");
+    let mut said = None;
+    for _ in 0..100 {
+        said = says().await;
+        if said.as_ref().is_some_and(|l| !l.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(said, Some(vec!["revoked-sessions".to_string()]));
+
+    // 1 good read brings it back, with no restart.
+    revoked.broken.store(false, Ordering::SeqCst);
+    assert!(wait_for(Duration::from_secs(20), || !is_stale()).await);
+    assert_eq!(ready().await.0, 200);
+    for _ in 0..100 {
+        said = says().await;
+        if said == Some(vec![]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(said, Some(vec![]));
+    server.abort();
+    sup.shutdown(Duration::from_secs(5)).await;
+
+    let acts: Vec<(String, String)> = stream
+        .drain_all(ordo_commandlog::Timestamp(u64::MAX))
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            ordo_secevent::EventKind::DoorList { act, detail } => Some((act, detail)),
+            _ => None,
+        })
+        .collect();
+    let words: Vec<&str> = acts.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(words, ["stale", "recovered"], "{acts:?}");
+    assert!(acts[0].1.contains("list=revoked-sessions"), "{acts:?}");
+    assert!(acts[0].1.contains(&format!("node={me}")), "{acts:?}");
+}
+
+/// `ORDO_SERVE_WHEN_STALE`: the replica stays, and health still says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_keeps_a_stale_replica_in_traffic() {
+    use ordo_exec::nodes;
+    const DB: &str = "ordo_rt_sup_stale_serves";
+    deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    nodes::ensure_table(&rt.pool).await.expect("$nodes");
+    let fresh = nodes::Node {
+        node: "another".into(),
+        beat_secs: 600,
+        stale_lists: Some(vec![]),
+        ..nodes::Node::default()
+    };
+    nodes::beat(&rt.pool, &fresh).await.unwrap();
+    for (serve, leaves) in [(true, false), (false, true)] {
+        let jobs: Vec<Arc<dyn Worker>> = vec![Named::new("tenants.pause.refresh", true)];
+        let sup = watching(&rt, DB, jobs, serve, Default::default()).await;
+        let is_stale = || sup.stale_lists()[0]["list"] == "paused-tenants";
+        assert!(wait_for(Duration::from_secs(20), is_stale).await);
+        let traffic = sup.traffic().await;
+        let left = matches!(traffic, ordo_host::door_lists::Traffic::Leaves(_));
+        assert_eq!(left, leaves, "{traffic:?}");
+        sup.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
 /// Fails its first `0` passes, then works.
 struct Heals(u64, AtomicU64);
 

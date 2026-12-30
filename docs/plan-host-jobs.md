@@ -16,11 +16,11 @@ Owner, 2026-12-30:
 
 | Change | State |
 |---|---|
-| C1 readiness asks about freshness | session 1 |
-| C2 a failing job keeps trying | session 1 |
-| C3 one tenant fails alone | session 1 |
-| C4 what protects is split from what tidies | session 1 |
-| C5 `usage.flush` puts back what it did not write | session 1 |
+| C1 readiness asks about freshness | built, 2026-12-30 |
+| C2 a failing job keeps trying | built, 2026-12-30 |
+| C3 one tenant fails alone | built, 2026-12-30 |
+| C4 what protects is split from what tidies | built, 2026-12-30 |
+| C5 `usage.flush` puts back what it did not write | built, 2026-12-30 |
 | C6 a failing leader steps down | not built |
 | C7 a failed scheduled pass is owed | not built |
 | C8 records of what was missed | not built, except the 2 security events of a stale list |
@@ -118,13 +118,21 @@ Owner, 2026-12-30:
 Ordered by impact removed per effort. Sizes are agent sessions (AGENTS.md "Sizing work"). Each change is one PR and 1 to 2 CI rounds.
 
 ### C1. Readiness asks about freshness, not about quarantine. Size S.
-- `/health/ready` fails `workers` only when one of the 4 lists the door answers from is older than a limit: the session deny list, the member list, the pause list, the second-step levels.
-- Each list records when it was last read. Readiness compares that to the limit. No job flag is read.
-- Every other failing job sets `status: degraded` on `/health/deep` and is named there. It never causes a 503.
-- Setting: `ORDO_REFRESH_STALE_SECS`, default 300. Floor: 2 times the longest of the refresh periods in force (boot refuses lower and names the value). Cap 86400.
-- To loosen: `ORDO_REFRESH_STALE_READY=serve` keeps the replica ready and marks it degraded. Default `not_ready`. The 503 text names both settings.
-- Files: `ordo-host/src/serve.rs` (`check_workers`), `ordo-signin/src/sessions.rs`, `ordo-host/src/runtime/access.rs`, `ordo-host/src/pause.rs`, `ordo-host/src/second_factors.rs`, `ordo-host/src/settings_declared.rs`, `docs/howto-operating.md`, `docs/settings.md`.
-- Tests: a failing `auth.ceremony.sweep` leaves `/health/ready` at 200 and `/health/deep` degraded. A deny list not read for longer than the limit gives 503 naming the list and the setting. With `serve`, 200 and degraded. One good read returns it to 200.
+As built (`ordo-host/src/door_lists.rs`).
+
+- The 4 lists: `revoked-sessions`, `members`, `paused-tenants`, `second-step-levels`. Since C4 one job reads each and does nothing else. So a list is as old as its job's last pass that worked, and the stores keep no time of their own.
+- A list past its limit is stale. The limits are `ORDO_SESSIONS_STALE_SECS`, `ORDO_MEMBERS_STALE_SECS`, `ORDO_PAUSES_STALE_SECS` and `ORDO_SECOND_STEP_STALE_SECS`: 300, floor 2 reads of that list, cap 86400. One that is not set is 300 or 2 reads, the longer, so a deployment with a long period still boots.
+- Each replica writes its stale lists into its `$nodes` row (`stale_lists`), by the database's clock.
+- `/health/ready` answers 503 for `workers` only when a list here is stale and a live row says another replica has none stale. A replica of an older Ordo writes nothing there, and is not counted as fresh.
+- If every replica is stale, or there is 1, they serve and `/health/deep` is `degraded`.
+- `ORDO_SERVE_WHEN_STALE` (off) keeps a stale replica in traffic regardless. The 503 text names it.
+- Any other job past the failure limit makes `/health/deep` `degraded` and is named there. It never causes a 503. Proven before the change: a failing `auth.ceremony.sweep` answered 503.
+- 2 security events for each episode, kind `door-list`: `stale` and `recovered`, in the deployment's stream. A replica that stops while stale writes no `recovered`.
+- "Serving correctly" is read as: alive, and no stale list. A replica that fails another readiness check still counts as fresh.
+- A process whose `ORDO_WORKERS` leaves a refresh job out is not watched for that list.
+- One tenant whose members cannot be read is still `ORDO_DOOR_STALE_GRACE_SECS`'s business. It does not make the member list stale.
+- Files: `ordo-host/src/door_lists.rs`, `ordo-host/src/serve.rs`, `ordo-host/src/supervisor.rs`, `ordo-host/src/runtime/supervisor.rs`, `ordo-pool/src/nodes.rs`, `ordo-metrics/src/node_status.rs`, `ordo-secevent/src/event.rs`.
+- Tests (`tests/supervisor.rs`): `a_failing_job_that_protects_nothing_leaves_the_replica_in_traffic`, `a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh`, `a_setting_keeps_a_stale_replica_in_traffic`.
 - Removes F5, and the outage in F1.
 
 ### C2. A failing job keeps trying; it never ends. Size M.
@@ -234,7 +242,7 @@ C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. 
 
 | Change | New failure | Answer |
 |---|---|---|
-| C1 | A shared cause (the deny list table cannot be read on any replica) makes every replica not ready at once | Intended as the secure default: nobody knows who was signed out. The limit defaults to 300 s, so a short fault never reaches it. `ORDO_REFRESH_STALE_READY=serve` trades it away. Today the same cause takes every replica out after about 100 s with no setting. |
+| C1 | A shared cause (the deny list table cannot be read on any replica) makes every list stale at once | They keep serving, because no replica is fresh, and health says `degraded`. Somebody signed out elsewhere may be served meanwhile. The security events say from when to when |
 | C1 | Flap: ready, not ready, ready | Age only falls on a good read and only passes the limit after `limit` seconds with none. A job that alternates never reaches it |
 | C2 | Retry storm as a database returns | Waits are spread by 20%. A job past the limit makes 1 pass per wait |
 | C2 | A job retrying forever hides that it is broken | `failing_since` on health, the gauge, `degraded`, and C9 on every replica |

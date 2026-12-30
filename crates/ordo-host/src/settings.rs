@@ -2196,6 +2196,36 @@ pub static REGISTRY: &[Setting] = &[
         r#"0 or 5 to 86400"#,
     ),
     s(
+        "ORDO_SESSIONS_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_MEMBERS_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_PAUSES_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_SECOND_STEP_STALE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_SERVE_WHEN_STALE",
+        "Workers and periods",
+        r#"off"#,
+        r#""#,
+    ),
+    s(
         "ORDO_WORKER_TENANT_RETRY_MAX_SECS",
         "Workers and periods",
         r#"60 s"#,

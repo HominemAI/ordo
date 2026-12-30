@@ -384,8 +384,9 @@ pub async fn fire_due(
 pub struct Fired {
     /// The tenant and the key of each run enqueued.
     pub runs: Vec<(SpaceId, String)>,
-    /// Each tenant whose run could not be enqueued, with why. Its batch or
-    /// its schedule's tick is as it was.
+    /// Each tenant whose run could not be enqueued, with why. Its batch is
+    /// kept and tried again. Its tick of a schedule is not, once another
+    /// tenant's was queued: the schedule is one row for them all.
     pub failed: Vec<(SpaceId, PoolError)>,
 }
 

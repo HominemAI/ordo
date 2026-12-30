@@ -155,7 +155,7 @@ As built. The rule is in one place, `ordo-host/src/set_aside.rs`.
 - "Every visited tenant failed" was the first rule, and it is wrong for the drain. An idle tenant is visited less often, so the broken one can be the only one visited.
 - `triggers.drain`: proven before the change with an entry that does not decode, and with a tenant database that stopped taking connections. Each ended the pass.
 - `usage.rollup`: a tenant that cannot be read gets a `$usage_gaps` row and the loop goes on.
-- `triggers.batch` and `triggers.clock`: still one transaction. Each tenant's part has a savepoint (`TxConn::attempt`), so its failure undoes its own rows. When no tenant's run can be queued the schedule is not claimed.
+- `triggers.batch` and `triggers.clock`: still one transaction. Each tenant's part has a savepoint (`TxConn::attempt`), so its failure undoes its own rows. When no tenant's run can be queued the schedule is not claimed. A tenant that fails while others are queued keeps its batch, and loses that tick of the schedule: C8 records it.
 - A batch row that does not parse is not handled, because there is none: every column of `$triggerbatches` is NOT NULL and typed.
 - `Tenants::list` returns its error. It was read as "no other tenant", so a clock tick was claimed and lost for every tenant left out.
 - `tenants.setup.sweep`: a setup that cannot be marked stuck is named, and still tried.

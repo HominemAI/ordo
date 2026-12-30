@@ -1421,6 +1421,9 @@ pub fn write_value_expr(
     })
 }
 
+/// The places of a parameter read as money, by name.
+type MoneyPlaces<'a> = dyn Fn(&str) -> Option<u8> + 'a;
+
 /// **How a write reads its money parameters**, in a value and in a
 /// condition: as money of their declared places, as a money field holding
 /// the amount is read.
@@ -1438,7 +1441,7 @@ pub fn write_value_expr(
 fn read_money<T>(
     params: &[(String, Expr)],
     money: &dyn Fn(&str) -> Option<MoneyParam>,
-    bind: &dyn Fn(&dyn Fn(&str) -> Option<u8>) -> Result<T, SemaError>,
+    bind: &dyn Fn(&MoneyPlaces<'_>) -> Result<T, SemaError>,
 ) -> Result<T, SemaError> {
     let part = |name: &str| match money(name) {
         Some(MoneyParam::Part(p)) => Some(p),
@@ -1486,7 +1489,7 @@ fn write_value_as(
     entity: &str,
     value: &Expr,
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<u8>,
+    money: &MoneyPlaces<'_>,
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
@@ -2553,7 +2556,7 @@ fn bind_source(
     registry: &Registry,
     pl: &Pipeline,
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<u8>,
+    money: &MoneyPlaces<'_>,
     caller: Option<&str>,
     clock: Clock,
     source_holds_values: bool,

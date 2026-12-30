@@ -2123,7 +2123,7 @@ entity customers (key: cust, prev: clients) {
   |---|---|
   | `note.due=today` | the migration day, in UTC (a `date` field) |
   | `note.seen=now` | the time of the migration (a `datetime` field) |
-  | `note.code=newid` | a fresh id of its own (an `id` field) |
+  | `note.code=newid` | a fresh id of its own, like the ids a create gives (an `id` field) |
   | `note.due=2026-01-01` or `note.heading=title` | the value you state, or one from the row's own fields |
   | `note.heading=fn headline` | what a backend function answers |
 

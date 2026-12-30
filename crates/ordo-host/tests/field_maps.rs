@@ -1285,3 +1285,103 @@ async fn a_mapping_into_or_out_of_money_converts_its_units() {
         "525|5.25"
     );
 }
+
+/// **An id a migration gave is an id a create gives** (`forward-gaps` ask
+/// 3): `--fill order.ticket=newid` fills old rows with ids of the entity's
+/// kind, in the shape the write path mints, so the door binds one to an
+/// `id` parameter and a write finds its row by it.
+///
+/// A regression looks like a filled id with no `<key>_`, which the door
+/// refuses as "a typed id string".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_a_migration_gave_passes_the_door_as_a_created_one_does() {
+    let shop = |version: &str, fields: &str, op: &str| {
+        format!(
+            "domain shop @ {version}\n\nentity orderItem {{\n  name: text\n{fields}}}\n\n\
+             op all unbounded =\n  orderItem[id]\n\n\
+             op add($name: text) =\n  set orderItem {{ name: $name }}\n{op}"
+        )
+    };
+    let x = shop("1.0.0", "", "");
+    let y = shop(
+        "1.1.0",
+        "  ticket: id unique\n",
+        "\nop addWith($name: text, $ticket: id) =\n  \
+         set orderItem { name: $name, ticket: $ticket }\n\n\
+         op rename($ticket: id, $name: text) =\n  \
+         set orderItem { ticket: $ticket, name: $name }\n",
+    )
+    .replace(
+        "\nop add($name: text) =\n  set orderItem { name: $name }\n",
+        "",
+    );
+    let (pg, pool) = deployment("ordo_maps_newid", &x, &y).await;
+    let created = "[a-z][a-z-]*_w[0-9a-f]{28}_[0-9a-f]{12}";
+    // Created as a node creates them: its log's prefix is 16 hex digits.
+    let mut n = node(&pg.db, &x, "acme").await;
+    n.log = std::sync::Arc::new(std::sync::Mutex::new(ordo_conformance::WriteLog::serving(
+        "0123456789abcdef_",
+        std::sync::Arc::new(|| 1),
+    )));
+    for name in ["one", "two", "three"] {
+        n.write(&format!("add($name: \"{name}\")"))
+            .await
+            .expect("a row");
+    }
+    let shaped = |column: &str| {
+        one(
+            &pg,
+            &format!("SELECT count(*) FROM \"orderItem\" WHERE {column} ~ '^{created}$'"),
+        )
+    };
+    assert_eq!(shaped("id"), "3", "the shape a create mints");
+
+    let plan = evolve::evolve(
+        &pool,
+        "1.0.0",
+        "1.1.0",
+        &options("orderItem.ticket=newid", "", false),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("a plan")
+    .plan;
+    evolve::run_step_with(&pool, &pool, "default", &plan, OWNER, &step_context())
+        .await
+        .expect("the step runs");
+    let filled = one(&pg, "SELECT ticket FROM \"orderItem\" WHERE name = 'two'");
+    assert_eq!(shaped("ticket"), "3", "a filled id: `{filled}`");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT count(DISTINCT ticket) FROM \"orderItem\" \
+             WHERE split_part(ticket, '_', 1) = split_part(id, '_', 1)"
+        ),
+        "3",
+        "the key of its own entity: `{filled}`"
+    );
+
+    // The door's own check, then the write it lets through.
+    let after = node(&pg.db, &y, "acme").await;
+    let spec = ordo_host::op_catalog::build_specs(&after.fixture)
+        .into_iter()
+        .find(|s| s.name == "rename")
+        .expect("the op");
+    let given = serde_json::json!({ "ticket": filled, "name": "second" });
+    ordo_api::bind::bind_params(&spec, given.as_object().expect("an object"))
+        .unwrap_or_else(|e| panic!("the door refuses `{filled}`: {e:?}"));
+    after
+        .write(&format!("rename($ticket: \"{filled}\", $name: \"second\")"))
+        .await
+        .expect("the row its id names");
+    assert_eq!(
+        one(
+            &pg,
+            &format!("SELECT name FROM \"orderItem\" WHERE ticket = '{filled}'")
+        ),
+        "second"
+    );
+    assert_eq!(one(&pg, "SELECT count(*) FROM \"orderItem\""), "3");
+}

@@ -19,6 +19,7 @@
 //! ([`ordo_plan::each_list::lift_allocates`]).
 
 use ordo_plan::each_list::Split;
+use ordo_sema::MoneyParam;
 use ordo_syntax::decl::{OpDecl, ParamDecl, ScalarTy, WriteStmt};
 use ordo_syntax::{element_param, Expr, Span};
 use serde_json::Value;
@@ -34,13 +35,13 @@ use crate::write::WriteFail;
 #[derive(Clone, Default)]
 pub(crate) struct Params {
     values: Vec<(String, Expr)>,
-    parts: Vec<(String, u8)>,
+    money: Vec<(String, MoneyParam)>,
 }
 
 impl Params {
-    /// The places of `name`, when it is a part.
-    pub(crate) fn part(&self, name: &str) -> Option<u8> {
-        self.parts.iter().find(|(n, _)| n == name).map(|(_, p)| *p)
+    /// What money `name` is, when it is money.
+    pub(crate) fn money(&self, name: &str) -> Option<MoneyParam> {
+        self.money.iter().find(|(n, _)| n == name).map(|(_, m)| *m)
     }
 }
 
@@ -82,7 +83,7 @@ pub(crate) fn passes<'a>(
 ) -> Result<Vec<Pass<'a>>, WriteFail> {
     let mut params = Params {
         values: params,
-        parts: splits.iter().map(|s| (s.part.clone(), s.places)).collect(),
+        money: ordo_plan::each_list::money_params(op, splits),
     };
     if op.params.iter().all(|p| p.list.is_none()) {
         return Ok(vec![Pass {

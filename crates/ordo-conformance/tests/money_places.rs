@@ -25,6 +25,10 @@ entity items (key: itm) {
   fee:   money(2) = 1.50
   yen:   money = 0
   rate:  decimal(4) = 0.0825
+  n:     int = 25
+  cadence: duration(d) = 3d
+  p2:    money(2) = 10
+  p0:    money = 10
   check price <= 1000.00
 }
 "#;
@@ -289,4 +293,668 @@ fn a_decimal_into_money_needs_round() {
         .map(|_| ())
         .expect_err("half a price may not be whole cents");
     assert!(e.to_string().contains("implicit_rounding"), "{e}");
+}
+
+// ── a money parameter in arithmetic ──────────────────────────────────────
+
+/// The op `sum` over `$a`, `$b` and `$t` (money(2)), `$y` (money(0)), `$n`
+/// (int), writing `field` from `value`.
+fn sum_op(field: &str, value: &str) -> String {
+    let field = match field {
+        "price" => format!("price: {value}"),
+        other => format!("price: 1, {other}: {value}"),
+    };
+    format!(
+        "{FIXTURE}\n{CLUSTER}\nop sum($a: money(2), $b: money(2), $y: money, $n: int) =\n  \
+         set items {{ name: \"s\", {field} }}\n"
+    )
+}
+
+/// **A money parameter is money in arithmetic, however its amount is
+/// spelled.** `$a * 2` registered, and a call with `10.50` answered
+/// `implicit_rounding`: the parameter was typed by its spelling, a decimal.
+/// A regression is an op that registers and refuses an ordinary amount.
+#[test]
+fn a_money_parameter_computes_as_money() {
+    let pg = db("ordo_money_param");
+    for (field, value, want) in [
+        ("price", "$a * 2", "2100"),
+        ("price", "2 * $a", "2100"),
+        ("price", "$a * $n", "3150"),
+        ("price", "$a + 5", "1550"),
+        ("price", "$a + $n", "1350"),
+        ("price", "$a + $b", "1275"),
+        ("price", "$a - $b", "825"),
+        ("price", "-$b + $a", "825"),
+        ("price", "$a + 0.01", "1051"),
+        ("price", "least($a, $b)", "225"),
+        ("price", "cond($n > 1 -> $a, 0)", "1050"),
+        ("price", "round($a * 0.5, 2)", "525"),
+        ("price", "round($a / $n, 2)", "350"),
+        ("price", "round($a * $b, 2)", "2363"),
+        ("rate", "$a * 2", "21.0000"),
+        // Bare money beside money(2) is whole dollars, as it always was.
+        ("price", "$y * 2", "1400"),
+        ("yen", "$y * 2", "14"),
+    ] {
+        let f = Fixture::from_source(&sum_op(field, value), SEED)
+            .unwrap_or_else(|e| panic!("`{field}: {value}` registers: {e}"));
+        f.reset(&pg).expect("seeded");
+        let mut log = WriteLog::new();
+        for call in [
+            "sum($a: 10.50, $b: 2.25, $y: 7, $n: 3)",
+            "sum($a: 10.5, $b: 2.250, $y: 7.00, $n: 3)",
+        ] {
+            let id = add(&f, &pg, &mut log, call);
+            assert_eq!(col(&pg, &id, field), want, "`{field}: {value}` by {call}");
+        }
+    }
+}
+
+/// Past 32 bits of cents, and spelled without its places.
+#[test]
+fn a_money_parameter_computes_at_any_size() {
+    let pg = db("ordo_money_param_size");
+    let src = sum_op("fee", "$a * 3");
+    let f = Fixture::from_source(&src, SEED).expect("registers");
+    f.reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    for (a, want) in [
+        ("10", "3000"),
+        ("10.00", "3000"),
+        ("-0.05", "-15"),
+        ("20000000.01", "6000000003"),
+    ] {
+        let call = format!("sum($a: {a}, $b: 0, $y: 0, $n: 1)");
+        let id = add(&f, &pg, &mut log, &call);
+        assert_eq!(col(&pg, &id, "fee"), want, "{call}");
+    }
+}
+
+/// A value no amount could land is refused when the op registers, and the
+/// refusal says what to write. Each of these registered and refused calls.
+#[test]
+fn a_money_parameter_that_can_never_land_does_not_register() {
+    for (field, value, class, says) in [
+        ("price", "$a * $b", "implicit_rounding", "round(x, 2)"),
+        (
+            "price",
+            "$a + $y",
+            "money_places_mismatch",
+            "round(x * 1.0, 2)",
+        ),
+        ("yen", "yen + $a * 2", "money_places_mismatch", "money(2)"),
+        ("yen", "$a * 2", "money_places_mismatch", "money(2)"),
+        // As a `money(2)` field there is.
+        ("yen", "yen + $a", "money_places_mismatch", "money(2)"),
+        // Two moneys multiply to a decimal at 0 places too.
+        ("yen", "$y * $y", "implicit_rounding", "round("),
+        // Refused before this, and still.
+        ("price", "$a * 1.5", "implicit_rounding", "round(x, 2)"),
+        ("price", "$a / 2", "implicit_rounding", "round(x, 2)"),
+    ] {
+        let src = if value.starts_with("yen") {
+            format!(
+                "{FIXTURE}\n{CLUSTER}\nop sum($i: id, $a: money(2)) =\n  \
+                 set items {{ id: $i, {field}: {value} }}\n"
+            )
+        } else {
+            sum_op(field, value)
+        };
+        let e = match Fixture::from_source(&src, SEED) {
+            Ok(_) => panic!("`{field}: {value}` registered"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains(class) && e.contains(says), "`{value}`: {e}");
+        assert!(e.contains("`sum`"), "names the op: {e}");
+    }
+}
+
+/// A condition compares in dollars and stores nothing.
+#[test]
+fn a_money_parameter_in_a_condition() {
+    let f = Fixture::from_source(
+        &format!(
+            "{FIXTURE}\n{CLUSTER}\n{OPS}\n\
+             op zero($a: money(2)) unbounded =\n  set items(price < $a * 2) {{ fee: 0 }}\n"
+        ),
+        SEED,
+    )
+    .expect("registers");
+    let pg = db("ordo_money_param_places");
+    f.reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    let i = add(&f, &pg, &mut log, r#"addItem($name: "a", $price: 20.99)"#);
+    f.run_write_as(&pg, &mut log, "zero($a: 10.49)", ANA)
+        .expect("runs");
+    assert_eq!(col(&pg, &i, "fee"), "150", "20.99 is not under 20.98");
+    f.run_write_as(&pg, &mut log, "zero($a: 10.50)", ANA)
+        .expect("runs");
+    assert_eq!(col(&pg, &i, "fee"), "0", "20.99 is under 21.00");
+}
+
+/// What one call of `sum` left: every column it can write, or its refusal.
+fn outcome(f: &Fixture, pg: &ordo_conformance::Pg, log: &mut WriteLog, call: &str) -> String {
+    match f.run_write_as(pg, log, call, ANA) {
+        // The rest of a database's refusal names the row it made.
+        Err(e) => e.split("DETAIL").next().unwrap().into(),
+        Ok(v) => {
+            let id = v[0]["created"].as_str().expect("created id");
+            let row = pg
+                .query(&format!(
+                    "SELECT name, price, yen, n, rate FROM items WHERE id = '{id}'"
+                ))
+                .expect("read back");
+            format!("{:?}", row[0])
+        }
+    }
+}
+
+/// **One amount has one outcome, however it is spelled.** Every operator and
+/// function over a money parameter, into every kind of field, called with
+/// `10`, `10.0` and `10.00`. A regression is an amount that is stored one
+/// way and refused, or stored as another number, the other way.
+///
+/// **And a field holding the amount has the same one.** The two exceptions
+/// are the language's: a parameter meets money of other places and a bare
+/// one is a whole number, where two fields are refused.
+/// One test per kind of field, so they run side by side.
+fn spelling_never_decides(field: &str) {
+    let pg = db(&format!("ordo_money_param_spelling_{field}"));
+    let shapes = format!("domain m @ 1.0.0\n{CLUSTER}");
+    Fixture::from_source(&shapes, "")
+        .expect("compiles")
+        .reset(&pg)
+        .expect("fresh");
+    let mut log = WriteLog::new();
+    let one = Fixture::from_source(
+        &format!("{shapes}\nop one =\n  set items {{ name: \"o\", price: 1 }}\n"),
+        "",
+    )
+    .expect("compiles");
+    let row = add(&one, &pg, &mut log, "one");
+    let mut values = Vec::new();
+    for x in ["$a", "$y"] {
+        for op in ["+", "-", "*", "/"] {
+            for other in ["3", "0.5", "$n", "$b", "$y", "$d", "$a"] {
+                values.push(format!("{x} {op} {other}"));
+                values.push(format!("{other} {op} {x}"));
+            }
+        }
+        for f in ["mod", "least", "greatest", "coalesce"] {
+            for other in ["3", "$n", "$b", "$y", "$d"] {
+                values.push(format!("{f}({x}, {other})"));
+                values.push(format!("{f}({other}, {x})"));
+            }
+        }
+        for f in ordo_syntax::parser::function_names() {
+            values.push(format!("{f}({x})"));
+            values.push(format!("{f}({x} * 2)"));
+        }
+        for v in [
+            "{x}",
+            "-{x}",
+            "-{x} * 3",
+            "round({x}, 1)",
+            "round({x} / 3, 2)",
+            "cond($n > 1 -> {x}, 0)",
+            "cond({x} > 5 -> 1, 0)",
+            "cond({x} == 10 -> 1, 0)",
+            "\"r\" + least({x}, 3)",
+            "\"r\" + greatest({x}, 20)",
+            "\"r\" + cond($n > 5 -> {x}, 0)",
+            "\"r\" + round({x}, 1)",
+            "cond({x} > $n -> 1, 0)",
+            "cond({x} > $d -> 1, 0)",
+            "cond({x} == $y -> 1, 0)",
+            "cond({x} == $b -> 1, 0)",
+            "cond({x} == p0 -> 1, 0)",
+            "floor({x} / 3)",
+            "round({x}, 0)",
+            "\"r\" + {x}",
+            "{x} + \"r\"",
+            "\"r\" + {x} * 2",
+            "\"r\" + mod({x}, 3)",
+            "\"r\" + text({x} + 1)",
+        ] {
+            values.push(v.replace("{x}", x));
+        }
+    }
+    let (mut wrote, mut refused) = (0, 0);
+    let mut differ = Vec::new();
+    for value in &values {
+        let mut fields = vec![format!("{field}: {value}")];
+        for (f, v) in [("name", "\"s\""), ("price", "1")] {
+            if f != field {
+                fields.push(format!("{f}: {v}"));
+            }
+        }
+        let src = format!(
+            "{shapes}\nop sum($a: money(2), $b: money(2), $y: money, $n: int, \
+                 $d: decimal(4)) =\n  set items {{ {} }}\n",
+            fields.join(", ")
+        );
+        let Ok(f) = Fixture::from_source(&src, "") else {
+            refused += 1;
+            continue;
+        };
+        let got = ["10", "10.0", "10.00"].map(|m| {
+            let call = format!("sum($a: {m}, $b: 2.25, $y: {m}, $n: 3, $d: 0.5)");
+            outcome(&f, &pg, &mut log, &call)
+        });
+        wrote += 1;
+        if got[0] != got[1] || got[1] != got[2] {
+            differ.push(format!("`{field}: {value}`: {got:?}"));
+        }
+        // The same value over the row's own money.
+        let of_field = value.replace("$a", "p2").replace("$y", "p0");
+        let update = |value: &str| {
+            Fixture::from_source(
+                &format!(
+                    "{shapes}\nop set1($i: id, $a: money(2), $b: money(2), $y: money, \
+                     $n: int, $d: decimal(4)) =\n  set items {{ id: $i, {field}: {value} }}\n"
+                ),
+                "",
+            )
+        };
+        let (Ok(own), Ok(field_s)) = (update(value), update(&of_field)) else {
+            differ.push(format!(
+                "`{field}: {of_field}` does not register as `{value}` does"
+            ));
+            continue;
+        };
+        let call = format!("set1($i: \"{row}\", $a: 10, $b: 2.25, $y: 10, $n: 3, $d: 0.5)");
+        let mut run = |f: &Fixture| match f.run_write_as(&pg, &mut log, &call, ANA) {
+            Err(e) => e.split("DETAIL").next().unwrap().to_string(),
+            Ok(_) => col(&pg, &row, field),
+        };
+        let (own, field_s) = (run(&own), run(&field_s));
+        let excepted = field_s.starts_with("money_places_mismatch")
+            || (value.contains("$y") && field_s.starts_with("param_type_mismatch"));
+        if own != field_s && !excepted {
+            differ.push(format!(
+                "`{field}: {value}` {own:?}, `{of_field}` {field_s:?}"
+            ));
+        }
+    }
+    assert!(wrote > 10 && refused > 10, "{wrote} ran, {refused} refused");
+    assert!(differ.is_empty(), "{}\n{}", differ.len(), differ.join("\n"));
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_money() {
+    spelling_never_decides("price");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_bare_money() {
+    spelling_never_decides("yen");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_an_int() {
+    spelling_never_decides("n");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_decimal() {
+    spelling_never_decides("rate");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_text() {
+    spelling_never_decides("name");
+}
+
+/// `mod` is a remainder in dollars whichever side is the money. A fields'
+/// `mod(n, price)` ran `25` against `1000` cents and answered `25`.
+#[test]
+fn mod_of_an_int_and_a_money_is_in_dollars() {
+    let pg = db("ordo_money_param_mod");
+    let src = format!(
+        "{FIXTURE}\n{CLUSTER}\n{OPS}\n\
+         op left($n: int, $a: money(2)) =\n  set items {{ name: \"m\", price: mod($n, $a) }}\n\
+         op right($n: int, $a: money(2)) =\n  set items {{ name: \"m\", price: mod($a, $n) }}\n\
+         op own($i: id) =\n  set items {{ id: $i, fee: mod(n, price) }}\n"
+    );
+    let f = Fixture::from_source(&src, SEED).expect("registers");
+    f.reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    for (call, want) in [
+        ("left($n: 25, $a: 10)", "500"),
+        ("left($n: 25, $a: 10.00)", "500"),
+        ("left($n: 25, $a: 10.50)", "400"),
+        ("right($n: 3, $a: 10.50)", "150"),
+    ] {
+        let id = add(&f, &pg, &mut log, call);
+        assert_eq!(col(&pg, &id, "price"), want, "{call}");
+    }
+    let i = add(&f, &pg, &mut log, r#"addItem($name: "a", $price: 10.50)"#);
+    f.run_write_as(&pg, &mut log, &format!(r#"own($i: "{i}")"#), ANA)
+        .expect("runs");
+    assert_eq!(col(&pg, &i, "fee"), "400", "the fields' own mod");
+    let rows = f
+        .run_case(&pg, "items(name == \"a\")[m: mod(n, price)]")
+        .expect("reads");
+    assert_eq!(rows[0]["m"], 400, "in cents, as the harness reads: {rows}");
+}
+
+/// A money parameter joined to a text reads in dollars, never in cents.
+#[test]
+fn a_money_parameter_joins_a_text_in_dollars() {
+    let pg = db("ordo_money_param_text");
+    fixture().reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    for (value, want) in [
+        ("\"r\" + $a", "r10.00"),
+        ("\"r\" + mod($a, 3)", "r1.00"),
+        ("mod($a, 3) + \"r\"", "1.00r"),
+        ("\"r\" + text(mod($a, 3))", "r1.00"),
+        ("\"r\" + $y", "r7"),
+    ] {
+        let src = format!(
+            "{FIXTURE}\n{CLUSTER}\nop t($a: money(2), $y: money) =\n  \
+             set items {{ name: {value}, price: 1 }}\n"
+        );
+        let f = Fixture::from_source(&src, SEED).expect("registers");
+        let id = add(&f, &pg, &mut log, "t($a: 10, $y: 7.0)");
+        assert_eq!(col(&pg, &id, "name"), want, "`{value}`");
+    }
+}
+
+/// Past 32 bits of cents inside `least`, `cond` and a negation.
+#[test]
+fn a_large_amount_computes_inside_functions() {
+    let pg = db("ordo_money_param_large");
+    fixture().reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    for (value, a, want) in [
+        ("least($a, $b) * 3", "20000000.01", "6000000003"),
+        ("-$a * 3", "20000000.01", "-6000000003"),
+        ("cond($n > 1 -> $a, 0) * 3", "20000000.01", "6000000003"),
+        ("cond($n > 1 -> $a, 0)", "30000000", "3000000000"),
+        ("cond($n > 1 -> $a, 0)", "30000000.00", "3000000000"),
+        ("-$a", "30000000", "-3000000000"),
+        ("-$a", "30000000.00", "-3000000000"),
+        ("$n * $a", "20000000.01", "6000000003"),
+        ("cond($n > 1 -> $y, 0)", "0", "3000000000"),
+    ] {
+        let f = Fixture::from_source(&sum_op("fee", value), SEED).expect("registers");
+        let call = format!("sum($a: {a}, $b: 20000000.02, $y: 30000000, $n: 3)");
+        let id = add(&f, &pg, &mut log, &call);
+        assert_eq!(col(&pg, &id, "fee"), want, "`{value}` of {a}");
+    }
+}
+
+/// A decimal parameter beside a money one, and what a duration may not do.
+#[test]
+fn a_money_parameter_beside_a_decimal_or_a_duration() {
+    let pg = db("ordo_money_param_decimal");
+    fixture().reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    let op = |field: &str, value: &str| {
+        let src = format!(
+            "{FIXTURE}\n{CLUSTER}\nop t($a: money(2), $d: decimal(4)) =\n  \
+             set items {{ name: \"d\", price: 1, {field}: {value} }}\n"
+        );
+        Fixture::from_source(&src, SEED).map_err(|e| e.to_string())
+    };
+    for (field, value, want) in [
+        ("rate", "$a * $d", "5.2500"),
+        ("fee", "round($a * $d, 2)", "525"),
+        ("rate", "$a + $d", "11.0000"),
+    ] {
+        let f = op(field, value).unwrap_or_else(|e| panic!("`{value}`: {e}"));
+        let id = add(&f, &pg, &mut log, "t($a: 10.50, $d: 0.5)");
+        assert_eq!(col(&pg, &id, field), want, "`{field}: {value}`");
+    }
+    let e = op("fee", "$a * $d").err().expect("a decimal");
+    assert!(e.contains("implicit_rounding"), "{e}");
+    for value in ["$a + 3d", "$a * 2 + 3d"] {
+        let e = op("fee", value)
+            .err()
+            .unwrap_or_else(|| panic!("`{value}` registered"));
+        assert!(e.contains("argument_type_mismatch"), "`{value}`: {e}");
+    }
+    for value in ["fee + cadence", "$a + cadence", "cadence + fee"] {
+        let src = format!(
+            "{FIXTURE}\n{CLUSTER}\nop t($i: id, $a: money(2)) =\n  \
+             set items {{ id: $i, fee: {value} }}\n"
+        );
+        let e = match Fixture::from_source(&src, SEED) {
+            Ok(_) => panic!("`{value}` registered"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("argument_type_mismatch"), "`{value}`: {e}");
+    }
+}
+
+/// Every conversion and comparison means the same for a money parameter as
+/// for a money field holding the amount.
+#[test]
+fn a_money_parameter_converts_and_compares_as_a_money_field() {
+    let pg = db("ordo_money_param_convert");
+    let shapes = format!("domain m @ 1.0.0\n{CLUSTER}");
+    let op = |field: &str, value: &str| {
+        Fixture::from_source(
+            &format!(
+                "{shapes}\nop add =\n  set items {{ name: \"a\", price: 10.50 }}\n\
+                 op t($i: id, $a: money(2), $y: money, $m: int, $d: decimal(4)) =\n  \
+                 set items {{ id: $i, {field}: {value} }}\n"
+            ),
+            "",
+        )
+        .map_err(|e| e.to_string())
+    };
+    let base = op("n", "1").expect("compiles");
+    base.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    for (field, value, want) in [
+        ("n", "round({x})", "11"),
+        ("n", "floor({x})", "10"),
+        ("n", "ceil({x})", "11"),
+        ("fee", "round({x}, 1)", "1050"),
+        ("n", "int($y)", "7"),
+        ("name", "text({x})", "10.50"),
+        ("n", "cond({x} > $m -> 1, 0)", "0"),
+        ("n", "cond({x} > 10 -> 1, 0)", "1"),
+        ("n", "cond({x} > $d -> 1, 0)", "1"),
+        ("n", "cond({x} == 10.5 -> 1, 0)", "1"),
+        ("n", "cond({x} > $y -> 1, 0)", "1"),
+    ] {
+        for x in ["price", "$a"] {
+            let value = value.replace("{x}", x);
+            let f = op(field, &value).unwrap_or_else(|e| panic!("`{value}`: {e}"));
+            let i = add(&base, &pg, &mut log, "add");
+            for a in ["10.5", "10.50"] {
+                let call = format!("t($i: \"{i}\", $a: {a}, $y: 7.0, $m: 11, $d: 0.5)");
+                f.run_write_as(&pg, &mut log, &call, ANA)
+                    .unwrap_or_else(|e| panic!("`{value}`: {e}"));
+                assert_eq!(col(&pg, &i, field), want, "`{field}: {value}` by {call}");
+            }
+        }
+    }
+    // `int` reads the whole number a text spells. Of an amount with places
+    // it was the count of cents for a field and null for a parameter.
+    for value in ["int($a)", "int($a * 2)", "int(price)", "int(price) + 1"] {
+        for field in ["n", "fee"] {
+            let e = match op(field, value) {
+                Ok(_) => panic!("`{field}: {value}` registered"),
+                Err(e) => e,
+            };
+            assert!(
+                e.contains("argument_type_mismatch") && e.contains("round(x, 0)"),
+                "`{value}`: {e}"
+            );
+        }
+    }
+    for value in ["int(price)", "int(rate)"] {
+        let e = base
+            .run_case(&pg, &format!("items[x: {value}]"))
+            .expect_err("a read refuses it too");
+        assert!(e.to_string().contains("argument_type_mismatch"), "{e}");
+    }
+    base.run_case(&pg, "items[x: int(yen)]")
+        .expect("money(0) is whole");
+}
+
+/// **A money field joined to a text reads in its currency's places**, as a
+/// money parameter does. `"r" + price` printed `r1050` for $10.50.
+#[test]
+fn a_money_field_joins_a_text_in_dollars() {
+    let pg = db("ordo_money_field_text");
+    let src = format!(
+        "domain m @ 1.0.0\n{CLUSTER}\nop add($p: money(2)) =\n  \
+         set items {{ name: \"a\", price: $p, yen: 7 }}\n\
+         op label($i: id) =\n  set items {{ id: $i, name: \"r\" + price }}\n"
+    );
+    let f = Fixture::from_source(&src, "").expect("compiles");
+    f.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    let i = add(&f, &pg, &mut log, "add($p: 10.50)");
+    f.run_write_as(&pg, &mut log, &format!("label($i: \"{i}\")"), ANA)
+        .expect("runs");
+    assert_eq!(col(&pg, &i, "name"), "r10.50");
+    for (value, want) in [
+        ("\"r\" + price", "r10.50"),
+        ("price + \"r\"", "10.50r"),
+        ("\"r\" + price * 2", "r21.00"),
+        ("text(price)", "10.50"),
+        ("\"r\" + yen", "r7"),
+        ("\"r\" + fee + \"/\" + n", "r1.50/25"),
+    ] {
+        let rows = f
+            .run_case(&pg, &format!("items[x: {value}]"))
+            .unwrap_or_else(|e| panic!("`{value}`: {e}"));
+        assert_eq!(rows[0]["x"], want, "`{value}`");
+    }
+}
+
+/// A money parameter prints as a money field holding the amount does.
+/// `"r" + least($a, 3)` was `r3` beside the field's `r3.00`.
+#[test]
+fn a_money_parameter_prints_as_a_money_field() {
+    let pg = db("ordo_money_param_prints");
+    let shapes = format!("domain m @ 1.0.0\n{CLUSTER}");
+    let mut log = WriteLog::new();
+    let mut fresh = true;
+    for (value, want) in [
+        ("least({x}, 3)", "r3.00"),
+        ("greatest({x}, 20)", "r20.00"),
+        ("cond($n > 1 -> {x}, 0)", "r0.00"),
+        ("coalesce({x}, 1)", "r10.00"),
+        ("{x} * 3", "r30.00"),
+    ] {
+        for x in ["p2", "$a"] {
+            let value = value.replace("{x}", x);
+            let f = Fixture::from_source(
+                &format!(
+                    "{shapes}\nop add =\n  set items {{ name: \"a\", price: 1 }}\n\
+                     op t($i: id, $a: money(2), $n: int) =\n  \
+                     set items {{ id: $i, name: \"r\" + {value} }}\n\
+                     op find($i: id, $a: money(2), $n: int) unbounded =\n  \
+                     set items(\"r\" + {value} == \"{want}\") {{ n: 77 }}\n"
+                ),
+                "",
+            )
+            .unwrap_or_else(|e| panic!("`{value}`: {e}"));
+            if std::mem::take(&mut fresh) {
+                f.reset(&pg).expect("fresh");
+            }
+            let i = add(&f, &pg, &mut log, "add");
+            for op in ["t", "find"] {
+                let call = format!("{op}($i: \"{i}\", $a: 10, $n: 1)");
+                f.run_write_as(&pg, &mut log, &call, ANA)
+                    .unwrap_or_else(|e| panic!("`{value}` in {op}: {e}"));
+            }
+            assert_eq!(col(&pg, &i, "name"), want, "`{value}`");
+            assert_eq!(col(&pg, &i, "n"), "77", "`{value}` in a condition");
+        }
+    }
+}
+
+/// `int` of a decimal parameter is refused when the op registers, whatever
+/// field it lands in. It registered into a text and a decimal, and `0.5`
+/// was refused at the call.
+#[test]
+fn int_of_a_decimal_parameter_does_not_register() {
+    for (field, value) in [
+        ("name", "\"r\" + int($d)"),
+        ("name", "text(int($d))"),
+        ("rate", "int($d)"),
+        ("n", "int($d)"),
+        ("n", "cond(int($d) > 1 -> 1, 0)"),
+        ("rate", "mod($a, $d)"),
+    ] {
+        let src = format!(
+            "domain m @ 1.0.0\n{CLUSTER}\nop t($i: id, $a: money(2), $d: decimal(4)) =\n  \
+             set items {{ id: $i, {field}: {value} }}\n"
+        );
+        let e = match Fixture::from_source(&src, "") {
+            Ok(_) => panic!("`{field}: {value}` registered"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            e.contains("argument_type_mismatch") || e.contains("implicit_rounding"),
+            "`{value}`: {e}"
+        );
+    }
+}
+
+/// A write's condition is put to the same check as its values. `set
+/// items(int(price) > 10)` registered and refused every call.
+#[test]
+fn a_write_condition_is_checked_when_the_op_registers() {
+    let program = |stmt: &str| {
+        Fixture::from_source(
+            &format!(
+                "domain m @ 1.0.0\n{CLUSTER}\n\
+                 op t($a: money(2), $y: money, $d: decimal(4)) unbounded =\n  {stmt}\n"
+            ),
+            "",
+        )
+    };
+    for cond in [
+        "int(price) > 10",
+        "int($a) > n",
+        "int($d) > n",
+        "lower($a) == name",
+        "n > 1 and int(price) > 10",
+        "$a + cadence > price",
+    ] {
+        for stmt in [
+            format!("set items({cond}) {{ fee: 0 }}"),
+            format!("del items({cond})"),
+        ] {
+            let e = match program(&stmt) {
+                Ok(_) => panic!("`{stmt}` registered"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains("argument_type_mismatch"), "`{stmt}`: {e}");
+        }
+    }
+    // And one that means something runs, as it does over a field.
+    let pg = db("ordo_money_param_range");
+    let mut log = WriteLog::new();
+    for (k, cond) in ["mod($a, 3) == price and $a * 2 > p2", "p2 > $y"]
+        .iter()
+        .enumerate()
+    {
+        let f = Fixture::from_source(
+            &format!(
+                "domain m @ 1.0.0\n{CLUSTER}\nop add =\n  set items {{ name: \"a\", price: 1 }}\n\
+                 op t($a: money(2), $y: money) unbounded =\n  \
+                 set items({cond}) {{ n: 77 }}\n"
+            ),
+            "",
+        )
+        .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
+        if k == 0 {
+            f.reset(&pg).expect("fresh");
+        }
+        let i = add(&f, &pg, &mut log, "add");
+        f.run_write_as(&pg, &mut log, "t($a: 10, $y: 9)", ANA)
+            .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
+        assert_eq!(col(&pg, &i, "n"), "77", "`{cond}`");
+    }
 }

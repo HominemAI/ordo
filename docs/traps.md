@@ -742,9 +742,8 @@ over the row's own columns (`check used <= seats`) is built.
 **Moving the rule into an op's condition does not compile either.**
 `set tickets(id == $t and customer.org == $o) { … }` is
 `invalid_binding_expr`: a write condition sees the row's own columns. A guard
-that compares two fields does not work either: it passes the check, then every
-read, update and delete under it fails (`ordo check` warns `guard_not_comparable`). What works today
-is finding the rows afterwards, with a read that walks both refs,
+that compares two fields is refused (`invalid_guard_walk`): a guard compares
+with `$caller` or a literal. What works today is finding the rows afterwards, with a read that walks both refs,
 `tickets(customer.org != assignee.org)[id]`, or a routine that runs it and
 repairs each row (DL 3, "`check` may walk refs").
 

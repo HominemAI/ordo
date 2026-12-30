@@ -795,11 +795,8 @@ other rows rather than about this one's neighbours.
 >   `invalid_binding_expr`: a write condition sees the row's own columns only.
 > - Copying the value to `check` it is refused the same way:
 >   `set tickets { …, customerOrg: customer.org }`.
-> - In a guard, `customer.org == assignee.org` alone is refused
->   (`invalid_guard_walk`). Beside a `$caller` term it passes the check, and
->   then every read, update and delete under the guard fails. A create never
->   counts the comparison as true. `ordo check` warns `guard_not_comparable`.
->   A guard compares with `$caller` or a literal.
+> - In a guard, `customer.org == assignee.org` is `invalid_guard_walk`: a
+>   guard compares with `$caller` or a literal.
 >
 > What works is finding the rows afterwards. A read may walk both refs,
 > `tickets(customer.org != assignee.org)[id]`, and a routine may run that read

@@ -1415,7 +1415,11 @@ fn resolve_release(
                     span: e.span,
                 }
             } else {
-                e
+                // The same walk grammar, whose subject here is `$member`.
+                SchemaError {
+                    message: e.message.replace("`$caller`", "`$member`"),
+                    ..e
+                }
             }
         })
     };
@@ -3490,7 +3494,29 @@ fn validate_walk(
     for conj in &w.disjuncts {
         for atom in conj {
             match atom {
-                GuardAtom::Cmp { path, span, .. } | GuardAtom::Bare { path, span } => {
+                GuardAtom::Cmp {
+                    path, lit, span, ..
+                } => {
+                    walk_forward(entities, by_name, home, path, *span)?;
+                    // R-G3: `==` tests against `$caller` or a literal. The
+                    // parser reads any expression there. One no plan can
+                    // render failed every read, update and delete under it.
+                    if lit.as_ref().is_some_and(|e| ddl::literal(e).is_err()) {
+                        let path: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
+                        return Err(SchemaError {
+                            code: "invalid_guard_walk",
+                            message: format!(
+                                "`{}` is compared with another field or an expression, and a \
+                                 walk compares with `$caller` or a literal only. State the \
+                                 rule in terms of `$caller`, or keep the fact in a field of \
+                                 the row itself and compare that with a literal",
+                                path.join(".")
+                            ),
+                            span: *span,
+                        });
+                    }
+                }
+                GuardAtom::Bare { path, span } => {
                     walk_forward(entities, by_name, home, path, *span)?;
                 }
                 GuardAtom::Step { path, inner, span } => {

@@ -617,8 +617,8 @@ entity tickets {
 **Status:** the ref-walking form is not built. `ordo check` refuses it with
 `check_beyond_row`, and a `check` over the row's own columns is what compiles.
 Until it is built, no write is refused for breaking such a rule. It cannot go
-in an op's condition (`invalid_binding_expr`) or in a guard, which compares with
-`$caller` or a literal only. Find the rows with a read,
+in an op's condition (`invalid_binding_expr`) or in a guard
+(`invalid_guard_walk`), which compares with `$caller` or a literal only. Find the rows with a read,
 `tickets(customer.org != assignee.org)[id]`, or repair them in a routine.
 
 That covers a class of rule that otherwise needs a trigger or a

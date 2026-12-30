@@ -5,9 +5,7 @@
 //! warning goes in the same change.
 
 use ordo_schema::Field;
-use ordo_syntax::{
-    AuthDecl, FieldKind, GuardAtom, GuardClause, GuardExpr, Ident, Program, ScalarTy, Span,
-};
+use ordo_syntax::{AuthDecl, FieldKind, Program, ScalarTy, Span};
 
 /// The program has an `auth` block. The host reads sign-in from its settings.
 pub const AUTH_NOT_ENFORCED: &str = "auth_not_enforced";
@@ -18,12 +16,6 @@ pub const BLOB_PRIVATE_NOT_SERVED: &str = "blob_private_not_served";
 pub const BLOB_SEALED_NOT_SERVED: &str = "blob_sealed_not_served";
 /// The blob door refuses the upload, so there is never a file to read.
 pub const BLOB_INLINE_NOT_SERVED: &str = "blob_inline_not_served";
-/// A guard compares a field with something that is neither `$caller` nor a
-/// literal (R-G3). The planner cannot render it, so every read, update and
-/// delete under it fails. A warning, not a refusal, because a create can still
-/// pass: one the guard exempts (G10a), or one another `or` branch admits.
-pub const GUARD_NOT_COMPARABLE: &str = "guard_not_comparable";
-
 /// One declaration the host does not act on.
 pub struct NotServed {
     pub name: &'static str,
@@ -45,33 +37,6 @@ pub fn not_served(program: &Program) -> Vec<NotServed> {
         });
     }
     for e in &program.entities {
-        for (verb, clause) in [("read", &e.access_read), ("write", &e.access_write)] {
-            let Some(GuardClause::Walk(walk)) = clause else {
-                continue;
-            };
-            let fails = if verb == "read" {
-                "every read under this guard fails"
-            } else {
-                "every update and delete under this guard fails, and a create never counts \
-                 the comparison as true"
-            };
-            let mut found = Vec::new();
-            not_comparable(walk, &mut found);
-            for (path, span) in found {
-                let path: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
-                out.push(NotServed {
-                    name: GUARD_NOT_COMPARABLE,
-                    span,
-                    message: format!(
-                        "`access {verb}` on `{}` compares `{}` with another field or an \
-                         expression, which no guard can do: {fails}. A guard compares with \
-                         `$caller` or a literal only: take the comparison out",
-                        e.name.name,
-                        path.join(".")
-                    ),
-                });
-            }
-        }
         for f in &e.fields {
             if f.kind != FieldKind::Scalar(ScalarTy::Blob) {
                 continue;
@@ -111,23 +76,6 @@ pub fn not_served(program: &Program) -> Vec<NotServed> {
         }
     }
     out
-}
-
-/// The comparisons in a walk whose right side is no literal the planner can
-/// render, asked of the function that renders them.
-fn not_comparable<'a>(g: &'a GuardExpr, out: &mut Vec<(&'a [Ident], Span)>) {
-    for atom in g.disjuncts.iter().flatten() {
-        match atom {
-            GuardAtom::Cmp {
-                path,
-                lit: Some(lit),
-                span,
-                ..
-            } if ordo_schema::ddl::literal(lit).is_err() => out.push((path, *span)),
-            GuardAtom::Step { inner, .. } => not_comparable(inner, out),
-            _ => {}
-        }
-    }
 }
 
 /// The settings (`docs/settings.md`) that decide today what the block's

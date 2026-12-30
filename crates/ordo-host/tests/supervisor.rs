@@ -1699,6 +1699,7 @@ async fn on_one_connection(
         timing: ordo_host::supervisor::Timing {
             backoff_unit: Duration::from_millis(5),
             busy_raise_after: raise_after,
+            settle: Duration::ZERO,
             ..Default::default()
         },
         ..Plan::default()
@@ -1986,6 +1987,7 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
     let stream = Arc::new(ordo_secevent::Recorder::default());
     let jobs: Vec<Arc<dyn Worker>> = vec![revoked.clone(), members];
     let sup = watching(&rt, DB, jobs, false, stream.clone()).await;
+    rt.node_status.took_request();
     let (addr, server) = door_over(&mut rt, sup.clone()).await;
     let owner = ISSUER.person_fresh();
     let ready = || async {
@@ -2178,12 +2180,14 @@ async fn a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve() {
     let only = Some(vec!["triggers.batch".to_string()]);
     let (jobs, jobs_sup, _door) =
         another_process(&rt, DB, "jobs-only", only, rt.keys.clone()).await;
+    jobs.took_request();
     assert!(!leaves(&rt, &[&jobs]).await, "a process with no lists");
 
     let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
     let wrong = ordo_crypto::LocalKeyProvider::from_master([9; 32], Box::new(store));
     let wrong = Arc::new(wrong);
     let (locked, locked_sup, _door) = another_process(&rt, DB, "locked", None, wrong).await;
+    locked.took_request();
     let both = [&*jobs, &*locked];
     assert!(!leaves(&rt, &both).await, "a replica with no custody");
     let all = ordo_exec::nodes::live(&rt.pool).await.expect("read");
@@ -2192,7 +2196,11 @@ async fn a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve() {
         assert_eq!(row.stale_lists, None, "{name}");
     }
 
+    // One that could serve, and that nobody sends a request to: it may be
+    // outside the load balancer (review of PR 302).
     let (good, good_sup, _door) = another_process(&rt, DB, "good", None, rt.keys.clone()).await;
+    assert!(!leaves(&rt, &[&good]).await, "one with no traffic");
+    good.took_request();
     assert!(leaves(&rt, &[&good]).await, "one that serves");
     // It begins to stop, and is not one to leave the traffic to.
     good.stopping().await;
@@ -2224,6 +2232,7 @@ async fn two_replicas_that_go_stale_in_one_look_never_both_leave() {
         let quiet = Default::default();
         let sup = watching_as(&rt, DB, (jobs, None), node.clone(), false, quiet, look).await;
         let door = rt.platform.clone().with_supervisor(sup.clone());
+        node.took_request();
         both.push((sup, node.spawn_heartbeat(), node, door));
     }
     let fresh = |all: Vec<ordo_exec::nodes::Node>| all.iter().filter(|n| n.serves_fresh()).count();
@@ -2624,5 +2633,292 @@ async fn a_log_held_by_a_newer_entry_shows_on_the_prune_worker() {
         "{health}"
     );
     assert_eq!(health["commandlog.prune"]["failures"], 0, "{health}");
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// The door tells the traffic it answers from the probes, on every route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_is_no_probe_says_that_traffic_comes_here() {
+    const DB: &str = "ordo_rt_sup_takes_traffic";
+    deployment_ready(DB).await;
+    let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let sup = watching(&rt, DB, every_list(), false, Default::default()).await;
+    let (addr, server) = door_over(&mut rt, sup.clone()).await;
+    for probe in ["/health/live", "/health/ready", "/metrics"] {
+        http(addr, "GET", probe, None, "").await;
+    }
+    assert!(!rt.node_status.takes_traffic(), "a probe is not traffic");
+    http(addr, "GET", "/op/noSuchOp", None, "").await;
+    assert!(rt.node_status.takes_traffic());
+    server.abort();
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// A job only the leader runs, which fails while `broken`.
+struct Leads {
+    broken: std::sync::atomic::AtomicBool,
+    worked: AtomicU64,
+}
+
+impl Leads {
+    fn new(broken: bool) -> Arc<Leads> {
+        Arc::new(Leads {
+            broken: broken.into(),
+            worked: AtomicU64::new(0),
+        })
+    }
+}
+
+impl Worker for Leads {
+    fn name(&self) -> &'static str {
+        "test.leads"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(20))
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if self.broken.load(Ordering::SeqCst) {
+                return Err("for the test".into());
+            }
+            self.worked.fetch_add(1, Ordering::SeqCst);
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// 2 supervisors on one database, each with its own `Leads`. The first leads.
+async fn two_that_lead(db: &str, jobs: [Arc<Leads>; 2], step_down: Duration) -> Vec<Supervisor> {
+    let (pool, _, keys, deployment) = bare(db).await;
+    let mut both: Vec<Supervisor> = Vec::new();
+    for job in jobs {
+        let sup = Supervisor::start(
+            pool.clone(),
+            keys.clone(),
+            deployment.clone(),
+            Arc::new(ordo_host::metrics::Metrics::new()),
+            ordo_crypto::SpaceId(SPACE.into()),
+            pg_cfg(db),
+            Plan {
+                workers: vec![job],
+                timing: ordo_host::supervisor::Timing {
+                    backoff_unit: Duration::from_millis(5),
+                    leader_tick: Duration::from_millis(100),
+                    step_down,
+                    ..Default::default()
+                },
+                ..Plan::default()
+            },
+        )
+        .await
+        .expect("starts");
+        if both.is_empty() {
+            let leads = wait_for(Duration::from_secs(15), || sup.is_leader()).await;
+            assert!(leads, "{}", sup.overview());
+        }
+        both.push(sup);
+    }
+    both
+}
+
+/// Owner, 2026-12-30: a leader whose job keeps failing gives leadership to
+/// another replica. It kept the lead, and the job ran nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_whose_job_keeps_failing_gives_the_lead_to_another() {
+    let jobs = [Leads::new(true), Leads::new(false)];
+    let long = Duration::from_secs(600);
+    let both = two_that_lead("ordo_rt_sup_steps_down", jobs.clone(), long).await;
+    let ran = || jobs[1].worked.load(Ordering::SeqCst) > 0;
+    assert!(
+        wait_for(Duration::from_secs(30), ran).await,
+        "the job runs nowhere: {} {}",
+        both[0].health(),
+        both[1].overview()
+    );
+    assert!(both[1].is_leader() && !both[0].is_leader());
+    // The one that failed says nothing of it now: it does not run the job.
+    let shown = || both[0].health()["test.leads"]["quarantined"] == false;
+    assert!(wait_for(Duration::from_secs(5), shown).await);
+    for s in &both {
+        s.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+/// "Once per replica per job": a cause both share moves the lead once from
+/// each, and then it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_fails_on_every_replica_moves_the_lead_once_from_each() {
+    let jobs = [Leads::new(true), Leads::new(true)];
+    let away = Duration::from_secs(8);
+    let both = two_that_lead("ordo_rt_sup_steps_once", jobs, away).await;
+    let changes = |s: &Supervisor| s.overview()["leadership"]["changes"].as_u64().unwrap();
+    let total = || changes(&both[0]) + changes(&both[1]);
+    // The first took it and left it, the second too, and one has it again.
+    let settled = wait_for(Duration::from_secs(60), || total() >= 5).await;
+    assert!(settled, "{} {}", both[0].overview(), both[1].overview());
+    tokio::time::sleep(away + Duration::from_secs(2)).await;
+    assert_eq!(total(), 5, "the lead goes round and round");
+    assert!(both[0].is_leader() || both[1].is_leader());
+    for s in &both {
+        s.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+/// Runs once a day, and fails its first `0` passes.
+struct FailsDaily(u64, AtomicU64);
+
+impl Worker for FailsDaily {
+    fn name(&self) -> &'static str {
+        "test.fails_daily"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Schedule {
+            name: "test.fails_daily",
+            period: Duration::from_secs(86_400),
+        }
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if self.1.fetch_add(1, Ordering::SeqCst) < self.0 {
+                return Err("for the test".into());
+            }
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// The schedule was claimed for a day before the pass failed, so the pass was
+/// lost until tomorrow. It is owed, and only once it works is it done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_scheduled_pass_is_tried_again_and_not_a_period_later() {
+    let pg = Pg::scoped("ordo_rt_sup_owed");
+    let job = Arc::new(FailsDaily(3, AtomicU64::new(0)));
+    let (_, _, sup) = on_one_connection(&pg.db, vec![job.clone()], Duration::from_secs(60)).await;
+    let shown = || sup.health()["test.fails_daily"].clone();
+    let ran = wait_for(Duration::from_secs(20), || shown()["units"] == 1).await;
+    assert!(ran, "the day's pass was lost: {}", shown());
+    assert_eq!(shown()["failures"], 3, "{}", shown());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(job.1.load(Ordering::SeqCst), 4, "it is done for the day");
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// A replica that stops, or gives the lead away, while a pass is owed leaves
+/// the schedule due for the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_still_owed_at_shutdown_is_due_for_another_replica() {
+    let pg = Pg::scoped("ordo_rt_sup_owed_stop");
+    let job = Arc::new(FailsDaily(u64::MAX, AtomicU64::new(0)));
+    let (pool, _, sup) =
+        on_one_connection(&pg.db, vec![job.clone()], Duration::from_secs(60)).await;
+    let tried = wait_for(Duration::from_secs(20), || job.1.load(Ordering::SeqCst) > 1).await;
+    assert!(tried, "{}", sup.health());
+    let due = || async {
+        let sql = "SELECT 1 FROM \"$schedules\" WHERE \"name\" = 'test.fails_daily' \
+                   AND \"next_due\" <= extract(epoch from now())";
+        !pool.rows(sql).await.expect("reads").is_empty()
+    };
+    assert!(!due().await, "claimed while it is tried here");
+    sup.shutdown(Duration::from_secs(5)).await;
+    assert!(due().await, "the pass is lost until tomorrow");
+}
+
+/// One of 2 replicas has a job that keeps failing. Both stay in traffic, and
+/// asking either tells: a load balancer picked which one answered, so "1 of 3
+/// fails" showed by chance.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_job_on_one_replica_shows_on_every_other_and_takes_none_out() {
+    const DB: &str = "ordo_rt_sup_replicas";
+    deployment_ready(DB).await;
+    let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    with_identity(&rt).await;
+    ordo_exec::nodes::ensure_table(&rt.pool)
+        .await
+        .expect("$nodes");
+    rt.pool.rows("TRUNCATE \"$nodes\"").await.unwrap();
+    let sup = watching(&rt, DB, every_list(), false, Default::default()).await;
+    let (addr, server) = door_over(&mut rt, sup.clone()).await;
+    let owner = ISSUER.person_fresh();
+    let deep = || async {
+        let (_, body) = http(addr, "GET", "/health/deep", Some(&owner), "").await;
+        json_of(&body)
+    };
+    assert_eq!(deep().await["status"], "ok", "{}", deep().await);
+
+    let beat = Duration::from_secs(1);
+    let node = ordo_host::node_status::NodeStatus::new(rt.pool.clone(), "other".into(), beat);
+    let sweep = Named::new("auth.ceremony.sweep", true);
+    let jobs: Vec<Arc<dyn Worker>> = vec![sweep.clone()];
+    let look = Duration::from_millis(100);
+    let quiet = Default::default();
+    let other = watching_as(&rt, DB, (jobs, None), node.clone(), false, quiet, look).await;
+    let beats = node.spawn_heartbeat();
+    let mut shown = serde_json::Value::Null;
+    for _ in 0..200 {
+        shown = deep().await;
+        if shown["status"] == "degraded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(shown["status"], "degraded", "{shown}");
+    let rows = shown["replicas"].as_array().expect("replicas");
+    let named = |r: &&serde_json::Value| r["node"] == "other";
+    let row = rows.iter().find(named).expect("its row");
+    let failing = &row["jobs"]["failing"][0];
+    assert_eq!(failing["job"], "auth.ceremony.sweep", "{shown}");
+    assert!(failing["failing_since_secs"].as_u64() > Some(0), "{shown}");
+    let why = failing["reason"].as_str().unwrap();
+    assert!(why.contains("no_such_table"), "{shown}");
+    assert!(sup.failing().is_empty(), "nothing fails on this one");
+
+    // Neither leaves traffic for it.
+    let (status, body) = http(addr, "GET", "/health/ready", Some(&owner), "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(other.traffic().await, ordo_host::door_lists::Traffic::Fresh);
+    let gauge = r#"ordo_worker_failing{worker="auth.ceremony.sweep"} 1"#;
+    let metrics = rt.metrics.render_prometheus();
+    assert!(metrics.contains(gauge), "{metrics}");
+    beats.abort();
+    server.abort();
+    for s in [sup, other] {
+        s.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+/// Review of PR 302. A job that works and fails by turns made health go
+/// `degraded`, `ok`, `degraded`. It counts as failing until it has settled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_was_quarantined_counts_as_failing_until_it_has_settled() {
+    let past = ordo_host::supervisor::QUARANTINE_AFTER + 1;
+    let (pool, metrics, keys, deployment) = bare("ordo_rt_sup_settles").await;
+    let plan = Plan {
+        workers: vec![Arc::new(Heals(past, AtomicU64::new(0)))],
+        timing: ordo_host::supervisor::Timing {
+            backoff_unit: Duration::from_millis(5),
+            settle: Duration::from_secs(3),
+            ..Default::default()
+        },
+        ..Plan::default()
+    };
+    let space = ordo_crypto::SpaceId(SPACE.into());
+    let cfg = pg_cfg("ordo_rt_sup_settles");
+    let sup = Supervisor::start(pool, keys, deployment, metrics, space, cfg, plan)
+        .await
+        .expect("starts");
+    let shown = || sup.health()["test.heals"].clone();
+    let works = || shown()["units"].as_u64() > Some(0);
+    assert!(
+        wait_for(Duration::from_secs(20), works).await,
+        "{}",
+        shown()
+    );
+    assert_eq!(shown()["quarantined"], false, "{}", shown());
+    assert_eq!(sup.failing(), ["test.heals"], "{}", shown());
+    let settled = wait_for(Duration::from_secs(20), || sup.failing().is_empty()).await;
+    assert!(settled, "{}", shown());
     sup.shutdown(Duration::from_secs(5)).await;
 }

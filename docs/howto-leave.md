@@ -209,6 +209,7 @@ The answer is a receipt:
 - `setting` is `never`, `now` or `after`.
 - `removeAt` is the due time in seconds. For `now` it is the request time.
 - `seats.unreached` lists each tenant that could not be reached.
+- The server tries those again every 60 s until each is marked. You have nothing to do. The worker is `accounts.seats`, and `/health/deep` names the tenants it still owes under `not_done`.
 
 ### When the account is removed
 

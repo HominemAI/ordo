@@ -1346,6 +1346,16 @@ whose work fails, tries it again more and more slowly up to
 for a fault of the deployment's database, or when every tenant is set
 aside for a fault other than its own database being away.
 
+When 2 tenants are refused in the same way and no tenant's work was done
+since, the fault is the worker's (`SetAside::shares_a_fault`).
+
+**A scheduled pass that fails is owed.** It is tried again after the worker's
+backoff, not a period later. A replica that stops or loses the lead gives the
+claim back (`Pool::give_back_schedule`).
+
+**Every replica shows every replica.** Each writes its failing workers to
+`$nodes.jobs` with its heartbeat, and `/health/deep` lists the live rows.
+
 The design is `docs/plan-host-jobs.md`.
 
 **The metrics**, on the existing registry. The first four are the counters the
@@ -1358,6 +1368,7 @@ was written:
 | `ordo_worker_runs_total` | `worker`, `outcome` = `ok`/`error`/`panic` | is it running, and is it working |
 | `ordo_worker_restarts_total` | `worker`, `reason` = `error`/`panic` | obligation 7 |
 | `ordo_worker_tenants_set_aside` | `worker` | how many tenants it left aside because their own work fails |
+| `ordo_worker_failing` (gauge) | `worker` | is it past the failure limit, or not yet settled after it |
 | `ordo_worker_units_total` | `worker` | is it making progress, as distinct from merely running |
 | `ordo_trigger_deadletters_total` | `listener` | §3.6 |
 | `ordo_supervisor_leadership_changes_total` | `to` = `leader`/`follower` | a flapping leader, which a scrape interval can miss on the gauge alone |
@@ -1595,6 +1606,11 @@ still there", both bounded by the tick, and both answers write the per-worker
 `leader` flag that the loops read between units. That is what makes a follower
 which wins start its leader-only workers on their next pass, and a leader
 whose connection died stop them before their next unit.
+
+**A leader whose leader-only worker is quarantined steps down** (owner,
+2026-12-30), when another replica is live. It stays out for
+`ORDO_LEADER_STEP_DOWN_SECS` (60), once for each worker until that worker has
+worked on it (`Overseer::steps_down`).
 
 Two things the build added around it. `Supervisor::shutdown` releases
 leadership by taking the connection out of its mutex rather than by being

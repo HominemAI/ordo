@@ -264,6 +264,11 @@ impl SetAside {
         a.reason = reason;
     }
 
+    /// Is `space` set aside?
+    pub fn holds(&self, space: &str) -> bool {
+        self.all().contains_key(space)
+    }
+
     /// `space`'s work was done.
     pub fn works(&self, space: &str) {
         if self.all().remove(space).is_some_and(|a| a.said) {

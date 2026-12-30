@@ -518,6 +518,17 @@ async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
     .await;
     assert!(closed.is_some(), "no period closes");
     assert_eq!(shown()["failures"], 0, "{}", shown());
+    // It is on record while the server still runs: one that is killed now
+    // loses the counts, and said nothing of it.
+    let gaps = || async {
+        usage::gaps_between(&pool, "spc_b", 0, u64::MAX)
+            .await
+            .unwrap()
+    };
+    let open = gaps().await;
+    assert_eq!(open.len(), 1, "one, however many passes: {open:?}");
+    assert_eq!(open[0].target, "replica r-one");
+    assert!(open[0].reason.contains("1 requests"), "{open:?}");
 
     pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
         .await
@@ -528,7 +539,67 @@ async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
     })
     .await;
     assert!(done.is_some(), "{}", shown());
+    let closed = poll(WAIT, || async { gaps().await.is_empty().then_some(()) }).await;
+    assert!(closed.is_some(), "a gap for counts that were written");
     sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// 2 replicas are refused the same space in the same period. The table has
+/// room for one gap at each start, and the second overwrote the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_gaps_for_one_space_and_period_are_both_kept() {
+    let pool = refusing_usage("ordo_usage_two_gaps", "nobody", false).await;
+    let kept = |replica: &'static str, why: &'static str| {
+        usage::record_replica_gap(&pool, "spc", (60, 120), replica, why, 61)
+    };
+    assert_eq!(kept("r1", "a").await.unwrap(), Some(60));
+    assert_eq!(kept("r2", "b").await.unwrap(), Some(61));
+    assert_eq!(kept("r1", "again").await.unwrap(), Some(60));
+    let all = || async {
+        let all = usage::gaps_between(&pool, "spc", 0, u64::MAX)
+            .await
+            .unwrap();
+        all.into_iter().map(|g| g.reason).collect::<Vec<_>>()
+    };
+    assert_eq!(all().await, ["again", "b"]);
+    usage::close_replica_gap(&pool, "spc", 60, "r1")
+        .await
+        .unwrap();
+    assert_eq!(all().await, ["b"]);
+}
+
+/// Review of PR 302, finding 10. After a failover the id of a transaction the
+/// new server never got can be another's, so asking about the id is not enough.
+/// The row says which flush wrote it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_usage_row_says_which_flush_wrote_it() {
+    let pool = refusing_usage("ordo_usage_flush_mark", "nobody", false).await;
+    let row = |space: &str| ReplicaRow {
+        space: ChainSpace(space.into()),
+        period_start: 60,
+        period_end: 120,
+        replica: "r1".into(),
+        requests: [("sql".to_string(), 1)].into_iter().collect(),
+        rows_returned: 1,
+        worker_runs: 0,
+        state: ReplicaState::Open,
+        method_version: usage::METHOD_VERSION.to_string(),
+    };
+    for (space, flush, commits) in [("a", "f1", true), ("b", "f1", true), ("a", "f2", false)] {
+        let tx = pool.begin().await.unwrap();
+        usage::add_replica_in(&tx, &row(space), flush)
+            .await
+            .unwrap();
+        match commits {
+            true => tx.commit().await.unwrap(),
+            false => tx.rollback().await.unwrap(),
+        }
+    }
+    let there = |flush: &'static str| usage::flushed(&pool, "r1", 60, flush);
+    let mut first = there("f1").await.unwrap();
+    first.sort();
+    assert_eq!(first, ["a", "b"]);
+    assert!(there("f2").await.unwrap().is_empty(), "its commit is lost");
 }
 
 /// A replica that stops with counts it cannot write says which spaces they

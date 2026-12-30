@@ -179,15 +179,16 @@ fn tenant_workers(rt: &Runtime, census: &mut Census) {
     // Owner, 2026-11-30: a deleted tenant's own database is dropped once
     // its erasure is done. `std.space.delete` tries at once; this finds
     // the ones whose drop failed and tries again, by name in the log.
-    workers.push(Arc::new(crate::tenant_erased::DeletedFinisher {
-        finisher: Arc::new(crate::tenant_erased::Finisher::new(
+    workers.push(Arc::new(crate::tenant_erased::DeletedFinisher::new(
+        Arc::new(crate::tenant_erased::Finisher::new(
             rt.pool.clone(),
             rt.credentials.clone(),
             ordo_exec::PoolConfig::from_env(),
             crate::tenant_erased::Finisher::grace_from_env(),
         )),
-        every: crate::tenant_erased::DeletedFinisher::period_from_env(),
-    }));
+        crate::tenant_erased::DeletedFinisher::period_from_env(),
+        rt.access.recorder.clone(),
+    )));
 
     // Owner, 2026-10-21: every running server sweeps for stalled setups of
     // a person's own tenant and keeps trying them, under a lease so two

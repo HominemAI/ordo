@@ -2232,6 +2232,24 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 86400"#,
     ),
     s(
+        "ORDO_WORKER_SETTLE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"0 to 86400"#,
+    ),
+    s(
+        "ORDO_LEADER_STEP_DOWN_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"0 or 10 to 3600"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_CLOCK_LATE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"10 to 86400"#,
+    ),
+    s(
         "ORDO_WORKER_BUSY_RAISE_SECS",
         "Workers and periods",
         r#"60 s"#,

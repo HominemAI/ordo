@@ -2794,6 +2794,8 @@ async fn a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process(
     let (_, mut jobs_child) = start("jobs", "20", "30000", Some("usage.rollup"));
     let ready = |port| request(port, "GET", "/health/ready", &[], "").0;
     assert_eq!((ready(stale), ready(good)), (200, 200));
+    // Traffic is routed to it, which nothing but a request can tell it.
+    request(good, "GET", "/op/noSuchOp", &[], "");
 
     // The deny list takes 1.5 s to read, longer than 1 replica waits.
     let pool = Pool::connect(cfg(DB)).await.expect("pool");

@@ -21,10 +21,12 @@ Owner, 2026-12-30:
 | C3 one tenant fails alone | built, 2026-12-30 |
 | C4 what protects is split from what tidies | built, 2026-12-30 |
 | C5 `usage.flush` puts back what it did not write | built, 2026-12-30 |
-| C6 a failing leader steps down | not built |
-| C7 a failed scheduled pass is owed | not built |
-| C8 records of what was missed | not built, except the 2 security events of a stale list |
-| C9 any replica shows every replica | not built |
+| C6 a failing leader steps down | built, 2026-12-30 |
+| C7 a failed scheduled pass is owed | built, 2026-12-30 |
+| C8 records of what was missed | built, 2026-12-30. A command that replays a dead letter is its own task |
+| C9 any replica shows every replica | health and metric built, 2026-12-30. The console page is not |
+| The 6 items the reviews of PR 302 left | built, 2026-12-30 |
+| Marking seats after an account is deleted | built, 2026-12-30 |
 
 ## 1. How a job was run before this
 
@@ -193,25 +195,31 @@ As built.
 - A commit that fails can have been made. The transaction's id is kept and the database is asked how it ended (`Pool::outcome`, `pg_xact_status`) before anything is put back.
 - On shutdown, counts still unwritten become a `$usage_gaps` row for each tenant, with the numbers in its reason, or a log line if that cannot be written.
 - A server that is killed still loses what it counted since its last pass.
-- Known limit: after a failover to a standby that had not received the commit, the new primary can give the same transaction id to another transaction. If that one committed, 1 flush is taken as written and is lost.
+- Known limit, closed in session 2: after a failover to a standby that had not received the commit, the new primary can give the same transaction id to another transaction. If that one committed, 1 flush is taken as written and is lost.
 - Files: `ordo-metrics/src/metrics.rs`, `ordo-host/src/workers.rs`, `ordo-pool/src/usage.rs`, `ordo-pool/src/lib.rs`.
 - Tests: `counts_that_could_not_be_written_are_written_later_and_once`, `counts_still_unwritten_at_shutdown_are_a_gap`, `one_refused_usage_row_keeps_nothing_from_the_other_tenants` (`tests/usage.rs`), `how_a_transaction_ended_can_be_asked_afterwards` (`ordo-exec/tests/pool.rs`).
 - Removes F6.
 
 ### C6. A leader whose leader-only job keeps failing gives leadership away. Size M.
+As built.
+
+- With no other live row in `$nodes` the leader keeps the lead, and the once is not used up.
 - When a leader-only job passes the limit on the leader, the leader releases the lock and does not contend for a hold-off.
-- Setting: `ORDO_LEADER_STEP_DOWN_SECS`, default 60, floor 2 times the leadership tick, cap 3600. 0 turns it off.
+- Setting: `ORDO_LEADER_STEP_DOWN_SECS`, default 60, floor 10, cap 3600. 0 turns it off.
 - A replica steps down at most once for a given job until that job has succeeded on it. So a shared cause moves leadership once per replica and then stops.
 - A deployment with 1 replica takes the lock back after the hold-off.
 - Files: `ordo-host/src/supervisor.rs` (`Overseer::contend`, `fail`), `settings_declared.rs`, `docs/plan-runtime.md` §3.5.
-- Tests (`ordo-host/tests/run_claims.rs` has two-supervisor cases): 2 supervisors, the job fails on the leader only; the follower leads and the job runs. The job fails on both; leadership changes twice and no more.
+- Tests (`tests/supervisor.rs`): `a_leader_whose_job_keeps_failing_gives_the_lead_to_another`, `a_job_that_fails_on_every_replica_moves_the_lead_once_from_each`.
 - Removes F2.
 
 ### C7. A failed scheduled pass is owed. Size S, or M with the four self-claiming jobs.
-- `owed` covers any failed pass of a scheduled job, not only a busy one (`supervisor.rs:1020`). The retry follows C2's wait.
-- The 4 jobs that claim their own tick put the claim back when the work fails. Unverified how much of each pass is safe to repeat; `secevent.*` passes report per-stream notes and do not fail, so they may need nothing.
+As built.
+
+- `owed` covers any failed pass of a scheduled job, not only a busy one. The retry follows C2's wait.
+- A replica that stops, or loses the lead, gives an owed claim back: the schedule is due again for the next one.
+- `commandlog.checkpoint` and `commandlog.attest` claim their own tick. They put it back when the work fails. `secevent.*` passes report per-stream notes and do not fail.
 - Fold in the first bullet of `workers-4-gaps-found-2026-12-27`.
-- Tests: a scheduled job fails once, then runs again within the backoff and not a period later.
+- Tests (`tests/supervisor.rs`): `a_failed_scheduled_pass_is_tried_again_and_not_a_period_later`, `a_pass_still_owed_at_shutdown_is_due_for_another_replica`.
 - Removes F7.
 
 ### C8. A record of what was missed, in what exists. Size M.
@@ -229,29 +237,52 @@ No new table. Each kind of work already has a home.
 | **a refresh list that went stale on a replica, from when to when** | the deployment's security stream, 2 entries per episode | stream yes, entry new |
 | **each replica's failing jobs** | a `workers` column on the replica's `$nodes` row (`ordo-pool/src/nodes.rs:51`) | table yes, column new |
 
-- The clock count is computed when the clock next claims: `(now - next_due) / period`. No history is kept while it is down.
+As built.
+
+- Owner: a missed scheduled run is recorded as skipped and not run late.
+- The clock counts the times that passed when it next claims. The last one still runs if it is at most `ORDO_TRIGGERS_CLOCK_LATE_SECS` old (300, floor 10, cap 86400). The others are 1 `$routineskips` row for each tenant and routine, reason `missed`, with the count.
+- A tenant whose run could not be queued while others' were gets such a row, count 1.
+- `$nodes` has a `jobs` column: who leads, and what fails.
+- `tenant.erased` writes `deleted-tenant-database-not-dropped` and `deleted-tenant-database-dropped`, once each for an episode.
 - Replay: trigger dead letters are read-only today ("there is no retry yet", `supervisor.rs:611`). A replay command for them is its own task. Drain work needs none: the cursor did not move, so C2 and C3 resume it.
 - Files: `ordo-exec/src/triggers.rs`, `ordo-host/src/routines.rs`, `ordo-pool/src/nodes.rs`, `ordo-metrics/src/node_status.rs`, `ordo-evolution/src/tenant_erased.rs`, `ordo-host/src/workers.rs`.
-- Tests: the clock is held for 3 periods; on return 1 run is enqueued and each tenant has a skip row with count 2. A deny list stale for 2 limits leaves exactly 2 security entries.
+- Tests: `a_scheduled_run_that_was_missed_is_recorded_and_never_run_late` (`tests/routines.rs`), `a_schedule_runs_for_the_last_time_it_was_due_and_never_late` (`ordo-exec/src/triggers.rs`), `a_deleted_tenants_database_that_stays_is_2_security_events` (`tests/tenant_create.rs`).
 - Removes the rest of F3.
 
 ### C9. Any replica shows every replica. Size S for health, M with the console.
-- `/health/deep` gains `replicas`: each live `$nodes` row with its failing jobs, their `failing_since` and reason. A row past its heartbeat is named as not heard from.
-- The leader's name is in the same section.
-- The console shows it on its health page. That part is page work: the builder invokes `modern-web-guidance:modern-web-guidance` first.
+As built, but for the console.
+
+- `/health/deep` has `replicas`: each live `$nodes` row with its failing jobs, their `failing_since_secs` and reason. A row past its heartbeat is left out: a replica that was replaced leaves one behind, and it would read as trouble.
+- `jobs.leader` in each says which one leads.
+- A failing job on another live replica makes the answer `degraded`. It takes no replica out of traffic.
+- Not built: the console shows it on its health page. That part is page work: the builder invokes `modern-web-guidance:modern-web-guidance` first.
 - Metric: `ordo_worker_failing{worker}` as a gauge, 1 while past the limit.
-- Tests: 2 supervisors on one database, a job failing on one; the other's `/health/deep` names it.
+- Test (`tests/supervisor.rs`): `a_failing_job_on_one_replica_shows_on_every_other_and_takes_none_out`.
 - Removes "1 of 3 and nobody notices".
 
 ### Session 2: left by the reviews of PR 302
-Found on 306f4f8c. None is built.
+Found on 306f4f8c. All are built. Each bullet says what was found, then what was done.
 
 - **A fault of every write that reads as each tenant's.** A constraint, bad-type or trigger error that hits every write of a deployment table sets each active tenant aside, and health says `ok` (`ordo-host/src/set_aside.rs:37`, `ordo-host/src/serve.rs:982`: `not_done` does not affect the status). When most or all active tenants are set aside for the same error class in 1 pass, it is the job's fault. `not_done` shows as `degraded`.
+  - Built: 2 tenants refused in the same way, with no tenant's work done since, are the job's fault. A tenant refused more than once makes health `degraded`. Tests: `a_refusal_every_tenant_with_work_meets_is_the_jobs_fault`, `a_refusal_2_tenants_share_is_the_workers_until_somebodys_work_is_done`.
 - **The reverse.** 1 tenant's statement timeout or oversized batch counts as the job's fault (`ordo-host/src/set_aside.rs:37`). Repeated, it slows the drain for every tenant.
+  - Built: a statement timeout and SQLSTATE class 54 are the tenant's own, unless a second tenant meets them too.
 - **A refused usage row is recorded only at a clean shutdown.** `$usage_gaps` is written then and not before (`ordo-host/src/workers.rs`, `UsageFlush::give_up`). A server that is killed loses the counts with no record.
+  - Built: the gap is written at the first refusal, and removed once the counts are written. Tests: `one_refused_usage_row_keeps_nothing_from_the_other_tenants`, `two_replicas_gaps_for_one_space_and_period_are_both_kept`. A server that is killed still loses what it counted since its last pass.
 - **A failover that lost the commit** loses 1 replica's usage flush, silently (`ordo-pool/src/lib.rs:2138`, review finding 10). A sure answer needs a marker row for each flush.
+  - Built: `$usage_replica` has a `flush` column, and the row says which flush wrote it. Test: `a_usage_row_says_which_flush_wrote_it`.
 - **A process with all 4 list jobs and no traffic counts as fresh** (`ordo-host/src/door_lists.rs`, `DoorLists::row`). Nothing in the process says that no traffic is routed to it.
+  - Built: a process counts as fresh only after a request that is not a probe. Tests: `a_request_that_is_no_probe_says_that_traffic_comes_here`, `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`.
 - **`degraded` flickers** when a job alternates success and failure (`ordo-host/src/supervisor.rs`, `leave_quarantine`; `ordo-host/src/serve.rs:982`).
+  - Built: a job counts as failing for `ORDO_WORKER_SETTLE_SECS` (300, 0 to 86400) after it works again. Test: `a_job_that_was_quarantined_counts_as_failing_until_it_has_settled`.
+
+### Seats of a deleted account
+Board task `seat-marking-is-tried-once`.
+
+- A seat that could not be marked when the account was deleted is written down as a row in `$schedules` (`account.seats:...`).
+- `accounts.seats` tries each every 60 s, on the leader, and removes the row once the seat is marked. It needs no account row, so it also works when the account was removed at once.
+- `$jobs` was not used: nothing consumes or removes the `invalidate` rows it already holds.
+- Test: `a_seat_the_delete_could_not_mark_is_marked_by_the_job` (`tests/member_release.rs`).
 
 ### Order
 C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. C1 and C2 touch the same loop and are best built in one session by one builder.
@@ -280,7 +311,7 @@ C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. 
 
 ## 6. What is still asked
 
-- Clock runs missed while the clock job was down (board ask 4): recorded as skipped and not run late. The owner's confirmation is awaited, and C8 waits for it.
+Nothing. Board ask 4 (missed scheduled runs) is answered: "yes - just document it".
 
 ## 7. Not verified
 

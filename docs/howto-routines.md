@@ -231,6 +231,32 @@ routine heartbeat {
 
 See `howto-pause.md` for what a pause is.
 
+## Missed runs
+
+A scheduled run is missed when no server was up to start it, or when it could not be queued for a tenant.
+
+- **A missed run is recorded as skipped. It is not run late.**
+- The record is a row in the control database's `$routineskips`, with the reason `missed`.
+- One outage makes one row for each tenant and routine. `count` is how many runs were missed. The key, `missed-<first>-<last>:<routine>@<version>`, holds the first and last time missed, in Unix seconds.
+- The log has a line for it too.
+- A run that is up to `ORDO_TRIGGERS_CLOCK_LATE_SECS` late still begins (300 s by default). So a restart loses nothing.
+- After a longer outage only the last time can still run, and only within that limit. The next run is at the next time on the schedule.
+- A change trigger misses nothing. The server reads the log from where it stopped.
+
+To see them, in the control database:
+
+```sql
+SELECT "space", "run_key", "count", "at" FROM "$routineskips" WHERE "reason" = 'missed';
+```
+
+**To replay one:**
+
+1. Decide whether you need to. A body that selects by state (`set lines(stale == true)`) does all the outstanding work at its next run.
+2. If the work cannot wait, or the body depends on `$now` or `$today`, run the same writes yourself. Call an op that does what the body does. For a triggered function, call the ops it calls.
+3. Replay once for each time you need. A later run of the routine does not know about it, so write an op that is safe to repeat.
+
+There is no command that runs a routine now.
+
 ## Failures and retries
 
 **What happens once:**
@@ -333,7 +359,7 @@ See `howto-pause.md` for what a pause is.
 
 - `ordo check` prints a ROUTINES section.
 - The startup log prints a `routines` line.
-- A skipped run is a row in `$routineskips`.
+- A skipped run is a row in `$routineskips`. Its reason is `paused`, `undeclared`, `deleted` or `missed`.
 - A row skipped because the peer's tenant refused the call (`peer <name> at <field>`) is recorded in `$routineskips` too. There is one entry for each routine and peer, with the `peer`, a `count` of rows skipped so far, the latest reason and time. A refusal that repeats every run raises the count and adds no row. The table holds at most one such entry for each routine and peer in a tenant, so it needs no cap.
 - A program with no routines runs the `triggers.*` workers idle, so a later version that adds one starts it with no restart. Idle costs no query.
 - A Rust embedding that sets its own wiring (`Runtime::with_triggers`) keeps it across switches. With none, the workers are disabled and the log says "the program declares no routine".

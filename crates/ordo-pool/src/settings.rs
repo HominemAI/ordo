@@ -58,6 +58,12 @@ pub const WRITE_ALONE_WAIT: Number = Number::new(
 )
 .at_least(*PoolLimits::WRITE_ALONE_WAIT_MS.start())
 .at_most(*PoolLimits::WRITE_ALONE_WAIT_MS.end());
+pub const WRITE_LOOK_AGAIN: Number = Number::new(
+    crate::WRITE_LOOK_AGAIN_ENV,
+    Unit::Millis,
+    PoolLimits::DEFAULT_WRITE_LOOK_AGAIN.as_millis() as u64,
+)
+.at_most(PoolLimits::MAX_WRITE_LOOK_AGAIN_MS);
 pub const WRITE_ALONE_MAX: Number = Number::new(
     crate::WRITE_ALONE_MAX_ENV,
     Unit::Secs,

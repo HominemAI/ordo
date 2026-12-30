@@ -151,9 +151,8 @@ impl Alone {
 const STAND: Duration = Duration::from_millis(250);
 
 /// The longest pause before a write looks at a taken gate again: the first,
-/// and what it doubles up to. The first is also how long a look asks again
-/// for a snapshot that lacks no commit. Not settings: about 1 short write, and
-/// then a delay nobody notices beside the slow write that is in the way.
+/// and what it doubles up to. Not settings: about 1 short write, and then a
+/// delay nobody notices beside the slow write that is in the way.
 const LOOK_AGAIN_MS: u64 = 8;
 const LOOK_AGAIN_MAX_MS: u64 = 64;
 
@@ -190,8 +189,8 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 /// whether that happened ([`ENDED_SINCE`]), and if so it takes a new snapshot
 /// and asks again. One that is through is concurrent with no one who had the
 /// gate for itself before. On a server that commits so much that the answer
-/// is yes for [`LOOK_AGAIN_MS`] on end, it goes in as it is: it can then lose,
-/// and is made again as any write that lost.
+/// is yes for all of `ORDO_WRITE_LOOK_AGAIN_MS`, it goes in as it is: it can
+/// then lose, and is made again as any write that lost. At 0 it never asks.
 ///
 /// A session lock taken before the transaction would need no such question.
 /// It is ruled out on a connection of the pool (2026-09-08,
@@ -543,7 +542,8 @@ enum Look {
 /// a look for nothing, for 1 round trip. How often, measured with the commits
 /// in another database (2026-12-30, Postgres 17 on a laptop): 2% of looks at
 /// 500 commits a second, 6% at 2,000, half at 20,000, nearly all at 127,000.
-/// The question itself adds 0.05 ms to every look.
+/// The question itself adds 0.05 ms to every look, and each repeat uses up a
+/// transaction id.
 ///
 /// `OFFSET 0` keeps the ids out of the planner's reach: to guess how many rows
 /// come it would take this transaction's id before the lock.
@@ -567,10 +567,16 @@ async fn look(
 ) -> Result<Look, PoolError> {
     let tx = begin(pool).await?;
     let bound = rows.map_or_else(String::new, |r| format!("{}; ", lock_timeout(r)));
+    let ask_for = pool.limits().write_look_again;
+    let ended_since = if ask_for.is_zero() {
+        "false"
+    } else {
+        ENDED_SINCE
+    };
     // 1 statement and in this order: `CASE` asks the next only when it must.
     let look = format!(
         "LOCK TABLE \"$renames\" IN ROW SHARE MODE; {bound}SELECT CASE \
-         WHEN {take} THEN CASE WHEN {ENDED_SINCE} THEN 'late' ELSE 'through' END \
+         WHEN {take} THEN CASE WHEN {ended_since} THEN 'late' ELSE 'through' END \
          WHEN {open} THEN 'open' ELSE 'shut' END"
     );
     let mut took = tx.rows(&look).await;
@@ -582,7 +588,7 @@ async fn look(
         // A new transaction like this one, on the connection it has. The time
         // counts from here, so there is always 1 more look.
         let again = format!("ROLLBACK AND CHAIN; {look}");
-        let enough = Instant::now() + Duration::from_millis(LOOK_AGAIN_MS);
+        let enough = Instant::now() + ask_for;
         loop {
             took = tx.rows(&again).await;
             if found(&took).as_deref() != Some("late") || Instant::now() >= enough {

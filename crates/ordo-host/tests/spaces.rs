@@ -2323,23 +2323,41 @@ async fn a_page_that_waited_for_a_run_does_not_lose_to_it() {
 }
 
 /// A server where something has always committed inside a look: every id the
-/// look asks about reads as committed. A page's only try is not kept out, and
-/// is written.
+/// look asks about reads as committed. A page's only try asks again and is
+/// then written, not kept out. With `ORDO_WRITE_LOOK_AGAIN_MS` at 0 it never
+/// asks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_is_written_on_a_server_that_never_stops_committing() {
     let h = one_doc("ordo_host_spaces_look_busy", only_try()).await;
-    let ended = "CREATE FUNCTION \"pg_xact_status\"(xid8) RETURNS text LANGUAGE sql VOLATILE \
-                 AS $$ SELECT 'committed' $$";
+    // Counts the answers. A look stops at its first yes, so 1 is 1 late look.
+    h.pool.rows("CREATE SEQUENCE \"late\"").await.unwrap();
+    let ended = "CREATE FUNCTION \"pg_xact_status\"(xid8) RETURNS text LANGUAGE plpgsql \
+                 VOLATILE AS $$ BEGIN PERFORM nextval('late'); RETURN 'committed'; END $$";
     let pool = a_pool_that_finds_first(&h, ended, only_try()).await;
+    let never = ordo_exec::PoolLimits {
+        write_look_again: std::time::Duration::ZERO,
+        ..only_try()
+    };
+    let never = Pool::connect_with(h.pool.config(), never).await.unwrap();
     // It is in progress for all of every look.
     let other = h.pool.begin().await.unwrap();
     other.rows("SELECT pg_current_xact_id()").await.unwrap();
-    let (exec, fixture) = through(&h, &pool).await;
-    let wrote = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        a_page_writes(exec, fixture, 1),
-    );
-    wrote.await.expect("kept out").expect("written");
+    let late = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM \"late\"";
+    let late = || async {
+        let rows = h.pool.rows(late).await.unwrap();
+        rows[0][0].as_deref().unwrap().parse::<u64>().unwrap()
+    };
+    for (n, pool, asks) in [(1, &never, false), (2, &pool, true)] {
+        let (exec, fixture) = through(&h, pool).await;
+        let wrote = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            a_page_writes(exec, fixture, n),
+        );
+        wrote.await.expect("kept out").expect("written");
+        let late = late().await;
+        // The first late look, and the 1 more there always is.
+        assert!(if asks { late >= 2 } else { late == 0 }, "{n}: {late} late");
+    }
     other.rollback().await.unwrap();
 }
 

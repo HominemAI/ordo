@@ -423,6 +423,10 @@ pub struct PoolLimits {
     /// [`WRITE_ALONE_WAIT_ENV`]: how long a request's write that lost to
     /// others waits to hold them up, before it goes on beside them.
     pub write_alone_wait: Duration,
+    /// [`WRITE_LOOK_AGAIN_ENV`]: how long a write that found its tenant's
+    /// gate free asks again for a snapshot that lacks no commit. Zero never
+    /// asks.
+    pub write_look_again: Duration,
     /// [`WRITE_ALONE_MAX_ENV`]: how long the body of a run's write may hold
     /// up its tenant's other writes.
     pub write_alone_max: Duration,
@@ -505,6 +509,9 @@ pub const WRITE_RETRY_MAX_ENV: &str = "ORDO_WRITE_RETRY_MAX_MS";
 /// How long a request's write that lost to others waits to be alone, in
 /// milliseconds.
 pub const WRITE_ALONE_WAIT_ENV: &str = "ORDO_WRITE_ALONE_WAIT_MS";
+/// How long a write asks again for a snapshot that lacks no commit, in
+/// milliseconds.
+pub const WRITE_LOOK_AGAIN_ENV: &str = "ORDO_WRITE_LOOK_AGAIN_MS";
 /// How long a run's write may hold up its tenant's others, in seconds.
 pub const WRITE_ALONE_MAX_ENV: &str = "ORDO_WRITE_ALONE_MAX_SECS";
 /// How long an erasure waits for the tenant's other writes, in seconds.
@@ -536,6 +543,7 @@ impl Default for PoolLimits {
             write_retries: PoolLimits::DEFAULT_WRITE_RETRIES,
             write_retry_max: PoolLimits::DEFAULT_WRITE_RETRY_MAX,
             write_alone_wait: PoolLimits::DEFAULT_WRITE_ALONE_WAIT,
+            write_look_again: PoolLimits::DEFAULT_WRITE_LOOK_AGAIN,
             write_alone_max: PoolLimits::DEFAULT_WRITE_ALONE_MAX,
             erase_wait: PoolLimits::DEFAULT_ERASE_WAIT,
             clock: PoolClock::SYSTEM,
@@ -568,6 +576,11 @@ impl PoolLimits {
     /// The range of [`WRITE_ALONE_WAIT_ENV`]. Below 10 ms not even 1 short
     /// write ends in time.
     pub const WRITE_ALONE_WAIT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+    /// Many round trips on a near database, and a delay nobody notices.
+    pub const DEFAULT_WRITE_LOOK_AGAIN: Duration = Duration::from_millis(8);
+    /// The most [`WRITE_LOOK_AGAIN_ENV`] may be: the write has a connection
+    /// all that time.
+    pub const MAX_WRITE_LOOK_AGAIN_MS: u64 = 1_000;
     /// Under the 30 s a page waits by default, so the page outlasts it.
     pub const DEFAULT_WRITE_ALONE_MAX: Duration = Duration::from_secs(20);
     /// The range of [`WRITE_ALONE_MAX_ENV`].
@@ -600,6 +613,7 @@ impl PoolLimits {
             write_retries: settings::WRITE_RETRIES.checked() as u32,
             write_retry_max: settings::WRITE_RETRY_MAX.checked_duration(),
             write_alone_wait: settings::WRITE_ALONE_WAIT.checked_duration(),
+            write_look_again: settings::WRITE_LOOK_AGAIN.checked_duration(),
             write_alone_max: settings::WRITE_ALONE_MAX.checked_duration(),
             erase_wait: settings::ERASE_WAIT.checked_duration(),
             clock: PoolClock::SYSTEM,

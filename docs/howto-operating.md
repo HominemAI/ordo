@@ -504,7 +504,7 @@ Point a Kubernetes readiness probe at this endpoint (see
   - The deployment's key provider type (e.g., `TestProvider`).
   - Whether the database and key provider are reachable.
   - `database.busy`: `null`, or since when the database has been busy for the background workers of this server, and which ones. It appears after `ORDO_WORKER_BUSY_RAISE_SECS` (60 s by default), with one line in the service log that starts `database busy:`. A second line says when it is over. `status` is `degraded` meanwhile. `/health/ready` has no such entry, and its own database check is unchanged.
-  - Each worker's own counts under `workers`. `busy` is how many of its passes a busy database turned away. Those are tried again, are not in `failures`, and never quarantine the worker.
+  - Each worker's own counts under `workers`. `busy` is how many of its passes a busy database turned away. Those are tried again, are not in `failures`, and never quarantine the worker. A pass that failed while the database was away or read-only is in `failures`, and does not count toward quarantine either.
   - The current program version and op count.
   - Shape verification status: which ops were verified, which have no result shape (writes, deletes), which could not be posed to the database, and any live-schema drift.
 - If drift is present, the deployment is serving but the database schema does not match what the program asserts. This happens if a deployment was pinned (booted directly without a registry) and later the database drifted, or if a schema change was applied after the program was deployed.

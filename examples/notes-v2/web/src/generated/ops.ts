@@ -2065,7 +2065,7 @@ export type StdRemindersPutParams = {
   readonly note: Ids.NotesId;
   /** `datetime` · fills `reminders.due` */
   readonly due: string;
-  /** `datetime` · fills `reminders.fired` · left out, a stored row keeps its value; a new row takes its default or is empty · null reads as left out */
+  /** `datetime` · fills `reminders.fired` · leave it out to keep the stored value; a new row takes its default or is empty · send null to empty it */
   readonly fired?: string | null;
 };
 

@@ -138,9 +138,11 @@ describe('clearing an optional field (2026-10-30)', () => {
     std$categories$create(client, { name: 'Saws', parent: null });
   });
 
-  it('null travels as null, which the door reads as left out', async () => {
+  it('null is sent and undefined is dropped, so a put can empty or keep', async () => {
     const door = new MockDoor();
     await std$categories$put(door.client(), { name: 'Saws', parent: null }).commit();
     expect(door.calls[0]?.body).toEqual({ name: 'Saws', parent: null });
+    await std$categories$put(door.client(), { name: 'Saws', parent: undefined as never }).commit();
+    expect(door.calls[1]?.body).toStrictEqual({ name: 'Saws' });
   });
 });

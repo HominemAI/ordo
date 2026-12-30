@@ -105,7 +105,7 @@ fn a_derived_put_claims_no_default_for_a_field_left_out() {
     assert_eq!(code, 0, "{err}");
     let md = std::fs::read_to_string(src.join("generated/OPS.md")).unwrap();
     assert!(
-        md.contains("`std.*.put`: a field left out keeps the stored value"),
+        md.contains("`std.*.put`: leave a field out to keep the stored value, send null"),
         "{md}"
     );
     let line = |op: &str| {
@@ -129,7 +129,7 @@ fn a_derived_put_claims_no_default_for_a_field_left_out() {
         .and_then(|s| s.split("};").next())
         .expect("the put's params");
     assert!(
-        params.contains("a stored row keeps its value") && !params.contains("has a default"),
+        params.contains("leave it out to keep") && !params.contains("has a default"),
         "{params}"
     );
 }

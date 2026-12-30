@@ -401,8 +401,8 @@ impl Catalog {
             ));
             if ops.iter().any(|o| o.params.iter().any(|p| p.kept)) {
                 s.push_str(
-                    "`std.*.put`: a field left out keeps the stored value; on a new row it takes \
-                     its default or is empty.\n",
+                    "`std.*.put`: leave a field out to keep the stored value, send null to empty \
+                     it; on a new row a field left out takes its default or is empty.\n",
                 );
             }
         }
@@ -715,7 +715,7 @@ fn clearing(o: &Op, p: &Param) -> Option<String> {
     let field = format!("{e}.{f}");
     if p.kept {
         return Some(format!(
-            "this op cannot clear {field}: null is read as left out, so a stored value is kept"
+            "to clear {field}: send null. Leave it out to keep the stored value"
         ));
     }
     Some(match (&p.default, p.required) {

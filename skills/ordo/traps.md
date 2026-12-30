@@ -84,10 +84,11 @@ its default. An "edit" op with `$lead: id = null` clears the lead whenever
 the page leaves it out. Split such fields into their own ops.
 
 **The built-in `std.E.put` is the exception.** A field left out keeps the
-stored value. On a new row it takes its default or is empty.
+stored value. On a new row it takes its default or is empty. A `null` sent to
+it empties an optional field.
 
-**`null` from the page means "left out".** It never clears a field by
-itself. Clearing is `{ field: null }` written in the op.
+**On every other op, `null` from the page means "left out".** It never clears
+a field by itself. Clearing is `{ field: null }` written in the op.
 
 **Words that do not exist:** `if` and `CASE` (use `cond`), `uniq` (use
 `distinct`), `enum(...)`, `JOIN`, `OFFSET`, `LIMIT` (use `take`), `grant`,

@@ -748,12 +748,12 @@ fn ops_file(ops: &[Value], entities: &[Value]) -> String {
                 let kept = empties && converges(op) && !left;
                 if left {
                     notes.push(
-                        "left out, a stored row keeps its value; a new row takes its default \
+                        "leave it out to keep the stored value; a new row takes its default \
                          or is empty"
                             .to_string(),
                     );
                     if empties {
-                        notes.push("null reads as left out".to_string());
+                        notes.push("send null to empty it".to_string());
                     }
                 } else if kept {
                     notes.push(

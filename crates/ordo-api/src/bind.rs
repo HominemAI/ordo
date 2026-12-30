@@ -31,9 +31,18 @@ pub fn bind_params(op: &OpSpec, supplied: &Map<String, Value>) -> Result<BoundPa
         }
     }
 
+    // A derived `put` keeps a field it is not given and empties one given
+    // `null` (owner, 2026-12-30), so its `null` stays apart from a key left
+    // out. The write decides what a `null` means for each field. For every
+    // other op the two are the same.
+    let put = op.name.starts_with("std.") && op.name.ends_with(".put");
     let mut out = Map::new();
     for p in &op.params {
         let value = supplied.get(&p.name).filter(|v| !v.is_null());
+        if put && !p.required && supplied.get(&p.name).is_some_and(Value::is_null) {
+            out.insert(p.name.clone(), Value::Null);
+            continue;
+        }
         match value {
             None if p.required => {
                 return Err(ApiError::for_op(

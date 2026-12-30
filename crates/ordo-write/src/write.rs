@@ -1108,7 +1108,7 @@ impl Fixture {
             params.push((name.name.clone(), value));
         }
         let mut stmts = stmts.clone();
-        let left_out = self.leave_to_the_row(&op, &mut stmts, &params);
+        let left_out = self.leave_to_the_row(&op, &mut stmts, &mut params);
         for p in &op.params {
             if params.iter().any(|(n, _)| n == &p.name.name) || left_out.contains(&p.name.name) {
                 continue;
@@ -3290,12 +3290,15 @@ impl Fixture {
     /// value (owner, 2026-12-30). A row the statement creates takes the
     /// default from [`RowDefaults`], or is empty where an optional field has
     /// none. A unique key stays, since its default addresses the row.
+    /// A `null` is a value given and empties the field, except where the
+    /// field has a default and cannot be empty (or is part of a key): there
+    /// it is the same as left out, and is taken out of `given`.
     /// Answers the parameters taken out of `stmts`.
     fn leave_to_the_row(
         &self,
         op: &ordo_syntax::decl::OpDecl,
         stmts: &mut [WriteStmt],
-        given: &[(String, Expr)],
+        given: &mut Vec<(String, Expr)>,
     ) -> HashSet<String> {
         let mut left_out = HashSet::new();
         // An author's parameter default is a value the op writes.
@@ -3309,6 +3312,14 @@ impl Fixture {
             let Some(e) = self.schema.entity(&entity.name) else {
                 continue;
             };
+            let keyed = |f: &ordo_schema::Field| {
+                f.unique || e.unique_keys.iter().any(|k| k.contains(&f.name))
+            };
+            given.retain(|(n, v)| {
+                !matches!(v, Expr::NullLit { .. })
+                    || e.field(n)
+                        .is_none_or(|f| f.default.is_none() || (f.optional && !keyed(f)))
+            });
             fields.retain(|(name, value)| {
                 let Expr::Param { name: param, .. } = value else {
                     return true;
@@ -3318,11 +3329,8 @@ impl Fixture {
                         .params
                         .iter()
                         .any(|p| &p.name.name == param && p.default.is_some())
-                    && e.field(&name.name).is_some_and(|f| {
-                        (f.default.is_some() || f.optional)
-                            && !f.unique
-                            && !e.unique_keys.iter().any(|k| k.contains(&f.name))
-                    });
+                    && e.field(&name.name)
+                        .is_some_and(|f| (f.default.is_some() || f.optional) && !keyed(f));
                 if omitted {
                     left_out.insert(param.clone());
                 }

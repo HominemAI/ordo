@@ -4,7 +4,7 @@ Search with `ordo ops .. <query>`; one op in full with `ordo ops .. <op>`.
 shopfront: 90 ops. `ordo ops .. <op>` shows one in full; any other word searches.
 Roles are the built-in defaults; a deployment's ORDO_ACCESS_TEMPLATE changes them.
 `name?` is optional (`= default`); `filled` is sent from the caller's clock when left out.
-`std.*.put`: a field left out keeps the stored value; on a new row it takes its default or is empty.
+`std.*.put`: leave a field out to keep the stored value, send null to empty it; on a new row a field left out takes its default or is empty.
 
 ## members
 me  read  () -> rows {id, displayName, role}  [viewer,editor,manager,owner]

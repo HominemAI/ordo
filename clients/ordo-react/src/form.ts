@@ -479,12 +479,16 @@ function compareDecimal(a: string, b: string): number {
   return sign * (ap < bp ? -1 : 1);
 }
 
-/** Strip absent values and the runtime-owned ones; what actually goes on the wire. */
+/**
+ * What goes on the wire. `undefined` is dropped. A `null` for an optional
+ * param is sent: a built-in `put` empties that field, and every other op
+ * reads it as left out.
+ */
 export function toParams(model: FormModel, values: FormValues): Record<string, ParamValue> {
   const out: Record<string, ParamValue> = {};
   for (const f of model.fields) {
     const v = values[f.name];
-    if (v === undefined || v === null) continue;
+    if (v === undefined || (v === null && f.required)) continue;
     out[f.name] = v;
   }
   return out;

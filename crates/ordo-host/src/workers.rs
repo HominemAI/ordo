@@ -3,8 +3,12 @@
 //! Five of these rows carry a decision rather than a transcription, and the
 //! decisions are on the types.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use ordo_commandlog::{Ed25519Signer, SpaceId as LogSpace, Timestamp};
 use ordo_exec::reseal;
@@ -14,8 +18,9 @@ use ordo_exec::triggers;
 use ordo_exec::usage;
 
 use crate::auth::store_failure::auth_fault;
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, UsageCounters};
 use crate::quotas::PgQuotas;
+use crate::set_aside::{is_the_rows, SetAside};
 use crate::settings_declared;
 use crate::worker::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 use ordo_fault::{FaultClass, StoreFault};
@@ -56,6 +61,9 @@ impl Worker for TriggersDrain {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_secs(1))
     }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        self.live.current().tenants.as_ref().map(|t| t.aside())
+    }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let now = ctx.now();
@@ -81,10 +89,8 @@ impl Worker for TriggersDrain {
                     .await?;
                 // `pass.held` names the paused tenants left alone; a pause is
                 // a decision somebody made and is logged where it is taken,
-                // not once a second here.
-                for m in &pass.misses {
-                    eprintln!("worker triggers.drain: not drained: {m}");
-                }
+                // not once a second here. A tenant set aside is logged once,
+                // where it is set aside.
                 for (space, old) in &pass.retired {
                     eprintln!(
                         "worker triggers.drain: retired listener cursor `{old}` in {space}: \
@@ -136,9 +142,48 @@ impl Worker for TriggersDrain {
     }
 }
 
+/// Set aside each tenant whose run could not be queued, and take back each
+/// one whose run was. An error is no one tenant's: a fault of the deployment's
+/// database, or no tenant can be served.
+async fn settle_fired(
+    ctx: &WorkerCtx,
+    aside: &SetAside,
+    wiring: &crate::routines::TriggerWiring,
+    fired: triggers::Fired,
+) -> Result<Progress, WorkerError> {
+    let units = fired.runs.len() as u64;
+    let mut last = None;
+    for (space, e) in fired.failed {
+        last = Some(e.clone());
+        // Every run is a row of one table.
+        if units > 0 {
+            aside.alone(&space.0, &e, ctx.now());
+        } else {
+            aside
+                .take(&ctx.pool, &ctx.pool, &space.0, e, ctx.now())
+                .await?;
+        }
+    }
+    for (space, _) in &fired.runs {
+        aside.works(&space.0);
+    }
+    if let Some(e) = last {
+        let all = match &wiring.tenants {
+            Some(t) => t.list(&ctx.pool).await?,
+            None => vec![ctx.space.0.clone()],
+        };
+        aside.keep(all.iter().map(String::as_str));
+        if aside.holds_all(all.iter().map(String::as_str)) {
+            return Err(e.into());
+        }
+    }
+    Ok(Progress::did(units))
+}
+
 // ── triggers.batch ───────────────────────────────────────────────────────
 
-/// Batches → runs, one transaction.
+/// Batches → runs, one transaction, in which one tenant's failure undoes its
+/// own part alone ([`triggers::Fired`]).
 ///
 /// **Separate from `triggers.drain`, and that is not tidiness.** `fire_due`
 /// closes a debounce window, and a window closes on the *clock*: `batch_due`
@@ -149,11 +194,24 @@ impl Worker for TriggersDrain {
 /// did not match".
 pub struct TriggersBatch {
     pub live: Arc<crate::routines::LiveRoutines>,
+    aside: Arc<SetAside>,
+}
+
+impl TriggersBatch {
+    pub fn new(live: Arc<crate::routines::LiveRoutines>) -> TriggersBatch {
+        TriggersBatch {
+            live,
+            aside: Arc::new(SetAside::new("triggers.batch")),
+        }
+    }
 }
 
 impl Worker for TriggersBatch {
     fn name(&self) -> &'static str {
         "triggers.batch"
+    }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_secs(1))
@@ -166,17 +224,21 @@ impl Worker for TriggersBatch {
             }
             // A paused tenant's batches hold: due or not, they fire on the
             // first pass after the resume (`plan-tenant-pause.md` §5).
-            let held: Vec<LogSpace> = self
-                .live
-                .paused_spaces()
-                .into_iter()
-                .map(LogSpace)
-                .collect();
+            let (resting, retried) = self.aside.split(ctx.now());
+            let mut held = self.live.paused_spaces();
+            held.extend(resting);
+            let held: Vec<LogSpace> = held.into_iter().map(LogSpace).collect();
             let tx = ctx.pool.begin().await?;
             let fired =
                 triggers::fire_due_holding(&tx, &wiring.listeners, ctx.now(), &held).await?;
             tx.commit().await?;
-            Ok(Progress::did(fired.len() as u64))
+            // Tried, or with no batch left: either way nothing of it failed.
+            for space in &retried {
+                if !fired.failed.iter().any(|(s, _)| s.0 == *space) {
+                    self.aside.works(space);
+                }
+            }
+            settle_fired(ctx, &self.aside, &wiring, fired).await
         })
     }
 }
@@ -196,11 +258,24 @@ pub struct TriggersClock {
     /// one run per tenant; a wiring with no tenants enqueues for the boot
     /// space alone.
     pub live: Arc<crate::routines::LiveRoutines>,
+    aside: Arc<SetAside>,
+}
+
+impl TriggersClock {
+    pub fn new(live: Arc<crate::routines::LiveRoutines>) -> TriggersClock {
+        TriggersClock {
+            live,
+            aside: Arc::new(SetAside::new("triggers.clock")),
+        }
+    }
 }
 
 impl Worker for TriggersClock {
     fn name(&self) -> &'static str {
         "triggers.clock"
+    }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_secs(1))
@@ -227,13 +302,16 @@ impl Worker for TriggersClock {
                 let spaces = vec![LogSpace(ctx.space.0.clone())];
                 let fired =
                     triggers::fire_clock_in(&ctx.pool, &spaces, &wiring.clock, ctx.now()).await?;
-                return Ok(Progress::did(fired.len() as u64));
+                return settle_fired(ctx, &self.aside, &wiring, fired).await;
             };
             // The schedules are the union over served versions
             // (`plan-versions.md` §1.10): each one enqueues a run only for
-            // the tenants whose own version declares it.
-            let all = t.list(&ctx.pool).await;
-            let mut fired = 0u64;
+            // the tenants whose own version declares it. A registry that
+            // cannot be read claims no schedule: every tenant it did not
+            // name would lose the tick.
+            let all = t.list(&ctx.pool).await?;
+            self.aside.keep(all.iter().map(String::as_str));
+            let mut fired = triggers::Fired::default();
             for r in wiring.clock.iter() {
                 let key = r.key();
                 let spaces: Vec<LogSpace> = all
@@ -242,12 +320,13 @@ impl Worker for TriggersClock {
                     .cloned()
                     .map(LogSpace)
                     .collect();
-                fired +=
+                let one =
                     triggers::fire_clock_in(&ctx.pool, &spaces, std::slice::from_ref(r), ctx.now())
-                        .await?
-                        .len() as u64;
+                        .await?;
+                fired.runs.extend(one.runs);
+                fired.failed.extend(one.failed);
             }
-            Ok(Progress::did(fired))
+            settle_fired(ctx, &self.aside, &wiring, fired).await
         })
     }
 }
@@ -585,80 +664,313 @@ impl Worker for CommandlogPrune {
 /// The period is this worker's own tick, not a `$schedules` claim — like
 /// `CommandlogCheckpoint`, letting the supervisor claim a schedule on top
 /// would be two claims of one cadence, obligation 2's bug.
+///
+/// # Counts that could not be written
+///
+/// They go back into the ledger and the next pass writes them, under the
+/// period it writes in. Each pass is one transaction, in which a space whose
+/// row is refused undoes its own row alone. When the commit itself fails the
+/// rows may be there: the next pass asks the database before it does anything
+/// else, because a second write would add to the first.
 pub struct UsageFlush {
-    pub metrics: Arc<Metrics>,
-    pub replica: String,
-    pub period: Duration,
-    /// 17n M2: refreshed on every tick, **after** this replica's rows are
-    /// written — so a limit this replica's own traffic just crossed is
-    /// visible on the very next request rather than one flush interval
-    /// later. `None` when quotas are off (the ledger is off), the same
-    /// posture `usage.rollup`'s registration takes.
-    pub quotas: Option<Arc<PgQuotas>>,
+    metrics: Arc<Metrics>,
+    replica: String,
+    period: Duration,
+    /// Told after this replica's rows are written ([`QuotasRefresh`]).
+    written: Arc<Notify>,
+    /// The transaction whose commit failed, and the counts it held.
+    unsure: Mutex<Option<(String, Counts)>>,
+    /// The spaces whose row was refused. Their counts wait in the ledger.
+    aside: Arc<SetAside>,
+}
+
+/// What each space used.
+type Counts = BTreeMap<String, UsageCounters>;
+
+/// What one flush did.
+struct Flushed {
+    /// The spaces written.
+    units: u64,
+    period_start: u64,
+    period_end: u64,
+    /// Why some counts wait in the ledger.
+    refused: Option<ordo_exec::PoolError>,
+    /// No row could be written, for a fault that is no one space's.
+    failed: bool,
 }
 
 impl UsageFlush {
+    pub fn new(metrics: Arc<Metrics>, replica: String, period: Duration) -> UsageFlush {
+        UsageFlush {
+            metrics,
+            replica,
+            period,
+            written: Arc::default(),
+            unsure: Mutex::default(),
+            aside: Arc::new(SetAside::each_pass("usage.flush", period)),
+        }
+    }
+
+    /// What this flush tells after each pass that wrote.
+    pub fn written(&self) -> Arc<Notify> {
+        self.written.clone()
+    }
+
+    fn unsure(&self) -> MutexGuard<'_, Option<(String, Counts)>> {
+        self.unsure.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Drain the ledger and write one `$usage_replica` row per space that
-    /// had traffic, all under the current period. Returns the number of
-    /// spaces written and the period's own bounds, so `run` and
-    /// `on_shutdown` can each decide what to close.
-    async fn flush(&self, ctx: &WorkerCtx) -> Result<(u64, u64, u64), WorkerError> {
-        let taken = self.metrics.usage_take();
-        let units = taken.len() as u64;
-        let (period_start, period_end) = usage::period_of(ctx.now(), self.period.as_secs());
-        for (space, counters) in taken {
+    /// had traffic, all under the current period, and set aside each space
+    /// whose row was refused. The period's own bounds are answered so `run`
+    /// and `on_shutdown` can each decide what to close.
+    async fn flush(&self, ctx: &WorkerCtx) -> Result<Flushed, WorkerError> {
+        self.settle(&ctx.pool).await?;
+        let mut taken = self.metrics.usage_take();
+        let mut units = taken.len() as u64;
+        let (mut last, mut failed) = (None, false);
+        let period = usage::period_of(ctx.now(), self.period.as_secs());
+        if units > 0 {
+            match self.write(&ctx.pool, &taken, period).await {
+                Ok(refused) => {
+                    units -= refused.len() as u64;
+                    let is_refused = |space: &str| refused.iter().any(|(s, _)| s == space);
+                    for space in taken.keys().filter(|s| !is_refused(s)) {
+                        self.aside.works(space);
+                    }
+                    // One space that is refused where no other had traffic is
+                    // told from a fault of them all by what refused it.
+                    let own = |e| units > 0 || (refused.len() == 1 && is_the_rows(e));
+                    for (space, e) in &refused {
+                        match own(e) {
+                            true => self.aside.alone(space, e, ctx.now()),
+                            false => failed = true,
+                        }
+                    }
+                    taken.retain(|space, _| is_refused(space));
+                    self.metrics.usage_put_back(taken);
+                    last = refused.into_iter().next_back().map(|(_, e)| e);
+                }
+                Err((None, e)) => {
+                    self.metrics.usage_put_back(taken);
+                    return Err(e.into());
+                }
+                Err((Some(id), e)) => {
+                    *self.unsure() = Some((id, taken));
+                    // Now if the database answers, or else at the next pass.
+                    let _ = self.settle(&ctx.pool).await;
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(Flushed {
+            units,
+            period_start: period.0,
+            period_end: period.1,
+            refused: last,
+            failed,
+        })
+    }
+
+    /// Write every row of `counts`, and answer the spaces whose row was
+    /// refused. An error wrote nothing, unless it names the transaction: then
+    /// its commit failed, and it may have been made.
+    async fn write(
+        &self,
+        pool: &ordo_exec::Pool,
+        counts: &Counts,
+        (period_start, period_end): (u64, u64),
+    ) -> Result<Vec<(String, ordo_exec::PoolError)>, (Option<String>, ordo_exec::PoolError)> {
+        let unmade = |e| (None, e);
+        let tx = pool.begin().await.map_err(unmade)?;
+        let id = tx.id().await.map_err(unmade)?;
+        let mut refused = Vec::new();
+        for (space, counters) in counts {
             let row = usage::ReplicaRow {
-                space: LogSpace(space),
+                space: LogSpace(space.clone()),
                 period_start,
                 period_end,
                 replica: self.replica.clone(),
                 requests: counters
                     .requests
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v))
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), *v))
                     .collect(),
                 rows_returned: counters.rows_returned,
                 worker_runs: counters.worker_runs,
                 state: usage::ReplicaState::Open,
                 method_version: usage::METHOD_VERSION.to_string(),
             };
-            usage::add_replica(&ctx.pool, &row).await?;
+            let added = tx.attempt(usage::add_replica_in(&tx, &row)).await;
+            if let Err(e) = added.map_err(unmade)? {
+                refused.push((space.clone(), e));
+            }
         }
-        Ok((units, period_start, period_end))
+        tx.commit().await.map_err(|e| (Some(id), e))?;
+        Ok(refused)
     }
+
+    /// Find out how the transaction whose commit failed ended, and put its
+    /// counts back if it did not commit.
+    async fn settle(&self, pool: &ordo_exec::Pool) -> Result<(), WorkerError> {
+        let Some((id, _)) = self.unsure().clone() else {
+            return Ok(());
+        };
+        let outcome = pool.outcome(&id).await?;
+        if outcome == ordo_exec::Outcome::InProgress {
+            return Err(ordo_exec::PoolError::db(
+                "the last flush's transaction has not ended, so its counts are neither \
+                 written nor lost yet",
+            )
+            .into());
+        }
+        let Some((_, counts)) = self.unsure().take() else {
+            return Ok(());
+        };
+        match outcome {
+            ordo_exec::Outcome::Aborted => self.metrics.usage_put_back(counts),
+            ordo_exec::Outcome::Forgotten => eprintln!(
+                "worker usage.flush: the database no longer knows whether these counts were \
+                 written. They are taken as written: {}",
+                said(&counts)
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The replica stops and holds counts it could not write: a gap for each
+    /// space, or a log line when that cannot be written either.
+    async fn give_up(&self, ctx: &WorkerCtx, why: &str) {
+        let mut left = self.metrics.usage_take();
+        if let Some((_, counts)) = self.unsure().take() {
+            self.metrics.usage_put_back(std::mem::take(&mut left));
+            self.metrics.usage_put_back(counts);
+            left = self.metrics.usage_take();
+        }
+        let (from, to) = usage::period_of(ctx.now(), self.period.as_secs());
+        let target = format!("replica {}", self.replica);
+        for (space, counts) in left {
+            let counts = Counts::from([(space, counts)]);
+            let space = counts.keys().next().expect("one space");
+            let reason = format!(
+                "not known to be written at shutdown: {}: {why}",
+                said(&counts)
+            );
+            let gap =
+                usage::record_gap(&ctx.pool, space, from, to, &target, &reason, ctx.now()).await;
+            if gap.is_err() {
+                eprintln!("worker usage.flush: {reason}");
+            }
+        }
+    }
+}
+
+/// `counts` for a person to read.
+fn said(counts: &Counts) -> String {
+    let one = |(space, c): (&String, &UsageCounters)| {
+        let requests: u64 = c.requests.values().sum();
+        let (rows, runs) = (c.rows_returned, c.worker_runs);
+        format!("{space} {requests} requests, {rows} rows, {runs} runs")
+    };
+    counts.iter().map(one).collect::<Vec<_>>().join("; ")
 }
 
 impl Worker for UsageFlush {
     fn name(&self) -> &'static str {
         "usage.flush"
     }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
+    }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.period)
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let (units, period_start, _) = self.flush(ctx).await?;
+            let done = self.flush(ctx).await?;
+            // Before anything else can fail: the ledger no longer holds
+            // these counts, and the quotas do not have them until re-read.
+            self.written.notify_one();
             // Every period this replica has moved past closes; the one it
             // just wrote stays `'open'` until a later tick moves past it
             // too, or `on_shutdown` closes it directly.
-            usage::close_replica_periods(&ctx.pool, &self.replica, period_start).await?;
-            // 17n M2: after this replica's own rows are durable, reload the
-            // quota snapshot the door reads — never before, or a limit this
-            // tick just crossed would wait a full period to take effect.
-            if let Some(quotas) = &self.quotas {
-                quotas.refresh(&ctx.pool, ctx.now()).await?;
+            usage::close_replica_periods(&ctx.pool, &self.replica, done.period_start).await?;
+            match done.refused {
+                Some(e) if done.failed => Err(e.into()),
+                _ => Ok(Progress::did(done.units)),
             }
-            Ok(Progress::did(units))
         })
     }
     fn on_shutdown<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
         Box::pin(async move {
-            let (_, _, period_end) = self.flush(ctx).await?;
+            let flushed = self.flush(ctx).await;
+            let left = match &flushed {
+                Ok(done) => done.refused.as_ref().map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(why) = left {
+                self.give_up(ctx, &why).await;
+            }
+            let done = flushed?;
             // Unlike `run`, also close the period just written: this
             // replica will never flush again, so nothing it wrote this
             // period can still arrive.
-            usage::close_replica_periods(&ctx.pool, &self.replica, period_end).await?;
+            usage::close_replica_periods(&ctx.pool, &self.replica, done.period_end).await?;
             Ok(())
+        })
+    }
+}
+
+// ── quotas.refresh ───────────────────────────────────────────────────────
+
+pub const QUOTAS_REFRESH: &str = "quotas.refresh";
+
+/// Reload the quota snapshot the door reads (17n M2).
+///
+/// It runs as soon as this replica's own rows are written, so a limit its
+/// traffic just crossed holds on the next request, and at least once a period
+/// besides. Apart from [`UsageFlush`]: a write that fails does not freeze the
+/// quotas, and quotas that cannot be read do not stop usage being recorded.
+pub struct QuotasRefresh {
+    quotas: Arc<PgQuotas>,
+    period: Duration,
+    written: Arc<Notify>,
+    /// The next pass does not wait: the first, and each after a failure,
+    /// which the supervisor has already made wait.
+    at_once: AtomicBool,
+}
+
+impl QuotasRefresh {
+    /// `written` is [`UsageFlush::written`].
+    pub fn new(quotas: Arc<PgQuotas>, period: Duration, written: Arc<Notify>) -> QuotasRefresh {
+        QuotasRefresh {
+            quotas,
+            period,
+            written,
+            at_once: AtomicBool::new(true),
+        }
+    }
+}
+
+impl Worker for QuotasRefresh {
+    fn name(&self) -> &'static str {
+        QUOTAS_REFRESH
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Continuous
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if !self.at_once.swap(true, Ordering::Relaxed) {
+                tokio::select! {
+                    () = self.written.notified() => {}
+                    () = ctx.cancel.sleep(self.period) => {}
+                }
+            }
+            self.quotas.refresh(&ctx.pool, ctx.now()).await?;
+            self.at_once.store(false, Ordering::Relaxed);
+            Ok(Progress::did(1))
         })
     }
 }
@@ -691,14 +1003,88 @@ const ROLLUP_SPACE_BATCH: usize = 64;
 /// counted by that row, so this window must not touch it again. Both
 /// arrive at [`usage::chain_window`] as one inclusive `>=` lower bound;
 /// which shape it took is decided here, not there.
+///
+/// # A tenant that cannot be measured
+///
+/// Its period is a gap ([`usage::record_gap`]) and the others are rolled up.
+/// The next pass measures from its last row on, so nothing is lost.
 pub struct UsageRollup {
     pub spaces: Arc<crate::spaces::Spaces>,
     pub period: Duration,
+    aside: Arc<SetAside>,
+}
+
+impl UsageRollup {
+    pub fn new(spaces: Arc<crate::spaces::Spaces>, period: Duration) -> UsageRollup {
+        UsageRollup {
+            spaces,
+            period,
+            aside: Arc::new(SetAside::new("usage.rollup")),
+        }
+    }
+}
+
+/// One space the rollup measures: where its log is, and what it holds.
+struct Measured {
+    space: String,
+    /// `route::target_label`, or `default`.
+    target: String,
+    pool: ordo_exec::Pool,
+    min_idx: u64,
+    max_idx: u64,
+}
+
+impl Measured {
+    /// Its row for the period, read from its own database. `None` when
+    /// nothing is new since `prior`.
+    async fn row(
+        &self,
+        prior: Option<&usage::SpaceRow>,
+        entities: &[String],
+        (period_start, period_end): (u64, u64),
+    ) -> Result<Option<usage::SpaceRow>, ordo_exec::PoolError> {
+        let (pool, space) = (&self.pool, &self.space);
+        let (scan_from, chain_from) = match prior {
+            Some(r) => (r.chain_to + 1, r.chain_to),
+            None => (self.min_idx, self.min_idx),
+        };
+        if scan_from > self.max_idx {
+            // Nothing new since the last rollup: no row to write, and
+            // nothing to count a second time.
+            return Ok(None);
+        }
+        let (writes, rows_written) =
+            usage::chain_window(pool, space, scan_from, self.max_idx).await?;
+        let bytes_sealed = usage::bytes_sealed(pool, space).await?;
+        let bytes_chain = usage::bytes_chain(pool, space).await?;
+        let bytes_blob = usage::bytes_blob(pool, space).await?;
+        let mut bytes_rows_estimated = 0u64;
+        for entity in entities {
+            bytes_rows_estimated += usage::table_bytes_estimate(pool, entity, space).await?;
+        }
+        Ok(Some(usage::SpaceRow {
+            space: LogSpace(space.clone()),
+            period_start,
+            period_end,
+            chain_from,
+            chain_to: self.max_idx,
+            writes,
+            rows_written,
+            bytes_sealed,
+            bytes_chain,
+            bytes_blob,
+            bytes_rows_estimated,
+            method_version: usage::METHOD_VERSION.to_string(),
+        }))
+    }
 }
 
 impl Worker for UsageRollup {
     fn name(&self) -> &'static str {
         "usage.rollup"
+    }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
     }
     fn cadence(&self) -> Cadence {
         Cadence::Schedule {
@@ -729,16 +1115,29 @@ impl Worker for UsageRollup {
             // measured is recorded as one instead, per space, and the rest
             // of the fleet is rolled up as if the down target were not
             // there, because for them it is not.
-            let mut pending: Vec<(String, ordo_exec::Pool, u64, u64)> = Vec::new();
-            let mut unreachable: Vec<(&str, &str)> = Vec::new();
+            let mut pending: Vec<Measured> = Vec::new();
+            let mut unreachable: Vec<(&str, String)> = Vec::new();
             for t in &targets {
                 match &t.pool {
                     Ok(p) => {
-                        for (space, min_idx, max_idx) in usage::chain_heads(p).await? {
-                            pending.push((space, p.clone(), min_idx, max_idx));
+                        match usage::chain_heads(p).await {
+                            Ok(heads) => pending.extend(heads.into_iter().map(
+                                |(space, min_idx, max_idx)| Measured {
+                                    space,
+                                    target: t.label.clone(),
+                                    pool: p.clone(),
+                                    min_idx,
+                                    max_idx,
+                                },
+                            )),
+                            // The control database: no fault of a tenant's, and
+                            // `$spacedb` names nobody who is in it.
+                            Err(e) if t.label == "default" => return Err(e.into()),
+                            // It went away after its pool was made.
+                            Err(e) => unreachable.push((t.label.as_str(), e.to_string())),
                         }
                     }
-                    Err(e) => unreachable.push((t.label.as_str(), e.as_str())),
+                    Err(e) => unreachable.push((t.label.as_str(), e.clone())),
                 }
             }
             if !unreachable.is_empty() {
@@ -782,46 +1181,48 @@ impl Worker for UsageRollup {
             drop(live);
 
             let mut touched = 0u64;
-            for (space, pool, min_idx, max_idx) in pending {
-                let prior = usage::last_space_row(&ctx.pool, &space).await?;
-                let (scan_from, chain_from) = match &prior {
-                    Some(r) => (r.chain_to + 1, r.chain_to),
-                    None => (min_idx, min_idx),
-                };
-                if scan_from > max_idx {
-                    // Nothing new since the last rollup: no row to write,
-                    // and nothing to count a second time.
-                    continue;
+            let mut last = None;
+            let mut fault = None;
+            self.aside.keep(pending.iter().map(|m| m.space.as_str()));
+            for m in &pending {
+                let prior = usage::last_space_row(&ctx.pool, &m.space).await?;
+                match m
+                    .row(prior.as_ref(), &entities, (period_start, period_end))
+                    .await
+                {
+                    Ok(row) => {
+                        if let Some(row) = row {
+                            usage::upsert_space(&ctx.pool, &row).await?;
+                            touched += 1;
+                        }
+                        self.aside.works(&m.space);
+                    }
+                    Err(e) => {
+                        last = Some(e.clone());
+                        let why = e.to_string();
+                        let taken = self.aside.take(&ctx.pool, &m.pool, &m.space, e, ctx.now());
+                        if let Err(e) = taken.await {
+                            fault.get_or_insert(e);
+                        }
+                        usage::record_gap(
+                            &ctx.pool,
+                            &m.space,
+                            period_start,
+                            period_end,
+                            &m.target,
+                            &why,
+                            ctx.now(),
+                        )
+                        .await?;
+                    }
                 }
-                let (writes, rows_written) =
-                    usage::chain_window(&pool, &space, scan_from, max_idx).await?;
-                let bytes_sealed = usage::bytes_sealed(&pool, &space).await?;
-                let bytes_chain = usage::bytes_chain(&pool, &space).await?;
-                let bytes_blob = usage::bytes_blob(&pool, &space).await?;
-                let mut bytes_rows_estimated = 0u64;
-                for entity in &entities {
-                    bytes_rows_estimated +=
-                        usage::table_bytes_estimate(&pool, entity, &space).await?;
-                }
-                usage::upsert_space(
-                    &ctx.pool,
-                    &usage::SpaceRow {
-                        space: LogSpace(space),
-                        period_start,
-                        period_end,
-                        chain_from,
-                        chain_to: max_idx,
-                        writes,
-                        rows_written,
-                        bytes_sealed,
-                        bytes_chain,
-                        bytes_blob,
-                        bytes_rows_estimated,
-                        method_version: usage::METHOD_VERSION.to_string(),
-                    },
-                )
-                .await?;
-                touched += 1;
+            }
+            if let Some(e) = fault {
+                return Err(e.into());
+            }
+            let measured = pending.iter().map(|m| m.space.as_str());
+            if let (true, Some(e)) = (self.aside.holds_all(measured), last) {
+                return Err(e.into());
             }
             Ok(Progress {
                 units: touched,
@@ -1356,11 +1757,6 @@ pub struct AccessRefresh {
     pub token_secret: [u8; 32],
     pub delegations: Arc<crate::delegation::PgDelegationRegistry>,
     pub credentials: Arc<dyn ordo_exec::route::DbCredentials>,
-    /// The invalidation bus, refreshed on the same tick so that a tenant
-    /// whose database this node learned of without a notification (a missed
-    /// one, or another node's provisioning) is listened to within one
-    /// period. Its `unheard` databases are retried here too.
-    pub bus: Option<Arc<crate::invalidation::PgInvalidationBus>>,
     /// `ORDO_ACCESS_REFRESH_SECS`, default 30.
     pub every: Duration,
 }
@@ -1386,6 +1782,9 @@ impl Worker for AccessRefresh {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
     }
+    fn keeps_its_period(&self) -> bool {
+        true
+    }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             crate::runtime::refresh_access(
@@ -1399,11 +1798,6 @@ impl Worker for AccessRefresh {
             )
             .await
             .map_err(|e| e.into_fault().within("the door could not be rebuilt"))?;
-            if let Some(bus) = &self.bus {
-                bus.refresh().await.map_err(|e| {
-                    ordo_exec::store_fault_in("live updates could not be refreshed", e)
-                })?;
-            }
             Ok(Progress {
                 units: 1,
                 more: false,
@@ -1412,6 +1806,38 @@ impl Worker for AccessRefresh {
     }
     fn on_shutdown<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+// ── live-updates.refresh ─────────────────────────────────────────────────
+
+/// Refresh the invalidation bus, so that a tenant whose database this node
+/// learned of without a notification (a missed one, or another node's
+/// provisioning) is listened to within one period. Its `unheard` databases
+/// are retried here too.
+///
+/// Apart from [`AccessRefresh`], whose period it has: a live update that
+/// cannot be heard says nothing about who may reach what.
+pub struct LiveUpdatesRefresh {
+    pub bus: Arc<crate::invalidation::PgInvalidationBus>,
+    pub every: Duration,
+}
+
+impl Worker for LiveUpdatesRefresh {
+    fn name(&self) -> &'static str {
+        "live-updates.refresh"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(self.every)
+    }
+    fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            self.bus
+                .refresh()
+                .await
+                .map_err(|e| ordo_exec::store_fault_in("live updates could not be refreshed", e))?;
+            Ok(Progress::did(1))
+        })
     }
 }
 
@@ -1469,6 +1895,9 @@ impl Worker for SecondStepLevelsRefresh {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
     }
+    fn keeps_its_period(&self) -> bool {
+        true
+    }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let n = self.levels.load(&ctx.pool).await?;
@@ -1508,6 +1937,9 @@ impl Worker for PauseRefresh {
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
+    }
+    fn keeps_its_period(&self) -> bool {
+        true
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
@@ -1658,12 +2090,6 @@ impl Worker for RecoverySweep {
 /// refreshes its own.
 pub struct SessionsRefresh {
     pub store: Arc<crate::sessions::PgSessionRevocations>,
-    /// Renewals that idled out are dropped on the same tick
-    /// ([`crate::renewal`]). `None` when there are none.
-    pub renewals: Option<Arc<dyn crate::renewal::RenewalStore>>,
-    /// Which tenant each session was for, dropped past its ceiling
-    /// ([`crate::session_policy`]).
-    pub policies: Option<Arc<crate::session_policy::SessionPolicies>>,
     pub every: Duration,
 }
 
@@ -1685,12 +2111,55 @@ impl Worker for SessionsRefresh {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
     }
+    fn keeps_its_period(&self) -> bool {
+        true
+    }
     fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             self.store
                 .refresh()
                 .await
                 .map_err(|e| e.0.within("the deny list could not be re-read"))?;
+            Ok(Progress {
+                units: 1,
+                more: false,
+            })
+        })
+    }
+    fn on_shutdown<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+// ── sessions.sweep ───────────────────────────────────────────────────────
+
+/// Drop what has ended: revocations past their session's own end, renewals
+/// that idled out ([`crate::renewal`]), and which tenant each ended session
+/// was for ([`crate::session_policy`]).
+///
+/// Apart from [`SessionsRefresh`], whose period it has: rows that could not
+/// be deleted must not keep a replica from learning who was signed out.
+pub struct SessionsSweep {
+    pub store: Arc<crate::sessions::PgSessionRevocations>,
+    /// `None` when there are none.
+    pub renewals: Option<Arc<dyn crate::renewal::RenewalStore>>,
+    pub policies: Option<Arc<crate::session_policy::SessionPolicies>>,
+    pub every: Duration,
+}
+
+impl Worker for SessionsSweep {
+    fn name(&self) -> &'static str {
+        "sessions.sweep"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(self.every)
+    }
+    fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            self.store
+                .sweep()
+                .await
+                .map_err(|e| e.0.within("ended revocations could not be dropped"))?;
             if let Some(renewals) = self.renewals.clone() {
                 let now = crate::runtime::now_secs();
                 tokio::task::spawn_blocking(move || renewals.sweep(now))
@@ -1704,13 +2173,7 @@ impl Worker for SessionsRefresh {
                     .await
                     .map_err(|e| e.within("ended sessions could not be dropped"))?;
             }
-            Ok(Progress {
-                units: 1,
-                more: false,
-            })
+            Ok(Progress::did(1))
         })
-    }
-    fn on_shutdown<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
-        Box::pin(async { Ok(()) })
     }
 }

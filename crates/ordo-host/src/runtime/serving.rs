@@ -241,7 +241,13 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
     tokio::pin!(served);
     let outcome = tokio::select! {
         finished = &mut served => Ok(finished),
-        _ = signalled => tokio::time::timeout(grace + Duration::from_secs(1), served).await,
+        _ = signalled => {
+            // Said at once: a replica with a stale list must not leave its
+            // traffic to one that is on its way out.
+            let stopping = tokio::time::timeout(Duration::from_secs(2), rt.node_status.stopping());
+            let served = tokio::time::timeout(grace + Duration::from_secs(1), served);
+            tokio::join!(served, stopping).0
+        }
     };
 
     if let Some(task) = deploys {

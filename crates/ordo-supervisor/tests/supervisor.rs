@@ -6,6 +6,9 @@
 //! Users are not switched here: that is Linux with capabilities, and the
 //! images smoke checks it. Everything else is the binary the image runs.
 
+#[path = "../../ordo-host/tests/test_ports/mod.rs"]
+mod test_ports;
+
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ const FAKE: &str = env!("CARGO_BIN_EXE_ordo-supervisor-fake-child");
 /// 4 free ports, below every system's ephemeral range: a port is released
 /// before the supervisor binds it, and an ephemeral one may meanwhile
 /// become the source port of a probe's connection. Each is handed out once
-/// per run and checked free.
+/// per run, claimed against other test processes, and checked free.
 fn free_ports() -> [u16; 4] {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let base = 12_000 + (std::process::id() % 400) * 40;
@@ -30,7 +33,7 @@ fn free_ports() -> [u16; 4] {
     while out.len() < 4 {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let port = u16::try_from(base + n % 8_000).expect("a port");
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() && test_ports::claim(port) {
             out.push(port);
         }
     }

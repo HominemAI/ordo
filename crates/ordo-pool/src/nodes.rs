@@ -36,12 +36,23 @@
 //!   A version is in `loading` until it lands in `also_serving` or in
 //!   `not_loaded` (increment 3).
 //!
+//! - `stale_lists`: the lists this node's door answers from that are past
+//!   their limit, as a JSON array of names. Empty is a claim: this node
+//!   watches every list, each is fresh, and it is ready to serve. Null for a
+//!   node that cannot claim it, and for one of an Ordo that did not say
+//!   (2026-12-30).
+//! - `lists_at`: the `seen_at` of the beat that wrote `stale_lists`. An older
+//!   Ordo that takes a row over under the same name moves `seen_at` alone, so
+//!   where the 2 differ `stale_lists` is what the node before it said.
+//!
 //! `seen_at` is the database's clock, both when written and when read, so
 //! two machines with different clocks still agree on which rows are live.
 //!
 //! Like `$fleet` this is a report and never an authority. Nothing routes or
-//! refuses on it. The serving version is the registry's; a tenant's
-//! version is in its own `$migrations`.
+//! refuses on it, with one exception: a node whose lists are stale leaves
+//! traffic only while a row here says another node serves with fresh ones
+//! ([`Node::serves_fresh`]). The serving version is the registry's; a
+//! tenant's version is in its own `$migrations`.
 
 use crate::{sql_lit, Pool, PoolError};
 
@@ -61,7 +72,9 @@ CREATE TABLE IF NOT EXISTS \"$nodes\" ( \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"also_serving\" text NOT NULL DEFAULT ''; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"new_tenant\" text NOT NULL DEFAULT ''; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"not_loaded\" text NOT NULL DEFAULT '[]'; \
-ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"loading\" text NOT NULL DEFAULT ''";
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"loading\" text NOT NULL DEFAULT ''; \
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"stale_lists\" text; \
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"lists_at\" bigint";
 
 /// What one node last said about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,9 +94,22 @@ pub struct Node {
     pub not_loaded: Vec<(String, String)>,
     /// Versions this node is loading now, by name.
     pub loading: Vec<String>,
+    /// The door's lists past their limit here, by name. Empty only on a node
+    /// that is ready to serve, `None` when the node does not say.
+    pub stale_lists: Option<Vec<String>>,
     pub beat_secs: u64,
     /// Seconds since this node last wrote its row, by the database's clock.
     pub age_secs: u64,
+}
+
+impl Node {
+    /// Whether this node serves with every list of the door fresh, as far as
+    /// a row can say. Read more strictly than [`stale_after`]: one missed
+    /// beat is enough to doubt it, because traffic is left to it.
+    pub fn serves_fresh(&self) -> bool {
+        self.stale_lists.as_ref().is_some_and(Vec::is_empty)
+            && self.age_secs <= self.beat_secs.max(1) + 2
+    }
 }
 
 /// How old a row may be before its node counts as gone: three missed beats
@@ -107,9 +133,11 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
     pool.rows(&format!(
         "INSERT INTO \"{NODES_TABLE}\" (\"node\", \"serving\", \"caught_up\", \"held\", \
            \"retrying\", \"sweep_ms\", \"beat_secs\", \"also_serving\", \"new_tenant\", \
-           \"not_loaded\", \"loading\", \"seen_at\") \
-         VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
-           extract(epoch from clock_timestamp())::bigint) \
+           \"not_loaded\", \"loading\", \"stale_lists\", \"seen_at\", \
+           \"lists_at\") \
+         VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
+           extract(epoch from statement_timestamp())::bigint, \
+           extract(epoch from statement_timestamp())::bigint) \
          ON CONFLICT (\"node\") DO UPDATE SET \
            \"serving\" = EXCLUDED.\"serving\", \"caught_up\" = EXCLUDED.\"caught_up\", \
            \"held\" = EXCLUDED.\"held\", \"retrying\" = EXCLUDED.\"retrying\", \
@@ -117,7 +145,8 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
            \"also_serving\" = EXCLUDED.\"also_serving\", \
            \"new_tenant\" = EXCLUDED.\"new_tenant\", \
            \"not_loaded\" = EXCLUDED.\"not_loaded\", \"loading\" = EXCLUDED.\"loading\", \
-           \"seen_at\" = EXCLUDED.\"seen_at\"",
+           \"stale_lists\" = EXCLUDED.\"stale_lists\", \
+           \"seen_at\" = EXCLUDED.\"seen_at\", \"lists_at\" = EXCLUDED.\"lists_at\"",
         sql_lit(&n.node),
         sql_lit(&n.serving),
         sql_lit(&n.caught_up),
@@ -129,6 +158,9 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
         sql_lit(&n.new_tenant),
         sql_lit(&serde_json::to_string(&n.not_loaded).unwrap_or_else(|_| "[]".into())),
         sql_lit(&n.loading.join(",")),
+        n.stale_lists.as_ref().map_or("NULL".into(), |l| {
+            sql_lit(&serde_json::to_string(l).unwrap_or_else(|_| "[]".into()))
+        }),
     ))
     .await?;
     Ok(())
@@ -153,7 +185,8 @@ pub async fn live(pool: &Pool) -> Result<Vec<Node>, PoolError> {
             "SELECT \"node\", \"serving\", \"caught_up\", \"held\", \"retrying\"::text, \
                \"sweep_ms\", \"beat_secs\", \
                extract(epoch from clock_timestamp())::bigint - \"seen_at\", \
-               \"also_serving\", \"new_tenant\", \"not_loaded\", \"loading\" \
+               \"also_serving\", \"new_tenant\", \"not_loaded\", \"loading\", \
+               CASE WHEN \"lists_at\" = \"seen_at\" THEN \"stale_lists\" END \
              FROM \"{NODES_TABLE}\" ORDER BY \"node\""
         ))
         .await
@@ -188,6 +221,7 @@ pub async fn live(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                     .filter(|v| !v.is_empty())
                     .map(str::to_string)
                     .collect(),
+                stale_lists: serde_json::from_str(cell(12)).ok(),
             }
         })
         .filter(|n| n.age_secs <= stale_after(n.beat_secs))

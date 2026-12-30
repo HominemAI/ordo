@@ -268,7 +268,7 @@ async fn a_deletion_that_stops_halfway_is_refused_on_every_replica_and_can_be_fi
             let first = threads.spawn(|| delete(&a, &present));
             let started = Instant::now();
             let waiting = "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-                       AND query LIKE 'DELETE FROM \"$keycustody\"%' \
+                       AND query LIKE '%DELETE FROM \"$keycustody\"%' \
                        AND datname = current_database()";
             while handle.block_on(control.rows(waiting)).unwrap().is_empty() {
                 assert!(started.elapsed() < Duration::from_secs(5), "{}", a.log());

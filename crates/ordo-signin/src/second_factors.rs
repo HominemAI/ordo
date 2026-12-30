@@ -247,6 +247,7 @@ pub struct SecondStepLevels {
     /// Whose two-step claims count, and where (`plan-auth-federated.md`
     /// §8.2). The same object the access engine reads.
     upstream: Option<Arc<ordo_identity::UpstreamAcceptance>>,
+    read: std::sync::atomic::AtomicBool,
 }
 
 impl SecondStepLevels {
@@ -255,7 +256,14 @@ impl SecondStepLevels {
             deployment,
             tenants: std::sync::RwLock::new(std::collections::BTreeMap::new()),
             upstream: None,
+            read: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether the stored levels were ever read. Until then no tenant is held
+    /// to its own.
+    pub fn were_read(&self) -> bool {
+        self.read.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Let a provider's accepted two-step claim stand in for the second step
@@ -331,6 +339,7 @@ impl SecondStepLevels {
         }
         let n = fresh.len();
         *self.tenants.write().expect("second step levels") = fresh;
+        self.read.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(n)
     }
 

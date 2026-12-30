@@ -217,19 +217,23 @@ async fn deploy_with_code(db: &str, routines: &str, code: &[(&str, &str)]) -> Po
     pool
 }
 
-/// Run one op in the tenant, as a person would through the door.
+/// Run one op in the tenant, as a person would through the door: a try
+/// that loses a race with a routine's write is made again.
 async fn call(rt: &runtime::Runtime, op: &str) -> serde_json::Value {
     let bound = rt.spaces.resolve(SPACE).await.expect("the tenant resolves");
-    let f = bound.view.fixture.clone();
-    let op = op.to_string();
     bound
         .view
         .exec
-        .platform_write(bound.log.clone(), move |db, log| {
-            f.run_write_on(db, log, &op, Some("mem_1"))
-        })
+        .write_chained(
+            bound.view.fixture.clone(),
+            bound.log.clone(),
+            op.to_string(),
+            "mem_1".into(),
+            None,
+        )
         .await
         .expect("the op writes")
+        .unwrap_or_default()
 }
 
 /// Every command group in the tenant's chain whose actor is the routine.
@@ -981,6 +985,7 @@ async fn a_tenant_unreachable_at_boot_does_not_replay_its_history_when_reached()
     let reached = t
         .list_created(&rt.pool)
         .await
+        .expect("the registry is read")
         .into_iter()
         .find(|x| x.id == SPACE)
         .expect("the tenant is listed");
@@ -1576,14 +1581,14 @@ async fn a_deleted_tenant_is_dropped_from_the_routines_once_the_deletion_is_hear
     let t = rt.triggers.tenants.clone().expect("the program's tenants");
     let listed =
         |all: Vec<ordo_host::routines::Tenant>| all.into_iter().map(|x| x.id).collect::<Vec<_>>();
-    assert!(listed(t.list_created(&rt.pool).await).contains(&GONE.to_string()));
+    assert!(listed(t.list_created(&rt.pool).await.expect("listed")).contains(&GONE.to_string()));
 
     other
         .destroy_space(&ordo_crypto::SpaceId(GONE.into()))
         .expect("erased on the other replica");
     // The deletion is announced; this replica forgets the keys it held.
     rt.keys.forget(&ordo_crypto::SpaceId(GONE.into()));
-    let after = listed(t.list_created(&rt.pool).await);
+    let after = listed(t.list_created(&rt.pool).await.expect("listed"));
     assert!(
         !after.contains(&GONE.to_string()),
         "a deleted tenant is still listed for routines: {after:?}"
@@ -3570,6 +3575,58 @@ async fn a_run_that_can_never_finish_is_given_up_on_after_its_rounds() {
     stop(Arc::new(sup)).await;
 }
 
+/// A run whose own transaction is more than Postgres holds gets 53200 on
+/// every try. It reads as busy, so no attempt is used; each time it counts a
+/// round, and at the setting it is dead-lettered with the parameter to raise.
+/// At 0 it is never given up on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_postgres_has_no_room_for_is_given_up_on_after_its_rounds() {
+    const DB: &str = "ordo_rt_no_room";
+    let pool = deploy(DB, COUNTS).await;
+    pool.rows(&slow_for(30.0).replace(
+        "PERFORM pg_sleep(30)",
+        "RAISE EXCEPTION 'out of shared memory' USING ERRCODE = '53200'",
+    ))
+    .await
+    .unwrap();
+    let with = |max_rounds| ordo_host::trigger_runs::ClaimSettings {
+        retries: ordo_exec::triggers::Retries {
+            max_rounds,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    enqueue_counts(&pool, 1).await;
+    let row = "SELECT \"rounds\" || ' ' || (\"attempts\" - \"spared\") FROM \"$triggerruns\" \
+               WHERE \"claimed_by\" IS NULL";
+    let (rt, _, sup) = runner_with(DB, 4, with(0)).await;
+    let two = || async { column(&pool, row).await == ["2 0"] };
+    assert!(
+        wait_until(Duration::from_secs(20), two).await,
+        "2 rounds, no attempt: {:?}",
+        column(&pool, row).await
+    );
+    assert_eq!(count_of(&pool, "\"$deadletters\"").await, 0, "0 never");
+    drop(rt);
+    stop(Arc::new(sup)).await;
+
+    let (rt, _, sup) = runner_with(DB, 4, with(3)).await;
+    let dead = || async { count_of(&pool, "\"$deadletters\"").await == 1 };
+    let dead = wait_until(Duration::from_secs(30), dead).await;
+    assert!(dead, "census: {}", sup.health());
+    let why = column(&pool, "SELECT \"reason\" FROM \"$deadletters\"").await;
+    for name in [
+        "53200",
+        "max_pred_locks_per_transaction",
+        "ORDO_TRIGGERS_MAX_ROUNDS",
+    ] {
+        assert!(why[0].contains(name), "{name}: {why:?}");
+    }
+    assert_eq!(queued_in(&pool, SPACE).await, 0);
+    drop(rt);
+    stop(Arc::new(sup)).await;
+}
+
 /// 2 replicas have a line of runs each in 1 tenant, and every run holds up its
 /// tenant for 1.5 s. A page waits for 1 of them and not for one after another:
 /// a run leaves the gate to those that waited before it asks for it.
@@ -3850,6 +3907,433 @@ async fn a_listener_waiting_at_a_newer_entry_shows_in_health() {
         .render_prometheus()
         .contains("ordo_newer_entry_waits{worker=\"triggers.drain\"} 1"));
     stop(sup).await;
+}
+
+// ── one tenant fails alone (plan-host-jobs.md C3) ───────────────────────
+
+/// A deployment of [`REVIEW_ON_CREATE`] with tenants beside the first, each
+/// with custody and a registry row. `cut` is in a database of its own.
+struct Several {
+    pool: Pool,
+    rt: runtime::Runtime,
+    /// The first database's name, and the one `cut` is in.
+    dbs: [String; 2],
+}
+
+/// The tenant whose own database a test takes away.
+const CUT: &str = "cut";
+
+async fn several(db: &str, others: &[&str]) -> Several {
+    several_of(db, REVIEW_ON_CREATE, others).await
+}
+
+async fn several_of(db: &str, routine: &str, others: &[&str]) -> Several {
+    let pool = deploy(db, routine).await;
+    let own = format!("{db}_cut");
+    let admin = Pool::connect(pg_cfg("postgres")).await.expect("pool");
+    let _ = admin.rows(&format!("CREATE DATABASE {own}")).await;
+    admin
+        .rows(&format!("ALTER DATABASE {own} WITH ALLOW_CONNECTIONS true"))
+        .await
+        .expect("allowed");
+    Pool::connect(pg_cfg(&own))
+        .await
+        .expect("the platform tables");
+    let provider = ordo_crypto::LocalKeyProvider::from_master(
+        master(),
+        Box::new(ordo_exec::keystore::PgKeyStore::open(pg_cfg(db)).expect("store")),
+    );
+    ordo_host::tenants::ensure_table(&pool)
+        .await
+        .expect("registry");
+    // The registry is read newest first, so they are visited in this order.
+    for (i, space) in others.iter().enumerate() {
+        provider
+            .create_space(&ordo_crypto::SpaceId(space.to_string()))
+            .expect("custody");
+        ordo_host::tenants::reserve(&pool, space, space, "me", 100 - i as u64, None)
+            .await
+            .expect("reserve");
+        ordo_host::tenants::activate(&pool, space, 1)
+            .await
+            .expect("activate");
+    }
+    if others.contains(&CUT) {
+        use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
+        let env = pg_cfg(&own);
+        spacedb::ensure_table(&pool).await.expect("table");
+        spacedb::attach(
+            &pool,
+            &ordo_crypto::SpaceId(CUT.into()),
+            &DbAttachment {
+                host: env.host,
+                port: env.port,
+                user: env.user,
+                db: own.clone(),
+                credential: "local".into(),
+                custody: DbCustody::PlatformManaged,
+                attached_at: 1,
+                attached_by: "me".into(),
+            },
+        )
+        .await
+        .expect("attached");
+    }
+    let rt = runtime::assemble(config(db)).await.expect("assembles");
+    Several {
+        pool,
+        rt,
+        dbs: [db.to_string(), own],
+    }
+}
+
+impl Several {
+    /// The tenants, over a resolver that reaches `cut`'s own database.
+    fn tenants(&self) -> ordo_host::routines::Tenants {
+        use ordo_exec::route::{AttachedPools, Installed};
+        let pools = AttachedPools::new(
+            self.pool.clone(),
+            self.pool.clone(),
+            pg_cfg(&self.dbs[0]),
+            Arc::new(Installed::new().as_configured("local")),
+        );
+        let spaces = ordo_host::spaces::Spaces::routed(
+            self.rt.deployment.clone(),
+            Arc::new(pools),
+            ordo_exec::witness::Witness::new(self.pool.clone()),
+        );
+        let version = self.rt.deployment.current().version.clone();
+        ordo_host::routines::Tenants::new(spaces, SPACE.into(), version)
+    }
+
+    /// Nobody can connect to `cut`'s database, and nobody still is.
+    async fn cut(&self, away: bool) {
+        let own = &self.dbs[1];
+        let admin = Pool::connect(pg_cfg("postgres")).await.expect("pool");
+        admin
+            .rows(&format!(
+                "ALTER DATABASE {own} WITH ALLOW_CONNECTIONS {}",
+                !away
+            ))
+            .await
+            .expect("altered");
+        if away {
+            admin
+                .rows(&format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                     WHERE datname = '{own}'"
+                ))
+                .await
+                .expect("ended");
+        }
+    }
+
+    /// One entry of `space`'s log can be read by no Ordo.
+    async fn spoil(&self, space: &str) {
+        self.pool
+            .rows(&format!(
+                "UPDATE \"$commandlog\" SET \"body\" = '\\x00' WHERE \"space\" = '{space}'"
+            ))
+            .await
+            .expect("spoiled");
+    }
+}
+
+/// F1 of `plan-host-jobs.md`. One tenant's log has an entry that does not
+/// decode and another's database went away after it was first reached. Both
+/// failed the whole pass, so no tenant after them was drained, on any
+/// replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_tenants_fault_does_not_keep_the_drain_from_the_others() {
+    let s = several("ordo_rt_routine_alone", &["spoiled", CUT, "fine"]).await;
+    let t = s.tenants();
+    let listeners = s.rt.triggers.listeners.clone();
+    let version = t.version.clone();
+    let place = "placeOrder($placed: \"2026-01-01T00:00:00Z\")";
+    let drain = |now| t.drain_pass(&s.rt.pool, &listeners, &version, 256, now);
+    assert_eq!(drain(100).await.expect("all are reached").visited.len(), 4);
+
+    for space in ["spoiled", "fine"] {
+        write_op_in(&s.rt, space, place).await.expect("writes");
+    }
+    s.spoil("spoiled").await;
+    s.cut(true).await;
+    let pass = drain(101).await.expect("a tenant's fault fails the pass");
+    assert_eq!(pass.visited, [SPACE, "spoiled", CUT, "fine"]);
+    assert_eq!(pass.units, 1, "`fine` was not drained: {pass:?}");
+    let aside = |t: &ordo_host::routines::Tenants| -> Vec<String> {
+        let all = t.aside().json();
+        let names = all.as_array().unwrap().iter();
+        names.map(|a| a["space"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(aside(&t), [CUT, "spoiled"]);
+    assert!(
+        t.aside().json()[1]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("will not decode")),
+        "{}",
+        t.aside().json()
+    );
+
+    // Each waits longer than the last time, and nobody else does.
+    let mut visits = Vec::new();
+    for now in 102..=116 {
+        let pass = drain(now).await.expect("drains");
+        if pass.visited.iter().any(|s| s == CUT) {
+            visits.push(now);
+        }
+    }
+    assert_eq!(visits, [103, 107, 115]);
+
+    // The database comes back, and so does its tenant, with no restart.
+    s.cut(false).await;
+    assert_eq!(drain(131).await.expect("drains").visited.len(), 4);
+    assert_eq!(aside(&t), ["spoiled"]);
+}
+
+/// A fault of every tenant is the worker's, and so is a registry that cannot
+/// be read: it was taken for a deployment of 1 tenant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fault_that_is_no_one_tenants_fails_the_drain() {
+    let s = several("ordo_rt_routine_all_fail", &["fine"]).await;
+    let t = s.tenants();
+    let listeners = s.rt.triggers.listeners.clone();
+    let version = t.version.clone();
+    let place = "placeOrder($placed: \"2026-01-01T00:00:00Z\")";
+    let drain = |now| t.drain_pass(&s.rt.pool, &listeners, &version, 256, now);
+    drain(100).await.expect("drains");
+    for space in [SPACE, "fine"] {
+        write_op_in(&s.rt, space, place).await.expect("writes");
+        s.spoil(space).await;
+    }
+    for now in [101, 102] {
+        let e = drain(now).await.expect_err("no tenant can be drained");
+        assert!(e.to_string().contains("will not decode"), "{now}: {e}");
+    }
+
+    let rename = |from: &str, to: &str| {
+        format!("ALTER TABLE \"$spaces\" RENAME COLUMN \"{from}\" TO \"{to}\"")
+    };
+    s.pool.rows(&rename("state", "gone")).await.unwrap();
+    t.list(&s.pool).await.expect_err("the registry is not read");
+    s.pool.rows(&rename("gone", "state")).await.unwrap();
+}
+
+/// Security review of PR 302. The batches cannot be written, in the
+/// deployment's database. The 1 tenant with something to batch was set aside
+/// for it, the idle ones were served, and health said `ok`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fault_of_the_deployments_database_is_never_a_tenants() {
+    let s = several("ordo_rt_routine_control", &["fine"]).await;
+    let t = s.tenants();
+    let listeners = s.rt.triggers.listeners.clone();
+    let version = t.version.clone();
+    let place = "placeOrder($placed: \"2026-01-01T00:00:00Z\")";
+    let drain = |now| t.drain_pass(&s.rt.pool, &listeners, &version, 256, now);
+    drain(100).await.expect("drains");
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+
+    let rename = |from: &str, to: &str| format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+    s.pool
+        .rows(&rename("$triggerbatches", "gone"))
+        .await
+        .unwrap();
+    for now in [101, 102] {
+        let e = drain(now).await.expect_err("the batches are not written");
+        assert!(e.to_string().contains("$triggerbatches"), "{now}: {e}");
+        assert!(t.aside().is_empty(), "{}", t.aside().json());
+    }
+    s.pool
+        .rows(&rename("gone", "$triggerbatches"))
+        .await
+        .unwrap();
+    assert_eq!(drain(103).await.expect("drains").units, 1, "at once");
+}
+
+/// The clock and the batches as the supervisor runs them. A run that cannot
+/// be queued for anybody is the worker's failure and the tick stays due; one
+/// that cannot be queued for 1 tenant is that tenant's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clock_and_the_batches_tell_a_tenants_fault_from_the_deployments() {
+    const EVERY_SECOND: &str = "routine sweep {
+  trigger every 1s
+  run:
+    set orders(status == \"new\") { status: \"seen\" }
+}";
+    let routines = format!("{EVERY_SECOND}\n{REVIEW_ON_CREATE}");
+    let s = several_of("ordo_rt_routine_workers", &routines, &["spoiled", "fine"]).await;
+    let rename = |from: &str, to: &str| format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+    let place = "placeOrder($placed: \"2026-01-01T00:00:00Z\")";
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+
+    let live = s.rt.routines.clone();
+    let workers: Vec<Arc<dyn ordo_host::supervisor::Worker>> = vec![
+        Arc::new(ordo_host::workers::TriggersClock::new(live.clone())),
+        Arc::new(ordo_host::workers::TriggersBatch::new(live.clone())),
+    ];
+    // Batched and registered by hand, so the queue is the only thing gone.
+    let t = live.current();
+    let tenants = t.tenants.clone().expect("tenants");
+    let version = tenants.version.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pass = tenants.drain_pass(&s.pool, &t.listeners, &version, 256, now);
+    pass.await.expect("drains");
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+    let pass = tenants.drain_pass(&s.pool, &t.listeners, &version, 256, now + 5);
+    assert!(pass.await.expect("drains").units > 0);
+    ordo_exec::triggers::register_clock(&s.pool, &t.clock, 0)
+        .await
+        .expect("registered");
+    s.pool.rows(&rename("$triggerruns", "gone")).await.unwrap();
+
+    let sup = ordo_host::supervisor::Supervisor::start(
+        s.pool.clone(),
+        s.rt.keys.clone(),
+        s.rt.deployment.clone(),
+        s.rt.metrics.clone(),
+        s.rt.space.clone(),
+        pg_cfg(&s.dbs[0]),
+        ordo_host::supervisor::Plan {
+            workers,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let names = ["triggers.clock", "triggers.batch"];
+    let shown = |name: &str| sup.health()[name].clone();
+    for name in names {
+        let failed = wait_until(Duration::from_secs(20), || async {
+            shown(name)["failures"].as_u64() >= Some(2)
+        });
+        assert!(failed.await, "{name}: {}", shown(name));
+        let aside = shown(name)["not_done"].clone();
+        let none = aside.as_array().is_none_or(Vec::is_empty);
+        assert!(none, "{name}: {aside}");
+    }
+
+    s.pool.rows(&rename("gone", "$triggerruns")).await.unwrap();
+    s.pool.rows(NO_RUN_FOR_SPOILED).await.expect("the trigger");
+    let queued = || async {
+        let sql =
+            "SELECT DISTINCT \"space\", (\"run_key\" LIKE 'clock-%')::text FROM \"$triggerruns\"";
+        let mut rows = s.pool.rows(sql).await.expect("reads");
+        rows.sort();
+        let cell = |c: &Option<String>| c.clone().unwrap();
+        let rows = rows.iter().map(|r| (cell(&r[0]), cell(&r[1])));
+        rows.collect::<Vec<_>>()
+    };
+    let swept = |space: &str| (space.to_string(), "true".to_string());
+    let all = wait_until(Duration::from_secs(30), || async {
+        let q = queued().await;
+        q.contains(&swept(SPACE)) && q.contains(&swept("fine")) && q.len() > 2
+    });
+    assert!(all.await, "{:?}: {}", queued().await, sup.health());
+    let named = wait_until(Duration::from_secs(20), || async {
+        shown("triggers.clock")["not_done"][0]["space"] == "spoiled"
+    });
+    assert!(named.await, "{}", sup.health());
+    assert!(!queued().await.contains(&swept("spoiled")));
+    stop(Arc::new(sup)).await;
+}
+
+/// A trigger that refuses a queued run of `spoiled` alone.
+const NO_RUN_FOR_SPOILED: &str = "\
+    CREATE FUNCTION no_run() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+      IF NEW.\"space\" = 'spoiled' THEN RAISE EXCEPTION 'no run for it'; END IF; \
+      RETURN NEW; END $$; \
+    CREATE TRIGGER no_run BEFORE INSERT ON \"$triggerruns\" \
+      FOR EACH ROW EXECUTE FUNCTION no_run()";
+
+/// One tenant's run cannot be queued. The clock and the batches queue the
+/// others' all the same, and health names the one. The runner is not in the
+/// census here: the queue is what is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back() {
+    use ordo_exec::triggers;
+    let s = several("ordo_rt_routine_unqueued", &["spoiled", "fine"]).await;
+    s.pool.rows(NO_RUN_FOR_SPOILED).await.expect("the trigger");
+    let id = |s: &str| ordo_commandlog::SpaceId(s.into());
+    let spaces = [id(SPACE), id("spoiled"), id("fine")];
+    let queued = || async {
+        let sql = "SELECT DISTINCT \"space\" FROM \"$triggerruns\" ORDER BY 1";
+        column(&s.pool, sql).await
+    };
+
+    let clock = triggers::ClockRoutine {
+        routine: "tick".into(),
+        version: "1".into(),
+        schedule: ordo_syntax::trigger::Schedule::parse("every 1h").expect("a schedule"),
+    };
+    let clock = [clock];
+    triggers::register_clock(&s.pool, &clock, 0).await.unwrap();
+    let fired = triggers::fire_clock_in(&s.pool, &spaces, &clock, 7200)
+        .await
+        .expect("one tenant fails the tick");
+    assert_eq!(fired.runs.len(), 2, "{fired:?}");
+    assert_eq!(fired.failed[0].0, id("spoiled"));
+    assert_eq!(queued().await, [SPACE, "fine"]);
+
+    // Nobody's run can be queued: the tick stays due.
+    let fired = triggers::fire_clock_in(&s.pool, &spaces[1..2], &clock, 14_400)
+        .await
+        .expect("answers");
+    assert_eq!((fired.runs.len(), fired.failed.len()), (0, 1));
+    assert!(triggers::clock_due(&s.pool, &clock, 14_400).await.unwrap());
+
+    s.pool.rows("DELETE FROM \"$triggerruns\"").await.unwrap();
+    for (i, space) in ["fine", "spoiled", SPACE].iter().enumerate() {
+        let l = s.rt.triggers.listeners[0].key();
+        s.pool
+            .rows(&format!(
+                "INSERT INTO \"$triggerbatches\" VALUES \
+                 ('{space}', '{l}', 'b{i}', 1, 1, 'o{i}', '')"
+            ))
+            .await
+            .expect("a batch");
+    }
+    let workers = ordo_host::workers::TriggersBatch::new(s.rt.routines.clone());
+    let sup = ordo_host::supervisor::Supervisor::start(
+        s.pool.clone(),
+        s.rt.keys.clone(),
+        s.rt.deployment.clone(),
+        s.rt.metrics.clone(),
+        s.rt.space.clone(),
+        pg_cfg(&s.dbs[0]),
+        ordo_host::supervisor::Plan {
+            workers: vec![Arc::new(workers)],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let others = wait_until(Duration::from_secs(20), || async {
+        queued().await == [SPACE, "fine"]
+    })
+    .await;
+    assert!(others, "{:?} {}", queued().await, sup.health());
+    let shown = || sup.health()["triggers.batch"].clone();
+    let named = wait_until(Duration::from_secs(20), || async {
+        shown()["not_done"][0]["space"] == "spoiled"
+    })
+    .await;
+    assert!(named, "{}", shown());
+    assert_eq!(shown()["failures"], 0, "{}", shown());
+
+    // Its batch was kept, and fires once it can.
+    s.pool
+        .rows("DROP TRIGGER no_run ON \"$triggerruns\"")
+        .await
+        .unwrap();
+    let back = wait_until(Duration::from_secs(30), || async {
+        queued().await.len() == 3 && shown()["not_done"].is_null()
+    })
+    .await;
+    assert!(back, "{:?} {}", queued().await, shown());
+    sup.shutdown(Duration::from_secs(5)).await;
 }
 
 // ── triggered functions (plan-backend-functions.md increment 5) ─────────

@@ -267,19 +267,29 @@ async fn a_revocation_is_swept_at_the_session_ceiling() {
         .expect("store");
     store.revoke(&session, Timestamp(ceiling)).expect("ended");
 
-    // A second store whose clock is past the ceiling: its load is also the
-    // sweep, and the row is gone from the table rather than only from the
-    // list.
+    // A second store whose clock is past the ceiling: its load leaves the row
+    // out of the list and deletes nothing, so a delete that fails cannot stop
+    // the list being read.
     let later = PgSessionRevocations::open_with_clock(pool.clone(), Box::new(move || ceiling))
         .await
         .expect("store, later");
     assert!(!later.is_revoked(&session));
     assert_eq!(later.len(), 0);
-    let rows = pool
-        .rows(r#"SELECT "session_id" FROM "$sessionrevocation""#)
-        .await
-        .expect("readable");
-    assert!(rows.is_empty(), "the row itself is swept, not just hidden");
+    let stored = || async {
+        let sql = r#"SELECT "session_id" FROM "$sessionrevocation""#;
+        pool.rows(sql).await.expect("readable").len()
+    };
+    assert_eq!(stored().await, 1, "a load deletes nothing");
+
+    // The sweep takes the row out of the table, and only past the ceiling.
+    store.sweep().await.expect("swept early");
+    assert_eq!(stored().await, 1, "swept before its ceiling");
+    later.sweep().await.expect("swept");
+    assert_eq!(
+        stored().await,
+        0,
+        "the row itself is swept, not just hidden"
+    );
 }
 
 /// Two replicas, one table. A logout on one is seen by the other after a

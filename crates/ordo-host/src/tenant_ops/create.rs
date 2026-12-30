@@ -1056,8 +1056,14 @@ impl TenantOps {
             held.insert(t.id.clone(), principal.clone());
             if now.saturating_sub(t.created_at) >= settings.stuck_secs {
                 swept.stuck += 1;
-                if t.stuck_at == 0 && tenants::mark_stuck(&self.pool, &t.id, now).await? {
-                    self.report_stuck(&t, &principal, now);
+                if t.stuck_at == 0 {
+                    // One that cannot be marked is still tried, and so are
+                    // the others.
+                    match tenants::mark_stuck(&self.pool, &t.id, now).await {
+                        Ok(true) => self.report_stuck(&t, &principal, now),
+                        Ok(false) => {}
+                        Err(e) => swept.unmarked.push((t.id.clone(), e)),
+                    }
                 }
             }
             if self.routing.is_some()

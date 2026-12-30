@@ -151,7 +151,7 @@ pub const TRIGGERS_MAX_ROUNDS: Number = Number::new(
     Unit::Count,
     ordo_exec::triggers::MAX_ROUNDS as u64,
 )
-.at_least(1)
+.at_least(0)
 .at_most(1000);
 pub const TRIGGERS_BACKOFF_MAX: Number = Number::new(
     "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
@@ -170,6 +170,36 @@ pub const WORKER_QUARANTINE_AFTER: Number =
     Number::new("ORDO_WORKER_QUARANTINE_AFTER", Unit::Count, 10)
         .at_least(2)
         .at_most(1000);
+/// The longest wait between two tries of a worker past
+/// [`WORKER_QUARANTINE_AFTER`]. 0 stops such a worker until the next restart,
+/// unless it keeps a list the door answers from.
+pub const WORKER_RETRY_MAX: Number = Number::new("ORDO_WORKER_RETRY_MAX_SECS", Unit::Secs, 900)
+    .at_least(5)
+    .at_most(DAY)
+    .or_zero()
+    .hint("0 stops a worker that keeps failing until the next restart");
+/// How old the list of ended sessions may be (`crate::door_lists`).
+pub const SESSIONS_STALE: Number = Number::new("ORDO_SESSIONS_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
+/// How old the member list may be.
+pub const MEMBERS_STALE: Number = Number::new("ORDO_MEMBERS_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
+/// How old the list of paused tenants may be.
+pub const PAUSES_STALE: Number = Number::new("ORDO_PAUSES_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
+/// How old the tenants' second-step levels may be.
+pub const SECOND_STEP_STALE: Number = Number::new("ORDO_SECOND_STEP_STALE_SECS", Unit::Secs, 300)
+    .at_least(1)
+    .at_most(DAY);
+/// The longest wait between two tries of a tenant a worker set aside
+/// (`crate::set_aside`).
+pub const WORKER_TENANT_RETRY_MAX: Number =
+    Number::new("ORDO_WORKER_TENANT_RETRY_MAX_SECS", Unit::Secs, 60)
+        .at_least(1)
+        .at_most(DAY);
 pub const WORKER_BUSY_RAISE: Number = Number::new("ORDO_WORKER_BUSY_RAISE_SECS", Unit::Secs, 60)
     .at_least(5)
     .at_most(3600);
@@ -348,6 +378,12 @@ pub static NUMBERS: &[Number] = &[
     TRIGGERS_BUSY_WAIT,
     TRIGGERS_TURN_WAIT,
     WORKER_QUARANTINE_AFTER,
+    WORKER_RETRY_MAX,
+    WORKER_TENANT_RETRY_MAX,
+    SESSIONS_STALE,
+    MEMBERS_STALE,
+    PAUSES_STALE,
+    SECOND_STEP_STALE,
     WORKER_BUSY_RAISE,
     WORKER_SHUTDOWN_GRACE,
     SHARE_MAX,

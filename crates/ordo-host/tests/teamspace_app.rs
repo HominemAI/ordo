@@ -35,6 +35,9 @@
 
 mod shared_instance;
 
+mod test_ports;
+use test_ports::{free_port, log_len, wait_for_live};
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -76,11 +79,6 @@ fn cfg(db: &str) -> PoolConfig {
         size: 2,
         ..PoolConfig::from_env()
     }
-}
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    l.local_addr().expect("addr").port()
 }
 
 fn drop_database(name: &str) {
@@ -285,8 +283,9 @@ impl Deployment {
             .env_remove("ORDO_AUTH_GUEST")
             .stdout(Stdio::from(out))
             .stderr(Stdio::from(err));
+        let from = log_len(&log);
         let mut child = c.spawn().expect("spawn");
-        wait_for_live(port, &mut child, &log);
+        wait_for_live(port, &mut child, &log, from);
         (port, child)
     }
 
@@ -441,23 +440,6 @@ impl Drop for Deployment {
         }
         drop_database(&self.db);
     }
-}
-
-fn wait_for_live(port: u16, child: &mut Child, log: &std::path::Path) {
-    // 60 s: under nextest several deployments boot at once on one node
-    // (run 41294339083 ran out at 15 s).
-    for _ in 0..1200 {
-        if let Ok(Some(status)) = child.try_wait() {
-            let said = std::fs::read_to_string(log).unwrap_or_default();
-            panic!("the binary exited before serving: {status}\n{said}");
-        }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let said = std::fs::read_to_string(log).unwrap_or_default();
-    panic!("the binary never bound {port} in 60 s\n{said}");
 }
 
 /// The browser's authenticator for one person. The credential id carries

@@ -2132,6 +2132,42 @@ impl Canceller {
     }
 }
 
+/// How a transaction ended, asked of the database afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Committed,
+    /// Nothing of it is there, or ever will be.
+    Aborted,
+    InProgress,
+    /// It ended too long ago for the database to say how.
+    Forgotten,
+}
+
+impl Pool {
+    /// How the transaction `id` ([`TxConn::id`]) ended. A commit that fails
+    /// can have been made: the connection went after the database wrote it
+    /// and before it answered. What must not be done twice asks this first.
+    ///
+    /// An id this database has not reached yet is one a failover lost, so it
+    /// is [`Outcome::Aborted`].
+    pub async fn outcome(&self, id: &str) -> Result<Outcome, PoolError> {
+        let id = sql_lit(id);
+        let rows = self
+            .rows(&format!(
+                "SELECT CASE WHEN {id}::xid8 > pg_current_xact_id() THEN 'aborted' \
+                 ELSE pg_xact_status({id}::xid8) END"
+            ))
+            .await?;
+        let said = rows.into_iter().next().and_then(|r| r.into_iter().next());
+        Ok(match said.flatten().as_deref() {
+            Some("committed") => Outcome::Committed,
+            Some("aborted") => Outcome::Aborted,
+            Some(_) => Outcome::InProgress,
+            None => Outcome::Forgotten,
+        })
+    }
+}
+
 impl TxConn {
     /// What ends a statement of this transaction while something else waits
     /// for it.
@@ -2157,12 +2193,36 @@ impl TxConn {
         out
     }
 
+    /// This transaction's id, for [`Pool::outcome`] when its commit fails.
+    pub async fn id(&self) -> Result<String, PoolError> {
+        let rows = self.rows("SELECT pg_current_xact_id()::text").await?;
+        let id = rows.into_iter().next().and_then(|r| r.into_iter().next());
+        id.flatten()
+            .ok_or_else(|| PoolError::db("the transaction has no id"))
+    }
+
     /// [`Pool::table_exists`] inside this transaction. The lookup cannot
     /// fail on a missing table, so it never aborts the transaction.
     pub async fn table_exists(&self, name: &str) -> Result<bool, PoolError> {
         Ok(first_is_true(
             &self.rows(&table_exists_sql(None, name)).await?,
         ))
+    }
+
+    /// Run `work`, statements of this transaction, so that a failure undoes
+    /// them alone and the transaction goes on. The outer error is the
+    /// transaction's own end.
+    pub async fn attempt<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, PoolError>>,
+    ) -> Result<Result<T, PoolError>, PoolError> {
+        self.rows("SAVEPOINT ordo_attempt").await?;
+        let done = work.await;
+        if done.is_err() {
+            self.rows("ROLLBACK TO SAVEPOINT ordo_attempt").await?;
+        }
+        self.rows("RELEASE SAVEPOINT ordo_attempt").await?;
+        Ok(done)
     }
 
     /// Commit and return the connection to the pool.

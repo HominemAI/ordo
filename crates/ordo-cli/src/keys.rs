@@ -196,9 +196,9 @@ fn default_key_id() -> String {
 /// `ordo keys init --space <s> --as <who>` (+ the master-key flags)
 ///
 /// Creates `$keycustody` if absent, then mints the space's SMK and epoch
-/// 1's DEK. Idempotent — `create_space_with` returns early when an SMK
-/// already exists — so a deployment owner who runs it twice gets the same answer
-/// rather than a second tenant.
+/// 1's DEK. Idempotent, also when two run at once: custody is minted only for
+/// a space with no key, so a deployment owner who runs it twice gets the same
+/// answer rather than a second tenant.
 fn init(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(&[
         "--space",
@@ -578,6 +578,25 @@ fn iso_date(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// What `status` can say of a space whose rows it cannot count: the epochs
+/// there are, and why nothing is said about what is under them.
+fn uncounted(s: &Session, why: &reseal::ResealError) -> Outcome {
+    let epochs = match s.rt.block_on(keystore::epochs(&s.pool, &s.space)) {
+        Ok(v) => v,
+        Err(e) => return Outcome::failed(format!("{e}\n")),
+    };
+    Outcome::ok(format!(
+        "space    {}\ncurrent  epoch {}\nepochs   {}\nnote     {why}\n",
+        s.space.0,
+        s.provider.current_epoch(&s.space).unwrap_or(0),
+        epochs
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    ))
+}
+
 /// `ordo keys status --space <s> --as <who>`
 ///
 /// Current epoch; every live epoch with its four counts and what stands
@@ -591,6 +610,11 @@ fn status(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(s) => s,
         Err(o) => return o,
     };
+    match s.rt.block_on(reseal::countable(&s.pool, &s.space)) {
+        Ok(()) => {}
+        Err(why @ reseal::ResealError::RowsElsewhere { .. }) => return uncounted(&s, &why),
+        Err(e) => return Outcome::failed(format!("{e}\n")),
+    }
     let (schema, note) = match deployed_schema(&s) {
         Ok(v) => v,
         Err(o) => return o,
@@ -698,7 +722,6 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(v) => v,
         Err(o) => return o,
     };
-    let old = s.provider.current_epoch(&s.space).unwrap_or(0);
     let new = match s.rt.block_on(reseal::enqueue_rotation(
         &s.pool,
         &s.provider,
@@ -709,6 +732,7 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(e) => e,
         Err(e) => return Outcome::failed(format!("{e}\n")),
     };
+    let old = new - 1;
     let left = match s
         .rt
         .block_on(reseal::remaining(&s.pool, &schema, &s.space, old))
@@ -752,6 +776,9 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(s) => s,
         Err(o) => return o,
     };
+    if let Err(e) = s.rt.block_on(reseal::countable(&s.pool, &s.space)) {
+        return Outcome::failed(format!("{e}\n"));
+    }
     let (schema, note) = match deployed_schema(&s) {
         Ok(v) => v,
         Err(o) => return o,
@@ -834,6 +861,9 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
 /// The K2 gate. Refuses the current epoch by name; refuses a non-zero
 /// population by name with the count; prints the consequence and asks
 /// for the token; destroys; records.
+///
+/// The gate itself refuses a tenant whose rows are in a database of its own,
+/// which it cannot count.
 fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(LIFECYCLE_FLAGS) {
         return Outcome::usage(e);

@@ -64,12 +64,14 @@ use ordo_exec::{Pool, PoolConfig};
 
 use crate::busy_database::BusyDatabase;
 use crate::deploy::Deployment;
+use crate::door_lists::{DoorLists, ListWatch, Traffic};
 use crate::metrics::Metrics;
+use crate::set_aside::answers;
 
 // The worker contract lives in the leaf `crate::worker`; its old paths stay.
 pub use crate::worker::{
     BoxFut, Cadence, Cancel, Progress, RunHandler, Start, Timing, Worker, WorkerCtx, WorkerError,
-    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED,
+    TRIGGER_DEADLETTERS, TRIGGER_LOST_CLAIMS, TRIGGER_SPARED, WORKER_TENANTS_SET_ASIDE,
 };
 // ── metrics ──────────────────────────────────────────────────────────────
 
@@ -98,21 +100,19 @@ pub const SUPERVISOR_LEADER: &str = "ordo_supervisor_leader";
 /// the fault the operator is looking for.
 pub const SUPERVISOR_LEADERSHIP_CHANGES: &str = "ordo_supervisor_leadership_changes_total";
 
-/// How many consecutive failures before a worker stops being restarted, when
-/// `ORDO_WORKER_QUARANTINE_AFTER` does not say. Quarantine is for a bug. A
-/// failure while the database does not answer is never one of them, and the
-/// count starts over at it ([`fail`]). A pass a busy database turned away is
-/// not counted ([`turned_away`]).
+/// How many consecutive failures before a worker is quarantined, when
+/// `ORDO_WORKER_QUARANTINE_AFTER` does not say. A quarantined worker is
+/// tried slowly: each wait is twice the one before, up to
+/// `ORDO_WORKER_RETRY_MAX_SECS` (owner, 2026-12-30: "Retries should be
+/// allowed for the possibility of self-heal."). One pass that works puts it
+/// back on its cadence. A failure while the database does not answer is
+/// never counted, and the count starts over at it ([`Job::fail`]). A pass a
+/// busy database turned away is not counted ([`Job::turned_away`]).
 ///
-/// An infinite retry against a permanently broken dependency is a log flood
-/// that hides every other fault, which is how an incident gets longer. And
-/// stopping is **visible in the data**, not only in a log, and in the right
-/// place: a quarantined `triggers.drain` stops advancing its listener
-/// cursor, and a listener cursor pins the pruning floor and is
-/// non-evictable by design — so a broken listener shows up as a log that
-/// stops shrinking, arriving without anyone adding a second alarm.
-/// At-least-once is preserved throughout: nothing is dropped, delivery is
-/// paused.
+/// The slow rate is what keeps a dependency that stays broken from flooding
+/// the log and hiding every other fault. Nothing is dropped meanwhile: a
+/// quarantined `triggers.drain` does not advance its listener cursor, which
+/// pins the pruning floor, so its delivery is late and not lost.
 pub const QUARANTINE_AFTER: u64 = crate::settings_declared::WORKER_QUARANTINE_AFTER.default();
 
 /// A loop the supervisor reports on and does not run.
@@ -143,7 +143,14 @@ pub struct WorkerStatus {
     pub enabled: AtomicBool,
     /// Why it is not enabled, when it is not. `''` when it is.
     pub reason: std::sync::Mutex<String>,
+    /// Past the failure limit and tried slowly, or stopped where
+    /// `ORDO_WORKER_RETRY_MAX_SECS` is 0.
     pub quarantined: AtomicBool,
+    /// Unix seconds of the first failure since the last pass that worked, or
+    /// 0.
+    pub failing_since_secs: AtomicU64,
+    /// Unix seconds of a quarantined worker's next try, or 0.
+    pub next_try_secs: AtomicU64,
     pub runs: AtomicU64,
     pub units: AtomicU64,
     pub failures: AtomicU64,
@@ -157,15 +164,45 @@ pub struct WorkerStatus {
     /// backoff and nothing else.
     pub away: AtomicU64,
     pub last_success_secs: AtomicU64,
+    /// The same moment by the clock that only goes forward.
+    last_success: std::sync::Mutex<Option<std::time::Instant>>,
     pub leader: AtomicBool,
 }
 
 impl WorkerStatus {
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         self.reason
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn succeeded(&self, now: u64) {
+        self.last_success_secs.store(now, Ordering::Relaxed);
+        let mut last = self.last_success.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn last_success(&self) -> Option<std::time::Instant> {
+        *self.last_success.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_reason(&self, why: String) {
+        match self.reason.lock() {
+            Ok(mut r) => *r = why,
+            Err(p) => *p.into_inner() = why,
+        }
+    }
+
+    /// No longer failing. Answers whether it was quarantined.
+    fn leave_quarantine(&self) -> bool {
+        self.failing_since_secs.store(0, Ordering::Relaxed);
+        self.next_try_secs.store(0, Ordering::Relaxed);
+        let was = self.quarantined.swap(false, Ordering::Relaxed);
+        if was {
+            self.set_reason(String::new());
+        }
+        was
     }
 
     /// The `/health/deep` shape, mirroring the security drain's section —
@@ -182,13 +219,16 @@ impl WorkerStatus {
         if !reason.is_empty() {
             o["reason"] = serde_json::Value::String(reason);
         }
-        let busy = self.busy.load(Ordering::Relaxed);
-        if busy > 0 {
-            o["busy"] = serde_json::json!(busy);
-        }
-        let last = self.last_success_secs.load(Ordering::Relaxed);
-        if last > 0 {
-            o["last_success_secs"] = serde_json::json!(last);
+        for (field, n) in [
+            ("busy", &self.busy),
+            ("last_success_secs", &self.last_success_secs),
+            ("failing_since_secs", &self.failing_since_secs),
+            ("next_try_secs", &self.next_try_secs),
+        ] {
+            let n = n.load(Ordering::Relaxed);
+            if n > 0 {
+                o[field] = serde_json::json!(n);
+            }
         }
         if self.leader.load(Ordering::Relaxed) {
             o["leader"] = serde_json::json!(true);
@@ -329,6 +369,7 @@ pub struct Supervisor {
     external: Vec<External>,
     /// Workers the census names as not running, with the reason.
     pub disabled: Vec<(String, String)>,
+    lists: Option<Arc<DoorLists>>,
 }
 
 /// What the supervisor was asked to run.
@@ -350,6 +391,9 @@ pub struct Plan {
     /// environment by [`tick_overrides`]; empty means every worker runs its
     /// own default.
     pub ticks: std::collections::HashMap<String, Duration>,
+    /// The watch over the lists the door answers from. `None` in a process
+    /// that serves no door.
+    pub lists: Option<ListWatch>,
 }
 
 /// `ORDO_WORKER_<NAME>_TICK_MS` for each of `names`, where `<NAME>` is the
@@ -452,6 +496,7 @@ impl Supervisor {
         });
 
         let mut disabled = plan.disabled;
+        let mut omitted = Vec::new();
         let mut registered = Vec::new();
         let mut tasks = Vec::new();
         let mut wants_leader = false;
@@ -462,6 +507,7 @@ impl Supervisor {
             if let Some(allow) = &plan.allow {
                 if !allow.iter().any(|a| a == name) {
                     disabled.push((name.into(), "not in ORDO_WORKERS".into()));
+                    omitted.push(name);
                     continue;
                 }
             }
@@ -511,8 +557,17 @@ impl Supervisor {
         // The first attempt and the first census happen here, before
         // `start` returns, so the startup log and the first `/health/deep`
         // already answer. The overseer repeats both on its slow tick.
+        let lists = plan.lists.map(|w| {
+            Arc::new(DoorLists::new(
+                w,
+                &registered,
+                &omitted,
+                plan.timing.leader_tick,
+            ))
+        });
         let overseer = Overseer {
             ctx: ctx.clone(),
+            lists: lists.clone(),
             pg,
             lead: lead.clone(),
             leadership: leadership.clone(),
@@ -548,6 +603,7 @@ impl Supervisor {
             dead,
             external: plan.external,
             disabled,
+            lists,
         })
     }
 
@@ -636,6 +692,9 @@ impl Supervisor {
             if waits > 0 {
                 v["waits_on_newer_entry"] = serde_json::json!(waits);
             }
+            if let Some(aside) = r.worker.set_aside().filter(|a| !a.is_empty()) {
+                v["not_done"] = aside.json();
+            }
             for (field, gauge) in [
                 ("claims_failing", crate::worker::TRIGGER_CLAIMS_FAILING),
                 ("runs_losing", crate::worker::TRIGGER_RUNS_LOSING),
@@ -719,22 +778,47 @@ impl Supervisor {
             .collect()
     }
 
-    /// Registered workers that are **quarantined**: stopped after
-    /// [`QUARANTINE_AFTER`] consecutive failures, and not restarting on
-    /// their own.
+    /// Registered workers that are **quarantined**: past
+    /// `ORDO_WORKER_QUARANTINE_AFTER` consecutive failures and tried slowly
+    /// ([`QUARANTINE_AFTER`]).
     ///
     /// For `/health/ready`'s "the workers that must run are running" check.
     /// Atomic loads over an in-memory `Vec`, so this is cheap enough to run
     /// on every probe — no dial, no lock that a worker's own fault could
     /// hold. A worker this supervisor never registered (nothing runs it) is
     /// not this check's business: quarantine is a fact about a worker that
-    /// **was** running and stopped, not about coverage.
+    /// runs and fails, not about coverage.
     pub fn quarantined(&self) -> Vec<&'static str> {
         self.registered
             .iter()
             .filter(|r| r.status.quarantined.load(Ordering::Relaxed))
             .map(|r| r.status.name)
             .collect()
+    }
+
+    /// What answers whether this replica could serve, its lists aside: its
+    /// `$nodes` row says that it does only then.
+    pub(crate) fn judged_by(&self, ready: crate::door_lists::Ready) {
+        if let Some(l) = &self.lists {
+            l.judged_by(ready);
+        }
+    }
+
+    /// Whether this replica belongs in traffic, by the age of the lists its
+    /// door answers from.
+    pub async fn traffic(&self) -> Traffic {
+        match &self.lists {
+            Some(l) => l.traffic(&self.ctx.pool).await,
+            None => Traffic::Fresh,
+        }
+    }
+
+    /// The door's lists past their limit, for `/health/deep`.
+    pub fn stale_lists(&self) -> serde_json::Value {
+        match &self.lists {
+            Some(l) => l.json(),
+            None => serde_json::json!([]),
+        }
     }
 
     /// §1.5 steps 3 and 5: cancel, let each worker finish its current unit,
@@ -793,6 +877,7 @@ impl Supervisor {
 /// a leader whose session died stops them before their next unit.
 struct Overseer {
     ctx: Arc<WorkerCtx>,
+    lists: Option<Arc<DoorLists>>,
     pg: PoolConfig,
     lead: Arc<LeaderState>,
     leadership: Arc<tokio::sync::Mutex<Option<Leadership>>>,
@@ -811,6 +896,9 @@ impl Overseer {
             self.ctx.cancel.sleep(tick).await;
             if self.ctx.cancel.is_cancelled() {
                 return;
+            }
+            if let Some(lists) = &self.lists {
+                lists.look(self.ctx.now()).await;
             }
             self.contend().await;
             if last_census.elapsed() >= census_every {
@@ -952,6 +1040,14 @@ async fn worker_loop(
     use futures::FutureExt;
 
     let name = worker.name();
+    let job = Job {
+        ctx: &ctx,
+        status: &status,
+        name,
+        cancel: &cancel,
+        tick,
+        keeps_its_period: worker.keeps_its_period(),
+    };
     // Since when every pass has succeeded.
     let mut well_since: Option<std::time::Instant> = None;
     // The schedule was claimed and a busy database turned its pass away: the
@@ -965,10 +1061,15 @@ async fn worker_loop(
         // where "start" and "stop" take effect, between units.
         if worker.requires_leadership() && !status.leader.load(Ordering::Relaxed) {
             owed = false;
+            // The replica that leads now runs it, and says how it does.
+            status.leave_quarantine();
+            status.consecutive.store(0, Ordering::Relaxed);
             not_busy(&ctx, name);
             cancel.sleep(ctx.timing.leader_tick).await;
             continue;
         }
+        // When a schedule claimed now falls due again, or 0.
+        let mut next_due = 0;
         // Obligation 2: the schedule is claimed with the worker's OWN
         // period, so two cadences cannot advance one another's `next_due`.
         if let Cadence::Schedule {
@@ -987,10 +1088,10 @@ async fn worker_loop(
                     cancel.sleep(tick).await;
                     continue;
                 }
-                Ok(true) => {}
+                Ok(true) => next_due = ctx.now() + period.as_secs(),
                 Err(e) if e.is_busy() => {
                     well_since = None;
-                    turned_away(&ctx, &status, name, &WorkerError::from(e), &cancel, tick).await;
+                    job.turned_away(&WorkerError::from(e)).await;
                     continue;
                 }
                 Err(e) => {
@@ -1000,8 +1101,7 @@ async fn worker_loop(
                         e.class()
                     );
                     well_since = None;
-                    fail(&ctx, &status, name, "error", &what, &cancel, tick).await;
-                    if status.quarantined.load(Ordering::Relaxed) {
+                    if job.fail("error", &what, 0).await == Then::Stop {
                         return;
                     }
                     continue;
@@ -1022,7 +1122,15 @@ async fn worker_loop(
             not_busy(&ctx, name);
         }
 
-        match outcome {
+        if let Some(aside) = worker.set_aside() {
+            ctx.metrics.gauge(
+                WORKER_TENANTS_SET_ASIDE,
+                &[("worker", name)],
+                aside.len() as u64,
+            );
+        }
+
+        let failed = match outcome {
             Ok(Ok(progress)) => {
                 status.runs.fetch_add(1, Ordering::Relaxed);
                 ctx.metrics
@@ -1032,8 +1140,14 @@ async fn worker_loop(
                     ctx.metrics
                         .incr_by(WORKER_UNITS, &[("worker", name)], progress.units);
                 }
-                status.last_success_secs.store(ctx.now(), Ordering::Relaxed);
+                status.succeeded(ctx.now());
                 status.away.store(0, Ordering::Relaxed);
+                if status.leave_quarantine() {
+                    eprintln!("worker {name}: works again, and is back on its own period");
+                    // The next failure is the first again, so it waits 1
+                    // backoff and not the slow wait this pass ended.
+                    status.consecutive.store(0, Ordering::Relaxed);
+                }
                 // **The reset rule.** Consecutive failures reset once the
                 // worker *has gone on succeeding for longer than the current
                 // backoff*, not on any success: a worker that fails after
@@ -1056,28 +1170,28 @@ async fn worker_loop(
                 if !matches!(worker.cadence(), Cadence::Continuous) {
                     cancel.sleep(tick).await;
                 }
+                None
             }
             Ok(Err(e)) if busy => {
                 well_since = None;
-                turned_away(&ctx, &status, name, &e, &cancel, tick).await;
+                job.turned_away(&e).await;
+                None
             }
-            Ok(Err(e)) => {
-                well_since = None;
-                fail(&ctx, &status, name, "error", &e.to_string(), &cancel, tick).await
-            }
+            Ok(Err(e)) => Some(("error", e.to_string())),
             Err(panic) => {
-                well_since = None;
                 let what = panic
                     .downcast_ref::<&str>()
                     .map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "a panic with no message".into());
-                fail(&ctx, &status, name, "panic", &what, &cancel, tick).await;
+                Some(("panic", what))
             }
-        }
-
-        if status.quarantined.load(Ordering::Relaxed) {
-            return;
+        };
+        if let Some((outcome, what)) = failed {
+            well_since = None;
+            if job.fail(outcome, &what, next_due).await == Then::Stop {
+                return;
+            }
         }
     }
 }
@@ -1092,7 +1206,7 @@ async fn worker_loop(
 ///
 /// `Continuous` blocks on its own source, so its tick is zero and an
 /// override of it would be meaningless.
-fn resolve_tick(cadence: Cadence, override_ms: Option<Duration>) -> Duration {
+pub(crate) fn resolve_tick(cadence: Cadence, override_ms: Option<Duration>) -> Duration {
     match (cadence, override_ms) {
         (Cadence::Continuous, _) => Duration::from_millis(0),
         (_, Some(d)) => d,
@@ -1117,33 +1231,149 @@ async fn claim(
     Ok(due)
 }
 
-/// The database was busy and turned `worker`'s pass away. That is no fault
-/// of the worker's: the pass is tried again after a backoff and is not
-/// counted toward quarantine (owner, 2026-12-25). It is not logged each
-/// time either. Past `ORDO_WORKER_BUSY_RAISE_SECS` it is raised once (owner,
-/// 2026-12-27; [`BusyDatabase`]).
-async fn turned_away(
-    ctx: &WorkerCtx,
-    status: &WorkerStatus,
+/// What a worker's loop does after a failed pass.
+#[derive(Debug, PartialEq, Eq)]
+enum Then {
+    Go,
+    /// Quarantined, and `ORDO_WORKER_RETRY_MAX_SECS` is 0. Never for a worker
+    /// that [keeps its period](Worker::keeps_its_period).
+    Stop,
+}
+
+/// One worker's loop, as what follows a pass that did not work sees it.
+struct Job<'a> {
+    ctx: &'a WorkerCtx,
+    status: &'a WorkerStatus,
     name: &'static str,
-    why: &WorkerError,
-    cancel: &Cancel,
+    cancel: &'a Cancel,
     tick: Duration,
-) {
-    status.runs.fetch_add(1, Ordering::Relaxed);
-    status.busy.fetch_add(1, Ordering::Relaxed);
-    ctx.metrics
-        .incr(WORKER_RUNS, &[("worker", name), ("outcome", "busy")]);
-    let turn = ctx.busy.turned_away(name, &why.to_string(), ctx.now());
-    if let Some(line) = turn.raise {
-        ctx.metrics.incr(DATABASE_BUSY_RAISED, &[]);
-        eprintln!("{line}");
+    /// [`Worker::keeps_its_period`].
+    keeps_its_period: bool,
+}
+
+impl Job<'_> {
+    /// The database was busy and turned the pass away. That is no fault of
+    /// the worker's: the pass is tried again after a backoff and is not
+    /// counted toward quarantine (owner, 2026-12-25). It is not logged each
+    /// time either. Past `ORDO_WORKER_BUSY_RAISE_SECS` it is raised once
+    /// (owner, 2026-12-27; [`BusyDatabase`]).
+    async fn turned_away(&self, why: &WorkerError) {
+        let Job { ctx, status, .. } = self;
+        status.runs.fetch_add(1, Ordering::Relaxed);
+        status.busy.fetch_add(1, Ordering::Relaxed);
+        ctx.metrics
+            .incr(WORKER_RUNS, &[("worker", self.name), ("outcome", "busy")]);
+        let turn = ctx.busy.turned_away(self.name, &why.to_string(), ctx.now());
+        if let Some(line) = turn.raise {
+            ctx.metrics.incr(DATABASE_BUSY_RAISED, &[]);
+            eprintln!("{line}");
+        }
+        let wait = retry_wait(ctx.timing.backoff(turn.in_a_row), self.tick);
+        // Not past the moment it is to be raised, so that is not late.
+        self.cancel
+            .sleep(turn.raise_in.map_or(wait, |d| wait.min(d)))
+            .await;
     }
-    let wait = retry_wait(ctx.timing.backoff(turn.in_a_row), tick);
-    // Not past the moment it is to be raised, so that is not late.
-    cancel
-        .sleep(turn.raise_in.map_or(wait, |d| wait.min(d)))
-        .await;
+
+    /// The pass failed. Whether that is the worker's own failure is asked at
+    /// each one, not at the last: the failures of an outage would otherwise
+    /// be counted, and the last of them can end just after the database
+    /// returned. A database that is away is no fault of the worker's: the
+    /// count starts over and the worker keeps trying. A panic is always the
+    /// worker's own.
+    ///
+    /// `next_due` is when the schedule the pass was claimed on falls due
+    /// again, or 0: a try before it finds nothing to do.
+    async fn fail(&self, outcome: &'static str, what: &str, next_due: u64) -> Then {
+        let Job {
+            ctx, status, name, ..
+        } = self;
+        status.runs.fetch_add(1, Ordering::Relaxed);
+        status.failures.fetch_add(1, Ordering::Relaxed);
+        ctx.metrics
+            .incr(WORKER_RUNS, &[("worker", name), ("outcome", outcome)]);
+        ctx.metrics
+            .incr(WORKER_RESTARTS, &[("worker", name), ("reason", outcome)]);
+
+        if outcome != "panic" && !answers(&ctx.pool).await {
+            status.leave_quarantine();
+            status.consecutive.store(0, Ordering::Relaxed);
+            let n = status.away.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!(
+                "worker {name}: {outcome} (the database does not answer, {n} in a row, \
+                 not counted toward quarantine) — {what}"
+            );
+            self.cancel
+                .sleep(retry_wait(ctx.timing.backoff(n), self.tick))
+                .await;
+            return Then::Go;
+        }
+        status.away.store(0, Ordering::Relaxed);
+        let _ = status.failing_since_secs.compare_exchange(
+            0,
+            ctx.now(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        let n = status.consecutive.fetch_add(1, Ordering::Relaxed) + 1;
+        let limit = ctx.timing.quarantine_after;
+        if n < limit {
+            eprintln!("worker {name}: {outcome} ({n} consecutive) — {what}");
+            // The platform's ONE backoff, called rather than re-derived; the
+            // unit is one second outside a test (see `Timing`).
+            self.cancel
+                .sleep(retry_wait(ctx.timing.backoff(n), self.tick))
+                .await;
+            return Then::Go;
+        }
+
+        status.set_reason(format!(
+            "quarantined after {n} consecutive failures: {what}"
+        ));
+        let first = !status.quarantined.swap(true, Ordering::Relaxed);
+        let mut timing = ctx.timing;
+        if timing.retry_max.is_zero() && self.keeps_its_period {
+            // The door would go on answering from what it read last.
+            timing.retry_max = Timing::default().retry_max;
+        }
+        if timing.retry_max.is_zero() {
+            status.enabled.store(false, Ordering::Relaxed);
+            eprintln!(
+                "worker {name}: {outcome}, QUARANTINED after {n} consecutive failures, the \
+                 most {} allows, and stopped until the next restart because {} is 0. \
+                 Nothing is dropped: its work waits — {what}",
+                crate::settings_declared::WORKER_QUARANTINE_AFTER.name,
+                crate::settings_declared::WORKER_RETRY_MAX.name,
+            );
+            return Then::Stop;
+        }
+        let slow = slow_wait(&timing, n - limit, self.tick);
+        let wait = if self.keeps_its_period {
+            retry_wait(ctx.timing.backoff(n), self.tick).min(slow)
+        } else {
+            spread(slow)
+        };
+        let next = (ctx.now() + wait.as_secs()).max(next_due);
+        status.next_try_secs.store(next, Ordering::Relaxed);
+        if first {
+            eprintln!(
+                "worker {name}: {outcome}, QUARANTINED after {n} consecutive failures, the \
+                 most {} allows. It keeps trying, each wait twice the one before, up to {} \
+                 ({} s). Nothing is dropped: its work waits — {what}",
+                crate::settings_declared::WORKER_QUARANTINE_AFTER.name,
+                crate::settings_declared::WORKER_RETRY_MAX.name,
+                timing.retry_max.as_secs(),
+            );
+        } else if says(n - limit, wait, slow) {
+            eprintln!(
+                "worker {name}: {outcome} ({n} consecutive, quarantined, next try in {} s) — \
+                 {what}",
+                next.saturating_sub(ctx.now())
+            );
+        }
+        self.cancel.sleep(wait).await;
+        Then::Go
+    }
 }
 
 /// `worker` is not being turned away by a busy database now.
@@ -1151,69 +1381,6 @@ fn not_busy(ctx: &WorkerCtx, name: &'static str) {
     if let Some(line) = ctx.busy.answered(name) {
         eprintln!("{line}");
     }
-}
-
-/// `worker`'s pass failed. Whether that is the worker's own failure is asked
-/// at each one, not at the last: the failures of an outage would otherwise
-/// be counted, and the last of them can end just after the database returned.
-/// A database that is away is no fault of the worker's: the count starts over
-/// and the worker keeps trying. A panic is always the worker's own.
-async fn fail(
-    ctx: &WorkerCtx,
-    status: &WorkerStatus,
-    name: &'static str,
-    outcome: &'static str,
-    what: &str,
-    cancel: &Cancel,
-    tick: Duration,
-) {
-    status.runs.fetch_add(1, Ordering::Relaxed);
-    status.failures.fetch_add(1, Ordering::Relaxed);
-    ctx.metrics
-        .incr(WORKER_RUNS, &[("worker", name), ("outcome", outcome)]);
-    ctx.metrics
-        .incr(WORKER_RESTARTS, &[("worker", name), ("reason", outcome)]);
-
-    if outcome != "panic" && !answers(&ctx.pool).await {
-        status.consecutive.store(0, Ordering::Relaxed);
-        let n = status.away.fetch_add(1, Ordering::Relaxed) + 1;
-        eprintln!(
-            "worker {name}: {outcome} (the database does not answer, {n} in a row, \
-             not counted toward quarantine) — {what}"
-        );
-        cancel.sleep(retry_wait(ctx.timing.backoff(n), tick)).await;
-        return;
-    }
-    status.away.store(0, Ordering::Relaxed);
-    let n = status.consecutive.fetch_add(1, Ordering::Relaxed) + 1;
-    eprintln!("worker {name}: {outcome} ({n} consecutive) — {what}");
-    if n >= ctx.timing.quarantine_after {
-        status.quarantined.store(true, Ordering::Relaxed);
-        status.enabled.store(false, Ordering::Relaxed);
-        if let Ok(mut r) = status.reason.lock() {
-            *r = format!("quarantined after {n} consecutive failures: {what}");
-        }
-        eprintln!(
-            "worker {name}: QUARANTINED after {n} consecutive failures, the most \
-             {} allows. It starts again with the next restart. Nothing is dropped: \
-             delivery is paused, and a paused listener stops shrinking the log.",
-            crate::settings_declared::WORKER_QUARANTINE_AFTER.name
-        );
-        return;
-    }
-    // The platform's ONE backoff, called rather than re-derived; the unit
-    // is one second outside a test (see `Timing`).
-    cancel.sleep(retry_wait(ctx.timing.backoff(n), tick)).await;
-}
-
-/// Whether the deployment's database answers now, and takes writes. One that
-/// is read-only after a failover fails every worker that writes, and comes
-/// back as one that was away does.
-async fn answers(pool: &Pool) -> bool {
-    let writes = "SELECT 1 WHERE current_setting('transaction_read_only') = 'off'";
-    tokio::time::timeout(Duration::from_secs(2), pool.rows(writes))
-        .await
-        .is_ok_and(|r| r.is_ok_and(|rows| !rows.is_empty()))
 }
 
 /// How long a failed worker waits before its next attempt: the backoff,
@@ -1229,9 +1396,72 @@ fn retry_wait(backoff: Duration, tick: Duration) -> Duration {
     }
 }
 
+/// How long a quarantined worker waits, `past` failures after the one that
+/// quarantined it: twice the wait before it, up to
+/// `ORDO_WORKER_RETRY_MAX_SECS`.
+fn slow_wait(timing: &Timing, past: u64, tick: Duration) -> Duration {
+    let from = retry_wait(timing.backoff(timing.quarantine_after), tick);
+    let doublings = past.saturating_add(1).min(31) as u32;
+    from.saturating_mul(1 << doublings).min(timing.retry_max)
+}
+
+/// `wait`, less up to a fifth of it at random, so the replicas of a
+/// deployment do not all try again at one moment.
+fn spread(wait: Duration) -> Duration {
+    let mut b = [0u8; 1];
+    // Without randomness they try together, and nothing else is lost.
+    let _ = getrandom::getrandom(&mut b);
+    wait - wait.mul_f64(f64::from(b[0]) / 255.0 / 5.0)
+}
+
+/// Whether the failure `past` the one that quarantined the worker is logged.
+/// One line for each slow wait: a worker that keeps its own period is tried
+/// more often than that, and its tries between are counted and not logged.
+fn says(past: u64, wait: Duration, slow: Duration) -> bool {
+    let tries = (slow.as_millis() / wait.as_millis().max(1)).max(1);
+    u128::from(past).is_multiple_of(tries)
+}
+
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn a_quarantined_worker_waits_twice_as_long_each_time_up_to_the_ceiling() {
+        let timing = Timing::default();
+        let tick = Duration::from_secs(1);
+        let waits: Vec<u64> = (0..12)
+            .map(|past| slow_wait(&timing, past, tick).as_secs())
+            .collect();
+        assert_eq!(
+            waits,
+            [2, 4, 8, 16, 32, 64, 128, 256, 512, 900, 900, 900],
+            "from its own period of 1 s"
+        );
+        for past in [40, u64::MAX] {
+            assert_eq!(slow_wait(&timing, past, tick), timing.retry_max);
+        }
+        for _ in 0..200 {
+            let w = spread(timing.retry_max);
+            assert!(w <= timing.retry_max && w >= timing.retry_max.mul_f64(0.799));
+        }
+    }
+
+    #[test]
+    fn a_quarantined_worker_logs_one_line_a_slow_wait_whatever_its_own_period() {
+        let timing = Timing::default();
+        let minute = Duration::from_secs(60);
+        assert!((1..100).all(|past| {
+            let slow = slow_wait(&timing, past, minute);
+            says(past, slow, slow) && says(past, slow.mul_f64(0.8), slow)
+        }));
+        // The deny list, read every 15 s: a day of failures is 5760 tries.
+        let own = Duration::from_secs(15);
+        let lines = (1..5760)
+            .filter(|&past| says(past, own, slow_wait(&timing, past, own)))
+            .count();
+        assert!((90..=110).contains(&lines), "{lines} lines in a day");
+    }
 
     #[test]
     fn an_erroring_worker_backs_off_with_each_failure_and_never_waits_longer_than_its_period() {

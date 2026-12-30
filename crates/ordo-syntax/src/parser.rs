@@ -929,8 +929,12 @@ impl<'t> Parser<'t> {
             // A reserved word heads a path only when a dot follows it
             // (`sort group.displayName` over `groupMembers`): the word then
             // names the platform's ref, and no step or literal is spelled
-            // `<keyword>.`, so the position decides. See `path`.
-            TokenKind::Keyword(k) if matches!(self.peek_at(1), TokenKind::Dot) => {
+            // `<keyword>.`, so the position decides. See `path`. `principal`
+            // needs no dot: it names `members.principal` and no step or
+            // literal is spelled so.
+            TokenKind::Keyword(k)
+                if k == Keyword::Principal || matches!(self.peek_at(1), TokenKind::Dot) =>
+            {
                 let t = self.bump();
                 self.path(Ident {
                     name: k.as_str().to_string(),

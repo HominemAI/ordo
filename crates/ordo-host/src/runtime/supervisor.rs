@@ -77,6 +77,40 @@ pub(super) async fn start_supervisor(
         });
     }
 
+    if ticks.contains_key(crate::workers::QUOTAS_REFRESH) {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_WORKER_<NAME>_TICK_MS",
+            detail: format!(
+                "`{}` takes no tick: it runs after each `usage.flush`, every {}. Unset its tick \
+                 and set that",
+                crate::workers::QUOTAS_REFRESH,
+                crate::settings_declared::USAGE_FLUSH.name
+            ),
+        });
+    }
+
+    let mut limits = std::collections::HashMap::new();
+    for list in &crate::door_lists::DOOR_LISTS {
+        let given = list.limit.read_given()?;
+        let Some(job) = workers.iter().find(|w| w.name() == list.job) else {
+            continue;
+        };
+        let every = crate::supervisor::resolve_tick(job.cadence(), ticks.get(list.job).copied());
+        let limit = list
+            .limit_for(given, every)
+            .map_err(|detail| BootRefusal::Invalid {
+                var: list.limit.name,
+                detail,
+            })?;
+        limits.insert(list.job, limit);
+    }
+    let serve = ordo_env::switch(crate::door_lists::SERVE_WHEN_STALE, false).map_err(|detail| {
+        BootRefusal::Invalid {
+            var: crate::door_lists::SERVE_WHEN_STALE,
+            detail,
+        }
+    })?;
+
     crate::supervisor::Supervisor::start(
         rt.pool.clone(),
         rt.keys.clone(),
@@ -90,8 +124,19 @@ pub(super) async fn start_supervisor(
             disabled,
             external,
             listeners: listeners.iter().map(|l| l.key()).collect(),
+            lists: Some(crate::door_lists::ListWatch {
+                limits,
+                serve,
+                unread: (!rt.second_levels.were_read())
+                    .then_some(crate::door_lists::SECOND_STEP_JOB)
+                    .into_iter()
+                    .collect(),
+                node: rt.node_status.clone(),
+                stream: rt.access.recorder.clone(),
+            }),
             timing: crate::supervisor::Timing {
                 quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
+                retry_max: crate::settings_declared::WORKER_RETRY_MAX.read_duration()?,
                 busy_raise_after: crate::settings_declared::WORKER_BUSY_RAISE.read_duration()?,
                 ..Default::default()
             },
@@ -146,9 +191,9 @@ fn tenant_workers(rt: &Runtime, census: &mut Census) {
     // a person's own tenant and keeps trying them, under a lease so two
     // servers never run one. It also reports a stuck one.
     if let Some(signup) = rt.platform.auth.as_ref().and_then(|a| a.signup()) {
-        workers.push(Arc::new(crate::tenant_setup::TenantSetupSweep {
-            ops: signup.tenants.clone(),
-        }));
+        workers.push(Arc::new(crate::tenant_setup::TenantSetupSweep::new(
+            signup.tenants.clone(),
+        )));
     }
 
     // 25i: a tenant's database follows the program. Every replica runs it,
@@ -174,7 +219,10 @@ fn refresh_workers(rt: &Runtime, census: &mut Census) {
         token_secret: rt.token_secret,
         delegations: rt.delegations.clone(),
         credentials: rt.credentials.clone(),
-        bus: Some(rt.pg_bus.clone()),
+        every: crate::workers::AccessRefresh::period_from_env(),
+    }));
+    workers.push(Arc::new(crate::workers::LiveUpdatesRefresh {
+        bus: rt.pg_bus.clone(),
         every: crate::workers::AccessRefresh::period_from_env(),
     }));
 
@@ -189,6 +237,10 @@ fn refresh_workers(rt: &Runtime, census: &mut Census) {
         .and_then(|a| a.session_store.clone())
     {
         workers.push(Arc::new(crate::workers::SessionsRefresh {
+            store: store.clone(),
+            every: crate::workers::SessionsRefresh::period_from_env(),
+        }));
+        workers.push(Arc::new(crate::workers::SessionsSweep {
             store,
             renewals: rt
                 .platform
@@ -200,10 +252,13 @@ fn refresh_workers(rt: &Runtime, census: &mut Census) {
             every: crate::workers::SessionsRefresh::period_from_env(),
         }));
     } else {
-        disabled.push((
-            "sessions.refresh".into(),
-            "no authentication method is configured, so there is no deny list to re-read".into(),
-        ));
+        for name in ["sessions.refresh", "sessions.sweep"] {
+            disabled.push((
+                name.into(),
+                "no authentication method is configured, so there is no deny list to re-read"
+                    .into(),
+            ));
+        }
     }
 
     // A second replica learns of a level a tenant's owner set by re-reading
@@ -425,7 +480,8 @@ async fn trigger_workers(
             // The program's routines: every tenant known now gets a cursor
             // at the head of its chain, before the door opens.
             Some(tenants) => {
-                for space in tenants.list(&rt.pool).await {
+                let all = tenants.list(&rt.pool).await;
+                for space in all.map_err(|e| BootRefusal::Database(e.to_string()))? {
                     let pool = match tenants.spaces.pool_of(&space).await {
                         Ok(p) => p,
                         Err(e) => {
@@ -433,10 +489,11 @@ async fn trigger_workers(
                             continue;
                         }
                     };
-                    tenants
-                        .register(&pool, &space, listeners, true, now)
-                        .await
-                        .map_err(|e| BootRefusal::Database(e.to_string()))?;
+                    // The drain registers it when it next reaches it, and
+                    // sets it aside while that fails.
+                    if let Err(e) = tenants.register(&pool, &space, listeners, true, now).await {
+                        eprintln!("triggers: tenant {space} not registered at boot: {e}");
+                    }
                 }
             }
             None => {
@@ -460,9 +517,7 @@ async fn trigger_workers(
                 tokio::runtime::Handle::current(),
             ),
         }));
-        workers.push(Arc::new(TriggersBatch {
-            live: rt.routines.clone(),
-        }));
+        workers.push(Arc::new(TriggersBatch::new(rt.routines.clone())));
     }
 
     // The `ORDO_TRIGGERS_*` settings and `ORDO_PG_QUEUE_POOL_SIZE`, refused
@@ -506,9 +561,7 @@ async fn trigger_workers(
                 .await
                 .map_err(|e| BootRefusal::Database(e.to_string()))?;
         }
-        workers.push(Arc::new(TriggersClock {
-            live: rt.routines.clone(),
-        }));
+        workers.push(Arc::new(TriggersClock::new(rt.routines.clone())));
     }
     Ok(())
 }
@@ -641,9 +694,9 @@ fn drain_external(rt: &Runtime) -> Vec<crate::supervisor::External> {
     // - **Its final flush is fallible and reported.** `shutdown()` returns
     //   what it wrote or the fault; `on_shutdown` runs inside the
     //   supervisor's grace and its error is a log line.
-    // - **It must never be quarantined.** A supervised worker stops after
-    //   ten consecutive failures. The drain failing ten times is a database
-    //   outage, and stopping it then would turn a bounded, declared loss
+    // - **It must never be quarantined.** A supervised worker tries slowly
+    //   after ten consecutive failures. The drain failing ten times is a
+    //   database outage, and slowing it then would turn a bounded, declared loss
     //   (the outbox bound, `EventsDropped`) into an unbounded silent one.
     //   The drain already has its own answer to a failing store:
     //   `failing_since` and `degraded` on `/health/deep`.
@@ -729,18 +782,23 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
     // `rt.spaces` can reach. Same gate as `usage.flush` above, for the same
     // reason — there is nothing for either to do with the ledger off.
     if rt.metrics.usage_enabled() {
-        workers.push(Arc::new(UsageFlush {
-            metrics: rt.metrics.clone(),
-            replica: rt.replica.clone(),
-            period: rt.usage_flush,
-            quotas: rt.quotas.clone(),
-        }));
-        workers.push(Arc::new(UsageRollup {
-            spaces: rt.spaces.clone(),
-            period: rt.usage_rollup,
-        }));
+        let flush = UsageFlush::new(rt.metrics.clone(), rt.replica.clone(), rt.usage_flush);
+        match rt.quotas.clone() {
+            Some(quotas) => workers.push(Arc::new(QuotasRefresh::new(
+                quotas,
+                rt.usage_flush,
+                flush.written(),
+            ))),
+            None => disabled.push(("quotas.refresh".into(), "quotas are off".into())),
+        }
+        workers.push(Arc::new(flush));
+        workers.push(Arc::new(UsageRollup::new(
+            rt.spaces.clone(),
+            rt.usage_rollup,
+        )));
     } else {
         disabled.push(("usage.flush".into(), "ORDO_USAGE_LEDGER is off".into()));
+        disabled.push(("quotas.refresh".into(), "ORDO_USAGE_LEDGER is off".into()));
         disabled.push(("usage.rollup".into(), "ORDO_USAGE_LEDGER is off".into()));
     }
 }

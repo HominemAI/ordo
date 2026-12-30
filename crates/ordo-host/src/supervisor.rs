@@ -557,9 +557,14 @@ impl Supervisor {
         // The first attempt and the first census happen here, before
         // `start` returns, so the startup log and the first `/health/deep`
         // already answer. The overseer repeats both on its slow tick.
-        let lists = plan
-            .lists
-            .map(|w| Arc::new(DoorLists::new(w, &registered, &omitted)));
+        let lists = plan.lists.map(|w| {
+            Arc::new(DoorLists::new(
+                w,
+                &registered,
+                &omitted,
+                plan.timing.leader_tick,
+            ))
+        });
         let overseer = Overseer {
             ctx: ctx.clone(),
             lists: lists.clone(),

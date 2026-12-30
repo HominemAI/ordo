@@ -1921,7 +1921,9 @@ async fn watching(
     serve: bool,
     stream: Arc<ordo_secevent::Recorder>,
 ) -> Arc<Supervisor> {
-    watching_as(rt, db, (jobs, None), rt.node_status.clone(), serve, stream).await
+    let look = Duration::from_millis(100);
+    let node = rt.node_status.clone();
+    watching_as(rt, db, (jobs, None), node, serve, stream, look).await
 }
 
 /// [`watching`], as another process of the deployment: under its own `node`,
@@ -1933,6 +1935,7 @@ async fn watching_as(
     node: Arc<ordo_host::node_status::NodeStatus>,
     serve: bool,
     stream: Arc<ordo_secevent::Recorder>,
+    look: Duration,
 ) -> Arc<Supervisor> {
     use ordo_host::door_lists::{ListWatch, DOOR_LISTS};
     let plan = Plan {
@@ -1940,7 +1943,7 @@ async fn watching_as(
         allow,
         timing: ordo_host::supervisor::Timing {
             backoff_unit: Duration::from_millis(5),
-            leader_tick: Duration::from_millis(100),
+            leader_tick: look,
             ..Default::default()
         },
         lists: Some(ListWatch {
@@ -2011,12 +2014,21 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
     assert!(wait_for(Duration::from_secs(20), is_stale).await);
     let (status, detail) = ready().await;
     assert_eq!(status, 200, "{detail}");
-    assert!(detail.contains("no other replica is known"), "{detail}");
+    assert!(detail.contains("It keeps serving"), "{detail}");
     let shown = deep().await;
     assert_eq!(shown["status"], "degraded", "{shown}");
     let list = &shown["stale_lists"][0];
     assert_eq!(list["setting"], "ORDO_SESSIONS_STALE_SECS", "{shown}");
     assert!(list["reason"].as_str().unwrap().contains("no_such_table"));
+
+    for _ in 0..100 {
+        let (_, detail) = ready().await;
+        if detail.contains("no other replica is known") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready().await.1.contains("no other replica is known"));
 
     // Another replica that does not say, or is stale too, is no reason to
     // leave. One that is fresh is.
@@ -2124,6 +2136,7 @@ async fn another_process(
         node.clone(),
         false,
         Default::default(),
+        Duration::from_millis(100),
     )
     .await;
     node.write().await;
@@ -2186,6 +2199,78 @@ async fn a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve() {
     assert!(!leaves(&rt, &[&good]).await, "one that is stopping");
     for s in [sup, jobs_sup, locked_sup, good_sup] {
         s.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+/// Second review of PR 302. A shared fault makes the lists of 2 replicas
+/// stale in one look. Each read the other's last row, which still said
+/// "fresh", and both left traffic until the next look.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_that_go_stale_in_one_look_never_both_leave() {
+    use ordo_host::door_lists::Traffic;
+    const DB: &str = "ordo_rt_sup_stale_together";
+    deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    ordo_exec::nodes::ensure_table(&rt.pool)
+        .await
+        .expect("$nodes");
+    rt.pool.rows("TRUNCATE \"$nodes\"").await.unwrap();
+    let revoked = Named::new("sessions.refresh", false);
+    let look = Duration::from_secs(1);
+    let mut both = Vec::new();
+    for name in ["one", "two"] {
+        let node = ordo_host::node_status::NodeStatus::new(rt.pool.clone(), name.into(), look);
+        let jobs: Vec<Arc<dyn Worker>> = vec![revoked.clone()];
+        let quiet = Default::default();
+        let sup = watching_as(&rt, DB, (jobs, None), node.clone(), false, quiet, look).await;
+        let door = rt.platform.clone().with_supervisor(sup.clone());
+        both.push((sup, node.spawn_heartbeat(), node, door));
+    }
+    let fresh = |all: Vec<ordo_exec::nodes::Node>| all.iter().filter(|n| n.serves_fresh()).count();
+    let mut ready = 0;
+    for _ in 0..200 {
+        ready = fresh(ordo_exec::nodes::live(&rt.pool).await.expect("read"));
+        if ready == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ready, 2, "both serve");
+
+    revoked.broken.store(true, Ordering::SeqCst);
+    let mut stale = false;
+    for _ in 0..250 {
+        let (one, two) = tokio::join!(both[0].0.traffic(), both[1].0.traffic());
+        stale |= one != Traffic::Fresh && two != Traffic::Fresh;
+        let gone = |t: &Traffic| matches!(t, Traffic::Leaves(_));
+        assert!(
+            !(gone(&one) && gone(&two)),
+            "nobody serves: {one:?} {two:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(stale, "neither list went stale");
+
+    // Looks that are held up make no claim, whatever the heartbeat writes.
+    revoked.broken.store(false, Ordering::SeqCst);
+    let mut again = 0;
+    for _ in 0..200 {
+        again = fresh(ordo_exec::nodes::live(&rt.pool).await.expect("read"));
+        if again == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(again, 2, "both serve again");
+    for (sup, ..) in &both {
+        sup.shutdown(Duration::from_secs(5)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let all = ordo_exec::nodes::live(&rt.pool).await.expect("read");
+    assert_eq!(all.len(), 2, "the heartbeats go on");
+    assert_eq!(fresh(all), 0, "an old claim is repeated");
+    for (_, beat, ..) in both {
+        beat.abort();
     }
 }
 
@@ -2348,6 +2433,8 @@ async fn a_setting_keeps_a_stale_replica_in_traffic() {
         let sup = watching(&rt, DB, jobs, serve, Default::default()).await;
         let is_stale = || sup.stale_lists()[0]["list"] == "paused-tenants";
         assert!(wait_for(Duration::from_secs(20), is_stale).await);
+        // Its own row says so for a look first.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let traffic = sup.traffic().await;
         let left = matches!(traffic, ordo_host::door_lists::Traffic::Leaves(_));
         assert_eq!(left, leaves, "{traffic:?}");

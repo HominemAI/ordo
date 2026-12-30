@@ -12,6 +12,9 @@
 //! correctly"). Each says so in its `$nodes` row, by the database's clock,
 //! and only when it watches every list and its other readiness checks pass. A
 //! process whose `ORDO_WORKERS` leaves one of the jobs out does not say so.
+//! It leaves only once its own row has said for one look that it is stale. So
+//! 2 replicas that go stale together never both leave: each writes its own row
+//! before it reads the other's.
 //! When none does, or there is 1 replica, it keeps serving. Either way the
 //! list is on `/health/deep`, and both ends of it are in the deployment's
 //! security events.
@@ -179,6 +182,8 @@ pub(crate) struct DoorLists {
     /// The readiness checks still running from an earlier look. A check that
     /// hangs is waited for, and not started again.
     asking: tokio::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
+    /// The time between 2 looks.
+    every_look: Duration,
     /// The lists that were stale at the last look.
     stale: Mutex<Vec<&'static str>>,
 }
@@ -189,6 +194,7 @@ impl DoorLists {
         watch: ListWatch,
         registered: &[Registered],
         omitted: &[&'static str],
+        every_look: Duration,
     ) -> DoorLists {
         let now = Instant::now();
         let every = !DOOR_LISTS.iter().any(|l| omitted.contains(&l.job));
@@ -208,6 +214,7 @@ impl DoorLists {
             every,
             ready: OnceLock::new(),
             asking: tokio::sync::Mutex::default(),
+            every_look,
             stale: Mutex::default(),
         }
     }
@@ -266,6 +273,8 @@ impl DoorLists {
     /// Say what changed since the last look: in the log, in the deployment's
     /// security events, and in this replica's row for the others to read.
     pub(crate) async fn look(&self, now: u64) {
+        // Until the next look has had its time to answer.
+        let fresh_until = Instant::now() + self.every_look + READY_WAIT;
         let stale = self.stale();
         let names: Vec<&'static str> = stale.iter().map(|s| s.list).collect();
         let before = {
@@ -287,7 +296,7 @@ impl DoorLists {
             self.record("recovered", format!("list={list} node={node}"), now);
         }
         let row = self.row(&names).await;
-        if self.watch.node.stale_lists(row) {
+        if self.watch.node.stale_lists(row, fresh_until) {
             self.watch.node.write().await;
         }
     }
@@ -320,6 +329,12 @@ impl DoorLists {
         if self.watch.serve {
             return Traffic::Keeps(format!(
                 "{what}. It keeps serving: {SERVE_WHEN_STALE} is on"
+            ));
+        }
+        let said = self.watch.node.said_stale_for();
+        if said.is_none_or(|d| d < self.every_look) {
+            return Traffic::Keeps(format!(
+                "{what}. It keeps serving until the other replicas could read that it is stale"
             ));
         }
         let me = self.watch.node.node();

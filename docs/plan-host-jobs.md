@@ -124,6 +124,7 @@ As built (`ordo-host/src/door_lists.rs`).
 - A list past its limit is stale. The limits are `ORDO_SESSIONS_STALE_SECS`, `ORDO_MEMBERS_STALE_SECS`, `ORDO_PAUSES_STALE_SECS` and `ORDO_SECOND_STEP_STALE_SECS`: 300, floor 2 reads of that list, cap 86400. One that is not set is 300 or 2 reads, the longer, so a deployment with a long period still boots.
 - Each replica writes its stale lists into its `$nodes` row (`stale_lists`), by the database's clock. An empty list is a claim: this process watches all 4 lists, each is fresh, and its other readiness checks pass. A process that cannot claim it writes NULL. So does one that has just started and one that has begun to stop.
 - `/health/ready` answers 503 for `workers` only when a list here is stale and a row makes that claim. The row must have been written within 1 beat and 2 s.
+- A replica leaves only once its own row has said for 1 look (5 s) that it is stale. A claim of "fresh" is written for 1 look and 2 s, and no heartbeat repeats it after that. Without this, 2 replicas that went stale in the same look each read the other's old claim, and both left for about 5 s (second review of PR 302).
 - `lists_at` is the time of the beat that wrote `stale_lists`. An older Ordo that takes the row over, after a rollback under the same `ORDO_REPLICA_ID`, moves `seen_at` alone. Then the claim is not believed.
 - A list the boot could not read is stale from the start (`age_secs` null). The boot refuses without the other 3, so this is `second-step-levels`.
 - Ages are by the process's monotonic clock, so a clock set back does not keep a list fresh.
@@ -136,7 +137,7 @@ As built (`ordo-host/src/door_lists.rs`).
 - A replica that is killed still counts for up to 1 beat and 2 s.
 - One tenant whose members cannot be read is still `ORDO_DOOR_STALE_GRACE_SECS`'s business. It does not make the member list stale.
 - Files: `ordo-host/src/door_lists.rs`, `ordo-host/src/serve.rs`, `ordo-host/src/supervisor.rs`, `ordo-host/src/runtime/supervisor.rs`, `ordo-pool/src/nodes.rs`, `ordo-metrics/src/node_status.rs`, `ordo-secevent/src/event.rs`.
-- Tests (`tests/supervisor.rs`): `a_failing_job_that_protects_nothing_leaves_the_replica_in_traffic`, `a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh`, `a_setting_keeps_a_stale_replica_in_traffic`, `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`, `a_row_that_does_not_say_so_now_is_no_fresh_replica`, `a_list_the_boot_could_not_read_is_stale_from_the_start`. With 3 processes (`tests/runtime.rs`): `a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process`.
+- Tests (`tests/supervisor.rs`): `a_failing_job_that_protects_nothing_leaves_the_replica_in_traffic`, `a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh`, `a_setting_keeps_a_stale_replica_in_traffic`, `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`, `a_row_that_does_not_say_so_now_is_no_fresh_replica`, `a_list_the_boot_could_not_read_is_stale_from_the_start`, `two_replicas_that_go_stale_in_one_look_never_both_leave`. With 3 processes (`tests/runtime.rs`): `a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process`.
 - Removes F5, and the outage in F1.
 
 ### C2. A failing job keeps trying; it never ends. Size M.
@@ -241,6 +242,16 @@ No new table. Each kind of work already has a home.
 - Metric: `ordo_worker_failing{worker}` as a gauge, 1 while past the limit.
 - Tests: 2 supervisors on one database, a job failing on one; the other's `/health/deep` names it.
 - Removes "1 of 3 and nobody notices".
+
+### Session 2: left by the reviews of PR 302
+Found on 306f4f8c. None is built.
+
+- **A fault of every write that reads as each tenant's.** A constraint, bad-type or trigger error that hits every write of a deployment table sets each active tenant aside, and health says `ok` (`ordo-host/src/set_aside.rs:37`, `ordo-host/src/serve.rs:982`: `not_done` does not affect the status). When most or all active tenants are set aside for the same error class in 1 pass, it is the job's fault. `not_done` shows as `degraded`.
+- **The reverse.** 1 tenant's statement timeout or oversized batch counts as the job's fault (`ordo-host/src/set_aside.rs:37`). Repeated, it slows the drain for every tenant.
+- **A refused usage row is recorded only at a clean shutdown.** `$usage_gaps` is written then and not before (`ordo-host/src/workers.rs`, `UsageFlush::give_up`). A server that is killed loses the counts with no record.
+- **A failover that lost the commit** loses 1 replica's usage flush, silently (`ordo-pool/src/lib.rs:2138`, review finding 10). A sure answer needs a marker row for each flush.
+- **A process with all 4 list jobs and no traffic counts as fresh** (`ordo-host/src/door_lists.rs`, `DoorLists::row`). Nothing in the process says that no traffic is routed to it.
+- **`degraded` flickers** when a job alternates success and failure (`ordo-host/src/supervisor.rs`, `leave_quarantine`; `ordo-host/src/serve.rs:982`).
 
 ### Order
 C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. C1 and C2 touch the same loop and are best built in one session by one builder.

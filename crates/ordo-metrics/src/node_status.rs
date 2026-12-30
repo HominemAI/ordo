@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ordo_exec::nodes::{self, Node};
 
@@ -25,6 +25,11 @@ pub struct NodeStatus {
     writing: tokio::sync::Mutex<()>,
     /// The process is on its way out ([`NodeStatus::stopping`]).
     stopping: AtomicBool,
+    /// Until when an empty `stale_lists` may be written. A heartbeat goes on
+    /// whatever the looks at the lists do, and must not repeat an old claim.
+    fresh_until: Mutex<Option<Instant>>,
+    /// Since when the stored row says that a list is stale.
+    stale_since: Mutex<Option<Instant>>,
 }
 
 impl NodeStatus {
@@ -38,6 +43,8 @@ impl NodeStatus {
             }),
             writing: tokio::sync::Mutex::new(()),
             stopping: AtomicBool::new(false),
+            fresh_until: Mutex::new(None),
+            stale_since: Mutex::new(None),
         })
     }
 
@@ -52,7 +59,10 @@ impl NodeStatus {
     /// What this node last said, for `/health/deploy`.
     pub fn snapshot(&self) -> Node {
         let mut row = self.row.lock().expect("node row lock").clone();
-        if self.stopping.load(Ordering::SeqCst) {
+        let until = *self.fresh_until.lock().expect("node row lock");
+        let old = until.is_none_or(|t| Instant::now() > t);
+        let claims = row.stale_lists.as_ref().is_some_and(Vec::is_empty);
+        if self.stopping.load(Ordering::SeqCst) || (claims && old) {
             row.stale_lists = None;
         }
         row
@@ -101,12 +111,21 @@ impl NodeStatus {
 
     /// The lists this node's door answers from that are past their limit, or
     /// `None` when it cannot say that it serves ([`Node::stale_lists`]).
-    /// True when that changed, so the caller writes the row now.
-    pub fn stale_lists(&self, names: Option<Vec<String>>) -> bool {
+    /// An empty list is written until `fresh_until` and not after. True when
+    /// the names changed, so the caller writes the row now.
+    pub fn stale_lists(&self, names: Option<Vec<String>>, fresh_until: Instant) -> bool {
+        *self.fresh_until.lock().expect("node row lock") = Some(fresh_until);
         let mut row = self.row.lock().expect("node row lock");
         let changed = row.stale_lists != names;
         row.stale_lists = names;
         changed
+    }
+
+    /// For how long the stored row has said that a list here is stale, so that
+    /// the other nodes could read it. `None` when it is not known to say so.
+    pub fn said_stale_for(&self) -> Option<Duration> {
+        let since = *self.stale_since.lock().expect("node row lock");
+        since.map(|t| t.elapsed())
     }
 
     /// The process began to stop. From here on no other node leaves its
@@ -140,9 +159,18 @@ impl NodeStatus {
     pub async fn write(&self) {
         let _one = self.writing.lock().await;
         let row = self.snapshot();
+        let stale = row.stale_lists.as_ref().is_some_and(|l| !l.is_empty());
+        let since = || self.stale_since.lock().expect("node row lock");
+        // Before the write: one that fails may have been made.
+        if !stale {
+            *since() = None;
+        }
         let mut out = nodes::beat(&self.pool, &row).await;
         if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
             out = nodes::beat(&self.pool, &row).await;
+        }
+        if out.is_ok() && stale {
+            since().get_or_insert_with(Instant::now);
         }
         if let Err(e) = out {
             eprintln!(

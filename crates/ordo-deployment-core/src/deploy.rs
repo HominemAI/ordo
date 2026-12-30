@@ -989,6 +989,14 @@ async fn gate_fixture(
 }
 
 /// Load and gate whatever version the registry currently points at.
+///
+/// **Between a direct run and its activation** (`ordo evolve --run` of a
+/// step that converts amounts or seals a field) the deployment's own
+/// database holds the version its own space is pinned to, and not the
+/// active one. The active version still serves the tenants on it, each from
+/// its own database. So when the pinned version fits this database, the
+/// active one is loaded as a version served beside it ([`load_pinned`]).
+/// When it does not fit either, the first refusal stands.
 pub async fn load_active(
     pool: &Pool,
     cfg: &PoolConfig,
@@ -999,7 +1007,21 @@ pub async fn load_active(
         return Err(LoadRefusal::NoActiveVersion);
     };
     check_digest(pool, &stored).await?;
-    verify_candidate(&stored, pool, cfg, keys, space).await
+    let refused = match verify_candidate(&stored, pool, cfg, keys.clone(), space.clone()).await {
+        Err(e @ LoadRefusal::SchemaDrift { .. }) => e,
+        done => return done,
+    };
+    let Some((_, pinned, _)) = Versions::on(pool).own_pin().await? else {
+        return Err(refused);
+    };
+    if pinned == stored.version
+        || load_version(pool, cfg, &pinned, keys.clone(), space.clone())
+            .await
+            .is_err()
+    {
+        return Err(refused);
+    }
+    load_pinned(pool, cfg, &stored.version, keys, space).await
 }
 
 /// **Digest at load** (`plan-versions.md` §1.4 step 4, §6 conflict 4).

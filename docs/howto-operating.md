@@ -423,7 +423,7 @@ A node can serve more than one version at once. The active version is the one an
   - `max-concurrent-loads`, default `1`: versions one node compiles at once.
   - A refused value names the setting, its form and the command.
 - **How long a move soaks.** `ordo versions set soak.length <length>`, default `7d`, `0` to close at the switch. A rollout's moves soak this long, and so does a move with no `--soak` of its own.
-- **The pin fence.** Each tenant's own database records the newest epoch any node wrote under (`$pin_fence`). A node whose pin is older has its write refused, reads the pin again and writes once more. The caller sees one answer.
+- **The pin fence.** Each tenant's own database records the newest epoch any node wrote under (`$pin_fence`). A node whose pin is older, or that has read none, has its write refused, reads the pin again and writes once more. The caller sees one answer.
 - **Which moves wait for a maintenance window.** A move off a revoked version (above) and a rollout's move. An activation and a pin move a tenant at once, whatever its window says.
 - **The version settings live in Ordo**, not the environment (owner, 2026-11-05). They are stored in the control database with who set each, when and why. Every node reads the one stored value.
   - Read them: `ordo versions settings` (or `std.deployment.versionSettings`, or the console's Deploys screen). It prints each and the recent changes.

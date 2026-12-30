@@ -986,9 +986,12 @@ are 7000 tenants?"
   `"$renames"` in `EXCLUSIVE` mode and raises the pin fence, before the
   rows are read: a write in flight lands first and is converted, and one
   after it is told the pin moved. The own space, or the tenant, then moves
-  as for a seal. Such a step is the last before the pin
-  (`every_tenant::pin_fences`), and holds no backfill
-  (`places_need_own_step`). Tests: `stored_plans.rs`
+  as for a seal. Such a step holds no backfill (`places_need_own_step`).
+  Steps may follow it on a tenant's path (`every_tenant::walk`): they run
+  with the version before fenced, and the pin follows the last. A path that
+  stops after the conversion pins the tenant to the version its database is
+  at. A node that has read no pin of the space is refused too, once the
+  fence is there. Tests: `stored_plans.rs`
   (`a_rescale_run_directly_leaves_no_amount_at_the_old_places`,
   `a_tenants_rescale_leaves_no_amount_at_the_old_places`,
   `a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes`).

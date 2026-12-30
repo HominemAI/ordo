@@ -43,7 +43,7 @@ use serde_json::{json, Value};
 use crate::dual_writes::{MoveContext, Moved};
 use crate::evolve::{EvolveRefusal, Plans, StepContext, StoredPlan};
 use crate::schema_apply as sa;
-use crate::versions::{MovePhase, VersionRefusal, Versions};
+use crate::versions::{MovePhase, PinCause, VersionRefusal, Versions};
 
 /// Where one tenant stands after [`forward_tenant`].
 #[derive(Debug)]
@@ -261,11 +261,14 @@ pub async fn forward_tenant(
         Some(0) if steps.len() == 1 => run_move(cx, ctx, tenant, &steps[0], soak, actor).await,
         Some(i) => Err(runs_alone(tenant, &from, to, &steps, i)),
         None => {
-            let mut ctx = ctx.clone();
-            let fences = pin_fences(cx.control, &steps, &[tenant.to_string()], &from, to).await?;
-            fence_with(&mut ctx, fences);
-            let done = Box::pin(crate::evolve::replay_with(
-                cx.control, &target, tenant, to, actor, &ctx,
+            let done = Box::pin(walk(
+                cx.control,
+                &target,
+                tenant,
+                &[tenant.to_string()],
+                to,
+                actor,
+                ctx,
             ))
             .await?;
             if done.backfilling() {
@@ -282,59 +285,161 @@ pub async fn forward_tenant(
     }
 }
 
-/// **A seal on the path** (increment 13 under live writes): its end drops
-/// the plaintext and raises the pin fence of each tenant on the database to
-/// the epoch of the pin that follows, so a node still on the version before
-/// writes nothing more there. So a seal is the last step before the pin.
-/// On a database several tenants share, every one of them is fenced in the
-/// end's transaction and pinned together after it (increment 11b part 2).
-/// A step that converts amounts is the same, and fences at the conversion
-/// ([`crate::evolve::places_step`]). Empty when the path holds neither.
-pub(crate) async fn pin_fences(
+/// **Replay one database to `to`, fenced.** The steps run one after the
+/// other, and a step that seals a field or converts amounts raises the pin
+/// fence of each of `tenants` ([`pin_fences`]), so the version before writes
+/// nothing at the old places while the steps after it run. The caller pins
+/// the tenants when the path ended.
+///
+/// A path that stops after such a step leaves each tenant on the version
+/// its database is at, which reads and writes the converted values
+/// ([`stopped`]).
+pub(crate) async fn walk(
+    control: &Pool,
+    target: &Pool,
+    label: &str,
+    tenants: &[String],
+    to: &str,
+    actor: &str,
+    ctx: &StepContext,
+) -> Result<crate::evolve::Replayed, EvolveRefusal> {
+    let mut ctx = ctx.clone();
+    // A database that does not answer, or records nothing, is refused by
+    // the replay below, in its words.
+    if let Ok(ordo_exec::spacedb::TargetVersion::At(from)) =
+        ordo_exec::spacedb::recorded_version(target).await
+    {
+        let steps = crate::evolve::path(control, &from, to).await?;
+        let fences = pin_fences(control, &steps, tenants, &from, to).await?;
+        fence_with(&mut ctx, fences);
+    }
+    let done = Box::pin(crate::evolve::replay_with(
+        control, target, label, to, actor, &ctx,
+    ))
+    .await;
+    if done.as_ref().is_ok_and(|d| !d.backfilling()) {
+        return done;
+    }
+    let now = stopped(control, target, &ctx.all_fences(), to, actor).await?;
+    done.map_err(|cause| {
+        if now.is_empty() {
+            return cause;
+        }
+        EvolveRefusal::Stopped {
+            cause: Box::new(cause),
+            now,
+        }
+    })
+}
+
+/// Where a path that stopped leaves the tenants of `fences`, in words:
+/// nothing for one whose values are not converted. A tenant whose database
+/// is at another version than its pin is pinned there, so it is served what
+/// its stored values are. One whose converting step itself did not end
+/// waits for it.
+async fn stopped(
+    control: &Pool,
+    target: &Pool,
+    fences: &[(String, i64)],
+    to: &str,
+    actor: &str,
+) -> Result<String, EvolveRefusal> {
+    let v = Versions::on(control);
+    let mut said = Vec::new();
+    for (tenant, epoch) in fences {
+        let Some(pin) = v.pin_of(tenant).await? else {
+            continue;
+        };
+        if pin.epoch >= *epoch || !crate::evolve::fence_raised(target, tenant, *epoch).await? {
+            continue;
+        }
+        let again = format!("`ordo evolve --tenant {tenant} --to {to}`");
+        let at = match ordo_exec::spacedb::recorded_version(target).await? {
+            ordo_exec::spacedb::TargetVersion::At(at) if pin.version.as_ref() != Some(&at) => at,
+            _ => {
+                said.push(format!(
+                    "Its stored values are converted, so every write to `{tenant}` is refused \
+                     until the step ends. Fix the cause, then run {again}"
+                ));
+                continue;
+            }
+        };
+        let now = ordo_exec::clock::now_secs();
+        said.push(
+            match v.pin_as(tenant, &at, actor, now, PinCause::Move).await {
+                Ok(_) => format!(
+                    "The steps before it ran, and `{tenant}` is served `{at}`. Fix the cause, \
+                     then run {again}"
+                ),
+                Err(e) => format!(
+                    "The steps before it ran, and `{tenant}` could not be moved to `{at}`, the \
+                     version its database is at, so every write to it is refused: {e}. Fix \
+                     that or the cause, then run {again}"
+                ),
+            },
+        );
+    }
+    Ok(said.join(". "))
+}
+
+/// **The fences a path raises**, each with the epoch the version before
+/// may write under no more. Empty when no step on it seals a field or
+/// converts amounts. A tenant that is to be pinned to `to` is fenced at the
+/// epoch of that pin, and one already pinned there at the epoch it has.
+///
+/// **A seal** (increment 13 under live writes) drops the plaintext at its
+/// end, and is the last step before the pin. On a database several tenants
+/// share, every one of them is fenced in the end's transaction and pinned
+/// together after it (increment 11b part 2). A step that converts amounts
+/// ([`crate::evolve::places_step`]) may have steps after it: each runs on
+/// the converted values ([`walk`]).
+async fn pin_fences(
     control: &Pool,
     steps: &[StoredPlan],
     tenants: &[String],
     from: &str,
     to: &str,
 ) -> Result<Vec<(String, i64)>, EvolveRefusal> {
-    let mut found = None;
-    for (i, p) in steps.iter().enumerate() {
-        if crate::evolve::sealing_step(p) {
-            found = Some((i, "seals a field", "a seal"));
-            break;
-        }
-        if crate::evolve::places_step(control, p).await? {
-            found = Some((i, "converts amounts", "a change of places"));
-            break;
-        }
-    }
-    let Some((i, does, what)) = found else {
-        return Ok(Vec::new());
-    };
-    let stop = &steps[i].to;
-    if i + 1 < steps.len() {
-        return Err(EvolveRefusal::Options(format!(
-            "the stored path from `{from}` to `{to}` {does} in the step from `{}` to `{stop}`, \
-             and {what} ends with the tenant's pin. Replay the tenant to `{stop}` first (`ordo \
-             evolve --tenant {tenant} --to {stop}`), then on to `{to}`",
-            steps[i].from,
-            tenant = match tenants {
-                [one] => one.as_str(),
-                _ => "<id>",
-            },
-        )));
-    }
     let v = Versions::on(control);
     let mut out = Vec::new();
+    let mut following = Vec::new();
     for tenant in tenants {
-        let epoch = v.pin_of(tenant).await?.map(|p| p.epoch).unwrap_or(0);
-        out.push((tenant.clone(), epoch + 1));
+        let pin = v.pin_of(tenant).await?;
+        let epoch = pin.as_ref().map(|p| p.epoch).unwrap_or(0);
+        if pin.is_some_and(|p| p.version.as_deref() == Some(to)) {
+            out.push((tenant.clone(), epoch));
+        } else {
+            out.push((tenant.clone(), epoch + 1));
+            following.push(tenant);
+        }
     }
-    Ok(out)
+    let mut fenced = false;
+    for (i, p) in steps.iter().enumerate() {
+        if crate::evolve::sealing_step(p) {
+            fenced = true;
+            if i + 1 < steps.len() && !following.is_empty() {
+                let stop = &p.to;
+                let first: Vec<String> = following
+                    .iter()
+                    .map(|t| format!("`ordo evolve --tenant {t} --to {stop}`"))
+                    .collect();
+                return Err(EvolveRefusal::Options(format!(
+                    "the stored path from `{from}` to `{to}` seals a field in the step from \
+                     `{}` to `{stop}`, and a seal ends with the tenant's pin. Replay the tenant \
+                     to `{stop}` first ({}), then on to `{to}`",
+                    p.from,
+                    first.join(", "),
+                )));
+            }
+        } else if !fenced {
+            fenced = crate::evolve::places_step(control, p).await?;
+        }
+    }
+    Ok(if fenced { out } else { Vec::new() })
 }
 
 /// Put [`pin_fences`]'s fences in a step's context.
-pub(crate) fn fence_with(ctx: &mut StepContext, fences: Vec<(String, i64)>) {
+fn fence_with(ctx: &mut StepContext, fences: Vec<(String, i64)>) {
     let mut it = fences.into_iter();
     ctx.fence = it.next();
     ctx.fences = it.collect();
@@ -387,8 +492,8 @@ async fn gate(
 /// apply path does it as before. A rewriting step is replayed as `ordo
 /// evolve --run` runs it on the deployment's own database: `$renames` keeps
 /// both columns of a rename current for every version writing there. A
-/// seal raises the pin fence of `tenants`, the tenants moving on this
-/// database, to the pin the catch-up gives each next ([`pin_fences`]).
+/// seal or a change of places raises the pin fence of `tenants`: those
+/// moving on this database, or already pinned to `program` ([`walk`]).
 pub async fn forward_database(
     control: &Pool,
     target: &Pool,
@@ -402,27 +507,23 @@ pub async fn forward_database(
         Ok(ordo_exec::spacedb::TargetVersion::At(v)) if v != program.version => v,
         _ => return None,
     };
-    let steps = match crate::evolve::path(control, &from, &program.version).await {
-        Ok(s) if !s.is_empty() => s,
+    match crate::evolve::path(control, &from, &program.version).await {
+        Ok(s) if !s.is_empty() => {}
         _ => return None,
-    };
+    }
     let refused = |e: EvolveRefusal| sa::ForwardRefused {
         class: e.class(),
         why: e.to_string(),
         transient: e.transient(),
     };
-    let mut ctx = ctx.clone();
-    match pin_fences(control, &steps, tenants, &from, &program.version).await {
-        Ok(f) => fence_with(&mut ctx, f),
-        Err(e) => return Some(Err(refused(e))),
-    };
-    let done = match Box::pin(crate::evolve::replay_with(
+    let done = match Box::pin(walk(
         control,
         target,
         label,
+        tenants,
         &program.version,
         actor,
-        &ctx,
+        ctx,
     ))
     .await
     {

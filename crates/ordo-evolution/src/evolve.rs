@@ -203,6 +203,12 @@ pub enum EvolveRefusal {
         to: String,
         issues: Vec<crate::precheck::Issue>,
     },
+    /// The step converted the stored values and then stopped. `now` says
+    /// where that leaves the space and what to run.
+    Stopped {
+        cause: Box<EvolveRefusal>,
+        now: String,
+    },
     /// Another apply holds the deployment.
     Busy,
     /// A database fault outside the version store. Its class and the
@@ -247,6 +253,7 @@ impl EvolveRefusal {
             EvolveRefusal::Stale { .. } => "plan_stale",
             EvolveRefusal::Drifted { .. } => "database_drifted",
             EvolveRefusal::Run { class, .. } => class,
+            EvolveRefusal::Stopped { cause, .. } => cause.class(),
             EvolveRefusal::SignInRemoval { .. } => "sign_in_removal_unapproved",
             EvolveRefusal::PreChecks { .. } => "precheck_failed",
             EvolveRefusal::Busy => "apply_in_progress",
@@ -265,6 +272,7 @@ impl EvolveRefusal {
                 )
             }
             EvolveRefusal::Run { transient, .. } => *transient,
+            EvolveRefusal::Stopped { cause, .. } => cause.transient(),
             EvolveRefusal::Busy | EvolveRefusal::Store(_) => true,
             _ => false,
         }
@@ -290,6 +298,11 @@ impl EvolveRefusal {
                 ErrorCode::SpaceUnavailable,
                 message,
             ),
+            EvolveRefusal::Stopped { cause, .. } => {
+                let mut e = cause.to_exec_error(what);
+                e.message = message;
+                e
+            }
             _ => ExecError::new(ErrorCode::ApplyRefused, message),
         }
     }
@@ -302,6 +315,7 @@ impl ordo_fault::Faulty for EvolveRefusal {
         match self {
             EvolveRefusal::Store(f) => f.class(),
             EvolveRefusal::Version(e) => e.class(),
+            EvolveRefusal::Stopped { cause, .. } => cause.fault_class(),
             _ => ordo_fault::FaultClass::Broken,
         }
     }
@@ -311,6 +325,7 @@ impl std::fmt::Display for EvolveRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EvolveRefusal::Version(e) => write!(f, "{e}"),
+            EvolveRefusal::Stopped { cause, now } => write!(f, "{cause}. {now}"),
             EvolveRefusal::Uncompilable { version, why } => write!(
                 f,
                 "version_uncompilable: version `{version}`'s stored source does not compile \
@@ -389,7 +404,7 @@ impl std::fmt::Display for EvolveRefusal {
                 ..
             } => write!(
                 f,
-                "{class}: the step from `{from}` to `{to}` was not run on database \
+                "{class}: the step from `{from}` to `{to}` did not end on database \
                  `{database}`: {why}"
             ),
             EvolveRefusal::SignInRemoval { removal, approved } => {
@@ -1020,8 +1035,11 @@ fn refuse_places_beside_live_writes(
                         pair.a.version, pair.a.version
                     ),
                     fix: format!(
-                        "make 2 versions: change the places of `{entity}.{field}` in one, and \
-                         the rest of this step in the other"
+                        "make 2 versions: change the places of `{entity}.{field}` in the first, \
+                         and the rest of this step in the second. Then run one step after the \
+                         other: `ordo evolve --from {} --to <first> --run`, and for each tenant \
+                         `ordo evolve --tenant <id> --to <first>`, then the same to the second",
+                        pair.a.version
                     ),
                 })
             }
@@ -2374,11 +2392,25 @@ pub async fn evolve_approved(
 /// edge's newest plan. Never a diff of the two ends. Empty when they are
 /// the same version.
 pub async fn path(pool: &Pool, from: &str, to: &str) -> Result<Vec<StoredPlan>, EvolveRefusal> {
+    path_with(pool, from, to, true).await
+}
+
+/// [`path`], and without `direct` the shortest one that is not the single
+/// step from `from` to `to`.
+async fn path_with(
+    pool: &Pool,
+    from: &str,
+    to: &str,
+    direct: bool,
+) -> Result<Vec<StoredPlan>, EvolveRefusal> {
     if from == to {
         return Ok(Vec::new());
     }
     let mut edges: BTreeMap<String, BTreeMap<String, StoredPlan>> = BTreeMap::new();
     for p in Plans::on(pool).all().await? {
+        if !direct && p.from == from && p.to == to {
+            continue;
+        }
         // Newest wins: `all` is oldest first.
         edges
             .entry(p.from.clone())
@@ -2506,6 +2538,71 @@ pub async fn run_step(
     .await
 }
 
+/// **A step stored before `places_need_own_step` was refused** is still the
+/// shortest path. With another stored path beside it, the refusal's fix
+/// names that path's commands, in order.
+async fn way_round(
+    control: &Pool,
+    label: &str,
+    fences: &[(String, i64)],
+    plan: &StoredPlan,
+    mut e: EvolveRefusal,
+) -> EvolveRefusal {
+    let EvolveRefusal::Errors { errors, .. } = &mut e else {
+        return e;
+    };
+    let Ok(round) = path_with(control, &plan.from, &plan.to, false).await else {
+        return e;
+    };
+    let tenant = fences.first().map_or(label, |(space, _)| space);
+    let commands: Vec<String> = round
+        .iter()
+        .map(|p| match label {
+            "default" => format!("`{}`", run_command(p)),
+            _ => format!("`ordo evolve --tenant {tenant} --to {}`", p.to),
+        })
+        .collect();
+    for error in errors
+        .iter_mut()
+        .filter(|x| x.class == "places_need_own_step")
+    {
+        error.fix = format!(
+            "go through the steps stored beside it: {}",
+            commands.join(", then ")
+        );
+    }
+    e
+}
+
+/// The command that runs a stored step on the deployment's own database.
+fn run_command(p: &StoredPlan) -> String {
+    let places = match p.options.lines().next().map(str::trim) {
+        None | Some("") => String::new(),
+        Some(places) => format!(" --places {places}"),
+    };
+    format!("ordo evolve --from {} --to {}{places} --run", p.from, p.to)
+}
+
+/// Whether `space`'s pin fence on `target` is at `epoch` or past it: a step
+/// that raises it to `epoch` has converted the values there.
+pub(crate) async fn fence_raised(
+    target: &Pool,
+    space: &str,
+    epoch: i64,
+) -> Result<bool, PoolError> {
+    let rows = target
+        .rows(&format!(
+            "SELECT 1 FROM \"$pin_fence\" WHERE \"space\" = {} AND \"epoch\" >= {epoch}",
+            sql_lit(space)
+        ))
+        .await;
+    match rows {
+        Ok(r) => Ok(!r.is_empty()),
+        Err(e) if e.is_missing_table() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// **The first part of a stored step** on one database: the stale check,
 /// the digest re-rendered, the pre-checks, and the expand. `None` when the
 /// database already records the step's to-version. A step that converts
@@ -2549,7 +2646,10 @@ pub(crate) async fn expand_step(
     // renders it.
     options.renames_backfill = true;
     // The stored digest against this release's rendering (D3).
-    let again = Box::pin(render_stored(registry, &a, &b, &options)).await?;
+    let again = match Box::pin(render_stored(registry, &a, &b, &options)).await {
+        Ok(r) => r,
+        Err(e) => return Err(way_round(registry, label, fences, plan, e).await),
+    };
     if again.digest != plan.digest {
         return Err(EvolveRefusal::DigestMismatch {
             from: plan.from.clone(),
@@ -3635,7 +3735,8 @@ pub(crate) fn sealing_step(p: &StoredPlan) -> bool {
 /// **A stored step that converts amounts in place** ([`converts_places`]).
 /// The version before would write at the old places, and nothing in a row
 /// says which places it is at. So the conversion raises the pin fence in
-/// its own transaction, and the step is the last one before the pin.
+/// its own transaction. More steps may follow it before the pin
+/// ([`crate::every_tenant::walk`]).
 pub(crate) async fn places_step(control: &Pool, p: &StoredPlan) -> Result<bool, EvolveRefusal> {
     let options = parse_options(&p.options)?;
     if options.places.is_empty() {
@@ -4104,8 +4205,11 @@ async fn run_evolved(
     let ran = Box::pin(run_step_with(
         pool, pool, "default", &done.plan, caller, &ctx,
     ))
-    .await
-    .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
+    .await;
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(e) => return Err(not_ended(pool, &done.plan, &ctx, e).await),
+    };
     let own_moved = if sealing && !matches!(ran, StepRun::Backfilling { .. }) {
         let at = ordo_exec::clock::now_secs();
         Versions::on(pool)
@@ -4148,6 +4252,36 @@ async fn run_evolved(
         },
     });
     Ok(())
+}
+
+/// A direct run that stopped. Once the values are converted the own space is
+/// fenced and not moved, which the answer says with the command that ends it.
+async fn not_ended(
+    pool: &Pool,
+    plan: &StoredPlan,
+    ctx: &StepContext,
+    cause: EvolveRefusal,
+) -> ExecError {
+    if let Some((home, epoch)) = &ctx.fence {
+        match fence_raised(pool, home, *epoch).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return EvolveRefusal::Stopped {
+                    cause: Box::new(cause),
+                    now: format!(
+                        "The stored values are converted, so `{}` may write no more there, and \
+                         every write to the deployment's own space is refused until the step \
+                         ends. Fix the cause, then run it again: `{}`",
+                        plan.from,
+                        run_command(plan)
+                    ),
+                }
+                .to_exec_error("the plan was stored and its step did not end")
+            }
+            Err(e) => eprintln!("evolve: the pin fence of `{home}` was not read ({e})"),
+        }
+    }
+    cause.to_exec_error("the plan was stored and not run")
 }
 
 /// `plans`: the stored plans, narrowed by `from` and `to`.
@@ -4459,31 +4593,29 @@ async fn replay_pinned(
     })?;
     let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?;
     // `--budget` and `--chunk-rows` reach a step run here too.
-    let mut ctx = move_context(ops, bound).await?;
+    let ctx = move_context(ops, bound).await?;
     // **A seal, or converted amounts, under live writes**: the version
     // before may write no more, so the step raises the tenant's pin fence
     // to the epoch of the pin below. A node still on that version is told
-    // the pin moved. Such a step is the last one before the pin.
-    if let Some(from) = pin.version.as_deref().filter(|f| *f != to) {
-        let steps = path(pool, from, &to)
-            .await
-            .map_err(|e| e.to_exec_error(WHAT))?;
-        let tenants = [tenant.to_string()];
-        let fences = crate::every_tenant::pin_fences(pool, &steps, &tenants, from, &to)
-            .await
-            .map_err(|e| e.to_exec_error(WHAT))?;
-        crate::every_tenant::fence_with(&mut ctx, fences);
-    }
-    let done = Box::pin(replay_with(pool, &target, tenant, &to, caller, &ctx))
-        .await
-        .map_err(|e| e.to_exec_error(WHAT))?;
+    // the pin moved.
+    let tenants = [tenant.to_string()];
+    let done = Box::pin(crate::every_tenant::walk(
+        pool, &target, tenant, &tenants, &to, caller, &ctx,
+    ))
+    .await
+    .map_err(|e| e.to_exec_error(WHAT))?;
     if done.backfilling() {
         // A backfill stopped at its budget: the tenant stays on its
-        // version, and the next replay resumes from the cursor.
+        // version, or on the one its converted values are at, and the next
+        // replay resumes from the cursor.
         drop(lock);
+        let now = v.pin_of(tenant).await.map_err(|e| e.to_exec_error(WHAT))?;
         let mut row = done.to_json();
         row["tenant"] = json!(tenant);
-        row["pinned"] = Value::Null;
+        row["pinned"] = match now.filter(|p| p.epoch != pin.epoch) {
+            Some(p) => json!({ "from": pin.version, "to": p.version, "epoch": p.epoch }),
+            None => Value::Null,
+        };
         return Ok(row);
     }
     holds_version(pool, &target, tenant, &done, &to).await?;

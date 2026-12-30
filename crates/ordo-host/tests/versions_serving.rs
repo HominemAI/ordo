@@ -514,6 +514,29 @@ async fn a_whole_read_racing_the_stream_never_moves_a_pin_back() {
     assert_eq!(d.for_space("spc_a").expect("served").0.version, "0.1.0");
 }
 
+/// **The own space's first pin, made by another node** (a direct run of a
+/// step that converts amounts): this node never read it. The write is
+/// refused in the database, the door reads the own space's pin and writes
+/// once more, and the caller sees one success.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_no_own_pin_reads_it_when_a_write_is_fenced() {
+    let h = harness("ordo_vserve_own_fence").await;
+    for sql in [
+        "CREATE TABLE \"$own_pin\" (\"space\" text PRIMARY KEY, \"version\" text NOT NULL, \
+         \"epoch\" bigint NOT NULL)"
+            .to_string(),
+        format!("INSERT INTO \"$own_pin\" VALUES ('{HERE}', 'v2', 1)"),
+        format!("INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ('{HERE}', 1)"),
+    ] {
+        h.pool.rows(&sql).await.expect("another node's pin");
+    }
+    assert_eq!(h.deployment.for_space(HERE).expect("served").1, None);
+    let (st, body) = create(&h, HERE, OWNER, json!({"owner": OWNER, "title": "here"})).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(h.deployment.pin_of(HERE), Some(("v2".to_string(), 1)));
+    assert_eq!(list(&h, HERE, OWNER).await.len(), 1, "written once");
+}
+
 /// The fence at the executor: a write under an older epoch is refused as
 /// `PinMoved`, typed, retryable, and writes nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -553,7 +576,7 @@ async fn the_fence_refuses_an_older_epoch_with_a_typed_error() {
         matches!(
             pe,
             ordo_exec::PoolError::PinMoved {
-                held: 4,
+                held: Some(4),
                 fence: 5,
                 ..
             }

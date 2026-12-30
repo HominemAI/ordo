@@ -1171,17 +1171,20 @@ impl Executor {
     }
 
     /// **The pin fence** ([`PIN_FENCE_DDL`]), inside the write's own
-    /// transaction. A handle with no epoch, or charged to no space, checks
-    /// nothing.
+    /// transaction. A handle charged to no space checks nothing. A handle
+    /// with no epoch belongs to a node that has read no pin of the space: it
+    /// writes while the space has no fence, which is a deployment that never
+    /// evolved, and is refused once one is there.
     ///
     /// Read without a lock. Under SERIALIZABLE a write that read the old
     /// epoch while a newer writer raised it is ordered before that writer,
     /// which is a write made before the pin moved; a write that starts
     /// after a newer writer committed reads its epoch and is refused.
     async fn check_pin_fence(&self, tx: &TxConn) -> Result<(), PoolError> {
-        let (Some(held), Some(space)) = (self.pool.pin_epoch(), self.pool.charged_space()) else {
+        let Some(space) = self.pool.charged_space() else {
             return Ok(());
         };
+        let held = self.pool.pin_epoch();
         let rows = tx
             .rows(&format!(
                 "SELECT \"epoch\" FROM \"$pin_fence\" WHERE \"space\" = {}",
@@ -1192,16 +1195,18 @@ impl Executor {
             .first()
             .and_then(|r| r.first().cloned().flatten())
             .and_then(|e| e.parse().ok());
-        match fence {
-            Some(f) if f > held => Err(PoolError::PinMoved {
+        match (fence, held) {
+            // `None` is below every epoch.
+            (Some(f), _) if held < Some(f) => Err(PoolError::PinMoved {
                 space: space.to_string(),
                 held,
                 fence: f,
             }),
-            Some(f) if f == held => Ok(()),
+            (_, None) => Ok(()),
+            (Some(f), Some(held)) if f == held => Ok(()),
             // None, or older: this node is the first to write under its
             // epoch, and raises the fence for every node after it.
-            _ => tx
+            (_, Some(held)) => tx
                 .rows(&format!(
                     "INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {held}) \
                      ON CONFLICT (\"space\") DO UPDATE \
@@ -1362,6 +1367,17 @@ impl Executor {
         // than one another node already wrote under writes nothing.
         if let Err(e) = self.check_pin_fence(&tx).await {
             let _ = tx.rollback().await;
+            if e.is_missing_table() {
+                self.pool
+                    .ensure_ddl(PIN_FENCE_DDL)
+                    .await
+                    .map_err(ExecFail::Pool)?;
+                return Err(ExecFail::Pool(PoolError::Serialization(
+                    "the pin fence table was just made; the write runs again"
+                        .to_string()
+                        .into(),
+                )));
+            }
             return Err(ExecFail::Pool(e));
         }
         // Read the journal INSIDE the transaction that will write the

@@ -916,13 +916,15 @@ fn invoices(version: &str, ty: &str) -> String {
 }
 
 /// A write node of `space` over `db` serving `source` under pin `epoch`.
+/// `None`: the node has read no pin of the space.
 struct Writer {
     exec: ordo_exec::Executor,
     fixture: Arc<ordo_conformance::Fixture>,
     log: Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
 }
 
-async fn writer(db: &str, source: &str, space: &str, epoch: i64) -> Writer {
+async fn writer(db: &str, source: &str, space: &str, epoch: impl Into<Option<i64>>) -> Writer {
+    let epoch = epoch.into();
     let f = ordo_conformance::Fixture::from_source(source, "")
         .expect("compiles")
         .in_space(space);
@@ -930,7 +932,10 @@ async fn writer(db: &str, source: &str, space: &str, epoch: i64) -> Writer {
     let pool = Pool::connect(cfg(db)).await.expect("a pool");
     Writer {
         exec: ordo_exec::Executor {
-            pool: pool.for_space(&id).with_pin_epoch(epoch),
+            pool: match epoch {
+                Some(e) => pool.for_space(&id).with_pin_epoch(e),
+                None => pool.for_space(&id),
+            },
             schema: f.schema.clone(),
             registry: f.registry.clone(),
             keys: f.keys.clone(),
@@ -938,7 +943,7 @@ async fn writer(db: &str, source: &str, space: &str, epoch: i64) -> Writer {
         },
         fixture: Arc::new(f),
         log: Arc::new(std::sync::Mutex::new(ordo_conformance::WriteLog::serving(
-            format!("{space}{epoch}_"),
+            format!("{space}{}_", epoch.unwrap_or(-1)),
             Arc::new(|| 1),
         ))),
     }
@@ -1123,4 +1128,431 @@ async fn a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes() {
         "{wrote:?}: stored {}",
         one(&pg, "SELECT total FROM invoice")
     );
+}
+
+/// **A node that never read the own space's pin** (2 replicas): the first
+/// direct run makes that pin, so the other node holds no epoch. It writes
+/// before the run, as on a deployment that never evolved, and after the
+/// conversion it is refused like any older node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_no_pin_writes_no_amount_after_a_direct_rescale() {
+    let (pg, _registry, ops) = shop_deployment("ordo_plans_no_epoch", "money(2)", "money(4)").await;
+    let x = invoices("1.0.0", "money(2)");
+    let old = writer(&pg.db, &x, "home", None).await;
+    old.write(r#"add($label: "before", $total: 29.99)"#)
+        .await
+        .expect("a deployment that never evolved writes with no pin");
+    let writing = tokio::spawn(old.until_refused());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    run(
+        &ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({
+            "from": "1.0.0", "to": "1.1.0", "run": true, "places": "invoice.total=rescale",
+        }),
+    )
+    .await
+    .expect("the step runs");
+    let (landed, why) = writing.await.expect("joins");
+    assert_eq!(amounts(&pg), "299900", "{landed} landed, then: {why}");
+    assert!(landed > 0 && why.contains("pin_moved"), "{landed}: {why}");
+}
+
+/// Every distinct stored amount.
+fn amounts(pg: &Pg) -> String {
+    one(
+        pg,
+        "SELECT string_agg(DISTINCT total::text, ' ' ORDER BY total::text) FROM invoice",
+    )
+}
+
+/// `invoice` at `version`: `total` as `ty`, `label` as `label`, `more`
+/// fields after it.
+fn invoice_with(version: &str, ty: &str, label: &str, more: &str) -> String {
+    invoices(version, ty).replace("label: text\n", &format!("label: {label}\n{more}"))
+}
+
+/// A shop at 1.0.0 (`money(2)`) with the tenant `acme` pinned there on its
+/// own database, 1.1.0 (`money(4)`) and `last` stored, and both steps.
+struct Path {
+    tpg: Pg,
+    registry: Pool,
+    tenant: Pool,
+    ops: Arc<apply_op::DeploymentOps>,
+}
+
+async fn a_path(stem: &str, last: &str) -> Path {
+    let (_pg, registry, _) = shop_deployment(&format!("{stem}_reg"), "money(2)", "money(4)").await;
+    store(&registry, last).await;
+    let (tpg, tenant) = empty(&format!("{stem}_t")).await;
+    let first = Program::compile(&invoices("1.0.0", "money(2)")).expect("compiles");
+    let (_, made) = sa::apply(&tenant, &first, "test", "test").await;
+    made.expect("the tenant's tables");
+    tenants::reserve(&registry, "acme", "acme", "dev:ada", 10, None)
+        .await
+        .expect("reserved");
+    tenants::activate(&registry, "acme", 11)
+        .await
+        .expect("active");
+    Versions::on(&registry)
+        .pin("acme", "1.0.0", "dev:ada", 12)
+        .await
+        .expect("pinned");
+    let ops = apply_op::DeploymentOps::recording(
+        registry.clone(),
+        Arc::new(Routed {
+            control: registry.clone(),
+            acme: tenant.clone(),
+        }),
+        "home",
+        None,
+    );
+    let to = Program::compile(last).expect("compiles").version;
+    for step in [
+        serde_json::json!({ "from": "1.0.0", "to": "1.1.0", "places": "invoice.total=rescale" }),
+        serde_json::json!({
+            "from": "1.1.0", "to": to,
+            "fill": if last.contains("code: text") { "invoice.code=label" } else { "" },
+        }),
+    ] {
+        run(&ops, deploy_ops::EVOLVE, step).await.expect("stores");
+    }
+    Path {
+        tpg,
+        registry,
+        tenant,
+        ops,
+    }
+}
+
+impl Path {
+    async fn pin(&self) -> (String, i64) {
+        let p = Versions::on(&self.registry)
+            .pin_of("acme")
+            .await
+            .expect("reads")
+            .expect("a tenant");
+        (p.version.expect("a pin"), p.epoch)
+    }
+
+    /// `acme` writes as 1.0.0 until it is refused.
+    async fn writing(&self) -> tokio::task::JoinHandle<(usize, String)> {
+        let (_, epoch) = self.pin().await;
+        let x = invoices("1.0.0", "money(2)");
+        let w = writer(&self.tpg.db, &x, "acme", epoch).await;
+        w.write(r#"add($label: "before", $total: 29.99)"#)
+            .await
+            .expect("1.0.0 writes");
+        let task = tokio::spawn(w.until_refused());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        task
+    }
+
+    /// No amount is at the old places, and `acme` writes as `source`.
+    async fn holds(&self, writing: tokio::task::JoinHandle<(usize, String)>, source: &str) {
+        let (landed, why) = writing.await.expect("joins");
+        assert_eq!(amounts(&self.tpg), "299900", "{landed} landed, then: {why}");
+        assert!(why.contains("pin_moved"), "{landed}: {why}");
+        let (version, epoch) = self.pin().await;
+        assert_eq!(version, Program::compile(source).expect("compiles").version);
+        writer(&self.tpg.db, source, "acme", epoch)
+            .await
+            .write(r#"add($label: "after", $total: 29.99)"#)
+            .await
+            .expect("the version it is pinned to writes");
+        assert_eq!(amounts(&self.tpg), "299900");
+    }
+}
+
+fn with_memo() -> String {
+    invoice_with("1.2.0", "money(4)", "text", "  memo: text?\n")
+}
+
+/// **A rescale in the middle of a path** is walked in one replay: the
+/// conversion fences the version before, and the pin follows the last step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_walks_a_path_with_a_rescale_in_the_middle() {
+    let p = a_path("ordo_plans_mid", &with_memo()).await;
+    let writing = p.writing().await;
+    let r = run(
+        &p.ops,
+        deploy_ops::REPLAY,
+        serde_json::json!({ "tenant": "acme", "to": "1.2.0" }),
+    )
+    .await
+    .expect("replays");
+    assert_eq!(row(&r)["steps"].as_array().unwrap().len(), 2);
+    p.holds(writing, &with_memo()).await;
+}
+
+/// **A rollout moves a tenant through the same path**, with no command run
+/// by hand for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollout_moves_a_tenant_through_a_rescale_in_the_middle() {
+    use ordo_host::rollouts::{self, Rollouts, StartOptions, Strategy};
+    let p = a_path("ordo_plans_roll", &with_memo()).await;
+    for step in [
+        serde_json::json!({
+            "from": "1.0.0", "to": "1.1.0", "run": true, "places": "invoice.total=rescale",
+        }),
+        serde_json::json!({ "from": "1.1.0", "to": "1.2.0", "run": true }),
+    ] {
+        run(&p.ops, deploy_ops::EVOLVE, step)
+            .await
+            .expect("the deployment's own database");
+    }
+    let writing = p.writing().await;
+    let now = 1_762_344_000;
+    Rollouts::on(&p.registry)
+        .start(
+            "1.2.0",
+            &StartOptions {
+                strategy: Some(Strategy::All),
+                ..Default::default()
+            },
+            OWNER,
+            now,
+        )
+        .await
+        .expect("starts");
+    let t = rollouts::tick(&p.ops, "node-a", now).await.expect("tick");
+    assert_eq!(t.moved, ["acme"], "{t:?}");
+    p.holds(writing, &with_memo()).await;
+}
+
+/// **The catch-up brings a tenant's database through the same path**: one
+/// that is moving, and one already pinned to the serving version, whose
+/// fence is its own pin's epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catch_up_walks_a_rescale_in_the_middle() {
+    for pinned_ahead in [false, true] {
+        let p = a_path(
+            &format!("ordo_plans_catch{}", pinned_ahead as u8),
+            &with_memo(),
+        )
+        .await;
+        let writing = p.writing().await;
+        let v = Versions::on(&p.registry);
+        if pinned_ahead {
+            v.pin("acme", "1.2.0", "dev:ada", 13).await.expect("pinned");
+        }
+        let program = Program::compile(&with_memo()).expect("compiles");
+        ordo_host::every_tenant::forward_database(
+            &p.registry,
+            &p.tenant,
+            "acme",
+            &["acme".to_string()],
+            &program,
+            "test",
+            &Default::default(),
+        )
+        .await
+        .expect("a stored path")
+        .expect("walked");
+        if !pinned_ahead {
+            v.pin("acme", "1.2.0", "dev:ada", 13).await.expect("pinned");
+        }
+        p.holds(writing, &with_memo()).await;
+    }
+}
+
+/// **A path that stops after the conversion** leaves the tenant on the
+/// version its amounts are at, serving, and not on one that reads them
+/// wrong. The step after it is refused here: 2 rows share a label.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_that_stops_after_a_rescale_leaves_the_tenant_where_its_amounts_are() {
+    let last = invoice_with("1.2.0", "money(4)", "text unique", "");
+    let p = a_path("ordo_plans_stops", &last).await;
+    let (_, epoch) = p.pin().await;
+    let old = writer(&p.tpg.db, &invoices("1.0.0", "money(2)"), "acme", epoch).await;
+    for _ in 0..2 {
+        old.write(r#"add($label: "same", $total: 29.99)"#)
+            .await
+            .expect("1.0.0 writes");
+    }
+    let writing = p.writing().await;
+    let e = run(
+        &p.ops,
+        deploy_ops::REPLAY,
+        serde_json::json!({ "tenant": "acme", "to": "1.2.0" }),
+    )
+    .await
+    .expect_err("2 rows share a label");
+    assert!(
+        e.message.contains("`acme` is served `1.1.0`"),
+        "{}",
+        e.message
+    );
+    p.holds(writing, &invoices("1.1.0", "money(4)")).await;
+}
+
+/// **Back from a rescale** by a stored reverse step: the newer version is
+/// fenced the same way, and every amount is at the older places.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_back_from_a_rescale_leaves_no_amount_at_the_newer_places() {
+    let p = a_path("ordo_plans_back", &with_memo()).await;
+    let replay = |to: &str| {
+        let (ops, body) = (
+            p.ops.clone(),
+            serde_json::json!({ "tenant": "acme", "to": to }),
+        );
+        async move { run(&ops, deploy_ops::REPLAY, body).await.expect("replays") }
+    };
+    replay("1.1.0").await;
+    let (_, epoch) = p.pin().await;
+    let new = writer(&p.tpg.db, &invoices("1.1.0", "money(4)"), "acme", epoch).await;
+    new.write(r#"add($label: "before", $total: 29.99)"#)
+        .await
+        .expect("1.1.0 writes");
+    run(
+        &p.ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({ "from": "1.1.0", "to": "1.0.0", "places": "invoice.total=rescale" }),
+    )
+    .await
+    .expect("the reverse step stores");
+    let writing = tokio::spawn(new.until_refused());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    replay("1.0.0").await;
+    let (landed, why) = writing.await.expect("joins");
+    assert_eq!(amounts(&p.tpg), "2999", "{landed} landed, then: {why}");
+    assert!(why.contains("pin_moved"), "{landed}: {why}");
+    let (_, epoch) = p.pin().await;
+    writer(&p.tpg.db, &invoices("1.0.0", "money(2)"), "acme", epoch)
+        .await
+        .write(r#"add($label: "after", $total: 29.99)"#)
+        .await
+        .expect("1.0.0 writes again");
+    assert_eq!(amounts(&p.tpg), "2999");
+}
+
+/// **A restart between the run and the activation** boots: the active
+/// version is at other places than the deployment's own database, which
+/// holds the version the own space is pinned to. A database that fits
+/// neither is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_boots_between_a_direct_rescale_and_its_activation() {
+    let (pg, registry, ops) = shop_deployment("ordo_plans_boot", "money(2)", "money(4)").await;
+    run(
+        &ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({
+            "from": "1.0.0", "to": "1.1.0", "run": true, "places": "invoice.total=rescale",
+        }),
+    )
+    .await
+    .expect("the step runs");
+    let f = ordo_conformance::Fixture::from_source(&invoices("1.0.0", "money(2)"), "")
+        .expect("compiles");
+    let boot = || {
+        ordo_host::deploy::load_active(
+            &registry,
+            // The shape gate dials its own connections.
+            Box::leak(Box::new(cfg(&pg.db))),
+            f.keys.clone(),
+            ordo_conformance::fixture_space(),
+        )
+    };
+    let up = boot().await.expect("the host boots");
+    assert_eq!(up.version(), "1.0.0", "active waits for the activation");
+
+    pg.exec("UPDATE \"$places\" SET places = 3")
+        .expect("amounts at places no version declares");
+    let why = boot().await.err().expect("refused").to_string();
+    assert!(why.contains("money(3)"), "{why}");
+}
+
+/// **A direct step stored before it was refused** still is the shortest
+/// path. The refusal names the commands that go round it, and they work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_step_that_needs_its_own_step_names_the_way_round() {
+    let p = a_path(
+        "ordo_plans_round",
+        &invoice_with("1.2.0", "money(4)", "text", "  code: text\n")
+            .replace("total: $total }", "total: $total, code: $label }"),
+    )
+    .await;
+    p.registry
+        .rows(
+            "INSERT INTO \"$plans\" (from_version, to_version, digest, options, receipt, \
+             actor, at) SELECT a.from_version, b.to_version, a.digest, a.options || b.options, \
+             a.receipt, a.actor, a.at FROM \"$plans\" a, \"$plans\" b \
+             WHERE a.to_version = '1.1.0' AND b.to_version = '1.2.0'",
+        )
+        .await
+        .expect("the direct step, as an older Ordo stored it");
+    let e = run(
+        &p.ops,
+        deploy_ops::REPLAY,
+        serde_json::json!({ "tenant": "acme", "to": "1.2.0" }),
+    )
+    .await
+    .expect_err("the direct step");
+    for said in [
+        "places_need_own_step",
+        "`ordo evolve --tenant acme --to 1.1.0`, then `ordo evolve --tenant acme --to 1.2.0`",
+    ] {
+        assert!(e.message.contains(said), "{}", e.message);
+    }
+    for to in ["1.1.0", "1.2.0"] {
+        run(
+            &p.ops,
+            deploy_ops::REPLAY,
+            serde_json::json!({ "tenant": "acme", "to": to }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("--to {to}: {}", e.message));
+    }
+}
+
+/// **The conversion landed and the step did not end**: here a table holds
+/// the new index's name. The refusal says the amounts are converted and
+/// writes wait, and the command it names finishes the step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescale_whose_step_did_not_end_says_so_and_runs_again() {
+    let (pg, registry, ops) = shop_deployment("ordo_plans_half", "money(2)", "money(4)").await;
+    store(
+        &registry,
+        &invoice_with("1.2.0", "money(4)", "text index", ""),
+    )
+    .await;
+    let old = writer(&pg.db, &invoices("1.0.0", "money(2)"), "home", 0).await;
+    old.write(r#"add($label: "before", $total: 29.99)"#)
+        .await
+        .expect("1.0.0 writes");
+    let mut step = serde_json::json!({
+        "from": "1.0.0", "to": "1.2.0", "places": "invoice.total=rescale",
+    });
+    let stored = row(&run(&ops, deploy_ops::EVOLVE, step.clone())
+        .await
+        .expect("stores"));
+    let sql = stored["receipt"].to_string();
+    let at = sql.find("CREATE INDEX").expect("an index in the step");
+    let name = sql[at..]
+        .split("invoice")
+        .nth(1)
+        .map(|rest| format!("invoice{}", rest.split(['\\', ' ']).next().unwrap()))
+        .unwrap();
+    pg.exec(&format!("CREATE TABLE \"{name}\" (x int)"))
+        .expect("in the way");
+    step["run"] = true.into();
+    let e = run(&ops, deploy_ops::EVOLVE, step.clone())
+        .await
+        .expect_err("the index is not made");
+    assert_eq!(amounts(&pg), "299900", "{}", e.message);
+    for said in [
+        "The stored values are converted",
+        "`ordo evolve --from 1.0.0 --to 1.2.0 --places invoice.total=rescale --run`",
+    ] {
+        assert!(e.message.contains(said), "{}", e.message);
+    }
+    assert!(!e.message.contains("not run"), "{}", e.message);
+    pg.exec(&format!("DROP TABLE \"{name}\""))
+        .expect("out of the way");
+    run(&ops, deploy_ops::EVOLVE, step).await.expect("ends");
+    assert_eq!(
+        Versions::on(&registry).own_pin().await.expect("read"),
+        Some(("home".into(), "1.2.0".into(), 1))
+    );
+    assert_eq!(amounts(&pg), "299900");
 }

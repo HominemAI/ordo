@@ -263,8 +263,8 @@ pub enum PoolError {
     /// before it answers.
     PinMoved {
         space: String,
-        /// The epoch this node wrote under.
-        held: i64,
+        /// The epoch this node wrote under. `None`: it had read no pin.
+        held: Option<i64>,
         /// The epoch the tenant's database records.
         fence: i64,
     },
@@ -578,8 +578,9 @@ impl PoolError {
             ),
             PoolError::PinMoved { space, held, fence } => format!(
                 "tenant `{space}` is pinned under epoch {fence} and this node \
-                 wrote under {held}, so nothing was written. The node reads the pin again \
-                 and the request can be sent again"
+                 wrote under {}, so nothing was written. The node reads the pin again \
+                 and the request can be sent again",
+                held.map_or("none".to_string(), |e| e.to_string())
             ),
             PoolError::NewerForm(e) => e.to_string(),
         }

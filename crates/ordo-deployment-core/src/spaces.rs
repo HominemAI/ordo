@@ -1385,14 +1385,11 @@ impl Spaces {
             Err(e) => eprintln!("space {space}: the grants moves killed were not read ({e})"),
         }
         match ordo_evolution::versions::Versions::on(self.witness.pool())
-            .pin_of(space)
+            .served_pin(space)
             .await
         {
-            Ok(Some(ordo_evolution::versions::Pin {
-                version: Some(v),
-                epoch,
-            })) => self.deployment.note_pin(space, &v, epoch, 0),
-            Ok(_) => false,
+            Ok(Some((v, epoch))) => self.deployment.note_pin(space, &v, epoch, 0),
+            Ok(None) => false,
             Err(e) => {
                 eprintln!("space {space}: its pin could not be read again ({e})");
                 false

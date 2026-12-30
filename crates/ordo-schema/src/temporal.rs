@@ -336,7 +336,7 @@ pub fn shift_datetime(
     unit: DurationUnit,
 ) -> Option<((i32, u8, u8), u32)> {
     let (day, ms) = shift(day, i128::from(second) * 1000, n, unit)?;
-    (ms % 1000 == 0).then(|| (day, (ms / 1000) as u32))
+    (ms % 1000 == 0).then_some((day, (ms / 1000) as u32))
 }
 
 // ── over source, where nothing has been bound yet ────────────────────────

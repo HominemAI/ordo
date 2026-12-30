@@ -996,7 +996,9 @@ are 7000 tenants?"
   included (`evolve::finish_started`), and pins it. An import and a clone
   write under a pin (`Versions::handle_of`). A read whose snapshot holds
   the fence and moved amounts is refused (`Executor::rows_at_position`),
-  and so is an export (`ExportError::PlacesMoved`). Tests: `stored_plans.rs`
+  and so is an export (`ExportError::PlacesMoved`). A page token's money key
+  carries its places, so page 2 never seeks 2999 among 299900s
+  (`cursor_at_places`). Tests: `stored_plans.rs`
   (`a_rescale_run_directly_leaves_no_amount_at_the_old_places`,
   `a_tenants_rescale_leaves_no_amount_at_the_old_places`,
   `a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes`,

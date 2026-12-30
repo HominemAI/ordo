@@ -197,27 +197,17 @@ fn all_29_99(totals: &[f64]) -> bool {
     !totals.is_empty() && totals.iter().all(|t| (t - 29.99).abs() < 1e-9)
 }
 
-fn stored(pg: &Pg) -> String {
-    pg.query("SELECT string_agg(DISTINCT total::text, ' ') FROM invoice")
-        .expect("read")[0][0]
-        .clone()
-        .unwrap_or_default()
-}
-
-/// **2 hosts serve while a third process converts the amounts**, and a host
-/// that boots before the activation serves too. Every amount stored is
-/// 29.99 at 4 places, and every answer on the way is 29.99.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_hosts_across_a_direct_rescale_and_one_booted_after_it() {
-    let pg = Pg::scoped("ordo_rescale_hosts");
+/// The deployment at 1.0.0 with 1.1.0 stored, and its own space's owner.
+async fn deployment(stem: &str, at: impl Fn(&str, u8) -> String) -> (Pg, Pool) {
+    let pg = Pg::scoped(stem);
     let pool = Pool::connect(pg_cfg(&pg.db)).await.expect("pool");
     tenants::ensure_table(&pool).await.expect("$spaces");
+    let first = Program::compile(&at("1.0.0", 2)).expect("compiles");
     let pools = SinglePool::new(pool.clone());
-    let first = Program::compile(&shop("1.0.0", 2)).expect("compiles");
     apply_op::run_program(&pool, &pools, &first, vec![], "dev:ada", "t", true)
         .await
         .expect("applies");
-    let next = Program::compile(&shop("1.1.0", 4)).expect("compiles");
+    let next = Program::compile(&at("1.1.0", 4)).expect("compiles");
     ordo_exec::registry::store(
         &pool,
         &ordo_exec::registry::Artifact {
@@ -244,6 +234,35 @@ async fn two_hosts_across_a_direct_rescale_and_one_booted_after_it() {
     )
     .await
     .expect("provisions");
+    (pg, pool)
+}
+
+/// The direct run, by a process of its own.
+async fn rescale(pool: &Pool, from: &str, to: &str) {
+    let pools = Arc::new(SinglePool::new(pool.clone()));
+    let ops = apply_op::DeploymentOps::recording(pool.clone(), pools, HOME, None);
+    let step = json!({
+        "from": from, "to": to, "run": true, "places": "invoice.total=rescale",
+    });
+    let bound = BoundParams(step.as_object().unwrap().clone());
+    deploy_ops::execute(&ops, None, deploy_ops::EVOLVE, HOME, &bound, "dev:ada")
+        .await
+        .expect("the step runs");
+}
+
+fn stored(pg: &Pg) -> String {
+    pg.query("SELECT string_agg(DISTINCT total::text, ' ') FROM invoice")
+        .expect("read")[0][0]
+        .clone()
+        .unwrap_or_default()
+}
+
+/// **2 hosts serve while a third process converts the amounts**, and a host
+/// that boots before the activation serves too. Every amount stored is
+/// 29.99 at 4 places, and every answer on the way is 29.99.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_hosts_across_a_direct_rescale_and_one_booted_after_it() {
+    let (pg, pool) = deployment("ordo_rescale_hosts", shop).await;
 
     let (a, b) = (boot(&pg.db, "a").await, boot(&pg.db, "b").await);
     a.adds_soon("a before").await;
@@ -281,14 +300,7 @@ async fn two_hosts_across_a_direct_rescale_and_one_booted_after_it() {
         }));
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let ops = apply_op::DeploymentOps::recording(pool.clone(), Arc::new(pools), HOME, None);
-    let step = json!({
-        "from": "1.0.0", "to": "1.1.0", "run": true, "places": "invoice.total=rescale",
-    });
-    let bound = BoundParams(step.as_object().unwrap().clone());
-    deploy_ops::execute(&ops, None, deploy_ops::EVOLVE, HOME, &bound, "dev:ada")
-        .await
-        .expect("the step runs");
+    rescale(&pool, "1.0.0", "1.1.0").await;
     a.adds_soon("a after").await;
     b.adds_soon("b after").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -307,4 +319,82 @@ async fn two_hosts_across_a_direct_rescale_and_one_booted_after_it() {
         assert!(all_29_99(&t), "{t:?}");
     }
     assert_eq!(stored(&pg), "299900");
+}
+
+/// [`shop`], with 2 lists ordered by an amount neither answers.
+fn listed(version: &str, places: u8) -> String {
+    format!(
+        "{}\nop up =\n  invoice[label]\n  sort total\n\n\
+         op down =\n  invoice[label]\n  sort -total\n",
+        shop(version, places)
+    )
+}
+
+/// **Page 2 over a rescale is refused, never answered from the old place**
+/// (third review of PR 295). The page token holds the last amount as it was
+/// stored, 2999, and the amounts are 299900 now, so one list repeats rows
+/// and the other leaves them out. Asked of a node that heard of the move,
+/// and, on the way back, of one that has not and reads the pin again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_page_over_a_rescale_starts_the_list_again() {
+    let (pg, pool) = deployment("ordo_rescale_pages", listed).await;
+    // Never served, so it hears of no pin by the stream.
+    let rt = runtime::assemble(config(&pg.db, "deaf"))
+        .await
+        .unwrap_or_else(|e| panic!("did not boot: {e}"));
+    let _ = rt
+        .keys
+        .create_space(&ordo_crypto::SpaceId(HOME.to_string()));
+    let next = ordo_host::deploy::verify_embedded_pinned(
+        Fixture::from_source(&listed("1.1.0", 4), "").expect("compiles"),
+        &pool,
+        &pg_cfg(&pg.db),
+        rt.keys.clone(),
+        ordo_crypto::SpaceId(HOME.into()),
+        "1.1.0",
+    )
+    .await
+    .expect("1.1.0 loads beside 1.0.0");
+    rt.deployment.install(next);
+    let host = Host {
+        app: runtime::door(&rt),
+        serving: tokio::spawn(async {}),
+    };
+    for i in 0..60 {
+        let row = json!({ "label": format!("r{i:02}"), "total": format!("{}.00", i + 1) });
+        let (status, body) = host.call("POST", "add", row).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let old = second_pages(&host).await;
+    rescale(&pool, "1.0.0", "1.1.0").await;
+    // As the pin stream tells it.
+    rt.deployment.note_pin(HOME, "1.1.0", 1, 0);
+    for page in &old {
+        let (status, body) = host.call("GET", page, Value::Null).await;
+        assert_eq!(body["error"]["code"], "version_skew", "{status} {body}");
+    }
+
+    // Back again, and this node is told nothing.
+    let old = second_pages(&host).await;
+    rescale(&pool, "1.1.0", "1.0.0").await;
+    let (status, body) = host.call("GET", &old[0], Value::Null).await;
+    assert_eq!(body["error"]["code"], "server_busy", "{status} {body}");
+    for page in &old {
+        let (status, body) = host.call("GET", page, Value::Null).await;
+        assert_eq!(body["error"]["code"], "version_skew", "{status} {body}");
+    }
+    second_pages(&host).await;
+}
+
+/// The call for page 2 of each list, page 1 answered now.
+async fn second_pages(host: &Host) -> Vec<String> {
+    let mut out = Vec::new();
+    for op in ["up", "down"] {
+        let (status, body) = host.call("GET", op, Value::Null).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["rows"].as_array().map(Vec::len), Some(50));
+        let page = body["next"].as_str().expect("a second page");
+        out.push(format!("{op}?$page={page}"));
+    }
+    out
 }

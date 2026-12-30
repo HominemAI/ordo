@@ -1544,12 +1544,11 @@ pub async fn import_space(
     // import minted is accounted for, and any row it did not is somebody
     // else's, which is the merge nobody has ruled a policy for.
     for (name, _) in &planned {
-        let live = count_rows(&exec.pool, &space, name).await?;
-        let mine = count_mapped(&exec.pool, &space, req.name, name).await?;
-        if live > mine {
+        let others = rows_of_others(&exec.pool, &space, req.name, name).await?;
+        if others > 0 {
             return Err(ImportError::SpaceNotEmpty {
                 entity: name.clone(),
-                rows: live - mine,
+                rows: others,
             });
         }
     }
@@ -2712,6 +2711,34 @@ async fn load_mapping(
 }
 
 /// Rows of `entity` in this space that **this import** minted.
+/// How many rows of `entity` the import `import` did not write.
+pub async fn rows_of_others(
+    pool: &Pool,
+    space: &SpaceId,
+    import: &str,
+    entity: &str,
+) -> Result<i64, ImportError> {
+    ensure_importmap(pool).await?;
+    let live = count_rows(pool, space, entity).await?;
+    Ok((live - count_mapped(pool, space, import, entity).await?).max(0))
+}
+
+/// How many of `schema`'s rows the import `name` has written to `space`,
+/// from its own mapping. An import that never began wrote none.
+pub async fn written(
+    pool: &Pool,
+    space: &SpaceId,
+    name: &str,
+    schema: &ordo_schema::Schema,
+) -> Result<i64, ImportError> {
+    ensure_importmap(pool).await?;
+    let mut n = 0;
+    for e in schema.entities.iter().filter(|e| !e.platform) {
+        n += count_mapped(pool, space, name, &e.name).await?;
+    }
+    Ok(n)
+}
+
 async fn count_mapped(
     pool: &Pool,
     space: &SpaceId,

@@ -181,19 +181,21 @@ impl ExitOps {
     /// **The version `space` is served**: the one it is pinned to, or the
     /// active version for a space with no pin (`plan-versions.md` §1.3).
     ///
+    /// The deployment's own space has a pin too (`$own_pin`): a step run on
+    /// its database moves it before the activation.
+    ///
     /// The tenant's own version and never the active one: a tenant pinned
     /// to an older version holds rows of that version's shape, and reading
     /// them with the active version's columns fails on a column its
     /// database never had (Reported fix, 2026-11-24).
     async fn stored_for(&self, space: &str) -> Result<registry::Artifact, ExecError> {
         let v = Versions::on(&self.pool);
-        let pinned = match v.pin_of(space).await {
-            Ok(p) => p.and_then(|p| p.version),
-            Err(e) if e.is_missing_table() => None,
-            Err(e) => return Err(store_fault("the tenant's pin", e.class(), &e)),
-        };
+        let pinned = v
+            .served_pin(space)
+            .await
+            .map_err(|e| store_fault("the tenant's pin", e.class(), &e))?;
         let stored = match pinned {
-            Some(version) => v
+            Some((version, _)) => v
                 .get(&version)
                 .await
                 .map_err(|e| store_fault("the artifact registry", e.class(), &e))?,
@@ -275,7 +277,8 @@ impl ExitOps {
     /// always did. One exported on another version X:
     ///
     /// - X stored, not revoked, served and not below `versions.minimum`,
-    ///   the space holds no rows, and its database is the shape of X: the
+    ///   the space holds no rows but this import's own, and its database is
+    ///   the shape of X, its amounts at X's places: the
     ///   space is pinned to X, cause `restore`, before a row is written,
     ///   and the rows load under X. It serves X and moves on like any
     ///   tenant behind. A resumed import finds the pin on X already.
@@ -288,6 +291,7 @@ impl ExitOps {
     async fn import_version(
         &self,
         space: &str,
+        name: &str,
         dir: &std::path::Path,
         pool: &Pool,
         caller: &str,
@@ -315,8 +319,14 @@ impl ExitOps {
             Ok(_) => {}
             // Newer than every version, or a space with no pin to move:
             // the import's own version check refuses it.
-            Err(registry::VersionRefusal::RestoreNotStored { newer: true, .. })
-            | Err(registry::VersionRefusal::NoTenant { .. }) => return Ok((current, None)),
+            Err(registry::VersionRefusal::RestoreNotStored { newer: true, .. }) => {
+                return Ok((current, None))
+            }
+            Err(registry::VersionRefusal::NoTenant { .. }) => {
+                self.refuse_own_places(space, pool, &wanted, &current)
+                    .await?;
+                return Ok((current, None));
+            }
             Err(registry::VersionRefusal::RestoreNotStored { stored, .. }) => {
                 return Err(import_refused(format!(
                     "version_not_stored: the bundle was exported from {wanted}, which this \
@@ -340,6 +350,7 @@ impl ExitOps {
             .schema;
         let restore = Restore {
             space,
+            name,
             pool,
             schema: &schema,
             wanted: &wanted,
@@ -366,12 +377,60 @@ impl ExitOps {
     }
 }
 
+impl ExitOps {
+    /// A bundle of `wanted` into the deployment's own space, whose amounts a
+    /// step converted since: refused with the step that converts them back.
+    /// Any other difference is the import's own version check to refuse.
+    async fn refuse_own_places(
+        &self,
+        space: &str,
+        pool: &Pool,
+        wanted: &str,
+        current: &registry::Artifact,
+    ) -> Result<(), ExecError> {
+        let stored = Versions::on(&self.pool)
+            .get(wanted)
+            .await
+            .map_err(|e| store_fault("the artifact registry", e.class(), &e))?;
+        let Some(f) = stored.and_then(|a| crate::Fixture::from_source(&a.source, "").ok()) else {
+            return Ok(());
+        };
+        refuse_other_places(space, pool, &f.schema, wanted, current, true).await
+    }
+}
+
+/// Refused while the space's amounts are at other places than `wanted`
+/// declares, which the shape does not say.
+async fn refuse_other_places(
+    space: &str,
+    pool: &Pool,
+    schema: &ordo_schema::Schema,
+    wanted: &str,
+    current: &registry::Artifact,
+    own: bool,
+) -> Result<(), ExecError> {
+    let held = ordo_exec::migrate::held_places(pool)
+        .await
+        .map_err(|e| store_fault("the space's database", e.class(), &e))?;
+    match step_back(space, &current.version, wanted, schema, &held, own) {
+        None => Ok(()),
+        Some(back) => Err(import_refused(format!(
+            "version_unfit: the bundle was exported from {wanted}, and this space's amounts are \
+             at {}'s places. The deployment owner moves the space back first: {back}. Then send \
+             the same bundle under the same name. Nothing was written",
+            current.version
+        ))),
+    }
+}
+
 /// What an import onto another version is checked against: the space, its
 /// database, the bundle's version and its schema, and the version the space
 /// is served now.
 #[derive(Clone, Copy)]
 struct Restore<'a> {
     space: &'a str,
+    /// The import's name.
+    name: &'a str,
     pool: &'a Pool,
     schema: &'a ordo_schema::Schema,
     wanted: &'a str,
@@ -379,10 +438,12 @@ struct Restore<'a> {
 }
 
 /// Refused while the space holds a row of any of the bundle version's
-/// entities.
+/// entities that this import did not write itself. An import a move stopped
+/// goes on, as one stopped by a crash does.
 async fn refuse_unless_empty(restore: &Restore<'_>) -> Result<(), ExecError> {
     let Restore {
         space,
+        name,
         pool,
         schema,
         wanted,
@@ -396,19 +457,10 @@ async fn refuse_unless_empty(restore: &Restore<'_>) -> Result<(), ExecError> {
         {
             continue;
         }
-        let rows = pool
-            .rows(&format!(
-                "SELECT count(*) FROM \"{}\" WHERE \"$space\" = {}",
-                e.name,
-                ordo_exec::sql_lit(space)
-            ))
+        let sid = SpaceId(space.to_string());
+        let n = ordo_exec::import::rows_of_others(pool, &sid, name, &e.name)
             .await
-            .map_err(|e| store_fault("the space's database", e.class(), &e))?;
-        let n: i64 = rows
-            .first()
-            .and_then(|r| r.first().cloned().flatten())
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
+            .map_err(import_refusal)?;
         if n > 0 {
             return Err(import_refused(format!(
                 "space_not_empty: the bundle was exported from {wanted} and this space is \
@@ -424,12 +476,14 @@ async fn refuse_unless_empty(restore: &Restore<'_>) -> Result<(), ExecError> {
 /// Refused unless the space's database is the bundle version's shape.
 async fn refuse_unless_fits(restore: &Restore<'_>) -> Result<(), ExecError> {
     let Restore {
+        space,
         pool,
         schema,
         wanted,
         current,
         ..
     } = *restore;
+    refuse_other_places(space, pool, schema, wanted, current, false).await?;
     let shape = ordo_exec::migrate::live_shape(pool, pool.schema())
         .await
         .map_err(|e| store_fault("the space's database", e.class(), &e))?;
@@ -732,21 +786,31 @@ impl ExitOps {
 
         let sid = SpaceId(space.to_string());
         let pool = self.space_pool(&sid).await?;
-        let (artifact, pinned) = self.import_version(space, &dir, &pool, caller).await?;
-        // The rows go in under the pin the version was read from. A move
-        // that converts the space's amounts meanwhile fences this handle.
-        let pool = Versions::on(&self.pool)
-            .handle_of(&pool, &sid, &artifact.version)
-            .await
-            .map_err(|e| match &e {
-                registry::VersionRefusal::Store(p) if pin_moved(p) => {
-                    space_moving(space, &artifact.version)
-                }
-                _ => store_fault("the tenant's pin", e.class(), &e),
-            })?;
+        let (artifact, pinned) = self
+            .import_version(space, name, &dir, &pool, caller)
+            .await?;
         let fixture = self.fixture_of(&artifact, space)?;
+        // The rows go in under the pin the version was read from. Any move
+        // of the space fences this handle once a node writes under it.
+        let stopped = Stopped {
+            space,
+            name,
+            version: &artifact.version,
+            schema: &fixture.schema,
+            pool: &pool,
+        };
+        let handle = Versions::on(&self.pool)
+            .handle_of(&pool, &sid, &artifact.version)
+            .await;
+        let handle = match handle {
+            Ok(h) => h,
+            Err(registry::VersionRefusal::Store(p)) if pin_moved(&p) => {
+                return Err(self.import_stopped(stopped).await)
+            }
+            Err(e) => return Err(store_fault("the tenant's pin", e.class(), &e)),
+        };
         let exec = ordo_exec::Executor {
-            pool,
+            pool: handle,
             schema: fixture.schema.clone(),
             registry: fixture.registry.clone(),
             keys: self.keys.clone(),
@@ -763,7 +827,7 @@ impl ExitOps {
             &exec,
             &ordo_exec::import::ImportRequest {
                 name,
-                fixture,
+                fixture: fixture.clone(),
                 artifact: &artifact,
                 caller,
                 batch: ordo_exec::import::BATCH,
@@ -772,13 +836,14 @@ impl ExitOps {
             },
             &source,
         )
-        .await
-        .map_err(|e| match &e {
-            ordo_exec::import::ImportError::Store(p) if pin_moved(p) => {
-                space_moving(space, &artifact.version)
+        .await;
+        let report = match report {
+            Ok(r) => r,
+            Err(ordo_exec::import::ImportError::Store(p)) if pin_moved(&p) => {
+                return Err(self.import_stopped(stopped).await)
             }
-            _ => import_refusal(e),
-        })?;
+            Err(e) => return Err(import_refusal(e)),
+        };
 
         // Recorded on success only, on `export`'s reasoning read the other
         // way round. An export that refused disclosed nothing; an import
@@ -1093,19 +1158,109 @@ fn pin_moved(e: &ordo_exec::PoolError) -> bool {
     matches!(e, ordo_exec::PoolError::PinMoved { .. })
 }
 
-/// The space is moving off `version`, which reads and writes its rows no
-/// more: an import stops, with what lets it go on.
-fn space_moving(space: &str, version: &str) -> ExecError {
-    ExecError::new(
-        ErrorCode::SpaceUnavailable,
-        format!(
-            "pin_moved: space `{space}` is moving from version `{version}` to another one, so \
-             nothing more was imported. Send the request again when the move has ended. For an \
-             import of a bundle from `{version}`, the deployment owner first moves the space \
-             back (`ordo evolve --tenant {space} --to {version}`); the same bundle under the \
-             same name then goes on where it stopped"
-        ),
-    )
+/// An import the space's move stopped.
+struct Stopped<'a> {
+    space: &'a str,
+    /// The import's name, which a run again goes on under.
+    name: &'a str,
+    /// The version its rows were written as.
+    version: &'a str,
+    schema: &'a ordo_schema::Schema,
+    pool: &'a Pool,
+}
+
+impl ExitOps {
+    /// **Why an import stopped when its space moved, and how it goes on.**
+    /// The rows it wrote stay, each batch whole. A bundle loads only on the
+    /// version it was exported from, so the space goes back to that version
+    /// and the same bundle under the same name ends there.
+    async fn import_stopped(&self, s: Stopped<'_>) -> ExecError {
+        match self.import_stopped_as(&s).await {
+            Ok(why) => ExecError::new(ErrorCode::SpaceUnavailable, why),
+            Err(e) => e,
+        }
+    }
+
+    async fn import_stopped_as(&self, s: &Stopped<'_>) -> Result<String, ExecError> {
+        let Stopped {
+            space,
+            name,
+            version,
+            schema,
+            pool,
+        } = *s;
+        let at = |e: ordo_exec::PoolError| store_fault("the space's database", e.class(), &e);
+        let written = ordo_exec::import::written(pool, &SpaceId(space.into()), name, schema)
+            .await
+            .map_err(|e| match e {
+                ordo_exec::import::ImportError::Store(e) => at(e),
+                e => import_refusal(e),
+            })?;
+        let held = ordo_exec::migrate::held_places(pool).await.map_err(at)?;
+        let v = Versions::on(&self.pool);
+        let pin = |e: registry::VersionRefusal| store_fault("the space's pin", e.class(), &e);
+        let now = v.served_pin(space).await.map_err(pin)?.map(|(to, _)| to);
+        let own = v
+            .own_pin()
+            .await
+            .map_err(pin)?
+            .is_some_and(|(own, _, _)| own == space);
+
+        let from = now.as_deref().filter(|n| *n != version);
+        let to = from.unwrap_or("<the version it moved to>");
+        let on = match step_back(space, to, version, schema, &held, own) {
+            Some(back) => format!(
+                "When the move has ended, the deployment owner moves the space back: {back}. Then \
+                 send the same bundle under the same name"
+            ),
+            None if own => format!(
+                "When the move has ended, the deployment owner moves the deployment back \
+                 (`ordo rollback --version {version}`). Then send the same bundle under the same name"
+            ),
+            None => "When the move has ended, send the same bundle under the same name: the space \
+                     goes back to the bundle's version by itself"
+                .to_string(),
+        };
+        Ok(format!(
+            "pin_moved: space `{space}` is moving from version `{version}`{}, so the import \
+             `{name}` stopped. {} {on}, and the import goes on where it stopped",
+            from.map(|n| format!(" to `{n}`")).unwrap_or_default(),
+            match written {
+                0 => "It wrote no row.".to_string(),
+                n => format!("It wrote {n} row(s), which stay."),
+            },
+        ))
+    }
+}
+
+/// The commands that bring `space` from `from` back to `to`, when its
+/// amounts are at other places than `to` declares (`held`). `None` when no
+/// amount has to be converted. `own` is the deployment's own space, which no
+/// `--tenant` command moves.
+fn step_back(
+    space: &str,
+    from: &str,
+    to: &str,
+    schema: &ordo_schema::Schema,
+    held: &std::collections::BTreeMap<(String, String), u8>,
+    own: bool,
+) -> Option<String> {
+    let places: Vec<String> = ordo_exec::migrate::places_moved(schema, held)
+        .iter()
+        .map(|m| format!("{}.{}=rescale", m.entity, m.column))
+        .collect();
+    if places.is_empty() {
+        return None;
+    }
+    let step = format!(
+        "ordo evolve --from {from} --to {to} --places {}",
+        places.join(",")
+    );
+    Some(if own {
+        format!("`{step} --run`")
+    } else {
+        format!("`{step}`, then `ordo evolve --tenant {space} --to {to}`")
+    })
 }
 
 /// The bundle directory could not be made or read: the caller is not told

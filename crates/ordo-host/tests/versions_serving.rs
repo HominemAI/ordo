@@ -537,6 +537,49 @@ async fn a_node_with_no_own_pin_reads_it_when_a_write_is_fenced() {
     assert_eq!(list(&h, HERE, OWNER).await.len(), 1, "written once");
 }
 
+/// **While a step raised the fence and the pin has not moved**, a node reads
+/// the pin again once for that fence and not on every refusal. A pin the
+/// stream brings is used at once, and a newer fence is asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_reads_the_pin_again_once_per_fence() {
+    let h = harness("ordo_vserve_fence_once").await;
+    let sql = |s: String| {
+        let pool = h.pool.clone();
+        async move { pool.rows(&s).await.expect("another node's act") }
+    };
+    sql(
+        "CREATE TABLE \"$own_pin\" (\"space\" text PRIMARY KEY, \"version\" text NOT NULL, \
+         \"epoch\" bigint NOT NULL)"
+            .into(),
+    )
+    .await;
+    sql(format!(
+        "INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ('{HERE}', 1)"
+    ))
+    .await;
+    let add = || create(&h, HERE, OWNER, json!({"owner": OWNER, "title": "here"}));
+    let (st, body) = add().await;
+    assert_eq!(st, 503, "{body}");
+    // Not read again: the pin this node could read now is not taken.
+    sql(format!(
+        "INSERT INTO \"$own_pin\" VALUES ('{HERE}', 'v2', 1)"
+    ))
+    .await;
+    let (st, body) = add().await;
+    assert_eq!(st, 503, "{body}");
+    assert_eq!(h.deployment.pin_of(HERE), None);
+    // The pin stream brings it.
+    h.deployment.note_pin(HERE, "v2", 1, 0);
+    let (st, body) = add().await;
+    assert_eq!(st, 200, "{body}");
+    // The next move is asked about again.
+    sql("UPDATE \"$own_pin\" SET \"epoch\" = 2".into()).await;
+    sql("UPDATE \"$pin_fence\" SET \"epoch\" = 2".into()).await;
+    let (st, body) = add().await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(h.deployment.pin_of(HERE), Some(("v2".to_string(), 2)));
+}
+
 /// The fence at the executor: a write under an older epoch is refused as
 /// `PinMoved`, typed, retryable, and writes nothing.
 #[tokio::test(flavor = "multi_thread")]

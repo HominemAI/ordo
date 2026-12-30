@@ -1807,30 +1807,22 @@ async fn a_path_that_stops_after_2_rescales_opens_where_the_amounts_are() {
 /// amounts at 4 places.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_import_across_a_rescale_writes_no_amount_at_the_old_places() {
-    use ordo_host::exit_ops::ExitOps;
     let p = a_path("ordo_plans_import", &with_memo()).await;
     p.two_the_same().await;
     let dir = std::env::temp_dir().join(format!("ordo-plans-import-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     let (exports, staging) = (dir.join("exports"), dir.join("staging"));
     std::fs::create_dir_all(staging.join("acme")).expect("a directory");
-    let ops = ExitOps {
-        pool: p.registry.clone(),
-        pools: Arc::new(Routed {
+    let ops = exits(
+        &p.registry,
+        Arc::new(Routed {
             control: p.registry.clone(),
             acme: p.tenant.clone(),
         }),
-        keys: Arc::new(ordo_crypto::TestProvider::with_space("acme")),
-        policy: ordo_exec::cadence::LogPolicy::DEFAULT,
-        bundles: exports,
-        imports: Some(staging.clone()),
-        door: None,
-        stream: None,
-        blobs: None,
-        stores: None,
-        finish: None,
-        now: Arc::new(|| 1_700_000_000),
-    };
+        "acme",
+        &exports,
+        &staging,
+    );
     let bound = |v: serde_json::Value| BoundParams(v.as_object().unwrap().clone());
     let out = ops
         .export("acme", &bound(serde_json::json!({})), "mem_a")
@@ -1916,4 +1908,206 @@ async fn a_read_under_a_moved_pin_never_answers_converted_amounts() {
         .exec("UPDATE \"$pin_fence\" SET epoch = epoch + 5")
         .expect("another node wrote under a newer pin");
     assert_eq!(y.read().await.expect("reads"), ["29.9900", "29.9900"]);
+}
+
+/// The exit ops over `registry`, bundles written under `exports` and read
+/// from `staging`.
+fn exits(
+    registry: &Pool,
+    pools: Arc<dyn PoolResolver>,
+    space: &str,
+    exports: &std::path::Path,
+    staging: &std::path::Path,
+) -> ordo_host::exit_ops::ExitOps {
+    ordo_host::exit_ops::ExitOps {
+        pool: registry.clone(),
+        pools,
+        keys: Arc::new(ordo_crypto::TestProvider::with_space(space)),
+        policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+        bundles: exports.to_path_buf(),
+        imports: Some(staging.to_path_buf()),
+        door: None,
+        stream: None,
+        blobs: None,
+        stores: None,
+        finish: None,
+        now: Arc::new(|| 1_700_000_000),
+    }
+}
+
+/// **An import stopped by a move that converts nothing** says what it wrote
+/// and ends when it is sent again: the rows in the space are its own, and
+/// the space goes back to the bundle's version.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_stopped_by_an_additive_move_goes_on_when_sent_again() {
+    let p = a_path("ordo_plans_import_add", &with_memo()).await;
+    let memo = invoice_with("1.0.1", "money(2)", "text", "  memo: text?\n");
+    store(&p.registry, &memo).await;
+    p.two_the_same().await;
+    // More rows than one batch holds.
+    p.tpg
+        .exec(
+            "INSERT INTO invoice SELECT (jsonb_populate_record(NULL::invoice, \
+             to_jsonb(i) || jsonb_build_object( \
+             'id', left(i.id, length(i.id) - 6) || lpad((n + 1000)::text, 6, '0'), \
+             'label', 'n' || n))).* \
+             FROM (SELECT * FROM invoice ORDER BY id LIMIT 1) i, generate_series(1, 1500) n",
+        )
+        .expect("1500 more rows");
+    let dir = std::env::temp_dir().join(format!("ordo-plans-additive-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let (exports, staging) = (dir.join("exports"), dir.join("staging"));
+    std::fs::create_dir_all(staging.join("acme")).expect("a directory");
+    let ops = exits(
+        &p.registry,
+        Arc::new(Routed {
+            control: p.registry.clone(),
+            acme: p.tenant.clone(),
+        }),
+        "acme",
+        &exports,
+        &staging,
+    );
+    let bound = |v: serde_json::Value| BoundParams(v.as_object().unwrap().clone());
+    let out = ops
+        .export("acme", &bound(serde_json::json!({})), "mem_a")
+        .await
+        .expect("exports");
+    let bundle = row(&out)["bundle"]
+        .as_str()
+        .expect("a directory")
+        .to_string();
+    std::fs::rename(bundle, staging.join("acme").join("b")).expect("staged");
+    // Another node writes under a newer pin while the first batch lands.
+    p.tpg
+        .exec(
+            "DELETE FROM invoice; \
+             CREATE FUNCTION moved() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO \"$pin_fence\" VALUES ('acme', 99) \
+             ON CONFLICT (\"space\") DO UPDATE SET \"epoch\" = 99; RETURN NULL; END $$; \
+             CREATE TRIGGER moved AFTER INSERT ON invoice FOR EACH STATEMENT \
+             EXECUTE FUNCTION moved()",
+        )
+        .expect("a move in the middle");
+    let import = || async {
+        ops.import(
+            "acme",
+            &bound(serde_json::json!({ "bundle": "b", "name": "one" })),
+            "mem_a",
+        )
+        .await
+    };
+    let e = import().await.expect_err("fenced");
+    assert_eq!(e.code, ErrorCode::SpaceUnavailable, "{}", e.message);
+    assert!(
+        e.message.contains("It wrote 1000 row(s), which stay")
+            && e.message
+                .contains("send the same bundle under the same name"),
+        "{}",
+        e.message
+    );
+    p.tpg
+        .exec("DROP FUNCTION moved() CASCADE; DELETE FROM \"$pin_fence\"")
+        .expect("the move goes on");
+    let step = serde_json::json!({ "from": "1.0.0", "to": "1.0.1" });
+    run(&p.ops, deploy_ops::EVOLVE, step).await.expect("stores");
+    p.replay("1.0.1").await.expect("the move ends");
+    assert_eq!(p.pin().await.0, "1.0.1");
+
+    // Somebody else's row is still refused.
+    p.tpg
+        .exec(
+            "INSERT INTO invoice SELECT (jsonb_populate_record(NULL::invoice, \
+             to_jsonb(i) || '{\"id\": \"invo_x\"}')).* FROM (SELECT * FROM invoice LIMIT 1) i",
+        )
+        .expect("a row of another's");
+    let e = import().await.expect_err("not empty");
+    assert!(e.message.contains("space_not_empty"), "{}", e.message);
+    p.tpg
+        .exec("DELETE FROM invoice WHERE id = 'invo_x'")
+        .expect("gone");
+
+    import().await.expect("goes on");
+    assert_eq!(
+        one(&p.tpg, "SELECT count(DISTINCT id) FROM invoice"),
+        "1502"
+    );
+    assert_eq!(p.pin().await.0, "1.0.0");
+    p.replay("1.0.1").await.expect("forward again");
+    assert_eq!(amounts(&p.tpg), "2999");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// **The deployment's own space after a direct rescale** is exported and
+/// imported on the version its own pin names, before the activation. A
+/// bundle of the version before is refused with a command that works there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_own_space_is_exported_on_the_version_its_pin_names() {
+    let (pg, registry, evolve) =
+        shop_deployment("ordo_plans_own_exit", "money(2)", "money(4)").await;
+    let old = writer(&pg.db, &invoices("1.0.0", "money(2)"), "home", 0).await;
+    old.write(r#"add($label: "a", $total: 29.99)"#)
+        .await
+        .expect("1.0.0 writes");
+    let dir = std::env::temp_dir().join(format!("ordo-plans-own-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let (exports, staging) = (dir.join("exports"), dir.join("staging"));
+    std::fs::create_dir_all(staging.join("home")).expect("a directory");
+    let ops = exits(
+        &registry,
+        Arc::new(SinglePool::new(registry.clone())),
+        "home",
+        &exports,
+        &staging,
+    );
+    let bound = |v: serde_json::Value| BoundParams(v.as_object().unwrap().clone());
+    let export = |to: &'static str| {
+        let (ops, staging) = (&ops, &staging);
+        async move {
+            let out = ops
+                .export("home", &bound(serde_json::json!({})), "mem_a")
+                .await
+                .unwrap_or_else(|e| panic!("{to}: {}", e.message));
+            let from = row(&out)["bundle"].as_str().unwrap().to_string();
+            std::fs::rename(from, staging.join("home").join(to)).expect("staged");
+        }
+    };
+    let import = |bundle: &'static str| {
+        let ops = &ops;
+        async move {
+            let b = serde_json::json!({ "bundle": bundle, "name": bundle });
+            ops.import("home", &bound(b), "mem_a").await
+        }
+    };
+    export("before").await;
+    run(
+        &evolve,
+        deploy_ops::EVOLVE,
+        serde_json::json!({
+            "from": "1.0.0", "to": "1.1.0", "run": true, "places": "invoice.total=rescale",
+        }),
+    )
+    .await
+    .expect("the step runs");
+    export("after").await;
+    pg.exec("DELETE FROM invoice").expect("empty");
+    import("after").await.expect("lands on 1.1.0");
+    assert_eq!(amounts(&pg), "299900");
+
+    pg.exec("DELETE FROM invoice").expect("empty");
+    let e = import("before").await.expect_err("1.0.0's amounts");
+    let command = "`ordo evolve --from 1.1.0 --to 1.0.0 --places invoice.total=rescale --run`";
+    assert!(e.message.contains(command), "{}", e.message);
+    run(
+        &evolve,
+        deploy_ops::EVOLVE,
+        serde_json::json!({
+            "from": "1.1.0", "to": "1.0.0", "run": true, "places": "invoice.total=rescale",
+        }),
+    )
+    .await
+    .expect("as the refusal says");
+    import("before").await.expect("lands");
+    assert_eq!(amounts(&pg), "2999");
+    std::fs::remove_dir_all(&dir).ok();
 }

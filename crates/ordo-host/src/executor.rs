@@ -581,7 +581,14 @@ impl OpExecutor for FixtureExecutor {
                         if again.is_none()
                             && self.spaces.hears_pin_moved(space, e.pool_error()).await
                         {
-                            again = Some(self.resolve_again(space, &bound_space, op).await?);
+                            let named = self.resolve_again(space, &bound_space, op).await?;
+                            // A cursor is a place in the version before. The
+                            // caller asks again, and the door reads it
+                            // against the version named now.
+                            if after.is_some() && named.live.version != bound_space.live.version {
+                                return Err(ExecError::server_busy());
+                            }
+                            again = Some(named);
                             continue;
                         }
                         if let Some(p) = e.pool_error() {

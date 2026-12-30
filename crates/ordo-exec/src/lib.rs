@@ -2273,6 +2273,12 @@ impl Executor {
         // Same resolution the unpaged read does, and for the same reason:
         // the digest is computed here, after the door, behind a release.
         let mut q = q;
+        let key_places = ordo_plan::order_key_places(&q);
+        let after = match after {
+            Some(keys) => Some(cursor_at_places(keys, &key_places)?),
+            None => None,
+        };
+        let after = after.as_deref();
         ordo_plan::artifact::filter_row_key(&mut q, row_key)
             .map_err(|e| ExecFail::Compile(format!("bind: {e}")))?;
         ordo_plan::blind::resolve(&mut q, self.keys.as_ref(), &self.space, &[])
@@ -2388,7 +2394,10 @@ impl Executor {
                         ),
                         None => keys.push(h.next().flatten()),
                     }
-                    let _ = i;
+                    // An amount's place in the list holds at its places.
+                    if let (Some(Some(p)), Some(Some(k))) = (key_places.get(i), keys.last_mut()) {
+                        k.push_str(&format!("@{p}"));
+                    }
                 }
                 keys
             })
@@ -2425,6 +2434,33 @@ impl Executor {
             position,
         })
     }
+}
+
+/// A cursor's keys as the seek compares them. A money key was minted as
+/// `minor units@places`: at other places than the program declares now, it
+/// names another place in the list, so the list starts again
+/// (`version_skew`). A key with no places was minted before they were kept.
+fn cursor_at_places(
+    keys: &[Option<String>],
+    places: &[Option<u8>],
+) -> Result<Vec<Option<String>>, ExecFail> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let (Some(now), Some(text)) = (places.get(i).copied().flatten(), key) else {
+                return Ok(key.clone());
+            };
+            match text.split_once('@') {
+                Some((units, at)) if at == now.to_string() => Ok(Some(units.to_string())),
+                None => Ok(key.clone()),
+                Some(_) => Err(ExecFail::Compile(
+                    "version_skew: $page token was minted while this list's amounts had another \
+                     number of places. Restart from page one"
+                        .into(),
+                )),
+            }
+        })
+        .collect()
 }
 
 /// For each order key, the output name carrying it, or `None` when it

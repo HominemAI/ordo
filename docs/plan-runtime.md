@@ -1302,6 +1302,11 @@ longer than the current backoff*, not on any success. A worker that fails
 after doing one unit of work would otherwise sit at attempt 1 forever and
 hammer a broken dependency at one-second intervals while reporting progress.
 
+A failure while the database does not answer, or takes no writes, is not
+counted, and the count starts over at it. The supervisor asks at each failure:
+asked only at the last one, a database that had just come back made the whole
+outage the worker's fault (2026-12-29).
+
 **After ten consecutive failures a worker is quarantined, not restarted
 forever.** It stops, and it is reported — `quarantined` on `/health/deep`
 beside the security drain's section, and a counter. Two reasons this is the

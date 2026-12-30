@@ -435,7 +435,7 @@ fn a_money_parameter_in_a_condition() {
 fn outcome(f: &Fixture, pg: &ordo_conformance::Pg, log: &mut WriteLog, call: &str) -> String {
     match f.run_write_as(pg, log, call, ANA) {
         // The rest of a database's refusal names the row it made.
-        Err(e) => e.to_string().split("DETAIL").next().unwrap().into(),
+        Err(e) => e.split("DETAIL").next().unwrap().into(),
         Ok(v) => {
             let id = v[0]["created"].as_str().expect("created id");
             let row = pg

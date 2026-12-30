@@ -2308,3 +2308,9 @@
 {"seq": 2311, "item": "dl-spec-gaps", "ask": 7, "at": "2026-12-30T01:56:41Z", "status": "open", "text": "save it for roadmap", "source": "page", "read": true}
 {"seq": 2312, "item": "the-cli-s-db-mode-goes", "ask": 5, "at": "2026-12-29", "status": "decided", "text": "Okay do the fix now. And merge", "source": "record", "read": true}
 {"seq": 2313, "item": "worker-quarantined-as-the-database-returns", "ask": 0, "at": "2026-12-30", "status": "decided", "text": "Merge", "source": "record", "read": true}
+{"seq": 2314, "item": "direct-evolve-run-leaves-old-writes-unfenced", "ask": 1, "at": "2026-12-30T09:35:41Z", "status": "open", "text": "yes", "source": "page", "read": false}
+{"seq": 2315, "item": "direct-evolve-run-leaves-old-writes-unfenced", "ask": 0, "at": "2026-12-30T09:35:45Z", "status": "decided", "text": "", "source": "page", "read": false}
+{"seq": 2316, "item": "a-put-that-leaves-out-a", "ask": 1, "at": "2026-12-30T09:36:27Z", "status": "open", "text": "Yes.", "source": "page", "read": false}
+{"seq": 2317, "item": "a-put-that-leaves-out-a", "ask": 0, "at": "2026-12-30T09:36:31Z", "status": "decided", "text": "", "source": "page", "read": false}
+{"seq": 2318, "item": "a-quarantined-worker-has-no-way", "ask": 1, "at": "2026-12-30T09:38:05Z", "status": "open", "text": "A worker in this case being a wsm instance that is running a function?\nIf so its work should be independent of the host. Restarting a whole system for 1 worker is not effective design.", "source": "page", "read": false}
+{"seq": 2319, "item": "a-quarantined-worker-has-no-way", "ask": 0, "at": "2026-12-30T09:38:09Z", "status": "decided", "text": "", "source": "page", "read": false}

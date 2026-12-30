@@ -35,6 +35,14 @@
   "mark": "done",
   "at": "2026-12-28T23:15:29+00:00"
  },
+ "a-put-that-leaves-out-a:1": {
+  "mark": "done",
+  "at": "2026-12-30T09:36:15+00:00"
+ },
+ "a-quarantined-worker-has-no-way:1": {
+  "mark": "done",
+  "at": "2026-12-30T09:38:08+00:00"
+ },
  "a-routine-run-claimed-by-a:1": {
   "mark": "done",
   "at": "2026-12-27T05:01:42+00:00"
@@ -846,6 +854,10 @@
  "dev-loop:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
+ },
+ "direct-evolve-run-leaves-old-writes-unfenced:1": {
+  "mark": "done",
+  "at": "2026-12-30T09:35:42+00:00"
  },
  "dl-spec-gaps:1": {
   "mark": "done",

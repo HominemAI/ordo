@@ -452,9 +452,9 @@ fn outcome(f: &Fixture, pg: &ordo_conformance::Pg, log: &mut WriteLog, call: &st
 /// function over a money parameter, into every kind of field, called with
 /// `10`, `10.0` and `10.00`. A regression is an amount that is stored one
 /// way and refused, or stored as another number, the other way.
-#[test]
-fn an_amounts_spelling_never_decides_the_outcome() {
-    let pg = db("ordo_money_param_spelling");
+/// One test per kind of field, so they run side by side.
+fn spelling_never_decides(field: &str) {
+    let pg = db(&format!("ordo_money_param_spelling_{field}"));
     let shapes = format!("domain m @ 1.0.0\n{CLUSTER}");
     Fixture::from_source(&shapes, "")
         .expect("compiles")
@@ -500,37 +500,57 @@ fn an_amounts_spelling_never_decides_the_outcome() {
     let (mut wrote, mut refused) = (0, 0);
     let mut differ = Vec::new();
     for value in &values {
-        for field in ["price", "yen", "n", "rate", "name"] {
-            let mut fields = vec![format!("{field}: {value}")];
-            for (f, v) in [("name", "\"s\""), ("price", "1")] {
-                if f != field {
-                    fields.push(format!("{f}: {v}"));
-                }
-            }
-            let src = format!(
-                "{shapes}\nop sum($a: money(2), $b: money(2), $y: money, $n: int, \
-                 $d: decimal(4)) =\n  set items {{ {} }}\n",
-                fields.join(", ")
-            );
-            let Ok(f) = Fixture::from_source(&src, "") else {
-                refused += 1;
-                continue;
-            };
-            let got = ["10", "10.0", "10.00"].map(|m| {
-                let call = format!("sum($a: {m}, $b: 2.25, $y: {m}, $n: 3, $d: 0.5)");
-                outcome(&f, &pg, &mut log, &call)
-            });
-            wrote += 1;
-            if got[0] != got[1] || got[1] != got[2] {
-                differ.push(format!("`{field}: {value}`: {got:?}"));
+        let mut fields = vec![format!("{field}: {value}")];
+        for (f, v) in [("name", "\"s\""), ("price", "1")] {
+            if f != field {
+                fields.push(format!("{f}: {v}"));
             }
         }
+        let src = format!(
+            "{shapes}\nop sum($a: money(2), $b: money(2), $y: money, $n: int, \
+                 $d: decimal(4)) =\n  set items {{ {} }}\n",
+            fields.join(", ")
+        );
+        let Ok(f) = Fixture::from_source(&src, "") else {
+            refused += 1;
+            continue;
+        };
+        let got = ["10", "10.0", "10.00"].map(|m| {
+            let call = format!("sum($a: {m}, $b: 2.25, $y: {m}, $n: 3, $d: 0.5)");
+            outcome(&f, &pg, &mut log, &call)
+        });
+        wrote += 1;
+        if got[0] != got[1] || got[1] != got[2] {
+            differ.push(format!("`{field}: {value}`: {got:?}"));
+        }
     }
-    assert!(
-        wrote > 100 && refused > 100,
-        "{wrote} ran, {refused} refused"
-    );
+    assert!(wrote > 10 && refused > 10, "{wrote} ran, {refused} refused");
     assert!(differ.is_empty(), "{}\n{}", differ.len(), differ.join("\n"));
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_money() {
+    spelling_never_decides("price");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_bare_money() {
+    spelling_never_decides("yen");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_an_int() {
+    spelling_never_decides("n");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_decimal() {
+    spelling_never_decides("rate");
+}
+
+#[test]
+fn an_amounts_spelling_never_decides_a_text() {
+    spelling_never_decides("name");
 }
 
 /// `mod` is a remainder in dollars whichever side is the money. A fields'

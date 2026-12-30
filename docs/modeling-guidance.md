@@ -614,6 +614,12 @@ entity tickets {
 }
 ```
 
+**Status:** the ref-walking form is not built. `ordo check` refuses it with
+`check_beyond_row`, and a `check` over the row's own columns is what compiles.
+Until it is built, put the comparison in the entity's write guard, beside a
+`$caller` term: `access write owner == $caller and customer.org == assignee.org`.
+It cannot go in an op's condition (`invalid_binding_expr`).
+
 That covers a class of rule that otherwise needs a trigger or a
 denormalized shadow column: *the assignee must belong to the customer's
 organisation*, *a line's currency must match its invoice's*. Both of the usual
@@ -644,7 +650,8 @@ precondition: the invariant belongs on the shape, where *every* write path meets
 it, and not on the one op whose author remembered to guard it.
 
 **The decision rule:** if you can state the invariant as a comparison between
-this row's columns and the columns of rows it *points at*, it is a `check`. If
+this row's columns and the columns of rows it *points at*, it is a `check`
+(a write guard until the ref-walking form is built). If
 stating it needs the word "any", "all", "how many", or "no other", it is a
 counter (plus a `check` on the counter) or it is rule-tier (a routine
 maintaining durable state, C6).

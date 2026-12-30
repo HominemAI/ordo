@@ -739,6 +739,14 @@ read other rows, so a ref walk needs triggers on every entity the walk passes
 through, and that is not built (`crates/ordo-schema/src/check.rs`). A `check`
 over the row's own columns (`check used <= seats`) is built.
 
+**Moving the rule into an op's condition does not compile either.**
+`set tickets(id == $t and customer.org == $o) { … }` is
+`invalid_binding_expr`: a write condition sees the row's own columns. What
+works today is the entity's write guard, with the comparison beside a
+`$caller` term: `access write owner == $caller and customer.org == assignee.org`.
+It refuses with `access_guard`. It does not see a later change to the customer
+or the assignee (DL 3, "`check` may walk refs").
+
 Aggregating, counting, or testing existence over a **collection** is a question
 about *other rows*, not about this row's neighbours. That is a different tier
 and a different cost, and letting it hide inside a per-row constraint is how

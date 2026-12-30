@@ -201,6 +201,76 @@ entity tickets2 (key: tik) {
     assert!(err.contains("check_beyond_row"), "{err}");
 }
 
+/// What the documents offer until that form is built: the comparison in the
+/// entity's write guard, beside a `$caller` term. It is asked of the row as
+/// the write leaves it, so moving the assignee to another org is refused. A
+/// guard of the comparison alone never consults `$caller` and is refused.
+#[test]
+fn a_write_guard_holds_a_comparison_of_two_refs() {
+    let shapes = |write: &str| {
+        format!(
+            r#"
+entity orgs2 (key: og) {{ name: text }}
+entity clients2 (key: cl) {{
+  name: text
+  org -> orgs2
+}}
+entity agents2 (key: ag) {{
+  name: text
+  org -> orgs2
+}}
+entity tickets2 (key: tik) {{
+  owner -> members
+  client -> clients2
+  assignee -> agents2
+  access read   owner == $caller
+  access write  {write}
+}}
+op addOrg2($name: text) = set orgs2 {{ name: $name }}
+op addClient2($org: id) = set clients2 {{ name: "c", org: $org }}
+op addAgent2($org: id) = set agents2 {{ name: "a", org: $org }}
+op addTicket2($client: id, $agent: id) =
+  set tickets2 {{ owner: $caller, client: $client, assignee: $agent }}
+op assign2($ticket: id, $agent: id) = set tickets2 {{ id: $ticket, assignee: $agent }}
+"#
+        )
+    };
+    let alone = refusal(&shapes("client.org == assignee.org"));
+    assert!(alone.contains("invalid_guard_walk"), "{alone}");
+
+    let extra = shapes("owner == $caller and client.org == assignee.org");
+    let f = Fixture::from_source(&format!("{FIXTURE}\n{extra}"), SEED).expect("compiles");
+    let pg = db("ordo_chk_guard");
+    f.reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    let mut made = |call: String| {
+        let r = f
+            .run_write_as(&pg, &mut log, &call, ANA)
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+        r[0]["created"].as_str().expect("created id").to_string()
+    };
+    let (here, there) = (
+        made(r#"addOrg2($name: "here")"#.into()),
+        made(r#"addOrg2($name: "there")"#.into()),
+    );
+    let client = made(format!(r#"addClient2($org: "{here}")"#));
+    let near = made(format!(r#"addAgent2($org: "{here}")"#));
+    let far = made(format!(r#"addAgent2($org: "{there}")"#));
+    let ticket = made(format!(
+        r#"addTicket2($client: "{client}", $agent: "{near}")"#
+    ));
+
+    for call in [
+        format!(r#"assign2($ticket: "{ticket}", $agent: "{far}")"#),
+        format!(r#"addTicket2($client: "{client}", $agent: "{far}")"#),
+    ] {
+        let err = f
+            .run_write_as(&pg, &mut log, &call, ANA)
+            .expect_err("the assignee is in another org");
+        assert_eq!(class_of(&err), "access_guard", "{call}: {err}");
+    }
+}
+
 /// `today`/`now` cannot enter a CHECK: the expression must be immutable,
 /// and a rule that passes at write and silently becomes false later is
 /// worse than a refusal.

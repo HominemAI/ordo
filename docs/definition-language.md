@@ -473,6 +473,14 @@ deliberate. A language that cannot spell the tier cannot refuse it by
 name, and "unknown modifier `private`" is a worse answer than "this is
 client-sealed custody and the key ceremony has not landed".
 
+> **Not built yet: `blob sealed` and `blob inline` are declarable and not
+> servable either.** The blob door refuses an upload and a read of a
+> `blob sealed` field, and an upload to a `blob inline` field, so an inline
+> field stays empty. Declare `blob?`: its bytes are encrypted before they are
+> stored. `ordo check` warns about each of the three by name:
+> `blob_private_not_served`, `blob_sealed_not_served` and
+> `blob_inline_not_served`.
+
 A blob is also not comparable, not sortable, and not aggregatable except by
 `count` (`param_type_mismatch` / `argument_type_mismatch`, which are existing
 classes, not new ones; the standing rule is that a new refusal class
@@ -514,7 +522,7 @@ choice (inline = DB storage + backup weight; external = the R2/S3 path).
 The three custody tiers (`blob` / `blob private` / `uri`) compose with
 `inline` orthogonally, except `private inline`. Client-sealed bytes ride
 the row's payload identically, so it is legal and means "small,
-user-keyed, in-row."
+user-keyed, in-row." Neither is served today (see "Not built yet" above).
 
 **Object storage always holds ciphertext** for sealed content. Who encrypts
 differs: space-sealed = the platform seals with the space DEK before the bytes
@@ -778,6 +786,24 @@ other rows rather than about this one's neighbours.
 > both halves above are trigger work. One trigger guards the declaring write.
 > Others guard writes to every entity the walk passes through, and name the
 > child rows a parent-side change would break.
+>
+> **What holds the rule today: the entity's write guard**, with the
+> comparison beside a `$caller` term:
+> `access write owner == $caller and customer.org == assignee.org`.
+>
+> - It is asked of the row as the write leaves it, on a create and on an
+>   update. A write that breaks it is refused with `access_guard`.
+> - The comparison alone is refused (`invalid_guard_walk`): a guard must
+>   consult `$caller`.
+> - An empty ref fails the comparison, so the guard suits required refs.
+> - It does not cover an `unguarded` op, a routine woken by a clock, or a
+>   write that moves the customer or the assignee to another org.
+>
+> **What does not compile: the rule in an op's condition.**
+> `set tickets(id == $t and customer.org == $o) { … }` is
+> `invalid_binding_expr`, because a write condition sees the row's own
+> columns only. Copying the value is refused the same way:
+> `set tickets { …, customerOrg: customer.org }`.
 
 ### Implicit identity [settled]
 **Identity is uniform, so it needs no syntax.** Every entity carries two implicit
@@ -1322,7 +1348,11 @@ op pricing public =
   condition, every sort key and every composed op.
 - A public op has no guard walk and writes no audit row. The compiler's check
   is what makes that safe.
-- `ordo check` prints `(public: anyone may call it, with no token)` beside the op.
+- `ordo check` prints `(public: anyone may call it, with no token; …)` beside
+  the op. The rest of the line says that such a call reads, or reads and
+  writes, the deployment's own space only, never a tenant's. Under a public
+  read it prints whether the op serves any row or the rows its condition
+  admits.
 - The CDK spells it `t.text().public()`, entity `.public()` and `.publicAll()`,
   and op `.public()`.
 
@@ -4713,7 +4743,11 @@ Where the values go:
   domains (owner, 2026-11-14). The app developer decides what a person sees.
 - The CDK writes the block with `auth({ … })`.
 
-Not yet: the host still reads sign-in from its settings. Reading the block at
+Not yet: the host still reads sign-in from its settings, so nothing in the
+block is enforced, `secondFactor required` included. `ordo check` warns
+`auth_not_enforced` and names the settings to set. The descriptor's `auth` key
+repeats the block, so a page that needs what the deployment does today asks
+`GET /auth/methods`. Reading the block at
 boot and on apply, the ceilings, and the migration of the old settings are
 the next step of the plan.
 

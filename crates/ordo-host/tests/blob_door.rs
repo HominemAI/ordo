@@ -751,6 +751,37 @@ async fn a_sealed_blob_field_is_also_refused_on_read() {
     assert!(msg.contains("blob sealed"), "did not name the tier: {err}");
 }
 
+/// **`blob private` is refused on read too.** The row is written directly,
+/// as for `sealed` above: no caller of this door can produce it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_blob_field_is_also_refused_on_read() {
+    let h = harness("ordo_blobdoor_private_read").await;
+    insert_doc(&h.pool, "doc_1", OWNER, "owner's file").await;
+    let handle = [0x43u8; 16];
+    h.pool
+        .rows(&ordo_crypto::blobref::insert_sql(
+            &ordo_crypto::custody::SpaceId(ordo_host::DEFAULT_SPACE.to_string()),
+            &handle,
+            1,
+            "docs",
+            "secret",
+            b"application/octet-stream",
+            b"3",
+            b"not-a-real-envelope",
+            3,
+            0,
+            "",
+        ))
+        .await
+        .expect("insert a synthetic blobref row");
+
+    let (status, _, err) = get_blob(&h.app, &ordo_crypto::hex(&handle), OWNER).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "invalid_param");
+    let msg = err["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("blob private"), "did not name the tier: {err}");
+}
+
 // ── the non-enumerable denial ────────────────────────────────────────────
 
 /// **A handle in another space and a handle that never existed answer

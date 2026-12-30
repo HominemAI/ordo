@@ -147,7 +147,7 @@ Supabase too (§7).
 | `uuid` PK | typed `id` | old value preserved in the id-mapping table (§3); optionally also as a declared `externalId` field |
 | `serial`/`bigserial` PK | typed `id` | ids are server-minted, always [settled]. Old serials go to the id-mapping table, kept during import, queryable during transition, deletable after |
 | pg `enum` | `enum(…)` | [lean type, carried as such] |
-| `bytea` | `blob inline` suggestion | policy cap applies; oversize columns worklist |
+| `bytea` | `blob inline` suggestion | policy cap applies; oversize columns worklist. Not usable yet: the host refuses `blob inline` uploads, so `blob?` is the type that works today |
 | `jsonb`, arrays, ranges, custom types | worklist | suggestion where structure is evident: array-of-FK → link entity, embedded object → owned child entity |
 
 **What does not translate (reported, never dropped silently):**

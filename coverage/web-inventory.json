@@ -625,6 +625,7 @@
     "crates/ordo-syntax/src/text.rs",
     "crates/ordo-syntax/src/token.rs",
     "crates/ordo-syntax/src/trigger.rs",
+    "crates/ordo-syntax/src/uri.rs",
     "crates/ordo-verify-proof/src/attestation.rs",
     "crates/ordo-verify-proof/src/lib.rs",
     "crates/ordo-verify-proof/src/main.rs",

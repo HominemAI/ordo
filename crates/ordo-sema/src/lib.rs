@@ -6293,6 +6293,20 @@ impl<'a> Binder<'a> {
         span: Span,
         q: &mut Query,
     ) -> Result<SField, SemaError> {
+        self.lookup_in(scope, name, span, q)
+            .map_err(|e| match e.code {
+                "unknown_field" | "not_output_field" => default_word_in_op(name, span).unwrap_or(e),
+                _ => e,
+            })
+    }
+
+    fn lookup_in(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        span: Span,
+        q: &mut Query,
+    ) -> Result<SField, SemaError> {
         match scope {
             Scope::Entity { entity, alias } => {
                 let e = self.schema.entity(entity).expect("resolved");
@@ -6962,6 +6976,29 @@ fn sfield_of(f: &ordo_schema::Field, alias: &str) -> SField {
         blind: None,
         implicit: f.implicit,
     }
+}
+
+/// `today`, `now` or `newid` where an op names a field, and no field there
+/// has that name: class `default_word_in_op`. The words are defaults of a
+/// field and nothing else (DL §2, Expression functions).
+pub fn default_word_in_op(name: &str, span: Span) -> Option<SemaError> {
+    use ordo_syntax::DefaultWord;
+    let word = DefaultWord::ALL.into_iter().find(|w| w.as_str() == name)?;
+    let instead = match word {
+        DefaultWord::NewId => "To set one, leave the field out of the `set` and declare it \
+                               `id = newid`"
+            .to_string(),
+        w => format!(
+            "Take it as a parameter, `${name}: {} filled`, which the generated client fills, \
+             and write `${name}` here. For the time up to now, `since 7d` needs no parameter",
+            w.fits().as_str()
+        ),
+    };
+    Some(err(
+        "default_word_in_op",
+        span,
+        format!("`{name}` is a default of an entity's field, and an op cannot read it. {instead}"),
+    ))
 }
 
 /// The field names a source's projection reads first: `memo` in

@@ -1665,7 +1665,7 @@ fn lower_entity(decl: &EntityDecl, keys: &KeyTable) -> Result<Entity, SchemaErro
         // `$caller` is the member of it that is not merely unsupported but
         // *wrong* — see `check_default`.
         if let Some(d) = &f.default {
-            check_default(&decl.name.name, &f.name.name, &ty, d)?;
+            check_default(&decl.name.name, f, &ty, d)?;
         }
 
         // A money or decimal default is written in major units and must fit
@@ -2079,9 +2079,22 @@ fn check_content_modifiers(entity: &str, f: &ordo_syntax::FieldDecl) -> Result<(
 /// Checked recursively: `= coalesce($caller, "")` is the same mistake with
 /// a function around it.
 ///
-/// The rest of the set is closed too: a literal, or a [`DefaultWord`] on the
-/// one type it fits.
-fn check_default(entity: &str, field: &str, ty: &FieldTy, e: &Expr) -> Result<(), SchemaError> {
+/// The rest of the set is closed too: a literal of the field's own type
+/// ([`literal_misfit`]), or a [`DefaultWord`] on the one type it fits. A
+/// sealed field's rule is the same: sealing changes how a value is stored,
+/// not which values the type has.
+fn check_default(
+    entity: &str,
+    decl: &ordo_syntax::FieldDecl,
+    ty: &FieldTy,
+    e: &Expr,
+) -> Result<(), SchemaError> {
+    let field = &decl.name.name;
+    let misfit = |why: String| SchemaError {
+        code: "default_type_mismatch",
+        message: format!("`{entity}.{field}`: {why}"),
+        span: e.span(),
+    };
     fn find_caller(e: &Expr) -> Option<Span> {
         match e {
             Expr::Param { name, span } if name == "caller" => Some(*span),
@@ -2105,17 +2118,12 @@ fn check_default(entity: &str, field: &str, ty: &FieldTy, e: &Expr) -> Result<()
         }
     }
     if let Some(w) = DefaultWord::of(e) {
-        return match word_misfit(w, ty) {
-            None => Ok(()),
-            Some(why) => Err(SchemaError {
-                code: "default_type_mismatch",
-                message: format!("`{entity}.{field}`: {why}"),
-                span: e.span(),
-            }),
-        };
+        return word_misfit(w, ty).map_or(Ok(()), |why| Err(misfit(why)));
     }
     match find_caller(e) {
-        None if ddl::literal(e).is_ok() => Ok(()),
+        None if ddl::literal(e).is_ok() => {
+            literal_misfit(decl, ty, e).map_or(Ok(()), |why| Err(misfit(why)))
+        }
         None => Err(SchemaError {
             code: "unsupported_default",
             message: format!(
@@ -2137,6 +2145,82 @@ fn check_default(entity: &str, field: &str, ty: &FieldTy, e: &Expr) -> Result<()
             span,
         }),
     }
+}
+
+/// Why the literal `e` cannot be the default of the field, or none when it
+/// can. Without this, Postgres answered: some literals failed when the
+/// schema was applied, some on the first create, and some were converted
+/// (`int = 1.5` stored 2, `money(2) = "1"` stored one minor unit).
+///
+/// Places (`money`, `decimal`) and a duration's unit have their own checks
+/// and classes, and a `json` field's defaults are [`check_json_modifiers`]'.
+fn literal_misfit(f: &ordo_syntax::FieldDecl, ty: &FieldTy, e: &Expr) -> Option<String> {
+    let given = diff::render_default(e);
+    if matches!(e, Expr::NullLit { .. }) {
+        return (!f.optional).then(|| {
+            "it defaults to `null`, and the field is required. Mark the type `?`, or give a value"
+                .to_string()
+        });
+    }
+    let (spelled, scalar) = match ty {
+        FieldTy::Ref { target, .. } => (format!("a ref to `{target}`"), ScalarTy::Id),
+        FieldTy::Scalar(t) => (format!("`{}`", t.spelled()), *t),
+    };
+    let (neg, lit) = match e {
+        Expr::Neg { expr, .. } => (true, expr.as_ref()),
+        other => (false, other),
+    };
+    // What the type takes, as an author writes it, when `lit` is not that.
+    let takes = match (scalar, lit) {
+        (ScalarTy::Int | ScalarTy::Duration(_), Expr::IntLit { value, .. }) => {
+            let value = if neg { -value } else { *value };
+            return i64::try_from(value).is_err().then(|| {
+                format!("its default `{given}` is too large for {spelled}, a 64-bit whole number")
+            });
+        }
+        (
+            ScalarTy::Money(_) | ScalarTy::Decimal(_),
+            Expr::IntLit { .. } | Expr::DecimalLit { .. },
+        ) => return None,
+        (ScalarTy::Text, Expr::StrLit { value, .. }) if !neg => {
+            let (max, has) = (f.text_max?, value.chars().count());
+            return (has > max as usize).then(|| {
+                format!("its default has {has} characters, and `text({max})` holds {max}")
+            });
+        }
+        (ScalarTy::Uri, Expr::StrLit { value, .. }) if !neg => {
+            if ordo_syntax::is_uri(value) {
+                return None;
+            }
+            "an address with its scheme, such as `\"https://example.com\"`"
+        }
+        (ScalarTy::Id, Expr::StrLit { .. })
+        | (ScalarTy::Bool, Expr::BoolLit { .. })
+        | (ScalarTy::Date, Expr::DateLit { .. })
+        | (ScalarTy::Datetime, Expr::DatetimeLit { .. })
+        | (ScalarTy::Duration(_), Expr::DurationLit { .. })
+        | (ScalarTy::Json, _)
+            if !neg =>
+        {
+            return None
+        }
+        (ScalarTy::Int, _) => "a whole number, such as `0`",
+        (ScalarTy::Money(_) | ScalarTy::Decimal(_), _) => "a number, such as `1.50`",
+        (ScalarTy::Text | ScalarTy::Json, _) => "a quoted text, such as `\"open\"`",
+        (ScalarTy::Uri, _) => "a quoted address, such as `\"https://example.com\"`",
+        (ScalarTy::Id, _) => "a quoted id",
+        (ScalarTy::Bool, _) => "`true` or `false`",
+        (ScalarTy::Date, _) => "a date without quotes, such as `2026-01-31`, or `today`",
+        (ScalarTy::Datetime, _) => {
+            "a date and time without quotes, such as `2026-01-31T09:00:00Z`, or `now`"
+        }
+        (ScalarTy::Duration(_), _) => "a duration without quotes or a sign, such as `7d`",
+        // A blob takes no default at all, refused before this.
+        (ScalarTy::Blob, _) => "no default",
+    };
+    Some(format!(
+        "the field is {spelled} and its default is `{given}`. It takes {takes}"
+    ))
 }
 
 /// Why the word cannot be the default of a field of type `ty`, or none

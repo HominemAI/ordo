@@ -280,7 +280,7 @@ fn validate_value(op: &OpSpec, p: &ParamSpec, v: &Value) -> Result<(), ApiError>
             let Some(s) = v.as_str() else {
                 return invalid("a URI string like `https://example.com/x`");
             };
-            if !is_uri(s) {
+            if !ordo_syntax::is_uri(s) {
                 return invalid(
                     "a URI string like `https://example.com/x` — a scheme, then a body, \
                      no spaces or control characters, at most 2048 bytes",
@@ -405,32 +405,6 @@ pub(crate) fn is_datetime(s: &str) -> bool {
     // would make the door disagree with the clocks that emit them.
     let ss: u8 = s[17..19].parse().unwrap_or(99);
     hh <= 23 && mm <= 59 && ss <= 60
-}
-
-/// A syntactic address: `scheme:body`.
-///
-/// Deliberately not a full RFC 3986 parser. What the door owes a `uri`
-/// parameter is the check that distinguishes an address from a string
-/// somebody pasted into the wrong field, plus the refusal of the shapes
-/// that are never addresses and often are attacks — control characters
-/// (which end up in a log line or a header), whitespace (which splits a
-/// header), and unbounded length.
-pub(crate) fn is_uri(s: &str) -> bool {
-    if s.is_empty() || s.len() > 2048 {
-        return false;
-    }
-    if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let Some((scheme, body)) = s.split_once(':') else {
-        return false;
-    };
-    !body.is_empty()
-        && !scheme.is_empty()
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 ///

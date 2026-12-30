@@ -919,3 +919,102 @@ fn acl_derives_the_link_constraints_and_the_admin_ops() {
         "reserved_derived_name"
     );
 }
+
+/// A literal default is one of the field's own type, on every type, open or
+/// sealed. A regression looks like a value nobody wrote: `int = 1.5` used
+/// to store 2, and `money(2) = "1"` one minor unit; others failed when the
+/// schema was applied or on the first create.
+#[test]
+fn a_literal_default_of_another_type_is_refused_and_says_what_was_given() {
+    for (field, says) in [
+        ("int = \"x\"", "`int` and its default is `\"x\"`"),
+        ("int = 1.5", "`int` and its default is `1.5`"),
+        ("int = true", "a whole number"),
+        ("int = 3d", "a whole number"),
+        ("int = 99999999999999999999", "too large"),
+        ("int = -9223372036854775809", "too large"),
+        ("int = null", "the field is required"),
+        ("text = null", "the field is required"),
+        ("text = 3", "`text` and its default is `3`"),
+        ("text = true", "a quoted text"),
+        ("text = 2020-01-01", "a quoted text"),
+        ("text = -\"a\"", "a quoted text"),
+        (
+            "text(8) = \"longer than eight\"",
+            "17 characters, and `text(8)` holds 8",
+        ),
+        ("bool = 3", "`true` or `false`"),
+        ("bool = \"true\"", "`true` or `false`"),
+        ("date = \"2020-01-01\"", "a date without quotes"),
+        ("date = 2020-01-01T23:00:00Z", "a date without quotes"),
+        ("datetime = 2020-01-01", "a date and time without quotes"),
+        (
+            "datetime = \"2020-01-01T00:00:00Z\"",
+            "a date and time without quotes",
+        ),
+        ("duration(h) = \"3h\"", "a duration without quotes"),
+        ("duration(h) = -2d", "a duration without quotes or a sign"),
+        ("money(2) = \"1\"", "`money(2)` and its default is `\"1\"`"),
+        ("money(2) = true", "a number"),
+        (
+            "decimal(2) = \"1\"",
+            "`decimal(2)` and its default is `\"1\"`",
+        ),
+        ("id = 3", "a quoted id"),
+        ("uri = \"nope\"", "an address with its scheme"),
+        ("uri = 3", "a quoted address"),
+        ("int sealed = \"x\"", "a whole number"),
+        ("text sealed = 3", "a quoted text"),
+        ("text(3) sealed = \"long\"", "4 characters"),
+    ] {
+        let src = format!("entity n {{\n  a: {field}\n}}");
+        let e = build(&parse_program(&src).expect("parses")).expect_err(field);
+        assert_eq!(e.code, "default_type_mismatch", "{field}: {}", e.message);
+        assert!(e.message.contains("`n.a`"), "{field}: {}", e.message);
+        assert!(e.message.contains(says), "{field}: {}", e.message);
+    }
+    // These have classes of their own.
+    for (field, code) in [
+        ("money(2) = 1.234", "implicit_rounding"),
+        ("decimal(2) = 1.234", "implicit_rounding"),
+        ("duration(h) = 30m", "duration_unit_mismatch"),
+        ("json = null", "json_default"),
+        ("json = \"x\"", "json_default"),
+    ] {
+        let src = format!("entity n {{\n  a: {field}\n}}");
+        let e = build(&parse_program(&src).expect("parses")).expect_err(field);
+        assert_eq!(e.code, code, "{field}: {}", e.message);
+    }
+}
+
+#[test]
+fn a_literal_default_of_the_fields_own_type_builds() {
+    for field in [
+        "int = -3",
+        "int = 9223372036854775807",
+        "int? = null",
+        "text = \"\"",
+        // The bound is in characters, not bytes.
+        "text(5) = \"\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\"",
+        "text? = null",
+        "bool = false",
+        "date = 2020-01-01",
+        "datetime = 2020-01-01T00:00:00Z",
+        "duration(h) = 2d",
+        "duration(h) = 3",
+        "money(2) = 1",
+        "money(2) = -1.50",
+        "decimal(2) = 1.5",
+        "id = \"abc\"",
+        "uri = \"https://a.b\"",
+        "json = {}",
+        "json = []",
+        "json? = null",
+        "text sealed = \"none\"",
+        "date sealed = 2020-01-01",
+    ] {
+        let src = format!("entity n {{\n  a: {field}\n}}");
+        build(&parse_program(&src).expect("parses"))
+            .unwrap_or_else(|e| panic!("{field}: {}", e.message));
+    }
+}

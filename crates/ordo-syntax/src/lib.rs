@@ -44,6 +44,7 @@ pub use declparse::{
     AGGREGATE_NAMES, AGGREGATE_SHAPES,
 };
 pub use default_word::DefaultWord;
+pub mod uri;
 pub use host::HostPattern;
 pub use lexer::{lex, LexError};
 pub use parser::{
@@ -60,3 +61,4 @@ pub use token::{Token, TokenKind};
 pub use trigger::{
     EventKind, KindPos, ListenerPattern, Modifiers, Pos, Schedule, UNKNOWN_EVENT_KIND,
 };
+pub use uri::is_uri;

@@ -737,10 +737,16 @@ the command, so history never depends on knowing what a default used to be.
 - A renamed field (`prev(old)`) that is required needs a literal default: while
   both versions write, the database fills the column.
 
-Refused at `ordo check`: a word on another type or on a ref
-(`default_type_mismatch`), a word as a parameter's default
-(`default_word_on_param`), and anything else in a default, such as
-`today + 7d` (`unsupported_default`).
+Refused at `ordo check`:
+
+- `default_type_mismatch`: a word on another type or on a ref, or a literal
+  that is not of the field's type. `int = "3"`, `int = 1.5`,
+  `text(8) = "longer than eight"`, `date = "2026-01-31"` and `null` on a
+  required field are refused. A sealed field follows the same rule.
+- `default_word_on_param`: a word as a parameter's default.
+- `default_word_in_op`: a word in an op. Declare `$today: date filled` or
+  `$now: datetime filled` and use that.
+- `unsupported_default`: anything else in a default, such as `today + 7d`.
 
 ### Row invariants: `check` [settled]
 A shape may declare row-level invariants, compiled to database CHECK
@@ -917,7 +923,7 @@ the profile-template consequences live in `std-library.md`.)
 ### Expression functions [settled]
 Closed list, legal anywhere fields are. No user-defined functions ever
 (extensibility lives in routines, not expressions). All pure and deterministic:
-`now`/`today` exist only in shape defaults. Relative time in queries is
+`now`/`today` exist only in shape defaults (`default_word_in_op`). Relative time in queries is
 exclusively `since` or a parameter, so nondeterminism has one keyword.
 
 - Date parts (bucketing): `year(d) month(d) week(d) day(d) hour(t)`, which are sortable

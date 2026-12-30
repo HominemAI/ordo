@@ -25,7 +25,8 @@ why a missing `access write` is a compile error rather than a quiet hole.
 
 **Trap:** `at: date = today` is legal *as a field default*. `today` and `now` are
 legal **nowhere else**, not in a query condition, not in a projection, and
-**not on the right-hand side of a write**. All three of these fail to parse:
+**not on the right-hand side of a write**. All three of these are
+refused by `ordo check` (`default_word_in_op`):
 
 ```
 | at <= today - everyDays                    # ✗ not in conditions

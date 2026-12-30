@@ -375,20 +375,15 @@ fn is_id_addressed(c: &Condition) -> bool {
         && matches!(rhs, Expr::Param { .. } | Expr::StrLit { .. })
 }
 
-/// Every two-segment path in a write statement's braces and condition, in
-/// source order.
+/// Every path in a write statement's braces and condition, in source order.
 ///
-/// A one-segment path in a write RHS is a **column of the row being
-/// written** (`used: used + 1`), so it is not a binding reference and is
-/// not collected. A two-segment path is: nothing else in the write grammar
-/// dots, because a write's right-hand sides are literals, parameters and
-/// `$caller`.
-fn dotted_paths(stmt: &WriteStmt) -> Vec<(&Ident, &Ident, Span)> {
-    fn expr<'a>(e: &'a Expr, out: &mut Vec<(&'a Ident, &'a Ident, Span)>) {
+/// - One segment is a **column of the row being written** (`used: used + 1`).
+/// - Two are a binding reference (`order.id`): nothing else in the write
+///   grammar dots.
+fn stmt_paths(stmt: &WriteStmt) -> Vec<(&[Ident], Span)> {
+    fn expr<'a>(e: &'a Expr, out: &mut Vec<(&'a [Ident], Span)>) {
         match e {
-            Expr::Path { segments, span } if segments.len() == 2 => {
-                out.push((&segments[0], &segments[1], *span))
-            }
+            Expr::Path { segments, span } => out.push((segments, *span)),
             Expr::Binary { lhs, rhs, .. } => {
                 expr(lhs, out);
                 expr(rhs, out);
@@ -405,7 +400,7 @@ fn dotted_paths(stmt: &WriteStmt) -> Vec<(&Ident, &Ident, Span)> {
             _ => {}
         }
     }
-    fn cond<'a>(c: &'a Condition, out: &mut Vec<(&'a Ident, &'a Ident, Span)>) {
+    fn cond<'a>(c: &'a Condition, out: &mut Vec<(&'a [Ident], Span)>) {
         match c {
             Condition::Compare { lhs, rhs, .. } | Condition::Text { lhs, rhs, .. } => {
                 expr(lhs, out);
@@ -445,6 +440,25 @@ fn dotted_paths(stmt: &WriteStmt) -> Vec<(&Ident, &Ident, Span)> {
         WriteStmt::Del { cond: c, .. } => cond(c, &mut out),
     }
     out
+}
+
+/// `today`, `now` or `newid` in a write's condition or braces, on an entity
+/// with no field of that name ([`ordo_sema::default_word_in_op`]).
+fn check_default_words(schema: &Schema, stmt: &WriteStmt) -> Result<(), SemaError> {
+    let (WriteStmt::Set { entity, .. } | WriteStmt::Del { entity, .. }) = stmt;
+    let Some(e) = schema.entity(&entity.name) else {
+        return Ok(()); // `unknown_source` is another check's answer.
+    };
+    for (path, span) in stmt_paths(stmt) {
+        if let [one] = path {
+            if e.field(&one.name).is_none() {
+                if let Some(refused) = ordo_sema::default_word_in_op(&one.name, span) {
+                    return Err(refused);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// **`let x = set …` binds a create, and only a create** — DL §3, "Naming a
@@ -496,7 +510,8 @@ fn check_bindings(schema: &Schema, stmts: &[WriteStmt]) -> Result<(), SemaError>
     for stmt in stmts {
         // Checked BEFORE this statement's own binding joins the scope: a
         // name is not usable in the statement that produced it.
-        for (head, member, span) in dotted_paths(stmt) {
+        for (path, span) in stmt_paths(stmt) {
+            let [head, member] = path else { continue };
             let Some((_, members)) = in_scope.iter().find(|(n, _)| *n == head.name) else {
                 // Not a binding at all. Two-segment paths have no other
                 // meaning in a write — there is nothing to dot through —
@@ -752,6 +767,7 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         check_platform_entities(schema, stmts)?;
         check_subtree_targets(schema, stmts)?;
         for stmt in stmts {
+            check_default_words(schema, stmt)?;
             check_computed_rhs(schema, name, stmt)?;
             check_allocate_site(name, stmt)?;
         }

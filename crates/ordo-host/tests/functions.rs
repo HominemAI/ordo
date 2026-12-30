@@ -523,6 +523,70 @@ async fn an_idempotency_key_replays_the_answer_without_running_again() {
     );
 }
 
+/// A retry under one key answers the stored response, and the defaults the
+/// first call worked out stay as they were. A regression looks like a
+/// second row, or a row whose id or time moved.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idempotency_key_replays_a_write_without_working_its_defaults_out_again() {
+    let d = door(
+        "ordo_fn_idem_defaults",
+        "entity stamps {\n  label: text\n  at: datetime = now\n  code: id = newid\n}\n\
+         op stamp($label: text) =\n  set stamps { label: $label }\n",
+        &[],
+    )
+    .await;
+    let send = |key: &'static str| {
+        let app = ordo_api::router(d.state.clone());
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/op/stamp")
+                .header("x-ordo-space", "acme")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer person:ana")
+                .header("idempotency-key", key)
+                .body(Body::from(json!({ "label": "a" }).to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let replayed = resp.headers().contains_key("x-ordo-idempotent-replay");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, replayed, body)
+        }
+    };
+    let rows = || async {
+        d.pool
+            .rows("SELECT \"id\", \"at\"::text, \"code\" FROM \"stamps\" ORDER BY \"id\"")
+            .await
+            .expect("rows")
+    };
+    let first = send("k-1").await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+    assert!(!first.1, "the first call ran");
+    let made = rows().await;
+    assert_eq!(made.len(), 1);
+    // `now` is to the second: a second reading would show.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let again = send("k-1").await;
+    assert_eq!(again.0, StatusCode::OK, "{}", again.2);
+    assert!(again.1, "answered from the store");
+    assert_eq!(again.2, first.2);
+    assert_eq!(rows().await, made, "nothing written, nothing worked out");
+
+    // Another key is another write, with its own values.
+    let other = send("k-2").await;
+    assert_eq!(other.0, StatusCode::OK, "{}", other.2);
+    let both = rows().await;
+    assert_eq!(both.len(), 2);
+    let new = both.iter().find(|r| r[0] != made[0][0]).expect("a new row");
+    assert_ne!(new[1], made[0][1]);
+    assert_ne!(new[2], made[0][2]);
+}
+
 const LAB: &str = "\
 function spin in notes {\n  call() -> json\n  code \"fn/spin.js\"\n  limit cpu 200ms\n}\n\
 function grow in notes {\n  call() -> json\n  code \"fn/grow.js\"\n  limit memory 16 mb\n}\n\

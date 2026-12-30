@@ -1717,7 +1717,16 @@ impl<'a> Backfill<'a> {
                     let all = tx.rows(&tree.broken_sql(&self.in_space())).await?;
                     self.refuse_broken_tree(&all)?;
                 }
-                tx.rows(&tree.place_sql(&range)).await?;
+                tx.rows(&format!(
+                    "UPDATE {t} t SET \"$path\" = u.\"path\", \"depth\" = u.\"n\" \
+                     FROM ({places}) u WHERE t.{sp} = u.{sp} AND t.\"id\" = u.\"id\" \
+                     AND (t.\"$path\" IS DISTINCT FROM u.\"path\" \
+                     OR t.\"depth\" IS DISTINCT FROM u.\"n\")",
+                    t = self.table(),
+                    places = tree.places_sql(&range),
+                    sp = q(SPACE),
+                ))
+                .await?;
             }
             (FillMapping::Seal, _) => {
                 self.seal_chunk(&tx, &range).await?;

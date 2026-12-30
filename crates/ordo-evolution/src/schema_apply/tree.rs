@@ -56,17 +56,13 @@ impl TreePlaces<'_> {
         format!("\"next\" IS NULL AND \"n\" <= {TREE_DEPTH_CAP}")
     }
 
-    /// Each row `at` selects given its path and depth, where they differ.
-    pub fn place_sql(&self, at: &str) -> String {
+    /// The place of each row `at` selects that reaches a root:
+    /// `("$space", "id", "path", "n")`. The backfill worker writes them.
+    pub fn places_sql(&self, at: &str) -> String {
         format!(
-            "{} UPDATE {t} t SET {path} = u.\"path\", {depth} = u.\"n\" FROM up u \
-             WHERE u.\"next\" IS NULL AND u.\"n\" <= {TREE_DEPTH_CAP} \
-             AND t.\"$space\" = u.\"$space\" AND t.\"id\" = u.\"id\" \
-             AND (t.{path} IS DISTINCT FROM u.\"path\" OR t.{depth} IS DISTINCT FROM u.\"n\")",
+            "{} SELECT \"$space\", \"id\", \"path\", \"n\" FROM up WHERE {}",
             self.climb(at),
-            t = q(self.entity),
-            path = q(PATH),
-            depth = q(DEPTH),
+            Self::rooted(),
         )
     }
 

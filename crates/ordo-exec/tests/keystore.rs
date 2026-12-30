@@ -539,7 +539,9 @@ async fn custody_with_no_data_key_is_finished_by_a_retry() {
 async fn a_rotation_from_a_stale_cache_never_reuses_an_epoch() {
     const DB: &str = "ordo_rt_keystore_stale_rotate";
     let pool = prepared(DB).await;
-    pool.ensure_platform_tables().await.expect("tables");
+    ordo_exec::reseal::ensure_tables(&pool)
+        .await
+        .expect("$reseal");
     pool.rows(r#"DELETE FROM "$reseal""#).await.expect("clean");
     let space = SpaceId("acme".into());
     let a = provider(DB);

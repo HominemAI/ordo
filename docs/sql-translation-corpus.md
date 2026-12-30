@@ -935,11 +935,11 @@ entry once said `check` walked outgoing refs to any depth and was settled.
 The design intent is unchanged (the walk would follow outgoing refs only, never
 aggregate or count), but the form does not compile.
 
-What works now: a `check` over the row's own columns, or the comparison in the
-entity's write guard beside a `$caller` term (`access write owner == $caller
-and customer.org == assignee.org`). Corrected 2026-12-29: this entry said an op
-could copy `org` from the parent. It cannot: `customerOrg: customer.org` in a
-write is `invalid_binding_expr`, and so is a write condition that walks a ref.
+What works now: a `check` over the row's own columns, and a read that finds the
+rows that break the rule, `tickets(customer.org != assignee.org)[id]`.
+Corrected 2026-12-29: this entry said an op could copy `org` from the parent.
+It cannot: `customerOrg: customer.org` in a write is `invalid_binding_expr`,
+and so is a write condition that walks a ref.
 "Lines must sum to the invoice total" and "at most 10 open tickets"
 stay rule-tier: a maintained counter field and a row-scoped `check` (see set 2,
 T2).

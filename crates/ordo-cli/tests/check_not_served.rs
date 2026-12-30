@@ -100,6 +100,38 @@ fn a_blob_the_door_refuses_is_warned_about_and_printed_as_declared() {
     );
 }
 
+/// A guard takes `$caller` or a literal. Anything else passes the check, and
+/// then no write under the guard can be planned.
+#[test]
+fn a_guard_that_compares_two_fields_is_warned_about() {
+    let guarded = |write: &str| {
+        checked(&format!(
+            "domain shop @ 1.0.0\n\nentity orgs {{ name: text }}\n\
+             entity people {{\n  org -> orgs\n}}\n\
+             entity tickets {{\n  title: text\n  live: bool = true\n  owner -> members\n  \
+             buyer -> people\n  assignee -> people\n  access read owner == $caller\n  \
+             access write {write}\n}}\n"
+        ))
+        .1
+    };
+    assert_eq!(
+        guarded("owner == $caller and buyer.org == assignee.org"),
+        vec![
+            "warning: shop.ordo:14:37: [guard_not_comparable] `access write` on `tickets` \
+             compares `buyer.org` with another field or an expression, and every op this guard \
+             covers fails when it runs. A guard compares with `$caller` or a literal only: take \
+             the comparison out"
+        ]
+    );
+    for fine in [
+        "owner == $caller and title == \"x\"",
+        "owner == $caller and live == true",
+        "owner == $caller and live",
+    ] {
+        assert!(guarded(fine).is_empty(), "{fine}");
+    }
+}
+
 /// A sealed field that is not a file still says how it is opened.
 #[test]
 fn a_program_with_none_of_them_has_no_named_warning() {

@@ -787,23 +787,22 @@ other rows rather than about this one's neighbours.
 > Others guard writes to every entity the walk passes through, and name the
 > child rows a parent-side change would break.
 >
-> **What holds the rule today: the entity's write guard**, with the
-> comparison beside a `$caller` term:
-> `access write owner == $caller and customer.org == assignee.org`.
+> **Today nothing refuses a write that breaks such a rule.** These forms
+> do not work:
 >
-> - It is asked of the row as the write leaves it, on a create and on an
->   update. A write that breaks it is refused with `access_guard`.
-> - The comparison alone is refused (`invalid_guard_walk`): a guard must
->   consult `$caller`.
-> - An empty ref fails the comparison, so the guard suits required refs.
-> - It does not cover an `unguarded` op, a routine woken by a clock, or a
->   write that moves the customer or the assignee to another org.
+> - In an op's condition,
+>   `set tickets(id == $t and customer.org == $o) { … }` is
+>   `invalid_binding_expr`: a write condition sees the row's own columns only.
+> - Copying the value to `check` it is refused the same way:
+>   `set tickets { …, customerOrg: customer.org }`.
+> - In a guard, `customer.org == assignee.org` alone is refused
+>   (`invalid_guard_walk`). Beside a `$caller` term it passes the check, and
+>   then every op under the guard fails. `ordo check` warns
+>   `guard_not_comparable`. A guard compares with `$caller` or a literal.
 >
-> **What does not compile: the rule in an op's condition.**
-> `set tickets(id == $t and customer.org == $o) { … }` is
-> `invalid_binding_expr`, because a write condition sees the row's own
-> columns only. Copying the value is refused the same way:
-> `set tickets { …, customerOrg: customer.org }`.
+> What works is finding the rows afterwards. A read may walk both refs,
+> `tickets(customer.org != assignee.org)[id]`, and a routine may run that read
+> and repair each row.
 
 ### Implicit identity [settled]
 **Identity is uniform, so it needs no syntax.** Every entity carries two implicit

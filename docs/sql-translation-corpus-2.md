@@ -412,10 +412,9 @@ entity invoiceLines {
 ❌ **not possible today (gap)**: changed 2026-10-30. This entry said `check`
 walked outgoing refs. The compiler refuses it, `check_beyond_row`: a database
 CHECK sees one row, and a ref walk needs triggers that are not built. Same as
-set 1, J6a. Kept working: a `check` over the row's own columns, and the
-comparison in the entity's write guard beside a `$caller` term. Corrected
-2026-12-29: a write cannot copy the currency from the invoice
-(`invalid_binding_expr`).
+set 1, J6a. Kept working: a `check` over the row's own columns, and a read that
+finds the rows that break the rule. Corrected 2026-12-29: a write cannot copy
+the currency from the invoice (`invalid_binding_expr`).
 Aggregates over other rows ("lines must sum to the invoice total") stay
 rule-tier, as T2's counter does.
 
@@ -523,7 +522,7 @@ hits the pattern.
 | **Graph recursion beyond trees** (set-1 F6) | 1 | **LOW** for the target audience. | Hold. |
 | **JSON/array in-row collections** (set-1 J1–J3, U-schema pressure) | 3 | **MEDIUM as migration friction**: greenfield apps model entities happily; apps *porting from* Postgres+JSONB will feel it. | Hold the schema-or-nothing line; write the migration cookbook. |
 | **Scientific math / regex-replace / string surgery** (S5, S13, S10) | 3 | **LOW** in queries (belongs in routines/clients). | Hold. |
-| **Ref-walking `check`** (T7a, set-1 J6a) | 2 | **MEDIUM-HIGH**: every multi-tenant app has a rule like "the assignee is in the same org". | **Gap.** The design walks outgoing refs only; the compiler refuses it (`check_beyond_row`) until the trigger substrate exists. Until then the comparison can sit in the write guard beside a `$caller` term. |
+| **Ref-walking `check`** (T7a, set-1 J6a) | 2 | **MEDIUM-HIGH**: every multi-tenant app has a rule like "the assignee is in the same org". | **Gap.** The design walks outgoing refs only; the compiler refuses it (`check_beyond_row`) until the trigger substrate exists. Until then a read can find the rows that break the rule; no write is refused. |
 | **Multi-row insert / list parameters** (set-1 K2) | 1 | **MEDIUM**: batch imports and bulk adds. | **Gap.** `list` is not a type yet. |
 
 **Where this leaves the action list (2026-10-30):**

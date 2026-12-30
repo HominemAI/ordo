@@ -34,17 +34,22 @@ what the platform still owes the app.
 ordo check examples/shopfront/shopfront.ordo
 ```
 
-Four entities.
+Five entities.
 
 | Entity | What it holds | Who reads | Who writes |
 |---|---|---|---|
 | `shops` | the shop itself, with `acl (staff, admin)` | those who hold a level on it | those who hold a level on it |
 | `products` | `sku`, name, category, `price: money(2)`, `stock`, `active`, `attributes: json` | everyone | staff |
-| `orders` | the customer, the product, the quantity, when it was placed | the customer, and staff | the customer, and staff |
-| `shipments` | one row per order, with when it shipped and the carrier | the customer, and staff | staff only |
+| `orders` | the customer, when it was placed, a note | the customer, and staff | the customer |
+| `orderLines` | one product on an order, and its `quantity` (1 or more) | the customer, and staff | the customer |
+| `shipments` | one row per line, with when it shipped and the carrier | the customer, and staff | staff only |
 
 Shipping is its own row on purpose. A customer may write their order. If
 "shipped" lived on the order, they could write that too.
+
+It is one row per line, not per order. A shop's staff ship the lines that hold
+their shop's products. Anyone may open a shop, so a person with a shop of
+their own could otherwise mark a whole order shipped.
 
 `acl (staff, admin)` derives the link entity `shopsAccess`, the guards on
 `shops`, and the ops `grantShopsAccess`, `revokeShopsAccess` and
@@ -59,21 +64,49 @@ moment.
 | `myShops` | anyone signed in | the shops the caller holds a level on. Empty for a customer, which is how the console turns them away |
 | `catalogue` | anyone signed in | the active products, sorted by category and name |
 | `productsWhere($color)` | anyone signed in | the active products whose `attributes.color` is `$color` |
-| `placeOrder($product, $quantity, $placed, $note)` | customer | writes an order for the caller |
-| `myOrders` | customer | the caller's orders, with the product name, price, total and shipment |
+| `placeOrder($placed, $note, $lines)` | customer | writes an order for the caller and a line for each element of `$lines`, in one call |
+| `myOrders` | customer | the caller's orders, each with its total |
+| `myOrderLines` | customer | the lines of those orders, with the product name, price, total and shipment |
 | `openShop($name)` | staff, once | makes the shop. The caller becomes its `admin` |
-| `allOrders` | staff | every order the caller may read, with the customer and the shipment |
+| `allOrders` | staff | every order the caller may read, with the customer and the total |
+| `allOrderLines` | staff | the lines of those orders, with the product and the shipment |
 | `addProduct(...)` | staff | adds a product. It converges on `sku`, so adding the same one twice changes it in place |
 | `editProduct(...)` | staff | changes a product, asserting the `rev` the page read |
 | `restock($product, $by)` | staff | adds to a product's stock |
-| `markShipped(...)` | staff | writes the shipment and takes the stock, once per order |
+| `markShipped($shipped, $carrier, $lines)` | staff | writes a shipment for each line and takes its stock, once per line |
 | `staffOf($shop)` | staff | who works in the shop, and at which level |
 | `grantShopsAccess`, `revokeShopsAccess`, `setShopsAccessLevel` | admin | derived. Add, remove or change a member of staff |
 | `std.space.setAdmission` | deployment owner | a platform op. Opens the tenant's door to customers (§2) |
 
-`markShipped` files the shipment with `rev: null`, which refuses a second
-shipment for the same order. `check stock >= 0` on `products` refuses shipping
-more than the shop holds.
+### An order and its lines, in one call
+
+```
+op placeOrder($placed: datetime, $note: text,
+              $lines: list of { product: id, quantity: int <= 1000 } <= 100) =
+  let o = set orders { customer: $caller, placed: $placed, note: $note }
+  $lines each ->
+    set orderLines { order: o.id, product: $lines.product, quantity: $lines.quantity }
+```
+
+The caller sends `lines` as an array:
+`[{"product": "prod_...", "quantity": 2}, {"product": "prod_...", "quantity": 1}]`.
+
+- **All or nothing.** The order and its lines are one command group. If a line
+  is refused, there is no order.
+- **The refusal names the line.** A quantity of 0 in the second line answers
+  `check_violation` with `param` `lines[1]`. A quantity over 1000 answers
+  `bound_violation` with `lines[1].quantity`. The shop page shows the message
+  under that line.
+- **Nobody sends an order id.** `o.id` is the order this call made. An `order`
+  field in a line is `unknown_param`. The guard on `orderLines` also refuses a
+  line on an order that is not the caller's, whichever op writes it.
+- **Ordo works out the total.** `myOrders` adds up quantity times price over
+  the lines. A price in a line is `unknown_param`.
+
+`markShipped` takes a list too. For each line it files the shipment and takes
+the stock. `rev: null` refuses a second shipment of the same line.
+`check stock >= 0` on `products` refuses shipping more than the shop holds. One
+refused line ships none of them.
 
 ### What a customer is refused
 
@@ -96,9 +129,9 @@ join as `editor`.
 
 Staff are not a role. They are the people who hold a level on the shop
 (`acl (staff, admin)`), granted by an admin with `grantShopsAccess`. The guards
-on `products`, `orders` and `shipments` read that level.
+on `products`, `orders`, `orderLines` and `shipments` read that level.
 
-- `staff` reads and writes the catalogue and the orders.
+- `staff` reads and writes the catalogue, reads the orders and ships them.
 - `admin` also adds and removes staff.
 
 ### JSON attributes
@@ -203,7 +236,7 @@ first run it also does the following.
 
 1. Registers a seed owner with a software passkey.
 2. Admits that person as an owner of the shop, as the deployment owner.
-3. Runs `seed.mjs`: 45 products and 30 orders across four customers (Ada, Bo,
+3. Runs `seed.mjs`: 45 products and 30 orders of 1 to 3 lines across four customers (Ada, Bo,
    Cy and Dee). About half the orders are shipped, by a staff member named
    Sam.
 
@@ -237,7 +270,9 @@ contexts, so `http://` is fine.
    login page.
 2. Sign up with a passkey. You land back on the shop, signed in. That was the
    hand-off.
-3. Place an order. It shows under **My orders**, waiting to ship.
+3. Press **Add to order** on two products, set the quantities under **Your
+   order** and press **Place order**. It shows under **My orders** with both
+   lines and the total, waiting to ship.
 4. Open `http://localhost:5182`. The console says you hold no level on the
    shop. That is correct, because you are a customer.
 
@@ -334,19 +369,36 @@ Nothing here was run against a real domain.
 cd examples/shopfront/web && npm install && npx vitest run   # the pages, no server
 bash scripts/conformance-pg.sh start                         # a Postgres for the rest
 cargo test -p ordo-host --test shopfront_app                 # the real binary
+cd examples/shopfront/e2e && npm ci && npx playwright test   # the pages in a browser
 ```
 
 `shopfront_app.rs` boots the real `ordo-host` with the settings in §5 and acts
 as the pages and `seed.mjs` do, with the software authenticator standing in
-for the browser. It has four tests.
+for the browser. It has six tests.
 
 - `a_customer_sees_only_their_own_orders_and_staff_see_all_and_ship_them`
 - `a_customer_cannot_reach_the_staff_ops`
+- `an_order_and_its_lines_are_written_in_one_call_or_not_at_all`
+- `a_line_is_refused_on_another_persons_order_and_shipped_by_its_own_shop`
 - `the_hand_off_carries_a_session_from_the_login_page_to_the_shop`
 - `a_json_attribute_filter_returns_the_products_of_that_colour`
 
 The web tests are `web/test/pages.test.ts` (which page an address is, and where
-a hand-off may go) and `web/test/subdomain.test.ts`.
+a hand-off may go), `web/test/subdomain.test.ts` and `web/test/orders.test.ts`
+(the line a refusal names, and lines under their orders).
+
+`e2e/` drives the three pages in Chromium and Firefox. `e2e/stack.sh` boots a
+throwaway shop as `serve.sh` does, on ports of its own. It needs the three
+binaries of §4, `npm ci` in `web/`, and `npx playwright install chromium
+firefox` once. In both browsers:
+
+- a customer signs up through the login page, places an order with 2 lines,
+  and sees both lines and the total;
+- a line with quantity 0 is refused, the page shows which line, and no order
+  is left;
+- staff ship every line of an order, or none when one is out of stock.
+
+The workflow is `.github/workflows/examples-e2e.yml`, job `shopfront e2e`.
 
 ## 8 · Planned, and known gaps
 
@@ -356,13 +408,14 @@ a hand-off may go) and `web/test/subdomain.test.ts`.
 2. **The order total and the stock.**
    - The total is read at the catalogue's current price, because a write
      cannot read another row's price yet.
-   - Stock is taken when an order ships, not when it is placed, because a
-     customer may not write products.
+   - Stock is taken when a line ships, not when the order is placed, because
+     a customer may not write products. So an order for more than the shop
+     holds is placed, and refused when staff ship it.
+   - `placeOrder` accepts an empty list and writes an order with no lines. A
+     list cannot say it needs at least one element yet. The shop page does not
+     send one.
 3. **`space` on every sign-in.** A single-tenant deployment still sends `space`
    with every sign-in. Defaulting it is planned
    (`docs/plan-auth-federated.md` §2.3).
 4. **Fixed while building this example.** Create guards that walk through a ref
    refused minted ids longer than 40 characters (commit `229001b8`).
-5. **Not yet driven in a browser.** The web pages have not been driven in a
-   browser against a running door. The live test and the seed exercise the
-   same calls.

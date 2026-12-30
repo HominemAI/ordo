@@ -858,7 +858,11 @@ export function NewNote({ project, onDone }: { project: string; onDone: () => vo
   `undefined` and `null`.
 - `f.kind`: `scalar`, `enum` (`f.options`), `reference`
   (`await form.searchCandidates(f.name)` gives rows for a picker), `json`,
-  `rev` (hidden).
+  `list`, `rev` (hidden).
+- A `list` param has no input to generate. Show `f.notice`, which says so,
+  or draw a row of inputs per element and set the whole array:
+  `form.setValue('lines', [{ product, quantity: 2 }])`. A refusal names the
+  element: `param` is `lines[1].quantity`, or `lines[1]`.
 - For a CAS form: `add.commit(form.params, row.rev)`.
 
 ## Platform ops

@@ -13,12 +13,14 @@ import type { OrdoClient } from '@hominemai/ordo-sdk/core/client.js';
 import type { RefusalClass } from '@hominemai/ordo-sdk/core/refusal.js';
 import {
   spec_addProduct,
+  spec_allOrderLines,
   spec_allOrders,
   spec_catalogue,
   spec_editProduct,
   spec_grantShopsAccess,
   spec_markShipped,
   spec_me,
+  spec_myOrderLines,
   spec_myOrders,
   spec_myShops,
   spec_openShop,
@@ -28,6 +30,12 @@ import {
   spec_revokeShopsAccess,
   spec_setShopsAccessLevel,
   spec_staffOf,
+  spec_std$orderLines$count,
+  spec_std$orderLines$create,
+  spec_std$orderLines$delete,
+  spec_std$orderLines$get,
+  spec_std$orderLines$list,
+  spec_std$orderLines$update,
   spec_std$orders$count,
   spec_std$orders$create,
   spec_std$orders$delete,
@@ -114,21 +122,17 @@ export function addProduct(client: OrdoClient, params: AddProductParams): WriteC
 }
 
 /**
- * One row of `allOrders`.
+ * One row of `allOrderLines`.
  */
-export interface AllOrdersRow {
+export interface AllOrderLinesRow {
   /** `id` */
-  readonly id: Ids.OrdersId;
-  /** `int` */
-  readonly quantity: number;
-  /** `datetime` */
-  readonly placed: string;
-  /** `text` */
-  readonly note: string;
+  readonly id: Ids.OrderLinesId;
+  /** `id` */
+  readonly order: Ids.OrdersId;
   /** `id` */
   readonly product: Ids.ProductsId;
-  /** `text` */
-  readonly customer: string;
+  /** `int` */
+  readonly quantity: number;
   /** `text` */
   readonly productName: string;
   /** `money` */
@@ -141,6 +145,62 @@ export interface AllOrdersRow {
   readonly carrier: string;
 }
 
+/** `allOrderLines` takes no parameters. */
+export type AllOrderLinesParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `allOrderLines` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface AllOrderLinesFields {
+  readonly id: OpenField<'id', Ids.OrderLinesId>;
+  readonly order: OpenField<'order', Ids.OrdersId>;
+  readonly product: OpenField<'product', Ids.ProductsId>;
+  readonly quantity: OpenField<'quantity', number>;
+  readonly productName: OpenField<'productName', string>;
+  readonly price: OpenField<'price', string>;
+  readonly total: OpenField<'total', string>;
+  readonly shipped: OpenField<'shipped', string>;
+  readonly carrier: OpenField<'carrier', string>;
+}
+
+/**
+ * The refusals `allOrderLines` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type AllOrderLinesRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `allOrderLines` — read.
+ * Cost class `sql`, rows: unbounded (pageable).
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function allOrderLines(client: OrdoClient): ReadCall<AllOrderLinesRow, AllOrderLinesRefusal, AllOrderLinesFields> {
+  return new ReadCall(client, spec_allOrderLines, {});
+}
+
+/**
+ * One row of `allOrders`.
+ *
+ * Row identity: `orders`. `synthetic_rows` is false.
+ */
+export interface AllOrdersRow {
+  /** `id` */
+  readonly id: Ids.OrdersId;
+  /** `datetime` */
+  readonly placed: string;
+  /** `text` */
+  readonly note: string;
+  /** `text` */
+  readonly customer: string;
+  /** `money` */
+  readonly total: string;
+}
+
 /** `allOrders` takes no parameters. */
 export type AllOrdersParams = Record<never, never>;
 
@@ -151,16 +211,10 @@ export type AllOrdersParams = Record<never, never>;
  */
 export interface AllOrdersFields {
   readonly id: OpenField<'id', Ids.OrdersId>;
-  readonly quantity: OpenField<'quantity', number>;
   readonly placed: OpenField<'placed', string>;
   readonly note: OpenField<'note', string>;
-  readonly product: OpenField<'product', Ids.ProductsId>;
   readonly customer: OpenField<'customer', string>;
-  readonly productName: OpenField<'productName', string>;
-  readonly price: OpenField<'price', string>;
   readonly total: OpenField<'total', string>;
-  readonly shipped: OpenField<'shipped', string>;
-  readonly carrier: OpenField<'carrier', string>;
 }
 
 /**
@@ -335,16 +389,12 @@ export type MarkShippedRow = Readonly<Record<string, unknown>>;
  * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
  */
 export type MarkShippedParams = {
-  /** `id` · fills `shipments.order` */
-  readonly order: Ids.OrdersId;
-  /** `id` */
-  readonly product: Ids.ProductsId;
-  /** `int` */
-  readonly quantity: number;
   /** `datetime` · fills `shipments.shipped` */
   readonly shipped: string;
   /** `text` · fills `shipments.carrier` */
   readonly carrier: string;
+  /** `list` · at most 100 elements */
+  readonly lines: ReadonlyArray<{ readonly line: Ids.OrderLinesId; readonly product: Ids.ProductsId; readonly quantity: number }>;
 };
 
 /**
@@ -352,7 +402,7 @@ export type MarkShippedParams = {
  *
  * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
  */
-export type MarkShippedRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'check_violation' | 'conflicting_identity' | 'duplicate' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+export type MarkShippedRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'bound_violation' | 'check_violation' | 'conflicting_identity' | 'duplicate' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
 
 /**
  * `markShipped` — write.
@@ -411,17 +461,15 @@ export function me(client: OrdoClient): ReadCall<MeRow, MeRefusal, MeFields> {
 }
 
 /**
- * One row of `myOrders`.
+ * One row of `myOrderLines`.
  */
-export interface MyOrdersRow {
+export interface MyOrderLinesRow {
   /** `id` */
-  readonly id: Ids.OrdersId;
+  readonly id: Ids.OrderLinesId;
+  /** `id` */
+  readonly order: Ids.OrdersId;
   /** `int` */
   readonly quantity: number;
-  /** `datetime` */
-  readonly placed: string;
-  /** `text` */
-  readonly note: string;
   /** `text` */
   readonly productName: string;
   /** `money` */
@@ -434,6 +482,59 @@ export interface MyOrdersRow {
   readonly carrier: string;
 }
 
+/** `myOrderLines` takes no parameters. */
+export type MyOrderLinesParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `myOrderLines` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface MyOrderLinesFields {
+  readonly id: OpenField<'id', Ids.OrderLinesId>;
+  readonly order: OpenField<'order', Ids.OrdersId>;
+  readonly quantity: OpenField<'quantity', number>;
+  readonly productName: OpenField<'productName', string>;
+  readonly price: OpenField<'price', string>;
+  readonly total: OpenField<'total', string>;
+  readonly shipped: OpenField<'shipped', string>;
+  readonly carrier: OpenField<'carrier', string>;
+}
+
+/**
+ * The refusals `myOrderLines` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type MyOrderLinesRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `myOrderLines` — read.
+ * Cost class `sql`, rows: unbounded (pageable).
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function myOrderLines(client: OrdoClient): ReadCall<MyOrderLinesRow, MyOrderLinesRefusal, MyOrderLinesFields> {
+  return new ReadCall(client, spec_myOrderLines, {});
+}
+
+/**
+ * One row of `myOrders`.
+ *
+ * Row identity: `orders`. `synthetic_rows` is false.
+ */
+export interface MyOrdersRow {
+  /** `id` */
+  readonly id: Ids.OrdersId;
+  /** `datetime` */
+  readonly placed: string;
+  /** `text` */
+  readonly note: string;
+  /** `money` */
+  readonly total: string;
+}
+
 /** `myOrders` takes no parameters. */
 export type MyOrdersParams = Record<never, never>;
 
@@ -444,14 +545,9 @@ export type MyOrdersParams = Record<never, never>;
  */
 export interface MyOrdersFields {
   readonly id: OpenField<'id', Ids.OrdersId>;
-  readonly quantity: OpenField<'quantity', number>;
   readonly placed: OpenField<'placed', string>;
   readonly note: OpenField<'note', string>;
-  readonly productName: OpenField<'productName', string>;
-  readonly price: OpenField<'price', string>;
   readonly total: OpenField<'total', string>;
-  readonly shipped: OpenField<'shipped', string>;
-  readonly carrier: OpenField<'carrier', string>;
 }
 
 /**
@@ -562,14 +658,12 @@ export type PlaceOrderRow = Readonly<Record<string, unknown>>;
  * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
  */
 export type PlaceOrderParams = {
-  /** `id` · fills `orders.product` */
-  readonly product: Ids.ProductsId;
-  /** `int` · fills `orders.quantity` */
-  readonly quantity: number;
   /** `datetime` · fills `orders.placed` */
   readonly placed: string;
   /** `text` · fills `orders.note` */
   readonly note: string;
+  /** `list` · at most 100 elements */
+  readonly lines: ReadonlyArray<{ readonly product: Ids.ProductsId; readonly quantity: number }>;
 };
 
 /**
@@ -577,7 +671,7 @@ export type PlaceOrderParams = {
  *
  * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
  */
-export type PlaceOrderRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'check_violation' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+export type PlaceOrderRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'bound_violation' | 'check_violation' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
 
 /**
  * `placeOrder` — write.
@@ -820,6 +914,267 @@ export function staffOf(client: OrdoClient, params: StaffOfParams): ReadCall<Sta
 }
 
 /**
+ * One row of `std.orderLines.count`.
+ */
+export interface StdOrderLinesCountRow {
+  /** `int` */
+  readonly n: number;
+}
+
+/** `std.orderLines.count` takes no parameters. */
+export type StdOrderLinesCountParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `std.orderLines.count` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export type StdOrderLinesCountFields = Record<never, never>;
+
+/**
+ * The refusals `std.orderLines.count` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdOrderLinesCountRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.orderLines.count` — read.
+ * Cost class `sql`, rows: <= 1.
+ * Terminates in `.fetch()` / `.live()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function std$orderLines$count(client: OrdoClient): SingleReadCall<StdOrderLinesCountRow, StdOrderLinesCountRefusal, StdOrderLinesCountFields> {
+  return new SingleReadCall(client, spec_std$orderLines$count, {});
+}
+
+/**
+ * The row shape of `std.orderLines.create`.
+ *
+ * A write's rows are the summary `api-engine-design.md` §3 describes; the descriptor declares no output shape for it (`outputs: []`), so this is the honest type rather than an invented one.
+ */
+export type StdOrderLinesCreateRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The parameters of `std.orderLines.create`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdOrderLinesCreateParams = {
+  /** `id` · fills `orderLines.order` */
+  readonly order: Ids.OrdersId;
+  /** `id` · fills `orderLines.product` */
+  readonly product: Ids.ProductsId;
+  /** `int` · fills `orderLines.quantity` */
+  readonly quantity: number;
+};
+
+/**
+ * The refusals `std.orderLines.create` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdOrderLinesCreateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'check_violation' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.orderLines.create` — write.
+ *
+ * Mode: **creates**.
+ * Terminates in `.commit()`.
+ */
+export function std$orderLines$create(client: OrdoClient, params: StdOrderLinesCreateParams): WriteCall<StdOrderLinesCreateRow, StdOrderLinesCreateRefusal> {
+  return new WriteCall(client, spec_std$orderLines$create, params);
+}
+
+/**
+ * The row shape of `std.orderLines.delete`.
+ *
+ * A write's rows are the summary `api-engine-design.md` §3 describes; the descriptor declares no output shape for it (`outputs: []`), so this is the honest type rather than an invented one.
+ */
+export type StdOrderLinesDeleteRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The parameters of `std.orderLines.delete`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdOrderLinesDeleteParams = {
+  /** `id` */
+  readonly id: Ids.OrderLinesId;
+};
+
+/**
+ * The refusals `std.orderLines.delete` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdOrderLinesDeleteRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'check_violation' | 'has_referrers' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.orderLines.delete` — delete.
+ *
+ * Mode: **deletes**.
+ * Terminates in `.commit()`.
+ */
+export function std$orderLines$delete(client: OrdoClient, params: StdOrderLinesDeleteParams): WriteCall<StdOrderLinesDeleteRow, StdOrderLinesDeleteRefusal> {
+  return new WriteCall(client, spec_std$orderLines$delete, params);
+}
+
+/**
+ * One row of `std.orderLines.get`.
+ *
+ * Row identity: `orderLines`. `synthetic_rows` is false.
+ */
+export interface StdOrderLinesGetRow {
+  /** `id` */
+  readonly id: Ids.OrderLinesId;
+  /** `int` */
+  readonly rev: number;
+  /** `id` */
+  readonly order: Ids.OrdersId;
+  /** `id` */
+  readonly product: Ids.ProductsId;
+  /** `int` */
+  readonly quantity: number;
+}
+
+/**
+ * The parameters of `std.orderLines.get`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdOrderLinesGetParams = {
+  /** `id` */
+  readonly id: Ids.OrderLinesId;
+};
+
+/**
+ * The fields a `.where` on `std.orderLines.get` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface StdOrderLinesGetFields {
+  readonly id: OpenField<'id', Ids.OrderLinesId>;
+  readonly rev: OpenField<'rev', number>;
+  readonly order: OpenField<'order', Ids.OrdersId>;
+  readonly product: OpenField<'product', Ids.ProductsId>;
+  readonly quantity: OpenField<'quantity', number>;
+}
+
+/**
+ * The refusals `std.orderLines.get` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdOrderLinesGetRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_param' | 'invalid_refinement' | 'method_mismatch' | 'missing_param' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.orderLines.get` — read.
+ * Cost class `sql`, rows: <= 1.
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function std$orderLines$get(client: OrdoClient, params: StdOrderLinesGetParams): ReadCall<StdOrderLinesGetRow, StdOrderLinesGetRefusal, StdOrderLinesGetFields> {
+  return new ReadCall(client, spec_std$orderLines$get, params);
+}
+
+/**
+ * One row of `std.orderLines.list`.
+ *
+ * Row identity: `orderLines`. `synthetic_rows` is false.
+ */
+export interface StdOrderLinesListRow {
+  /** `id` */
+  readonly id: Ids.OrderLinesId;
+  /** `int` */
+  readonly rev: number;
+  /** `id` */
+  readonly order: Ids.OrdersId;
+  /** `id` */
+  readonly product: Ids.ProductsId;
+  /** `int` */
+  readonly quantity: number;
+}
+
+/** `std.orderLines.list` takes no parameters. */
+export type StdOrderLinesListParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `std.orderLines.list` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface StdOrderLinesListFields {
+  readonly id: OpenField<'id', Ids.OrderLinesId>;
+  readonly rev: OpenField<'rev', number>;
+  readonly order: OpenField<'order', Ids.OrdersId>;
+  readonly product: OpenField<'product', Ids.ProductsId>;
+  readonly quantity: OpenField<'quantity', number>;
+}
+
+/**
+ * The refusals `std.orderLines.list` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdOrderLinesListRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.orderLines.list` — read.
+ * Cost class `sql`, rows: unbounded (pageable).
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function std$orderLines$list(client: OrdoClient): ReadCall<StdOrderLinesListRow, StdOrderLinesListRefusal, StdOrderLinesListFields> {
+  return new ReadCall(client, spec_std$orderLines$list, {});
+}
+
+/**
+ * The row shape of `std.orderLines.update`.
+ *
+ * A write's rows are the summary `api-engine-design.md` §3 describes; the descriptor declares no output shape for it (`outputs: []`), so this is the honest type rather than an invented one.
+ */
+export type StdOrderLinesUpdateRow = Readonly<Record<string, unknown>>;
+
+/**
+ * The parameters of `std.orderLines.update`.
+ *
+ * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
+ */
+export type StdOrderLinesUpdateParams = {
+  /** `id` */
+  readonly id: Ids.OrderLinesId;
+  /** `int` */
+  readonly rev: number;
+  /** `id` · fills `orderLines.order` */
+  readonly order: Ids.OrdersId;
+  /** `id` · fills `orderLines.product` */
+  readonly product: Ids.ProductsId;
+  /** `int` · fills `orderLines.quantity` */
+  readonly quantity: number;
+};
+
+/**
+ * The refusals `std.orderLines.update` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type StdOrderLinesUpdateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'cas_miss' | 'check_violation' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `std.orderLines.update` — write.
+ *
+ * Mode: **converges**.
+ * Terminates in `.commit()`.
+ */
+export function std$orderLines$update(client: OrdoClient, params: StdOrderLinesUpdateParams): WriteCall<StdOrderLinesUpdateRow, StdOrderLinesUpdateRefusal> {
+  return new WriteCall(client, spec_std$orderLines$update, params);
+}
+
+/**
  * One row of `std.orders.count`.
  */
 export interface StdOrdersCountRow {
@@ -870,10 +1225,6 @@ export type StdOrdersCreateRow = Readonly<Record<string, unknown>>;
 export type StdOrdersCreateParams = {
   /** `id` · fills `orders.customer` */
   readonly customer: Ids.MembersId;
-  /** `id` · fills `orders.product` */
-  readonly product: Ids.ProductsId;
-  /** `int` · fills `orders.quantity` */
-  readonly quantity: number;
   /** `datetime` · fills `orders.placed` */
   readonly placed: string;
   /** `text` · fills `orders.note` · has a default; omit to take it */
@@ -885,7 +1236,7 @@ export type StdOrdersCreateParams = {
  *
  * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
  */
-export type StdOrdersCreateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'check_violation' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+export type StdOrdersCreateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
 
 /**
  * `std.orders.create` — write.
@@ -919,7 +1270,7 @@ export type StdOrdersDeleteParams = {
  *
  * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
  */
-export type StdOrdersDeleteRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'check_violation' | 'has_referrers' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+export type StdOrdersDeleteRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
 
 /**
  * `std.orders.delete` — delete.
@@ -943,10 +1294,6 @@ export interface StdOrdersGetRow {
   readonly rev: number;
   /** `id` */
   readonly customer: Ids.MembersId;
-  /** `id` */
-  readonly product: Ids.ProductsId;
-  /** `int` */
-  readonly quantity: number;
   /** `datetime` */
   readonly placed: string;
   /** `text` */
@@ -972,8 +1319,6 @@ export interface StdOrdersGetFields {
   readonly id: OpenField<'id', Ids.OrdersId>;
   readonly rev: OpenField<'rev', number>;
   readonly customer: OpenField<'customer', Ids.MembersId>;
-  readonly product: OpenField<'product', Ids.ProductsId>;
-  readonly quantity: OpenField<'quantity', number>;
   readonly placed: OpenField<'placed', string>;
   readonly note: OpenField<'note', string>;
 }
@@ -1008,10 +1353,6 @@ export interface StdOrdersListRow {
   readonly rev: number;
   /** `id` */
   readonly customer: Ids.MembersId;
-  /** `id` */
-  readonly product: Ids.ProductsId;
-  /** `int` */
-  readonly quantity: number;
   /** `datetime` */
   readonly placed: string;
   /** `text` */
@@ -1030,8 +1371,6 @@ export interface StdOrdersListFields {
   readonly id: OpenField<'id', Ids.OrdersId>;
   readonly rev: OpenField<'rev', number>;
   readonly customer: OpenField<'customer', Ids.MembersId>;
-  readonly product: OpenField<'product', Ids.ProductsId>;
-  readonly quantity: OpenField<'quantity', number>;
   readonly placed: OpenField<'placed', string>;
   readonly note: OpenField<'note', string>;
 }
@@ -1073,10 +1412,6 @@ export type StdOrdersUpdateParams = {
   readonly rev: number;
   /** `id` · fills `orders.customer` */
   readonly customer: Ids.MembersId;
-  /** `id` · fills `orders.product` */
-  readonly product: Ids.ProductsId;
-  /** `int` · fills `orders.quantity` */
-  readonly quantity: number;
   /** `datetime` · fills `orders.placed` */
   readonly placed: string;
   /** `text` · fills `orders.note` */
@@ -1088,7 +1423,7 @@ export type StdOrdersUpdateParams = {
  *
  * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
  */
-export type StdOrdersUpdateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'cas_miss' | 'check_violation' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
+export type StdOrdersUpdateRefusal = Extract<RefusalClass, 'access_denied' | 'access_guard' | 'cas_miss' | 'idempotency_in_flight' | 'idempotency_mismatch' | 'invalid_param' | 'log_append_failed' | 'method_mismatch' | 'missing_param' | 'not_found' | 'serialization_conflict' | 'unknown_param' | 'version_skew'>;
 
 /**
  * `std.orders.update` — write.
@@ -1506,8 +1841,8 @@ export type StdShipmentsCreateRow = Readonly<Record<string, unknown>>;
  * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
  */
 export type StdShipmentsCreateParams = {
-  /** `id` · fills `shipments.order` */
-  readonly order: Ids.OrdersId;
+  /** `id` · fills `shipments.line` */
+  readonly line: Ids.OrderLinesId;
   /** `datetime` · fills `shipments.shipped` */
   readonly shipped: string;
   /** `text` · fills `shipments.carrier` · has a default; omit to take it */
@@ -1576,7 +1911,7 @@ export interface StdShipmentsGetRow {
   /** `int` */
   readonly rev: number;
   /** `id` */
-  readonly order: Ids.OrdersId;
+  readonly line: Ids.OrderLinesId;
   /** `datetime` */
   readonly shipped: string;
   /** `text` */
@@ -1601,7 +1936,7 @@ export type StdShipmentsGetParams = {
 export interface StdShipmentsGetFields {
   readonly id: OpenField<'id', Ids.ShipmentsId>;
   readonly rev: OpenField<'rev', number>;
-  readonly order: OpenField<'order', Ids.OrdersId>;
+  readonly line: OpenField<'line', Ids.OrderLinesId>;
   readonly shipped: OpenField<'shipped', string>;
   readonly carrier: OpenField<'carrier', string>;
 }
@@ -1635,7 +1970,7 @@ export interface StdShipmentsListRow {
   /** `int` */
   readonly rev: number;
   /** `id` */
-  readonly order: Ids.OrdersId;
+  readonly line: Ids.OrderLinesId;
   /** `datetime` */
   readonly shipped: string;
   /** `text` */
@@ -1653,7 +1988,7 @@ export type StdShipmentsListParams = Record<never, never>;
 export interface StdShipmentsListFields {
   readonly id: OpenField<'id', Ids.ShipmentsId>;
   readonly rev: OpenField<'rev', number>;
-  readonly order: OpenField<'order', Ids.OrdersId>;
+  readonly line: OpenField<'line', Ids.OrderLinesId>;
   readonly shipped: OpenField<'shipped', string>;
   readonly carrier: OpenField<'carrier', string>;
 }
@@ -1689,8 +2024,8 @@ export type StdShipmentsPutRow = Readonly<Record<string, unknown>>;
  * A type alias rather than an `interface`, deliberately: only an object type alias carries an implicit index signature, and the client's `request` takes the parameters as a record. An `interface` here would need a cast at every generated call site — a hole in exactly the code nobody reviews.
  */
 export type StdShipmentsPutParams = {
-  /** `id` · fills `shipments.order` */
-  readonly order: Ids.OrdersId;
+  /** `id` · fills `shipments.line` */
+  readonly line: Ids.OrderLinesId;
   /** `datetime` · fills `shipments.shipped` */
   readonly shipped: string;
   /** `text` · fills `shipments.carrier` · has a default; omit to take it */
@@ -1731,8 +2066,8 @@ export type StdShipmentsUpdateParams = {
   readonly id: Ids.ShipmentsId;
   /** `int` */
   readonly rev: number;
-  /** `id` · fills `shipments.order` */
-  readonly order: Ids.OrdersId;
+  /** `id` · fills `shipments.line` */
+  readonly line: Ids.OrderLinesId;
   /** `datetime` · fills `shipments.shipped` */
   readonly shipped: string;
   /** `text` · fills `shipments.carrier` */
@@ -2303,12 +2638,14 @@ export function std$shopsAccess$update(client: OrdoClient, params: StdShopsAcces
  */
 export const ops = {
   addProduct: addProduct,
+  allOrderLines: allOrderLines,
   allOrders: allOrders,
   catalogue: catalogue,
   editProduct: editProduct,
   grantShopsAccess: grantShopsAccess,
   markShipped: markShipped,
   me: me,
+  myOrderLines: myOrderLines,
   myOrders: myOrders,
   myShops: myShops,
   openShop: openShop,
@@ -2318,6 +2655,12 @@ export const ops = {
   revokeShopsAccess: revokeShopsAccess,
   setShopsAccessLevel: setShopsAccessLevel,
   staffOf: staffOf,
+  'std.orderLines.count': std$orderLines$count,
+  'std.orderLines.create': std$orderLines$create,
+  'std.orderLines.delete': std$orderLines$delete,
+  'std.orderLines.get': std$orderLines$get,
+  'std.orderLines.list': std$orderLines$list,
+  'std.orderLines.update': std$orderLines$update,
   'std.orders.count': std$orders$count,
   'std.orders.create': std$orders$create,
   'std.orders.delete': std$orders$delete,

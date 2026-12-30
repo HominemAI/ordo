@@ -46,6 +46,13 @@ export type ProductsId = Branded<string, 'products'>;
 export type OrdersId = Branded<string, 'orders'>;
 
 /**
+ * An id addressing `orderLines`.
+ *
+ * Typed-id prefix `line`, so a value looks like `line_…`. The brand is compile-time only; the wire sees the string.
+ */
+export type OrderLinesId = Branded<string, 'orderLines'>;
+
+/**
  * An id addressing `shipments`.
  *
  * Typed-id prefix `ship`, so a value looks like `ship_…`. The brand is compile-time only; the wire sees the string.

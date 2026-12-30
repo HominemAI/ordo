@@ -2097,7 +2097,8 @@ each ->` (§8).
 **Splitting a total** over a list's weights is `allocate($total, $lines.weight)`
 ("Expression functions"), which is legal only in a block.
 
-Example: `examples/syntax/22-list-parameters.ordo`. Design:
+Example: `examples/syntax/22-list-parameters.ordo`, and an app with a page,
+`examples/shopfront`. Design:
 `docs/plan-each-list-parameter.md`.
 
 ### Indexes [settled]

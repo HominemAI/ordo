@@ -69,6 +69,12 @@ export interface FormField {
    * fetched row.
    */
   readonly hidden: boolean;
+  /**
+   * What to show where the input would be, when a generated form cannot draw
+   * one: a `list`, which holds a row of inputs per element. The page draws
+   * those itself and sets the array. `null` for every other field.
+   */
+  readonly notice: string | null;
 }
 
 export interface FormModel {
@@ -119,6 +125,7 @@ function deriveField(iface: OrdoInterface, op: OpDescriptor, p: ParamDescriptor)
       candidates: null,
       options: null,
       hidden: true,
+      notice: null,
     };
   }
 
@@ -133,6 +140,7 @@ function deriveField(iface: OrdoInterface, op: OpDescriptor, p: ParamDescriptor)
       candidates: candidateSource(iface, p.id_entity),
       options: null,
       hidden: false,
+      notice: null,
     };
   }
 
@@ -150,6 +158,7 @@ function deriveField(iface: OrdoInterface, op: OpDescriptor, p: ParamDescriptor)
       candidates: null,
       options: null,
       hidden: false,
+      notice: p.type === 'list' ? listNotice(p) : null,
     };
   }
 
@@ -164,7 +173,14 @@ function deriveField(iface: OrdoInterface, op: OpDescriptor, p: ParamDescriptor)
     candidates: null,
     options,
     hidden: false,
+    notice: null,
   };
+}
+
+/** `lines is a list …`: said in place of the inputs a generated form has no way to draw. */
+function listNotice(p: ParamDescriptor): string {
+  const names = (p.fields ?? []).map((f) => f.name).join(', ');
+  return `${p.name} is a list, and this form cannot draw one. The page draws its rows and sets an array of { ${names} }.`;
 }
 
 /**

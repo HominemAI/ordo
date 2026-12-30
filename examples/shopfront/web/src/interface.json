@@ -1,5 +1,5 @@
 {
-  "digest": "786729e18a4cf43c",
+  "digest": "1ccb8530bca325c0",
   "domain": "shopfront",
   "entities": [
     {
@@ -417,7 +417,7 @@
       "key": "prod",
       "referenced_by": [
         {
-          "entity": "orders",
+          "entity": "orderLines",
           "field": "product",
           "owned": false
         }
@@ -427,12 +427,7 @@
     },
     {
       "acl_levels": null,
-      "checks": [
-        {
-          "name": "orders$chk0$quantity>=1",
-          "source": "quantity>=1"
-        }
-      ],
+      "checks": [],
       "entity": "orders",
       "fields": [
         {
@@ -451,42 +446,6 @@
           "text_max": null,
           "tree": false,
           "type": "id",
-          "unique": false
-        },
-        {
-          "align": "left",
-          "default": null,
-          "enum_values": null,
-          "indexed": false,
-          "name": "product",
-          "normalize": null,
-          "optional": false,
-          "owned": false,
-          "places": null,
-          "ref": "products",
-          "refinable": true,
-          "sealed": false,
-          "text_max": null,
-          "tree": false,
-          "type": "id",
-          "unique": false
-        },
-        {
-          "align": "right",
-          "default": null,
-          "enum_values": null,
-          "indexed": false,
-          "name": "quantity",
-          "normalize": null,
-          "optional": false,
-          "owned": false,
-          "places": null,
-          "ref": null,
-          "refinable": true,
-          "sealed": false,
-          "text_max": null,
-          "tree": false,
-          "type": "int",
           "unique": false
         },
         {
@@ -530,8 +489,85 @@
       "key": "orde",
       "referenced_by": [
         {
-          "entity": "shipments",
+          "entity": "orderLines",
           "field": "order",
+          "owned": true
+        }
+      ],
+      "tree": false,
+      "unique_keys": []
+    },
+    {
+      "acl_levels": null,
+      "checks": [
+        {
+          "name": "orderLines$chk0$quantity>=1",
+          "source": "quantity>=1"
+        }
+      ],
+      "entity": "orderLines",
+      "fields": [
+        {
+          "align": "left",
+          "default": null,
+          "enum_values": null,
+          "indexed": false,
+          "name": "order",
+          "normalize": null,
+          "optional": false,
+          "owned": true,
+          "places": null,
+          "ref": "orders",
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "id",
+          "unique": false
+        },
+        {
+          "align": "left",
+          "default": null,
+          "enum_values": null,
+          "indexed": false,
+          "name": "product",
+          "normalize": null,
+          "optional": false,
+          "owned": false,
+          "places": null,
+          "ref": "products",
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "id",
+          "unique": false
+        },
+        {
+          "align": "right",
+          "default": null,
+          "enum_values": null,
+          "indexed": false,
+          "name": "quantity",
+          "normalize": null,
+          "optional": false,
+          "owned": false,
+          "places": null,
+          "ref": null,
+          "refinable": true,
+          "sealed": false,
+          "text_max": null,
+          "tree": false,
+          "type": "int",
+          "unique": false
+        }
+      ],
+      "guarded": true,
+      "key": "line",
+      "referenced_by": [
+        {
+          "entity": "shipments",
+          "field": "line",
           "owned": false
         }
       ],
@@ -548,12 +584,12 @@
           "default": null,
           "enum_values": null,
           "indexed": false,
-          "name": "order",
+          "name": "line",
           "normalize": null,
           "optional": false,
           "owned": false,
           "places": null,
-          "ref": "orders",
+          "ref": "orderLines",
           "refinable": true,
           "sealed": false,
           "text_max": null,
@@ -754,9 +790,80 @@
     {
       "actions": [
         {
+          "kind": "delete",
+          "mode": "deletes",
+          "op": "std.orderLines.delete",
+          "param": "id",
+          "required": true
+        },
+        {
           "kind": "write",
-          "mode": "creates + converges",
-          "op": "markShipped",
+          "mode": "converges",
+          "op": "std.orderLines.update",
+          "param": "id",
+          "required": true
+        },
+        {
+          "kind": "write",
+          "mode": "creates",
+          "op": "std.shipments.create",
+          "param": "line",
+          "required": true
+        },
+        {
+          "kind": "write",
+          "mode": "creates-or-converges",
+          "op": "std.shipments.put",
+          "param": "line",
+          "required": true
+        },
+        {
+          "kind": "write",
+          "mode": "converges",
+          "op": "std.shipments.update",
+          "param": "line",
+          "required": true
+        }
+      ],
+      "detail": [
+        {
+          "kind": "read",
+          "mode": null,
+          "op": "std.orderLines.get",
+          "param": "id",
+          "required": true
+        }
+      ],
+      "entity": "orderLines",
+      "get": [
+        {
+          "op": "std.orderLines.get",
+          "param": "id",
+          "single_row": false
+        }
+      ],
+      "key": "line",
+      "list": [
+        {
+          "op": "std.orderLines.list",
+          "param": null,
+          "single_row": false
+        }
+      ]
+    },
+    {
+      "actions": [
+        {
+          "kind": "write",
+          "mode": "creates",
+          "op": "std.orderLines.create",
+          "param": "order",
+          "required": true
+        },
+        {
+          "kind": "write",
+          "mode": "converges",
+          "op": "std.orderLines.update",
           "param": "order",
           "required": true
         },
@@ -772,27 +879,6 @@
           "mode": "converges",
           "op": "std.orders.update",
           "param": "id",
-          "required": true
-        },
-        {
-          "kind": "write",
-          "mode": "creates",
-          "op": "std.shipments.create",
-          "param": "order",
-          "required": true
-        },
-        {
-          "kind": "write",
-          "mode": "creates-or-converges",
-          "op": "std.shipments.put",
-          "param": "order",
-          "required": true
-        },
-        {
-          "kind": "write",
-          "mode": "converges",
-          "op": "std.shipments.update",
-          "param": "order",
           "required": true
         }
       ],
@@ -816,6 +902,16 @@
       "key": "orde",
       "list": [
         {
+          "op": "allOrders",
+          "param": null,
+          "single_row": false
+        },
+        {
+          "op": "myOrders",
+          "param": null,
+          "single_row": false
+        },
+        {
           "op": "std.orders.list",
           "param": null,
           "single_row": false
@@ -833,20 +929,6 @@
         },
         {
           "kind": "write",
-          "mode": "creates + converges",
-          "op": "markShipped",
-          "param": "product",
-          "required": true
-        },
-        {
-          "kind": "write",
-          "mode": "creates",
-          "op": "placeOrder",
-          "param": "product",
-          "required": true
-        },
-        {
-          "kind": "write",
           "mode": "converges",
           "op": "restock",
           "param": "product",
@@ -855,14 +937,14 @@
         {
           "kind": "write",
           "mode": "creates",
-          "op": "std.orders.create",
+          "op": "std.orderLines.create",
           "param": "product",
           "required": true
         },
         {
           "kind": "write",
           "mode": "converges",
-          "op": "std.orders.update",
+          "op": "std.orderLines.update",
           "param": "product",
           "required": true
         },
@@ -1359,10 +1441,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -1372,9 +1460,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -1396,17 +1484,15 @@
       "error": null,
       "kind": "read",
       "mode": null,
-      "op": "allOrders",
+      "op": "allOrderLines",
       "params": [],
       "platform": false,
       "refine": {
         "fields": [
           "id",
-          "quantity",
-          "placed",
-          "note",
+          "order",
           "product",
-          "customer",
+          "quantity",
           "productName",
           "price",
           "total",
@@ -1432,8 +1518,8 @@
         "order": {
           "keys": [
             {
-              "desc": true,
-              "path": "placed"
+              "desc": false,
+              "path": "productName"
             },
             {
               "desc": false,
@@ -1445,8 +1531,26 @@
         "outputs": [
           {
             "align": "left",
-            "id_entity": "orders",
+            "id_entity": "orderLines",
             "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": "orders",
+            "name": "order",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": "products",
+            "name": "product",
             "places": null,
             "refinable": true,
             "sealed": false,
@@ -1460,42 +1564,6 @@
             "refinable": true,
             "sealed": false,
             "type": "int"
-          },
-          {
-            "align": "tabular",
-            "id_entity": null,
-            "name": "placed",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "datetime"
-          },
-          {
-            "align": "left",
-            "id_entity": null,
-            "name": "note",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "text"
-          },
-          {
-            "align": "left",
-            "id_entity": "products",
-            "name": "product",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "id"
-          },
-          {
-            "align": "left",
-            "id_entity": null,
-            "name": "customer",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "text"
           },
           {
             "align": "left",
@@ -1553,7 +1621,167 @@
         "synthetic_rows": false
       },
       "statements": [],
-      "version": "52a35d946c92d9e9"
+      "version": "17dd99cd14003401"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "unbounded (pageable)"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": true,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "allOrders",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "placed",
+          "note",
+          "customer",
+          "total"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": true,
+              "path": "placed"
+            },
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "orders",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "tabular",
+            "id_entity": null,
+            "name": "placed",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "datetime"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "note",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "customer",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "total",
+            "places": 2,
+            "refinable": true,
+            "sealed": false,
+            "type": "money"
+          }
+        ],
+        "row_identity": {
+          "entity": "orders",
+          "key": "orde"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "82abfb9e1c1b64b7"
     },
     {
       "call": {
@@ -2068,10 +2296,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -2081,9 +2315,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -2107,45 +2341,6 @@
       "mode": "creates + converges",
       "op": "markShipped",
       "params": [
-        {
-          "enum_values": null,
-          "field_ref": {
-            "entity": "shipments",
-            "field": "order"
-          },
-          "filled": false,
-          "id_entity": "orders",
-          "max": null,
-          "min": null,
-          "name": "order",
-          "places": null,
-          "required": true,
-          "type": "id"
-        },
-        {
-          "enum_values": null,
-          "field_ref": null,
-          "filled": false,
-          "id_entity": "products",
-          "max": null,
-          "min": null,
-          "name": "product",
-          "places": null,
-          "required": true,
-          "type": "id"
-        },
-        {
-          "enum_values": null,
-          "field_ref": null,
-          "filled": false,
-          "id_entity": null,
-          "max": null,
-          "min": null,
-          "name": "quantity",
-          "places": null,
-          "required": true,
-          "type": "int"
-        },
         {
           "enum_values": null,
           "field_ref": {
@@ -2175,6 +2370,59 @@
           "places": null,
           "required": true,
           "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "fields": [
+            {
+              "enum_values": null,
+              "field_ref": {
+                "entity": "shipments",
+                "field": "line"
+              },
+              "filled": false,
+              "id_entity": "orderLines",
+              "max": null,
+              "min": null,
+              "name": "line",
+              "places": null,
+              "required": true,
+              "type": "id"
+            },
+            {
+              "enum_values": null,
+              "field_ref": null,
+              "filled": false,
+              "id_entity": "products",
+              "max": null,
+              "min": null,
+              "name": "product",
+              "places": null,
+              "required": true,
+              "type": "id"
+            },
+            {
+              "enum_values": null,
+              "field_ref": null,
+              "filled": false,
+              "id_entity": null,
+              "max": "1000",
+              "min": null,
+              "name": "quantity",
+              "places": null,
+              "required": true,
+              "type": "int"
+            }
+          ],
+          "filled": false,
+          "id_entity": null,
+          "max": "100",
+          "min": null,
+          "name": "lines",
+          "places": null,
+          "required": true,
+          "type": "list"
         }
       ],
       "platform": false,
@@ -2185,6 +2433,7 @@
       "refusals": [
         "access_denied",
         "access_guard",
+        "bound_violation",
         "check_violation",
         "conflicting_identity",
         "duplicate",
@@ -2213,7 +2462,9 @@
       },
       "statements": [
         {
+          "cas_field": null,
           "cas_param": null,
+          "each": "lines",
           "entity": "shipments",
           "label": "creates",
           "summary": {
@@ -2225,7 +2476,9 @@
           "verb": "set"
         },
         {
+          "cas_field": null,
           "cas_param": null,
+          "each": "lines",
           "entity": "products",
           "label": "converges",
           "summary": {
@@ -2237,7 +2490,7 @@
           "verb": "set"
         }
       ],
-      "version": "d43bce720e67717a"
+      "version": "8b9453f2c608abcd"
     },
     {
       "call": {
@@ -2365,10 +2618,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -2378,9 +2637,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -2402,15 +2661,14 @@
       "error": null,
       "kind": "read",
       "mode": null,
-      "op": "myOrders",
+      "op": "myOrderLines",
       "params": [],
       "platform": false,
       "refine": {
         "fields": [
           "id",
+          "order",
           "quantity",
-          "placed",
-          "note",
           "productName",
           "price",
           "total",
@@ -2436,8 +2694,8 @@
         "order": {
           "keys": [
             {
-              "desc": true,
-              "path": "placed"
+              "desc": false,
+              "path": "productName"
             },
             {
               "desc": false,
@@ -2449,8 +2707,17 @@
         "outputs": [
           {
             "align": "left",
-            "id_entity": "orders",
+            "id_entity": "orderLines",
             "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": "orders",
+            "name": "order",
             "places": null,
             "refinable": true,
             "sealed": false,
@@ -2464,24 +2731,6 @@
             "refinable": true,
             "sealed": false,
             "type": "int"
-          },
-          {
-            "align": "tabular",
-            "id_entity": null,
-            "name": "placed",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "datetime"
-          },
-          {
-            "align": "left",
-            "id_entity": null,
-            "name": "note",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "text"
           },
           {
             "align": "left",
@@ -2539,7 +2788,157 @@
         "synthetic_rows": false
       },
       "statements": [],
-      "version": "50e9b9cb78bb0287"
+      "version": "beea4e0a404507a8"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "unbounded (pageable)"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": true,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "myOrders",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "placed",
+          "note",
+          "total"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": true,
+              "path": "placed"
+            },
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "orders",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "tabular",
+            "id_entity": null,
+            "name": "placed",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "datetime"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "note",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "total",
+            "places": 2,
+            "refinable": true,
+            "sealed": false,
+            "type": "money"
+          }
+        ],
+        "row_identity": {
+          "entity": "orders",
+          "key": "orde"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "5630052960b83faf"
     },
     {
       "call": {
@@ -2771,10 +3170,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -2808,36 +3213,6 @@
           "enum_values": null,
           "field_ref": {
             "entity": "orders",
-            "field": "product"
-          },
-          "filled": false,
-          "id_entity": "products",
-          "max": null,
-          "min": null,
-          "name": "product",
-          "places": null,
-          "required": true,
-          "type": "id"
-        },
-        {
-          "enum_values": null,
-          "field_ref": {
-            "entity": "orders",
-            "field": "quantity"
-          },
-          "filled": false,
-          "id_entity": null,
-          "max": null,
-          "min": null,
-          "name": "quantity",
-          "places": null,
-          "required": true,
-          "type": "int"
-        },
-        {
-          "enum_values": null,
-          "field_ref": {
-            "entity": "orders",
             "field": "placed"
           },
           "filled": false,
@@ -2863,6 +3238,50 @@
           "places": null,
           "required": true,
           "type": "text"
+        },
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "fields": [
+            {
+              "enum_values": null,
+              "field_ref": {
+                "entity": "orderLines",
+                "field": "product"
+              },
+              "filled": false,
+              "id_entity": "products",
+              "max": null,
+              "min": null,
+              "name": "product",
+              "places": null,
+              "required": true,
+              "type": "id"
+            },
+            {
+              "enum_values": null,
+              "field_ref": {
+                "entity": "orderLines",
+                "field": "quantity"
+              },
+              "filled": false,
+              "id_entity": null,
+              "max": "1000",
+              "min": null,
+              "name": "quantity",
+              "places": null,
+              "required": true,
+              "type": "int"
+            }
+          ],
+          "filled": false,
+          "id_entity": null,
+          "max": "100",
+          "min": null,
+          "name": "lines",
+          "places": null,
+          "required": true,
+          "type": "list"
         }
       ],
       "platform": false,
@@ -2873,6 +3292,7 @@
       "refusals": [
         "access_denied",
         "access_guard",
+        "bound_violation",
         "check_violation",
         "idempotency_in_flight",
         "idempotency_mismatch",
@@ -2909,9 +3329,23 @@
             "value": "id"
           },
           "verb": "set"
+        },
+        {
+          "cas_field": null,
+          "cas_param": null,
+          "each": "lines",
+          "entity": "orderLines",
+          "label": "creates",
+          "summary": {
+            "keys": [
+              "created"
+            ],
+            "value": "id"
+          },
+          "verb": "set"
         }
       ],
-      "version": "8adc9ddea6fd42ac"
+      "version": "9099508ade2abb3d"
     },
     {
       "call": {
@@ -3625,10 +4059,908 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "std.orderLines.count",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "rev",
+          "order",
+          "product",
+          "quantity"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": false
+        },
+        "outputs": [
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "n",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          }
+        ],
+        "row_identity": null,
+        "shape": "rows",
+        "single_row": true,
+        "sync": {
+          "reason": "measure",
+          "syncable": false
+        },
+        "synthetic_rows": true
+      },
+      "statements": [],
+      "version": "bb00eceb29084a77"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": false,
+        "method": "POST",
+        "paged": false,
+        "refinable": false,
+        "terminal": [
+          "commit"
+        ]
+      },
+      "cost": {
+        "class": null,
+        "rows": null
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "write",
+      "mode": "creates",
+      "op": "std.orderLines.create",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "orderLines",
+            "field": "order"
+          },
+          "filled": false,
+          "id_entity": "orders",
+          "max": null,
+          "min": null,
+          "name": "order",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "orderLines",
+            "field": "product"
+          },
+          "filled": false,
+          "id_entity": "products",
+          "max": null,
+          "min": null,
+          "name": "product",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "orderLines",
+            "field": "quantity"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "quantity",
+          "places": null,
+          "required": true,
+          "type": "int"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [],
+        "tier": "none"
+      },
+      "refusals": [
+        "access_denied",
+        "access_guard",
+        "check_violation",
+        "idempotency_in_flight",
+        "idempotency_mismatch",
+        "invalid_param",
+        "log_append_failed",
+        "method_mismatch",
+        "missing_param",
+        "not_found",
+        "serialization_conflict",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": null,
+        "outputs": [],
+        "row_identity": null,
+        "shape": "write_summary",
+        "single_row": false,
+        "sync": {
+          "reason": "not_a_read",
+          "syncable": false
+        },
+        "synthetic_rows": false
+      },
+      "statements": [
+        {
+          "cas_param": null,
+          "entity": "orderLines",
+          "label": "creates",
+          "summary": {
+            "keys": [
+              "created"
+            ],
+            "value": "id"
+          },
+          "verb": "set"
+        }
+      ],
+      "version": "cdbfa5173cb5063e"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": false,
+        "method": "DELETE",
+        "paged": false,
+        "refinable": false,
+        "terminal": [
+          "commit"
+        ]
+      },
+      "cost": {
+        "class": null,
+        "rows": null
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "delete",
+      "mode": "deletes",
+      "op": "std.orderLines.delete",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": "orderLines",
+          "max": null,
+          "min": null,
+          "name": "id",
+          "places": null,
+          "required": true,
+          "type": "id"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [],
+        "tier": "none"
+      },
+      "refusals": [
+        "access_denied",
+        "access_guard",
+        "check_violation",
+        "has_referrers",
+        "idempotency_in_flight",
+        "idempotency_mismatch",
+        "invalid_param",
+        "log_append_failed",
+        "method_mismatch",
+        "missing_param",
+        "not_found",
+        "serialization_conflict",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": null,
+        "outputs": [],
+        "row_identity": null,
+        "shape": "write_summary",
+        "single_row": false,
+        "sync": {
+          "reason": "not_a_read",
+          "syncable": false
+        },
+        "synthetic_rows": false
+      },
+      "statements": [
+        {
+          "cas_param": null,
+          "entity": "orderLines",
+          "label": "deletes",
+          "summary": {
+            "keys": [
+              "deleted"
+            ],
+            "value": "count"
+          },
+          "verb": "del"
+        }
+      ],
+      "version": "9070ac605d7dd88e"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "<= 1"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "std.orderLines.get",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": "orderLines",
+          "max": null,
+          "min": null,
+          "name": "id",
+          "places": null,
+          "required": true,
+          "type": "id"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "rev",
+          "order",
+          "product",
+          "quantity"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_param",
+        "invalid_refinement",
+        "method_mismatch",
+        "missing_param",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "orderLines",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "rev",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          },
+          {
+            "align": "left",
+            "id_entity": "orders",
+            "name": "order",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": "products",
+            "name": "product",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "quantity",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          }
+        ],
+        "row_identity": {
+          "entity": "orderLines",
+          "key": "line"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "eb9879c18959c8c0"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "unbounded (pageable)"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "std.orderLines.list",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "rev",
+          "order",
+          "product",
+          "quantity"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": true,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "orderLines",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "rev",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          },
+          {
+            "align": "left",
+            "id_entity": "orders",
+            "name": "order",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": "products",
+            "name": "product",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "right",
+            "id_entity": null,
+            "name": "quantity",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "int"
+          }
+        ],
+        "row_identity": {
+          "entity": "orderLines",
+          "key": "line"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "d5d14a022058d14f"
+    },
+    {
+      "call": {
+        "cas": true,
+        "live": false,
+        "method": "POST",
+        "paged": false,
+        "refinable": false,
+        "terminal": [
+          "commit"
+        ]
+      },
+      "cost": {
+        "class": null,
+        "rows": null
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
+          },
+          {
+            "entity": "products",
+            "read": "open",
+            "source": "own",
+            "write": "shop.shopsAccess(member == $caller)"
+          },
+          {
+            "entity": "shops",
+            "read": "shopsAccess(member == $caller) or shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shopsAccess(member == $caller and level == \"admin\") or shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          },
+          {
+            "entity": "shopsAccess",
+            "read": "shop.shopsAccess(member == $caller) or shop.shopsAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "shop.shopsAccess(member == $caller and level == \"admin\") or shop.shopsAccess(member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": false
+      },
+      "error": null,
+      "kind": "write",
+      "mode": "converges",
+      "op": "std.orderLines.update",
+      "params": [
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": "orderLines",
+          "max": null,
+          "min": null,
+          "name": "id",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": null,
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "rev",
+          "places": null,
+          "required": true,
+          "type": "int"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "orderLines",
+            "field": "order"
+          },
+          "filled": false,
+          "id_entity": "orders",
+          "max": null,
+          "min": null,
+          "name": "order",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "orderLines",
+            "field": "product"
+          },
+          "filled": false,
+          "id_entity": "products",
+          "max": null,
+          "min": null,
+          "name": "product",
+          "places": null,
+          "required": true,
+          "type": "id"
+        },
+        {
+          "enum_values": null,
+          "field_ref": {
+            "entity": "orderLines",
+            "field": "quantity"
+          },
+          "filled": false,
+          "id_entity": null,
+          "max": null,
+          "min": null,
+          "name": "quantity",
+          "places": null,
+          "required": true,
+          "type": "int"
+        }
+      ],
+      "platform": false,
+      "refine": {
+        "fields": [],
+        "tier": "none"
+      },
+      "refusals": [
+        "access_denied",
+        "access_guard",
+        "cas_miss",
+        "check_violation",
+        "idempotency_in_flight",
+        "idempotency_mismatch",
+        "invalid_param",
+        "log_append_failed",
+        "method_mismatch",
+        "missing_param",
+        "not_found",
+        "serialization_conflict",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": null,
+        "outputs": [],
+        "row_identity": null,
+        "shape": "write_summary",
+        "single_row": false,
+        "sync": {
+          "reason": "not_a_read",
+          "syncable": false
+        },
+        "synthetic_rows": false
+      },
+      "statements": [
+        {
+          "cas_param": "rev",
+          "entity": "orderLines",
+          "label": "converges",
+          "summary": {
+            "keys": [
+              "updated"
+            ],
+            "value": "count"
+          },
+          "verb": "set"
+        }
+      ],
+      "version": "d85b09ade2916c63"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": false,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "<= 1"
+      },
+      "disclosures": {
+        "bypassed_guards": [],
+        "guards": [
+          {
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "source": "own",
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -3664,8 +4996,6 @@
           "id",
           "rev",
           "customer",
-          "product",
-          "quantity",
           "placed",
           "note"
         ],
@@ -3715,7 +5045,7 @@
         "synthetic_rows": true
       },
       "statements": [],
-      "version": "c39a260fb4559feb"
+      "version": "0b12a1bedb307dde"
     },
     {
       "call": {
@@ -3736,10 +5066,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -3788,36 +5124,6 @@
           "enum_values": null,
           "field_ref": {
             "entity": "orders",
-            "field": "product"
-          },
-          "filled": false,
-          "id_entity": "products",
-          "max": null,
-          "min": null,
-          "name": "product",
-          "places": null,
-          "required": true,
-          "type": "id"
-        },
-        {
-          "enum_values": null,
-          "field_ref": {
-            "entity": "orders",
-            "field": "quantity"
-          },
-          "filled": false,
-          "id_entity": null,
-          "max": null,
-          "min": null,
-          "name": "quantity",
-          "places": null,
-          "required": true,
-          "type": "int"
-        },
-        {
-          "enum_values": null,
-          "field_ref": {
-            "entity": "orders",
             "field": "placed"
           },
           "filled": false,
@@ -3853,7 +5159,6 @@
       "refusals": [
         "access_denied",
         "access_guard",
-        "check_violation",
         "idempotency_in_flight",
         "idempotency_mismatch",
         "invalid_param",
@@ -3891,7 +5196,7 @@
           "verb": "set"
         }
       ],
-      "version": "8f1826c79a0b3979"
+      "version": "14e21f98bea3dfc8"
     },
     {
       "call": {
@@ -3912,10 +5217,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -3966,8 +5277,6 @@
       "refusals": [
         "access_denied",
         "access_guard",
-        "check_violation",
-        "has_referrers",
         "idempotency_in_flight",
         "idempotency_mismatch",
         "invalid_param",
@@ -4005,7 +5314,7 @@
           "verb": "del"
         }
       ],
-      "version": "c6f71483f4a53b44"
+      "version": "770729700a9b0bc1"
     },
     {
       "call": {
@@ -4028,10 +5337,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -4080,8 +5395,6 @@
           "id",
           "rev",
           "customer",
-          "product",
-          "quantity",
           "placed",
           "note"
         ],
@@ -4141,24 +5454,6 @@
             "type": "id"
           },
           {
-            "align": "left",
-            "id_entity": "products",
-            "name": "product",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "id"
-          },
-          {
-            "align": "right",
-            "id_entity": null,
-            "name": "quantity",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "int"
-          },
-          {
             "align": "tabular",
             "id_entity": null,
             "name": "placed",
@@ -4190,7 +5485,7 @@
         "synthetic_rows": false
       },
       "statements": [],
-      "version": "2d73cc9f59e60c3d"
+      "version": "de442f13e59c19b2"
     },
     {
       "call": {
@@ -4213,10 +5508,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -4252,8 +5553,6 @@
           "id",
           "rev",
           "customer",
-          "product",
-          "quantity",
           "placed",
           "note"
         ],
@@ -4311,24 +5610,6 @@
             "type": "id"
           },
           {
-            "align": "left",
-            "id_entity": "products",
-            "name": "product",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "id"
-          },
-          {
-            "align": "right",
-            "id_entity": null,
-            "name": "quantity",
-            "places": null,
-            "refinable": true,
-            "sealed": false,
-            "type": "int"
-          },
-          {
             "align": "tabular",
             "id_entity": null,
             "name": "placed",
@@ -4360,7 +5641,7 @@
         "synthetic_rows": false
       },
       "statements": [],
-      "version": "d06e852801c41c35"
+      "version": "2aacc034c17df75b"
     },
     {
       "call": {
@@ -4381,10 +5662,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -4457,36 +5744,6 @@
           "enum_values": null,
           "field_ref": {
             "entity": "orders",
-            "field": "product"
-          },
-          "filled": false,
-          "id_entity": "products",
-          "max": null,
-          "min": null,
-          "name": "product",
-          "places": null,
-          "required": true,
-          "type": "id"
-        },
-        {
-          "enum_values": null,
-          "field_ref": {
-            "entity": "orders",
-            "field": "quantity"
-          },
-          "filled": false,
-          "id_entity": null,
-          "max": null,
-          "min": null,
-          "name": "quantity",
-          "places": null,
-          "required": true,
-          "type": "int"
-        },
-        {
-          "enum_values": null,
-          "field_ref": {
-            "entity": "orders",
             "field": "placed"
           },
           "filled": false,
@@ -4523,7 +5780,6 @@
         "access_denied",
         "access_guard",
         "cas_miss",
-        "check_violation",
         "idempotency_in_flight",
         "idempotency_mismatch",
         "invalid_param",
@@ -4561,7 +5817,7 @@
           "verb": "set"
         }
       ],
-      "version": "8cdcbee690079f37"
+      "version": "bcdf0714387bf996"
     },
     {
       "call": {
@@ -5834,10 +7090,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -5847,9 +7109,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -5878,7 +7140,7 @@
         "fields": [
           "id",
           "rev",
-          "order",
+          "line",
           "shipped",
           "carrier"
         ],
@@ -5928,7 +7190,7 @@
         "synthetic_rows": true
       },
       "statements": [],
-      "version": "86762375198c8dab"
+      "version": "827186573c6560ed"
     },
     {
       "call": {
@@ -5949,10 +7211,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -5962,9 +7230,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -5992,13 +7260,13 @@
           "enum_values": null,
           "field_ref": {
             "entity": "shipments",
-            "field": "order"
+            "field": "line"
           },
           "filled": false,
-          "id_entity": "orders",
+          "id_entity": "orderLines",
           "max": null,
           "min": null,
-          "name": "order",
+          "name": "line",
           "places": null,
           "required": true,
           "type": "id"
@@ -6081,7 +7349,7 @@
           "verb": "set"
         }
       ],
-      "version": "906181f8c5914c64"
+      "version": "35ce648b27d89642"
     },
     {
       "call": {
@@ -6102,10 +7370,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -6115,9 +7389,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -6200,7 +7474,7 @@
           "verb": "del"
         }
       ],
-      "version": "20f06f35a4204bdd"
+      "version": "cc9a1935be76dab8"
     },
     {
       "call": {
@@ -6223,10 +7497,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -6236,9 +7516,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -6280,7 +7560,7 @@
         "fields": [
           "id",
           "rev",
-          "order",
+          "line",
           "shipped",
           "carrier"
         ],
@@ -6332,8 +7612,8 @@
           },
           {
             "align": "left",
-            "id_entity": "orders",
-            "name": "order",
+            "id_entity": "orderLines",
+            "name": "line",
             "places": null,
             "refinable": true,
             "sealed": false,
@@ -6371,7 +7651,7 @@
         "synthetic_rows": false
       },
       "statements": [],
-      "version": "43c9574e6ec6cd5f"
+      "version": "b301e2fa45a616b3"
     },
     {
       "call": {
@@ -6394,10 +7674,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -6407,9 +7693,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -6438,7 +7724,7 @@
         "fields": [
           "id",
           "rev",
-          "order",
+          "line",
           "shipped",
           "carrier"
         ],
@@ -6488,8 +7774,8 @@
           },
           {
             "align": "left",
-            "id_entity": "orders",
-            "name": "order",
+            "id_entity": "orderLines",
+            "name": "line",
             "places": null,
             "refinable": true,
             "sealed": false,
@@ -6527,7 +7813,7 @@
         "synthetic_rows": false
       },
       "statements": [],
-      "version": "06c85bca184c6589"
+      "version": "a238630289be8590"
     },
     {
       "call": {
@@ -6548,10 +7834,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -6561,9 +7853,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -6591,13 +7883,13 @@
           "enum_values": null,
           "field_ref": {
             "entity": "shipments",
-            "field": "order"
+            "field": "line"
           },
           "filled": false,
-          "id_entity": "orders",
+          "id_entity": "orderLines",
           "max": null,
           "min": null,
-          "name": "order",
+          "name": "line",
           "places": null,
           "required": true,
           "type": "id"
@@ -6681,7 +7973,7 @@
           "verb": "set"
         }
       ],
-      "version": "f064202683d22cc4"
+      "version": "4de573cb9e4e82a6"
     },
     {
       "call": {
@@ -6702,10 +7994,16 @@
         "bypassed_guards": [],
         "guards": [
           {
-            "entity": "orders",
-            "read": "customer == $caller or product.shop.shopsAccess(member == $caller)",
+            "entity": "orderLines",
+            "read": "order.customer == $caller or product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "customer == $caller or product.shop.shopsAccess(member == $caller)"
+            "write": "order.customer == $caller"
+          },
+          {
+            "entity": "orders",
+            "read": "customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))",
+            "source": "own",
+            "write": "customer == $caller"
           },
           {
             "entity": "products",
@@ -6715,9 +8013,9 @@
           },
           {
             "entity": "shipments",
-            "read": "order.customer == $caller or order.product.shop.shopsAccess(member == $caller)",
+            "read": "line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)",
             "source": "own",
-            "write": "order.product.shop.shopsAccess(member == $caller)"
+            "write": "line.product.shop.shopsAccess(member == $caller)"
           },
           {
             "entity": "shops",
@@ -6769,13 +8067,13 @@
           "enum_values": null,
           "field_ref": {
             "entity": "shipments",
-            "field": "order"
+            "field": "line"
           },
           "filled": false,
-          "id_entity": "orders",
+          "id_entity": "orderLines",
           "max": null,
           "min": null,
-          "name": "order",
+          "name": "line",
           "places": null,
           "required": true,
           "type": "id"
@@ -6858,7 +8156,7 @@
           "verb": "set"
         }
       ],
-      "version": "4de77c3e3e697a6f"
+      "version": "cffab8a57971feff"
     },
     {
       "call": {

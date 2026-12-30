@@ -1,17 +1,29 @@
 import type { OrdoClient } from '@hominemai/ordo-sdk/core/client.js';
 import { useState } from 'react';
-import { shipped, stamp, when } from '../format.js';
-import { allOrders, markShipped, type AllOrdersRow } from '../generated/ops.js';
+import { lineRefusal } from '../errors.js';
+import { shipped, stamp, when, withLines } from '../format.js';
+import { allOrderLines, allOrders, markShipped, type AllOrderLinesRow, type AllOrdersRow } from '../generated/ops.js';
 import { useAct, useLoad } from '../hooks.js';
 import { Problem } from './Account.js';
 
 type Filter = 'all' | 'waiting' | 'shipped';
+type Order = AllOrdersRow & { readonly lines: readonly AllOrderLinesRow[] };
+
+/** What a refused line means here, in the staff's words. */
+const WORDS = {
+  check_violation: 'There is not enough in stock.',
+  expected_absent: 'This was shipped already. Reload the orders.',
+} as const;
 
 /** Every order the caller may read, with a way to mark one shipped. */
 export function OrdersTab({ client }: { client: OrdoClient }) {
-  const orders = useLoad(() => allOrders(client).rows(), [client]);
+  const orders = useLoad(
+    async (): Promise<readonly Order[]> =>
+      withLines(...(await Promise.all([allOrders(client).rows(), allOrderLines(client).rows()]))),
+    [client],
+  );
   const [filter, setFilter] = useState<Filter>('waiting');
-  const rows = (orders.data ?? []).filter((o) => filter === 'all' || (filter === 'shipped') === shipped(o));
+  const rows = (orders.data ?? []).filter((o) => filter === 'all' || (filter === 'shipped') === o.lines.every(shipped));
 
   return (
     <section aria-labelledby="orders-title">
@@ -39,20 +51,21 @@ export function OrdersTab({ client }: { client: OrdoClient }) {
   );
 }
 
-function OrderRow(props: { order: AllOrdersRow; client: OrdoClient; onShipped: () => void }) {
+function OrderRow(props: { order: Order; client: OrdoClient; onShipped: () => void }) {
   const { order, client } = props;
   const [carrier, setCarrier] = useState('');
   const act = useAct();
   const id = `ship-${order.id}`;
+  const waiting = order.lines.filter((l) => !shipped(l));
+  const wrong = lineRefusal(act.refusal, WORDS);
+  const wrongName = wrong === null ? undefined : waiting[wrong.index]?.productName;
 
   const ship = async () => {
     const ok = await act.run(() =>
       markShipped(client, {
-        order: order.id,
-        product: order.product,
-        quantity: order.quantity,
         shipped: stamp(),
         carrier: carrier.trim(),
+        lines: waiting.map((l) => ({ line: l.id, product: l.product, quantity: l.quantity })),
       }).commit(),
     );
     if (ok) props.onShipped();
@@ -60,20 +73,25 @@ function OrderRow(props: { order: AllOrdersRow; client: OrdoClient; onShipped: (
 
   return (
     <li className="card">
-      <strong>
-        {order.quantity} x {order.productName}
-      </strong>{' '}
-      <span>total {order.total}</span>
+      <strong>Total {order.total}</strong>
       <div className="hint">
         {order.customer}, placed {when(order.placed)}
       </div>
       {order.note !== '' && order.note !== null && <div className="hint">Note: {order.note}</div>}
-      {shipped(order) ? (
-        <div>
-          Shipped {when(order.shipped)}
-          {order.carrier ? ` with ${order.carrier}` : ''}
-        </div>
-      ) : (
+      <ul className="lines">
+        {order.lines.map((l) => (
+          <li key={l.id}>
+            {l.quantity} x {l.productName}, {l.total}
+            {shipped(l) && (
+              <div className="hint">
+                Shipped {when(l.shipped)}
+                {l.carrier ? ` with ${l.carrier}` : ''}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {waiting.length > 0 && (
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -87,7 +105,7 @@ function OrderRow(props: { order: AllOrdersRow; client: OrdoClient; onShipped: (
               Mark shipped
             </button>
           </div>
-          <Problem text={act.error} />
+          <Problem text={wrongName === undefined ? act.error : `Nothing was shipped. ${wrongName}: ${wrong?.text}`} />
         </form>
       )}
     </li>

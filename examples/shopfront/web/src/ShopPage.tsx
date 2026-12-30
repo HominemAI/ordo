@@ -1,9 +1,9 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState } from 'react';
 import { AccountStrip, Problem, SignedOut, Starting } from './components/Account.js';
-import { byCategory, colorOf, shipped, stamp, tagsOf, when } from './format.js';
-import { catalogue, me, myOrders, placeOrder, productsWhere, type CatalogueRow } from './generated/ops.js';
-import type { ProductsId } from './generated/ids.js';
-import { useAct, useLoad } from './hooks.js';
+import { OrderForm, type CartLine } from './components/OrderForm.js';
+import { byCategory, colorOf, shipped, tagsOf, when, withLines } from './format.js';
+import { catalogue, me, myOrderLines, myOrders, productsWhere, type CatalogueRow } from './generated/ops.js';
+import { useLoad } from './hooks.js';
 import type { Session } from './session.js';
 import { useSubdomain } from './subdomain.js';
 
@@ -23,7 +23,15 @@ function Shop(props: { session: Session; onSignOut: () => void; notice: string |
   const { session } = props;
   const client = useMemo(() => session.client(), [session]);
   const who = useLoad(() => me(client).fetch().then((p) => p.rows[0] ?? null), [client]);
-  const orders = useLoad(() => myOrders(client).rows(), [client]);
+  const orders = useLoad(
+    async () => withLines(...(await Promise.all([myOrders(client).rows(), myOrderLines(client).rows()]))),
+    [client],
+  );
+  const [cart, setCart] = useState<readonly CartLine[]>([]);
+  const add = (product: CatalogueRow) =>
+    setCart((lines) =>
+      lines.some((l) => l.product.id === product.id) ? lines : [...lines, { product, quantity: '1' }],
+    );
   const [color, setColor] = useState('');
   const all = useLoad(() => catalogue(client).rows(), [client]);
   const shown = useLoad(
@@ -68,12 +76,19 @@ function Shop(props: { session: Session; onSignOut: () => void; notice: string |
             <h3>{category}</h3>
             <ul className="grid">
               {rows.map((p) => (
-                <ProductCard key={p.id} product={p} client={client} onOrdered={orders.reload} />
+                <ProductCard
+                  key={p.id}
+                  product={p}
+                  inOrder={cart.some((l) => l.product.id === p.id)}
+                  onAdd={() => add(p)}
+                />
               ))}
             </ul>
           </div>
         ))}
       </section>
+
+      <OrderForm client={client} lines={cart} onChange={setCart} onOrdered={orders.reload} />
 
       <section aria-labelledby="orders-title">
         <h2 id="orders-title">My orders</h2>
@@ -82,17 +97,21 @@ function Shop(props: { session: Session; onSignOut: () => void; notice: string |
         <ul className="plain">
           {(orders.data ?? []).map((o) => (
             <li key={o.id} className="card">
-              <strong>
-                {o.quantity} x {o.productName}
-              </strong>{' '}
-              <span>total {o.total}</span>
+              <strong>Total {o.total}</strong>
               <div className="hint">Placed {when(o.placed)}</div>
               {o.note !== '' && o.note !== null && <div className="hint">Note: {o.note}</div>}
-              <div>
-                {shipped(o)
-                  ? `Shipped ${when(o.shipped)}${o.carrier ? ` with ${o.carrier}` : ''}`
-                  : 'Waiting to ship'}
-              </div>
+              <ul className="lines">
+                {o.lines.map((l) => (
+                  <li key={l.id}>
+                    {l.quantity} x {l.productName}, {l.total}
+                    <div className="hint">
+                      {shipped(l)
+                        ? `Shipped ${when(l.shipped)}${l.carrier ? ` with ${l.carrier}` : ''}`
+                        : 'Waiting to ship'}
+                    </div>
+                  </li>
+                ))}
+              </ul>
             </li>
           ))}
         </ul>
@@ -101,35 +120,9 @@ function Shop(props: { session: Session; onSignOut: () => void; notice: string |
   );
 }
 
-function ProductCard(props: {
-  product: CatalogueRow;
-  client: ReturnType<Session['client']>;
-  onOrdered: () => void;
-}) {
-  const { product, client } = props;
-  const [quantity, setQuantity] = useState('1');
-  const [note, setNote] = useState('');
-  const act = useAct();
-  const [done, setDone] = useState(false);
+function ProductCard(props: { product: CatalogueRow; inOrder: boolean; onAdd: () => void }) {
+  const { product } = props;
   const out = product.stock <= 0;
-  const qty = Number(quantity);
-  const valid = Number.isInteger(qty) && qty >= 1;
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setDone(false);
-    const ok = await act.run(() =>
-      placeOrder(client, { product: product.id as ProductsId, quantity: qty, placed: stamp(), note }).commit(),
-    );
-    if (ok) {
-      setDone(true);
-      setNote('');
-      setQuantity('1');
-      props.onOrdered();
-    }
-  };
-
-  const id = `order-${product.id}`;
   return (
     <li className="card">
       <h4>{product.name}</h4>
@@ -142,27 +135,16 @@ function ProductCard(props: {
           </span>
         ))}
       </div>
-      <form onSubmit={(e) => void submit(e)}>
-        <label htmlFor={`${id}-qty`}>Quantity</label>
-        <input
-          id={`${id}-qty`}
-          type="number"
-          min={1}
-          step={1}
-          value={quantity}
-          onChange={(e) => setQuantity(e.target.value)}
-          disabled={out || act.busy}
-        />
-        <label htmlFor={`${id}-note`}>Note (optional)</label>
-        <input id={`${id}-note`} value={note} onChange={(e) => setNote(e.target.value)} disabled={out || act.busy} />
-        <div className="row">
-          <button type="submit" className="primary" disabled={out || !valid || act.busy}>
-            Order
-          </button>
-        </div>
-        {done && <p className="hint">Ordered.</p>}
-        <Problem text={act.error} />
-      </form>
+      <div className="row">
+        <button
+          type="button"
+          onClick={props.onAdd}
+          disabled={out || props.inOrder}
+          aria-label={`${props.inOrder ? 'In your order' : 'Add to order'}: ${product.name}`}
+        >
+          {props.inOrder ? 'In your order' : 'Add to order'}
+        </button>
+      </div>
     </li>
   );
 }

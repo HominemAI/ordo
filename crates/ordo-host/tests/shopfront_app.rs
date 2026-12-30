@@ -15,6 +15,9 @@
 //!
 //! - **Orders.** A customer places orders and sees only their own. Staff see
 //!   every order and mark one shipped, and the customer then sees it shipped.
+//! - **Lines.** An order and its lines are written in one call, or not at all.
+//!   A refusal names the line, and the total is Ordo's. Nobody adds a line to
+//!   another person's order, and only a shop's staff ship what it sells.
 //! - **Staff only.** A customer cannot change the catalogue, restock, ship an
 //!   order, add themselves to the staff, or read the staff list.
 //! - **The hand-off.** A person signed in on the login page's origin is handed
@@ -40,7 +43,17 @@ use ordo_identity::webauthn::{b64url_decode, b64url_encode};
 use ordo_identity::CompleteRequest;
 use serde_json::{json, Value};
 
-const SOURCE: &str = include_str!("../../../examples/shopfront/shopfront.ordo");
+/// The app's program, and one op the app does not have: `addLines` takes an
+/// order's id from the caller, which `placeOrder` never does, so a test can
+/// name another person's order in it.
+const SOURCE: &str = concat!(
+    include_str!("../../../examples/shopfront/shopfront.ordo"),
+    r#"
+op addLines($lines: list of { order: id, product: id, quantity: int }) =
+  $lines each ->
+    set orderLines { order: $lines.order, product: $lines.product, quantity: $lines.quantity }
+"#
+);
 
 /// The deployment's own tenant. In a single-tenant deployment it is the shop.
 const HOME: &str = "shopfront";
@@ -299,7 +312,9 @@ fn is_read(name: &str) -> bool {
             | "catalogue"
             | "productsWhere"
             | "myOrders"
+            | "myOrderLines"
             | "allOrders"
+            | "allOrderLines"
             | "staffOf"
             | "std.space.admission"
             | "std.products.get"
@@ -734,15 +749,55 @@ fn customer(s: &Shop, seed: u8, name: &str) -> Person {
 }
 
 fn order(s: &Shop, who: &Person, sku: &str, quantity: i64, placed: &str) -> String {
-    s.d.write(
+    order_of(s, who, &[(sku, quantity)], placed)
+}
+
+/// One order with a line for each `(sku, quantity)`, in one call.
+fn order_of(s: &Shop, who: &Person, lines: &[(&str, i64)], placed: &str) -> String {
+    let lines: Vec<Value> = lines
+        .iter()
+        .map(|(sku, n)| json!({"product": s.product(sku), "quantity": n}))
+        .collect();
+    let (status, body) = s.d.op(
         SHOP,
         &who.token,
         "placeOrder",
-        json!({"product": s.product(sku), "quantity": quantity, "placed": placed, "note": ""}),
-    )["created"]
+        json!({"placed": placed, "note": "", "lines": lines}),
+    );
+    assert_eq!(status, 200, "{body}");
+    // The order is the first statement, so its row is the first one answered.
+    body["rows"][0]["created"]
         .as_str()
         .expect("the order's id")
         .to_string()
+}
+
+/// What `markShipped` takes for these lines, read as staff read them.
+fn to_ship(s: &Shop, order: &str) -> Value {
+    let lines: Vec<Value> =
+        s.d.rows(ADMIN, &s.sam.token, "allOrderLines", json!({}))
+            .iter()
+            .filter(|l| l["order"] == json!(order))
+            .map(|l| json!({"line": l["id"], "product": l["product"], "quantity": l["quantity"]}))
+            .collect();
+    json!({"shipped": "2026-09-05T09:00:00Z", "carrier": "Royal Mail", "lines": lines})
+}
+
+fn stock_of(s: &Shop, sku: &str) -> i64 {
+    s.d.rows(ADMIN, &s.sam.token, "catalogue", json!({}))
+        .iter()
+        .find(|r| r["sku"] == json!(sku))
+        .expect("the product")["stock"]
+        .as_i64()
+        .expect("a number")
+}
+
+/// The class a call was refused with, and the place its `param` names.
+fn refusal(s: &Shop, who: &Person, name: &str, params: Value) -> (String, String) {
+    let (status, body) = s.d.op(SHOP, &who.token, name, params);
+    assert_ne!(status, 200, "{name} must be refused: {body}");
+    let param = body["error"]["param"].as_str().unwrap_or("").to_string();
+    (code_of(&body), param)
 }
 
 fn ids(rows: &[Value]) -> Vec<String> {
@@ -781,8 +836,16 @@ async fn a_customer_sees_only_their_own_orders_and_staff_see_all_and_ship_them()
         .iter()
         .find(|r| r["id"] == json!(a1))
         .expect("the mug order");
+    assert_eq!(mug["total"], "19.98", "{mug}");
+    let line = |who: &Person| {
+        s.d.rows(SHOP, &who.token, "myOrderLines", json!({}))
+            .into_iter()
+            .find(|l| l["order"] == json!(a1))
+    };
+    let mug = line(&ada).expect("the mug line");
     assert_eq!(mug["productName"], "Enamel mug", "{mug}");
     assert!(mug["shipped"].is_null(), "not shipped yet: {mug}");
+    assert!(line(&bo).is_none(), "a line is read with its order");
     assert_eq!(
         ids(&s.d.rows(SHOP, &bo.token, "myOrders", json!({}))),
         vec![b1.clone()]
@@ -806,38 +869,19 @@ async fn a_customer_sees_only_their_own_orders_and_staff_see_all_and_ship_them()
     assert_eq!(bos["customer"], json!("Bo"), "{bos}");
 
     // Sam ships Ada's mugs. The stock goes from 40 to 38.
-    let mug_id = s.product("SF-KIT-001").to_string();
-    s.d.write(
-        ADMIN,
-        &s.sam.token,
-        "markShipped",
-        json!({"order": a1, "product": mug_id, "quantity": 2,
-               "shipped": "2026-09-05T09:00:00Z", "carrier": "Royal Mail"}),
-    );
-    let stock =
-        s.d.rows(SHOP, &ada.token, "catalogue", json!({}))
-            .into_iter()
-            .find(|r| r["sku"] == "SF-KIT-001")
-            .expect("the mug")["stock"]
-            .clone();
-    assert_eq!(stock, json!(38));
-    let mine = s.d.rows(SHOP, &ada.token, "myOrders", json!({}));
-    let mug = mine
-        .iter()
-        .find(|r| r["id"] == json!(a1))
-        .expect("the mug order");
+    let shipment = to_ship(&s, &a1);
+    s.d.write(ADMIN, &s.sam.token, "markShipped", shipment.clone());
+    assert_eq!(stock_of(&s, "SF-KIT-001"), 38);
+    let mug = line(&ada).expect("the mug line");
     assert_eq!(mug["carrier"], "Royal Mail", "{mug}");
     assert!(!mug["shipped"].is_null(), "{mug}");
 
     // Shipping it again is refused, and the stock is taken once.
-    let (status, again) = s.d.op(
-        ADMIN,
-        &s.sam.token,
-        "markShipped",
-        json!({"order": a1, "product": mug_id, "quantity": 2,
-               "shipped": "2026-09-06T09:00:00Z", "carrier": "Royal Mail"}),
+    assert_eq!(
+        refusal(&s, &s.sam, "markShipped", shipment),
+        ("expected_absent".into(), "lines[0]".into())
     );
-    assert_ne!(status, 200, "{again}");
+    assert_eq!(stock_of(&s, "SF-KIT-001"), 38);
 
     // The owner opened the shop, so she is on its staff too.
     assert_eq!(
@@ -887,14 +931,7 @@ async fn a_customer_cannot_reach_the_staff_ops() {
         "the shop is not hers to read, so it does not exist for her"
     );
     // Shipping her own order.
-    assert_eq!(
-        refused(
-            "markShipped",
-            json!({"order": a1, "product": mug, "quantity": 1,
-                   "shipped": "2026-09-03T10:00:00Z", "carrier": "Me"}),
-        ),
-        "access_guard"
-    );
+    assert_eq!(refused("markShipped", to_ship(&s, &a1)), "access_guard");
     // Putting herself on the staff.
     refused(
         "grantShopsAccess",
@@ -928,6 +965,194 @@ async fn a_customer_cannot_reach_the_staff_ops() {
         s.d.rows(ADMIN, &s.olive.token, "staffOf", json!({"shop": s.shop}));
     let names: Vec<&str> = staff.iter().filter_map(|r| r["name"].as_str()).collect();
     assert_eq!(staff.len(), 2, "Olive and Sam: {names:?}");
+}
+
+/// An order of 2 lines is one call. Its total is Ordo's sum. A line that is
+/// refused is named, and it leaves no order behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_and_its_lines_are_written_in_one_call_or_not_at_all() {
+    let _serial = SERIAL.lock().await;
+    let s = open_shop("ordo_shopfront_lines").await;
+    let ada = customer(&s, 46, "Ada");
+    let mug = s.product("SF-KIT-001").to_string();
+    let socks = s.product("SF-APP-002").to_string();
+
+    let a1 = order_of(
+        &s,
+        &ada,
+        &[("SF-KIT-001", 2), ("SF-APP-002", 3)],
+        "2026-09-02T10:00:00Z",
+    );
+    // 2 x 9.99 and 3 x 12.50.
+    let orders = s.d.rows(SHOP, &ada.token, "myOrders", json!({}));
+    assert_eq!(ids(&orders), vec![a1.clone()]);
+    assert_eq!(orders[0]["total"], "57.48", "{orders:?}");
+    let lines = s.d.rows(SHOP, &ada.token, "myOrderLines", json!({}));
+    let told: Vec<(&str, i64, &str)> = lines
+        .iter()
+        .map(|l| {
+            assert_eq!(l["order"], json!(a1), "{l}");
+            (
+                l["productName"].as_str().unwrap_or(""),
+                l["quantity"].as_i64().unwrap_or(0),
+                l["total"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [("Enamel mug", 2, "19.98"), ("Wool socks", 3, "37.50")]
+    );
+
+    let place = |lines: Value| {
+        refusal(
+            &s,
+            &ada,
+            "placeOrder",
+            json!({"placed": "2026-09-03T10:00:00Z", "note": "", "lines": lines}),
+        )
+    };
+    let good = json!({"product": mug, "quantity": 1});
+    let said = |class: &str, param: &str| (class.to_string(), param.to_string());
+    // The first line is good each time, so an order left behind would show.
+    assert_eq!(
+        place(json!([good, {"product": socks, "quantity": 0}])),
+        said("check_violation", "lines[1]")
+    );
+    assert_eq!(
+        place(json!([good, {"product": "prod_doesnotexist0000", "quantity": 1}])),
+        said("not_found", "lines[1]")
+    );
+    assert_eq!(
+        place(json!([good, {"product": socks, "quantity": 1001}])),
+        said("bound_violation", "lines[1].quantity")
+    );
+    // Neither a price nor an order is the caller's to send.
+    assert_eq!(
+        place(json!([good, {"product": socks, "quantity": 1, "price": "0.01"}])),
+        said("unknown_param", "lines[1].price")
+    );
+    assert_eq!(
+        place(json!([good, {"product": socks, "quantity": 1, "order": a1}])),
+        said("unknown_param", "lines[1].order")
+    );
+    let orders = s.d.rows(SHOP, &ada.token, "myOrders", json!({}));
+    assert_eq!(ids(&orders), vec![a1], "a refused line leaves no order");
+    assert_eq!(
+        s.d.rows(SHOP, &ada.token, "myOrderLines", json!({})).len(),
+        2
+    );
+
+    // Staff ship both lines in one call. With 1 pair of socks held, neither ships.
+    let shipment = to_ship(&s, orders[0]["id"].as_str().expect("an id"));
+    let at = shipment["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .position(|l| l["product"] == json!(socks))
+        .expect("the socks");
+    s.d.write(
+        ADMIN,
+        &s.sam.token,
+        "restock",
+        json!({"product": socks, "by": -29}),
+    );
+    assert_eq!(
+        refusal(&s, &s.sam, "markShipped", shipment.clone()),
+        said("check_violation", &format!("lines[{at}]"))
+    );
+    assert_eq!(stock_of(&s, "SF-KIT-001"), 40);
+    assert!(s
+        .d
+        .rows(ADMIN, &s.sam.token, "allOrderLines", json!({}))
+        .iter()
+        .all(|l| l["shipped"].is_null()));
+    s.d.write(
+        ADMIN,
+        &s.sam.token,
+        "restock",
+        json!({"product": socks, "by": 29}),
+    );
+    s.d.write(ADMIN, &s.sam.token, "markShipped", shipment);
+    assert_eq!(stock_of(&s, "SF-KIT-001"), 38);
+    assert_eq!(stock_of(&s, "SF-APP-002"), 27);
+}
+
+/// A line goes only into the caller's own order, and only the staff of the
+/// shop that sells a product ship it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_is_refused_on_another_persons_order_and_shipped_by_its_own_shop() {
+    let _serial = SERIAL.lock().await;
+    let mut s = open_shop("ordo_shopfront_line_guard").await;
+    let ada = customer(&s, 47, "Ada");
+    let bo = customer(&s, 48, "Bo");
+    let mug = s.product("SF-KIT-001").to_string();
+    let hers = order(&s, &ada, "SF-KIT-001", 1, "2026-09-02T10:00:00Z");
+    let his = order(&s, &bo, "SF-KIT-001", 1, "2026-09-02T11:00:00Z");
+
+    let add = |who: &Person, orders: &[&str]| {
+        let lines: Vec<Value> = orders
+            .iter()
+            .map(|o| json!({"order": o, "product": mug, "quantity": 1}))
+            .collect();
+        refusal(&s, who, "addLines", json!({ "lines": lines }))
+    };
+    // Bo cannot read Ada's order, so for him it does not exist. His own line
+    // before it is not written either.
+    assert_eq!(
+        add(&bo, &[&his, &hers]),
+        ("not_found".into(), "lines[1]".into())
+    );
+    // Sam reads every order and writes none.
+    assert_eq!(
+        add(&s.sam, &[&hers]),
+        ("access_guard".into(), "lines[0]".into())
+    );
+    assert_eq!(
+        s.d.rows(ADMIN, &s.sam.token, "allOrderLines", json!({}))
+            .len(),
+        2
+    );
+
+    // Anyone may open a shop. Ada's own shop lets her ship what it sells, and
+    // no other line of the same order.
+    let stall =
+        s.d.write(SHOP, &ada.token, "openShop", json!({"name": "Stall"}))["created"]
+            .as_str()
+            .expect("a shop")
+            .to_string();
+    let jam = s.d.write(
+        SHOP,
+        &ada.token,
+        "addProduct",
+        json!({"shop": stall, "sku": "ADA-1", "name": "Jam", "category": "Home",
+               "price": "4.00", "stock": 5, "attributes": {}}),
+    )["created"]
+        .as_str()
+        .expect("a product")
+        .to_string();
+    s.products.push(("ADA-1".into(), jam.clone()));
+    let mixed = order_of(
+        &s,
+        &ada,
+        &[("ADA-1", 1), ("SF-KIT-001", 1)],
+        "2026-09-04T10:00:00Z",
+    );
+    let line = |product: &str| {
+        let l =
+            s.d.rows(SHOP, &ada.token, "allOrderLines", json!({}))
+                .into_iter()
+                .find(|l| l["order"] == json!(mixed) && l["product"] == json!(product))
+                .expect("the line");
+        json!({"line": l["id"], "product": jam, "quantity": 1})
+    };
+    let ship =
+        |line: Value| json!({"shipped": "2026-09-05T09:00:00Z", "carrier": "Ada", "lines": [line]});
+    assert_eq!(
+        refusal(&s, &ada, "markShipped", ship(line(&mug))),
+        ("access_guard".into(), "lines[0]".into())
+    );
+    s.d.write(SHOP, &ada.token, "markShipped", ship(line(&jam)));
 }
 
 /// The shop page sends Ada to the login page with a binder's hash. The login

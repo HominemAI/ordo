@@ -594,3 +594,145 @@ jobs:
           path: |
             examples/teamspace/e2e/test-results/
             examples/teamspace/e2e/.stack/*.log
+
+  # Not in the coverage run: coverage.yml does not collect this suite.
+  changes-shopfront:
+    name: changes (shopfront e2e)
+    if: ${{ !inputs.public_only && !inputs.coverage && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    outputs:
+      e2e: ${{ steps.affected.outputs.e2e }}
+      e2e_note: ${{ steps.affected.outputs.e2e_note }}
+      reached: ${{ steps.affected.outputs.shopfront_e2e }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: github.event_name == 'push' || github.base_ref == 'bleeding'
+      - name: What this change reaches
+        id: affected
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci-affected.mjs
+
+  shopfront:
+    name: shopfront e2e
+    needs: changes-shopfront
+    if: ${{ !inputs.public_only && !inputs.coverage && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
+    timeout-minutes: ${{ vars.ORDO_RUNNERS == 'k8s' && 40 || 75 }}
+
+    services:
+      postgres:
+        # An empty image skips the service when the change does not reach this.
+        image: ${{ needs.changes-shopfront.outputs.reached == 'true' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_USER: ordo
+          POSTGRES_PASSWORD: ordo
+          POSTGRES_DB: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ordo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      REACHED: ${{ needs.changes-shopfront.outputs.reached }}
+      CI: '1'
+      ORDO_PG_HOST: localhost
+      ORDO_PG_PORT: '5432'
+      ORDO_PG_USER: ordo
+      ORDO_PG_PASSWORD: ordo
+      ORDO_PSQL: psql
+
+    steps:
+      - name: Not reached by this change
+        if: env.REACHED != 'true'
+        env:
+          NOTE: ${{ needs.changes-shopfront.outputs.e2e_note }}
+        run: echo "${NOTE:-Not reached by this change (scripts/ci-affected.mjs). Nothing ran.}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.REACHED == 'true'
+      - name: Free disk space below the threshold (hosted runners)
+        if: ${{ env.REACHED == 'true' && vars.ORDO_RUNNERS != 'k8s' }}
+        uses: ./.github/actions/free-disk
+        with:
+          min-free-gb: ${{ env.ORDO_MIN_FREE_GB }}
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: env.REACHED == 'true'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.REACHED == 'true'
+        with:
+          shared-key: e2e-shopfront
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.REACHED == 'true'
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            examples/shopfront/e2e/package-lock.json
+            examples/shopfront/web/package-lock.json
+
+      - name: Install psql
+        if: env.REACHED == 'true'
+        run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+
+      - name: Postgres without durable commits (CI only)
+        if: env.REACHED == 'true'
+        run: bash scripts/ci-pg-fast-commits.sh
+
+      - name: Build ordo-host, ordo and ordo-identity-service
+        if: env.REACHED == 'true'
+        run: cargo build -p ordo-host -p ordo-cli -p ordo-identity-service
+
+      - name: Install the page and the tests
+        if: env.REACHED == 'true'
+        run: |
+          (cd examples/shopfront/web && npm ci)
+          (cd examples/shopfront/e2e && npm ci && npm run typecheck)
+
+      # The browsers are kept between runs, as the other suites keep theirs.
+      - name: Keep the browsers
+        if: env.REACHED == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-firefox-${{ hashFiles('examples/shopfront/e2e/package-lock.json') }}
+
+      - name: Install Chromium and Firefox
+        if: env.REACHED == 'true'
+        working-directory: examples/shopfront/e2e
+        run: npx playwright install --with-deps chromium firefox
+
+      # Playwright starts the stack (stack.sh) and stops it at the end.
+      - name: Run the use cases
+        if: env.REACHED == 'true'
+        working-directory: examples/shopfront/e2e
+        run: npx playwright test
+
+      - name: Upload the traces and stack logs
+        if: ${{ env.REACHED == 'true' && (failure()) }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shopfront-e2e-report
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+          path: |
+            examples/shopfront/e2e/test-results/
+            examples/shopfront/e2e/.stack/*.log

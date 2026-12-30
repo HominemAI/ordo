@@ -199,3 +199,20 @@ button:disabled {
   padding: 0.1rem 0.6rem;
   font-size: 0.85rem;
 }
+
+.lines {
+  margin: 0.5rem 0;
+  padding-inline-start: 1.25rem;
+}
+
+.line {
+  margin-top: 0;
+}
+
+.line input {
+  width: 8rem;
+}
+
+[aria-invalid='true'] {
+  border-color: var(--danger);
+}

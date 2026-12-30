@@ -19,7 +19,7 @@ import type { OpSpec } from '@hominemai/ordo-sdk/core/spec.js';
 export const DESCRIPTOR = {
   schemaVersion: 'ordo.interface/2',
   domain: 'shopfront',
-  digest: '786729e18a4cf43c',
+  digest: '1ccb8530bca325c0',
 } as const;
 
 export const spec_addProduct = {
@@ -47,17 +47,35 @@ export const spec_addProduct = {
     standingError: null,
 } as const satisfies OpSpec;
 
-export const spec_allOrders = {
-    op: 'allOrders',
-    version: '52a35d946c92d9e9',
+export const spec_allOrderLines = {
+    op: 'allOrderLines',
+    version: '17dd99cd14003401',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live', 'pages'],
     paged: true,
     singleRow: false,
     sync: null,
+    order: { keys: [{ path: 'productName', desc: false }, { path: 'id', desc: false }], stated: true },
+    refine: { tier: 'basic', fields: ['id', 'order', 'product', 'quantity', 'productName', 'price', 'total', 'shipped', 'carrier'], decimals: ['price', 'total'], types: { id: 'id', order: 'id', product: 'id', quantity: 'int', productName: 'text', price: 'money', total: 'money', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_allOrders = {
+    op: 'allOrders',
+    version: '82abfb9e1c1b64b7',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: { entity: 'orders', key: 'id' },
     order: { keys: [{ path: 'placed', desc: true }, { path: 'id', desc: false }], stated: true },
-    refine: { tier: 'basic', fields: ['id', 'quantity', 'placed', 'note', 'product', 'customer', 'productName', 'price', 'total', 'shipped', 'carrier'], decimals: ['price', 'total'], types: { id: 'id', quantity: 'int', placed: 'datetime', note: 'text', product: 'id', customer: 'text', productName: 'text', price: 'money', total: 'money', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'placed', 'note', 'customer', 'total'], decimals: ['total'], types: { id: 'id', placed: 'datetime', note: 'text', customer: 'text', total: 'money' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
     ],
@@ -131,7 +149,7 @@ export const spec_grantShopsAccess = {
 
 export const spec_markShipped = {
     op: 'markShipped',
-    version: 'd43bce720e67717a',
+    version: '8b9453f2c608abcd',
     method: 'POST',
     kind: 'write',
     terminal: ['commit'],
@@ -142,13 +160,11 @@ export const spec_markShipped = {
     refine: { tier: 'none', fields: [], decimals: [], types: {}, sealed: [], limits: null },
     casParam: null,
     params: [
-      { name: 'order', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
-      { name: 'product', type: 'id', required: true, idEntity: 'products', enumValues: null, min: null, max: null, places: null },
-      { name: 'quantity', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'shipped', type: 'datetime', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'carrier', type: 'text', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
+      { name: 'lines', type: 'list', required: true, idEntity: null, enumValues: null, min: null, max: '100', places: null },
     ],
-    refusals: ['access_denied', 'access_guard', 'check_violation', 'conflicting_identity', 'duplicate', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    refusals: ['access_denied', 'access_guard', 'bound_violation', 'check_violation', 'conflicting_identity', 'duplicate', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
     standingError: null,
 } as const satisfies OpSpec;
 
@@ -170,17 +186,35 @@ export const spec_me = {
     standingError: null,
 } as const satisfies OpSpec;
 
-export const spec_myOrders = {
-    op: 'myOrders',
-    version: '50e9b9cb78bb0287',
+export const spec_myOrderLines = {
+    op: 'myOrderLines',
+    version: 'beea4e0a404507a8',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live', 'pages'],
     paged: true,
     singleRow: false,
     sync: null,
+    order: { keys: [{ path: 'productName', desc: false }, { path: 'id', desc: false }], stated: true },
+    refine: { tier: 'basic', fields: ['id', 'order', 'quantity', 'productName', 'price', 'total', 'shipped', 'carrier'], decimals: ['price', 'total'], types: { id: 'id', order: 'id', quantity: 'int', productName: 'text', price: 'money', total: 'money', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_myOrders = {
+    op: 'myOrders',
+    version: '5630052960b83faf',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: { entity: 'orders', key: 'id' },
     order: { keys: [{ path: 'placed', desc: true }, { path: 'id', desc: false }], stated: true },
-    refine: { tier: 'basic', fields: ['id', 'quantity', 'placed', 'note', 'productName', 'price', 'total', 'shipped', 'carrier'], decimals: ['price', 'total'], types: { id: 'id', quantity: 'int', placed: 'datetime', note: 'text', productName: 'text', price: 'money', total: 'money', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'placed', 'note', 'total'], decimals: ['total'], types: { id: 'id', placed: 'datetime', note: 'text', total: 'money' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
     ],
@@ -227,7 +261,7 @@ export const spec_openShop = {
 
 export const spec_placeOrder = {
     op: 'placeOrder',
-    version: '8adc9ddea6fd42ac',
+    version: '9099508ade2abb3d',
     method: 'POST',
     kind: 'write',
     terminal: ['commit'],
@@ -238,12 +272,11 @@ export const spec_placeOrder = {
     refine: { tier: 'none', fields: [], decimals: [], types: {}, sealed: [], limits: null },
     casParam: null,
     params: [
-      { name: 'product', type: 'id', required: true, idEntity: 'products', enumValues: null, min: null, max: null, places: null },
-      { name: 'quantity', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'placed', type: 'datetime', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'note', type: 'text', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
+      { name: 'lines', type: 'list', required: true, idEntity: null, enumValues: null, min: null, max: '100', places: null },
     ],
-    refusals: ['access_denied', 'access_guard', 'check_violation', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    refusals: ['access_denied', 'access_guard', 'bound_violation', 'check_violation', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
     standingError: null,
 } as const satisfies OpSpec;
 
@@ -346,9 +379,9 @@ export const spec_staffOf = {
     standingError: null,
 } as const satisfies OpSpec;
 
-export const spec_std$orders$count = {
-    op: 'std.orders.count',
-    version: 'c39a260fb4559feb',
+export const spec_std$orderLines$count = {
+    op: 'std.orderLines.count',
+    version: 'bb00eceb29084a77',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live'],
@@ -356,7 +389,125 @@ export const spec_std$orders$count = {
     singleRow: true,
     sync: null,
     order: { keys: [{ path: 'id', desc: false }], stated: false },
-    refine: { tier: 'basic', fields: ['id', 'rev', 'customer', 'product', 'quantity', 'placed', 'note'], decimals: [], types: { n: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'order', 'product', 'quantity'], decimals: [], types: { n: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$orderLines$create = {
+    op: 'std.orderLines.create',
+    version: 'cdbfa5173cb5063e',
+    method: 'POST',
+    kind: 'write',
+    terminal: ['commit'],
+    paged: false,
+    singleRow: false,
+    sync: null,
+    order: null,
+    refine: { tier: 'none', fields: [], decimals: [], types: {}, sealed: [], limits: null },
+    casParam: null,
+    params: [
+      { name: 'order', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
+      { name: 'product', type: 'id', required: true, idEntity: 'products', enumValues: null, min: null, max: null, places: null },
+      { name: 'quantity', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
+    ],
+    refusals: ['access_denied', 'access_guard', 'check_violation', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$orderLines$delete = {
+    op: 'std.orderLines.delete',
+    version: '9070ac605d7dd88e',
+    method: 'DELETE',
+    kind: 'delete',
+    terminal: ['commit'],
+    paged: false,
+    singleRow: false,
+    sync: null,
+    order: null,
+    refine: { tier: 'none', fields: [], decimals: [], types: {}, sealed: [], limits: null },
+    casParam: null,
+    params: [
+      { name: 'id', type: 'id', required: true, idEntity: 'orderLines', enumValues: null, min: null, max: null, places: null },
+    ],
+    refusals: ['access_denied', 'access_guard', 'check_violation', 'has_referrers', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$orderLines$get = {
+    op: 'std.orderLines.get',
+    version: 'eb9879c18959c8c0',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: { entity: 'orderLines', key: 'id' },
+    order: { keys: [{ path: 'id', desc: false }], stated: true },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'order', 'product', 'quantity'], decimals: [], types: { id: 'id', rev: 'int', order: 'id', product: 'id', quantity: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+      { name: 'id', type: 'id', required: true, idEntity: 'orderLines', enumValues: null, min: null, max: null, places: null },
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_param', 'invalid_refinement', 'method_mismatch', 'missing_param', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$orderLines$list = {
+    op: 'std.orderLines.list',
+    version: 'd5d14a022058d14f',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: { entity: 'orderLines', key: 'id' },
+    order: { keys: [{ path: 'id', desc: true }], stated: true },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'order', 'product', 'quantity'], decimals: [], types: { id: 'id', rev: 'int', order: 'id', product: 'id', quantity: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$orderLines$update = {
+    op: 'std.orderLines.update',
+    version: 'd85b09ade2916c63',
+    method: 'POST',
+    kind: 'write',
+    terminal: ['commit'],
+    paged: false,
+    singleRow: false,
+    sync: null,
+    order: null,
+    refine: { tier: 'none', fields: [], decimals: [], types: {}, sealed: [], limits: null },
+    casParam: 'rev',
+    params: [
+      { name: 'id', type: 'id', required: true, idEntity: 'orderLines', enumValues: null, min: null, max: null, places: null },
+      { name: 'rev', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
+      { name: 'order', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
+      { name: 'product', type: 'id', required: true, idEntity: 'products', enumValues: null, min: null, max: null, places: null },
+      { name: 'quantity', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
+    ],
+    refusals: ['access_denied', 'access_guard', 'cas_miss', 'check_violation', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_std$orders$count = {
+    op: 'std.orders.count',
+    version: '0b12a1bedb307dde',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live'],
+    paged: false,
+    singleRow: true,
+    sync: null,
+    order: { keys: [{ path: 'id', desc: false }], stated: false },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'customer', 'placed', 'note'], decimals: [], types: { n: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
     ],
@@ -366,7 +517,7 @@ export const spec_std$orders$count = {
 
 export const spec_std$orders$create = {
     op: 'std.orders.create',
-    version: '8f1826c79a0b3979',
+    version: '14e21f98bea3dfc8',
     method: 'POST',
     kind: 'write',
     terminal: ['commit'],
@@ -378,18 +529,16 @@ export const spec_std$orders$create = {
     casParam: null,
     params: [
       { name: 'customer', type: 'id', required: true, idEntity: 'members', enumValues: null, min: null, max: null, places: null },
-      { name: 'product', type: 'id', required: true, idEntity: 'products', enumValues: null, min: null, max: null, places: null },
-      { name: 'quantity', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'placed', type: 'datetime', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'note', type: 'text', required: false, idEntity: null, enumValues: null, min: null, max: null, places: null },
     ],
-    refusals: ['access_denied', 'access_guard', 'check_violation', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    refusals: ['access_denied', 'access_guard', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
     standingError: null,
 } as const satisfies OpSpec;
 
 export const spec_std$orders$delete = {
     op: 'std.orders.delete',
-    version: 'c6f71483f4a53b44',
+    version: '770729700a9b0bc1',
     method: 'DELETE',
     kind: 'delete',
     terminal: ['commit'],
@@ -402,13 +551,13 @@ export const spec_std$orders$delete = {
     params: [
       { name: 'id', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
     ],
-    refusals: ['access_denied', 'access_guard', 'check_violation', 'has_referrers', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    refusals: ['access_denied', 'access_guard', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
     standingError: null,
 } as const satisfies OpSpec;
 
 export const spec_std$orders$get = {
     op: 'std.orders.get',
-    version: '2d73cc9f59e60c3d',
+    version: 'de442f13e59c19b2',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live', 'pages'],
@@ -416,7 +565,7 @@ export const spec_std$orders$get = {
     singleRow: false,
     sync: { entity: 'orders', key: 'id' },
     order: { keys: [{ path: 'id', desc: false }], stated: true },
-    refine: { tier: 'basic', fields: ['id', 'rev', 'customer', 'product', 'quantity', 'placed', 'note'], decimals: [], types: { id: 'id', rev: 'int', customer: 'id', product: 'id', quantity: 'int', placed: 'datetime', note: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'customer', 'placed', 'note'], decimals: [], types: { id: 'id', rev: 'int', customer: 'id', placed: 'datetime', note: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
       { name: 'id', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
@@ -427,7 +576,7 @@ export const spec_std$orders$get = {
 
 export const spec_std$orders$list = {
     op: 'std.orders.list',
-    version: 'd06e852801c41c35',
+    version: '2aacc034c17df75b',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live', 'pages'],
@@ -435,7 +584,7 @@ export const spec_std$orders$list = {
     singleRow: false,
     sync: { entity: 'orders', key: 'id' },
     order: { keys: [{ path: 'id', desc: true }], stated: true },
-    refine: { tier: 'basic', fields: ['id', 'rev', 'customer', 'product', 'quantity', 'placed', 'note'], decimals: [], types: { id: 'id', rev: 'int', customer: 'id', product: 'id', quantity: 'int', placed: 'datetime', note: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'customer', 'placed', 'note'], decimals: [], types: { id: 'id', rev: 'int', customer: 'id', placed: 'datetime', note: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
     ],
@@ -445,7 +594,7 @@ export const spec_std$orders$list = {
 
 export const spec_std$orders$update = {
     op: 'std.orders.update',
-    version: '8cdcbee690079f37',
+    version: 'bcdf0714387bf996',
     method: 'POST',
     kind: 'write',
     terminal: ['commit'],
@@ -459,12 +608,10 @@ export const spec_std$orders$update = {
       { name: 'id', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
       { name: 'rev', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'customer', type: 'id', required: true, idEntity: 'members', enumValues: null, min: null, max: null, places: null },
-      { name: 'product', type: 'id', required: true, idEntity: 'products', enumValues: null, min: null, max: null, places: null },
-      { name: 'quantity', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'placed', type: 'datetime', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'note', type: 'text', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
     ],
-    refusals: ['access_denied', 'access_guard', 'cas_miss', 'check_violation', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    refusals: ['access_denied', 'access_guard', 'cas_miss', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
     standingError: null,
 } as const satisfies OpSpec;
 
@@ -624,7 +771,7 @@ export const spec_std$products$update = {
 
 export const spec_std$shipments$count = {
     op: 'std.shipments.count',
-    version: '86762375198c8dab',
+    version: '827186573c6560ed',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live'],
@@ -632,7 +779,7 @@ export const spec_std$shipments$count = {
     singleRow: true,
     sync: null,
     order: { keys: [{ path: 'id', desc: false }], stated: false },
-    refine: { tier: 'basic', fields: ['id', 'rev', 'order', 'shipped', 'carrier'], decimals: [], types: { n: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'line', 'shipped', 'carrier'], decimals: [], types: { n: 'int' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
     ],
@@ -642,7 +789,7 @@ export const spec_std$shipments$count = {
 
 export const spec_std$shipments$create = {
     op: 'std.shipments.create',
-    version: '906181f8c5914c64',
+    version: '35ce648b27d89642',
     method: 'POST',
     kind: 'write',
     terminal: ['commit'],
@@ -653,7 +800,7 @@ export const spec_std$shipments$create = {
     refine: { tier: 'none', fields: [], decimals: [], types: {}, sealed: [], limits: null },
     casParam: null,
     params: [
-      { name: 'order', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
+      { name: 'line', type: 'id', required: true, idEntity: 'orderLines', enumValues: null, min: null, max: null, places: null },
       { name: 'shipped', type: 'datetime', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'carrier', type: 'text', required: false, idEntity: null, enumValues: null, min: null, max: null, places: null },
     ],
@@ -663,7 +810,7 @@ export const spec_std$shipments$create = {
 
 export const spec_std$shipments$delete = {
     op: 'std.shipments.delete',
-    version: '20f06f35a4204bdd',
+    version: 'cc9a1935be76dab8',
     method: 'DELETE',
     kind: 'delete',
     terminal: ['commit'],
@@ -682,7 +829,7 @@ export const spec_std$shipments$delete = {
 
 export const spec_std$shipments$get = {
     op: 'std.shipments.get',
-    version: '43c9574e6ec6cd5f',
+    version: 'b301e2fa45a616b3',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live', 'pages'],
@@ -690,7 +837,7 @@ export const spec_std$shipments$get = {
     singleRow: false,
     sync: { entity: 'shipments', key: 'id' },
     order: { keys: [{ path: 'id', desc: false }], stated: true },
-    refine: { tier: 'basic', fields: ['id', 'rev', 'order', 'shipped', 'carrier'], decimals: [], types: { id: 'id', rev: 'int', order: 'id', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'line', 'shipped', 'carrier'], decimals: [], types: { id: 'id', rev: 'int', line: 'id', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
       { name: 'id', type: 'id', required: true, idEntity: 'shipments', enumValues: null, min: null, max: null, places: null },
@@ -701,7 +848,7 @@ export const spec_std$shipments$get = {
 
 export const spec_std$shipments$list = {
     op: 'std.shipments.list',
-    version: '06c85bca184c6589',
+    version: 'a238630289be8590',
     method: 'GET',
     kind: 'read',
     terminal: ['fetch', 'live', 'pages'],
@@ -709,7 +856,7 @@ export const spec_std$shipments$list = {
     singleRow: false,
     sync: { entity: 'shipments', key: 'id' },
     order: { keys: [{ path: 'id', desc: true }], stated: true },
-    refine: { tier: 'basic', fields: ['id', 'rev', 'order', 'shipped', 'carrier'], decimals: [], types: { id: 'id', rev: 'int', order: 'id', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    refine: { tier: 'basic', fields: ['id', 'rev', 'line', 'shipped', 'carrier'], decimals: [], types: { id: 'id', rev: 'int', line: 'id', shipped: 'datetime', carrier: 'text' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
     casParam: null,
     params: [
     ],
@@ -719,7 +866,7 @@ export const spec_std$shipments$list = {
 
 export const spec_std$shipments$put = {
     op: 'std.shipments.put',
-    version: 'f064202683d22cc4',
+    version: '4de573cb9e4e82a6',
     method: 'POST',
     kind: 'write',
     terminal: ['commit'],
@@ -730,7 +877,7 @@ export const spec_std$shipments$put = {
     refine: { tier: 'none', fields: [], decimals: [], types: {}, sealed: [], limits: null },
     casParam: null,
     params: [
-      { name: 'order', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
+      { name: 'line', type: 'id', required: true, idEntity: 'orderLines', enumValues: null, min: null, max: null, places: null },
       { name: 'shipped', type: 'datetime', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'carrier', type: 'text', required: false, idEntity: null, enumValues: null, min: null, max: null, places: null },
     ],
@@ -740,7 +887,7 @@ export const spec_std$shipments$put = {
 
 export const spec_std$shipments$update = {
     op: 'std.shipments.update',
-    version: '4de77c3e3e697a6f',
+    version: 'cffab8a57971feff',
     method: 'POST',
     kind: 'write',
     terminal: ['commit'],
@@ -753,7 +900,7 @@ export const spec_std$shipments$update = {
     params: [
       { name: 'id', type: 'id', required: true, idEntity: 'shipments', enumValues: null, min: null, max: null, places: null },
       { name: 'rev', type: 'int', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
-      { name: 'order', type: 'id', required: true, idEntity: 'orders', enumValues: null, min: null, max: null, places: null },
+      { name: 'line', type: 'id', required: true, idEntity: 'orderLines', enumValues: null, min: null, max: null, places: null },
       { name: 'shipped', type: 'datetime', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
       { name: 'carrier', type: 'text', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
     ],
@@ -1016,12 +1163,14 @@ export const spec_std$shopsAccess$update = {
 
 export const SPECS = {
   addProduct: spec_addProduct,
+  allOrderLines: spec_allOrderLines,
   allOrders: spec_allOrders,
   catalogue: spec_catalogue,
   editProduct: spec_editProduct,
   grantShopsAccess: spec_grantShopsAccess,
   markShipped: spec_markShipped,
   me: spec_me,
+  myOrderLines: spec_myOrderLines,
   myOrders: spec_myOrders,
   myShops: spec_myShops,
   openShop: spec_openShop,
@@ -1031,6 +1180,12 @@ export const SPECS = {
   revokeShopsAccess: spec_revokeShopsAccess,
   setShopsAccessLevel: spec_setShopsAccessLevel,
   staffOf: spec_staffOf,
+  'std.orderLines.count': spec_std$orderLines$count,
+  'std.orderLines.create': spec_std$orderLines$create,
+  'std.orderLines.delete': spec_std$orderLines$delete,
+  'std.orderLines.get': spec_std$orderLines$get,
+  'std.orderLines.list': spec_std$orderLines$list,
+  'std.orderLines.update': spec_std$orderLines$update,
   'std.orders.count': spec_std$orders$count,
   'std.orders.create': spec_std$orders$create,
   'std.orders.delete': spec_std$orders$delete,

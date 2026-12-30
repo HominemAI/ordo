@@ -543,8 +543,11 @@ async fn with_admission_settings(
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
     // The tenants' second-step levels, read now that their table exists.
-    // Unread is a deployment whose tenants require nothing yet.
-    let _ = w.second_levels.load(w.pool).await;
+    // Unread is a list that is stale from the start (`door_lists`), and the
+    // refresh tries again as soon as the workers run.
+    if let Err(e) = w.second_levels.load(w.pool).await {
+        eprintln!("door: the tenants' second-step levels were not read at boot ({e})");
+    }
     // The connections each tenant accepts a two-step claim from. Unread
     // is no tenant accepting any, the safe direction.
     if let Some(acceptance) = crate::presence::upstream() {

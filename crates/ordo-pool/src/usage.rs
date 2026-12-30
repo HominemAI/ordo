@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 
 use ordo_commandlog::{SpaceId, VERIFY_BATCH};
 
-use crate::{sql_lit, Pool, PoolError};
+use crate::{sql_lit, Pool, PoolError, TxConn};
 
 /// The version this module's counting method is at, stored on every row so
 /// a later change to what a column means (a different byte estimate, a
@@ -317,9 +317,18 @@ pub struct SpaceRow {
 /// from Rust, which would be a second statement and a window a concurrent
 /// flush from the same replica could race.
 pub async fn add_replica(pool: &Pool, row: &ReplicaRow) -> Result<(), PoolError> {
+    pool.rows(&add_replica_sql(row)).await.map(drop)
+}
+
+/// [`add_replica`] as a statement of `tx`.
+pub async fn add_replica_in(tx: &TxConn, row: &ReplicaRow) -> Result<(), PoolError> {
+    tx.rows(&add_replica_sql(row)).await.map(drop)
+}
+
+fn add_replica_sql(row: &ReplicaRow) -> String {
     let requests =
         serde_json::to_string(&row.requests).expect("a BTreeMap<String,u64> always serialises");
-    pool.rows(&format!(
+    format!(
         "INSERT INTO \"$usage_replica\" \
            (\"space\", \"period_start\", \"period_end\", \"replica\", \"requests\", \
             \"rows_returned\", \"worker_runs\", \"state\", \"method_version\") \
@@ -347,9 +356,7 @@ pub async fn add_replica(pool: &Pool, row: &ReplicaRow) -> Result<(), PoolError>
         runs = row.worker_runs,
         state = sql_lit(row.state.as_str()),
         mv = sql_lit(&row.method_version),
-    ))
-    .await?;
-    Ok(())
+    )
 }
 
 /// Close this replica's still-`'open'` rows for every period that ended

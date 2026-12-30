@@ -305,7 +305,7 @@ impl Replica {
                     .await
                     .expect("the queue's pool");
                 let mut workers: Vec<Arc<dyn Worker>> = vec![
-                    Arc::new(TriggersBatch { live: live.clone() }),
+                    Arc::new(TriggersBatch::new(live.clone())),
                     Arc::new(TriggersRunner::new(
                         live,
                         claims.clone(),

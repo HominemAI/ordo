@@ -561,14 +561,31 @@ impl Metrics {
     /// Drain every space's counters, resetting the ledger to empty.
     ///
     /// A swap rather than a read, because `usage.flush` owns what happens
-    /// to a count once it has been read: a crash between this call and the
-    /// write it feeds loses at most one flush interval, and nothing is
-    /// double-counted into the next one. Empty when the ledger is off.
+    /// to a count once it has been read: it writes it or puts it back
+    /// ([`Metrics::usage_put_back`]). A crash between this call and the write
+    /// loses at most one flush interval, and nothing is double-counted into
+    /// the next one. Empty when the ledger is off.
     pub fn usage_take(&self) -> BTreeMap<String, UsageCounters> {
         let Some(usage) = &self.usage else {
             return BTreeMap::new();
         };
         std::mem::take(&mut *unpoisoned(usage))
+    }
+
+    /// Put back counts [`Metrics::usage_take`] took and nobody wrote, beside
+    /// what was counted since. The ledger holds one entry for each space, so
+    /// it does not grow with how long a write fails.
+    pub fn usage_put_back(&self, unwritten: BTreeMap<String, UsageCounters>) {
+        let Some(usage) = &self.usage else { return };
+        let mut ledger = unpoisoned(usage);
+        for (space, counts) in unwritten {
+            let held = ledger.entry(space).or_default();
+            for (class, n) in counts.requests {
+                *held.requests.entry(class).or_default() += n;
+            }
+            held.rows_returned += counts.rows_returned;
+            held.worker_runs += counts.worker_runs;
+        }
     }
 
     /// This space's counters since the last [`Metrics::usage_take`],

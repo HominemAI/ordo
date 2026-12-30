@@ -288,7 +288,7 @@ See `howto-pause.md` for what a pause is.
 - Rarely, a run executes twice at the same moment: a server was frozen and woke, or the database failed over. One of them commits. The other writes nothing and the run is finished.
 - A run that stops its server every time is dead-lettered after `ORDO_TRIGGERS_MAX_ATTEMPTS`, 5 by default, with the reason "the replica running attempt 5 stopped; no attempt is left". Runs that had begun beside it on that server lose that attempt too.
 - `ordo_trigger_lost_claims_total` counts the runs a server claimed and lost, by listener.
-- `ordo_trigger_claims_failing` is how many times in a row a server could not claim runs, and 0 when it can. `/health/deep` shows it as `claims_failing` under `triggers.runner`. While the database is away, busy, read-only or out of disk the server keeps trying. A database that stays busy is raised in the log and in `/health/deep` after `ORDO_WORKER_BUSY_RAISE_SECS`. When a table, a column or a permission is missing, waiting mends nothing, and the runner is quarantined after `ORDO_WORKER_QUARANTINE_AFTER` failures.
+- `ordo_trigger_claims_failing` is how many times in a row a server could not claim runs, and 0 when it can. `/health/deep` shows it as `claims_failing` under `triggers.runner`. While the database is away, busy, read-only or out of disk the server keeps trying. A database that stays busy is raised in the log and in `/health/deep` after `ORDO_WORKER_BUSY_RAISE_SECS`. When a table, a column or a permission is missing, waiting mends nothing, and the runner is quarantined after `ORDO_WORKER_QUARANTINE_AFTER` failures: it tries again more and more slowly, up to every `ORDO_WORKER_RETRY_MAX_SECS`, and goes on by itself once the cause is mended.
 
 ### The proof that a run was done
 

@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::set_aside::SetAside;
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 use crate::tenant_ops::TenantOps;
 
@@ -179,7 +180,7 @@ impl NotReady {
 }
 
 /// What one sweep found.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Swept {
     /// Own tenants still being set up.
     pub in_progress: u64,
@@ -187,6 +188,8 @@ pub struct Swept {
     pub stuck: u64,
     /// Setups this server took and started.
     pub started: u64,
+    /// Setups that could not be marked stuck, with why. Still tried.
+    pub unmarked: Vec<(String, ordo_exec::PoolError)>,
 }
 
 /// **The sweep, on every running server** (owner, 2026-10-21).
@@ -196,11 +199,25 @@ pub struct Swept {
 /// refreshes its own [`NotReady`] map and the two gauges.
 pub struct TenantSetupSweep {
     pub ops: Arc<TenantOps>,
+    aside: Arc<SetAside>,
+}
+
+impl TenantSetupSweep {
+    pub fn new(ops: Arc<TenantOps>) -> TenantSetupSweep {
+        TenantSetupSweep {
+            ops,
+            aside: Arc::new(SetAside::new("tenants.setup.sweep")),
+        }
+    }
 }
 
 impl Worker for TenantSetupSweep {
     fn name(&self) -> &'static str {
         "tenants.setup.sweep"
+    }
+
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
     }
 
     fn cadence(&self) -> Cadence {
@@ -217,6 +234,13 @@ impl Worker for TenantSetupSweep {
             ctx.metrics
                 .gauge(IN_PROGRESS_METRIC, &[], swept.in_progress);
             ctx.metrics.gauge(STUCK_METRIC, &[], swept.stuck);
+            // One that is marked, or no longer set up, is not among them.
+            self.aside
+                .keep(swept.unmarked.iter().map(|(id, _)| id.as_str()));
+            for (id, e) in swept.unmarked {
+                let control = &ctx.pool;
+                self.aside.take(control, control, &id, e, ctx.now()).await?;
+            }
             Ok(if swept.started == 0 {
                 Progress::idle()
             } else {

@@ -1444,11 +1444,12 @@ async fn a_host_boots_between_a_direct_rescale_and_its_activation() {
     .expect("the step runs");
     let f = ordo_conformance::Fixture::from_source(&invoices("1.0.0", "money(2)"), "")
         .expect("compiles");
+    // The shape gate dials its own connections.
+    let gate = cfg(&pg.db);
     let boot = || {
         ordo_host::deploy::load_active(
             &registry,
-            // The shape gate dials its own connections.
-            Box::leak(Box::new(cfg(&pg.db))),
+            &gate,
             f.keys.clone(),
             ordo_conformance::fixture_space(),
         )
@@ -1458,7 +1459,7 @@ async fn a_host_boots_between_a_direct_rescale_and_its_activation() {
 
     pg.exec("UPDATE \"$places\" SET places = 3")
         .expect("amounts at places no version declares");
-    let why = boot().await.err().expect("refused").to_string();
+    let why = boot().await.expect_err("refused").to_string();
     assert!(why.contains("money(3)"), "{why}");
 }
 

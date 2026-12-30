@@ -840,31 +840,23 @@ pub fn places_drift(
     schema: &ordo_schema::Schema,
     held: &std::collections::BTreeMap<(String, String), u8>,
 ) -> Vec<Drift> {
-    let mut out = Vec::new();
-    for e in &schema.entities {
-        for f in e.declared() {
-            let Some((money, declared)) = ordo_schema::diff::declared_places(f) else {
-                continue;
-            };
-            let Some(&at) = held.get(&(e.name.clone(), f.name.clone())) else {
-                continue;
-            };
-            if at != declared {
-                let ty = if money { "money" } else { "decimal" };
-                out.push(Drift {
-                    table: e.name.clone(),
-                    column: Some(f.column()),
-                    object: None,
-                    detail: format!(
-                        "places: the artifact says {ty}({declared}), the stored amounts are \
-                         held at {ty}({at}) (`$places`); activate the version that declares \
-                         {ty}({at})"
-                    ),
-                });
+    ordo_exec::migrate::places_moved(schema, held)
+        .into_iter()
+        .map(|m| {
+            let ty = if m.money { "money" } else { "decimal" };
+            let (declared, at) = (m.declared, m.at);
+            Drift {
+                table: m.entity,
+                column: Some(m.column),
+                object: None,
+                detail: format!(
+                    "places: the artifact says {ty}({declared}), the stored amounts are \
+                     held at {ty}({at}) (`$places`); activate the version that declares \
+                     {ty}({at})"
+                ),
             }
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// `ordo dev` (`plan-dev-loop.md` D3), a single-program self-host: a

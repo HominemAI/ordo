@@ -1397,6 +1397,19 @@ impl Spaces {
         }
     }
 
+    /// **Whether `e` says the space's pin moved**, and the pin read again if
+    /// so ([`Spaces::reload_pin`]): the next [`Spaces::resolve`] is of the
+    /// version it names now. Every act that resolves a space and then reads
+    /// or writes it asks this of a failure, so none waits for the pin
+    /// stream.
+    pub async fn hears_pin_moved(&self, space: &str, e: Option<&ordo_exec::PoolError>) -> bool {
+        let moved = matches!(e, Some(ordo_exec::PoolError::PinMoved { .. }));
+        if moved {
+            self.reload_pin(space).await;
+        }
+        moved
+    }
+
     /// This space's write log, minted on first use.
     ///
     /// Public so that a caller holding the resolver can read the chain a

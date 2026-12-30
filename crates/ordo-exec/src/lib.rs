@@ -2080,29 +2080,89 @@ impl Executor {
     /// rows predate. One REPEATABLE READ, read-only transaction gives both
     /// statements one snapshot, and a read-only transaction at that level
     /// cannot fail to serialize.
+    ///
+    /// **The snapshot also says whether this version may read the rows.** A
+    /// step that converts amounts raises the pin fence in the conversion's
+    /// transaction. So a snapshot with the fence above this handle's epoch
+    /// may hold amounts at other places than this version declares, and one
+    /// that does is refused ([`PoolError::PinMoved`]) and never answered
+    /// 10^n off. A node a pin behind whose amounts did not move still
+    /// answers.
     async fn rows_at_position(&self, sql: &str) -> Result<(Vec<TextRow>, Option<u64>), ExecFail> {
+        match self.rows_in_snapshot(sql).await {
+            // A database made before the fence: made now, as a write does.
+            Err(ExecFail::Pool(e)) if e.is_missing_table() => {
+                self.pool
+                    .ensure_ddl(PIN_FENCE_DDL)
+                    .await
+                    .map_err(ExecFail::Pool)?;
+                self.rows_in_snapshot(sql).await
+            }
+            read => read,
+        }
+    }
+
+    async fn rows_in_snapshot(&self, sql: &str) -> Result<(Vec<TextRow>, Option<u64>), ExecFail> {
         let tx = self
             .pool
             .begin_for(OpClass::SnapshotRead)
             .await
             .map_err(ExecFail::Pool)?;
-        let rows = match tx.rows(sql).await {
-            Ok(rows) => rows,
+        match self.read_in(&tx, sql).await {
+            Ok(read) => {
+                tx.commit().await.map_err(ExecFail::Pool)?;
+                Ok(read)
+            }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(ExecFail::Pool(e));
+                Err(ExecFail::Pool(e))
             }
+        }
+    }
+
+    async fn read_in(
+        &self,
+        tx: &TxConn,
+        sql: &str,
+    ) -> Result<(Vec<TextRow>, Option<u64>), PoolError> {
+        let rows = tx.rows(sql).await?;
+        let fence = match self.pool.charged_space() {
+            Some(space) => format!(
+                "(SELECT \"epoch\" FROM \"$pin_fence\" WHERE \"space\" = {})",
+                sql_lit(space)
+            ),
+            None => "NULL".into(),
         };
-        let position = tx
+        let head = tx
             .rows(&format!(
-                "SELECT COALESCE(max(\"idx\") + 1, 0) FROM \"$commandlog\" WHERE \"space\" = {}",
+                "SELECT COALESCE(max(\"idx\") + 1, 0), {fence} FROM \"$commandlog\" \
+                 WHERE \"space\" = {}",
                 sql_lit(&self.space.0)
             ))
-            .await
-            .ok()
-            .and_then(|r| r.first().and_then(|row| row.first().cloned().flatten()))
-            .and_then(|s| s.parse().ok());
-        tx.commit().await.map_err(ExecFail::Pool)?;
+            .await;
+        let cell =
+            |r: &[TextRow], i: usize| r.first().and_then(|row| row.get(i).cloned().flatten());
+        let head = match head {
+            Ok(head) => head,
+            // With no fence to read, the position alone could not be read.
+            Err(_) if self.pool.charged_space().is_none() => return Ok((rows, None)),
+            Err(e) => return Err(e),
+        };
+        let position = cell(&head, 0).and_then(|s| s.parse().ok());
+        let fence: Option<i64> = cell(&head, 1).and_then(|s| s.parse().ok());
+        if let (Some(space), Some(fence)) = (self.pool.charged_space(), fence) {
+            let held = self.pool.pin_epoch();
+            if held < Some(fence)
+                && !migrate::places_moved(&self.schema, &migrate::held_places_at(tx).await?)
+                    .is_empty()
+            {
+                return Err(PoolError::PinMoved {
+                    space: space.to_string(),
+                    held,
+                    fence,
+                });
+            }
+        }
         Ok((rows, position))
     }
 }

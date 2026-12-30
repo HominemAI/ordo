@@ -64,6 +64,21 @@ pub enum Forward {
 
 /// A backfill's progress, in words, from a step's reports.
 pub(crate) fn progress_line(reports: &[Value]) -> String {
+    progress_with(reports, "")
+}
+
+/// [`progress_line`] of a path that stopped at a backfill's budget: a path
+/// that converted values first says where it left the tenant.
+fn progress_of(done: &crate::evolve::Replayed) -> String {
+    let reports = done
+        .steps
+        .last()
+        .map(|(_, r)| r.backfills())
+        .unwrap_or_default();
+    progress_with(reports, &done.note)
+}
+
+fn progress_with(reports: &[Value], note: &str) -> String {
     let parts: Vec<String> = reports
         .iter()
         .map(|r| {
@@ -77,14 +92,17 @@ pub(crate) fn progress_line(reports: &[Value]) -> String {
             )
         })
         .collect();
+    let done = if parts.is_empty() {
+        "started".to_string()
+    } else {
+        parts.join(", ")
+    };
+    if !note.is_empty() {
+        return format!("backfilling ({done}); the next turn resumes from the cursor. {note}");
+    }
     format!(
-        "backfilling ({}); it serves its version, every write keeps both shapes, and the next \
-         turn resumes from the cursor",
-        if parts.is_empty() {
-            "started".to_string()
-        } else {
-            parts.join(", ")
-        }
+        "backfilling ({done}); it serves its version, every write keeps both shapes, and the \
+         next turn resumes from the cursor"
     )
 }
 
@@ -250,6 +268,10 @@ pub async fn forward_tenant(
         }
     };
     if from == to {
+        if crate::evolve::finish_started(cx.control, &target, tenant, to, actor).await? {
+            gate(cx.control, &target, tenant, &from, to).await?;
+            return Ok(Forward::Ready);
+        }
         return Ok(Forward::NoPath);
     }
     let steps = match crate::evolve::path(cx.control, &from, to).await {
@@ -272,12 +294,7 @@ pub async fn forward_tenant(
             ))
             .await?;
             if done.backfilling() {
-                let reports = done
-                    .steps
-                    .last()
-                    .map(|(_, r)| r.backfills().to_vec())
-                    .unwrap_or_default();
-                return Ok(Forward::Backfilling(progress_line(&reports)));
+                return Ok(Forward::Backfilling(progress_of(&done)));
             }
             gate(cx.control, &target, tenant, &done.from, to).await?;
             Ok(Forward::Ready)
@@ -293,8 +310,54 @@ pub async fn forward_tenant(
 ///
 /// A path that stops after such a step leaves each tenant on the version
 /// its database is at, which reads and writes the converted values
-/// ([`stopped`]).
+/// ([`stopped`]). So does a path that starts past it: a process that went
+/// away in between left the tenant there, and this run opens it.
 pub(crate) async fn walk(
+    control: &Pool,
+    target: &Pool,
+    label: &str,
+    tenants: &[String],
+    to: &str,
+    actor: &str,
+    ctx: &StepContext,
+) -> Result<crate::evolve::Replayed, EvolveRefusal> {
+    let done = Box::pin(fenced_replay(
+        control, target, label, tenants, to, actor, ctx,
+    ))
+    .await;
+    if done.as_ref().is_ok_and(|d| !d.backfilling()) {
+        return done;
+    }
+    // The path's own refusal is the one to answer: a fault while the
+    // tenants are read is added to it, never in its place.
+    let now = stopped(control, target, tenants, to, actor)
+        .await
+        .unwrap_or_else(|e| {
+            format!(
+                "Whether its tenants are open could not be read ({e}). Run {} again",
+                tenants
+                    .iter()
+                    .map(|t| replay_command(t, to))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+    if now.is_empty() {
+        return done;
+    }
+    match done {
+        Ok(d) => Ok(crate::evolve::Replayed { note: now, ..d }),
+        Err(cause) => Err(EvolveRefusal::Stopped {
+            cause: Box::new(cause),
+            now,
+        }),
+    }
+}
+
+/// The replay of [`walk`], with the fences its path raises. A path that
+/// raises one is refused before anything is converted when a tenant could
+/// not be pinned to `to` after it: it would stay closed.
+async fn fenced_replay(
     control: &Pool,
     target: &Pool,
     label: &str,
@@ -311,55 +374,83 @@ pub(crate) async fn walk(
     {
         let steps = crate::evolve::path(control, &from, to).await?;
         let fences = pin_fences(control, &steps, tenants, &from, to).await?;
+        if !fences.is_empty() {
+            Versions::on(control).takes_pins(to).await?;
+        }
         fence_with(&mut ctx, fences);
     }
-    let done = Box::pin(crate::evolve::replay_with(
-        control, target, label, to, actor, &ctx,
-    ))
-    .await;
-    if done.as_ref().is_ok_and(|d| !d.backfilling()) {
-        return done;
-    }
-    let now = stopped(control, target, &ctx.all_fences(), to, actor).await?;
-    done.map_err(|cause| {
-        if now.is_empty() {
-            return cause;
-        }
-        EvolveRefusal::Stopped {
-            cause: Box::new(cause),
-            now,
-        }
-    })
+    crate::evolve::replay_with(control, target, label, to, actor, &ctx).await
 }
 
-/// Where a path that stopped leaves the tenants of `fences`, in words:
-/// nothing for one whose values are not converted. A tenant whose database
-/// is at another version than its pin is pinned there, so it is served what
+/// The command that replays `tenant` to `to`.
+pub(crate) fn replay_command(tenant: &str, to: &str) -> String {
+    format!("`ordo evolve --tenant {tenant} --to {to}`")
+}
+
+/// What a tenant whose stored values moved past its pin may do.
+pub(crate) fn closed(tenant: &str) -> String {
+    format!(
+        "Its stored values are converted, so until it is pinned to a version that reads them, \
+         every read and write of `{tenant}` is refused."
+    )
+}
+
+/// `tenant`'s pin, when a step on `target` has converted its values past
+/// it: the fence there is above the pin's epoch.
+pub(crate) async fn left_behind(
+    v: &Versions<'_>,
+    target: &Pool,
+    tenant: &str,
+) -> Result<Option<crate::versions::Pin>, EvolveRefusal> {
+    let Some(pin) = v.pin_of(tenant).await? else {
+        return Ok(None);
+    };
+    let fence = target.pin_fence(tenant).await?;
+    Ok(fence.is_some_and(|f| f > pin.epoch).then_some(pin))
+}
+
+/// Whether a tenant may be served `at` on `target`: it holds all of it, or
+/// lacks only an index, which makes a read slow and none wrong. The next
+/// run builds it ([`crate::evolve::finish_started`]).
+async fn serves(target: &Pool, control: &Pool, at: &str) -> bool {
+    match sa::holds(target, control, at).await {
+        Ok(()) => true,
+        Err(sa::NotHeld::Behind(missing)) => missing
+            .iter()
+            .all(|c| matches!(c, ordo_schema::Change::AddIndex { .. })),
+        Err(_) => false,
+    }
+}
+
+/// Where a path that stopped leaves its tenants, in words: nothing for one
+/// whose values are not converted past its pin. A tenant whose database is
+/// at another version than its pin is pinned there, so it is served what
 /// its stored values are. One whose converting step itself did not end
 /// waits for it.
 async fn stopped(
     control: &Pool,
     target: &Pool,
-    fences: &[(String, i64)],
+    tenants: &[String],
     to: &str,
     actor: &str,
 ) -> Result<String, EvolveRefusal> {
     let v = Versions::on(control);
     let mut said = Vec::new();
-    for (tenant, epoch) in fences {
-        let Some(pin) = v.pin_of(tenant).await? else {
+    for tenant in tenants {
+        let Some(pin) = left_behind(&v, target, tenant).await? else {
             continue;
         };
-        if pin.epoch >= *epoch || !crate::evolve::fence_raised(target, tenant, *epoch).await? {
-            continue;
-        }
-        let again = format!("`ordo evolve --tenant {tenant} --to {to}`");
+        let again = replay_command(tenant, to);
         let at = match ordo_exec::spacedb::recorded_version(target).await? {
-            ordo_exec::spacedb::TargetVersion::At(at) if pin.version.as_ref() != Some(&at) => at,
+            ordo_exec::spacedb::TargetVersion::At(at)
+                if pin.version.as_ref() != Some(&at) && serves(target, control, &at).await =>
+            {
+                at
+            }
             _ => {
                 said.push(format!(
-                    "Its stored values are converted, so every write to `{tenant}` is refused \
-                     until the step ends. Fix the cause, then run {again}"
+                    "{} The step has not ended. Fix the cause, then run {again}",
+                    closed(tenant)
                 ));
                 continue;
             }
@@ -372,9 +463,11 @@ async fn stopped(
                      then run {again}"
                 ),
                 Err(e) => format!(
-                    "The steps before it ran, and `{tenant}` could not be moved to `{at}`, the \
-                     version its database is at, so every write to it is refused: {e}. Fix \
-                     that or the cause, then run {again}"
+                    "The steps before it ran and left the database of `{tenant}` at `{at}`. {} \
+                     It was not pinned to `{at}`: {e}. Once that is allowed, {} opens it on \
+                     `{at}`. Once the cause is fixed, {again} opens it on `{to}`",
+                    closed(tenant),
+                    replay_command(tenant, &at),
                 ),
             },
         );
@@ -531,14 +624,9 @@ pub async fn forward_database(
         Err(e) => return Some(Err(refused(e))),
     };
     if done.backfilling() {
-        let reports = done
-            .steps
-            .last()
-            .map(|(_, r)| r.backfills().to_vec())
-            .unwrap_or_default();
         return Some(Err(sa::ForwardRefused {
             class: "backfilling",
-            why: progress_line(&reports),
+            why: progress_of(&done),
             transient: true,
         }));
     }

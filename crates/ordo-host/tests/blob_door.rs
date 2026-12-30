@@ -52,6 +52,8 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+mod pin_support;
+
 use ordo_exec::CommandLogTx;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -3655,4 +3657,20 @@ async fn a_function_reads_a_file_as_its_caller_and_the_row_guard_holds() {
     assert!(runs[1]
         .principal
         .ends_with(&format!("on behalf of {MANAGER}")));
+}
+
+/// **The tenant's pin moved while an upload was on its way**: nothing is
+/// attached, the pin is read again, and the same upload lands when it is
+/// sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_reads_a_moved_pin_again() {
+    let h = harness("ordo_blobdoor_pin").await;
+    insert_doc(&h.pool, "doc_1", OWNER, "quarterly report").await;
+    pin_support::moved_by_another_node(&h.pool, &h.spaces, ordo_host::DEFAULT_SPACE, 2).await;
+    let send = || put_blob(&h.app, "docs", "scan", "doc_1", OWNER, vec![7u8; 64]);
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(scan_column(&h.pool, "doc_1").await, None);
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }

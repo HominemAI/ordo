@@ -340,6 +340,29 @@ pub fn classify(e: String) -> ExecError {
     }
 }
 
+impl FixtureExecutor {
+    /// The space again, once its pin was read again.
+    ///
+    /// The door looked the op up, bound its params and checked access
+    /// against `first`. Answered only when the version now named declares
+    /// the op the same way; otherwise the caller's retry passes the door
+    /// again under the new pin.
+    async fn resolve_again(
+        &self,
+        space: &str,
+        first: &spaces::Bound,
+        op: &OpSpec,
+    ) -> Result<spaces::Bound, ExecError> {
+        let again = self.spaces.resolve(space).await.map_err(space_refusal)?;
+        if again.live.version != first.live.version
+            && !declares_alike(again.live.specs.get(&op.name).as_ref(), op)
+        {
+            return Err(ExecError::server_busy());
+        }
+        Ok(again)
+    }
+}
+
 /// Does another version declare this op as the door checked it? The plan
 /// may differ (`version_hash`); the name, kind, params, gates and costs the
 /// door read may not.
@@ -513,45 +536,61 @@ impl OpExecutor for FixtureExecutor {
                     // 2026-10-05, `refinement-default` ask 1). It used to
                     // take `_refine` and drop it, which served the op's
                     // unfiltered rows to a caller who had asked for fewer.
-                    let count_of = refine
-                        .as_ref()
-                        .filter(|r| !r.where_.is_empty())
-                        .and_then(|_| count_pair(&view.fixture, &op.name));
-                    let built =
-                        refine_call::build(op, &bound, refine.as_ref(), count_of.as_deref())?;
+                    //
                     // One correlation for this request. A page that returns
                     // sealed values takes one read release under it, and the
                     // metered provider records that release with it.
                     let correlation = ordo_secevent::correlation::mint();
-                    let mut page = view
-                        .exec
-                        .read_page_served(
-                            &built.pipeline,
-                            &built.row_key,
-                            &call,
-                            Some(&caller),
-                            page_rows.map_or(self.page_size, |n| n as i64),
-                            after.as_deref(),
-                            &correlation.0,
-                            self.spaces.deployment().peer_reads().map(|f| {
-                                ordo_exec::peer_reads::Peers {
-                                    fetch: &**f,
-                                    chain: &chain,
-                                    spaces: &peer_spaces,
-                                    routine: false,
-                                    at: &[],
-                                }
-                            }),
-                        )
-                        .await
-                        .map_err(|e| {
-                            if let Some(p) = e.pool_error() {
-                                return ordo_exec::pool_refusal(p);
-                            }
-                            let text = e.to_string();
-                            refine_bind_refusal(&text, refine.as_ref())
-                                .unwrap_or_else(|| classify(text))
-                        })?;
+                    // **The pin moved under this node** and the stored values
+                    // with it: nothing was answered. Read once more under
+                    // the version the pin names now, as a write is made.
+                    let mut again: Option<spaces::Bound> = None;
+                    let (built, mut page) = loop {
+                        let view = &again.as_ref().unwrap_or(&bound_space).view;
+                        let count_of = refine
+                            .as_ref()
+                            .filter(|r| !r.where_.is_empty())
+                            .and_then(|_| count_pair(&view.fixture, &op.name));
+                        let built =
+                            refine_call::build(op, &bound, refine.as_ref(), count_of.as_deref())?;
+                        let read = view
+                            .exec
+                            .read_page_served(
+                                &built.pipeline,
+                                &built.row_key,
+                                &call,
+                                Some(&caller),
+                                page_rows.map_or(self.page_size, |n| n as i64),
+                                after.as_deref(),
+                                &correlation.0,
+                                self.spaces.deployment().peer_reads().map(|f| {
+                                    ordo_exec::peer_reads::Peers {
+                                        fetch: &**f,
+                                        chain: &chain,
+                                        spaces: &peer_spaces,
+                                        routine: false,
+                                        at: &[],
+                                    }
+                                }),
+                            )
+                            .await;
+                        let e = match read {
+                            Ok(page) => break (built, page),
+                            Err(e) => e,
+                        };
+                        if again.is_none()
+                            && self.spaces.hears_pin_moved(space, e.pool_error()).await
+                        {
+                            again = Some(self.resolve_again(space, &bound_space, op).await?);
+                            continue;
+                        }
+                        if let Some(p) = e.pool_error() {
+                            return Err(ordo_exec::pool_refusal(p));
+                        }
+                        let text = e.to_string();
+                        return Err(refine_bind_refusal(&text, refine.as_ref())
+                            .unwrap_or_else(|| classify(text)));
+                    };
                     if let Some(keep) = &built.keep_only {
                         for row in &mut page.rows {
                             if let serde_json::Value::Object(obj) = row {
@@ -611,26 +650,8 @@ impl OpExecutor for FixtureExecutor {
                     // write made once more, under the version it names, so
                     // the caller sees nothing of it.
                     let summary = match first {
-                        Err(e)
-                            if matches!(
-                                e.pool_error(),
-                                Some(ordo_exec::PoolError::PinMoved { .. })
-                            ) =>
-                        {
-                            self.spaces.reload_pin(space).await;
-                            let again = self.spaces.resolve(space).await.map_err(space_refusal)?;
-                            // The door looked the op up, bound its params
-                            // and checked access against the version first
-                            // resolved. Retried here only when the version
-                            // now named declares the op the same way;
-                            // otherwise nothing was written, and the
-                            // caller's retry passes the door again under
-                            // the new pin.
-                            if again.live.version != bound_space.live.version
-                                && !declares_alike(again.live.specs.get(&op.name).as_ref(), op)
-                            {
-                                return Err(ExecError::server_busy());
-                            }
+                        Err(e) if self.spaces.hears_pin_moved(space, e.pool_error()).await => {
+                            let again = self.resolve_again(space, &bound_space, op).await?;
                             let view = &again.view;
                             view.exec
                                 .write_chained_served(

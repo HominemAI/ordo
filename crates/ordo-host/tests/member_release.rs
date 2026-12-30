@@ -17,6 +17,8 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+mod pin_support;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -1555,4 +1557,24 @@ async fn names_person(h: &Harness) -> (usize, usize) {
     )
     .await;
     (d.len(), a.len())
+}
+
+/// **The tenant's pin moved under this node**: a leave, and the mark an
+/// account's deletion puts on the left seat, each read it again and land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_and_a_seats_mark_read_a_moved_pin_again() {
+    let h = harness("ordo_release_pin", "release member open").await;
+    an_identity(&h, VIEWER).await;
+    pin_support::moved_by_another_node(&h.pool, &h.spaces, &h.space, 2).await;
+    let (status, body) = leave(&h, VIEWER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    pin_support::moved_by_another_node(&h.pool, &h.spaces, &h.space, 4).await;
+    let marked = ordo_host::account_removal::mark_seats(&h.release, VIEWER).await;
+    assert_eq!(
+        (marked.marked, marked.unreached.len()),
+        (1, 0),
+        "{:?}",
+        marked.unreached
+    );
 }

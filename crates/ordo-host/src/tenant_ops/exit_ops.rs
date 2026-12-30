@@ -733,6 +733,17 @@ impl ExitOps {
         let sid = SpaceId(space.to_string());
         let pool = self.space_pool(&sid).await?;
         let (artifact, pinned) = self.import_version(space, &dir, &pool, caller).await?;
+        // The rows go in under the pin the version was read from. A move
+        // that converts the space's amounts meanwhile fences this handle.
+        let pool = Versions::on(&self.pool)
+            .handle_of(&pool, &sid, &artifact.version)
+            .await
+            .map_err(|e| match &e {
+                registry::VersionRefusal::Store(p) if pin_moved(p) => {
+                    space_moving(space, &artifact.version)
+                }
+                _ => store_fault("the tenant's pin", e.class(), &e),
+            })?;
         let fixture = self.fixture_of(&artifact, space)?;
         let exec = ordo_exec::Executor {
             pool,
@@ -762,7 +773,12 @@ impl ExitOps {
             &source,
         )
         .await
-        .map_err(import_refusal)?;
+        .map_err(|e| match &e {
+            ordo_exec::import::ImportError::Store(p) if pin_moved(p) => {
+                space_moving(space, &artifact.version)
+            }
+            _ => import_refusal(e),
+        })?;
 
         // Recorded on success only, on `export`'s reasoning read the other
         // way round. An export that refused disclosed nothing; an import
@@ -1073,6 +1089,25 @@ fn store_fault(
     )
 }
 
+fn pin_moved(e: &ordo_exec::PoolError) -> bool {
+    matches!(e, ordo_exec::PoolError::PinMoved { .. })
+}
+
+/// The space is moving off `version`, which reads and writes its rows no
+/// more: an import stops, with what lets it go on.
+fn space_moving(space: &str, version: &str) -> ExecError {
+    ExecError::new(
+        ErrorCode::SpaceUnavailable,
+        format!(
+            "pin_moved: space `{space}` is moving from version `{version}` to another one, so \
+             nothing more was imported. Send the request again when the move has ended. For an \
+             import of a bundle from `{version}`, the deployment owner first moves the space \
+             back (`ordo evolve --tenant {space} --to {version}`); the same bundle under the \
+             same name then goes on where it stopped"
+        ),
+    )
+}
+
 /// The bundle directory could not be made or read: the caller is not told
 /// the server's paths.
 fn bundle_dir_fault(path: &std::path::Path, e: std::io::Error) -> ExecError {
@@ -1090,6 +1125,7 @@ fn export_refusal(e: ExportError) -> ExecError {
         // The class `LoadRefusal::SchemaDrift` never had. Same fact, first
         // producer that meets a caller.
         ExportError::Drift { .. } => ExecError::new(ErrorCode::SchemaDrift, message),
+        ExportError::PlacesMoved { .. } => ExecError::new(ErrorCode::SpaceUnavailable, message),
         // Custody could not open what the platform holds. The same fact
         // `sealed_open_failed` already names, reached from the other side.
         ExportError::SealedUnopened { .. } | ExportError::KeyRelease(_) => {

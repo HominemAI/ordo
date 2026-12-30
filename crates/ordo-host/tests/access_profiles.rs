@@ -18,6 +18,8 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+mod pin_support;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -1251,4 +1253,22 @@ fn the_app_developer_closes_the_session_setter_and_keeps_the_read() {
     let err =
         AccessTemplate::parse("std.space.setShareLinkLifetime=viewer", &platform).unwrap_err();
     assert!(err.contains("platform op"), "{err}");
+}
+
+/// **The tenant's pin moved under this node**: a change to a profile reads
+/// it again and lands, with no wait for the pin stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_change_reads_a_moved_pin_again() {
+    let h = harness("ordo_profiles_pin").await;
+    pin_support::moved_by_another_node(&h.pool, &h.spaces, &home(), 2).await;
+    let (status, body) = command(
+        &h,
+        &home(),
+        profile_ops::SET_OP_ACCESS,
+        OWNER,
+        json!({ "op": REPORT, "roles": "owner,manager,editor,viewer" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(opens(&h, &home(), REPORT, VIEWER).await);
 }

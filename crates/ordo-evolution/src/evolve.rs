@@ -2576,11 +2576,78 @@ async fn way_round(
 
 /// The command that runs a stored step on the deployment's own database.
 fn run_command(p: &StoredPlan) -> String {
-    let places = match p.options.lines().next().map(str::trim) {
-        None | Some("") => String::new(),
-        Some(places) => format!(" --places {places}"),
+    let flags = match parse_options(&p.options) {
+        Ok(c) => typed_flags(&c),
+        // Every stored plan's options were read back when it was stored.
+        Err(_) => String::new(),
     };
-    format!("ordo evolve --from {} --to {}{places} --run", p.from, p.to)
+    format!("ordo evolve --from {} --to {}{flags} --run", p.from, p.to)
+}
+
+/// The options of a step as `ordo evolve` takes them: every flag that was
+/// typed when the step was stored, each value quoted for a shell.
+fn typed_flags(c: &Choices) -> String {
+    let field = |(e, f): &(String, String)| format!("{e}.{f}");
+    let places: Vec<String> = c
+        .places
+        .iter()
+        .map(|(k, ch)| format!("{}={}", field(k), ch.as_str()))
+        .collect();
+    let fills: Vec<String> = c
+        .fills
+        .iter()
+        .map(|(k, fill)| format!("{}={}", field(k), fill.mapping.text()))
+        .collect();
+    let images: Vec<String> = c
+        .fills
+        .iter()
+        .filter(|(_, fill)| fill.audit == ordo_commandlog::BackfillAudit::Images)
+        .map(|(k, _)| field(k))
+        .collect();
+    let plaintext: Vec<String> = c.keep_plaintext.iter().map(field).collect();
+    let reverses: Vec<String> = c
+        .reverses
+        .iter()
+        .map(|(k, mapping)| format!("{}={mapping}", field(k)))
+        .collect();
+    let rules: Vec<String> = c
+        .correspond
+        .iter()
+        .flat_map(|(part, link)| {
+            let named = c.rules_for(part);
+            if named.is_empty() {
+                return vec![format!("{part}.{link}")];
+            }
+            named.iter().map(|r| r.text()).collect()
+        })
+        .collect();
+    let mut out = String::new();
+    for (flag, value) in [
+        ("--places", places.join(",")),
+        ("--fill", fills.join("; ")),
+        ("--audit-images", images.join(",")),
+        ("--keep-plaintext", plaintext.join(",")),
+        ("--reverse", reverses.join("; ")),
+        ("--correspond", rules.join("; ")),
+    ] {
+        if !value.is_empty() {
+            out.push_str(&format!(" {flag} {}", shell_word(&value)));
+        }
+    }
+    if c.one_way {
+        out.push_str(" --one-way");
+    }
+    out
+}
+
+/// `value` as one word of a POSIX shell: as it is when nothing in it is
+/// special there, in single quotes otherwise.
+fn shell_word(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-=,/:@%+".contains(c);
+    if !value.is_empty() && value.chars().all(plain) {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Whether `space`'s pin fence on `target` is at `epoch` or past it: a step
@@ -2590,17 +2657,57 @@ pub(crate) async fn fence_raised(
     space: &str,
     epoch: i64,
 ) -> Result<bool, PoolError> {
-    let rows = target
-        .rows(&format!(
-            "SELECT 1 FROM \"$pin_fence\" WHERE \"space\" = {} AND \"epoch\" >= {epoch}",
-            sql_lit(space)
-        ))
-        .await;
-    match rows {
-        Ok(r) => Ok(!r.is_empty()),
-        Err(e) if e.is_missing_table() => Ok(false),
-        Err(e) => Err(e),
+    Ok(target.pin_fence(space).await?.is_some_and(|f| f >= epoch))
+}
+
+/// **Finish the step that brought `target` to `at`**, when it stopped after
+/// its own transaction. That transaction records the version, and the
+/// indexes are built after it, one by one. So a database may record `at`
+/// and lack only indexes: they are built here, or the refusal says why not.
+/// Whether any was. A database that lacks anything else drifted, which is
+/// the drift check's to refuse.
+pub(crate) async fn finish_started(
+    registry: &Pool,
+    target: &Pool,
+    label: &str,
+    at: &str,
+    actor: &str,
+) -> Result<bool, EvolveRefusal> {
+    match sa::holds(target, registry, at).await {
+        Err(sa::NotHeld::Behind(missing)) if missing.iter().all(built_after) => {}
+        _ => return Ok(false),
     }
+    let Some(stored) = Versions::on(registry).get(at).await? else {
+        return Ok(false);
+    };
+    let program = compiled(&stored)?;
+    let run_err = |class: &'static str, why: String, transient: bool| EvolveRefusal::Run {
+        database: label.to_string(),
+        from: at.to_string(),
+        to: at.to_string(),
+        class,
+        why,
+        transient,
+    };
+    let mut plan = sa::plan_with(target, &program, &Choices::default(), None)
+        .await
+        .map_err(|e| run_err("internal", e.to_string(), true))?;
+    plan.assessed.retain(|a| built_after(&a.change));
+    match Box::pin(sa::apply_planned(target, &plan, actor, OP)).await {
+        Ok(_) => Ok(true),
+        Err(sa::ApplyRefusal::ExecFailed(f)) => {
+            Err(run_err("execute_failed", f.failure.to_string(), false))
+        }
+        Err(e) => Err(run_err(e.class(), format!("{e:?}"), false)),
+    }
+}
+
+/// An index, which a step builds outside its transaction.
+fn built_after(c: &Change) -> bool {
+    matches!(
+        c,
+        Change::AddIndex { .. } | Change::AddUnique { .. } | Change::AddCompositeUnique { .. }
+    )
 }
 
 /// **The first part of a stored step** on one database: the stale check,
@@ -2628,6 +2735,7 @@ pub(crate) async fn expand_step(
     };
     let now = recorded(target).await.map_err(with_label)?;
     if now.as_deref() == Some(plan.to.as_str()) {
+        finish_started(registry, target, label, &plan.to, actor).await?;
         return Ok(None);
     }
     if now.as_deref() != Some(plan.from.as_str()) {
@@ -3413,6 +3521,10 @@ pub struct Replayed {
     pub to: String,
     /// Each step run, in order, with what it did.
     pub steps: Vec<(StoredPlan, StepRun)>,
+    /// Where the path left its tenants when it stopped after values were
+    /// converted, and what to run ([`crate::every_tenant::walk`]). Empty
+    /// otherwise.
+    pub note: String,
 }
 
 impl Replayed {
@@ -3427,6 +3539,7 @@ impl Replayed {
                 "backfilling": matches!(r, StepRun::Backfilling { .. }),
                 "backfills": r.backfills(),
             })).collect::<Vec<_>>(),
+            "note": self.note,
         })
     }
 
@@ -3470,6 +3583,7 @@ pub async fn replay_with(
             expected: "a stored version".into(),
         });
     };
+    finish_started(registry, target, label, &from, actor).await?;
     let steps = path(registry, &from, &to).await?;
     let mut out = Vec::with_capacity(steps.len());
     for p in steps {
@@ -3484,6 +3598,7 @@ pub async fn replay_with(
         from,
         to,
         steps: out,
+        note: String::new(),
     })
 }
 
@@ -4618,14 +4733,31 @@ async fn replay_pinned(
         };
         return Ok(row);
     }
-    holds_version(pool, &target, tenant, &done, &to).await?;
-    let moved = v
-        .reaching(ops.pools.as_ref())
-        .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
-        .await
-        .map_err(|e| {
-            e.to_exec_error("the tenant's database was replayed and the tenant was not pinned")
-        })?;
+    let pinned = async {
+        holds_version(pool, &target, tenant, &done, &to).await?;
+        v.reaching(ops.pools.as_ref())
+            .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
+            .await
+            .map_err(|e| {
+                e.to_exec_error("the tenant's database was replayed and the tenant was not pinned")
+            })
+    };
+    let moved = match pinned.await {
+        Ok(moved) => moved,
+        Err(mut e) => {
+            if crate::every_tenant::left_behind(&v, &target, tenant)
+                .await
+                .is_ok_and(|p| p.is_some())
+            {
+                e.message.push_str(&format!(
+                    ". {} Fix that, then run {}, which opens it",
+                    crate::every_tenant::closed(tenant),
+                    crate::every_tenant::replay_command(tenant, &to),
+                ));
+            }
+            return Err(e);
+        }
+    };
     drop(lock);
     // This node takes the new pin now and serves the tenant on it
     // before answering, as a move's switch does: the pin stream
@@ -4718,5 +4850,79 @@ async fn take_own(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !s.serves(&ops.home) && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The words a POSIX shell makes of `line`, for what [`shell_word`]
+    /// writes: bare words, single quotes and `\\'`.
+    fn words(line: &str) -> Vec<String> {
+        let (mut out, mut word, mut quoted) = (Vec::new(), String::new(), false);
+        let mut it = line.chars();
+        while let Some(c) = it.next() {
+            match c {
+                '\'' => quoted = !quoted,
+                '\\' if !quoted => word.extend(it.next()),
+                ' ' if !quoted => out.push(std::mem::take(&mut word)),
+                c => word.push(c),
+            }
+        }
+        out.push(word);
+        out
+    }
+
+    /// **A stored step's command types every option it was stored with**: a
+    /// step run without its `--fill` is another step, or is refused.
+    #[test]
+    fn a_steps_command_carries_every_option() {
+        let mut typed = typed_options_with(
+            "invoice.total=rescale,fee.rate=keep",
+            "invoice.code=label + \" it's\"; note.body=fn tidy",
+            "invoice.code",
+            "note.secret",
+            "person.name=first + \" \" + last",
+            true,
+        )
+        .expect("typed");
+        typed
+            .parse_correspond("address.person latest by at where kind == \"home\"")
+            .expect("a rule");
+        let plan = StoredPlan {
+            options: options_text(&typed),
+            seq: 1,
+            from: "1".into(),
+            to: "2".into(),
+            digest: String::new(),
+            receipt: String::new(),
+            actor: String::new(),
+            at: 0,
+        };
+        let line = run_command(&plan);
+        let words = words(&line);
+        assert_eq!(words[..6], ["ordo", "evolve", "--from", "1", "--to", "2"]);
+        assert_eq!(words.last().map(String::as_str), Some("--run"));
+        let flag = |f: &str| {
+            words
+                .iter()
+                .position(|w| w == f)
+                .map(|i| words[i + 1].as_str())
+                .unwrap_or_else(|| panic!("{f} is missing: {line}"))
+        };
+        let mut again = typed_options_with(
+            flag("--places"),
+            flag("--fill"),
+            flag("--audit-images"),
+            flag("--keep-plaintext"),
+            flag("--reverse"),
+            words.iter().any(|w| w == "--one-way"),
+        )
+        .expect("the command types");
+        again
+            .parse_correspond(flag("--correspond"))
+            .expect("the rule types");
+        assert_eq!(options_text(&again), plan.options, "{line}");
     }
 }

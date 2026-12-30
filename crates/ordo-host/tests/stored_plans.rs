@@ -963,6 +963,23 @@ impl Writer {
             .map_err(|e| e.to_string())
     }
 
+    /// Every amount, as a request reads them.
+    async fn read(&self) -> Result<Vec<String>, String> {
+        let page = self
+            .exec
+            .read_page_as("all", Some("p_ada"), 50, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(page
+            .rows
+            .iter()
+            .map(|r| match &r["total"] {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect())
+    }
+
     /// Add 29.99 again and again until a write is refused. Answers how
     /// many landed, and the refusal.
     async fn until_refused(self) -> (usize, String) {
@@ -1212,6 +1229,7 @@ async fn a_path(stem: &str, last: &str) -> Path {
         serde_json::json!({ "from": "1.0.0", "to": "1.1.0", "places": "invoice.total=rescale" }),
         serde_json::json!({
             "from": "1.1.0", "to": to,
+            "places": if last.contains("money(6)") { "invoice.total=rescale" } else { "" },
             "fill": if last.contains("code: text") { "invoice.code=label" } else { "" },
         }),
     ] {
@@ -1225,7 +1243,79 @@ async fn a_path(stem: &str, last: &str) -> Path {
     }
 }
 
+/// `label` made unique by the step to 1.2.0, which 2 rows with one label
+/// refuse ([`Path::two_the_same`]).
+fn with_unique() -> String {
+    invoice_with("1.2.0", "money(4)", "text unique", "")
+}
+
 impl Path {
+    /// 2 rows with one label, as 1.0.0 writes them.
+    async fn two_the_same(&self) {
+        let (_, epoch) = self.pin().await;
+        let old = writer(&self.tpg.db, &invoices("1.0.0", "money(2)"), "acme", epoch).await;
+        for _ in 0..2 {
+            old.write(r#"add($label: "same", $total: 29.99)"#)
+                .await
+                .expect("1.0.0 writes");
+        }
+    }
+
+    /// The first step ran, and the process went away before it did anything
+    /// more: the amounts are converted and `acme` is still pinned to 1.0.0.
+    async fn crash_after_the_first_step(&self) {
+        let (_, epoch) = self.pin().await;
+        let steps = evolve::path(&self.registry, "1.0.0", "1.1.0")
+            .await
+            .expect("a stored step");
+        let ctx = evolve::StepContext {
+            fence: Some(("acme".into(), epoch + 1)),
+            ..Default::default()
+        };
+        evolve::run_step_with(&self.registry, &self.tenant, "acme", &steps[0], OWNER, &ctx)
+            .await
+            .expect("the step runs");
+    }
+
+    async fn replay(&self, to: &str) -> Result<serde_json::Value, String> {
+        self.replay_with(serde_json::json!({ "tenant": "acme", "to": to }))
+            .await
+    }
+
+    async fn replay_with(&self, body: serde_json::Value) -> Result<serde_json::Value, String> {
+        run(&self.ops, deploy_ops::REPLAY, body)
+            .await
+            .map(|r| row(&r))
+            .map_err(|e| e.message)
+    }
+
+    /// `versions.served`, or none: a version it leaves out takes no pin.
+    async fn served(&self, list: Option<&str>) {
+        Versions::on(&self.registry)
+            .set_setting(
+                ordo_host::versions::VersionSetting::Served,
+                list,
+                OWNER,
+                "the test's",
+                20,
+            )
+            .await
+            .expect("set");
+    }
+
+    /// `acme` is pinned to `source`'s version, writes there, and every
+    /// amount is 29.99 at 4 places.
+    async fn serves(&self, source: &str) {
+        let (version, epoch) = self.pin().await;
+        assert_eq!(version, Program::compile(source).expect("compiles").version);
+        writer(&self.tpg.db, source, "acme", epoch)
+            .await
+            .write(r#"add($label: "after", $total: 29.99)"#)
+            .await
+            .expect("the version it is pinned to writes");
+        assert_eq!(amounts(&self.tpg), "299900");
+    }
+
     async fn pin(&self) -> (String, i64) {
         let p = Versions::on(&self.registry)
             .pin_of("acme")
@@ -1556,4 +1646,274 @@ async fn a_rescale_whose_step_did_not_end_says_so_and_runs_again() {
         Some(("home".into(), "1.2.0".into(), 1))
     );
     assert_eq!(amounts(&pg), "299900");
+    assert_eq!(
+        one(
+            &pg,
+            &format!("SELECT count(*) FROM pg_class WHERE relname = '{name}' AND relkind = 'i'")
+        ),
+        "1",
+        "and the index it stopped at is there"
+    );
+}
+
+/// **The process went away between the conversion and the next step**, and
+/// the run the refusal names stops again. That run starts past the
+/// conversion, and still puts the tenant on the version its amounts are at.
+/// A regression is a tenant left on 1.0.0 with every write refused and
+/// nothing said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_after_a_crash_opens_the_tenant_even_when_it_stops_again() {
+    let p = a_path("ordo_plans_crash", &with_unique()).await;
+    p.two_the_same().await;
+    p.crash_after_the_first_step().await;
+    let why = p.replay("1.2.0").await.expect_err("2 rows share a label");
+    assert!(why.contains("`acme` is served `1.1.0`"), "{why}");
+    p.serves(&invoices("1.1.0", "money(4)")).await;
+}
+
+/// **The version in the middle may not be served** (`versions.served`).
+/// The tenant stays closed, and the refusal says so with the commands that
+/// open it. The first one works once the setting allows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_middle_pin_names_the_commands_that_open_the_tenant() {
+    for crashed in [false, true] {
+        let p = a_path(
+            &format!("ordo_plans_midpin{}", crashed as u8),
+            &with_unique(),
+        )
+        .await;
+        p.two_the_same().await;
+        p.served(Some("1.0.0,1.2.0")).await;
+        if crashed {
+            p.crash_after_the_first_step().await;
+        }
+        for _ in 0..2 {
+            let why = p.replay("1.2.0").await.expect_err("2 rows share a label");
+            for said in [
+                "every read and write of `acme` is refused",
+                "versions.served",
+                "`ordo evolve --tenant acme --to 1.1.0` opens it on `1.1.0`",
+                "`ordo evolve --tenant acme --to 1.2.0`",
+            ] {
+                assert!(why.contains(said), "{said}: {why}");
+            }
+            assert_eq!(p.pin().await.0, "1.0.0");
+        }
+        p.served(None).await;
+        p.replay("1.1.0").await.expect("opens it");
+        p.serves(&invoices("1.1.0", "money(4)")).await;
+    }
+}
+
+/// **A version that takes no pin** is refused while nothing has moved: the
+/// tenant writes on, and its amounts stay where they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_may_not_be_served_is_refused_before_anything_is_converted() {
+    let p = a_path("ordo_plans_lastpin", &with_memo()).await;
+    let (_, epoch) = p.pin().await;
+    let old = writer(&p.tpg.db, &invoices("1.0.0", "money(2)"), "acme", epoch).await;
+    old.write(r#"add($label: "before", $total: 29.99)"#)
+        .await
+        .expect("1.0.0 writes");
+    p.served(Some("1.0.0,1.2.0")).await;
+    let why = p.replay("1.1.0").await.expect_err("not served");
+    assert!(why.contains("versions.served"), "{why}");
+    old.write(r#"add($label: "still", $total: 29.99)"#)
+        .await
+        .expect("nothing was converted");
+    assert_eq!(amounts(&p.tpg), "2999", "{why}");
+}
+
+/// **A backfill after the conversion stops at its budget** while the
+/// version in the middle may not be served: the answer is no refusal, and
+/// says the tenant is closed and what opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backfill_stopped_at_its_budget_says_the_tenant_is_closed() {
+    let last = invoice_with("1.2.0", "money(4)", "text  sealed", "");
+    let p = a_path("ordo_plans_budget", &last).await;
+    p.ops
+        .backfill_keys
+        .set(Arc::new(ordo_crypto::TestProvider::with_space("acme")))
+        .ok()
+        .expect("the keys");
+    p.two_the_same().await;
+    p.served(Some("1.0.0,1.2.0")).await;
+    let short = serde_json::json!({
+        "tenant": "acme", "to": "1.2.0", "budget": "1", "chunkRows": "1",
+    });
+    let r = p.replay_with(short.clone()).await.expect("no refusal");
+    assert!(r["pinned"].is_null(), "{r}");
+    let note = r["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("every read and write of `acme` is refused")
+            && note.contains("`ordo evolve --tenant acme --to 1.2.0`"),
+        "{r}"
+    );
+    p.replay("1.2.0").await.expect("resumes and ends");
+    p.serves(&last).await;
+}
+
+/// **A second conversion that did not end** past its amounts: the tenant
+/// is on the version whose places they are at, never on the one between,
+/// which would write 29.99 at 4 places beside amounts at 6.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_that_stops_after_2_rescales_opens_where_the_amounts_are() {
+    let last = invoice_with("1.2.0", "money(6)", "text index", "");
+    let p = a_path("ordo_plans_twice", &last).await;
+    p.two_the_same().await;
+    let name = {
+        let rows = p
+            .registry
+            .rows("SELECT receipt FROM \"$plans\" WHERE to_version = '1.2.0'")
+            .await
+            .expect("the step");
+        let sql = rows[0][0].clone().unwrap();
+        let at = sql.find("CREATE INDEX").expect("an index in the step");
+        let rest = sql[at..].split("invoice").nth(1).unwrap();
+        format!("invoice{}", rest.split(['\\', ' ']).next().unwrap())
+    };
+    p.tpg
+        .exec(&format!("CREATE TABLE \"{name}\" (x int)"))
+        .expect("in the way");
+    let why = p.replay("1.2.0").await.expect_err("the index is not made");
+    assert_eq!(amounts(&p.tpg), "29990000", "{why}");
+    let (version, epoch) = p.pin().await;
+    assert_eq!(version, "1.2.0", "{why}");
+    writer(&p.tpg.db, &last, "acme", epoch)
+        .await
+        .write(r#"add($label: "after", $total: 29.99)"#)
+        .await
+        .expect("writes");
+    assert_eq!(amounts(&p.tpg), "29990000");
+
+    // The run it names builds the index and ends.
+    let index = || {
+        one(
+            &p.tpg,
+            &format!("SELECT count(*) FROM pg_class WHERE relname = '{name}' AND relkind = 'i'"),
+        )
+    };
+    p.tpg
+        .exec(&format!("DROP TABLE \"{name}\""))
+        .expect("out of the way");
+    assert_eq!(index(), "0");
+    p.replay("1.2.0").await.expect("ends");
+    assert_eq!(index(), "1", "the step that stopped is finished");
+    assert_eq!(p.pin().await.0, "1.2.0");
+}
+
+/// **An import as 1.0.0 after the conversion** writes nothing: its handle
+/// is fenced as a request's is. A regression is 29.99 stored as 2999 beside
+/// amounts at 4 places.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_across_a_rescale_writes_no_amount_at_the_old_places() {
+    use ordo_host::exit_ops::ExitOps;
+    let p = a_path("ordo_plans_import", &with_memo()).await;
+    p.two_the_same().await;
+    let dir = std::env::temp_dir().join(format!("ordo-plans-import-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let (exports, staging) = (dir.join("exports"), dir.join("staging"));
+    std::fs::create_dir_all(staging.join("acme")).expect("a directory");
+    let ops = ExitOps {
+        pool: p.registry.clone(),
+        pools: Arc::new(Routed {
+            control: p.registry.clone(),
+            acme: p.tenant.clone(),
+        }),
+        keys: Arc::new(ordo_crypto::TestProvider::with_space("acme")),
+        policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+        bundles: exports,
+        imports: Some(staging.clone()),
+        door: None,
+        stream: None,
+        blobs: None,
+        stores: None,
+        finish: None,
+        now: Arc::new(|| 1_700_000_000),
+    };
+    let bound = |v: serde_json::Value| BoundParams(v.as_object().unwrap().clone());
+    let out = ops
+        .export("acme", &bound(serde_json::json!({})), "mem_a")
+        .await
+        .expect("exports");
+    std::fs::rename(
+        row(&out)["bundle"].as_str().expect("a directory"),
+        staging.join("acme").join("b"),
+    )
+    .expect("staged");
+    p.tpg.exec("DELETE FROM invoice").expect("an empty tenant");
+    let import = || async {
+        ops.import(
+            "acme",
+            &bound(serde_json::json!({ "bundle": "b", "name": "one" })),
+            "mem_a",
+        )
+        .await
+    };
+    p.crash_after_the_first_step().await;
+    let e = import().await.expect_err("1.0.0 may write no more");
+    assert_eq!(e.code, ErrorCode::SpaceUnavailable, "{}", e.message);
+    assert!(
+        e.message.contains("`ordo evolve --tenant acme --to 1.0.0`"),
+        "{}",
+        e.message
+    );
+    assert_eq!(one(&p.tpg, "SELECT count(*) FROM invoice"), "0");
+    // An export as 1.0.0 would record 29.99 as 2999.00.
+    let e = ops
+        .export("acme", &bound(serde_json::json!({})), "mem_a")
+        .await
+        .expect_err("1.0.0 reads these amounts wrong");
+    assert_eq!(e.code, ErrorCode::SpaceUnavailable, "{}", e.message);
+
+    // Back on 1.0.0, as the refusal says, the same import lands.
+    p.replay("1.1.0").await.expect("the move ends");
+    run(
+        &p.ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({ "from": "1.1.0", "to": "1.0.0", "places": "invoice.total=rescale" }),
+    )
+    .await
+    .expect("the reverse step stores");
+    p.replay("1.0.0").await.expect("back");
+    import().await.expect("lands");
+    assert_eq!(amounts(&p.tpg), "2999");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// **A read as 1.0.0 after the conversion** answers nothing rather than
+/// 2999.00: the read's own snapshot holds the fence and the places. A read
+/// under an older pin whose amounts did not move is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_under_a_moved_pin_never_answers_converted_amounts() {
+    let p = a_path("ordo_plans_read", &with_memo()).await;
+    p.two_the_same().await;
+    let (_, epoch) = p.pin().await;
+    let x = invoices("1.0.0", "money(2)");
+    let old = writer(&p.tpg.db, &x, "acme", epoch).await;
+    let unread = writer(&p.tpg.db, &x, "acme", None).await;
+    for w in [&old, &unread] {
+        assert_eq!(w.read().await.expect("reads"), ["29.99", "29.99"]);
+    }
+    p.crash_after_the_first_step().await;
+    for w in [&old, &unread] {
+        let why = w.read().await.expect_err("converted");
+        assert!(why.contains("pin_moved"), "{why}");
+    }
+    // 1.1.0 and 1.2.0 hold the amounts at the same places, so a node a pin
+    // behind still answers.
+    let (_, before) = p.pin().await;
+    let y = writer(
+        &p.tpg.db,
+        &invoices("1.1.0", "money(4)"),
+        "acme",
+        before + 1,
+    )
+    .await;
+    assert_eq!(y.read().await.expect("reads"), ["29.9900", "29.9900"]);
+    p.replay("1.2.0").await.expect("ends");
+    p.tpg
+        .exec("UPDATE \"$pin_fence\" SET epoch = epoch + 5")
+        .expect("another node wrote under a newer pin");
+    assert_eq!(y.read().await.expect("reads"), ["29.9900", "29.9900"]);
 }

@@ -1049,6 +1049,17 @@ impl<'a> Versions<'a> {
         }))
     }
 
+    /// **May a tenant be pinned to `version` now?** The questions
+    /// [`Versions::pin_as`] asks of the version itself, for a caller that
+    /// changes the tenant's database before it pins it.
+    pub async fn takes_pins(&self, version: &str) -> Result<(), VersionRefusal> {
+        self.require_arrival(version).await?;
+        if let Some(mark) = self.revocation_of(version).await? {
+            return Err(self.revoked(mark, None).await);
+        }
+        self.check_served(version).await
+    }
+
     /// The `(version, epoch)` `space` is served under: a tenant's pin, or the
     /// own space's. `None` when it has none.
     pub async fn served_pin(&self, space: &str) -> Result<Option<(String, i64)>, VersionRefusal> {
@@ -1065,6 +1076,30 @@ impl<'a> Versions<'a> {
             .await?
             .filter(|(own, _, _)| own == space)
             .map(|(_, version, epoch)| (version, epoch)))
+    }
+
+    /// **`pool` as `space`'s own handle**, writing as `version` under the
+    /// epoch of its pin, for a writer that is no request (an import, a
+    /// clone). Its writes are fenced as a request's are. Read together with
+    /// the version: a pin that names another version by now is
+    /// [`PoolError::PinMoved`], never that version's epoch.
+    pub async fn handle_of(
+        &self,
+        pool: &ordo_exec::Pool,
+        space: &ordo_crypto::SpaceId,
+        version: &str,
+    ) -> Result<ordo_exec::Pool, VersionRefusal> {
+        let own = pool.for_space(space);
+        match self.served_pin(&space.0).await? {
+            None => Ok(own),
+            Some((v, epoch)) if v == version => Ok(own.with_pin_epoch(epoch)),
+            Some((_, fence)) => Err(PoolError::PinMoved {
+                space: space.0.clone(),
+                held: None,
+                fence,
+            }
+            .into()),
+        }
     }
 
     /// One tenant's pin changes, oldest first.

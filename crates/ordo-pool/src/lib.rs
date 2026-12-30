@@ -1841,6 +1841,25 @@ impl Pool {
         ))
     }
 
+    /// **The pin fence of `space`** in this database ([`PIN_FENCE_DDL`]).
+    /// `None` when nothing raised one here.
+    pub async fn pin_fence(&self, space: &str) -> Result<Option<i64>, PoolError> {
+        match self
+            .rows(&format!(
+                "SELECT \"epoch\" FROM \"$pin_fence\" WHERE \"space\" = {}",
+                sql_lit(space)
+            ))
+            .await
+        {
+            Ok(r) => Ok(r
+                .first()
+                .and_then(|r| r.first().cloned().flatten())
+                .and_then(|e| e.parse().ok())),
+            Err(e) if e.is_missing_table() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whether the table `name` exists in the Postgres schema `schema`.
     pub async fn table_exists_in(&self, schema: &str, name: &str) -> Result<bool, PoolError> {
         Ok(first_is_true(

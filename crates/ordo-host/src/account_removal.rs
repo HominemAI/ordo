@@ -217,22 +217,13 @@ pub async fn mark_seats(release: &ReleaseOps, principal: &str) -> Seats {
         }
     }
     for (space, seat) in found {
-        let bound = match release.spaces.resolve(&space).await {
-            Ok(b) => b,
-            Err(_) => {
-                out.unreached.push(space);
-                continue;
+        let mut written = mark_seat(release, &space, &seat).await;
+        // The tenant's pin moved under this node: once more under the new one.
+        if let Err(Some(e)) = &written {
+            if release.spaces.hears_pin_moved(&space, e.pool_error()).await {
+                written = mark_seat(release, &space, &seat).await;
             }
-        };
-        let f = bound.view.fixture.clone();
-        let seat2 = seat.clone();
-        let written = bound
-            .view
-            .exec
-            .platform_write(bound.log.clone(), move |db, log| {
-                f.run_seat_deleted_on(db, log, &seat2)
-            })
-            .await;
+        }
         match written {
             Ok(v) if !v.is_null() && v.as_array().is_some_and(|a| !a.is_empty()) => {
                 out.marked += 1;
@@ -248,6 +239,26 @@ pub async fn mark_seats(release: &ReleaseOps, principal: &str) -> Seats {
         }
     }
     out
+}
+
+/// Mark one seat, under the version its tenant is served now. The error is
+/// `None` when the tenant could not be resolved.
+async fn mark_seat(
+    release: &ReleaseOps,
+    space: &str,
+    seat: &str,
+) -> Result<serde_json::Value, Option<ordo_exec::ExecFail>> {
+    let bound = release.spaces.resolve(space).await.map_err(|_| None)?;
+    let f = bound.view.fixture.clone();
+    let seat = seat.to_string();
+    bound
+        .view
+        .exec
+        .platform_write(bound.log.clone(), move |db, log| {
+            f.run_seat_deleted_on(db, log, &seat)
+        })
+        .await
+        .map_err(Some)
 }
 
 /// What one removal pass did.

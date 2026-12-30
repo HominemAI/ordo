@@ -991,10 +991,19 @@ are 7000 tenants?"
   with the version before fenced, and the pin follows the last. A path that
   stops after the conversion pins the tenant to the version its database is
   at. A node that has read no pin of the space is refused too, once the
-  fence is there. Tests: `stored_plans.rs`
+  fence is there. A run after a crash finds a tenant whose database is past
+  its version (`every_tenant::stopped`), ends the step, its indexes
+  included (`evolve::finish_started`), and pins it. An import and a clone
+  write under a pin (`Versions::handle_of`). A read whose snapshot holds
+  the fence and moved amounts is refused (`Executor::rows_at_position`),
+  and so is an export (`ExportError::PlacesMoved`). Tests: `stored_plans.rs`
   (`a_rescale_run_directly_leaves_no_amount_at_the_old_places`,
   `a_tenants_rescale_leaves_no_amount_at_the_old_places`,
-  `a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes`).
+  `a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes`,
+  `a_run_after_a_crash_opens_the_tenant_even_when_it_stops_again`,
+  `an_import_across_a_rescale_writes_no_amount_at_the_old_places`,
+  `a_read_under_a_moved_pin_never_answers_converted_amounts`), and
+  `rescale_hosts.rs` with whole hosts.
 - Tests: `sealed_backfill.rs`
   (`sealed_unique_by_backfill_refuses_duplicates_by_row_then_lands`,
   `a_new_normalize_computes_every_index_again_under_live_writes`,

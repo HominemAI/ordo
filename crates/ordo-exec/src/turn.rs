@@ -541,8 +541,9 @@ enum Look {
 ///
 /// Those it does not see are the ones that were in progress then, and those
 /// with an id from after it. The second are all below this transaction's own
-/// id, which is taken here, after the lock. `pg_xact_status` says how one
-/// ended as of now and not as of the snapshot. One with no id wrote nothing.
+/// id, which is taken here, after the lock: nothing before it in a look may
+/// take one. `pg_xact_status` says how one ended as of now and not as of the
+/// snapshot. One with no id wrote nothing.
 ///
 /// It is also yes for a commit that had nothing to do with the gate. Then a
 /// look is made for nothing, in the instant between 2 steps of 1 statement.

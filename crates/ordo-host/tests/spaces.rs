@@ -2194,7 +2194,8 @@ async fn pages_get_in_while_runs_of_2_replicas_wait_behind_a_slow_write() {
 ///
 /// `takes` is the function the writer's look takes the gate with. In a new
 /// pool the name means a function of this test, because `pg_catalog` comes
-/// last in its search path.
+/// last in its search path. The stop must give the writer no transaction id,
+/// as a `nextval` can: in Ordo's own look it has none before its lock.
 async fn a_commit_inside_the_look<F>(
     db: &str,
     takes: &str,
@@ -2211,11 +2212,9 @@ async fn a_commit_inside_the_look<F>(
     };
     let h = one_doc(db, limits).await;
     for sql in [
-        "CREATE SEQUENCE \"looks\"".to_string(),
         format!(
             "CREATE FUNCTION \"{takes}\"(int, int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN \
-             IF nextval('looks') = 1 THEN \
-             PERFORM pg_catalog.pg_advisory_xact_lock_shared({STOP}); END IF; \
+             PERFORM pg_catalog.pg_advisory_xact_lock_shared({STOP}); \
              RETURN pg_catalog.{takes}($1, $2); END $$"
         ),
         "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = public, pg_catalog', \
@@ -2236,10 +2235,6 @@ async fn a_commit_inside_the_look<F>(
     // The other write has its transaction id before the look's snapshot, and
     // then only after it.
     for (n, changed_before) in [(1, true), (2, false)] {
-        h.pool
-            .rows("ALTER SEQUENCE \"looks\" RESTART")
-            .await
-            .unwrap();
         let stop = h.pool.begin().await.unwrap();
         stop.rows(&format!("SELECT pg_advisory_xact_lock({STOP})"))
             .await

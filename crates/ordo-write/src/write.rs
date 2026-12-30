@@ -45,8 +45,8 @@ use ordo_plan::plan;
 use ordo_schema::{Entity, FieldTy};
 use ordo_sema::ir::{BCond, BExpr, From as QFrom, Query};
 use ordo_sema::{
-    bind_write_range, create_write_query, fold_neg_lit, guard_filter_query, param_literal,
-    CreateGate, CreateVal,
+    bind_write_range, create_write_query, fold_neg_lit, guard_filter_query, instant_text,
+    param_literal, CreateGate, CreateVal,
 };
 use ordo_syntax::{
     parse_pipeline, Condition, DefaultWord, Expr, OpBody, Pipeline, ProjItem, ScalarTy, Source,
@@ -4575,7 +4575,10 @@ impl Fixture {
                 continue;
             };
             let ty = f.ty.value_ty();
-            if !matches!(ty, ScalarTy::Money(_) | ScalarTy::Decimal(_)) {
+            if !matches!(
+                ty,
+                ScalarTy::Money(_) | ScalarTy::Decimal(_) | ScalarTy::Text
+            ) {
                 continue;
             }
             let resolved = match &*expr {
@@ -4587,6 +4590,13 @@ impl Fixture {
                 }
                 other => fold_neg_lit(other),
             };
+            // `label: $now` on a text field stores the instant as sent.
+            if ty == ScalarTy::Text {
+                if let Some(text) = instant_text(&resolved) {
+                    *expr = text;
+                }
+                continue;
+            }
             match ordo_schema::stored_numeric(ty, &resolved) {
                 Ok(Some(stored)) => *expr = stored,
                 Ok(None) => {}

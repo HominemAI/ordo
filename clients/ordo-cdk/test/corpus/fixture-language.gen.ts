@@ -139,6 +139,11 @@ const everyType = op('everyType', { t: t.text().default(lit('x')), i: t.int().ma
   b
     .source(src('samples').args(and(f.label.eq(p.t), f.count.lt(p.i), f.cost.lt(p.m), f.rate.lt(p.r), f.flag.eq(p.b), f.day.eq(p.d), f.taken.gt(p.at), f.wait.gt(p.w), f.id.eq(p.k), f.home.eq(p.u), f.tags.eq(p.j))).pick('id')));
 
+const moved = op('moved', { today: t.date(), now: t.datetime() }, (b, p) =>
+  b
+    .source(src('samples').args(and(f.day.le(p.today.add(durationLit(1, 'mo'))), f.taken.gt(p.now.sub(durationLit(90, 'm'))), p.today.sub(f.day).le(durationLit(2, 'w')))).pick(as_('a', f.day.add(durationLit(1, 'y'))), as_('b', durationLit(1, 'w').add(f.day)), as_('c', f.day.sub(f.wait)), as_('d', f.day.add(lit(2).mul(durationLit(1, 'mo')))), as_('e', f.taken.add(durationLit(500, 'ms'))), as_('f', f.taken.sub(durationLit(30, 's'))), as_('g', f.taken.add(durationLit(12, 'h'))), as_('h', f.taken.add(durationLit(7, 'd').neg())))))
+  .unbounded();
+
 const tidy = routine('tidy', { trigger: every('1d') }, (b) => [
     b.del('samples', f.flag.eq(lit(true))),
   ])
@@ -168,6 +173,7 @@ export const ordo: string = synth(
   inside,
   negated,
   everyType,
+  moved,
   tidy,
   release.member.open([rel.remove('teamMembers.member'), rel.reassign('samples.owner', rel.owner)]),
 );

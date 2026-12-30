@@ -111,6 +111,9 @@ op negated =
 op everyType($t: text = "x", $i: int <= 9 = 1, $m: money, $r: decimal(4) <= 1.5, $b: bool = true, $d: date, $at: datetime, $w: duration(ms), $k: id, $u: uri, $j: json) =
   samples(label == $t and count < $i and cost < $m and rate < $r and flag == $b and day == $d and taken > $at and wait > $w and id == $k and home == $u and tags == $j)[id]
 
+op moved($today: date, $now: datetime) unbounded =
+  samples(day <= $today + 1mo and taken > $now - 90m and $today - day <= 2w)[a: day + 1y, b: 1w + day, c: day - wait, d: day + 2 * 1mo, e: taken + 500ms, f: taken - 30s, g: taken + 12h, h: taken + -(7d)]
+
 routine tidy {
   trigger every 1d
   run unbounded unguarded reproducible nopause:

@@ -6578,6 +6578,11 @@ impl<'a> Binder<'a> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let l = self.expr(lhs, scope, q, env)?;
                 let r = self.expr(rhs, scope, q, env)?;
+                let (l, r) = match (op, l.ty(), r.ty()) {
+                    (BinOp::Add, ScalarTy::Text, _) => (l, joined_instant(rhs, r)),
+                    (BinOp::Add, _, ScalarTy::Text) => (joined_instant(lhs, l), r),
+                    _ => (l, r),
+                };
                 refuse_json(&l, *span, "an arithmetic operator")?;
                 refuse_json(&r, *span, "an arithmetic operator")?;
                 let (l, r) = match op {
@@ -7826,6 +7831,30 @@ pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
                 ),
             )
         })
+}
+
+/// An instant as the text a caller sends it in (`2026-01-31T09:00:00Z`).
+/// None for any other value.
+pub fn instant_text(e: &Expr) -> Option<Expr> {
+    matches!(e, Expr::DatetimeLit { .. }).then(|| Expr::StrLit {
+        value: ordo_schema::diff::render_default(e),
+        span: e.span(),
+    })
+}
+
+/// A `datetime` parameter joined to a text (`"seen " + $now`) reads as the
+/// caller sent it, not as Postgres prints a `timestamptz`.
+fn joined_instant(src: &Expr, e: BExpr) -> BExpr {
+    match (src, &e) {
+        (Expr::Param { .. }, BExpr::Lit { value, .. }) => match instant_text(value) {
+            Some(value) => BExpr::Lit {
+                value,
+                ty: ScalarTy::Text,
+            },
+            None => e,
+        },
+        _ => e,
+    }
 }
 
 fn lit_ty(e: &Expr) -> Option<ScalarTy> {

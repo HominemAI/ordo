@@ -527,6 +527,8 @@ fn inexact_duration_conversions_are_refused() {
 fn duration_conversion_is_exact_or_absent() {
     assert_eq!(convert_duration(7, D, Ms), Some(604_800_000));
     assert_eq!(convert_duration(8, H, H), Some(8));
+    assert_eq!(convert_duration(2, Y, Mo), Some(24));
+    assert_eq!(convert_duration(18, Mo, Y), None);
     assert_eq!(convert_duration(2, H, M), Some(120));
     assert_eq!(convert_duration(90, M, H), None, "not representable");
     assert_eq!(convert_duration(1, Mo, Ms), None, "months are not fixed");
@@ -978,6 +980,8 @@ fn a_literal_default_of_another_type_is_refused_and_says_what_was_given() {
         ("money(2) = 1.234", "implicit_rounding"),
         ("decimal(2) = 1.234", "implicit_rounding"),
         ("duration(h) = 30m", "duration_unit_mismatch"),
+        ("duration(mo) = 30d", "duration_unit_mismatch"),
+        ("duration(y) = 6mo", "duration_unit_mismatch"),
         ("json = null", "json_default"),
         ("json = \"x\"", "json_default"),
     ] {
@@ -1002,6 +1006,9 @@ fn a_literal_default_of_the_fields_own_type_builds() {
         "datetime = 2020-01-01T00:00:00Z",
         "duration(h) = 2d",
         "duration(h) = 3",
+        "duration(mo) = 1mo",
+        "duration(mo) = 1y",
+        "duration(y) = 24mo",
         "money(2) = 1",
         "money(2) = -1.50",
         "decimal(2) = 1.5",

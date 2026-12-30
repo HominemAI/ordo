@@ -541,6 +541,7 @@
     "crates/ordo-schema/src/prev.rs",
     "crates/ordo-schema/src/prev/names.rs",
     "crates/ordo-schema/src/routine.rs",
+    "crates/ordo-schema/src/temporal.rs",
     "crates/ordo-secevent/src/alert.rs",
     "crates/ordo-secevent/src/chain.rs",
     "crates/ordo-secevent/src/collapse.rs",

@@ -124,13 +124,12 @@ The engine implements two much cheaper things instead: a class check at the
 declaration site, and a door-level bound check that reuses the machinery every
 other parameter bound already uses.
 
-**Still owed by the spec, and named here rather than pinned:** no result-type
-rule for `date ± duration` exists anywhere (§1 blesses the operator, and the
-type table pins only `date - date -> duration`), and no doc states which
-component of a two-component duration applies first. The old pin's `date + 1mo`
-clamps-to-month-end behaviour has no spec home. The engine cannot invent an
-operator matrix that the host and SQL venues must agree on digit-for-digit;
-this is findings X-008 / Z-007 and it is a spec ruling.
+**Ruled in the reference since (2026-12-29):** `definition-language.md` §2,
+"Date and duration arithmetic", has the result types of `date ± duration` and
+the clamping of `+ 1mo`, and `ordo_schema::temporal` is the one place both
+venues take them from. **Still owed, with bare `duration`:** which component
+of a duration holding months and milliseconds applies first (findings X-008 /
+Z-007).
 
 ### G11. Text ordering/collation — **RULED 2026-08-30; this entry's ⚠ is withdrawn**
 Determinism requires one answer. Engine-pinned: text sorts by **NFC codepoint

@@ -215,8 +215,9 @@ Duration semantics), `id`, `json` (a JSON document, stored as `jsonb`; see
 first-class (`everyDays: duration = 7d`).
 
 > **Not built yet [2026-10-04]: bare `duration` does not parse.** This is
-> settled and owed by the compiler. The compiler requires `duration(<unit>)`
-> and stores one unit per field. It has no calendar class, no
+> settled and owed by the compiler. The compiler requires `duration(<unit>)`,
+> any of the eight units, and stores one unit per field: a whole count of it.
+> It has no calendar class, no
 > `incomparable_duration` and no `duration_unit_class`. Building bare
 > `duration` means building the two-component model in Duration semantics
 > below, which replaces the engine's duration type
@@ -232,7 +233,8 @@ declaration form, and it never lands anywhere by itself: every decimal that
 reaches a `money`/`int` field, projection, or write RHS must be converted by an
 explicit `round(x, n)` / `floor(x)` / `ceil(x)` (see Numeric semantics). Date
 arithmetic is blessed in
-expressions (`date ± duration`, `int * duration`), pure and deterministic.
+expressions (`date ± duration`, `datetime ± duration`, `int * duration`), pure
+and deterministic; the table is in "Date and duration arithmetic" below.
 Execution-relative dates are passed as parameters (`$today: date`, SDK-fillable)
 and never computed in queries. There is no `now`; `since` remains the only nondeterminism.
 
@@ -392,7 +394,51 @@ Everything else follows:
   and the language does not hide it: **write the arithmetic in one step when you
   mean one step.** Millisecond-component arithmetic is associative and exact.
 - Month clamping is the same rule everywhere it appears: `+`/`-` on dates,
-  `since <months>`, and any `duration` default.
+  and `since <months>`.
+
+**Date and duration arithmetic [built 2026-12-29].** One table, for reads,
+writes, `check` rules, backfill mappings, routines and a call's constants. A
+constant worked out at check time and a value worked out by Postgres are the
+same.
+
+| Expression | Gives |
+|---|---|
+| `date ± duration`, `duration + date` | `date` |
+| `datetime ± duration`, `duration + datetime` | `datetime` |
+| `date - date` | `duration(d)` |
+| `datetime - datetime` | `duration(ms)` |
+| `duration ± duration`, one unit | `duration` in that unit |
+| `int * duration`, `duration * int` | `duration` in the same unit |
+
+- **`mo` and `y` move the calendar** and clamp to the month's last day.
+  `2024-02-29 + 1y` is `2025-02-28`, and `2026-03-31 - 1mo` is `2026-02-28`.
+- **Every other unit is an exact length.** On a `datetime`, `1d` is 24 hours in
+  UTC, whatever time zone the database session has.
+- **A field or a parameter counts in its own unit.** `next + cadence` with
+  `cadence: duration(w)` holding 2 moves two weeks.
+- **A literal takes the unit beside it when it is exact there**: `7d` beside a
+  `duration(ms)` is 604,800,000. This holds in a comparison, an `in` list, the
+  arms of a `cond`, a default, a parameter and a written field. `1y` is exact
+  in `mo`; `1mo` is exact in no unit but `mo` and `y`.
+- **A `date` has no time of day.** A duration written beside one must be whole
+  days: `due + 24h` is a day, and `due + 12h` is refused. A duration that
+  comes from a field or a parameter is not known at check time. The move then
+  starts at midnight UTC and gives the day it lands in, so 36 hours after
+  `2026-01-31` is `2026-02-01`, and 36 hours before it is `2026-01-29`.
+
+What has no meaning is refused at check:
+
+| Class | When | Write instead |
+|---|---|---|
+| `duration_unit_mismatch` | `due + 12h` on a `date` | whole days, or a `datetime` field |
+| `duration_unit_mismatch` | two units that do not convert: `1mo + 2d`, `cadence < 1mo` on a `duration(d)` | one unit; to move by both, `due + 1mo + 2d` |
+| `argument_type_mismatch` | `due + due`, `due * 2`, `7d - due`, `sent + 3` on a `datetime` | a duration: `sent + 3d` |
+| `argument_type_mismatch` | a date compared with a duration: `due <= 7d` | what it counts from: `due <= $today + 7d` |
+
+`due + 1mo + 2d` applies the month first, then the days, because `+` reads left
+to right. One duration holding both (`(1mo + 2d)`) waits for bare `duration`.
+A `check` rule and a backfill mapping take a duration literal only beside a
+date or a datetime.
 
 **Content types [settled]:** `blob` is managed binary content. The row stores a
 reference (blob id, mime, size, sealed integrity hash); bytes live in object
@@ -3185,7 +3231,7 @@ Rulings on existing syntax the corpora kept re-hitting. They add no new construc
 - **Field-to-field comparisons** are legal in conditions and cond-arms:
   `commitDate < receiptDate`, `amount > account.limit`. Both sides may be any
   row-scoped expression.
-- **`date - date → duration`**, `datetime - datetime → duration`; date-part
+- **`date - date → duration(d)`**, `datetime - datetime → duration(ms)`; date-part
   functions accept datetime (`day(ts) → date`, `month(ts) → month`).
 - **Expression keys**: `group`, `take[…]`, and `sort` keys accept the closed
   expression grammar (`group month(placed)`, `take[week(at)] 1`,

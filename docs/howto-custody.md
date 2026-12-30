@@ -142,6 +142,8 @@ This mints the next DEK (random, wrapped under the SMK, never derived from it) a
 
 Nothing else changes at that moment: every existing value still opens, because the old DEK is still there. Blind-index digests do not move at all, at rotation or during the pass; they are derived from the SMK, not from any epoch, so `sealed indexed unique` holds continuously.
 
+Two rotations run at the same time mint two epochs, each with its own pass. Neither replaces the other's key, so nothing sealed under either is lost.
+
 ### Watch the pass
 
 The `keys.reseal` worker runs on every deployment, leader-only, and moves one chunk per tick (`ORDO_RESEAL_CHUNK` rows, default 256; `ORDO_RESEAL_PAUSE_MS` between chunks, default 250). It needs no write barrier: writes always seal under the newest epoch, and every update the pass makes is a compare-and-set on the old envelope bytes, so a row written while the pass runs is skipped rather than overwritten.

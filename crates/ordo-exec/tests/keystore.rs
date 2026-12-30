@@ -340,10 +340,14 @@ async fn the_store_answers_the_trait_the_way_the_memory_one_does() {
     let mem = ordo_crypto::MemoryKeyStore::new();
     for s in [&pg as &dyn WrappedKeyStore, &mem as &dyn WrappedKeyStore] {
         assert_eq!(s.smk(&space).expect("smk"), None);
-        s.put_smk(&space, b"wrapped-smk").expect("put");
+        assert!(!s.add_dek(&space, 1, b"no-smk").expect("add"), "no SMK");
+        assert!(s
+            .mint(&space, b"wrapped-smk", b"wrapped-dek-1")
+            .expect("mint"));
+        assert!(!s.mint(&space, b"other", b"other").expect("mint"), "once");
         assert_eq!(s.smk(&space).expect("smk"), Some(b"wrapped-smk".to_vec()));
-        s.put_dek(&space, 1, b"wrapped-dek-1").expect("put");
-        s.put_dek(&space, 2, b"wrapped-dek-2").expect("put");
+        assert!(s.add_dek(&space, 2, b"wrapped-dek-2").expect("add"));
+        assert!(!s.add_dek(&space, 2, b"other").expect("add"), "once");
         assert_eq!(
             s.deks(&space).expect("deks"),
             vec![
@@ -360,6 +364,7 @@ async fn the_store_answers_the_trait_the_way_the_memory_one_does() {
         s.drop_space(&space).expect("drop");
         assert_eq!(s.smk(&space).expect("smk"), None);
         assert!(s.deks(&space).expect("deks").is_empty());
+        assert!(!s.add_dek(&space, 3, b"late").expect("add"), "erased");
     }
 }
 
@@ -419,14 +424,14 @@ impl WrappedKeyStore for Overtaken {
         }
         Ok(found)
     }
-    fn put_smk(&self, s: &SpaceId, w: &[u8]) -> Result<(), KeyError> {
-        self.inner.put_smk(s, w)
+    fn mint(&self, s: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
+        self.inner.mint(s, smk, dek)
     }
     fn deks(&self, s: &SpaceId) -> Result<Vec<(u8, Vec<u8>)>, KeyError> {
         self.inner.deks(s)
     }
-    fn put_dek(&self, s: &SpaceId, e: u8, w: &[u8]) -> Result<(), KeyError> {
-        self.inner.put_dek(s, e, w)
+    fn add_dek(&self, s: &SpaceId, e: u8, w: &[u8]) -> Result<bool, KeyError> {
+        self.inner.add_dek(s, e, w)
     }
     fn drop_dek(&self, s: &SpaceId, e: u8) -> Result<(), KeyError> {
         self.inner.drop_dek(s, e)

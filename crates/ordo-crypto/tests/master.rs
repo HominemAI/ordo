@@ -286,14 +286,14 @@ impl ordo_crypto::WrappedKeyStore for SharedStore {
     fn smk(&self, s: &ordo_crypto::SpaceId) -> Result<Option<Vec<u8>>, KeyError> {
         self.0.smk(s)
     }
-    fn put_smk(&self, s: &ordo_crypto::SpaceId, w: &[u8]) -> Result<(), KeyError> {
-        self.0.put_smk(s, w)
+    fn mint(&self, s: &ordo_crypto::SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
+        self.0.mint(s, smk, dek)
     }
     fn deks(&self, s: &ordo_crypto::SpaceId) -> Result<Vec<(u8, Vec<u8>)>, KeyError> {
         self.0.deks(s)
     }
-    fn put_dek(&self, s: &ordo_crypto::SpaceId, e: u8, w: &[u8]) -> Result<(), KeyError> {
-        self.0.put_dek(s, e, w)
+    fn add_dek(&self, s: &ordo_crypto::SpaceId, e: u8, w: &[u8]) -> Result<bool, KeyError> {
+        self.0.add_dek(s, e, w)
     }
     fn drop_dek(&self, s: &ordo_crypto::SpaceId, e: u8) -> Result<(), KeyError> {
         self.0.drop_dek(s, e)

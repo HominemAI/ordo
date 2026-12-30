@@ -55,6 +55,12 @@
 //! wrong. The direction that would be wrong — a process opening under a
 //! key that no longer exists — is a `DELETE`, and a deleted epoch is
 //! `UnknownEpoch` on both sides of the cache.
+//!
+//! A stale cache may therefore choose what to write, and never what to
+//! overwrite: every write of a key is insert-if-absent, decided by Postgres
+//! ([`WrappedKeyStore::mint`], [`WrappedKeyStore::add_dek`]). The one
+//! statement that updates a row is [`rewrap_master`], and the key inside it
+//! stays the same.
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -392,14 +398,9 @@ impl WrappedKeyStore for PgKeyStore {
         // where one query costs nothing — or an `ordo keys init` that ran
         // in another process after this one started. Looking once turns
         // the second case into an answer instead of a restart.
-        let rows = self.sql(&format!(
-            r#"SELECT encode("wrapped", 'hex') FROM "$keycustody" WHERE "space" = {} AND "kind" = 'smk'"#,
-            sql_lit(&space.0)
-        ))?;
-        let Some(row) = rows.first() else {
+        let Some(wrapped) = self.read_smk(space)? else {
             return Ok(None);
         };
-        let wrapped = unhex(col(row, 0)?)?;
         self.smks
             .write()
             .expect("key store")
@@ -410,22 +411,39 @@ impl WrappedKeyStore for PgKeyStore {
         Ok(Some(wrapped))
     }
 
-    fn put_smk(&self, space: &SpaceId, wrapped: &[u8]) -> Result<(), KeyError> {
+    fn mint(&self, space: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
+        // One statement, so the two rows arrive together or not at all. The
+        // DEK is written only if this statement wrote the SMK. A second
+        // caller waits on the first's SMK row (`ON CONFLICT`) and then
+        // writes nothing.
+        //
         // Postgres first, cache second. A failed write must never leave a
         // process believing it holds custody the database does not have —
         // it would seal under a key no restart can find.
-        self.sql(&format!(
-            r#"INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
-               VALUES ({}, 'smk', 0, {})
-               ON CONFLICT ("space", "kind", "epoch") DO UPDATE SET "wrapped" = EXCLUDED."wrapped""#,
-            sql_lit(&space.0),
-            bytea(wrapped)
+        let rows = self.sql(&format!(
+            r#"WITH "minted" AS (
+                 INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
+                 SELECT {space}, 'smk', 0, {smk}
+                 WHERE NOT EXISTS (SELECT 1 FROM "$keycustody" WHERE "space" = {space})
+                 ON CONFLICT ("space", "kind", "epoch") DO NOTHING
+                 RETURNING "space")
+               INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
+               SELECT "space", 'dek', 1, {dek} FROM "minted"
+               RETURNING "epoch""#,
+            space = sql_lit(&space.0),
+            smk = bytea(smk),
+            dek = bytea(dek),
         ))?;
-        self.smks
-            .write()
-            .expect("key store")
-            .insert(space.clone(), wrapped.to_vec());
-        Ok(())
+        if rows.is_empty() {
+            // The cache holds nothing of what this caller drew. `smk` and
+            // `deks` look again, and find the keys that are there.
+            return Ok(false);
+        }
+        let mut smks = self.smks.write().expect("key store");
+        let mut deks = self.deks.write().expect("key store");
+        smks.insert(space.clone(), smk.to_vec());
+        deks.insert((space.clone(), 1), dek.to_vec());
+        Ok(true)
     }
 
     fn deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
@@ -450,19 +468,34 @@ impl WrappedKeyStore for PgKeyStore {
         Ok(cached(&self.deks.read().expect("key store")))
     }
 
-    fn put_dek(&self, space: &SpaceId, epoch: Epoch, wrapped: &[u8]) -> Result<(), KeyError> {
-        self.sql(&format!(
+    fn add_dek(&self, space: &SpaceId, epoch: Epoch, wrapped: &[u8]) -> Result<bool, KeyError> {
+        // The lock on the SMK row makes this wait for an erasure under way,
+        // and then find no row to hang a DEK on.
+        let rows = self.sql(&format!(
             r#"INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
-               VALUES ({}, 'dek', {epoch}, {})
-               ON CONFLICT ("space", "kind", "epoch") DO UPDATE SET "wrapped" = EXCLUDED."wrapped""#,
+               SELECT "space", 'dek', {epoch}, {} FROM "$keycustody"
+               WHERE "space" = {} AND "kind" = 'smk' FOR KEY SHARE
+               ON CONFLICT ("space", "kind", "epoch") DO NOTHING
+               RETURNING "epoch""#,
+            bytea(wrapped),
             sql_lit(&space.0),
-            bytea(wrapped)
         ))?;
+        if rows.is_empty() {
+            // The epoch is taken, by a rotation this cache has not seen, or
+            // the space was erased elsewhere. Either way the cache is what
+            // was wrong, so it is read again before the caller asks it.
+            if self.read_smk(space)?.is_none() {
+                self.forget(space);
+            } else {
+                self.load_deks(space)?;
+            }
+            return Ok(false);
+        }
         self.deks
             .write()
             .expect("key store")
             .insert((space.clone(), epoch), wrapped.to_vec());
-        Ok(())
+        Ok(true)
     }
 
     fn drop_dek(&self, space: &SpaceId, epoch: Epoch) -> Result<(), KeyError> {
@@ -512,6 +545,15 @@ impl WrappedKeyStore for PgKeyStore {
 }
 
 impl PgKeyStore {
+    /// The space's wrapped SMK as the table holds it, past the cache.
+    fn read_smk(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, KeyError> {
+        let rows = self.sql(&format!(
+            r#"SELECT encode("wrapped", 'hex') FROM "$keycustody" WHERE "space" = {} AND "kind" = 'smk'"#,
+            sql_lit(&space.0)
+        ))?;
+        rows.first().map(|row| unhex(col(row, 0)?)).transpose()
+    }
+
     fn load_deks(&self, space: &SpaceId) -> Result<(), KeyError> {
         let rows = self.sql(&format!(
             r#"SELECT "epoch", encode("wrapped", 'hex') FROM "$keycustody" WHERE "space" = {} AND "kind" = 'dek'"#,

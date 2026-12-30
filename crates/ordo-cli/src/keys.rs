@@ -196,9 +196,9 @@ fn default_key_id() -> String {
 /// `ordo keys init --space <s> --as <who>` (+ the master-key flags)
 ///
 /// Creates `$keycustody` if absent, then mints the space's SMK and epoch
-/// 1's DEK. Idempotent — `create_space_with` returns early when an SMK
-/// already exists — so a deployment owner who runs it twice gets the same answer
-/// rather than a second tenant.
+/// 1's DEK. Idempotent, also when two run at once: custody is minted only for
+/// a space with no key, so a deployment owner who runs it twice gets the same
+/// answer rather than a second tenant.
 fn init(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(&[
         "--space",
@@ -698,7 +698,6 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(v) => v,
         Err(o) => return o,
     };
-    let old = s.provider.current_epoch(&s.space).unwrap_or(0);
     let new = match s.rt.block_on(reseal::enqueue_rotation(
         &s.pool,
         &s.provider,
@@ -709,6 +708,7 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(e) => e,
         Err(e) => return Outcome::failed(format!("{e}\n")),
     };
+    let old = new - 1;
     let left = match s
         .rt
         .block_on(reseal::remaining(&s.pool, &schema, &s.space, old))

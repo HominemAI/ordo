@@ -52,18 +52,18 @@ impl WrappedKeyStore for Interleaved {
         }
         Ok(found)
     }
-    fn put_smk(&self, s: &SpaceId, w: &[u8]) -> Result<(), KeyError> {
-        self.rows.put_smk(s, w)?;
+    fn mint(&self, s: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
+        let minted = self.rows.mint(s, smk, dek)?;
         fire(&self.on_smk_written);
-        Ok(())
+        Ok(minted)
     }
     fn deks(&self, s: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
         let found = self.rows.deks(s)?;
         fire(&self.on_deks_read);
         Ok(found)
     }
-    fn put_dek(&self, s: &SpaceId, e: Epoch, w: &[u8]) -> Result<(), KeyError> {
-        self.rows.put_dek(s, e, w)
+    fn add_dek(&self, s: &SpaceId, e: Epoch, w: &[u8]) -> Result<bool, KeyError> {
+        self.rows.add_dek(s, e, w)
     }
     fn drop_dek(&self, s: &SpaceId, e: Epoch) -> Result<(), KeyError> {
         self.rows.drop_dek(s, e)
@@ -194,4 +194,45 @@ fn a_rotation_that_lost_takes_the_next_epoch() {
         b"under 2"
     );
     assert_eq!(minted, 3, "each rotation answers an epoch of its own");
+}
+
+/// Data keys whose SMK is gone open nothing, and a mint beside them would
+/// leave one of them the current epoch. Refused, and nothing is written.
+#[test]
+fn data_keys_with_no_space_key_are_refused_by_name() {
+    /// Custody whose SMK row is lost.
+    struct NoSmk(Arc<MemoryKeyStore>);
+    impl WrappedKeyStore for NoSmk {
+        fn smk(&self, _: &SpaceId) -> Result<Option<Vec<u8>>, KeyError> {
+            Ok(None)
+        }
+        fn mint(&self, s: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
+            self.0.mint(s, smk, dek)
+        }
+        fn deks(&self, s: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
+            self.0.deks(s)
+        }
+        fn add_dek(&self, s: &SpaceId, e: Epoch, w: &[u8]) -> Result<bool, KeyError> {
+            self.0.add_dek(s, e, w)
+        }
+        fn drop_dek(&self, s: &SpaceId, e: Epoch) -> Result<(), KeyError> {
+            self.0.drop_dek(s, e)
+        }
+        fn drop_space(&self, s: &SpaceId) -> Result<(), KeyError> {
+            self.0.drop_space(s)
+        }
+    }
+    let rows = Arc::new(MemoryKeyStore::new());
+    plain(&rows).create_space(&acme()).expect("custody");
+    let before = rows.deks(&acme()).expect("deks");
+
+    let refused = LocalKeyProvider::new(MASTER, Box::new(NoSmk(rows.clone())))
+        .create_space(&acme())
+        .expect_err("nothing to mint beside");
+
+    assert!(
+        refused.to_string().contains("no space master key"),
+        "{refused}"
+    );
+    assert_eq!(rows.deks(&acme()).expect("deks"), before);
 }

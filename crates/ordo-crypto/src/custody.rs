@@ -680,6 +680,9 @@ pub trait KeyProvider: Send + Sync {
     /// Rotation does not re-seal: old epochs stay live and readable until
     /// a re-seal job reports zero remaining references, at which point the
     /// epoch may be retired and (subject to the undo horizon) destroyed.
+    ///
+    /// Two rotations at once mint two epochs. The answer is this caller's
+    /// own, and the one it replaced is the number before it.
     fn rotate(&self, space: &SpaceId, reason: &str) -> Result<Epoch, KeyError>;
 
     /// Mint custody for a space that has none: its space master key, and
@@ -693,7 +696,9 @@ pub trait KeyProvider: Send + Sync {
     /// **Idempotent.** A space that already has an SMK keeps the one it
     /// has and this answers `Ok`. Minting a second one would strand every
     /// payload sealed under the first, which is the failure a provisioning
-    /// retry after a crash would otherwise cause every time.
+    /// retry after a crash would otherwise cause every time. The same holds
+    /// for two callers at once, on one replica or on two: one mints, and the
+    /// other keeps what it finds.
     ///
     /// # A required method, not a defaulted one
     ///
@@ -776,10 +781,26 @@ pub trait KeyProvider: Send + Sync {
 pub trait WrappedKeyStore: Send + Sync {
     /// The space's wrapped SMK, if custody exists.
     fn smk(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, KeyError>;
-    fn put_smk(&self, space: &SpaceId, wrapped: &[u8]) -> Result<(), KeyError>;
+    /// Give a space that holds **no key at all** its wrapped SMK and epoch
+    /// 1's wrapped DEK, both or neither. `false` when it already held any
+    /// key: nothing was written, and the next read answers what is there.
+    ///
+    /// One act, and never an overwrite. As two writes that each replaced
+    /// what they found, two callers minting at once left the first one's
+    /// values unopenable, and a crash between them left a space with an SMK
+    /// and nothing to seal under (2026-12-30).
+    fn mint(&self, space: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError>;
     /// Wrapped DEKs by epoch, ascending.
     fn deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError>;
-    fn put_dek(&self, space: &SpaceId, epoch: Epoch, wrapped: &[u8]) -> Result<(), KeyError>;
+    /// Add one epoch's wrapped DEK to a space that has an SMK. `false` when
+    /// the epoch is taken or the SMK is gone: nothing was written, and the
+    /// next [`Self::deks`] answers what the backing store holds, so the
+    /// caller can choose again.
+    ///
+    /// There is no method that replaces a key. Nothing needs one: a new key
+    /// is a new epoch, and a master re-wrap keeps the key and changes only
+    /// what it is wrapped under.
+    fn add_dek(&self, space: &SpaceId, epoch: Epoch, wrapped: &[u8]) -> Result<bool, KeyError>;
     fn drop_dek(&self, space: &SpaceId, epoch: Epoch) -> Result<(), KeyError>;
     /// Remove the space's SMK and every DEK under it, in one act.
     ///
@@ -813,12 +834,16 @@ impl WrappedKeyStore for MemoryKeyStore {
     fn smk(&self, space: &SpaceId) -> Result<Option<Vec<u8>>, KeyError> {
         Ok(self.smks.lock().expect("key store").get(space).cloned())
     }
-    fn put_smk(&self, space: &SpaceId, wrapped: &[u8]) -> Result<(), KeyError> {
-        self.smks
-            .lock()
-            .expect("key store")
-            .insert(space.clone(), wrapped.to_vec());
-        Ok(())
+    fn mint(&self, space: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
+        // Both locks for the whole act, in `drop_space`'s order.
+        let mut smks = self.smks.lock().expect("key store");
+        let mut deks = self.deks.lock().expect("key store");
+        if smks.contains_key(space) || deks.keys().any(|(s, _)| s == space) {
+            return Ok(false);
+        }
+        smks.insert(space.clone(), smk.to_vec());
+        deks.insert((space.clone(), 1), dek.to_vec());
+        Ok(true)
     }
     fn deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
         Ok(self
@@ -830,12 +855,15 @@ impl WrappedKeyStore for MemoryKeyStore {
             .map(|((_, e), v)| (*e, v.clone()))
             .collect())
     }
-    fn put_dek(&self, space: &SpaceId, epoch: Epoch, wrapped: &[u8]) -> Result<(), KeyError> {
-        self.deks
-            .lock()
-            .expect("key store")
-            .insert((space.clone(), epoch), wrapped.to_vec());
-        Ok(())
+    fn add_dek(&self, space: &SpaceId, epoch: Epoch, wrapped: &[u8]) -> Result<bool, KeyError> {
+        let smks = self.smks.lock().expect("key store");
+        let mut deks = self.deks.lock().expect("key store");
+        let key = (space.clone(), epoch);
+        if !smks.contains_key(space) || deks.contains_key(&key) {
+            return Ok(false);
+        }
+        deks.insert(key, wrapped.to_vec());
+        Ok(true)
     }
     fn drop_dek(&self, space: &SpaceId, epoch: Epoch) -> Result<(), KeyError> {
         self.deks
@@ -914,19 +942,44 @@ impl LocalKeyProvider {
     /// key; this exists because the conformance fixture's blind-index
     /// digests are baked into its seed file, so its SMK has to be the same
     /// on every run or every seeded digest becomes unmatchable.
+    ///
+    /// The key is used only when the space has none. One that has custody,
+    /// or gains it from another caller while this one runs, keeps its own.
+    /// A space with an SMK and no data key, which a crash could leave before
+    /// the two were written together, is given epoch 1 under the SMK it has.
     pub fn create_space_with(&self, space: &SpaceId, smk: [u8; 32]) -> Result<(), KeyError> {
-        if self.store.smk(space)?.is_some() {
-            return Ok(());
+        if self.store.smk(space)?.is_none() {
+            let wrapped = self.wrap(&self.master, &smk, "smk", &space.0);
+            if self
+                .store
+                .mint(space, &wrapped, &self.new_dek(space, 1, &smk))?
+            {
+                return Ok(());
+            }
         }
+        if !self.store.deks(space)?.is_empty() {
+            // Data keys with no SMK over them open nothing, and minting
+            // beside them would make one of them the current epoch.
+            return match self.store.smk(space)? {
+                Some(_) => Ok(()),
+                None => Err(KeyError::broken(format!(
+                    "space `{}` has data keys and no space master key, so no custody was \
+                     minted. Restore its space master key from a backup, or remove \
+                     its data keys, which open nothing without it",
+                    space.0
+                ))),
+            };
+        }
+        let smk = self.smk_of(space)?;
         self.store
-            .put_smk(space, &self.wrap(&self.master, &smk, "smk", &space.0))?;
-        let dek = random32();
-        self.store.put_dek(
-            space,
-            1,
-            &self.wrap(&smk, &dek, "dek", &format!("{}:1", space.0)),
-        )?;
-        Ok(())
+            .add_dek(space, 1, &self.new_dek(space, 1, &smk))?;
+        // Whoever added it, there is one now, or this says there is none.
+        self.current_epoch(space).map(|_| ())
+    }
+
+    /// A fresh random DEK for `epoch`, wrapped under the space's SMK.
+    fn new_dek(&self, space: &SpaceId, epoch: Epoch, smk: &[u8; 32]) -> Vec<u8> {
+        self.wrap(smk, &random32(), "dek", &format!("{}:{epoch}", space.0))
     }
 
     fn wrap(&self, under: &[u8; 32], key: &[u8; 32], kind: &str, ctx: &str) -> Vec<u8> {
@@ -1110,18 +1163,29 @@ impl KeyProvider for LocalKeyProvider {
     }
 
     fn rotate(&self, space: &SpaceId, _reason: &str) -> Result<Epoch, KeyError> {
-        let smk = self.smk_of(space)?;
-        let next = self
-            .current_epoch(space)?
-            .checked_add(1)
-            .ok_or_else(|| KeyError::broken("epoch space exhausted; re-tag required"))?;
-        let dek = random32();
-        self.store.put_dek(
-            space,
-            next,
-            &self.wrap(&smk, &dek, "dek", &format!("{}:{next}", space.0)),
-        )?;
-        Ok(next)
+        let mut current = self.current_epoch(space)?;
+        loop {
+            let smk = self.smk_of(space)?;
+            let next = current
+                .checked_add(1)
+                .ok_or_else(|| KeyError::broken("epoch space exhausted; re-tag required"))?;
+            if self
+                .store
+                .add_dek(space, next, &self.new_dek(space, next, &smk))?
+            {
+                return Ok(next);
+            }
+            // Another caller took that epoch. Its rotation may be older than
+            // what this one was asked for (a revocation since), so this one
+            // still mints its own, after it.
+            let seen = self.current_epoch(space)?;
+            if seen <= current {
+                return Err(KeyError::broken(format!(
+                    "epoch {next} was refused and the newest epoch is still {seen}"
+                )));
+            }
+            current = seen;
+        }
     }
 
     fn destroy_epoch(&self, space: &SpaceId, epoch: Epoch) -> Result<(), KeyError> {

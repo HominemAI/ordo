@@ -341,9 +341,11 @@ pub async fn enqueue_rotation(
     reason: &str,
     now: u64,
 ) -> Result<Epoch, ResealError> {
-    let from = keys.current_epoch(space)?;
     let to = keys.rotate(space, reason)?;
-    enqueue_pass(pool, space, from, to, reason, now).await?;
+    // The epoch this rotation replaced, which is the one before its own.
+    // Read before the rotation it could be older: another rotation may land
+    // in between, and its epoch would be left with no pass.
+    enqueue_pass(pool, space, to - 1, to, reason, now).await?;
     Ok(to)
 }
 

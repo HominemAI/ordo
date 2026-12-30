@@ -683,7 +683,7 @@ async fn replay(host: &crate::wire::Host, flags: &Flags) -> Outcome {
         // A move in its soak, run again: nothing moved this time.
     } else if row["pinned"].is_null() {
         out.push_str("pinned     not yet: a backfill is still running; replay again to resume\n");
-    } else if row["pinned"]["to"] != row["to"] {
+    } else if row["to"].is_string() && row["pinned"]["to"] != row["to"] {
         out.push_str(&format!(
             "pinned     {} for now (was {}): a backfill is still running; replay again to resume\n",
             row["pinned"]["to"].as_str().unwrap_or("?"),

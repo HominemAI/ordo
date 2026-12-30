@@ -2153,8 +2153,11 @@ impl Executor {
         if let (Some(space), Some(fence)) = (self.pool.charged_space(), fence) {
             let held = self.pool.pin_epoch();
             if held < Some(fence)
-                && !migrate::places_moved(&self.schema, &migrate::held_places_at(tx).await?)
-                    .is_empty()
+                && !places_history::places_moved(
+                    &self.schema,
+                    &places_history::held_places_at(tx).await?,
+                )
+                .is_empty()
             {
                 return Err(PoolError::PinMoved {
                     space: space.to_string(),

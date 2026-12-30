@@ -4091,7 +4091,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
                 text("chunkRows", 12, false),
                 text("soak", 16, false),
             ],
-            &["tenant", "from", "to", "steps", "pinned", "move"],
+            &["tenant", "from", "to", "steps", "note", "pinned", "move"],
         ),
         spec(
             REVERT_SOAK,

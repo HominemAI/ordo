@@ -2316,3 +2316,4 @@
 {"seq": 2319, "item": "a-quarantined-worker-has-no-way", "ask": 0, "at": "2026-12-30T09:38:09Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2320, "item": "direct-evolve-run-leaves-old-writes-unfenced", "ask": 1, "at": "2026-12-30", "status": "decided", "text": "yes", "source": "record", "read": true}
 {"seq": 2321, "item": "a-put-that-leaves-out-a", "ask": 1, "at": "2026-12-30", "status": "decided", "text": "Yes.", "source": "record", "read": true}
+{"seq": 2322, "item": "a-quarantined-worker-has-no-way", "ask": 1, "at": "2026-12-30", "status": "decided", "text": "Retries should be allowed for the possibility of self-heal.", "source": "record", "read": true}

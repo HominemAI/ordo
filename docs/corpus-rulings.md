@@ -12812,3 +12812,11 @@ Task `direct-evolve-run-leaves-old-writes-unfenced`, ask 1 ("PR 295 makes a dire
 Task `a-put-that-leaves-out-a`, ask 1 ("When a put updates an existing row and leaves out a field that has a default, should the stored value be kept?", recommendation: yes): "Yes."
 
 The lead's account, not the owner's words: after amounts are converted no row says which places it is at, so the version before must stop writing in the conversion's own transaction; a hold at activation cannot repair it. "Active" still waits for the activation. The answer covers the money rescale that was asked, and the lead reads a decimal going to fewer places as the same case because PR 295 treats them with one mechanism; fills are not covered by it. For `put`, the default is for a row being created; on an existing row an omitted field is left alone, which also stops a `today` or `newid` default from moving on every put.
+
+## 2026-12-30: a quarantined host job retries
+
+The owner, in conversation, on the board task `a-quarantined-worker-has-no-way` ("Should a quarantined worker try again by itself after a wait, with the wait as a setting?"): "Retries should be allowed for the possibility of self-heal." On the board the same day: "Restarting a whole system for 1 worker is not effective design."
+
+The owner also asked for a design, not yet a ruling on its content: "run an antagonistic agent that takes the conditions under which these jobs affect the system and designs around them where needed to further limit the scope of that impact (even splitting if needed) and making sure that there are records of lost work. [...] Also consider how this works accross replicas."
+
+The lead's account, not the owner's words: the wait, its default and whether any job may stay off are not ruled; they come back as asks from the design.

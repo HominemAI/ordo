@@ -2307,3 +2307,4 @@
 {"seq": 2310, "item": "last-try-write-blocks-every-tenant", "ask": 0, "at": "2026-12-29", "status": "decided", "text": "Go ahead and merge.", "source": "record", "read": true}
 {"seq": 2311, "item": "dl-spec-gaps", "ask": 7, "at": "2026-12-30T01:56:41Z", "status": "open", "text": "save it for roadmap", "source": "page", "read": true}
 {"seq": 2312, "item": "the-cli-s-db-mode-goes", "ask": 5, "at": "2026-12-29", "status": "decided", "text": "Okay do the fix now. And merge", "source": "record", "read": true}
+{"seq": 2313, "item": "worker-quarantined-as-the-database-returns", "ask": 0, "at": "2026-12-30", "status": "decided", "text": "Merge", "source": "record", "read": true}

@@ -2325,3 +2325,6 @@
 {"seq": 2328, "item": "a-quarantined-worker-has-no-way", "ask": 5, "at": "2026-12-30T09:53:41Z", "status": "open", "text": "yes", "source": "page", "read": true}
 {"seq": 2329, "item": "a-quarantined-worker-has-no-way", "ask": 6, "at": "2026-12-30T09:53:46Z", "status": "open", "text": "ok", "source": "page", "read": true}
 {"seq": 2330, "item": "a-quarantined-worker-has-no-way", "ask": 7, "at": "2026-12-30T09:53:54Z", "status": "open", "text": "ok", "source": "page", "read": true}
+{"seq": 2331, "item": "a-quarantined-worker-has-no-way", "ask": 5, "at": "2026-12-30", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2332, "item": "a-quarantined-worker-has-no-way", "ask": 6, "at": "2026-12-30", "status": "decided", "text": "ok", "source": "record", "read": true}
+{"seq": 2333, "item": "a-quarantined-worker-has-no-way", "ask": 7, "at": "2026-12-30", "status": "decided", "text": "ok", "source": "record", "read": true}

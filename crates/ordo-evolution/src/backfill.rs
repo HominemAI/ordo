@@ -98,10 +98,12 @@ use ordo_commandlog::{
     backfill_row_hash, Actor, BackfillAudit, BackfillRecord, Command, CommandGroup, CommandId,
     CommandKind, SpaceId, Timestamp, BACKFILL_COMPONENT,
 };
+use ordo_exec::creators::{Creators, LogUnread};
 use ordo_exec::{sql_lit, OpClass, Pool, PoolError};
 use ordo_schema::ddl::q;
 use serde_json::{json, Value};
 
+use crate::creator_grants::{self, CreatorGrants, OwnersOnly};
 use crate::schema_apply::{BackfillStep, FillMapping};
 
 /// `$backfills`, `$backfill_spaces` and `$backfill_failures`, in the
@@ -636,6 +638,10 @@ pub enum BackfillRefusal {
     /// A sealed backfill (increment 13) could not take a key lease, seal
     /// or open a value. Names the space, never a value.
     Seal { space: String, why: String },
+    /// The step gives each row to who made it (A6), and a tenant's command
+    /// log could not be read for that: it does not verify, or a newer Ordo
+    /// wrote an entry. Names the space and the entry, never what it holds.
+    LogUnread { entity: String, why: String },
     /// A database fault outside a chunk.
     Store(String),
     /// A backfill setting's value is not one it takes.
@@ -658,6 +664,7 @@ impl BackfillRefusal {
             BackfillRefusal::Listed { .. } => "backfill_rows_listed",
             BackfillRefusal::TreeBroken { .. } => "tree_rows_broken",
             BackfillRefusal::Seal { .. } => "backfill_seal_failed",
+            BackfillRefusal::LogUnread { .. } => "creator_log_unread",
             BackfillRefusal::Store(_) => "store_failed",
             BackfillRefusal::Setting { .. } | BackfillRefusal::Reason(_) => "invalid_param",
         }
@@ -768,6 +775,14 @@ impl std::fmt::Display for BackfillRefusal {
                 "backfill_seal_failed: space `{space}`: {why}. Nothing in the chunk was \
                  sealed, and the plaintext column is kept. Run the step again on a node with \
                  the deployment's key custody; it resumes from its cursor"
+            ),
+            BackfillRefusal::LogUnread { entity, why } => write!(
+                f,
+                "creator_log_unread: `{entity}` gains `acl`, and who made each row is read from \
+                 the tenant's command log, which cannot be trusted: {why}. No row of the chunk \
+                 was given to anyone, and the version before the step still serves. `ordo verify` \
+                 checks the log. Run the step again on the newest Ordo once the log verifies, or \
+                 leave this tenant on the version it serves"
             ),
             BackfillRefusal::Store(e) => write!(f, "store_failed: {e}"),
             BackfillRefusal::Setting {
@@ -1043,6 +1058,9 @@ pub struct Progress {
     /// A function fill: rows that took the plan's fallback (`else`), as
     /// the list records them.
     pub fallbacks: Vec<ListedRow>,
+    /// An entity that gains `acl`: what its rows were given
+    /// ([`Backfill::access_report`]).
+    pub access: Option<Value>,
 }
 
 impl Progress {
@@ -1068,9 +1086,20 @@ impl Progress {
                     .collect(),
             );
         }
+        if let Some(a) = &self.access {
+            j["access"] = a.clone();
+        }
         j
     }
 }
+
+/// Each tenant's command log as an `acl` step has read it, by the entity
+/// and the space. Kept through a move, so the walk with writes held reads
+/// only what was written since the walk before it.
+pub type CreatorLogs = Arc<tokio::sync::Mutex<BTreeMap<(String, String), Creators>>>;
+
+/// The list's outcome for a row only the tenant's owners reach.
+const OWNERS_ONLY: &str = "owners_only";
 
 /// What one chunk did.
 enum Chunk {
@@ -1200,6 +1229,9 @@ impl<'a> Backfill<'a> {
     /// What one row's content hash reads: the column filled, or a copied
     /// row whole.
     fn value(&self) -> String {
+        if let Some(g) = self.fill.creator() {
+            return g.granted_sql();
+        }
         if let Some((_, _, columns, _)) = self.fill.merge_from() {
             return format!(
                 "json_build_array({})::text",
@@ -1329,6 +1361,7 @@ impl<'a> Backfill<'a> {
             ended: g(0).as_deref() == Some("done"),
             listed: 0,
             fallbacks: Vec::new(),
+            access: None,
         })
     }
 
@@ -1438,6 +1471,11 @@ impl<'a> Backfill<'a> {
     /// A function fill whose list holds rows (state `listed`) walks again
     /// from the first row: only what is still empty is called again.
     pub async fn run(&self) -> Result<Progress, BackfillRefusal> {
+        self.run_with(&CreatorLogs::default()).await
+    }
+
+    /// [`Self::run`], with the command logs an `acl` step has read already.
+    pub async fn run_with(&self, logs: &CreatorLogs) -> Result<Progress, BackfillRefusal> {
         let start = self.ensure().await?;
         if start.finished() {
             return Ok(start);
@@ -1471,7 +1509,7 @@ impl<'a> Backfill<'a> {
             let step = if function.is_some() {
                 self.function_chunk(n, &mut listed_now).await
             } else {
-                self.chunk(n).await
+                self.chunk(n, logs).await
             };
             match step {
                 Ok(Chunk::Advanced { rows }) => {
@@ -1496,6 +1534,7 @@ impl<'a> Backfill<'a> {
                     e @ (BackfillRefusal::Function { .. }
                     | BackfillRefusal::Seal { .. }
                     | BackfillRefusal::TreeBroken { .. }
+                    | BackfillRefusal::LogUnread { .. }
                     | BackfillRefusal::Dead { .. }),
                 ) => {
                     self.pool
@@ -1588,6 +1627,10 @@ impl<'a> Backfill<'a> {
         p.ended = ended;
         p.listed = listed;
         p.fallbacks = fallbacks;
+        if ended {
+            self.forget_gone_rows().await?;
+        }
+        p.access = self.access_report().await?;
         Ok(p)
     }
 
@@ -1612,7 +1655,10 @@ impl<'a> Backfill<'a> {
     }
 
     /// One chunk, in one transaction with its cursor.
-    async fn chunk(&self, n: u32) -> Result<Chunk, BackfillRefusal> {
+    async fn chunk(&self, n: u32, logs: &CreatorLogs) -> Result<Chunk, BackfillRefusal> {
+        if let Some(g) = self.fill.creator() {
+            self.read_logs(g, n, logs).await?;
+        }
         let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
         let ms = self.settings.chunk_timeout.as_millis().max(1);
         tx.rows(&format!("SET LOCAL statement_timeout = {ms}"))
@@ -1727,6 +1773,10 @@ impl<'a> Backfill<'a> {
                     sp = q(SPACE),
                 ))
                 .await?;
+            }
+            // An entity that gains `acl`: each row's creator, from the log.
+            (FillMapping::Creator(g), _) => {
+                self.grant_chunk(&tx, g, &range, logs).await?;
             }
             (FillMapping::Seal, _) => {
                 self.seal_chunk(&tx, &range).await?;
@@ -2109,7 +2159,6 @@ impl<'a> Backfill<'a> {
         a: &ordo_exec::overlay::PartAccess,
         rows: &[Vec<Option<String>>],
     ) -> Result<(), BackfillRefusal> {
-        let at = Timestamp(now());
         let mut by_space: BTreeMap<String, Vec<ordo_commandlog::Image>> = BTreeMap::new();
         for r in rows {
             let cell = |i: usize| r.get(i).cloned().flatten();
@@ -2133,23 +2182,40 @@ impl<'a> Backfill<'a> {
             .collect();
             by_space.entry(space).or_default().push(img);
         }
+        self.log_grants(tx, &a.to, by_space, CommandKind::Create)
+            .await
+    }
+
+    /// One group per space, a command per access row of `link`: made, or
+    /// taken back, by the move's step ([`grant_copy_actor`]).
+    async fn log_grants(
+        &self,
+        tx: &ordo_exec::TxConn,
+        link: &str,
+        by_space: BTreeMap<String, Vec<ordo_commandlog::Image>>,
+        kind: CommandKind,
+    ) -> Result<(), BackfillRefusal> {
+        let at = Timestamp(now());
         for (space, images) in by_space {
             let correlation = ordo_secevent::correlation::mint();
             let commands = images
                 .into_iter()
                 .enumerate()
-                .map(|(i, img)| Command {
-                    id: CommandId(format!("{}-{i}", correlation.0)),
-                    space: SpaceId(space.clone()),
-                    entity: a.to.clone(),
-                    row_id: match img.get("id") {
-                        Some(ordo_commandlog::Value::Id(s)) => s.clone(),
-                        _ => String::new(),
-                    },
-                    kind: CommandKind::Create,
-                    before: None,
-                    after: Some(img),
-                    at,
+                .map(|(i, img)| {
+                    let made = kind == CommandKind::Create;
+                    Command {
+                        id: CommandId(format!("{}-{i}", correlation.0)),
+                        space: SpaceId(space.clone()),
+                        entity: link.to_string(),
+                        row_id: match img.get("id") {
+                            Some(ordo_commandlog::Value::Id(s)) => s.clone(),
+                            _ => String::new(),
+                        },
+                        kind,
+                        before: (!made).then(|| img.clone()),
+                        after: made.then_some(img),
+                        at,
+                    }
                 })
                 .collect();
             let group = CommandGroup {
@@ -2163,9 +2229,302 @@ impl<'a> Backfill<'a> {
             };
             tx.append_group(&group)
                 .await
-                .map_err(|e| BackfillRefusal::Store(format!("the copied grants: {e}")))?;
+                .map_err(|e| BackfillRefusal::Store(format!("the step's grants: {e}")))?;
         }
         Ok(())
+    }
+
+    /// Read the command log of each space the next chunk walks, before the
+    /// chunk locks a row: the first read may be the whole log.
+    async fn read_logs(
+        &self,
+        g: &CreatorGrants,
+        n: u32,
+        logs: &CreatorLogs,
+    ) -> Result<(), BackfillRefusal> {
+        let after = self.after(&self.progress().await?.cursor);
+        let spaces = self
+            .pool
+            .rows(&format!(
+                "SELECT DISTINCT {sp} FROM (SELECT {sp} FROM {t} WHERE {after} \
+                 ORDER BY {sp}, \"id\" LIMIT {n}) c",
+                sp = q(SPACE),
+                t = self.table(),
+            ))
+            .await?;
+        let mut logs = logs.lock().await;
+        for space in creator_grants::ids(&spaces) {
+            self.read_on(g, &space, &mut logs).await?;
+        }
+        Ok(())
+    }
+
+    /// `space`'s log, read on to its end now.
+    async fn read_on<'l>(
+        &self,
+        g: &CreatorGrants,
+        space: &str,
+        logs: &'l mut BTreeMap<(String, String), Creators>,
+    ) -> Result<&'l Creators, BackfillRefusal> {
+        let log = logs
+            .entry((g.entity.clone(), space.to_string()))
+            .or_insert_with(|| g.creators(space));
+        match log.read_on(self.pool).await {
+            Ok(()) => Ok(log),
+            Err(LogUnread::Store(e)) => Err(e.into()),
+            Err(LogUnread::Broken(why)) => Err(BackfillRefusal::LogUnread {
+                entity: g.entity.clone(),
+                why,
+            }),
+        }
+    }
+
+    /// **One chunk of an entity that gains `acl`** (A6): the person who made
+    /// each row holds the access a create grants. A row with nobody to give
+    /// it to is listed, and loses what an earlier walk of this step gave
+    /// (its maker has left since). Each grant is on the log.
+    async fn grant_chunk(
+        &self,
+        tx: &ordo_exec::TxConn,
+        g: &CreatorGrants,
+        range: &str,
+        logs: &CreatorLogs,
+    ) -> Result<(), BackfillRefusal> {
+        // A row read here has committed with its entry, so the log read
+        // after it holds that entry.
+        let rows = tx
+            .rows(&format!(
+                "SELECT {sp}, \"id\" FROM {t} WHERE {range} ORDER BY {sp}, \"id\" FOR KEY SHARE",
+                sp = q(SPACE),
+                t = self.table(),
+            ))
+            .await?;
+        let mut by_space: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for r in rows {
+            if let [Some(s), Some(id)] = &r[..] {
+                by_space.entry(s.clone()).or_default().push(id.clone());
+            }
+        }
+        let mut logs = logs.lock().await;
+        let mut made = BTreeMap::new();
+        for (space, ids) in &by_space {
+            let log = self.read_on(g, space, &mut logs).await?;
+            // Held to the commit: a person who leaves meanwhile waits.
+            let members = match creator_grants::makers_sql(log, space, ids) {
+                Some(sql) => creator_grants::ids(&tx.rows(&format!("{sql} FOR SHARE")).await?),
+                None => Default::default(),
+            };
+            let mut give = Vec::new();
+            let mut left = Vec::new();
+            for id in ids {
+                match creator_grants::decide(log, &members, id) {
+                    Ok(person) => give.push((g.id_of(id), id.as_str(), person)),
+                    Err(why) => left.push((id.as_str(), why)),
+                }
+            }
+            if !give.is_empty() {
+                let given: Vec<_> = give.iter().map(|(a, r, m)| (a.as_str(), *r, *m)).collect();
+                let new = creator_grants::ids(
+                    &tx.rows(&format!(
+                        "{} ON CONFLICT DO NOTHING RETURNING \"id\"",
+                        g.access.insert_sql(space, &given)
+                    ))
+                    .await?,
+                );
+                let images: Vec<_> = given
+                    .iter()
+                    .filter(|(a, ..)| new.contains(*a))
+                    .map(|(a, r, m)| g.access.image(a, r, m))
+                    .collect();
+                if !images.is_empty() {
+                    made.insert(space.clone(), images);
+                }
+            }
+            if !left.is_empty() {
+                let list = left
+                    .iter()
+                    .map(|(id, _)| sql_lit(id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.take_back_at(
+                    tx,
+                    g,
+                    &format!(
+                        "a.{} = {} AND a.{} IN ({list})",
+                        q(SPACE),
+                        sql_lit(space),
+                        q(&g.access.back)
+                    ),
+                )
+                .await?;
+            }
+            self.list_owners_only(tx, space, ids, &left).await?;
+        }
+        self.log_grants(tx, &g.access.link, made, CommandKind::Create)
+            .await
+    }
+
+    /// The list for `ids` of `space`: each row of `left` with why, and no
+    /// other. Names no person.
+    async fn list_owners_only(
+        &self,
+        tx: &ordo_exec::TxConn,
+        space: &str,
+        ids: &[String],
+        left: &[(&str, OwnersOnly)],
+    ) -> Result<(), BackfillRefusal> {
+        let all = ids
+            .iter()
+            .map(|i| sql_lit(i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tx.rows(&format!(
+            "DELETE FROM \"$backfill_failures\" WHERE {} AND \"space\" = {} \
+             AND \"row_id\" IN ({all})",
+            self.rows_key(),
+            sql_lit(space),
+        ))
+        .await?;
+        if left.is_empty() {
+            return Ok(());
+        }
+        let at = now();
+        let values = left
+            .iter()
+            .map(|(id, why)| {
+                format!(
+                    "({}, {}, {}, {}, {}, {}, {}, {}, 1, {at})",
+                    sql_lit(self.step),
+                    sql_lit(&self.fill.entity),
+                    sql_lit(&self.fill.field),
+                    sql_lit(space),
+                    sql_lit(id),
+                    sql_lit(OWNERS_ONLY),
+                    sql_lit(why.class()),
+                    sql_lit(&format!(
+                        "only the tenant's owners reach it: {}",
+                        why.words()
+                    )),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        tx.rows(&format!(
+            "INSERT INTO \"$backfill_failures\" (\"step\", \"entity\", \"field\", \"space\", \
+             \"row_id\", \"outcome\", \"class\", \"reason\", \"attempts\", \"at\") VALUES {values}"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Delete what this step granted at `at` and nobody wrote since
+    /// ([`CreatorGrants::take_back_sql`]), each on the log.
+    async fn take_back_at(
+        &self,
+        tx: &ordo_exec::TxConn,
+        g: &CreatorGrants,
+        at: &str,
+    ) -> Result<(), BackfillRefusal> {
+        let mut gone: BTreeMap<String, Vec<ordo_commandlog::Image>> = BTreeMap::new();
+        for r in tx.rows(&g.take_back_sql(at)).await? {
+            if let [Some(space), Some(id), Some(row), Some(member)] = &r[..] {
+                gone.entry(space.clone())
+                    .or_default()
+                    .push(g.access.image(id, row, member));
+            }
+        }
+        self.log_grants(tx, &g.access.link, gone, CommandKind::Delete)
+            .await
+    }
+
+    /// **A revert takes back what the step granted** in the space it walks,
+    /// and its list: the version before has no `acl`, and the next move
+    /// decides again. What a person granted or changed stays. Does nothing
+    /// for any other fill.
+    pub async fn take_back(&self) -> Result<(), BackfillRefusal> {
+        let Some(g) = self.fill.creator() else {
+            return Ok(());
+        };
+        let mine = match self.space {
+            Some(s) => format!("a.{} = {}", q(SPACE), sql_lit(s)),
+            None => "TRUE".into(),
+        };
+        let tx = self.pool.begin_for(OpClass::AddressedWrite).await?;
+        self.take_back_at(&tx, g, &mine).await?;
+        tx.rows(&format!(
+            "DELETE FROM \"$backfill_failures\" WHERE {}",
+            self.rows_key()
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A row listed for the owners and deleted since is off the list.
+    async fn forget_gone_rows(&self) -> Result<(), BackfillRefusal> {
+        if self.fill.creator().is_none() {
+            return Ok(());
+        }
+        self.pool
+            .rows(&format!(
+                "DELETE FROM \"$backfill_failures\" f WHERE {} AND NOT EXISTS (SELECT 1 FROM {t} \
+                 t WHERE t.{sp} = f.\"space\" AND t.\"id\" = f.\"row_id\")",
+                self.key_of("f"),
+                t = self.table(),
+                sp = q(SPACE),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// **What the rows of an entity that gains `acl` were given**: how many
+    /// the step granted, how many only the tenant's owners reach, by why,
+    /// and up to `backfill.max_failed_rows` of those rows. `ordo evolve
+    /// --failures` lists them too. No person is named. `None` for any other
+    /// fill.
+    pub async fn access_report(&self) -> Result<Option<Value>, BackfillRefusal> {
+        let Some(g) = self.fill.creator() else {
+            return Ok(None);
+        };
+        let number = |r: &ordo_exec::TextRow, i: usize| {
+            r.get(i)
+                .cloned()
+                .flatten()
+                .and_then(|n| n.parse::<i64>().ok())
+                .unwrap_or(0)
+        };
+        let granted = self.pool.rows(&g.count_sql(self.space)).await?;
+        let reasons = self
+            .pool
+            .rows(&format!(
+                "SELECT \"class\", count(*) FROM \"$backfill_failures\" WHERE {} \
+                 GROUP BY \"class\" ORDER BY \"class\"",
+                self.rows_key()
+            ))
+            .await?;
+        let rows = self
+            .pool
+            .rows(&format!(
+                "SELECT \"space\", \"row_id\", \"class\" FROM \"$backfill_failures\" WHERE {} \
+                 ORDER BY \"space\", \"row_id\" LIMIT {}",
+                self.rows_key(),
+                self.settings.max_failed_rows
+            ))
+            .await?;
+        let by_reason: serde_json::Map<String, Value> = reasons
+            .iter()
+            .filter_map(|r| Some((r.first().cloned().flatten()?, json!(number(r, 1)))))
+            .collect();
+        Ok(Some(json!({
+            "granted": granted.first().map_or(0, |r| number(r, 0)),
+            "ownersOnly": reasons.iter().map(|r| number(r, 1)).sum::<i64>(),
+            "byReason": by_reason,
+            "rows": rows.iter().map(|r| json!({
+                "space": r.first().cloned().flatten(),
+                "row": r.get(1).cloned().flatten(),
+                "class": r.get(2).cloned().flatten(),
+            })).collect::<Vec<_>>(),
+        })))
     }
 
     /// The plaintext column a sealed backfill reads.

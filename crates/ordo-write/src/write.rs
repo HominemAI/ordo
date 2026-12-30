@@ -53,6 +53,7 @@ use ordo_syntax::{
 };
 use serde_json::{json, Value};
 
+use crate::creator_access::{members_sql, CreatorAccess};
 use crate::refuse;
 pub use crate::write_fail::WriteFail;
 use crate::Fixture;
@@ -2556,42 +2557,20 @@ impl Fixture {
             None => false,
             Some(_) => self.caller_is_space_member(db, caller)?,
         };
-        if let Some(levels) = acl_root.filter(|_| grants) {
-            let top = levels.last().expect("acl has levels").clone();
-            let access = format!("{entity}Access");
-            let back = entity.strip_suffix('s').unwrap_or(entity).to_string();
-            let ae = self
-                .schema
-                .entity(&access)
-                .ok_or_else(|| format!("derived `{access}` missing"))?;
-            let aid = format!("{}_w{}", ae.key, log.mint());
+        if grants {
+            let access = CreatorAccess::of(&self.schema, entity)
+                .ok_or_else(|| format!("derived access entity of `{entity}` missing"))?;
+            let aid = format!("{}_w{}", access.key, log.mint());
             sql.push(format!(
-                "INSERT INTO {} ({}, {}, {}, {}, {}, {}) VALUES ({}, {}, {}, {}, {}, 1);",
-                q_ident(&access),
-                q_ident(ordo_schema::SPACE_COLUMN),
-                q_ident("id"),
-                q_ident(&back),
-                q_ident("member"),
-                q_ident("level"),
-                q_ident("rev"),
-                self.space_lit(),
-                sql_str(&aid),
-                sql_str(&id),
-                sql_str(caller),
-                sql_str(&top),
+                "{};",
+                access.insert_sql(&self.space().0, &[(&aid, &id, caller)])
             ));
-            let mut aimg: Image = BTreeMap::new();
-            aimg.insert("id".into(), LogValue::Id(aid.clone()));
-            aimg.insert("rev".into(), LogValue::Int(1));
-            aimg.insert(back, LogValue::Id(id.clone()));
-            aimg.insert("member".into(), LogValue::Id(caller.to_string()));
-            aimg.insert("level".into(), LogValue::Text(top));
             commands.push(PendingCommand {
-                entity_name: access,
-                row_id: aid,
+                row_id: aid.clone(),
+                entity_name: access.link.clone(),
                 kind: CommandKind::Create,
                 before: None,
-                after: Some(aimg),
+                after: Some(access.image(&aid, &id, caller)),
             });
         }
 
@@ -3970,14 +3949,7 @@ impl Fixture {
         if caller.is_empty() {
             return Ok(false);
         }
-        let rows = db.rows(&format!(
-            "SELECT {r} FROM {} WHERE {sp} AND {} = {} AND {r} IS NOT NULL",
-            q_ident("members"),
-            q_ident("id"),
-            sql_str(caller),
-            r = q_ident("role"),
-            sp = self.space_pred(),
-        ))?;
+        let rows = db.rows(&members_sql(&self.space().0, &[caller]))?;
         Ok(!rows.is_empty())
     }
 

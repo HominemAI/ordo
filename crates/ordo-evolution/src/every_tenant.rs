@@ -465,7 +465,9 @@ pub struct SoaksBack {
 /// `crate::rollouts::roll_back_soaks` opens a rollback for them, whose
 /// turns revert them through the checks a tenant's own revert runs
 /// ([`back_tenant`]). One tenant still reverts on its own (`ordo evolve
-/// --tenant <id> --revert`).
+/// --tenant <id> --revert`). Without `pools`, a step with a fill its
+/// catch-ups make is left to those turns too: its revert writes in the
+/// tenant's database (`crate::dual_writes::has_catch_up`).
 pub async fn revert_soaks_from(
     control: &Pool,
     pools: Option<&dyn PoolResolver>,
@@ -508,9 +510,10 @@ pub async fn revert_soaks_from(
     // A reverse function (D16) runs over each tenant's rows before its pin
     // moves back, with the node's functions: by the rollback's turns,
     // never inside the activation.
-    let (by_function, soaking): (Vec<_>, Vec<_>) = soaking
-        .into_iter()
-        .partition(crate::dual_writes::has_reverse_function);
+    let (by_function, soaking): (Vec<_>, Vec<_>) = soaking.into_iter().partition(|m| {
+        crate::dual_writes::has_reverse_function(m)
+            || (pools.is_none() && crate::dual_writes::has_catch_up(m))
+    });
     let by_function: Vec<String> = by_function.into_iter().map(|m| m.space).collect();
     let mut back = Vec::new();
     for m in soaking {

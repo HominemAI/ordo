@@ -422,7 +422,7 @@ or refused.
 | A3 | New field with a **constant literal** default | `ADD COLUMN … NOT NULL DEFAULT <lit>` | §9 calls this *constant backfill — additive, bulk write*. **[proposed] correction:** Postgres ≥11 stores the missing value in `pg_attribute.atthasmissing`, so this is metadata, not a bulk write, and needs no job, no barrier, and no chunk cursor. Class A, not B. |
 | A4 | New `index (a, b)` | `CREATE INDEX CONCURRENTLY` | `ddl.rs:396` states it constrains nothing. Non-transactional: the `implementation.md` invalid-index failure window applies. |
 | A5 | New op, changed op body, changed guard | none | Artifact-only. Grant-killing. |
-| A6 | New `acl (…)` on an entity | `CREATE TABLE` for the derived link entity + its composite unique | A1 in disguise. |
+| A6 | New `acl (…)` on an entity | `CREATE TABLE` for the derived link entity + its composite unique, then a backfill of the rows already there | With no rows, A1 in disguise. **Built 2026-12-29** (`forward-gaps` ask 4; `evolution-the-4-schema-changes-still` ask 1): over rows it needs a stored plan. Each row's creator, read from the tenant's command log, gets the top level, as at a create. A row the log names no person for, or a person who is not a member, gets no access row and is listed. `ordo apply` refuses it (`acl_needs_stored_plan`). |
 
 **A-note — the grant consequence, which is not a data question.** A2 and
 A5 move an op's manifest (`scope` is field-grain,

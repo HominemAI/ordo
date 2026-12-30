@@ -1,3 +1,4 @@
+use super::acl::{acl_needs_stored_plan, acl_steps, acl_with_rename, gained_acl, opens};
 use super::assessed::Assessed;
 use super::choices::{Choices, FillMapping};
 use super::conversions::{json_conversion, json_conversion_steps, places_steps, places_unstated};
@@ -79,6 +80,15 @@ pub async fn triage_with(
                 .rows;
             rows.insert(e.name.clone(), n);
         }
+        // An entity that gains `acl`: the rows are its own, not its new
+        // access entity's.
+        if let Some(g) = gained_acl(schema, live, &e.name) {
+            let n = migrate::extent(pool, &g.entity)
+                .await
+                .map_err(|x| format!("counting `{}`: {x}", g.entity))?
+                .rows;
+            rows.insert(g.entity, n);
+        }
     }
     triage_counted(schema, live, assessed, choices, version, &rows)
 }
@@ -109,6 +119,13 @@ pub fn triage_counted(
         version,
         arriving: &arriving,
         indexing: &indexing,
+        renamed: assessed
+            .iter()
+            .filter_map(|a| match &a.change {
+                Change::RenameEntity { entity, .. } => Some(entity.clone()),
+                _ => None,
+            })
+            .collect(),
     };
     let mut out = TriageOut::default();
     for a in assessed {
@@ -148,6 +165,8 @@ pub(super) struct TriageCx<'a> {
     version: &'a str,
     arriving: &'a BTreeSet<(String, String)>,
     indexing: &'a BTreeSet<(String, String)>,
+    /// The entities this step renames, by their new names.
+    renamed: BTreeSet<String>,
 }
 
 /// What the triage gathers, change by change, before the close is held.
@@ -291,7 +310,39 @@ pub(super) fn triage_change(
     };
     let alter = |sql: String| alter_step(c, e, sql);
     match c {
-        Change::AddEntity { .. } => add_entity_steps(schema, c, e, out)?,
+        Change::AddEntity { entity } => {
+            let root = ordo_schema::acl_link_root(schema, entity);
+            if let Some(root) = root.filter(|r| cx.renamed.contains(r)) {
+                out.refused.push(acl_with_rename(c, &root));
+                return Ok(());
+            }
+            let gains = gained_acl(schema, live, entity);
+            let held = gains
+                .as_ref()
+                .and_then(|g| rows.get(&g.entity).copied())
+                .unwrap_or(0);
+            match gains {
+                Some(g) if !choices.stored && held > 0 => {
+                    out.refused.push(acl_needs_stored_plan(c, &g.entity, held));
+                }
+                Some(g) if choices.stored => {
+                    add_entity_steps(schema, c, e, out)?;
+                    let (open, backfill, close) = acl_steps(c, schema, e, g);
+                    out.steps.extend(open);
+                    out.backfills.push(backfill);
+                    out.after.extend(close);
+                }
+                _ => add_entity_steps(schema, c, e, out)?,
+            }
+        }
+        // The same step run again after its expand: its stored receipt
+        // holds the backfill and the end ([`crate::evolve`]).
+        Change::RequireField { field, .. } if opens(schema, e, field) => {
+            if let (false, Some(g)) = (choices.stored, gained_acl(schema, live, &e.name)) {
+                let held = rows.get(&g.entity).copied().unwrap_or(0);
+                out.refused.push(acl_needs_stored_plan(c, &g.entity, held));
+            }
+        }
         Change::AddOptionalField { field, .. } | Change::AddConstantField { field, .. } => {
             add_field_steps(c, e, field, live_rows, out)?
         }

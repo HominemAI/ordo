@@ -1949,7 +1949,10 @@ async fn restore_profile(
     let space = exec.space.0.clone();
     // The space is in the key, as for every batch.
     let key = format!("import/{}/{}/{}/0", space, req.name, PROFILE_MARKER);
-    let correlation = format!("cg_import_{}", crate::export::bundle_digest(key.as_bytes()));
+    let correlation = format!(
+        "{IMPORT_PREFIX}{}",
+        crate::export::bundle_digest(key.as_bytes())
+    );
     let log = Arc::new(Mutex::new(import_log(&correlation)));
     let fingerprint = plan.fingerprint.clone();
     let outcome = exec
@@ -2094,7 +2097,10 @@ async fn run_batch(
     // re-run would build carries the same correlation as the one that
     // committed — which keeps a chain read of a resumed import indis-
     // tinguishable from an uninterrupted one.
-    let correlation = format!("cg_import_{}", crate::export::bundle_digest(key.as_bytes()));
+    let correlation = format!(
+        "{IMPORT_PREFIX}{}",
+        crate::export::bundle_digest(key.as_bytes())
+    );
 
     // Kept for the refusal's sake: the closure takes the rows and the
     // error path still has to name the batch it was refusing.
@@ -2162,6 +2168,10 @@ async fn run_batch(
         }),
     }
 }
+
+/// What every import batch's correlation starts with. The batch is logged
+/// as its caller's, who brought the rows in and did not make them.
+pub const IMPORT_PREFIX: &str = "cg_import_";
 
 /// A write log for one batch.
 ///

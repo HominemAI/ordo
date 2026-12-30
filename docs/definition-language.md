@@ -2144,6 +2144,23 @@ entity customers (key: cust, prev: clients) {
     tenant's empty rows do not hold back another.
   - A later version that requires it again is a new required field over rows:
     state `--fill`.
+- **`acl` is added to an entity that has rows** (built 2026-12-29). Add the
+  `acl` line and run the stored plan (`ordo evolve`, a tenant's move or a
+  rollout).
+  - Each row's creator gets the top level on it, as at a create (§acl,
+    "Bootstrap"). The creator is read from the tenant's command log, under
+    each name the entity had and the entity it was split from.
+  - These rows get no access row, so only the tenant's owners reach them: a
+    row whose creation is pruned from the log, one made by an import, a
+    routine or the system, and one made by a person who is not a member now
+    (a guest, or one who left or was erased).
+  - The receipt counts those rows and lists each with why. The pre-check
+    gives the counts per tenant. Neither names a person.
+  - Each grant is on the tenant's log, by the system and the step.
+  - A log that does not verify stops its own tenant and no other.
+  - A revert in the soak takes back what the step granted. A grant a person
+    made or changed stays. Access a person took away from a creator does not
+    come back at the next move.
 - **An entity becomes a tree** (built 2026-12-29). Declare the parent ref
   first, without `tree`, and set it on the rows. Then add `tree` in the next
   version:
@@ -2442,6 +2459,9 @@ serving, nothing is checked and the program is created as declared:
 | `split_needs_stored_plan`, `split_needs_move` | an entity split through `ordo apply`, or `ordo evolve --run` |
 | `entity_split_needs_whole` | two or more entities `(prev: x)` with `x` gone |
 | `fill_required` | a new required field whose default is worked out at the write (a sealed field's is), with no `--fill` for the rows already there |
+| `acl_needs_stored_plan` | `acl` added through `ordo apply` to an entity with rows |
+| `acl_with_rename` | `acl` added to an entity the same version renames |
+| `creator_log_unread` | `acl` added, and a tenant's command log does not verify |
 | `tree_parent_required` | `tree` on an entity that had no parent ref in the version before |
 | `tree_needs_stored_plan` | an entity made a tree through `ordo apply` |
 | `tree_rows_broken` | a row in a cycle, under a parent that is not there, or more than 64 levels down, written since the pre-check |

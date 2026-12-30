@@ -1144,6 +1144,15 @@ fn backfill_receipt(bf: &sa::BackfillStep, y: &Program, functions: &[FnFill]) ->
              the indexes computed"
         );
     }
+    if let Some(g) = bf.creator() {
+        j["oldValues"] = json!(format!(
+            "none are changed: each `{}` row's creator, read from the tenant's command log, gets \
+             `{}` on it. A row the log names no person for, or a person who is not a member, is \
+             reached by the tenant's owners only, and is listed",
+            g.entity, g.access.level
+        ));
+        return j;
+    }
     if let Some(t) = bf.tree() {
         j["oldValues"] = json!(format!(
             "none are changed: the path and depth are new, and `{}` is kept",
@@ -1530,6 +1539,9 @@ fn fix_for(c: &Change, class: &str, why: &str) -> String {
              name>=<conversion of {field}>`, such as `int({field})` or `text({field})`, with \
              `--reverse {entity}.{field}=<conversion back>` or `--one-way`"
         ),
+        (Change::AddEntity { .. }, "acl_with_rename") => "rename the entity in this version, and \
+             add `acl` to it in the next"
+            .into(),
         (Change::MakeTree { entity }, _) => format!(
             "in a version before this one add the parent ref without `tree`, such as `parent -> \
              {entity}?`, and set it on each row that is not a root; then add `tree`"
@@ -1675,6 +1687,21 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
         format!("ALTER TABLE {} DROP CONSTRAINT {};", q(entity), q(object))
     };
     match c {
+        // An entity that gains `acl`. A revert in the soak keeps the table
+        // and takes back what the step granted (`Backfill::take_back`).
+        Change::AddEntity { entity }
+            if ordo_schema::acl_link_root(&y.schema, entity)
+                .is_some_and(|r| x.schema.native(&r).is_some()) =>
+        {
+            (
+                vec![format!("DROP TABLE {};", q(entity))],
+                Some(
+                    "drops every access row, those people granted among them. A revert in the \
+                     soak takes back only what the step granted and nobody changed since"
+                        .into(),
+                ),
+            )
+        }
         Change::AddEntity { entity } => (
             vec![format!("DROP TABLE {};", q(entity))],
             Some("drops the table and every row written to it".into()),
@@ -3007,6 +3034,14 @@ impl StepRunCx<'_> {
         if let Some(r) = rendered_new {
             bf.code = r.code;
         }
+        if bf.creator().is_some() {
+            let v = crate::versions::Versions::on(self.registry);
+            let x = v.get(&plan.from).await?.ok_or_else(|| {
+                crate::versions::VersionRefusal::UnknownVersion(plan.from.clone())
+            })?;
+            let given = with_origins(self.registry, &compiled(&x)?, vec![bf]).await?;
+            bf = given.into_iter().next().expect("one in, one out");
+        }
         let bf = &bf;
         let Some(entity) = y.schema.native(&bf.entity) else {
             return Err(run_err(
@@ -3028,7 +3063,9 @@ impl StepRunCx<'_> {
         };
         let bf_err =
             |e: crate::backfill::BackfillRefusal| run_err(e.class(), e.to_string(), e.transient());
-        let progress = Box::pin(worker.run()).await.map_err(bf_err)?;
+        let progress = Box::pin(worker.run_with(&ctx.creators))
+            .await
+            .map_err(bf_err)?;
         let mut report = json!({
             "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
             "audit": bf.audit.as_str(), "progress": progress.to_json(),
@@ -3475,13 +3512,15 @@ pub(crate) fn dual_writes_step(p: &StoredPlan) -> bool {
 }
 
 /// A stored backfill no per-row rule keeps current
-/// ([`sa::FillMapping::by_catch_up`]): a backend function's, or a tree's.
+/// ([`sa::FillMapping::by_catch_up`]): a backend function's, a tree's, or
+/// the creators of an entity that gains `acl`.
 fn waits_for_catch_up(b: &Value) -> bool {
-    b["function"].is_object() || b["treeOf"].is_string()
+    b["function"].is_object() || b["treeOf"].is_string() || b["creatorOf"].is_object()
 }
 
 /// Whether a stored step fills a field with a backend function, gives a
-/// split's old field back by one, or makes an entity a tree. On the deployment's own database such
+/// split's old field back by one, makes an entity a tree, or gives an
+/// entity `acl`. On the deployment's own database such
 /// a move walks one tenant's rows (`crate::dual_writes`), and a rollout
 /// does not drive it there.
 pub(crate) fn function_step(p: &StoredPlan) -> bool {
@@ -3528,6 +3567,69 @@ pub(crate) fn entity_splits(receipt: &Value) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+/// **What an `acl` step's rows were before** (A6): each name the entity had
+/// and each entity it was split from, from the stored plans, newest first,
+/// so a row's creation is found on the log under the name it had then. A
+/// name `x`, the version before the step, declares again is another
+/// entity's now and is left out, unless the rows were split from it.
+/// Any other backfill is answered as it came.
+pub(crate) async fn with_origins(
+    registry: &Pool,
+    x: &Program,
+    mut backfills: Vec<sa::BackfillStep>,
+) -> Result<Vec<sa::BackfillStep>, EvolveRefusal> {
+    if !backfills.iter().any(|b| b.creator().is_some()) {
+        return Ok(backfills);
+    }
+    let receipts: Vec<Value> = Plans::on(registry)
+        .all()
+        .await?
+        .iter()
+        .rev()
+        .filter_map(|p| serde_json::from_str(&p.receipt).ok())
+        .collect();
+    for bf in &mut backfills {
+        let sa::FillMapping::Creator(g) = &mut bf.mapping else {
+            continue;
+        };
+        let mut known = vec![ordo_exec::creators::Origin::named(&g.entity)];
+        for r in &receipts {
+            let renames = entity_renames(r)
+                .into_iter()
+                .map(|(new, old)| (new, old, None));
+            let splits = r["backfills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(sa::BackfillStep::from_json)
+                .filter_map(|b| {
+                    let (whole, _, key) = b.part_of()?;
+                    Some((b.entity.clone(), whole.to_string(), Some(key.to_string())))
+                });
+            for (new, old, key) in renames.chain(splits) {
+                let from: Vec<_> = known.iter().filter(|o| o.entity == new).cloned().collect();
+                for o in from {
+                    // A part of a part: `<key>_<key>_<id>`.
+                    let key = match (&o.key, &key) {
+                        (Some(a), Some(b)) => Some(format!("{a}_{b}")),
+                        (a, b) => a.clone().or_else(|| b.clone()),
+                    };
+                    let was = ordo_exec::creators::Origin {
+                        entity: old.clone(),
+                        key,
+                    };
+                    let reused = was.key.is_none() && x.schema.native(&old).is_some();
+                    if !reused && !known.contains(&was) {
+                        known.push(was);
+                    }
+                }
+            }
+        }
+        g.origins = known.split_off(1);
+    }
+    Ok(backfills)
 }
 
 /// Each entity a stored step renames, `(new name, old name)`, as its

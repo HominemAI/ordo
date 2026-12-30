@@ -238,6 +238,10 @@ pub enum FillMapping {
     /// An entity that becomes a tree (B9): each row's path and depth, from
     /// the parent ref in column `parent` ([`super::TreePlaces`]).
     Tree { parent: String },
+    /// An entity that gains `acl` with rows (A6): each row's access row,
+    /// for the person the tenant's command log says made it
+    /// ([`crate::creator_grants`]).
+    Creator(crate::creator_grants::CreatorGrants),
 }
 
 impl FillMapping {
@@ -246,11 +250,12 @@ impl FillMapping {
     /// place in a tree changes when a parent far above it moves. Such a
     /// write empties the column, and the move's catch-up works it out
     /// again: before the switch, with writes held at the switch, and
-    /// verified after it.
+    /// verified after it. A row's creator is on the log once its write
+    /// commits, so the version before empties nothing there.
     pub fn by_catch_up(&self) -> bool {
         matches!(
             self,
-            FillMapping::Function { .. } | FillMapping::Tree { .. }
+            FillMapping::Function { .. } | FillMapping::Tree { .. } | FillMapping::Creator(_)
         )
     }
 
@@ -280,6 +285,10 @@ impl FillMapping {
             FillMapping::BlindIndex => "blind index".into(),
             FillMapping::Copy(from) => format!("every row of {from}"),
             FillMapping::Tree { parent } => format!("each row's path and depth, from {parent}"),
+            FillMapping::Creator(g) => format!(
+                "`{}` on each row for the person who made it, from the command log",
+                g.access.level
+            ),
             FillMapping::Part { whole, link, .. } => {
                 format!("one row per row of {whole}, by {link}")
             }

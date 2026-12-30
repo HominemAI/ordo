@@ -358,11 +358,15 @@ async fn catch_up(
         // After the switch the new version keeps a tree's places itself. A
         // walk beside it could put back a place it has just changed, so the
         // places are only verified: the walk with writes held set them all.
-        let progress = if verify && bf.tree().is_some() {
-            worker.progress().await?
+        // The new version grants a create's access itself too, and a person
+        // may have taken a grant away since.
+        let progress = if verify && (bf.tree().is_some() || bf.creator().is_some()) {
+            let mut p = worker.progress().await?;
+            p.access = worker.access_report().await?;
+            p
         } else {
             worker.restart().await?;
-            Box::pin(worker.run()).await?
+            Box::pin(worker.run_with(&ctx.creators)).await?
         };
         let mut report = json!({
             "entity": bf.entity, "field": bf.field, "mapping": bf.mapping.text(),
@@ -541,8 +545,9 @@ pub fn render(
         // empty one is filled at the catch-up. Nothing is guarded: the new
         // version's `required` waits for the catch-up and the close.
         // A tree's path is the same: emptied, and worked out again.
+        // An `acl` step fills no column: the creator is on the log.
         if bf.mapping.by_catch_up() {
-            if bf.code != "B5" {
+            if bf.code != "B5" && bf.creator().is_none() {
                 slot(&mut forward, &bf.entity)
                     .1
                     .push(json!([bf.column, "NULL"]));
@@ -856,6 +861,10 @@ async fn expanded(target: &Pool, overlay: &Value) -> Result<bool, EvolveRefusal>
         .flatten()
         .filter_map(BackfillStep::from_json)
         .all(|bf| {
+            // An `acl` step makes its access table; the entity was there.
+            if let Some(g) = bf.creator() {
+                return live.table(&g.access.link).is_some();
+            }
             live.table(&bf.entity).is_some_and(|t| {
                 bf.copy_from().is_some()
                     || bf.part_of().is_some()
@@ -1163,6 +1172,7 @@ impl RunMove<'_> {
             .flatten()
             .filter_map(|s| s.as_str().map(String::from))
             .collect();
+        let backfills = crate::evolve::with_origins(cx.control, &x, backfills).await?;
         let held = crate::evolve::held_of(&receipt);
         let maps = sa::MapStep::all_of(&receipt);
         let entities = crate::evolve::entity_renames(&receipt);
@@ -1437,7 +1447,7 @@ impl RunMove<'_> {
             // the rest).
             space: if by_catch_up { self.walk_space() } else { None },
         };
-        let progress = match Box::pin(worker.run()).await {
+        let progress = match Box::pin(worker.run_with(&ctx.creators)).await {
             Ok(p) => p,
             Err(e) => {
                 let _ = v
@@ -1800,6 +1810,24 @@ pub fn has_reverse_function(m: &Move) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a move's step has a fill its catch-ups make
+/// ([`sa::FillMapping::by_catch_up`]): once its revert is over, the fill is
+/// opened again and an `acl` step's grants are taken back
+/// ([`after_revert`]).
+pub fn has_catch_up(m: &Move) -> bool {
+    serde_json::from_str::<Value>(&m.overlay)
+        .ok()
+        .map(|o| {
+            o["backfills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(BackfillStep::from_json)
+                .any(|b| b.mapping.by_catch_up())
+        })
+        .unwrap_or(false)
+}
+
 /// Whether a move's step is a split or merge accepted as one way (15b):
 /// its soak cannot be reverted.
 pub fn is_one_way(m: &Move) -> bool {
@@ -1974,7 +2002,8 @@ async fn reverse_walk(
 /// What a revert does once the pin is back: the last reverse walk, over
 /// the rows the new version wrote while the first ran, and each function
 /// fill opened again, so the next switch's catch-up reads every row: the
-/// version before writes them again. Run again, it does the same.
+/// version before writes them again. An `acl` step's own grants go
+/// ([`crate::backfill::Backfill::take_back`]). Run again, it does the same.
 async fn after_revert(
     target: &Pool,
     m: &Move,
@@ -1984,6 +2013,20 @@ async fn after_revert(
     space: Option<&str>,
 ) -> Result<(), crate::backfill::BackfillRefusal> {
     reverse_walk(target, m, reverses, ctx, space).await?;
+    for (bf, entity) in fills {
+        let worker = crate::backfill::Backfill {
+            pool: target,
+            step: &m.step,
+            version: &m.to,
+            fill: bf,
+            entity,
+            settings: &ctx.settings,
+            functions: None,
+            keys: None,
+            space,
+        };
+        worker.take_back().await?;
+    }
     reopen(target, &m.step, &m.to, fills, ctx, space).await
 }
 
@@ -2205,7 +2248,9 @@ impl OwnBack {
     /// the `to` of a step from `version` a tenant on the deployment's own
     /// database soaks on, and the step's reverse is a backend function, the
     /// first walk over its rows. `None` when there is nothing to put back
-    /// this way. With no functions on the node, refused by name.
+    /// this way. With no functions on the node, refused by name. A step with
+    /// a fill its catch-ups make and no reverse function has only the part
+    /// after ([`OwnBack::after`]).
     pub async fn before(
         control: &Pool,
         version: &str,
@@ -2230,10 +2275,14 @@ impl OwnBack {
                 && m.to == on
                 && m.phase == MovePhase::Soaking
                 && shared.contains(&m.space)
-                && has_reverse_function(m)
+                && (has_reverse_function(m) || has_catch_up(m))
         }) else {
             return Ok(None);
         };
+        // Nothing to compute: what is left runs after the pin moves.
+        if !has_reverse_function(&m) {
+            return Ok(Some(OwnBack { home, m }));
+        }
         let Some(ctx) = ctx.filter(|c| c.functions.is_some()) else {
             return Err(EvolveRefusal::Run {
                 database: home.clone(),
@@ -2583,13 +2632,26 @@ impl Closing<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         for (bf, _) in fills {
+            // An `acl` step leaves no column empty: what it has not given
+            // out is the rows of a space whose own walk has not ended.
+            let empty = match bf.creator() {
+                None => format!("{} IS NULL", q(&bf.column)),
+                Some(_) => format!(
+                    "NOT EXISTS (SELECT 1 FROM \"$backfills\" b WHERE b.\"step\" = {} AND \
+                     b.\"entity\" = {} AND b.\"field\" = {} AND b.\"space\" = {t}.{sp} AND \
+                     b.\"state\" = 'done')",
+                    sql_lit(&self.m.step),
+                    sql_lit(&bf.entity),
+                    sql_lit(&bf.field),
+                    t = q(&bf.entity),
+                ),
+            };
             let rows = self
                 .target
                 .rows(&format!(
-                    "SELECT {sp}, count(*) FROM {t} WHERE {c} IS NULL AND {sp} NOT IN ({closing}) \
+                    "SELECT {sp}, count(*) FROM {t} WHERE {empty} AND {sp} NOT IN ({closing}) \
                      GROUP BY {sp} ORDER BY {sp} LIMIT 5",
                     t = q(&bf.entity),
-                    c = q(&bf.column),
                 ))
                 .await
                 .map_err(|e| self.run_err("internal", format!("`{}`: {e}", bf.entity)))?;

@@ -86,6 +86,7 @@ fn settings(chunk_rows: u32, budget: Option<u32>) -> StepContext {
         keys: None,
         fence: None,
         fences: Vec::new(),
+        ..StepContext::default()
     }
 }
 

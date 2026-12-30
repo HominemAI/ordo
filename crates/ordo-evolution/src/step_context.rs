@@ -24,4 +24,7 @@ pub struct StepContext {
     /// raises every one's fence in the end's transaction (increment 11b
     /// part 2).
     pub fences: Vec<(String, i64)>,
+    /// The command logs an `acl` step has read, kept from one walk to the
+    /// next, so the walk with writes held reads only what is new.
+    pub creators: crate::backfill::CreatorLogs,
 }

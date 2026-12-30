@@ -44,6 +44,7 @@ use ordo_exec::Pool;
 use ordo_schema::diff::Change;
 use serde_json::{json, Value};
 
+use crate::creator_grants::{self, CreatorGrants};
 pub use crate::data_fix::data_fix;
 use crate::evolve::{EvolveRefusal, StoredPlan};
 use crate::schema_apply::{self as sa, Probe, Program};
@@ -755,6 +756,66 @@ async fn previews(pool: &Pool, label: &str, p: &sa::Plan, show: bool) -> Vec<Pre
     out
 }
 
+/// **What an `acl` step gives each tenant's rows** on this database (A6):
+/// counts, by why, and nobody's name, whatever `preview.values` says. A
+/// tenant whose log does not say who made its rows is the issue's line.
+async fn access_counts(
+    pool: &Pool,
+    label: &str,
+    g: &CreatorGrants,
+) -> (Option<Preview>, Option<Issue>) {
+    let change = format!("`{}` gains `acl`", g.entity);
+    let issue = |what: String, lines: Vec<String>, fix: &str| Issue {
+        database: label.to_string(),
+        kind: "data",
+        code: "A6".into(),
+        change: change.clone(),
+        what,
+        lines,
+        fix: fix.into(),
+    };
+    let counts = match creator_grants::count(pool, g).await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                None,
+                Some(issue(
+                    format!("the database could not be asked: {e}"),
+                    Vec::new(),
+                    "bring the database back and run the step's `ordo evolve` again",
+                )),
+            )
+        }
+    };
+    let (mut rows, mut broken) = (Vec::new(), Vec::new());
+    for c in counts {
+        match c {
+            Ok(n) => rows.push(n.line(&g.entity)),
+            Err(why) => broken.push(why),
+        }
+    }
+    let preview = (!rows.is_empty()).then(|| Preview {
+        database: label.to_string(),
+        change: change.clone(),
+        rows,
+        values: false,
+        hidden: None,
+    });
+    let broken = (!broken.is_empty()).then(|| {
+        issue(
+            format!(
+                "who made each `{}` row is read from the tenant's command log, and it cannot be \
+                 trusted",
+                g.entity
+            ),
+            broken,
+            "check each log with `ordo verify` and run the newest Ordo; until its log verifies, \
+             leave the tenant on the version it serves",
+        )
+    });
+    (preview, broken)
+}
+
 async fn check_one(
     label: String,
     pool: Result<Pool, String>,
@@ -762,6 +823,7 @@ async fn check_one(
     y: &Program,
     options: &sa::Choices,
     plan: &StoredPlan,
+    grants: &[CreatorGrants],
     show: bool,
 ) -> (String, Answer) {
     let pool = match pool {
@@ -825,8 +887,13 @@ async fn check_one(
             for a in &mut p.assessed {
                 crate::evolve::release_held(a, &options.held);
             }
-            let issues = issues_of(&label, &p, &plan.to);
-            let preview = Box::pin(previews(&pool, &label, &p, show)).await;
+            let mut issues = issues_of(&label, &p, &plan.to);
+            let mut preview = Box::pin(previews(&pool, &label, &p, show)).await;
+            for g in grants {
+                let (given, broken) = Box::pin(access_counts(&pool, &label, g)).await;
+                preview.extend(given);
+                issues.extend(broken);
+            }
             let freeze = p
                 .assessed
                 .iter()
@@ -878,6 +945,17 @@ pub async fn precheck(
         .into_iter()
         .map(|h| h.name)
         .collect();
+    let fills = receipt["backfills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(sa::BackfillStep::from_json)
+        .collect();
+    let grants: Vec<CreatorGrants> = crate::evolve::with_origins(registry, &x, fills)
+        .await?
+        .iter()
+        .filter_map(|b| b.creator().cloned())
+        .collect();
     // A split's or a merge's preview shows values where `preview.values`
     // is on: off in production unless set (15b).
     let show = crate::environments::Environments::on(registry)
@@ -889,7 +967,7 @@ pub async fn precheck(
         EvolveRefusal::Store(ordo_exec::store_fault_in("could not list the databases", e))
     })?;
     let mut answers: Vec<(String, Answer)> = futures::stream::iter(targets)
-        .map(|t| check_one(t.label, t.pool, &x, &y, &options, plan, show))
+        .map(|t| check_one(t.label, t.pool, &x, &y, &options, plan, &grants, show))
         .buffer_unordered(resolver.walk_concurrency().max(1))
         .collect()
         .await;

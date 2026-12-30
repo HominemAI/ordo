@@ -101,6 +101,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+mod acl;
 mod applying;
 mod assessed;
 mod choices;
@@ -125,6 +126,7 @@ mod steps;
 mod tree;
 mod triaging;
 
+pub use acl::gained_acl;
 pub use applying::{
     all_safe, apply, apply_planned, apply_safe, apply_with, safe_changes_enabled,
     safe_changes_value, Applied, ApplyRefusal, ExecFailed, SafeApply, SAFE_CHANGES_SETTING,

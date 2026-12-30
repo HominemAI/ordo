@@ -372,7 +372,8 @@ pub fn after_step(sql: &str) -> Step {
 /// §2). Everything in it is in the receipt, so in the plan digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillStep {
-    /// `B2` (a new required field), `B1` (one whose default is worked out
+    /// `A6` (the creators of an entity that gains `acl`), `B2` (a new
+    /// required field), `B1` (one whose default is worked out
     /// at the write) or `B5` (an optional field made required).
     pub code: &'static str,
     pub entity: String,
@@ -436,6 +437,10 @@ impl BackfillStep {
         // Present only on an entity that becomes a tree.
         if let FillMapping::Tree { parent } = &self.mapping {
             j["treeOf"] = serde_json::json!(parent);
+        }
+        // Present only on an entity that gains `acl`.
+        if let FillMapping::Creator(g) = &self.mapping {
+            j["creatorOf"] = g.to_json();
         }
         // Present only on an entity split's copy.
         if let FillMapping::Part {
@@ -504,6 +509,14 @@ impl BackfillStep {
         }
     }
 
+    /// An entity that gains `acl`: who each row goes to.
+    pub fn creator(&self) -> Option<&crate::creator_grants::CreatorGrants> {
+        match &self.mapping {
+            FillMapping::Creator(g) => Some(g),
+            _ => None,
+        }
+    }
+
     /// The fill gives a value the migration makes (`today`, `now`,
     /// `newid`): another each time it runs.
     pub fn is_migration_value(&self) -> bool {
@@ -540,6 +553,7 @@ impl BackfillStep {
     /// Read one back from a stored receipt ([`BackfillStep::to_json`]).
     pub fn from_json(v: &serde_json::Value) -> Option<BackfillStep> {
         let code = match v["code"].as_str()? {
+            "A6" => "A6",
             "B1" => "B1",
             "B2" => "B2",
             "B9" => "B9",
@@ -570,6 +584,11 @@ impl BackfillStep {
                 FillMapping::Tree {
                     parent: parent.to_string(),
                 }
+            } else if v["creatorOf"].is_object() {
+                FillMapping::Creator(crate::creator_grants::CreatorGrants::from_json(
+                    v["entity"].as_str()?,
+                    &v["creatorOf"],
+                )?)
             } else if v["partOf"].is_object() {
                 FillMapping::Part {
                     whole: v["partOf"]["whole"].as_str()?.to_string(),
@@ -722,6 +741,7 @@ pub(super) fn backfill_step(
         | FillMapping::BlindIndex
         | FillMapping::Copy(_)
         | FillMapping::Tree { .. }
+        | FillMapping::Creator(_)
         | FillMapping::Part { .. }
         | FillMapping::Merge { .. } => {
             return Err(refuse(

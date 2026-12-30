@@ -185,6 +185,8 @@ A program whose entities changed needs the database moved before the artifact ca
 
 **An entity that becomes a tree** moves the same way, with the same hold: a row the old version moves takes its whole subtree with it, so the last catch-up works every place out again. If the refusal is `tree_rows_broken`, it lists the rows that reach no root and why. Set their parent through the app and run the move again; the tenant stays on the old version meanwhile. `definition-language.md` ("An entity becomes a tree") has the rules.
 
+**An entity that gains `acl`** moves the same way, with the same hold. Before the move, the pre-check says per tenant how many rows go to the person who made them and how many only the tenant's owners will reach. After it, the receipt lists those rows, and `ordo evolve --failures` lists them again. An owner of the tenant shares them through the app. If the refusal is `creator_log_unread`, check that tenant's log with `ordo verify`; the tenant stays on the old version meanwhile and the others go on. After the soak has closed, a rollback leaves the access rows in place. `definition-language.md` ("`acl` is added to an entity that has rows") has the rules.
+
 `ordo migrate --apply --direct` is removed (ruled 2026-11-05: every evolution command is a door op). Typed, it refuses and names `ordo evolve`.
 
 **Healthy result** (`ordo evolve --from 0.3.0 --to 0.3.1 --run`):
@@ -215,6 +217,8 @@ The deployment keeps serving throughout: the serving artifact tolerates the extr
 - `not_class_a` on a required field over rows (`B2`, `B5`), and `fill_required` (`B1`): say what the rows get, in a stored plan: `--fill <entity>.<field>=<expression>`, `today`, `now`, `newid` or `fn <name>`.
 - `not_class_a` on a type change (`B3`): under one name only `text` to `json` and `json` to `text` convert. Give the field a new name with `prev(<old name>)` and state the conversion: `--fill <entity>.<new name>=int(<old name>)`.
 - `rows_without_a_value`, or a rollback refused with "hold no value" (`B5` read backwards): a later version made a field optional, the version you go back to requires it, and some rows are empty. The refusal gives the tenant, the count and a query that lists the rows. Give each a value through the app's own ops, then go back again. `ordo rollback --dry-run` lists them first.
+- `acl_needs_stored_plan` (`A6`): store the version with `ordo apply --no-activate`, then run the stored plan.
+- `acl_with_rename` (`A6`): rename the entity in one version, and add `acl` in the next.
 - `tree_parent_required`, `tree_needs_stored_plan` (`B9`): add the parent ref without `tree` in a version before, set it on the rows, then add `tree` and run the stored plan.
 - `not_class_a` on a drop (`D1`, `D2`, `C6`…) and `artifact_first` on a dropped index: activate the artifact that no longer declares the object first. A dropped index's `DROP INDEX CONCURRENTLY` is printed for you to run after activation.
 - `constraint_over_existing_rows`: a `unique` onto a table with rows. A unique has no `NOT VALID` form, so it would scan every row under the lock; the probe above it is clean and the statement is printed to run by hand after reading the probe. (A foreign key or a check onto rows is no longer refused: it is added `NOT VALID` and validated as its own step.)

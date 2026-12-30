@@ -340,7 +340,9 @@ Removed: `AccessChecker::unnamed_space`, `PeerDoor::unnamed_space`, `several_let
 
 ## 7 · Open questions for the owner
 
-Each is one board ask. None is on the board yet.
+Each was to be one board ask. They are on the board, task
+`federation-service-calls-past-own-space`, and are ruled there
+(corrected 2026-12-29).
 
 - **Q1.** May a tenant's owner let a calling space of another deployment
   in to their space, for calls made as itself? This is an exception to

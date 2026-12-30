@@ -374,8 +374,9 @@ impl Family {
                 OPS
             }
             // One tenant's command log. A prune destroys part of a tenant's
-            // audit record for good, so it asks where destroying a tenant
-            // does.
+            // audit record for good, and a revert and its plan change a
+            // tenant's data and show its values, so they ask where
+            // destroying a tenant does.
             Family::CommandLog => {
                 const OPS: &[OpDecl] = &[
                     read(command_log_ops::PRUNE_FLOOR, Owner),
@@ -383,6 +384,8 @@ impl Family {
                     read(command_log_ops::LOG_CONSUMERS, Owner),
                     write(command_log_ops::RETIRE_LISTENER, Owner, Deploying),
                     read(command_log_ops::ROUTINE_RUN, Owner),
+                    write(command_log_ops::PLAN_REVERT, Owner, DeletingTenant),
+                    write(command_log_ops::REVERT_GROUP, Owner, DeletingTenant),
                 ];
                 OPS
             }

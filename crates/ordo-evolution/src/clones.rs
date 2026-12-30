@@ -288,12 +288,12 @@ impl std::fmt::Display for CloneRefusal {
             ),
             CloneRefusal::NoTenant { tenant } => write!(
                 f,
-                "no tenant here is `{tenant}`, by id or by name. List them: `ordo tenants`"
+                "no tenant here is `{tenant}`, by id or by name. List them: `ordo fleet`"
             ),
             CloneRefusal::NotPinned { tenant } => write!(
                 f,
                 "tenant `{tenant}` is not pinned to a version, so there is no shape to clone. \
-                 Pin it: `ordo versions pin {tenant} <version> --reason \"...\"`"
+                 Pin it: `ordo versions pin {tenant} <version>`"
             ),
             CloneRefusal::NoDoor { env } => write!(
                 f,

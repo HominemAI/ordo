@@ -12792,3 +12792,13 @@ The 4th agent's ruling, in full in `docs/plan-each-list-parameter.md`: settle it
 Its reasons: the built routine `each ->` already turns each row field into a typed parameter and runs the writes per row in one batch, so the same checks serve both; the for side showed `allocate` cannot be used without a list parameter and that separate calls lose the single command group; the against side showed the earlier spelling gave `each` a second shape and needed the unreserved name `item`; the usability judge ranked the earlier spelling third of 4.
 
 Left out by the ruling: lists of scalars, nesting, lists on read ops, routines and functions, bulk writes per element, partial success, `public` ops with a list.
+
+## 2026-12-29: `acl` added to rows with no creator, and going back from optional to required
+
+The owner, on the board task `evolution-the-4-schema-changes-still`.
+
+Ask 1 ("`acl` is added to an entity with rows, and the log names no creator for a row, or one who has left. Who gets access to that row?", recommendation: nobody but the tenant's owners, and the receipt lists those rows): "Agreed"
+
+Ask 2 ("A required field became optional and some rows now hold no value. Going back to required: refuse while such rows exist, as you ruled for optional to required?", recommendation: yes, the same rule): "Yes"
+
+The lead's account, not the owner's words: ask 1 completes the owner's ruling of 2026-10-01 on `forward-gaps` ask 4 ("creator from the command log - system owns the schema. - this may require an audit as to possible security implications."), so the build is followed by a security review. Ask 2 applies the ruling on `forward-gaps` ask 12 ("refuse while null", with the remedy shown and the check run on every tenant) to the same change reached by going back.

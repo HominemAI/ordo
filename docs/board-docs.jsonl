@@ -105,6 +105,7 @@
 {"file": "howto-custody.md", "kind": "guide", "what": "Sealed fields, blind indexes, rotation and crypto-erasure."}
 {"file": "howto-delegation.md", "kind": "guide", "what": "How a person lets an agent act for them: the consent ceremony's routes, the disclosure, approval with presence, redeem, list, revoke, settings (11-4b)"}
 {"file": "howto-e2e.md", "kind": "guide", "what": "How to run the notes end-to-end tests, locally and from GitHub"}
+{"file": "howto-evolution-environments.md", "kind": "guide", "what": "How an app developer tries a version first: branch tenants, staging clones, rehearsals, tenant builds"}
 {"file": "howto-files.md", "kind": "guide", "what": "How an app developer uploads, shows and downloads files with the SDK and ordo-react, and the blob door's meta route"}
 {"file": "howto-functions.md", "kind": "guide", "what": "How an app developer writes, deploys and calls a backend function: own code run by the deployment in a fresh WebAssembly instance per call"}
 {"file": "howto-identity.md", "kind": "guide", "what": "Running the identity service: deployment people, invites, machine keys, ordo login, break-glass, backups, and rehearsing an upgrade on a copy"}

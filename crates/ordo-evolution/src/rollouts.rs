@@ -1289,7 +1289,7 @@ impl std::fmt::Display for RolloutRefusal {
                 f,
                 "rollout_open: rollout {id} to {target} is open, and one deployment-wide \
                  rollout runs at a time. `ordo rollout status` shows where it stands; `ordo \
-                 rollout finish` or `ordo rollout abort` closes it. One tenant may still move \
+                 rollout finish` or `ordo rollout abort --reason \"...\"` closes it. One tenant may still move \
                  on its own: `ordo versions pin <tenant> <version>`"
             ),
             RolloutRefusal::NoneOpen { what } => write!(
@@ -1337,8 +1337,8 @@ impl std::fmt::Display for RolloutRefusal {
                 f,
                 "stranded: {} `{}` leaves out {version}, the active version, which {tenants} \
                  tenant(s) are on. A tenant that waits, fails or is skipped stays on it and \
-                 would not be served. Add it first: `ordo versions set served {},{version}`, \
-                 or `ordo versions set served in-use`",
+                 would not be served. Add it first: `ordo versions set served {},{version} --reason \"...\"`, \
+                 or `ordo versions set served in-use --reason \"...\"`",
                 crate::versions::SERVED_SETTING,
                 list.join(","),
                 list.join(",")
@@ -3155,8 +3155,8 @@ impl Turn<'_> {
         let why = format!(
             "{UNHEALTHY}: {faults} of {calls} calls to the tenants that moved failed on the \
              server, at or over {HEALTH_ERROR_RATE_SETTING} {}. The rest stay on {}. \
-             `ordo rollout resume` moves them anyway; `ordo rollout abort` stops here, \
-             and `ordo rollback` moves the moved tenants back",
+             `ordo rollout resume` moves them anyway; `ordo rollout abort --reason \"...\"` stops here, \
+             and `ordo rollback --version <version>` moves the moved tenants back",
             crate::rollout_strategies::format_rate(r.health_error_rate),
             r.from.as_deref().unwrap_or("their version"),
         );
@@ -3200,7 +3200,7 @@ impl Turn<'_> {
              rollout waited, fewer than {HEALTH_MIN_CALLS_SETTING} {}, so their \
              health proves nothing. The rest stay on {}. `ordo rollout resume` moves \
              them anyway; `ordo rollout set {HEALTH_MIN_CALLS_SETTING} <n> --reason \
-             \"...\"` lowers the number for the next rollout; `ordo rollout abort` \
+             \"...\"` lowers the number for the next rollout; `ordo rollout abort --reason \"...\"` \
              stops here",
             r.health_min_calls,
             r.from.as_deref().unwrap_or("their version"),
@@ -3591,7 +3591,7 @@ async fn batch(
                     crate::windows::format_utc(at)
                 ),
                 None => "outside its maintenance window, and none opens in the next 12 months. \
-                         `ordo rollout skip` or `ordo windows set` moves it on"
+                         `ordo rollout skip <tenant>` or `ordo windows set` moves it on"
                     .to_string(),
             };
             rollouts

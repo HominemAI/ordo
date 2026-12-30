@@ -356,16 +356,17 @@ and the platform checks the ops they list against the program: read-only, not
 ## What the compiler does not accept
 
 The reference marks these as settled, lean or illustrative. The parser reads
-`domain`, `entity`, `op` and `routine` at the top level. Each line shows what
+`domain`, `edition`, `release`, `entity`, `external`, `op`, `routine`, `auth`,
+`function`, `secret`, `peer` and `grant` at the top level. Each line shows what
 `ordo check` says.
 
 | Construct | Reference | What `ordo check` says |
 |---|---|---|
-| `routine` whose `each ->` body reads `$trigger` (such as `$trigger.ids`) | DL 8 | `$trigger` is not built (`each ->` itself is built, file 20) |
+| `routine` whose `each ->` body reads `$trigger` (such as `$trigger.ids`) | DL 8 | reading `$trigger` is not built: `invalid_routine`, a `run` header takes `$now: datetime` and `$today: date` (`each ->` itself is built, file 20) |
 | `when finance.transactions.ingested -> run x`, `every 5m -> run y` | DL 7 | refused with a pointer to the routine form (`trigger` inside a routine, file 20) |
 | `principal`, `client`, `policy`, `channel`, `route`, `app`, `page` | DL 8 | `` `principal` is reserved and not implemented ... `` (one message per word) |
 | `domain finance @ 2.1.0 { shapes ... ops ... }` | DL 8 "Domain package" | `expected a declaration (...), found {` (only `domain name @ version` parses) |
-| `enum("open", "done")` | DL 2 [lean] | `unknown type enum, the type set is closed` |
+| `enum("open", "done")` | DL 2 [lean] | `` `enum` takes no parenthesis ``, naming the types that do |
 | `allocate($total, $lines.weight)` inside `$lines each ->` | DL 3 "Expression functions" [settled], owed | `invalid_allocate` (the block itself is built, file 22) |
 | `restock: duration = 7d` (bare `duration`) | DL 2 "Types" [settled], owed | `expected ( , duration declares its unit`; spell `duration(d)` |
 | `check assignee.org == customer.org` | DL 3 "check may walk refs" [settled], owed | `check_beyond_row`: a CHECK sees one row, the ref-walking form is owed |
@@ -416,6 +417,21 @@ Each entry says where it stands on 2026-10-04.
 10. **`docs/howto-custody.md`** no longer says a filter on an unindexed sealed
     field is allowed (2026-10-03).
 
+### Fixed since
+
+The numbers are kept from the lists these came from.
+
+14. **`refinable` (decided 2026-10-05).** Every read accepts refinement, with
+    no op-level word and no off switch. `refinable` stays a mark on sealed
+    fields only.
+15. **Which types `filled` may mark** (ruled 2026-10-05). `date` and
+    `datetime` only, the values the generated client can fill from the
+    caller's clock. On any other type the compiler refuses the op
+    (`filled_type`).
+16. **Money literals** (ruled 2026-10-04, built). A money field declares its
+    places, `money(2)`, and literals are written in major units, `10.50`
+    (`docs/howto-values.md`).
+
 ### Settled and owed, and bigger than a parser fix
 
 Each is marked "Not built yet" in DL with the reason.
@@ -429,44 +445,26 @@ Each is marked "Not built yet" in DL with the reason.
     host-side open of its sealed envelopes. Indexing them needs a blind index
     over that row.
 
-### Undecided
-
-14. **`refinable` (decided 2026-10-05).** Every read accepts refinement, with
-    no op-level word and no off switch. `refinable` stays a mark on sealed
-    fields only. Kept here so the numbering below holds.
-15. **Which types `filled` may mark.** DL says `filled` is for
-    execution-relative values. The client fills `date` and `datetime`. On any
-    other type the parameter stays required. Whether the compiler should refuse
-    `filled` on other types is not decided.
-
 ### Out of scope here
 
-16. **Money literals** (`docs/howto-values.md` against DL). Ruled 2026-10-04 as
-    a new design, checklist 27ak.
 17. **A blind-index lookup that also projects a sealed field** gives
     `unresolved_blind_index` under `ordo check`. The plan needs key material
     only at runtime, so `ordo check` does not count it as a failure (25p).
 
-## Proposed, not built
+## Built, with no example file here
 
-Everything below comes from `docs/plan-syntax-additions.md` (ruled 2026-10-03
-except where its header says an ask is open). `public` and `public*` are built
-since then and moved out of this list. The rest is not built. These are fenced
-snippets and not `.ordo` files, because `ordo check` rejects them. The plan adds
-5 more reserved words: `deployment`, `prev`, `settings`, `external`, `apikey`.
-Create-only public writes are built (2026-10-11); see `docs/howto-public.md`.
+These came from `docs/plan-syntax-additions.md`. `docs/definition-language.md`
+describes each.
 
-### Built: `public` and `public*`
+### `public` and `public*`
 
-Not proposed any more. `public` on a field, an entity line or an op, and
-`public*`, are built (2026-10-10). See [21-public.ordo](21-public.ordo) and
-`docs/howto-public.md`. The `deployment` line in the blocks below is still
-unbuilt.
+`public` on a field, an entity line or an op, and `public*`. See
+[21-public.ordo](21-public.ordo) and `docs/howto-public.md`.
 
-### Built (public writes) and proposed (the rest): create-only public writes
+### Create-only public writes
 
-Plan section 2. A contact form: anyone may write a row, nobody reads it back.
-A public write may only create, and every text parameter states its bound.
+A contact form: anyone may write a row, nobody reads it back. A public write
+may only create, and every text parameter states its bound.
 
 ```
 entity contacts {
@@ -474,7 +472,6 @@ entity contacts {
   email:    text  sealed
   message:  text  sealed
   received: datetime
-  deployment
 }
 
 op contact($name: text(120), $email: text(254), $message: text(4000),
@@ -482,9 +479,46 @@ op contact($name: text(120), $email: text(254), $message: text(4000),
   set contacts { name: $name, email: $email, message: $message, received: $received }
 ```
 
-A converge, bulk or `del` in a public op is `public_write_mode`. The other path
-is a form grant the deployment owner mints at runtime
-(`std.deployment.formLink`), which never appears in a file.
+A converge, bulk or `del` in a public op is `public_write_not_create`. A form
+grant that the deployment owner mints at runtime
+(`std.deployment.formLink`) is not built.
+
+### `prev`
+
+Says a renamed entity or field is the same thing as a name in the version
+serving now, so the plan renders a rename and not a drop-and-add.
+
+```
+entity customers (key: cust, prev: clients) {      # was `clients`
+  fullName: text  prev(name)                       # was `name`
+  note:     text? prev(orders.shippingNote)        # moved here from another entity
+}
+```
+
+A field the program stops declaring is kept, unserved and listed by the plan,
+with no syntax. `examples/concepts/05-version-2.ordo` shows it by omission.
+`ordo evolve --prune <entity.field>` removes it, asked twice.
+
+### External entities
+
+A read-only translation of a table Ordo does not own. `<-` maps a field to a
+column, and a foreign name with underscores is written in quotes.
+`ordo introspect --external <schema>.<table>` writes the block.
+
+```
+external customers from crm.customers shared {
+  id <- "customer_id"
+  name: text <- "full_name"
+  email: text? <- email
+  access read open
+}
+```
+
+## Proposed, not built
+
+Everything below comes from `docs/plan-syntax-additions.md` (ruled 2026-10-03
+except where its header says an ask is open) and does not compile. These are
+fenced snippets and not `.ordo` files, because `ordo check` rejects them.
 
 ### Proposed, not built: deployment entities
 
@@ -542,23 +576,6 @@ apikey storefront {
 Runtime: `std.space.issueKey`, `std.space.revokeKey`, `std.space.keys`,
 `std.deployment.issueKey`.
 
-### Proposed, not built: `prev`
-
-Plan section 5. Says a renamed entity or field is the same thing as a name in
-the previous version, so the plan renders a rename and not a drop-and-add. Plan
-ask 1 (source or plan command line) is still open. It reaches one version back.
-
-```
-entity customers (key: cust, prev: clients) {      # was `clients`
-  fullName: text  prev(name)                       # was `name`
-  note:     text? prev(orders.shippingNote)        # moved here from another entity
-}
-```
-
-Orphans (plan section 6) need no syntax: a field the program stops declaring is
-kept, unserved and listed by the plan. `examples/concepts/05-version-2.ordo`
-shows it by omission.
-
 ### Proposed, not built: the `settings` block
 
 Plan section 7. One block per program sets the app developer's value for a
@@ -579,35 +596,6 @@ settings {
 
 A tenant owner changes an exposed value with `std.space.setSetting`, a person
 with `std.person.setSetting`. Both are checked against the bounds above.
-
-### Proposed, not built: external entities
-
-Plan section 8. A generated, read-only translation of a table Ordo does not own.
-`<-` maps a field to a column. Plan ask 12 (the `<-` mark) is still open.
-
-```
-external customers (key: cust) from "crm"."customers" {
-  id              <- "customer_id"
-  name:   text    <- "full_name"
-  email:  text    <- "email"             public
-  since:  date    <- "created_at"
-  access read   region == $tenant.region
-  access write  open
-}
-```
-
-### Proposed, not built: `ordo plan --prune`
-
-Plan section 6. A removed declaration is orphaned, never dropped. Dropping is a
-choice on the plan, with a second confirmation that names each pruned field and
-its row count.
-
-```
-ordo plan . --against prod --prune customers.fax --prune legacyNotes
-```
-
-`ordo prune` already exists and trims the command log. The plan flag lives under
-`ordo plan`, so the two never share a command line.
 
 ## What was left out
 

@@ -23,9 +23,10 @@ a development host nobody signs in to. It is refused unless you name `--direct`:
 ordo apply ./myprogram.ordo --direct --as my-service
 ```
 
-`--direct` records its use in the database the command acts on. `--db <name>`
-names that database; without it, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER and
-ORDO_PG_DB do. Set those first.
+`--direct` records its use in the database `--control-db <name>` names, else the
+one `--db <name>` names; without either, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER
+and ORDO_PG_DB do. Set those first. The next boot reads the control database only,
+so a tenant's own database is refused there, naming the flag to add.
 
 A program with a `peer` block calls another deployment. `--direct` checks it
 against each granter's grant as the door does: an op the granter does not grant
@@ -183,6 +184,8 @@ A program whose entities changed needs the database moved before the artifact ca
 - The bound must be under the database statement timeout (30 seconds by default, `ORDO_PG_STATEMENT_TIMEOUT_MS`), so a held write waits and never times out. A value at or above it is refused, naming both settings, when it is set and again at the move if the timeout was lowered since.
 - `ordo evolve --tenant` reports how long the writes were held: `caught up at the switch, writes held <n> ms`.
 
+To try a version before your tenants get it (branch tenants, staging clones, rehearsals, tenant builds), see [howto-evolution-environments.md](howto-evolution-environments.md).
+
 `ordo migrate --apply --direct` is removed (ruled 2026-11-05: every evolution command is a door op). Typed, it refuses and names `ordo evolve`.
 
 **Healthy result** (`ordo evolve --from 0.3.0 --to 0.3.1 --run`):
@@ -210,7 +213,7 @@ The deployment keeps serving throughout: the serving artifact tolerates the extr
 
 **What it refuses, and what to do:**
 
-- `not_class_a` on a `B` change (a required field over rows, a type change, sealing): increment 3's backfill. Author it as the three-deploy sequence in `plan-schema-evolution.md` §3.2, or wait for the increment.
+- `not_class_a` on a `B` change (a required field over rows, a type change, sealing): `apply` does not rewrite rows. Store the step as a plan with `ordo evolve --from <v> --to <v>` (step 2 above, with `--fill` where a field needs a value), then run it.
 - `not_class_a` on a drop (`D1`, `D2`, `C6`…) and `artifact_first` on a dropped index: activate the artifact that no longer declares the object first. Drops land in increment 5; a dropped index's `DROP INDEX CONCURRENTLY` is printed for you to run after activation.
 - `constraint_over_existing_rows`: a `unique` onto a table with rows. A unique has no `NOT VALID` form, so it would scan every row under the lock; the probe above it is clean and the statement is printed to run by hand after reading the probe. (A foreign key or a check onto rows is no longer refused: it is added `NOT VALID` and validated as its own step.)
 - `validate_failed` in `$migrations`: a row that breaks a constraint was written between the probe and the add. The transaction committed, the constraint was dropped again, and the message names the constraint and the table. Fix the rows and apply again; the plan proposes the constraint afresh.
@@ -1396,8 +1399,10 @@ By default, verification starts from the latest signed checkpoint if one exists 
 
 **To sign a checkpoint:**
 ```
-ordo checkpoint --space myspace
+ordo checkpoint --direct --space myspace
 ```
+
+It opens the database, so it needs `--direct`. The signing key is kept apart from the server on purpose, and a door action would put it there (`deploying.md`, "Why `ordo checkpoint` is not on the door").
 
 Output includes the signature and the public key to publish. Checkpoints are the only legal cut point for `ordo prune`.
 
@@ -1469,7 +1474,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - Read `NOT FOUND` before you act on it: a run that changed nothing reads the same.
 
 - The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.
-- `group` is the correlation of the run's entry. `ordo revert --group` takes it.
+- `group` is the correlation of the run's entry. `ordo revert --space <tenant> --group` takes it.
 - A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
 - A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.

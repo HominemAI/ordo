@@ -34,8 +34,28 @@ pub const SATURATED_MESSAGE: &str = "server_busy: every database connection this
 /// SQLSTATE 53300 `too_many_connections`: the database server is at its
 /// `max_connections`. Busy, the same as a full pool.
 pub const FULL_DATABASE: &str = "53300";
+/// SQLSTATE 53200 `out_of_memory`: the server ran out of a memory table or
+/// pool, as when long transactions fill the predicate lock pool
+/// (`max_pred_locks_per_transaction`). Busy: the statement was rolled back
+/// and passes once the load does. A transaction too large for the limit on
+/// its own meets it again on every try.
+pub const OUT_OF_MEMORY: &str = "53200";
 /// SQLSTATE 57P03 `cannot_connect_now`: the server is starting up. Busy.
 pub const STARTING_DATABASE: &str = "57P03";
+
+/// The class of a server's refusal, by its SQLSTATE.
+fn sqlstate_class(state: Option<&str>) -> FaultClass {
+    match state {
+        // 53300 too_many_connections and 57P03 cannot_connect_now: the
+        // database itself is full or still starting. Busy, as a full pool
+        // is: nothing ran, and the same request lands once connections
+        // free (reported fix pool-exhaustion-reads-as-denied). Broken would
+        // make the door deny instead.
+        Some(FULL_DATABASE | STARTING_DATABASE | OUT_OF_MEMORY) => FaultClass::Busy,
+        Some(s) if s.starts_with("22") || s.starts_with("23") => FaultClass::Refused,
+        _ => FaultClass::Broken,
+    }
+}
 
 /// The cause a database error carries.
 pub type Cause = Arc<dyn std::error::Error + Send + Sync + 'static>;
@@ -356,7 +376,8 @@ impl PoolError {
     /// data error (classes 22 and 23) is the request's, refused.
     ///
     /// `Busy` is a full pool, or a database server that is full or starting
-    /// ([`FULL_DATABASE`], [`STARTING_DATABASE`]). [`Self::is_busy`] reads
+    /// ([`FULL_DATABASE`], [`STARTING_DATABASE`], [`OUT_OF_MEMORY`]).
+    /// [`Self::is_busy`] reads
     /// this, so the two always agree.
     pub fn class(&self) -> FaultClass {
         match self {
@@ -370,16 +391,7 @@ impl PoolError {
             | PoolError::CheckViolation(_)
             | PoolError::InvalidInput(_)
             | PoolError::StatementTimeout(_) => FaultClass::Refused,
-            PoolError::Db(d) => match d.sqlstate() {
-                // 53300 too_many_connections and 57P03 cannot_connect_now:
-                // the database itself is full or still starting. Busy, as a
-                // full pool is: nothing ran, and the same request lands once
-                // connections free (reported fix pool-exhaustion-reads-as-
-                // denied). Broken would make the door deny instead.
-                Some(FULL_DATABASE | STARTING_DATABASE) => FaultClass::Busy,
-                Some(s) if s.starts_with("22") || s.starts_with("23") => FaultClass::Refused,
-                _ => FaultClass::Broken,
-            },
+            PoolError::Db(d) => sqlstate_class(d.sqlstate()),
             PoolError::NewerForm(_) => FaultClass::Broken,
         }
     }
@@ -659,6 +671,19 @@ mod tests {
             FaultClass::Refused
         );
         assert_eq!(PoolError::db("x").class(), FaultClass::Broken);
+    }
+
+    #[test]
+    fn a_server_that_is_full_is_busy() {
+        // 53200 out_of_memory: among others, the predicate lock pool is
+        // full. 53300 too many connections, 57P03 still starting.
+        for state in ["53200", "53300", "57P03"] {
+            assert_eq!(sqlstate_class(Some(state)), FaultClass::Busy, "{state}");
+        }
+        // A full disk does not free itself.
+        assert_eq!(sqlstate_class(Some("53100")), FaultClass::Broken);
+        assert_eq!(sqlstate_class(Some("23505")), FaultClass::Refused);
+        assert_eq!(sqlstate_class(None), FaultClass::Broken);
     }
 
     #[test]

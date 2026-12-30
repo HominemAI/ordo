@@ -644,6 +644,41 @@ which is what a `LISTEN` session and the supervisor's leadership lock
 dial with, deliberately carries no bound: those are session-scoped and
 the timeout would cancel them.
 
+### 2b·1 Postgres's predicate lock pool: `max_pred_locks_per_transaction`
+
+Ordo's writes are serializable. Postgres records what each one read, and
+keeps those records while an older transaction is still open. The records
+live in one pool of fixed size for the whole Postgres cluster:
+`max_pred_locks_per_transaction` x (`max_connections` +
+`max_prepared_transactions`) entries. When it is full, Postgres refuses
+writes in every tenant on that cluster (`out of shared memory`, SQLSTATE
+53200). Callers are answered `503 server_busy` and can send the request
+again. Tenants on another cluster are not affected.
+
+It takes a long transaction beside many writes to fill it, such as a long
+routine run. To size the setting:
+
+    max_pred_locks_per_transaction >= 8 x W x T / max_connections
+
+`W` is the writes per second across the cluster at its busiest, and `T` the
+seconds the longest writing transaction stays open. Keep the default of 64
+when the result is lower. For 175 writes a second, 10 s runs and 100
+connections it gives 140. The factor 8 is twice what one measurement showed
+(2026-12-26: at the default 64 and 100 connections, a 10 s run beside about
+175 writes a second filled the pool). Writes that read more need more. To
+see how full the pool is under load:
+
+    SELECT count(*) FROM pg_locks WHERE mode = 'SIReadLock';
+
+The setting takes effect only after a Postgres restart.
+
+A single transaction too large for the pool or for
+`max_locks_per_transaction` on its own also answers `server_busy`, and it
+fails the same way on every try. A routine run like that is put back and
+never dead-lettered. If `ordo_trigger_spared_total` keeps rising for one
+listener while the server is quiet, read the Postgres log for
+`out of shared memory`.
+
 ### 2c · Which tenant is holding it
 
 `ordo_pool_space_capped_total{space}` counts checkouts that queued behind

@@ -732,6 +732,8 @@ the command, so history never depends on knowing what a default used to be.
 - A field that reads another (`until: due`) reads the value the row gets.
 - A derived `std` create or put takes the default for a parameter left out. A
   put that finds the row writes it too, as it does any default.
+- **Rows already there** when such a field is added get no default, and the
+  step that adds it does not run until something says what they hold.
 - A renamed field (`prev(old)`) that is required needs a literal default: while
   both versions write, the database fills the column.
 

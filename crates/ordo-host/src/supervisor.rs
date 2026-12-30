@@ -100,8 +100,9 @@ pub const SUPERVISOR_LEADERSHIP_CHANGES: &str = "ordo_supervisor_leadership_chan
 
 /// How many consecutive failures before a worker stops being restarted, when
 /// `ORDO_WORKER_QUARANTINE_AFTER` does not say. Quarantine is for a bug. A
-/// failure while the database does not answer is never one of them ([`fail`]),
-/// and a pass a busy database turned away is not counted ([`turned_away`]).
+/// failure while the database does not answer is never one of them, and the
+/// count starts over at it ([`fail`]). A pass a busy database turned away is
+/// not counted ([`turned_away`]).
 ///
 /// An infinite retry against a permanently broken dependency is a log flood
 /// that hides every other fault, which is how an incident gets longer. And
@@ -148,9 +149,13 @@ pub struct WorkerStatus {
     pub failures: AtomicU64,
     /// Passes a busy database turned away. Not failures.
     pub busy: AtomicU64,
-    /// Consecutive failures, reset once the worker has gone on without one
-    /// for longer than the current backoff.
+    /// Consecutive failures that count toward quarantine, reset once the
+    /// worker has gone on without one for longer than the current backoff,
+    /// and by a failure while the database does not answer.
     pub consecutive: AtomicU64,
+    /// Failures in a row while the database did not answer. They set the
+    /// backoff and nothing else.
+    pub away: AtomicU64,
     pub last_success_secs: AtomicU64,
     pub leader: AtomicBool,
 }
@@ -1028,6 +1033,7 @@ async fn worker_loop(
                         .incr_by(WORKER_UNITS, &[("worker", name)], progress.units);
                 }
                 status.last_success_secs.store(ctx.now(), Ordering::Relaxed);
+                status.away.store(0, Ordering::Relaxed);
                 // **The reset rule.** Consecutive failures reset once the
                 // worker *has gone on succeeding for longer than the current
                 // backoff*, not on any success: a worker that fails after
@@ -1147,6 +1153,11 @@ fn not_busy(ctx: &WorkerCtx, name: &'static str) {
     }
 }
 
+/// `worker`'s pass failed. Whether that is the worker's own failure is asked
+/// at each one, not at the last: the failures of an outage would otherwise
+/// be counted, and the last of them can end just after the database returned.
+/// A database that is away is no fault of the worker's: the count starts over
+/// and the worker keeps trying. A panic is always the worker's own.
 async fn fail(
     ctx: &WorkerCtx,
     status: &WorkerStatus,
@@ -1158,22 +1169,25 @@ async fn fail(
 ) {
     status.runs.fetch_add(1, Ordering::Relaxed);
     status.failures.fetch_add(1, Ordering::Relaxed);
-    let n = status.consecutive.fetch_add(1, Ordering::Relaxed) + 1;
     ctx.metrics
         .incr(WORKER_RUNS, &[("worker", name), ("outcome", outcome)]);
     ctx.metrics
         .incr(WORKER_RESTARTS, &[("worker", name), ("reason", outcome)]);
-    eprintln!("worker {name}: {outcome} ({n} consecutive) — {what}");
 
-    // A database that is away is no fault of the worker's, and it comes back:
-    // the count starts over and the worker keeps trying. Asked only here, at
-    // the end of the count, so it costs nothing while things work.
-    let bug = n >= ctx.timing.quarantine_after && (outcome == "panic" || answers(&ctx.pool).await);
-    if n >= ctx.timing.quarantine_after && !bug {
-        eprintln!("worker {name}: the database does not answer; not quarantined, trying on");
+    if outcome != "panic" && !answers(&ctx.pool).await {
         status.consecutive.store(0, Ordering::Relaxed);
+        let n = status.away.fetch_add(1, Ordering::Relaxed) + 1;
+        eprintln!(
+            "worker {name}: {outcome} (the database does not answer, {n} in a row, \
+             not counted toward quarantine) — {what}"
+        );
+        cancel.sleep(retry_wait(ctx.timing.backoff(n), tick)).await;
+        return;
     }
-    if bug {
+    status.away.store(0, Ordering::Relaxed);
+    let n = status.consecutive.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!("worker {name}: {outcome} ({n} consecutive) — {what}");
+    if n >= ctx.timing.quarantine_after {
         status.quarantined.store(true, Ordering::Relaxed);
         status.enabled.store(false, Ordering::Relaxed);
         if let Ok(mut r) = status.reason.lock() {

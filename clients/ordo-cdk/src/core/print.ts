@@ -49,6 +49,7 @@ import type {
   GuardClauseNode,
   GuardExprNode,
   OpNode,
+  ListParamNode,
   ParamNode,
   RoutineNode,
   RoutineTriggerNode,
@@ -467,16 +468,23 @@ function printWrite(w: WriteStmtNode): string {
   return `${head}${cond} { ${fields} }`;
 }
 
-function printParams(params: readonly ParamNode[]): string {
+/** `name: int <= 5 = 1`, a parameter's own spelling after its `$`. */
+function printParam(p: ParamNode): string {
+  let s = `${p.name}: ${printType(p.ty, p.textMax)}`;
+  if (p.max) s += ` <= ${printExpr(p.max)}`;
+  // After the bound and before a default, as `param_decl` reads it.
+  if (p.filled) s += ' filled';
+  if (p.default) s += ` = ${printExpr(p.default)}`;
+  return s;
+}
+
+function printParams(params: readonly (ParamNode | ListParamNode)[]): string {
   if (params.length === 0) return '';
   const list = params
     .map((p) => {
-      let s = `$${p.name}: ${printType(p.ty, p.textMax)}`;
-      if (p.max) s += ` <= ${printExpr(p.max)}`;
-      // After the bound and before a default, as `param_decl` reads it.
-      if (p.filled) s += ' filled';
-      if (p.default) s += ` = ${printExpr(p.default)}`;
-      return s;
+      if (!('fields' in p)) return `$${printParam(p)}`;
+      const limit = p.max === null ? '' : ` <= ${p.max}`;
+      return `$${p.name}: list of { ${p.fields.map(printParam).join(', ')} }${limit}`;
     })
     .join(', ');
   return `(${list})`;
@@ -537,7 +545,14 @@ function printOp(o: OpNode): string {
   const head = `op ${o.name}${printParams(o.params)}${printFlags(o.flags)} =`;
 
   if (o.body.k === 'write') {
-    return [head, ...o.body.statements.map((w) => '  ' + printWrite(w))].join('\n');
+    return [
+      head,
+      ...o.body.statements.map((w) => '  ' + printWrite(w)),
+      ...(o.body.each ?? []).flatMap((e) => [
+        `  $${e.list} each ->`,
+        ...e.statements.map((w) => '    ' + printEmission(w)),
+      ]),
+    ].join('\n');
   }
   return [head, ...printPipeline(o.body.pipeline, '  ')].join('\n');
 }

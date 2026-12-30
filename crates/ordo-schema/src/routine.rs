@@ -345,6 +345,17 @@ fn check_params(r: &RoutineDecl) -> Result<(), SchemaError> {
             .iter()
             .find(|(n, _)| *n == p.name.name)
             .map(|(_, t)| *t);
+        if p.list.is_some() {
+            return Err(refuse(
+                "invalid_each",
+                p.span,
+                format!(
+                    "routine `{}`: `${}` is a list, and nobody calls a routine, so nobody sends \
+                     one. A routine runs over rows: `<pipeline> each -> <writes>`",
+                    r.name.name, p.name.name
+                ),
+            ));
+        }
         let ty_ok = matches!(
             (want, &p.ty),
             (Some("datetime"), ScalarTy::Datetime) | (Some("date"), ScalarTy::Date)
@@ -473,7 +484,6 @@ fn check_woken_body(schema: &Schema, b: &WokenBody<'_>) -> Result<(), SchemaErro
                 ),
             ));
         }
-        let mut params = Vec::new();
         match stmt {
             WriteStmt::Set { cond, fields, .. } => {
                 for (f, v) in fields {
@@ -487,11 +497,27 @@ fn check_woken_body(schema: &Schema, b: &WokenBody<'_>) -> Result<(), SchemaErro
                             ),
                         ));
                     }
-                    expr_params(v, &mut params);
+                    // The run is held to the changed rows before the list
+                    // is read, so a row an element names in the braces
+                    // cannot be checked then. As a condition it can.
+                    if *bounded
+                        && f.name == "id"
+                        && matches!(v, Expr::Param { name, .. } if name.contains('.'))
+                    {
+                        return Err(refuse(
+                            "routine_out_of_bound",
+                            f.span,
+                            format!(
+                                "{what} is woken by a change, so it may write only rows \
+                                 reachable from the changed rows, and `set {} {{ id: … }}` \
+                                 takes its row from a list's element. Write `unguarded` \
+                                 {unguarded_at} to range wider on purpose",
+                                entity.name
+                            ),
+                        ));
+                    }
                 }
-                if let Some(c) = cond {
-                    cond_params(c, &mut params);
-                } else if *bounded && !fields.iter().any(|(f, _)| f.name == "id") {
+                if cond.is_none() && *bounded && !fields.iter().any(|(f, _)| f.name == "id") {
                     return Err(refuse(
                         "routine_out_of_bound",
                         span,
@@ -507,9 +533,9 @@ fn check_woken_body(schema: &Schema, b: &WokenBody<'_>) -> Result<(), SchemaErro
                     ));
                 }
             }
-            WriteStmt::Del { cond, .. } => cond_params(cond, &mut params),
+            WriteStmt::Del { .. } => {}
         }
-        check_params_used(b, params)?;
+        check_params_used(b, params_of_write(stmt))?;
     }
     Ok(())
 }
@@ -539,7 +565,7 @@ fn check_params_used(b: &WokenBody<'_>, params: Found) -> Result<(), SchemaError
                 ),
             ));
         }
-        if !b.params.iter().any(|d| d.name.name == p) {
+        if ordo_syntax::declared_param(b.params, &p).is_none() {
             return Err(refuse(
                 code,
                 sp,
@@ -551,6 +577,28 @@ fn check_params_used(b: &WokenBody<'_>, params: Found) -> Result<(), SchemaError
 }
 
 type Found = Vec<(String, ordo_syntax::Span)>;
+
+/// Every `$name` a write statement uses, `$list.field` as `list.field`.
+pub fn params_of_write(stmt: &WriteStmt) -> Vec<(String, ordo_syntax::Span)> {
+    let mut out = Vec::new();
+    match stmt {
+        WriteStmt::Set { cond, fields, .. } => {
+            fields.iter().for_each(|(_, v)| expr_params(v, &mut out));
+            if let Some(c) = cond {
+                cond_params(c, &mut out);
+            }
+        }
+        WriteStmt::Del { cond, .. } => cond_params(cond, &mut out),
+    }
+    out
+}
+
+/// Every `$name` a pipeline uses.
+pub fn params_of_read(pl: &Pipeline) -> Vec<(String, ordo_syntax::Span)> {
+    let mut out = Vec::new();
+    pipeline_params(pl, &mut out);
+    out
+}
 
 fn expr_params(e: &Expr, out: &mut Found) {
     match e {

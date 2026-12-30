@@ -49,6 +49,7 @@
         "text", "int", "money", "decimal", "bool", "date", "datetime", "duration",
         "id", "blob", "uri", "json"
       ],
+      "support.type.list.ordo": ["list", "of"],
       "support.type.unit.ordo": ["ms", "s", "m", "h", "d", "w", "mo", "y"],
       "support.function.ordo": [
         "year", "month", "week", "day", "hour", "dow", "abs", "round", "floor",
@@ -399,6 +400,14 @@
             "3": { "name": "punctuation.section.parens.begin.ordo" },
             "4": { "name": "support.type.unit.ordo" },
             "5": { "name": "punctuation.section.parens.end.ordo" }
+          }
+        },
+        {
+          "match": "(:)\\s*(list)\\s+(of)\\b",
+          "captures": {
+            "1": { "name": "punctuation.separator.type.ordo" },
+            "2": { "name": "support.type.list.ordo" },
+            "3": { "name": "support.type.list.ordo" }
           }
         },
         {

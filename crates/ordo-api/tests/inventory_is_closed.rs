@@ -201,6 +201,10 @@ fn every_parameter_type_the_engine_binds_is_documented() {
         ParamTy::Uri,
         ParamTy::Json,
         ParamTy::Blob,
+        ParamTy::List {
+            fields: Vec::new(),
+            max: None,
+        },
     ];
     for ty in &all {
         let name = match ty {
@@ -216,6 +220,7 @@ fn every_parameter_type_the_engine_binds_is_documented() {
             ParamTy::Uri => "uri",
             ParamTy::Json => "json",
             ParamTy::Blob => "blob",
+            ParamTy::List { .. } => "list",
         };
         assert!(
             documented.contains(&name.to_string()),

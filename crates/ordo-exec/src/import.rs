@@ -1164,6 +1164,7 @@ fn import_ops(schema: &Schema) -> ordo_syntax::decl::Program {
                 // refused at the door exactly where a caller's value is.
                 text_max: f.text_max,
                 filled: false,
+                list: None,
                 span: sp,
             })
             .collect();
@@ -1212,6 +1213,7 @@ fn import_ops(schema: &Schema) -> ordo_syntax::decl::Program {
                             .then(|| (ident("rev"), ordo_syntax::Expr::NullLit { span: sp })),
                     )
                     .collect(),
+                each: None,
                 span: sp,
             }]),
             span: sp,

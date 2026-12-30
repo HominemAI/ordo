@@ -530,16 +530,17 @@ construction**. `allocate(100.00, (1, 1, 1))` is 33.34 / 33.33 / 33.33, never
 ```
 op splitBill($bill: id, $shares: list of { member: id, weight: int },
              $total: money) =
-  set billShares each $shares {
-    bill:   $bill,
-    member: item.member,
-    amount: allocate($total, item.weight)   # ✓ THIS element's part; the
-  }                                         #   function reads item.weight
-                                            #   across the whole list
+  $shares each ->
+    set billShares {
+      bill:   $bill,
+      member: $shares.member,
+      amount: allocate($total, $shares.weight)   # ✓ THIS element's part; the
+    }                                            #   function reads the weight
+                                                 #   across the whole list
 ```
 
 **You decide who gets the odd penny.** An optional
-third argument names it, `allocate($total, item.weight, last)`, from the
+third argument names it, `allocate($total, $shares.weight, last)`, from the
 closed set `largestRemainder` (the default, and what accounting texts assume) ·
 `first` · `last` · `largestShare`. Every mode floors the shares and hands the
 leftover minor units out one apiece; the mode picks only who is first in line,
@@ -555,15 +556,15 @@ own data and pass the weights in the order it says; then the rotation is visible
 to an auditor and is not hidden in the compiler.
 
 **Where `allocate` is legal is narrow, so read this before you reach for it:**
-inside an `each` emission over a **list parameter**, with the weight written as
-the element field (`item.weight`). The whole weight vector is then a parameter,
+inside `$shares each ->`, over a **list parameter**, with the weight written as
+the element's field (`$shares.weight`). The whole weight vector is then a parameter,
 known at the door before planning, so the split is bounded arithmetic. It is
 not neighbor-math over query results. Anywhere else it is `invalid_allocate`. Splitting by
 *query-derived* weights (allocate across the rows a pipeline produced) is not
 expressible, for the same reason running totals are not: the caller passes the
 weights it already fetched, or the split is materialized by a rule.
-(`each` over a list parameter is itself **[lean]**. The allocation semantics
-are settled; the spelling moves if `each` does.)
+(Not built yet: `$shares each ->` compiles, and `allocate` inside it is still
+refused as `invalid_allocate`. Until it lands, the caller sends the amounts.)
 
 Two more things about division worth knowing before they find you:
 
@@ -574,6 +575,34 @@ Two more things about division worth knowing before they find you:
   division, a possible `/ 0`, and a decimal; `done * 2 < members` is exact
   integer arithmetic that cannot fail. Cross-multiply. (§2 Numeric semantics,
   Division; §3 Expression functions.)
+
+## Inside `$lines each ->`, a bare name is the row's column
+
+**Trap:** writing the element's field without its list.
+
+```
+op receive($lines: list of { product: id, qty: int }) =
+  $lines each ->
+    set products { id: $lines.product, stock: stock + qty }     # ✗
+```
+
+`qty` alone means `products.qty`. There is no such column, so this is
+`projection_unknown_field`. Where the entity does have a column of that name,
+it compiles and reads the column, not what the caller sent.
+
+**Fix:** write the list's name: `stock: stock + $lines.qty`.
+
+## A list is one write, so one bad element refuses all of it
+
+**Trap:** sending 200 lines and expecting the 199 good ones to land.
+
+A call is one command group. The door checks every element first, and a write
+refused for one element undoes the ones before it. The refusal names the
+element, counting from 0: `param` is `lines[7].qty` or `lines[7]`.
+
+**Fix:** correct that element and send the whole call again. If rows should
+land one by one, make one call for each. Over `ORDO_LIST_MAX_ELEMENTS` (500
+unless the deployment owner changed it), send several calls.
 
 ## `$caller` is never client-suppliable and never expands a group
 

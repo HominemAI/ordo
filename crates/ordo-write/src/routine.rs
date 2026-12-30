@@ -745,8 +745,10 @@ fn bound_stmt(
             entity,
             cond: Some(c),
             fields,
+            each,
             span,
         } => WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: Some(and(c)),
@@ -788,8 +790,10 @@ fn bound_stmt(
             entity,
             cond,
             subtree,
+            each,
             span,
         } => WriteStmt::Del {
+            each: each.clone(),
             entity: entity.clone(),
             cond: and(cond),
             subtree: *subtree,

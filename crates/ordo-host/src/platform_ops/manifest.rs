@@ -51,6 +51,7 @@ pub fn manifest(spec: &OpSpec) -> serde_json::Value {
                 ParamTy::Uri => "uri",
                 ParamTy::Json => "json",
                 ParamTy::Blob => "blob",
+                ParamTy::List { .. } => "list",
             },
             "required": p.required,
             // The one bound a platform op has, and the document used to say

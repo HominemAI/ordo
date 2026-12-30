@@ -159,6 +159,19 @@ op everyType($t: text = "x", $i: int <= 9 = 1, $m: money, $r: decimal(4) <= 1.5,
   samples(label == $t and count < $i and cost < $m and rate < $r and flag == $b and
           day == $d and taken > $at and wait > $w and id == $k and home == $u and tags == $j)[id]
 
+# Lists: every bound and default an element's field takes, a field with a
+# method's name, a write that runs once, two blocks, and two lists.
+op takeStock($team: id, $seen: list of { label: text(40), count: int <= 100 = 1, eq: bool = true,
+                                         cost: money, day: date <= 2030-01-01, wait: duration(ms) } <= 200,
+             $gone: list of { id: id }) =
+  let head = set samples { label: "stock", team: $team }
+  $seen each ->
+    let one = set samples { label: $seen.label, count: count + $seen.count, flag: $seen.eq, cost: $seen.cost,
+                            day: $seen.day, wait: $seen.wait, team: head.team }
+    set samples(note == one.label) { flag: false }
+  $gone each ->
+    del samples { id: $gone.id }
+
 routine tidy {
   trigger every 1d
   run unbounded unguarded reproducible nopause:

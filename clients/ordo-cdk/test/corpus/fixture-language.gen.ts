@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, entity, every, f, fx, g, lit, minus, not, nul, op, or, path, rel, release, routine, src, star, synth, t } from '../../src/index.js';
+import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, each, entity, every, f, fx, g, list, lit, minus, not, nul, op, or, path, rel, release, routine, src, star, synth, t } from '../../src/index.js';
 
 const members = entity('members', {
   name: t.text(),
@@ -135,6 +135,18 @@ const everyType = op('everyType', { t: t.text().default(lit('x')), i: t.int().ma
   b
     .source(src('samples').args(and(f.label.eq(p.t), f.count.lt(p.i), f.cost.lt(p.m), f.rate.lt(p.r), f.flag.eq(p.b), f.day.eq(p.d), f.taken.gt(p.at), f.wait.gt(p.w), f.id.eq(p.k), f.home.eq(p.u), f.tags.eq(p.j))).pick('id')));
 
+const takeStock = op('takeStock', { team: t.id(), seen: list({ label: t.text(40), count: t.int().max(lit(100)).default(lit(1)), eq: t.bool().default(lit(true)), cost: t.money(), day: t.date().max(dateLit('2030-01-01')), wait: t.duration('ms') }, { max: 200 }), gone: list({ id: t.id() }) }, (b, p) =>
+  [
+    b.set('samples', { label: lit('stock'), team: p.team }).let_('head'),
+    each(p.seen, (e) => [
+      b.set('samples', { label: e.label, count: f.count.add(e.count), flag: e.eq, cost: e.cost, day: e.day, wait: e.wait, team: f.head.team }).let_('one'),
+      b.set('samples', { flag: lit(false) }).where(f.note.eq(f.one.label)),
+    ]),
+    each(p.gone, (e) => [
+      b.del('samples', f.id.eq(e.id)),
+    ]),
+  ]);
+
 const tidy = routine('tidy', { trigger: every('1d') }, (b) => [
     b.del('samples', f.flag.eq(lit(true))),
   ])
@@ -164,6 +176,7 @@ export const ordo: string = synth(
   inside,
   negated,
   everyType,
+  takeStock,
   tidy,
   release.member.open([rel.remove('teamMembers.member'), rel.reassign('samples.owner', rel.owner)]),
 );

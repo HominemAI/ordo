@@ -33,6 +33,7 @@ pub mod blind;
 pub mod cost;
 pub mod download;
 pub mod each;
+pub mod each_list;
 pub mod edition;
 pub mod interface;
 pub mod public;
@@ -332,8 +333,8 @@ impl AllocateMode {
 ///
 /// ### There is no caller, and that is the point
 ///
-/// `allocate` is legal **only** inside an `each` emission over a `list of
-/// { … }` parameter, and both of those are marked **`[lean]`** in DL §1 — so
+/// `allocate` is legal **only** inside `$list each ->`, over a `list of
+/// { … }` parameter, and it is not built there yet — so
 /// no Ordo program can call this, and every site the surface language *can*
 /// express is refused `invalid_allocate` (`ordo-sema`, and the backstop in
 /// [`Planner::function`]). This function is the settled arithmetic, held
@@ -2643,15 +2644,15 @@ impl Planner {
         let a: Result<Vec<String>, PlanError> = args.iter().map(|x| self.expr(x)).collect();
         let a = a?;
         Ok(match name {
-            // `allocate` is a planner primitive whose only legal home is an
-            // `each` emission over a list parameter; the binder refuses it
-            // everywhere else as `invalid_allocate`, and `each` does not
-            // parse yet. Reaching here means the binder let one through.
+            // `allocate` is a planner primitive whose only legal home is a
+            // `$list each ->` block; the binder refuses it everywhere as
+            // `invalid_allocate`, because that home is not built yet.
+            // Reaching here means the binder let one through.
             "allocate" => {
                 return Err(PlanError {
                     code: "invalid_allocate",
-                    message: "`allocate` is legal only inside an `each` emission over a list \
-                              parameter (definition-language.md §3)"
+                    message: "`allocate` is legal only inside `$list each ->`, and is not \
+                              built there yet (definition-language.md §3)"
                         .into(),
                 })
             }

@@ -457,19 +457,19 @@ op raiseAlert($kind: text, $key: text, $title: text, $sev: text, $today: date) =
 ```
 
 ```
-# planned: `list of { … }` parameters are [lean]; the parser refuses them today.
-op recordInvoice($vendor: id, $number: text, $issued: date, $total: money,
-                 $lines: list of { descr: text, amount: money }) =    # [lean]
-  let inv = set invoices { vendor: $vendor, number: $number,
-                           issued: $issued, total: $total }
-  set invoiceLines each $lines { invoice: inv.id, descr: item.descr,
-                                 amount: item.amount }
+op openWorkOrder($location: id, $opened: date, $descr: text,
+                 $items: list of { descr: text, cost: money = null } <= 200) =
+  let job = set workOrders { location: $location, opened: $opened,
+                             descr: $descr }
+  $items each ->
+    set workItems { workOrder: job.id, descr: $items.descr,
+                    cost: $items.cost }
   # one op, many statements → ONE atomic command group; triggers fire on commit
   # `let x = set …` [settled] binds a CREATE-mode write and yields a row
   # descriptor (id, rev, the fields written) usable in LATER statements of the
   # same op. Only creates bind: `let` on a converge, a CAS write or a bulk
   # write is a compile error (`unbindable_write`).
-  # [lean]: `each $list` repeats the statement per item with `item.` field access
+  # `$items each ->` runs its block per element; `$items.descr` is its field
 ```
 
 Money arithmetic: `+ - *` stay exact `money`; `/` and `avg` yield `decimal` at a
@@ -488,22 +488,22 @@ op setRent($lease: id, $rev: int, $annual: money) =
 ```
 
 ```
-# planned: `list of { … }` parameters are [lean]; the parser refuses them today.
+# planned: `allocate` inside `$list each ->` is not built; it is refused today.
 op splitInvoice($invoice: id, $split: list of { workItem: id, weight: int },
                 $total: money) =
-  set invoiceLines each $split {
-    invoice:  $invoice,
-    workItem: item.workItem,
-    amount:   allocate($total, item.weight)   # THIS element's part
-  }
+  $split each ->
+    set invoiceLines { invoice: $invoice, workItem: $split.workItem,
+                       amount: allocate($total, $split.weight) }
+    # THIS element's part
+
 
 op splitFee($fee: id, $split: list of { party: id, weight: int },
             $total: money) =
-  set feeLines each $split {
-    fee:    $fee,
-    party:  item.party,
-    amount: allocate($total, item.weight, last)   # residual to the LAST party
-  }
+  $split each ->
+    set feeLines { fee: $fee, party: $split.party,
+                   amount: allocate($total, $split.weight, last) }
+    # residual to the LAST party
+
 # allocate(total, weights [, mode]) is the blessed money split: parts sum to
 # `total` EXACTLY (floor each share, hand out the remaining minor units one
 # apiece down a queue). allocate(100.00, (1,1,1)) = 33.34/33.33/33.33, never
@@ -512,10 +512,10 @@ op splitFee($fee: id, $split: list of { party: id, weight: int },
 # business rule and has no mathematical answer. An unknown mode is a compile error,
 # never a silent default. `rotation` is deliberately not a mode: it would have
 # to remember what it did last time, and that is application state.
-# Legal ONLY inside an `each` over a LIST PARAMETER, with
-# the weight as the element field. Anywhere else gives `invalid_allocate`.
+# Legal ONLY inside `$list each ->` over a LIST PARAMETER, with
+# the weight as the element's field. Anywhere else gives `invalid_allocate`.
 # Query-derived weights are not expressible; the caller passes what it fetched.
-# (`each` over a list parameter is [lean]; the allocation semantics are settled.)
+# (The allocation semantics are settled; the block that holds them is not built.)
 ```
 
 Every `del`, like every other callable thing, lives inside an `op` wrapper.

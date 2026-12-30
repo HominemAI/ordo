@@ -87,6 +87,16 @@ pub enum ParamTy {
     /// A file handle from the blob door, as 32 hex characters. A function
     /// parameter only; see above for why an op never has one.
     Blob,
+    /// `list of { … }`, a write op's (`plan-each-list-parameter.md` §4.6):
+    /// a JSON array of objects. Each field is a parameter in its own right,
+    /// so its type, bound and length are checked by what checks a
+    /// parameter's.
+    List {
+        fields: Vec<ParamSpec>,
+        /// The op's own `<= N` on the number of elements. The deployment's
+        /// setting applies as well, and the smaller wins.
+        max: Option<u32>,
+    },
 }
 
 /// Declared parameter bounds, enforced at the door before planning.
@@ -711,6 +721,10 @@ pub struct ExecError {
     /// Whose words `message` carries, said where the failure was caught.
     /// The edge reads it ([`crate::error::caller_safe`]).
     pub words: ordo_fault::Words,
+    /// The parameter at fault, when the executor knows it: the element of a
+    /// list whose statement was refused (`lines[7]`). The door's envelope
+    /// carries it as `param`.
+    pub param: Option<String>,
 }
 
 impl ExecError {
@@ -721,7 +735,14 @@ impl ExecError {
             status: None,
             retry_after: None,
             words: ordo_fault::Words::Unmarked,
+            param: None,
         }
+    }
+
+    /// The same refusal, naming the parameter at fault.
+    pub fn with_param(mut self, param: impl Into<String>) -> Self {
+        self.param = Some(param.into());
+        self
     }
 
     /// The same refusal, saying whose words its message carries.

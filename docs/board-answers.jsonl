@@ -2314,3 +2314,5 @@
 {"seq": 2317, "item": "a-put-that-leaves-out-a", "ask": 0, "at": "2026-12-30T09:36:31Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2318, "item": "a-quarantined-worker-has-no-way", "ask": 1, "at": "2026-12-30T09:38:05Z", "status": "open", "text": "A worker in this case being a wsm instance that is running a function?\nIf so its work should be independent of the host. Restarting a whole system for 1 worker is not effective design.", "source": "page", "read": true}
 {"seq": 2319, "item": "a-quarantined-worker-has-no-way", "ask": 0, "at": "2026-12-30T09:38:09Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2320, "item": "direct-evolve-run-leaves-old-writes-unfenced", "ask": 1, "at": "2026-12-30", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2321, "item": "a-put-that-leaves-out-a", "ask": 1, "at": "2026-12-30", "status": "decided", "text": "Yes.", "source": "record", "read": true}

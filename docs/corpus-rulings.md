@@ -12802,3 +12802,13 @@ Ask 1 ("`acl` is added to an entity with rows, and the log names no creator for 
 Ask 2 ("A required field became optional and some rows now hold no value. Going back to required: refuse while such rows exist, as you ruled for optional to required?", recommendation: yes, the same rule): "Yes"
 
 The lead's account, not the owner's words: ask 1 completes the owner's ruling of 2026-10-01 on `forward-gaps` ask 4 ("creator from the command log - system owns the schema. - this may require an audit as to possible security implications."), so the build is followed by a security review. Ask 2 applies the ruling on `forward-gaps` ask 12 ("refuse while null", with the remedy shown and the check run on every tenant) to the same change reached by going back.
+
+## 2026-12-30: a direct run of a money rescale moves the own space at once; a `put` that leaves out a defaulted field keeps the stored value
+
+The owner, on the board.
+
+Task `direct-evolve-run-leaves-old-writes-unfenced`, ask 1 ("PR 295 makes a direct run of a money rescale move the deployment's own space to the new version at once, as a seal does. Accept that?", recommendation: yes): "yes"
+
+Task `a-put-that-leaves-out-a`, ask 1 ("When a put updates an existing row and leaves out a field that has a default, should the stored value be kept?", recommendation: yes): "Yes."
+
+The lead's account, not the owner's words: after amounts are converted no row says which places it is at, so the version before must stop writing in the conversion's own transaction; a hold at activation cannot repair it. "Active" still waits for the activation. The answer covers the money rescale that was asked, and the lead reads a decimal going to fewer places as the same case because PR 295 treats them with one mechanism; fills are not covered by it. For `put`, the default is for a row being created; on an existing row an omitted field is left alone, which also stops a `today` or `newid` default from moving on every put.

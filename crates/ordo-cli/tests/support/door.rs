@@ -94,25 +94,6 @@ pub async fn serve_listening(target_db: &str, served: Option<&[&str]>) -> std::n
     ordo_exec::spacedb::ensure_table(&target)
         .await
         .expect("attachments");
-    let logs = ordo_host::command_log_ops::CommandLogOps {
-        control: target.clone(),
-        pools: Arc::new(ordo_exec::route::AttachedPools::new(
-            target.clone(),
-            target.clone(),
-            ordo_exec::PoolConfig {
-                size: 2,
-                ..ordo_exec::PoolConfig::from_env()
-            },
-            Arc::new(ordo_exec::route::Installed::new().as_configured("$deployment")),
-        )),
-        home: HOME.to_string(),
-        served: Arc::new(move |_: &str| served.clone()),
-        verifier: None,
-        stream: None,
-        // The logs these tests write are dated by the real clock.
-        now: Arc::new(ordo_host::runtime::now_secs),
-    };
-
     let grants = Arc::new(PgGrantRegistry::new(dir_pool.clone()));
     grants.ensure_table().await.expect("platform table");
 
@@ -142,6 +123,33 @@ pub async fn serve_listening(target_db: &str, served: Option<&[&str]>) -> std::n
         platform_ops::specs(),
     )
     .expect("platform specs");
+
+    let pools: Arc<dyn ordo_exec::route::PoolResolver> =
+        Arc::new(ordo_exec::route::AttachedPools::new(
+            target.clone(),
+            target.clone(),
+            ordo_exec::PoolConfig {
+                size: 2,
+                ..ordo_exec::PoolConfig::from_env()
+            },
+            Arc::new(ordo_exec::route::Installed::new().as_configured("$deployment")),
+        ));
+    let logs = ordo_host::command_log_ops::CommandLogOps {
+        control: target.clone(),
+        pools: pools.clone(),
+        home: HOME.to_string(),
+        served: Arc::new(move |_: &str| served.clone()),
+        spaces: ordo_host::spaces::Spaces::routed(
+            deployment.clone(),
+            pools,
+            ordo_exec::witness::Witness::new(target.clone()),
+        ),
+        pipeline: None,
+        verifier: None,
+        stream: None,
+        // The logs these tests write are dated by the real clock.
+        now: Arc::new(ordo_host::runtime::now_secs),
+    };
 
     let apply = apply_op::DeploymentOps::new(
         target.clone(),

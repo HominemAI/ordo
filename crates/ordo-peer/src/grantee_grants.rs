@@ -792,6 +792,20 @@ mod tests {
         );
     }
 
+    /// No grant names a revert, so no grantee and no API key reaches one: a
+    /// key is issued under a grant, and calls that grant's ops alone.
+    #[test]
+    fn no_grant_reaches_a_revert() {
+        for op in ["std.deployment.planRevert", "std.deployment.revertGroup"] {
+            assert!(!GRANTABLE_PLATFORM_OPS.contains(&op));
+            for header in ["grant v", "grant v as itself"] {
+                let src = format!("{header} {{\n  addNote\n  {op}\n}}\n");
+                let e = expand(&grants(&src)[0], &ops(OPS)).expect_err("refused");
+                assert!(e.iter().any(|r| r.text.contains(op)), "{e:?}");
+            }
+        }
+    }
+
     #[test]
     fn last_match_wins_and_no_match_is_not_granted() {
         let g = grants("grant v {\n  /add.*/\n  !addAdmin\n  std.notes.get\n}\n");

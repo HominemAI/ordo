@@ -32,6 +32,9 @@ fn deployment(db: &str) -> (ordo_exec::PoolConfig, String) {
         .expect("pool");
     rt.block_on(ordo_host::principal_directory::ensure_table(&pool))
         .expect("directory tables");
+    // The deployment's own database, which `--direct` records in.
+    rt.block_on(ordo_host::tenants::ensure_table(&pool))
+        .expect("tenants");
     let _ = rt.block_on(pool.rows("DELETE FROM \"$authenticator\""));
     let _ = rt.block_on(pool.rows("DELETE FROM \"$principal\""));
     let _ = rt.block_on(pool.rows("DELETE FROM \"$recovery\""));

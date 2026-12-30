@@ -139,3 +139,26 @@ fn a_triggered_functions_ops_are_held_to_a_routines_rules() {
     // The same ops from the page are the caller's business.
     shop("call() -> json", "write, pagesAgain, addOrder").expect("a page call has a caller");
 }
+
+/// No program reaches a revert of a tenant: a function names the program's
+/// own ops only, and a routine's body holds writes and no calls.
+#[test]
+fn no_function_or_routine_names_a_revert() {
+    for op in ["std.deployment.planRevert", "std.deployment.revertGroup"] {
+        for wake in ["trigger every 5m", ""] {
+            shop(wake, &format!("openOrders, {op}")).expect_err(op);
+        }
+        let routine = format!(
+            "{SHOP}\nroutine r in shop {{\n  trigger every 5m\n  run:\n    \
+             {op}(tenant: \"spc_a\", group: \"grp_a\")\n}}\n"
+        );
+        ordo_cli::check(&routine).expect_err(op);
+    }
+    // What is left is the name: the same shapes check without it.
+    shop("trigger every 5m", "openOrders").expect("a function");
+    let routine = format!(
+        "{SHOP}\nroutine r in shop {{\n  trigger every 5m\n  run:\n    \
+         set orders(status == \"new\") {{ status: \"seen\" }}\n}}\n"
+    );
+    ordo_cli::check(&routine).expect("a routine");
+}

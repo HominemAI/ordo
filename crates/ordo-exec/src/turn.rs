@@ -230,7 +230,12 @@ pub(crate) async fn open_within(
         let tx = begin(pool).await?;
         match overlay::take_turn(&tx, soon).await {
             Err(e) if e.is_lock_timeout() => tx.rollback().await?,
-            took => return Ok(Opened::beside(tx, took)),
+            took => {
+                return Ok(Opened {
+                    alone: Some(Held { _place: None }),
+                    ..Opened::beside(tx, took)
+                })
+            }
         }
     }
     let Some(space) = space else {
@@ -347,7 +352,9 @@ async fn ahead_within(
                     tx: *tx,
                     read,
                     in_the_way: true,
-                    alone: Some(Held { _place: place }),
+                    alone: Some(Held {
+                        _place: Some(place),
+                    }),
                 })));
             }
             Look::Shut => return Ok(Ahead::Shut),
@@ -441,7 +448,9 @@ async fn alone_within(
                     tx: *tx,
                     read,
                     in_the_way: true,
-                    alone: Some(Held { _place: place }),
+                    alone: Some(Held {
+                        _place: Some(place),
+                    }),
                 }))
             }
             Look::Shut => was_shut = lets_in,
@@ -482,9 +491,10 @@ impl Opened {
     }
 }
 
-/// This process's place in front of what a write has for itself.
+/// What a write has for itself: this process's place in front of it, or
+/// `None` for the database, which has no line.
 pub(crate) struct Held {
-    _place: WriteTurn,
+    _place: Option<WriteTurn>,
 }
 
 async fn begin(pool: &Pool) -> Result<TxConn, PoolError> {

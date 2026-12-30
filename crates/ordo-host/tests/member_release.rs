@@ -417,6 +417,47 @@ async fn assignee_name(h: &Harness) -> Option<String> {
 /// A leave keeps the seat's name by default (owner ruling 2026-10-06:
 /// *"Default should be to leave it"*). A row reading the leaver through its
 /// ref still reads their name, and the seat says `left`.
+/// A leave is a logged group. A revert would give the seat and the role
+/// back with none of `std.space.admit`'s checks, so it is refused by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_is_not_undone_by_a_revert() {
+    use ordo_host::command_log_ops::{CommandLogOps, PLAN_REVERT, REVERT_GROUP};
+    let h = harness("ordo_mr_revert", "release member open").await;
+    let (status, out) = leave(&h, VIEWER).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let group = one(
+        &h,
+        "SELECT \"correlation\" FROM \"$commandlog\" ORDER BY \"idx\" DESC LIMIT 1",
+    )
+    .await
+    .expect("logged");
+    let logs = CommandLogOps {
+        control: h.pool.clone(),
+        pools: h.spaces.pools().clone(),
+        home: h.space.clone(),
+        served: Arc::new(|_: &str| None),
+        spaces: h.spaces.clone(),
+        pipeline: None,
+        verifier: None,
+        stream: None,
+        now: Arc::new(|| NOW),
+    };
+    let asked = json!({ "tenant": h.space, "group": group, "as": OWNER });
+    let bound = BoundParams(asked.as_object().unwrap().clone().into_iter().collect());
+    for op in [PLAN_REVERT, REVERT_GROUP] {
+        let e = logs
+            .execute(op, &h.space, &bound, "p_ada")
+            .await
+            .expect_err("a leave");
+        assert!(
+            e.message.starts_with("unrevertable_platform") && e.message.contains("`members`"),
+            "{op}: {}",
+            e.message
+        );
+    }
+    assert_eq!(seat(&h, VIEWER).await.2, "left");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leave_keeps_the_seat_name_by_default() {
     let h = harness("ordo_release_name", "release member open").await;

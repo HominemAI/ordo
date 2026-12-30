@@ -1051,7 +1051,7 @@ impl<'a> Versions<'a> {
                         Ok(false) => {
                             out.push(format!(
                                 "versions: {} is `{raw}` and was not stored, so it is ignored: \
-                                 {e}. Set {} with `{} <value>`, then remove {}",
+                                 {e}. Set {} with `{} <value> --reason \"...\"`, then remove {}",
                                 s.env(),
                                 s.name(),
                                 s.command(),
@@ -1066,7 +1066,7 @@ impl<'a> Versions<'a> {
             match written {
                 Ok(Some(SettingSet::Changed(_))) => out.push(format!(
                     "versions: {} was set from {} (`{raw}`) and is now stored in Ordo. {} is \
-                     ignored from now on and can be removed; `{}` changes the setting",
+                     ignored from now on and can be removed; `{} <value> --reason \"...\"` changes the setting",
                     s.name(),
                     s.env(),
                     s.env(),
@@ -1081,7 +1081,7 @@ impl<'a> Versions<'a> {
                         .unwrap_or_else(|| s.unset_reads().to_string());
                     out.push(format!(
                         "versions: {} is set and ignored: {} is stored in Ordo as `{stored}`. \
-                         Remove the variable; `{}` changes the setting",
+                         Remove the variable; `{} <value> --reason \"...\"` changes the setting",
                         s.env(),
                         s.name(),
                         s.command()

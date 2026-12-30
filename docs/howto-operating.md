@@ -23,9 +23,10 @@ a development host nobody signs in to. It is refused unless you name `--direct`:
 ordo apply ./myprogram.ordo --direct --as my-service
 ```
 
-`--direct` records its use in the database the command acts on. `--db <name>`
-names that database; without it, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER and
-ORDO_PG_DB do. Set those first.
+`--direct` records its use in the database `--control-db <name>` names, else the
+one `--db <name>` names; without either, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER
+and ORDO_PG_DB do. Set those first. The next boot reads the control database only,
+so a tenant's own database is refused there, naming the flag to add.
 
 A program with a `peer` block calls another deployment. `--direct` checks it
 against each granter's grant as the door does: an op the granter does not grant
@@ -196,6 +197,8 @@ A program whose entities changed needs the database moved before the artifact ca
 
 **An entity that gains `acl`** moves the same way, with the same hold. Before the move, the pre-check says per tenant how many rows go to the person who made them and how many only the tenant's owners will reach. After it, the receipt lists those rows, and `ordo evolve --failures` lists them again. An owner of the tenant shares them through the app. If the refusal is `creator_log_unread`, check that tenant's log with `ordo verify`, which also finds a cut tail by its signed checkpoints (the step does not); the tenant stays on the old version meanwhile and the others go on. After the soak has closed, a rollback leaves the access rows in place. Rows the old version adds after that, or between `ordo evolve --run` and the activation, are given out when the pin moves to the version with `acl`. That holds the writes and refuses as the tree above does, `tree_places_unheld` and the revoke included. A rollback over a field the newer version made optional holds the writes the same way, and a revoke of the newer version asks for `ordo rollback` first. `definition-language.md` ("`acl` is added to an entity that has rows") has the rules.
 
+To try a version before your tenants get it (branch tenants, staging clones, rehearsals, tenant builds), see [howto-evolution-environments.md](howto-evolution-environments.md).
+
 `ordo migrate --apply --direct` is removed (ruled 2026-11-05: every evolution command is a door op). Typed, it refuses and names `ordo evolve`.
 
 **Healthy result** (`ordo evolve --from 0.3.0 --to 0.3.1 --run`):
@@ -223,7 +226,7 @@ The deployment keeps serving throughout: the serving artifact tolerates the extr
 
 **What it refuses, and what to do:**
 
-- `not_class_a` on a required field over rows (`B2`, `B5`), and `fill_required` (`B1`): say what the rows get, in a stored plan: `--fill <entity>.<field>=<expression>`, `today`, `now`, `newid` or `fn <name>`.
+- `not_class_a` on a required field over rows (`B2`, `B5`), and `fill_required` (`B1`): say what the rows get, in a stored plan (`ordo evolve --from <v> --to <v>`, step 2 above): `--fill <entity>.<field>=<expression>`, `today`, `now`, `newid` or `fn <name>`.
 - `not_class_a` on a type change (`B3`): under one name only `text` to `json` and `json` to `text` convert. Give the field a new name with `prev(<old name>)` and state the conversion: `--fill <entity>.<new name>=int(<old name>)`.
 - `rows_without_a_value`, or a rollback refused with "hold no value" (`B5` read backwards): a later version made a field optional, the version you go back to requires it, and some rows are empty. The refusal gives the tenant, the count and a query that lists the rows. Give each a value through the app's own ops, then go back again. `ordo rollback --dry-run` lists them first.
 - `acl_needs_stored_plan` (`A6`): store the version with `ordo apply --no-activate`, then run the stored plan.
@@ -1414,8 +1417,10 @@ By default, verification starts from the latest signed checkpoint if one exists 
 
 **To sign a checkpoint:**
 ```
-ordo checkpoint --space myspace
+ordo checkpoint --direct --space myspace
 ```
+
+It opens the database, so it needs `--direct`. The signing key is kept apart from the server on purpose, and a door action would put it there (`deploying.md`, "Why `ordo checkpoint` is not on the door").
 
 Output includes the signature and the public key to publish. Checkpoints are the only legal cut point for `ordo prune`.
 
@@ -1487,7 +1492,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - Read `NOT FOUND` before you act on it: a run that changed nothing reads the same.
 
 - The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.
-- `group` is the correlation of the run's entry. `ordo revert --group` takes it.
+- `group` is the correlation of the run's entry. `ordo revert --space <tenant> --group` takes it.
 - A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
 - A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.

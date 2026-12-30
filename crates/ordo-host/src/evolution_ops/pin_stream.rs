@@ -371,12 +371,12 @@ impl PinStream {
                 None => {
                     return Err(format!(
                         "this node holds {held} versions, versions.max_loaded{}. Raise it with \
-                         `ordo versions set max-loaded <n>`, or move tenants off a version so \
+                         `ordo versions set max-loaded <n> --reason \"...\"`, or move tenants off a version so \
                          it drops",
                         match guards.at_capacity {
                             crate::versions::AtCapacity::Refuse => {
                                 ", and versions.at_capacity is `refuse`; \
-                                 `ordo versions set at-capacity evict-idle` pushes out the \
+                                 `ordo versions set at-capacity evict-idle --reason \"...\"` pushes out the \
                                  least used idle version instead"
                             }
                             crate::versions::AtCapacity::EvictIdle => {

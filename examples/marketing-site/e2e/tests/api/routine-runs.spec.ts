@@ -365,7 +365,7 @@ test('after a prune, a change runs once and nothing is run again', async ({ requ
     await expect.poll(() => unstamped(site), { timeout: 60_000 }).toBe(0);
     await drained(site);
 
-    const signed = await ordo('checkpoint', '--space', site.space, '--db', site.space, '--control-db', site.s.pg.db);
+    const signed = await ordo('checkpoint', '--direct', '--space', site.space, '--db', site.space, '--control-db', site.s.pg.db);
     const upto = Number(/checkpoint upto (\d+)/.exec(signed)![1]);
     const publicKey = /publish this to receivers: ([0-9a-f]{64})/.exec(signed)![1]!;
     // A prune never removes the last entry, so the log goes on past the checkpoint.

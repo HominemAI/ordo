@@ -9,8 +9,8 @@
 # `transfer` below writes two rows, so its group has two commands. Reverting
 # the group undoes both together.
 #
-#   ordo revert examples/concepts/06-undo-and-history.ordo \
-#       --space spc_acme --group <correlation id> --as ops:ada --dry-run
+#   ordo revert --host https://app.example.com --home system \
+#       --space spc_acme --group <correlation id> --as mem_ada --dry-run
 #
 # `ordo restore --record` is a different act: it records that the whole database
 # was restored from a backup, so the platform serves the tenant again.

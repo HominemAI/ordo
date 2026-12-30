@@ -135,7 +135,7 @@ impl<'a> Versions<'a> {
         ensure_revocations(self.pool).await?;
         let held = if let Some(mark) = self.revocation_of(data).await? {
             Some(format!(
-                "{data} is revoked ({}). Lift the mark (`ordo versions unrevoke {data}`), or \
+                "{data} is revoked ({}). Lift the mark (`ordo versions unrevoke {data} --reason \"...\"`), or \
                  bring the database to its pin",
                 mark.reason
             ))

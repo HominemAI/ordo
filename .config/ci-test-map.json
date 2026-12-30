@@ -271,6 +271,7 @@
       "authz_matrix",
       "command_log_ops",
       "presence",
+      "revert_door",
       "runtime"
     ],
     "crates/ordo-host/src/grant_key_ops.rs": [

@@ -1034,6 +1034,9 @@ Four properties, each forced by something already written:
   indistinguishable from none for the field it did not reach"*
   (`custody.rs:416-424`). One `DELETE … WHERE "space" = $1` does it, which is
   strictly better than the in-memory store's two-lock dance.
+- **A key is never overwritten** (2026-12-30). `mint` writes the SMK and epoch
+  1's DEK in one statement, only for a space with no key; `add_dek` adds an
+  epoch only if it is free. Two callers at once end with the same keys.
 - **It is created by `ordo keys init`, not at boot.** §2.5.
 - **It unblocks `ordo revert` on sealed entities** (`roadmap-checklist.md:1160-1163`)
   and `ordo_exec::undo`'s `None`-`KeyProvider` signature note

@@ -13,10 +13,14 @@ pub mod catalog;
 pub mod identity;
 pub mod policy;
 pub mod routes;
+#[path = "../test_ports/mod.rs"]
+mod test_ports;
 
 /// The mail relay stand-in the other host tests use (plaintext, on loopback).
 #[path = "../mail_support/mod.rs"]
 pub mod mail_support;
+
+use test_ports::{free_port, log_len, wait_for_live};
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -58,11 +62,6 @@ pub fn cfg(db: &str) -> PoolConfig {
         size: 2,
         ..PoolConfig::from_env()
     }
-}
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    l.local_addr().expect("addr").port()
 }
 
 pub fn drop_database(name: &str) {
@@ -593,25 +592,10 @@ fn spawn(
     for (k, v) in extra {
         c.env(k, v);
     }
+    let from = log_len(log);
     let mut child = c.spawn().expect("spawn");
-    wait_for_live(port, &mut child, log);
+    wait_for_live(port, &mut child, log, from);
     child
-}
-
-fn wait_for_live(port: u16, child: &mut Child, log: &std::path::Path) {
-    // 60 s: a restart on a loaded CI node passed 30 s twice on 2026-11-01.
-    for _ in 0..1200 {
-        if let Ok(Some(status)) = child.try_wait() {
-            let said = std::fs::read_to_string(log).unwrap_or_default();
-            panic!("the binary exited before serving: {status}\n{said}");
-        }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let said = std::fs::read_to_string(log).unwrap_or_default();
-    panic!("the binary never bound {port}; its log:\n{said}");
 }
 
 /// Status line, headers and body; a chunked body is joined.

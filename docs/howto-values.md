@@ -110,6 +110,12 @@ op addItem($price: money(2)) =
 
 - `rescale` multiplies or divides every stored amount by 10^n. 29.99 stays 29.99.
 - `keep` leaves the stored numbers as written. 2999 at `money(2)` then reads 0.2999 at `money(4)`.
+- `ordo evolve --run` with `rescale` moves the deployment's own space to the new version in the same command. `ordo evolve --tenant <id>` moves the tenant. The version before would write 29.99 as 2999 beside amounts at 4 places, so its next write is refused with `pin_moved` and is made again under the new version. "Active" waits for the activation.
+- A host restarted between the run and the activation boots. The active version still serves the tenants on it, each from its own database. A database that fits neither version is refused.
+- If the run stops after the amounts are converted, writes to the own space are refused until the step ends. The error says so and gives the command that ends it.
+- A tenant several versions behind goes through a rescale in the middle of its path in one command, one rollout or one catch-up. If a later step fails, the tenant is served the version its amounts are at.
+- A `decimal` at fewer places does the same. The column would round what the version before writes.
+- Change places in a version of its own. A step that also fills a field, or renames, splits or merges, is refused, class `places_need_own_step`: make 2 versions. For a step an older Ordo stored, the refusal lists the commands that go round it.
 
 **A revert past a rescale** (ruled 2026-10-06, 25ad). An old image holds the old minor units, so the revert converts them.
 

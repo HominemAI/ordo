@@ -674,7 +674,7 @@ impl BlobPort for PlatformBlobs {
         // intent in the same statement, so a committed upload is never a
         // live object with a tombstone queued against it.
         let value = mint(stored, &space, entity, field, row_id, at);
-        bound
+        let attached = bound
             .view
             .exec
             .attach_write(
@@ -684,9 +684,15 @@ impl BlobPort for PlatformBlobs {
                 req.principal.clone(),
                 req.agent.clone(),
             )
-            .await
-            .map(|_| ())
-            .map_err(from_protocol)
+            .await;
+        // The pin moved while the bytes were on their way. It is read again,
+        // so the same upload lands when it is sent again. Not attached here:
+        // the token is spent, and the field was checked against the version
+        // before.
+        if let Err(e) = &attached {
+            self.spaces.hears_pin_moved(&space.0, e.pool_error()).await;
+        }
+        attached.map(|_| ()).map_err(from_protocol)
     }
 
     async fn read(

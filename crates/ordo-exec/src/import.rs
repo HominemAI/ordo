@@ -2711,6 +2711,22 @@ async fn load_mapping(
     Ok(out)
 }
 
+/// How many of `schema`'s rows the import `name` has written to `space`,
+/// from its own mapping. An import that never began wrote none.
+pub async fn written(
+    pool: &Pool,
+    space: &SpaceId,
+    name: &str,
+    schema: &ordo_schema::Schema,
+) -> Result<i64, ImportError> {
+    ensure_importmap(pool).await?;
+    let mut n = 0;
+    for e in schema.entities.iter().filter(|e| !e.platform) {
+        n += count_mapped(pool, space, name, &e.name).await?;
+    }
+    Ok(n)
+}
+
 /// Rows of `entity` in this space that **this import** minted.
 async fn count_mapped(
     pool: &Pool,

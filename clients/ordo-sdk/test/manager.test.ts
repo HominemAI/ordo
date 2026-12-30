@@ -385,6 +385,18 @@ describe('the sync manager', () => {
     await manager.stop();
   });
 
+  it('a feed that ends in version_skew mid-load starts again from the top', async () => {
+    const door = new LiveDoor();
+    const manager = start(door, await replica(), [{ spec: tasks }]);
+    (await door.nth(0)).push(frame('error', { error: { code: 'version_skew', message: 'the amounts were converted' } }));
+    (await door.nth(1)).push(load([task(1), task(2)], 5));
+    const view = await when(manager, (v) => v.complete);
+
+    expect(door.urls).toHaveLength(2);
+    expect(view.ops[0]!.stopped).toBeNull();
+    await manager.stop();
+  });
+
   it('a busy door backs off for its Retry-After and resumes, never stopping the op', async () => {
     const door = new LiveDoor()
       .refuse(503, 'server_busy', '2')

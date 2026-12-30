@@ -582,6 +582,29 @@ fn replay_says_when_the_pin_waits_for_a_backfill_or_a_soak_runs_again() {
     let out = evolve(&plain, &["--tenant", "acme"]);
     assert!(out.report.contains("pinned     not yet"), "{}", out.report);
 
+    // Stopped after amounts were converted: the tenant is pinned part way,
+    // and the door's words for it are printed.
+    let part_way = serve(|_| {
+        row(json!({
+            "from": "0.1.0", "to": "0.3.0", "steps": [],
+            "pinned": { "from": "0.1.0", "to": "0.2.0" },
+            "note": "run `ordo evolve --tenant acme --to 0.3.0` to go on",
+        }))
+    });
+    let out = evolve(&part_way, &["--tenant", "acme"]);
+    assert!(
+        out.report
+            .contains("pinned     0.2.0 for now (was 0.1.0): a backfill is still running"),
+        "{}",
+        out.report
+    );
+    assert!(
+        out.report
+            .contains("note       run `ordo evolve --tenant acme --to 0.3.0` to go on\n"),
+        "{}",
+        out.report
+    );
+
     let gated = serve(|_| {
         row(json!({
             "steps": [], "pinned": { "to": "0.2.0" },

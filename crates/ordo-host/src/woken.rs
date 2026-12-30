@@ -86,9 +86,7 @@ pub(crate) async fn settle(
         Ok(_) => Ok(true),
         Err(ordo_exec::ExecFail::Compile(m)) if m == NOTHING_CHANGED => Ok(false),
         Err(e) => {
-            if matches!(e.pool_error(), Some(ordo_exec::PoolError::PinMoved { .. })) {
-                spaces.reload_pin(space).await;
-            }
+            spaces.hears_pin_moved(space, e.pool_error()).await;
             Err(e)
         }
     }

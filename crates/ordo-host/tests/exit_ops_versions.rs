@@ -356,6 +356,43 @@ async fn an_import_across_versions_is_refused_by_name_and_moves_nothing() {
     assert!(h.titles(&empty).await.is_empty());
 }
 
+/// A finished import sent again after the tenant moved on, with the same file
+/// or a changed one, is refused and leaves the tenant on its version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_import_never_moves_the_pin() {
+    let h = harness("ordo_exit_versions_resend").await;
+    let old = h.tenant("old", "0.1.0").await;
+    h.notes(&old, &["kept"]).await;
+    let (bundle, _) = h.export(&old).await;
+    let new = h.tenant("new", "0.2.0").await;
+    h.stage(&bundle, &new, "across", "mem_old", "mem_new");
+    h.import(&new, "across", "mem_new").await.expect("imported");
+    assert_eq!(h.pin(&new).await, "0.1.0");
+
+    let versions = Versions::on(&h.pool);
+    versions.pin(&new, "0.2.0", ADA, 200).await.expect("moves");
+    let before = versions.pin_of(&new).await.unwrap().unwrap();
+    let notes = h
+        .root
+        .join("staged")
+        .join(&new)
+        .join("across/data/notes.jsonl");
+    for changed in [false, true] {
+        if changed {
+            let rows = std::fs::read_to_string(&notes).unwrap();
+            std::fs::write(&notes, rows.replace("kept", "changed")).unwrap();
+        }
+        let e = h.import(&new, "across", "mem_new").await.unwrap_err();
+        assert!(e.contains("space_not_empty"), "changed {changed}: {e}");
+        let after = versions.pin_of(&new).await.unwrap().unwrap();
+        assert_eq!(
+            (after.version, after.epoch),
+            (before.version.clone(), before.epoch)
+        );
+    }
+    assert_eq!(h.titles(&new).await, ["kept"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_import_into_a_database_not_of_the_bundles_shape_is_refused_by_name() {
     let h = harness("ordo_exit_versions_4").await;

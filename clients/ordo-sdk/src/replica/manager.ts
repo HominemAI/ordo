@@ -226,7 +226,7 @@ interface Observed {
 }
 
 /**
- * Refusals worth another connection: `internal`, and the classes every
+ * Refusals worth another connection: `internal`, `version_skew`, and the classes every
  * client retries ({@link RETRY_CLASSES}: `server_busy`, `tenant_not_ready`,
  * `serialization_conflict`), so a busy door backs off and resumes instead of
  * stopping the op until a reload. Everything else the door names is a

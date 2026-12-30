@@ -851,8 +851,8 @@ pub struct Pool {
     /// (`plan-versions.md` §1.3, V-19), set by [`Pool::with_pin_epoch`] on
     /// a handle already charged to a space. Every write transaction on the
     /// handle checks it against the tenant's database first
-    /// ([`PIN_FENCE_DDL`]). `None` checks nothing: a boot pass, an operator
-    /// command, a test with no pins.
+    /// ([`PIN_FENCE_DDL`]). `None`: this node has read no pin of the space,
+    /// and its writes are refused once the database holds a fence for it.
     pin_epoch: Option<i64>,
     /// The move overlay this handle's writes run (`plan-versions.md`
     /// increment 11a, `ordo_exec::overlay`): set by
@@ -1839,6 +1839,25 @@ impl Pool {
         Ok(first_is_true(
             &self.rows(&table_exists_sql(None, name)).await?,
         ))
+    }
+
+    /// **The pin fence of `space`** in this database ([`PIN_FENCE_DDL`]).
+    /// `None` when nothing raised one here.
+    pub async fn pin_fence(&self, space: &str) -> Result<Option<i64>, PoolError> {
+        match self
+            .rows(&format!(
+                "SELECT \"epoch\" FROM \"$pin_fence\" WHERE \"space\" = {}",
+                sql_lit(space)
+            ))
+            .await
+        {
+            Ok(r) => Ok(r
+                .first()
+                .and_then(|r| r.first().cloned().flatten())
+                .and_then(|e| e.parse().ok())),
+            Err(e) if e.is_missing_table() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the table `name` exists in the Postgres schema `schema`.

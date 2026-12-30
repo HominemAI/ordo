@@ -37,7 +37,9 @@ use std::time::Instant;
 use ordo_schema::ddl::q;
 use ordo_schema::{LiveColumn, LiveShape};
 
-pub use crate::places_history::{money_places_history, Rescale};
+pub use crate::places_history::{
+    held_places, money_places_history, places_moved, PlacesMoved, Rescale,
+};
 use crate::{Pool, PoolError};
 
 /// The tenancy column, which leads every generated unique index and is
@@ -112,7 +114,7 @@ pub async fn live_shape(pool: &Pool, schema: &str) -> Result<LiveShape, PoolErro
         };
         out.object(&table, &name, kind == "c");
     }
-    out.places = held_places_in(pool, schema).await?;
+    out.places = crate::places_history::held_places_in(pool, schema).await?;
     out.relaxed = pool
         .relaxed_in(schema)
         .await?
@@ -387,39 +389,6 @@ pub fn places_insert(
         crate::sql_lit(choice),
         crate::sql_lit(version),
     )
-}
-
-/// The places each recorded field's stored amounts are held at now: the
-/// latest `$places` row per `(entity, field)`. Empty when no places change
-/// was ever applied here. Read from the deployment's own schema.
-pub async fn held_places(
-    pool: &Pool,
-) -> Result<std::collections::BTreeMap<(String, String), u8>, PoolError> {
-    held_places_in(pool, pool.schema()).await
-}
-
-async fn held_places_in(
-    pool: &Pool,
-    schema: &str,
-) -> Result<std::collections::BTreeMap<(String, String), u8>, PoolError> {
-    let mut out = std::collections::BTreeMap::new();
-    let table = format!("{}.\"$places\"", ordo_schema::ddl::q(schema));
-    if !pool.table_exists_in(schema, "$places").await? {
-        return Ok(out);
-    }
-    let rows = pool
-        .rows(&format!(
-            "SELECT DISTINCT ON (\"entity\", \"field\") \"entity\", \"field\", \"places\" \
-             FROM {table} ORDER BY \"entity\", \"field\", \"seq\" DESC"
-        ))
-        .await?;
-    for r in rows {
-        let g = |i: usize| r.get(i).cloned().flatten();
-        if let (Some(e), Some(f), Some(Ok(p))) = (g(0), g(1), g(2).map(|p| p.parse::<u8>())) {
-            out.insert((e, f), p);
-        }
-    }
-    Ok(out)
 }
 
 /// The choice last stated for each `(entity, field, places)` this database

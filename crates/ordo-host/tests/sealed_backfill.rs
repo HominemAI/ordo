@@ -1777,7 +1777,7 @@ async fn an_apply_back_across_a_new_normalize_finds_every_row() {
 /// `seal_shared_database`. The end drops the plaintext, so every tenant
 /// there must be told its pin moved before a node on the version before
 /// writes again: each one's `$pin_fence` rises to the epoch of the pin it
-/// takes next, as the catch-up passes them (`every_tenant::seal_fence`).
+/// takes next, as the catch-up passes them (`every_tenant::pin_fences`).
 ///
 /// A regression looks like one tenant's fence left behind: a node still on
 /// the version before would write plaintext into a dropped column.

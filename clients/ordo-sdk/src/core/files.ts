@@ -35,15 +35,15 @@
  * # One request helper
  *
  * Every call goes through `core/door.ts`, so a busy door (`server_busy`) is
- * sent again under the client's `busyRetry`, as an op call is. The one
- * exception is an upload with `onProgress`: only `XMLHttpRequest` reports
- * upload progress, so that one request is made here, once.
+ * sent again under the client's `busyRetry`, as an op call is. An upload with
+ * `onProgress` goes by `XMLHttpRequest`, the only one that reports upload
+ * progress, under the same retries.
  * `@hominemai/ordo-react` re-exports these calls as they are.
  */
 
 import { busyRetryOf, type BusyRetryOptions } from './busy.js';
 import { busyOnly, doorRequest, doorUrl, refusalOf } from './door.js';
-import { OrdoLocalRefusal, OrdoRefusal, decodeRefusal } from './refusal.js';
+import { OrdoLocalRefusal } from './refusal.js';
 
 /** The door's limit on one object, 100 MiB (`ordo-blob` policy). */
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
@@ -86,6 +86,8 @@ export interface XhrLike {
   setRequestHeader(name: string, value: string): void;
   send(body: Blob): void;
   abort(): void;
+  /** The answer's headers, one `name: value` a line. Absent, none are read. */
+  getAllResponseHeaders?(): string;
   readonly upload: { onprogress: ((e: { loaded: number; total: number; lengthComputable: boolean }) => void) | null };
   onload: (() => void) | null;
   onerror: (() => void) | null;
@@ -184,6 +186,43 @@ function tooLarge(size: number, max: number): OrdoLocalRefusal {
   });
 }
 
+/** `fetch` for one upload, by `XMLHttpRequest`, which reports the bytes as they leave. */
+function xhrFetch(make: () => XhrLike, onProgress: OnFileProgress, file: Blob): typeof globalThis.fetch {
+  return (to, init) =>
+    new Promise<Response>((resolve, reject) => {
+      const req = make();
+      const signal = init?.signal;
+      const stop = () => req.abort();
+      if (signal?.aborted) {
+        reject(signal.reason ?? abortError());
+        return;
+      }
+      signal?.addEventListener('abort', stop, { once: true });
+      const done = () => signal?.removeEventListener('abort', stop);
+      req.open('PUT', String(to));
+      for (const [k, v] of Object.entries(init?.headers as Record<string, string>)) req.setRequestHeader(k, v);
+      req.upload.onprogress = (e) => onProgress(progress(e.loaded, e.lengthComputable ? e.total : file.size));
+      req.onload = () => {
+        done();
+        const headers = new Headers();
+        for (const line of (req.getAllResponseHeaders?.() ?? '').split('\r\n')) {
+          const at = line.indexOf(':');
+          if (at > 0) headers.append(line.slice(0, at), line.slice(at + 1).trim());
+        }
+        resolve(new Response(req.responseText || null, { status: req.status, headers }));
+      };
+      req.onerror = () => {
+        done();
+        reject(new TypeError('Failed to fetch'));
+      };
+      req.onabort = () => {
+        done();
+        reject(signal?.reason ?? abortError());
+      };
+      req.send(file);
+    });
+}
+
 /**
  * Send a file's bytes to the row made for it. The row must exist and the
  * caller's write guard must admit it. Resolves when the door has stored the
@@ -204,50 +243,12 @@ export async function uploadFile(
   const make = options.xhr ?? (typeof XMLHttpRequest === 'undefined' ? undefined : () => new XMLHttpRequest() as unknown as XhrLike);
   const sent = await headers(door);
 
-  if (options.onProgress && make) {
-    await new Promise<void>((resolve, reject) => {
-      const req = make();
-      const onProgress = options.onProgress!;
-      const stop = () => req.abort();
-      if (options.signal?.aborted) {
-        reject(options.signal.reason ?? abortError());
-        return;
-      }
-      options.signal?.addEventListener('abort', stop, { once: true });
-      const done = () => options.signal?.removeEventListener('abort', stop);
-      req.open('PUT', url(door, path));
-      for (const [k, v] of Object.entries({ ...sent, 'Content-Type': type })) req.setRequestHeader(k, v);
-      req.upload.onprogress = (e) => onProgress(progress(e.loaded, e.lengthComputable ? e.total : file.size));
-      req.onload = () => {
-        done();
-        if (req.status >= 200 && req.status < 300) {
-          onProgress(progress(file.size, file.size));
-          resolve();
-          return;
-        }
-        let payload: unknown = null;
-        try {
-          payload = req.responseText ? JSON.parse(req.responseText) : null;
-        } catch {
-          // Not JSON.
-        }
-        reject(new OrdoRefusal(decodeRefusal(payload, req.status, 'std.$blob.update', [])));
-      };
-      req.onerror = () => {
-        done();
-        failed(door, new TypeError('Failed to fetch')).catch(reject);
-      };
-      req.onabort = () => {
-        done();
-        reject(options.signal?.reason ?? abortError());
-      };
-      req.send(file);
-    });
-    return;
-  }
-
-  options.onProgress?.(progress(0, file.size));
-  const res = await send(door, path, {
+  // With progress, each attempt goes by `XMLHttpRequest`; the retries are the
+  // same either way, and the file is still held to be sent again.
+  const withProgress = options.onProgress && make;
+  if (!withProgress) options.onProgress?.(progress(0, file.size));
+  const via = withProgress ? { ...door, fetch: xhrFetch(make, options.onProgress!, file) } : door;
+  const res = await send(via, path, {
     method: 'PUT',
     headers: { ...sent, 'Content-Type': type },
     body: file,

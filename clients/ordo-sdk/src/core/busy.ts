@@ -124,10 +124,16 @@ export { RETRY_CLASSES };
 
 /**
  * The refusals a feed reconnects on rather than stopping for good:
- * {@link RETRY_CLASSES}, and `internal` (a fault the door may recover from).
+ * {@link RETRY_CLASSES}, `internal` (a fault the door may recover from), and
+ * `version_skew` (amounts were converted between 2 pages of the load; the
+ * next connection loads from the top).
  * Every other refusal is a standing answer.
  */
-export const RECONNECT_CLASSES: ReadonlySet<string> = new Set<string>(['internal', ...RETRY_CLASSES]);
+export const RECONNECT_CLASSES: ReadonlySet<string> = new Set<string>([
+  'internal',
+  'version_skew',
+  ...RETRY_CLASSES,
+]);
 
 /**
  * The frame a feed ends with when its tenant moved to another program

@@ -87,3 +87,47 @@ pub(super) fn not_valid_then_validate(
         },
     ]
 }
+
+/// **Raise the pin fence of `space` to `epoch`** inside a step's own
+/// transaction: a node still on the version before is told the pin moved,
+/// and writes nothing.
+pub(crate) fn fence_step(code: &'static str, space: &str, epoch: i64) -> Step {
+    Step {
+        code,
+        phase: Phase::Alter,
+        sql: format!(
+            "{};\nINSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {epoch}) \
+             ON CONFLICT (\"space\") DO UPDATE \
+             SET \"epoch\" = GREATEST(\"$pin_fence\".\"epoch\", EXCLUDED.\"epoch\");\n",
+            ordo_exec::PIN_FENCE_DDL,
+            ordo_exec::sql_lit(space)
+        ),
+        index: None,
+        constraint: None,
+        table: String::new(),
+    }
+}
+
+/// **The fences of a step that converts stored values in place**, ahead of
+/// the conversion in its transaction. Every write takes `"$renames"` in
+/// `ROW SHARE` mode first, before its snapshot. So with the table held in
+/// `EXCLUSIVE` mode the writes in flight have landed and are converted, and
+/// each write after reads the fence. Empty with no space to fence.
+pub(super) fn fences_first(fences: &[(String, i64)]) -> Vec<Step> {
+    if fences.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Step {
+        code: "B11",
+        phase: Phase::Alter,
+        sql: format!(
+            "{};\nLOCK TABLE \"$renames\" IN EXCLUSIVE MODE;\n",
+            ordo_exec::overlay::RENAMES_DDL
+        ),
+        index: None,
+        constraint: None,
+        table: "$renames".into(),
+    }];
+    out.extend(fences.iter().map(|(s, epoch)| fence_step("B11", s, *epoch)));
+    out
+}

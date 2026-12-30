@@ -772,7 +772,8 @@ impl<'a> Versions<'a> {
     /// [`Versions::pin`], with the cause written to `$pins`. Only
     /// [`PinCause::Build`] moves a tenant a build holds: the tenant builds'
     /// client (`crate::tenant_builds`) calls it so. A restore keeps an open
-    /// move and points it at the restored version; every other cause ends it.
+    /// move and points it at the restored version; [`PinCause::Move`] keeps
+    /// it too, from the version named; every other cause ends it.
     pub async fn pin_as(
         &self,
         space: &str,
@@ -839,7 +840,16 @@ impl<'a> Versions<'a> {
         }
         let filter = format!("AND \"$space\" = {}", sql_lit(space));
         repin(&tx, &repin_sql(&version, actor, cause, at, Some(&filter))).await?;
-        if cause == PinCause::Restore {
+        if cause == PinCause::Move {
+            // A path that stopped between two of its steps: the move goes on
+            // from the version the database is at.
+            tx.rows(&format!(
+                "UPDATE \"$moves\" SET \"from\" = {} WHERE \"space\" = {}",
+                sql_lit(&version),
+                sql_lit(space),
+            ))
+            .await?;
+        } else if cause == PinCause::Restore {
             // **The database's own cursor wins** (§2.9): a move that was
             // open goes on from the version the data is at now, and the
             // backfill reads its cursor from the restored `$backfills`. A
@@ -1037,6 +1047,59 @@ impl<'a> Versions<'a> {
                 .and_then(|e| e.parse().ok())
                 .unwrap_or(0),
         }))
+    }
+
+    /// **May a tenant be pinned to `version` now?** The questions
+    /// [`Versions::pin_as`] asks of the version itself, for a caller that
+    /// changes the tenant's database before it pins it.
+    pub async fn takes_pins(&self, version: &str) -> Result<(), VersionRefusal> {
+        self.require_arrival(version).await?;
+        if let Some(mark) = self.revocation_of(version).await? {
+            return Err(self.revoked(mark, None).await);
+        }
+        self.check_served(version).await
+    }
+
+    /// The `(version, epoch)` `space` is served under: a tenant's pin, or the
+    /// own space's. `None` when it has none.
+    pub async fn served_pin(&self, space: &str) -> Result<Option<(String, i64)>, VersionRefusal> {
+        // A deployment with no tenants may have no `$spaces`.
+        let tenant = match self.pin_of(space).await {
+            Err(e) if e.is_missing_table() => None,
+            r => r?,
+        };
+        if let Some(p) = tenant {
+            return Ok(p.version.map(|v| (v, p.epoch)));
+        }
+        Ok(self
+            .own_pin()
+            .await?
+            .filter(|(own, _, _)| own == space)
+            .map(|(_, version, epoch)| (version, epoch)))
+    }
+
+    /// **`pool` as `space`'s own handle**, writing as `version` under the
+    /// epoch of its pin, for a writer that is no request (an import, a
+    /// clone). Its writes are fenced as a request's are. Read together with
+    /// the version: a pin that names another version by now is
+    /// [`PoolError::PinMoved`], never that version's epoch.
+    pub async fn handle_of(
+        &self,
+        pool: &ordo_exec::Pool,
+        space: &ordo_crypto::SpaceId,
+        version: &str,
+    ) -> Result<ordo_exec::Pool, VersionRefusal> {
+        let own = pool.for_space(space);
+        match self.served_pin(&space.0).await? {
+            None => Ok(own),
+            Some((v, epoch)) if v == version => Ok(own.with_pin_epoch(epoch)),
+            Some((_, fence)) => Err(PoolError::PinMoved {
+                space: space.0.clone(),
+                held: None,
+                fence,
+            }
+            .into()),
+        }
     }
 
     /// One tenant's pin changes, oldest first.

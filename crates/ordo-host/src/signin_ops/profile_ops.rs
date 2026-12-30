@@ -401,7 +401,8 @@ impl ProfileOps {
     }
 
     /// Run one protocol command in the tenant's chain. Retried from scratch
-    /// on a serialization conflict.
+    /// on a serialization conflict, and under the tenant's new version when
+    /// its pin moved.
     async fn write<W>(&self, space: &str, work: W) -> Result<Value, ExecError>
     where
         W: Fn(
@@ -413,11 +414,11 @@ impl ProfileOps {
             + Send
             + 'static,
     {
-        let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
-        Self::ensure_tables(&bound.view.exec.pool).await?;
         let mut tries = 0;
         loop {
             tries += 1;
+            let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
+            Self::ensure_tables(&bound.view.exec.pool).await?;
             let f = bound.view.fixture.clone();
             let work = work.clone();
             let result = bound
@@ -434,6 +435,9 @@ impl ProfileOps {
                     continue
                 }
                 Err(ordo_exec::ExecFail::Compile(m)) => return Err(refusal_of(&m)),
+                Err(e) if self.spaces.hears_pin_moved(space, e.pool_error()).await && tries < 3 => {
+                    continue
+                }
                 Err(e) => return Err(unavailable(e)),
             }
         }

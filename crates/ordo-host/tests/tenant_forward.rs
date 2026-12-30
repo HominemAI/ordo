@@ -899,6 +899,140 @@ async fn bringing_one_space_forward_leaves_a_tenant_pinned_elsewhere() {
     assert_eq!(version_of(&a).await, v1.version);
 }
 
+const MONEY_2: &str = "domain tf @ 1.0.0\n\nentity bill {\n  label: text\n  \
+                       total: money(2)\n}\n\nop bills unbounded =\n  bill[label, total]\n\n\
+                       op add($label: text) =\n  set bill { label: $label, total: 29.99 }\n";
+const MONEY_4: &str = "domain tf @ 1.1.0\n\nentity bill {\n  label: text\n  \
+                       total: money(4)\n}\n\nop bills unbounded =\n  bill[label, total]\n\n\
+                       op add($label: text) =\n  set bill { label: $label, total: 29.99 }\n";
+
+/// A node that serves `source` to `spc_a` under the pin at `epoch`.
+fn node(db: &Pool, source: &str, epoch: i64) -> (Arc<Fixture>, ordo_exec::Executor) {
+    let id = SpaceId("spc_a".into());
+    let f = Fixture::from_source(source, "")
+        .expect("compiles")
+        .in_space("spc_a");
+    let exec = ordo_exec::Executor {
+        pool: db.for_space(&id).with_pin_epoch(epoch),
+        schema: f.schema.clone(),
+        registry: f.registry.clone(),
+        keys: f.keys.clone(),
+        space: id,
+    };
+    (Arc::new(f), exec)
+}
+
+/// One request's write to `spc_a`.
+async fn add_bill(db: &Pool, source: &str, epoch: i64) -> Result<(), String> {
+    let (f, exec) = node(db, source, epoch);
+    let log = ordo_conformance::WriteLog::serving(format!("spc_a{epoch}_"), Arc::new(|| 1));
+    exec.write_as(
+        f,
+        Arc::new(std::sync::Mutex::new(log)),
+        r#"add($label: "a")"#.to_string(),
+        "p_ada".into(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// **One space's catch-up walks a stored rescale and fences what came
+/// before it**: a node that still holds the pin before may write no more,
+/// and the tenant is served on the version its amounts are at.
+#[tokio::test(flavor = "multi_thread")]
+async fn bringing_one_space_forward_over_a_rescale_fences_the_pin_before() {
+    let _serial = SERIAL.lock().await;
+    let v1 = Program::compile(MONEY_2).expect("v1");
+    let v2 = Program::compile(MONEY_4).expect("v2");
+    let w = World::new("rescale", &v1, &v2, MONEY_4).await;
+    let a = tenant_db_at("ordo_tf_rescale_a", &v1).await;
+    w.attach("spc_a", "ordo_tf_rescale_a").await;
+
+    // The step runs on the deployment's own database, which stores it, and
+    // the version is activated there.
+    ordo_exec::registry::store(
+        &w.control,
+        &ordo_exec::registry::Artifact {
+            version: v2.version.clone(),
+            artifact: ordo_plan::artifact::to_bytes(&v2.doc),
+            source: v2.source.clone(),
+            ddl: v2.ddl.clone(),
+            applied_at: ordo_commandlog::Timestamp(0),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .expect("stored");
+    let ops = ordo_host::apply_op::DeploymentOps::recording(
+        w.control.clone(),
+        Arc::new(SinglePool::new(w.control.clone())),
+        "tf_home",
+        None,
+    );
+    let step = serde_json::json!({
+        "from": v1.version, "to": v2.version, "run": true, "places": "bill.total=rescale",
+    });
+    ordo_host::deploy_ops::execute(
+        &ops,
+        None,
+        ordo_host::deploy_ops::EVOLVE,
+        "tf_home",
+        &ordo_api::BoundParams(step.as_object().unwrap().clone()),
+        "test",
+    )
+    .await
+    .expect("the step runs");
+    run_all_at_once(
+        &w.control,
+        &SinglePool::new(w.control.clone()),
+        &v2,
+        vec![],
+        "test",
+        "ordo apply",
+        true,
+    )
+    .await
+    .expect("activated");
+
+    ordo_host::tenants::ensure_table(&w.control)
+        .await
+        .expect("$spaces");
+    let pins = ordo_host::versions::Versions::on(&w.control);
+    pins.ensure().await.expect("pins");
+    assert!(
+        ordo_host::tenants::reserve(&w.control, "spc_a", "a", "dev", 10, None)
+            .await
+            .expect("reserved")
+    );
+    ordo_host::tenants::activate(&w.control, "spc_a", 11)
+        .await
+        .expect("active");
+    pins.pin("spc_a", &v2.version, "test", 12)
+        .await
+        .expect("pinned to v2");
+    let epoch = pins
+        .pin_of("spc_a")
+        .await
+        .expect("read")
+        .expect("a pin")
+        .epoch;
+
+    let caught = w.catchup.forward_space("spc_a").await;
+    assert_eq!(caught, Caught::Advanced);
+    assert_eq!(version_of(&a).await, v2.version);
+    assert_eq!(a.pin_fence("spc_a").await.expect("a fence"), Some(epoch));
+    assert!(w.serves("spc_a").await);
+    // A node still on 1.0.0, under the pin before.
+    let e = add_bill(&a, MONEY_2, epoch - 1).await.expect_err("fenced");
+    assert!(e.contains("pin"), "{e}");
+    add_bill(&a, MONEY_4, epoch)
+        .await
+        .expect("the new pin writes");
+    let rows = a.rows("SELECT total FROM bill").await.expect("read");
+    assert_eq!(rows, vec![vec![Some("299900".to_string())]]);
+}
+
 /// `apply_op::run_program` with `rollout.strategy` set to `all` first. With
 /// it unset, a deployment that is not dev rolls an apply out a batch at a
 /// time (ruled 2026-11-25); these tests apply and expect every tenant on

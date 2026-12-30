@@ -75,6 +75,11 @@ pub struct Choices {
     /// the digest, so each grant its mirror copies is logged with the
     /// step's actor (owner, 2026-11-29). Never stated; not in the options.
     pub step: Option<String>,
+    /// The spaces, each with the pin epoch it moves to next, whose fence
+    /// rises in the transaction that converts stored values in place
+    /// (`crate::evolve`, a step that rescales amounts). Set by the step's
+    /// run. Never stated; not in the options.
+    pub fences: Vec<(String, i64)>,
 }
 
 /// **A named correspondence rule** (`forward-gaps` ask 7, owner: *"dev

@@ -28,3 +28,14 @@ pub struct StepContext {
     /// next, so the walk with writes held reads only what is new.
     pub creators: crate::backfill::CreatorLogs,
 }
+
+impl StepContext {
+    /// [`StepContext::fence`] and [`StepContext::fences`], together.
+    pub(crate) fn all_fences(&self) -> Vec<(String, i64)> {
+        self.fence
+            .iter()
+            .chain(self.fences.iter())
+            .cloned()
+            .collect()
+    }
+}

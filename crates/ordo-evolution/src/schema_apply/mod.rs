@@ -168,6 +168,7 @@ pub use seal::{
 };
 pub use split_move::{move_pick, unmatched};
 pub use state::{create_schema, holds, schema_state, state_of, Created, NotHeld, SchemaState};
+pub(crate) use statement::fence_step;
 pub use statement::{Phase, Refused, Step};
 pub use steps::{after_step, BackfillStep, Held, HeldKind, MapStep, ReverseSet, REVERSE_FILL_CODE};
 pub(crate) use tree::trees_flat_in;

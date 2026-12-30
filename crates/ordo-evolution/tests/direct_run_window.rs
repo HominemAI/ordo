@@ -1,5 +1,7 @@
 //! **What the version before writes after a direct run** (`ordo evolve
 //! --run`), until its spaces are on the new version, against real Postgres.
+//! Amounts converted in place are in `ordo-host/tests/stored_plans.rs`,
+//! through the door that moves the pin, and a tree in `tree_moves.rs`.
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
@@ -120,7 +122,7 @@ async fn epoch_of(pool: &Pool, space: &str) -> i64 {
 
 /// `x` active and serving the deployment's own space `home`, `rows` in it,
 /// and the step to `y` run directly, as `ordo evolve --run` runs it.
-async fn ran(stem: &str, x: &str, y: &str, rows: &str, options: [&str; 3]) -> (Pg, Pool, Node) {
+async fn ran(stem: &str, x: &str, y: &str, rows: &str) -> (Pg, Pool, Node) {
     let (pg, pool) = empty(stem).await;
     let first = store(&pool, x).await;
     store(&pool, y).await;
@@ -133,9 +135,7 @@ async fn ran(stem: &str, x: &str, y: &str, rows: &str, options: [&str; 3]) -> (P
     v.own_pin_made("home", OWNER, 14).await.expect("a pin");
     pg.exec(rows).expect("rows");
     let old = pinned_node(&pg, x, "home", epoch_of(&pool, "home").await).await;
-    let [places, fill, casts] = options;
-    let choices = evolve::typed_options(places, fill, casts, "").expect("options");
-    let plan = evolve::evolve(&pool, "1.0.0", "1.1.0", &choices, None, OWNER, 1)
+    let plan = evolve::evolve(&pool, "1.0.0", "1.1.0", &Default::default(), None, OWNER, 1)
         .await
         .expect("stores")
         .plan;
@@ -145,39 +145,78 @@ async fn ran(stem: &str, x: &str, y: &str, rows: &str, options: [&str; 3]) -> (P
     (pg, pool, old)
 }
 
-fn invoices(version: &str, places: u8) -> String {
+fn note(version: &str, body: &str) -> String {
     format!(
-        "domain shop @ {version}\n\nentity invoice {{\n  label: text\n  \
-         total: money({places})\n}}\n\n\
-         op all unbounded =\n  invoice[label, total]\n\n\
-         op add($label: text, $total: money({places})) =\n  \
-         set invoice {{ label: $label, total: $total }}\n"
+        "domain notes @ {version}\n\nentity note {{\n  title: text\n  body: {body}?\n}}\n\n\
+         op all unbounded =\n  note[id]\n\n\
+         op add($title: text, $body: {body}) =\n  \
+         set note {{ title: $title, body: $body }}\n\n\
+         op retitle($id: id, $title: text) =\n  set note(id == $id) {{ title: $title }}\n"
     )
 }
 
-/// A regression looks like 29.99 written by 1.0.0 read as 0.2999 by 1.1.0.
+/// **A field changing between `text` and `json`** needs no guard: what
+/// 1.0.0 writes after the run is converted by the column as the stored rows
+/// were, and text that is not a document is refused, telling the caller.
+///
+/// A regression looks like a value 1.1.0 cannot read, or a lost row.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_amount_the_version_before_writes_after_a_rescale_is_not_off() {
-    let (pg, pool, old) = ran(
-        "ordo_window_money",
-        &invoices("1.0.0", 2),
-        &invoices("1.1.0", 4),
-        "INSERT INTO invoice (\"$space\", id, rev, label, total) \
-         VALUES ('home', 'i1', 1, 'before', 2999)",
-        ["invoice.total=rescale", "", ""],
-    )
-    .await;
-    let wrote = old.write(r#"add($label: "after", $total: 29.99)"#).await;
-    Versions::on(&pool)
-        .activate("1.1.0", OWNER, ordo_commandlog::Timestamp(20))
+async fn a_text_or_json_value_the_version_before_writes_is_kept_or_refused() {
+    let row = "INSERT INTO note (\"$space\", id, rev, title, body) \
+               VALUES ('home', 'n1', 1, 'one', '{\"a\":1}')";
+    for (stem, was, is) in [
+        ("ordo_window_json", "text", "json"),
+        ("ordo_window_text", "json", "text"),
+    ] {
+        let (pg, _pool, old) = ran(stem, &note("1.0.0", was), &note("1.1.0", is), row).await;
+        old.write(r#"add($title: "doc", $body: "{\"b\":2}")"#)
+            .await
+            .expect("a document is written");
+        old.write(r#"retitle($id: "n1", $title: "new")"#)
+            .await
+            .expect("another field is written");
+        let err = old
+            .write(r#"add($title: "words", $body: "hello")"#)
+            .await
+            .expect_err("not a document");
+        assert!(err.starts_with("invalid_"), "{was} to {is}: {err}");
+        assert_eq!(
+            one(
+                &pg,
+                "SELECT string_agg(title || ' ' || (body::jsonb)::text, ', ' ORDER BY title) \
+                 FROM note"
+            ),
+            r#"doc {"b": 2}, new {"a": 1}"#,
+            "{was} to {is}"
+        );
+    }
+}
+
+/// **Amounts are converted in a step of their own**: a fill beside the
+/// conversion needs 1.0.0 writing through it, at the old places.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_places_beside_a_fill_is_refused_by_name() {
+    let (_pg, pool) = empty("ordo_window_mixed").await;
+    let shop = |version: &str, places: u8, more: &str| {
+        format!(
+            "domain shop @ {version}\n\nentity invoice {{\n  label: text\n  \
+             total: money({places})\n{more}}}\n\nop all unbounded =\n  invoice[label]\n"
+        )
+    };
+    store(&pool, &shop("1.0.0", 2, "")).await;
+    store(&pool, &shop("1.1.0", 4, "  code: text\n")).await;
+    let render = |places: &'static str| {
+        let choices = evolve::typed_options(places, "invoice.code=label", "", "").expect("options");
+        let pool = pool.clone();
+        async move { evolve::evolve(&pool, "1.0.0", "1.1.0", &choices, None, OWNER, 1).await }
+    };
+    let err = render("invoice.total=rescale")
         .await
-        .expect("1.1.0 is active");
-    assert_eq!(
-        one(
-            &pg,
-            "SELECT string_agg(label || ' ' || total, ', ' ORDER BY label DESC) FROM invoice"
-        ),
-        "before 299900, after 299900",
-        "each is 29.99 at 4 places; 1.0.0's write answered {wrote:?}"
-    );
+        .expect_err("refused")
+        .to_string();
+    for part in ["places_need_own_step", "make 2 versions", "`invoice.total`"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    // `keep` converts nothing, so nothing is in the way.
+    render("invoice.total=keep").await.expect("stores");
 }

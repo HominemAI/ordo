@@ -28,7 +28,7 @@
 //!   (`crate::dual_writes`, §4). A rollout still pins such a tenant once
 //!   that database holds the target.
 //! - A seal on a database several tenants share fences each of them in its
-//!   end's transaction ([`seal_fence`]), and the catch-up pins them together.
+//!   end's transaction ([`pin_fences`]), and the catch-up pins them together.
 //! - A rollout's turn moves up to `backfill.concurrency` tenants at once, at
 //!   most `backfill.per_database` in one database (`crate::rollouts`).
 //! - A grant a move's switch killed stays killed after a revert
@@ -262,7 +262,7 @@ pub async fn forward_tenant(
         Some(i) => Err(runs_alone(tenant, &from, to, &steps, i)),
         None => {
             let mut ctx = ctx.clone();
-            let fences = seal_fence(cx.control, &steps, &[tenant.to_string()], &from, to).await?;
+            let fences = pin_fences(cx.control, &steps, &[tenant.to_string()], &from, to).await?;
             fence_with(&mut ctx, fences);
             let done = Box::pin(crate::evolve::replay_with(
                 cx.control, &target, tenant, to, actor, &ctx,
@@ -288,24 +288,40 @@ pub async fn forward_tenant(
 /// writes nothing more there. So a seal is the last step before the pin.
 /// On a database several tenants share, every one of them is fenced in the
 /// end's transaction and pinned together after it (increment 11b part 2).
-/// Empty when the path seals nothing.
-async fn seal_fence(
+/// A step that converts amounts is the same, and fences at the conversion
+/// ([`crate::evolve::places_step`]). Empty when the path holds neither.
+pub(crate) async fn pin_fences(
     control: &Pool,
     steps: &[StoredPlan],
     tenants: &[String],
     from: &str,
     to: &str,
 ) -> Result<Vec<(String, i64)>, EvolveRefusal> {
-    let Some(i) = steps.iter().position(crate::evolve::sealing_step) else {
+    let mut found = None;
+    for (i, p) in steps.iter().enumerate() {
+        if crate::evolve::sealing_step(p) {
+            found = Some((i, "seals a field", "a seal"));
+            break;
+        }
+        if crate::evolve::places_step(control, p).await? {
+            found = Some((i, "converts amounts", "a change of places"));
+            break;
+        }
+    }
+    let Some((i, does, what)) = found else {
         return Ok(Vec::new());
     };
     let stop = &steps[i].to;
     if i + 1 < steps.len() {
         return Err(EvolveRefusal::Options(format!(
-            "the stored path from `{from}` to `{to}` seals a field in the step from `{}` to \
-             `{stop}`, and a seal ends with the tenant's pin. Replay the tenant to `{stop}` \
-             first (`ordo evolve --tenant <id> --to {stop}`), then on to `{to}`",
+            "the stored path from `{from}` to `{to}` {does} in the step from `{}` to `{stop}`, \
+             and {what} ends with the tenant's pin. Replay the tenant to `{stop}` first (`ordo \
+             evolve --tenant {tenant} --to {stop}`), then on to `{to}`",
             steps[i].from,
+            tenant = match tenants {
+                [one] => one.as_str(),
+                _ => "<id>",
+            },
         )));
     }
     let v = Versions::on(control);
@@ -317,8 +333,8 @@ async fn seal_fence(
     Ok(out)
 }
 
-/// Put [`seal_fence`]'s fences in a step's context.
-fn fence_with(ctx: &mut StepContext, fences: Vec<(String, i64)>) {
+/// Put [`pin_fences`]'s fences in a step's context.
+pub(crate) fn fence_with(ctx: &mut StepContext, fences: Vec<(String, i64)>) {
     let mut it = fences.into_iter();
     ctx.fence = it.next();
     ctx.fences = it.collect();
@@ -372,7 +388,7 @@ async fn gate(
 /// evolve --run` runs it on the deployment's own database: `$renames` keeps
 /// both columns of a rename current for every version writing there. A
 /// seal raises the pin fence of `tenants`, the tenants moving on this
-/// database, to the pin the catch-up gives each next ([`seal_fence`]).
+/// database, to the pin the catch-up gives each next ([`pin_fences`]).
 pub async fn forward_database(
     control: &Pool,
     target: &Pool,
@@ -396,7 +412,7 @@ pub async fn forward_database(
         transient: e.transient(),
     };
     let mut ctx = ctx.clone();
-    match seal_fence(control, &steps, tenants, &from, &program.version).await {
+    match pin_fences(control, &steps, tenants, &from, &program.version).await {
         Ok(f) => fence_with(&mut ctx, f),
         Err(e) => return Some(Err(refused(e))),
     };

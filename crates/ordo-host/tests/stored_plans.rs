@@ -902,3 +902,225 @@ async fn the_door_activates_a_tree_with_every_row_in_its_place() {
         "1.0.0 writes the own space no more"
     );
 }
+
+// ── amounts converted in place, and what the version before writes ──────
+
+/// `invoice.total` as `ty`, and an op that adds an invoice.
+fn invoices(version: &str, ty: &str) -> String {
+    format!(
+        "domain shop @ {version}\n\nentity invoice {{\n  label: text\n  total: {ty}\n}}\n\n\
+         op all unbounded =\n  invoice[label, total]\n\n\
+         op add($label: text, $total: {ty}) =\n  \
+         set invoice {{ label: $label, total: $total }}\n"
+    )
+}
+
+/// A write node of `space` over `db` serving `source` under pin `epoch`.
+struct Writer {
+    exec: ordo_exec::Executor,
+    fixture: Arc<ordo_conformance::Fixture>,
+    log: Arc<std::sync::Mutex<ordo_conformance::WriteLog>>,
+}
+
+async fn writer(db: &str, source: &str, space: &str, epoch: i64) -> Writer {
+    let f = ordo_conformance::Fixture::from_source(source, "")
+        .expect("compiles")
+        .in_space(space);
+    let id = SpaceId(space.to_string());
+    let pool = Pool::connect(cfg(db)).await.expect("a pool");
+    Writer {
+        exec: ordo_exec::Executor {
+            pool: pool.for_space(&id).with_pin_epoch(epoch),
+            schema: f.schema.clone(),
+            registry: f.registry.clone(),
+            keys: f.keys.clone(),
+            space: id,
+        },
+        fixture: Arc::new(f),
+        log: Arc::new(std::sync::Mutex::new(ordo_conformance::WriteLog::serving(
+            format!("{space}{epoch}_"),
+            Arc::new(|| 1),
+        ))),
+    }
+}
+
+impl Writer {
+    async fn write(&self, call: &str) -> Result<(), String> {
+        self.exec
+            .write_as(
+                self.fixture.clone(),
+                self.log.clone(),
+                call.to_string(),
+                "p_ada".into(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Add 29.99 again and again until a write is refused. Answers how
+    /// many landed, and the refusal.
+    async fn until_refused(self) -> (usize, String) {
+        for n in 0..5_000 {
+            if let Err(e) = self
+                .write(&format!(r#"add($label: "w{n}", $total: 29.99)"#))
+                .await
+            {
+                return (n, e);
+            }
+        }
+        (5_000, "never refused".into())
+    }
+}
+
+/// 1.0.0 applied and active with `x`, 1.1.0 stored with `y`, and the door.
+async fn shop_deployment(stem: &str, x: &str, y: &str) -> (Pg, Pool, Arc<apply_op::DeploymentOps>) {
+    let (pg, registry) = empty(stem).await;
+    tenants::ensure_table(&registry).await.expect("$spaces");
+    let first = Program::compile(&invoices("1.0.0", x)).expect("compiles");
+    let pools = SinglePool::new(registry.clone());
+    apply_op::run_program(&registry, &pools, &first, vec![], "dev:ada", "t", true)
+        .await
+        .expect("applies");
+    store(&registry, &invoices("1.1.0", y)).await;
+    let ops = apply_op::DeploymentOps::recording(registry.clone(), Arc::new(pools), "home", None);
+    (pg, registry, ops)
+}
+
+/// **An amount the version before writes is never read at the wrong
+/// places** (board task `direct-evolve-run-leaves-old-writes-unfenced`).
+/// 1.0.0 writes 29.99 at 2 places while `ordo evolve --run` rescales the
+/// field to 4, and after. A regression is 29.99 stored as 2999 beside
+/// amounts at 4 places, which 1.1.0 reads as 0.2999.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescale_run_directly_leaves_no_amount_at_the_old_places() {
+    let (pg, registry, ops) = shop_deployment("ordo_plans_rescale", "money(2)", "money(4)").await;
+    let old = writer(&pg.db, &invoices("1.0.0", "money(2)"), "home", 0).await;
+    old.write(r#"add($label: "before", $total: 29.99)"#)
+        .await
+        .expect("1.0.0 writes");
+    let writing = tokio::spawn(old.until_refused());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let ran = run(
+        &ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({
+            "from": "1.0.0", "to": "1.1.0", "run": true, "places": "invoice.total=rescale",
+        }),
+    )
+    .await
+    .expect("the step runs");
+    let (landed, why) = writing.await.expect("joins");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT string_agg(DISTINCT total::text, ' ') FROM invoice"
+        ),
+        "299900",
+        "every amount is 29.99 at 4 places; {landed} landed, then: {why}"
+    );
+    assert!(landed > 0, "1.0.0 wrote while the step began");
+    assert!(why.contains("pin_moved"), "{why}");
+
+    // The own space serves the version its amounts are at. "Active" waits.
+    assert_eq!(row(&ran)["ran"]["ownSpace"]["version"], "1.1.0");
+    let v = Versions::on(&registry);
+    assert_eq!(
+        v.own_pin().await.expect("read"),
+        Some(("home".into(), "1.1.0".into(), 1))
+    );
+    assert_eq!(v.active_version().await.unwrap().as_deref(), Some("1.0.0"));
+    let new = writer(&pg.db, &invoices("1.1.0", "money(4)"), "home", 1).await;
+    new.write(r#"add($label: "after", $total: 29.99)"#)
+        .await
+        .expect("1.1.0 writes");
+    assert_eq!(
+        one(&pg, "SELECT total FROM invoice WHERE label = 'after'"),
+        "299900"
+    );
+}
+
+/// **The same on a tenant's own database**, where the pin follows the step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_rescale_leaves_no_amount_at_the_old_places() {
+    let (_pg, registry, _) =
+        shop_deployment("ordo_plans_rescale_reg", "money(2)", "money(4)").await;
+    let (tpg, tenant) = empty("ordo_plans_rescale_tenant").await;
+    let x = invoices("1.0.0", "money(2)");
+    let first = Program::compile(&x).expect("compiles");
+    let (_, made) = sa::apply(&tenant, &first, "test", "test").await;
+    made.expect("the tenant's tables");
+    tenants::reserve(&registry, "acme", "acme", "dev:ada", 10, None)
+        .await
+        .expect("reserved");
+    tenants::activate(&registry, "acme", 11)
+        .await
+        .expect("active");
+    let v = Versions::on(&registry);
+    v.pin("acme", "1.0.0", "dev:ada", 12).await.expect("pinned");
+    let (pins, _) = v.all_pins().await.expect("the pins");
+    let epoch = pins
+        .iter()
+        .find(|(s, _, _)| s == "acme")
+        .map(|(_, _, e)| *e)
+        .expect("acme has a pin");
+    let ops = apply_op::DeploymentOps::recording(
+        registry.clone(),
+        Arc::new(Routed {
+            control: registry.clone(),
+            acme: tenant.clone(),
+        }),
+        "home",
+        None,
+    );
+    run(
+        &ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({ "from": "1.0.0", "to": "1.1.0", "places": "invoice.total=rescale" }),
+    )
+    .await
+    .expect("stores");
+    let writing = tokio::spawn(writer(&tpg.db, &x, "acme", epoch).await.until_refused());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    run(
+        &ops,
+        deploy_ops::REPLAY,
+        serde_json::json!({ "tenant": "acme", "to": "1.1.0" }),
+    )
+    .await
+    .expect("replays");
+    let (landed, why) = writing.await.expect("joins");
+    assert_eq!(
+        one(
+            &tpg,
+            "SELECT string_agg(DISTINCT total::text, ' ') FROM invoice"
+        ),
+        "299900",
+        "every amount is 29.99 at 4 places; {landed} landed, then: {why}"
+    );
+    assert!(landed > 0 && why.contains("pin_moved"), "{landed}: {why}");
+}
+
+/// **A decimal at fewer places**: 1.0.0's third digit would be rounded
+/// away by the column, with nothing said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes() {
+    let (pg, _registry, ops) =
+        shop_deployment("ordo_plans_narrow", "decimal(3)", "decimal(2)").await;
+    let old = writer(&pg.db, &invoices("1.0.0", "decimal(3)"), "home", 0).await;
+    run(
+        &ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({
+            "from": "1.0.0", "to": "1.1.0", "run": true, "places": "invoice.total=rescale",
+        }),
+    )
+    .await
+    .expect("the step runs");
+    let wrote = old.write(r#"add($label: "after", $total: 1.239)"#).await;
+    assert!(
+        wrote.as_ref().is_err_and(|e| e.contains("pin_moved")),
+        "{wrote:?}: stored {}",
+        one(&pg, "SELECT total FROM invoice")
+    );
+}

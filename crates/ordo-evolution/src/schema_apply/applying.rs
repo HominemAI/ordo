@@ -7,7 +7,7 @@ use super::planning::{plan_with, plan_with_external, Plan};
 use super::program::Program;
 use super::recording::{record, Record};
 use super::state::{create_schema, Created};
-use super::statement::Step;
+use super::statement::{fences_first, Step};
 use super::steps::BackfillStep;
 use super::triaging::{triage_with, Triaged};
 use crate::name_refusal::NameRefusal;
@@ -330,7 +330,7 @@ pub async fn apply_planned(
     if plan.assessed.is_empty() {
         return Ok(Applied::Nothing);
     }
-    let triaged = triage_with(
+    let mut triaged = triage_with(
         pool,
         &plan.program.schema,
         &plan.live,
@@ -343,6 +343,9 @@ pub async fn apply_planned(
     if !triaged.refused.is_empty() {
         return Err(ApplyRefusal::NotApplied(Box::new(triaged)));
     }
+    triaged
+        .steps
+        .splice(0..0, fences_first(&plan.choices.fences));
 
     let changes = plan
         .changes()

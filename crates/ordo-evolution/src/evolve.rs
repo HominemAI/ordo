@@ -80,7 +80,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ordo_api::{ErrorCode, ExecError};
 use ordo_exec::{sql_lit, Pool, PoolError};
-use ordo_schema::diff::{Change, Class};
+use ordo_schema::diff::{Change, Class, PlacesChoice};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -728,6 +728,7 @@ pub async fn render_stored(
     let triaged = triage_step(a, b, &y, &live, &changes, options)?;
     refuse_stray_places(a, b, &changes, options)?;
     let pair = Pair { a, b, x: &x, y: &y };
+    refuse_places_beside_live_writes(&pair, &changes, options, &triaged)?;
     let functions = render_errors(pool, &pair, &triaged).await?;
     let receipt = receipt_of(&pair, options, &changes, &triaged, &functions);
     let digest = digest_of(&receipt);
@@ -963,6 +964,78 @@ fn refuse_stray_places(
         }
     }
     Ok(())
+}
+
+/// Whether a change of places converts stored values so that a write by
+/// the version before is wrong after it: a money rescale, or a decimal at
+/// fewer places, whose column would round what it is given.
+fn converts_places(money: bool, from: u8, to: u8, choice: Option<PlacesChoice>) -> bool {
+    if money {
+        from != to && choice == Some(PlacesChoice::Rescale)
+    } else {
+        to < from
+    }
+}
+
+/// **Amounts are converted in a step of their own.** The conversion fences
+/// the version before, and a backfill or an entity change needs that
+/// version writing beside it, for as long as a soak.
+fn refuse_places_beside_live_writes(
+    pair: &Pair<'_>,
+    changes: &[Change],
+    options: &Choices,
+    triaged: &sa::Triaged,
+) -> Result<(), EvolveRefusal> {
+    let beside = !triaged.backfills.is_empty()
+        || !triaged.maps.is_empty()
+        || changes.iter().any(|c| {
+            matches!(
+                c,
+                Change::RenameEntity { .. }
+                    | Change::SplitEntity { .. }
+                    | Change::MoveFields { .. }
+            )
+        });
+    if !beside {
+        return Ok(());
+    }
+    let errors: Vec<PlanError> = changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::ChangePlaces {
+                entity,
+                field,
+                money,
+                from,
+                to,
+            } if converts_places(*money, *from, *to, options.places_for(entity, field)) => {
+                Some(PlanError {
+                    code: c.code().to_string(),
+                    change: c.to_string(),
+                    class: "places_need_own_step".into(),
+                    why: format!(
+                        "every stored `{entity}.{field}` is converted at once, after which \
+                         `{}` may write no more. The same step copies or fills rows while `{}` \
+                         goes on writing",
+                        pair.a.version, pair.a.version
+                    ),
+                    fix: format!(
+                        "make 2 versions: change the places of `{entity}.{field}` in one, and \
+                         the rest of this step in the other"
+                    ),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(EvolveRefusal::Errors {
+        from: pair.a.version.clone(),
+        to: pair.b.version.clone(),
+        errors,
+    })
 }
 
 /// The mappings, reverses and backend functions of the step's
@@ -2435,13 +2508,15 @@ pub async fn run_step(
 
 /// **The first part of a stored step** on one database: the stale check,
 /// the digest re-rendered, the pre-checks, and the expand. `None` when the
-/// database already records the step's to-version.
+/// database already records the step's to-version. A step that converts
+/// amounts raises `fences` in the conversion's transaction.
 pub(crate) async fn expand_step(
     registry: &Pool,
     target: &Pool,
     label: &str,
     plan: &StoredPlan,
     actor: &str,
+    fences: &[(String, i64)],
 ) -> Result<Option<Expanded>, EvolveRefusal> {
     let with_label = |mut e: EvolveRefusal| {
         if let EvolveRefusal::Run {
@@ -2487,6 +2562,9 @@ pub(crate) async fn expand_step(
     crate::rehearsals::require_rehearsed(registry, plan).await?;
     // The step's digest, for what its run records outside the digest.
     options.step = Some(plan.digest.clone());
+    if places_step(registry, plan).await? {
+        options.fences = fences.to_vec();
+    }
     // A unique or a check the step holds to its close stays held on a run
     // again, which finds the new columns there and no backfill (11b part 4).
     options.held = held_of(&again.receipt)
@@ -2785,7 +2863,15 @@ pub async fn run_step_with(
         x,
         y,
         receipt,
-    }) = Box::pin(expand_step(registry, target, label, plan, actor)).await?
+    }) = Box::pin(expand_step(
+        registry,
+        target,
+        label,
+        plan,
+        actor,
+        &ctx.all_fences(),
+    ))
+    .await?
     else {
         return Ok(StepRun::Current);
     };
@@ -3106,23 +3192,13 @@ impl StepRunCx<'_> {
             .iter()
             .any(|b| b.sealing_from.is_some() || b.indexing_from.is_some());
         let fence_now = sealing && !after.is_empty();
-        let fenced: Vec<&(String, i64)> = ctx.fence.iter().chain(ctx.fences.iter()).collect();
-        for (space, epoch) in fenced.into_iter().filter(|_| fence_now) {
+        if fence_now {
             // In the end's own transaction (it runs after the records' lock).
-            after.push(sa::Step {
-                code: "B7",
-                phase: sa::Phase::Alter,
-                sql: format!(
-                    "{};\nINSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {epoch}) \
-                     ON CONFLICT (\"space\") DO UPDATE \
-                     SET \"epoch\" = GREATEST(\"$pin_fence\".\"epoch\", EXCLUDED.\"epoch\");\n",
-                    ordo_exec::PIN_FENCE_DDL,
-                    sql_lit(space)
-                ),
-                index: None,
-                constraint: None,
-                table: String::new(),
-            });
+            after.extend(
+                ctx.all_fences()
+                    .iter()
+                    .map(|(space, epoch)| sa::fence_step("B7", space, *epoch)),
+            );
         }
         after
     }
@@ -3556,6 +3632,31 @@ pub(crate) fn sealing_step(p: &StoredPlan) -> bool {
     })
 }
 
+/// **A stored step that converts amounts in place** ([`converts_places`]).
+/// The version before would write at the old places, and nothing in a row
+/// says which places it is at. So the conversion raises the pin fence in
+/// its own transaction, and the step is the last one before the pin.
+pub(crate) async fn places_step(control: &Pool, p: &StoredPlan) -> Result<bool, EvolveRefusal> {
+    let options = parse_options(&p.options)?;
+    if options.places.is_empty() {
+        return Ok(false);
+    }
+    let v = Versions::on(control);
+    let (Some(a), Some(b)) = (v.get(&p.from).await?, v.get(&p.to).await?) else {
+        return Err(VersionRefusal::UnknownVersion(p.from.clone()).into());
+    };
+    let (x, y) = (compiled(&a)?, compiled(&b)?);
+    let places = |p: &Program, entity: &str, field: &str| {
+        ordo_schema::diff::declared_places(p.schema.native(entity)?.field(field)?)
+    };
+    Ok(options.places.iter().any(|((entity, field), choice)| {
+        match (places(&x, entity, field), places(&y, entity, field)) {
+            (Some((money, from)), Some((_, to))) => converts_places(money, from, to, Some(*choice)),
+            _ => false,
+        }
+    }))
+}
+
 /// A stored step whose every backfill is B10, a blind index computed again
 /// under a new `normalize`.
 pub fn reindex_only(p: &StoredPlan) -> bool {
@@ -3982,7 +4083,12 @@ async fn run_evolved(
     // what it writes is placed again there with the writes held
     // (`crate::tree_places`). The own space is served under a pin from
     // here too, so that activation can fence it.
-    let sealing = sealing_step(&done.plan) && !reindex_only(&done.plan);
+    // **Converted amounts** (B11) end the same way: the version before
+    // would write, and read, at the old places.
+    let converts = places_step(pool, &done.plan)
+        .await
+        .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
+    let sealing = converts || (sealing_step(&done.plan) && !reindex_only(&done.plan));
     if sealing || tree_step(&done.plan) {
         let own = Versions::on(pool)
             .own_pin_made(&ops.home, caller, ordo_exec::clock::now_secs())
@@ -4354,31 +4460,19 @@ async fn replay_pinned(
     let lock = take_lock(pool).await.map_err(|e| e.to_exec_error(WHAT))?;
     // `--budget` and `--chunk-rows` reach a step run here too.
     let mut ctx = move_context(ops, bound).await?;
-    // **A seal under live writes** (increment 13): its end drops the
-    // plaintext, after which the version before cannot write the
-    // field. The end raises the tenant's pin fence to the epoch of
-    // the pin below, so a node still on that version is told the
-    // pin moved and writes nothing, rather than failing on the
-    // column. A seal is therefore the last step before the pin.
+    // **A seal, or converted amounts, under live writes**: the version
+    // before may write no more, so the step raises the tenant's pin fence
+    // to the epoch of the pin below. A node still on that version is told
+    // the pin moved. Such a step is the last one before the pin.
     if let Some(from) = pin.version.as_deref().filter(|f| *f != to) {
         let steps = path(pool, from, &to)
             .await
             .map_err(|e| e.to_exec_error(WHAT))?;
-        if let Some(i) = steps.iter().position(sealing_step) {
-            if i + 1 < steps.len() {
-                drop(lock);
-                let stop = &steps[i].to;
-                return Err(EvolveRefusal::Options(format!(
-                    "the stored path from `{from}` to `{to}` seals a field in the step \
-                     from `{}` to `{stop}`, and a seal ends with the tenant's pin. \
-                     Replay the tenant to `{stop}` first (`ordo evolve --tenant \
-                     {tenant} --to {stop}`), then on to `{to}`",
-                    steps[i].from,
-                ))
-                .to_exec_error(WHAT));
-            }
-            ctx.fence = Some((tenant.to_string(), pin.epoch + 1));
-        }
+        let tenants = [tenant.to_string()];
+        let fences = crate::every_tenant::pin_fences(pool, &steps, &tenants, from, &to)
+            .await
+            .map_err(|e| e.to_exec_error(WHAT))?;
+        crate::every_tenant::fence_with(&mut ctx, fences);
     }
     let done = Box::pin(replay_with(pool, &target, tenant, &to, caller, &ctx))
         .await

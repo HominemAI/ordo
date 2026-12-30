@@ -980,6 +980,18 @@ are 7000 tenants?"
   it (Q4). "Active" waits for the activation. A node still on the version
   before is told the pin moved (503, retried); the new version's writes
   land sealed.
+- **Converted amounts end the same way** (2026-12-30). A money rescale, or
+  a decimal at fewer places, converts every row at once, and no row says
+  which places it is at. So the conversion's own transaction takes
+  `"$renames"` in `EXCLUSIVE` mode and raises the pin fence, before the
+  rows are read: a write in flight lands first and is converted, and one
+  after it is told the pin moved. The own space, or the tenant, then moves
+  as for a seal. Such a step is the last before the pin
+  (`every_tenant::pin_fences`), and holds no backfill
+  (`places_need_own_step`). Tests: `stored_plans.rs`
+  (`a_rescale_run_directly_leaves_no_amount_at_the_old_places`,
+  `a_tenants_rescale_leaves_no_amount_at_the_old_places`,
+  `a_decimal_at_fewer_places_rounds_nothing_the_version_before_writes`).
 - Tests: `sealed_backfill.rs`
   (`sealed_unique_by_backfill_refuses_duplicates_by_row_then_lands`,
   `a_new_normalize_computes_every_index_again_under_live_writes`,

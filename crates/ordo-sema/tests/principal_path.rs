@@ -7,9 +7,7 @@ use ordo_sema::{bind_op, Clock, Query, Registry};
 use ordo_syntax::parse_program;
 
 fn bound(op: &str) -> Query {
-    let src = format!(
-        "entity tasks {{\n  assignee -> members\n  title: text\n}}\n\n{op}\n"
-    );
+    let src = format!("entity tasks {{\n  assignee -> members\n  title: text\n}}\n\n{op}\n");
     let p = parse_program(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
     let s = build(&p).expect("schema builds");
     let r = Registry::from_program(&p);
@@ -19,7 +17,11 @@ fn bound(op: &str) -> Query {
 #[test]
 fn principal_is_projected() {
     let q = bound("op q =\n  members[id, principal]");
-    assert!(q.outputs.iter().any(|f| f.name == "principal"), "{:?}", q.outputs);
+    assert!(
+        q.outputs.iter().any(|f| f.name == "principal"),
+        "{:?}",
+        q.outputs
+    );
 }
 
 #[test]

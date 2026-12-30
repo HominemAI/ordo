@@ -906,11 +906,10 @@ async fn a_customer_cannot_reach_the_staff_ops() {
         let (status, body) = s.d.op(ADMIN, &ada.token, name, params);
         assert_ne!(status, 200, "{name} must be refused to a customer: {body}");
         let code = code_of(&body);
+        // Ada is a member, so the door lets her in: `access_denied` here
+        // would be the door failing to read the member list.
         assert!(
-            matches!(
-                code.as_str(),
-                "access_guard" | "not_found" | "access_denied"
-            ),
+            matches!(code.as_str(), "access_guard" | "not_found"),
             "{name}: {body}"
         );
         code

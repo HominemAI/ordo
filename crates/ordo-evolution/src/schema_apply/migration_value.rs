@@ -60,6 +60,15 @@ pub(super) fn is_migration_value(sql: &str) -> bool {
     [TODAY_SQL, NOW_SQL, OLD_NOW_SQL].contains(&sql) || ordo_write::is_minted_id_sql(sql)
 }
 
+/// The migration's own value for a default worked out at the write, as the
+/// diff prints it (`today`), when it has one.
+pub(super) fn word_of(default: &str) -> Option<&'static str> {
+    WORDS
+        .iter()
+        .map(|(w, ..)| *w)
+        .find(|w| *w == default.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,13 +83,4 @@ mod tests {
         assert!(is_migration_value(NOW_SQL));
         assert!(is_migration_value("now()"));
     }
-}
-
-/// The migration's own value for a default worked out at the write, as the
-/// diff prints it (`today`), when it has one.
-pub(super) fn word_of(default: &str) -> Option<&'static str> {
-    WORDS
-        .iter()
-        .map(|(w, ..)| *w)
-        .find(|w| *w == default.trim())
 }

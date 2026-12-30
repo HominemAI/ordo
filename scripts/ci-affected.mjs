@@ -193,7 +193,7 @@ export const pushIgnores = (files) => files.length > 0 && files.every((f) => IGN
 
 // The e2e tiers. `full`: every suite. `evolution`: the notes e2e's
 // evolution path alone. `none`: no e2e suite.
-const E2E_FLAGS = ['notesE2e', 'consoleE2e', 'identityE2e', 'federationE2e', 'marketingSiteE2e', 'teamspaceE2e'];
+const E2E_FLAGS = ['notesE2e', 'consoleE2e', 'identityE2e', 'federationE2e', 'marketingSiteE2e', 'teamspaceE2e', 'shopfrontE2e'];
 export const E2E_NOTE = {
   none: 'No e2e on a pull request into bleeding (owner ruling 2026-12-02), and none of the whole-app ordo-host tests (e2e_tier in .config/ci-test-map.json). The push to bleeding runs the notes evolution path and the whole-app tests it reaches; the pull request to main and the nightly run every e2e suite.',
   evolution: 'A push to bleeding runs the notes evolution path (upgrade, v2, evolve, v3) when the push reaches it (owner ruling 2026-12-02), and the federation e2e when the push touches peers (owner, 2026-12-07), and the marketing site\'s routine-run tests when it reaches that suite. Every e2e suite runs on the pull request to main and nightly.',
@@ -230,6 +230,7 @@ export function everything(reason, packages, { perf = false } = {}) {
     federationE2e: true,
     marketingSiteE2e: true,
     teamspaceE2e: true,
+    shopfrontE2e: true,
   };
 }
 
@@ -403,6 +404,7 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
     federationE2e: false,
     marketingSiteE2e: false,
     teamspaceE2e: false,
+    shopfrontE2e: false,
   };
 
   // A file under a crate's tests/: the test binaries it reaches (rule 6).
@@ -471,6 +473,7 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
           flags.notesE2e = true;
           flags.federationE2e = true;
           flags.teamspaceE2e = true;
+          flags.shopfrontE2e = true;
           tests.add('ordo-host');
         }
       } else return everything(`${f} is in a client CI does not know`, packages);
@@ -488,10 +491,11 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
       // The federation e2e runs notes v2 beside note_viewer.
       if (app === 'notes-v2' || app === 'notes-v3' || app === 'note-viewer') flags.federationE2e = true;
       if (app === 'teamspace' || app === 'e2e-common') flags.teamspaceE2e = true;
+      if (app === 'shopfront' || app === 'e2e-common') flags.shopfrontE2e = true;
       // The developer's sign-in and the passkey device, shared by the suites.
       if (app === 'e2e-shared') {
         flags.notesE2e = flags.federationE2e = flags.consoleE2e = true;
-        flags.identityE2e = flags.marketingSiteE2e = true;
+        flags.identityE2e = flags.marketingSiteE2e = flags.shopfrontE2e = true;
       }
       // The identity service's passkeys in a stock Firefox (identity-e2e.yml).
       if (app === 'e2e-webdriver') flags.identityE2e = true;
@@ -582,7 +586,7 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
   // scripts/authz-matrix.sh runs ordo-host's authz_matrix.
   if (runs(HOST, 'authz_matrix')) flags.authz = true;
   if (any(built, NOTES_E2E_BUILDS)) { flags.notesE2e = true; flags.marketingSiteE2e = true; }
-  if (any(built, NOTES_E2E_BUILDS)) { flags.notesE2e = true; flags.teamspaceE2e = true; }
+  if (any(built, NOTES_E2E_BUILDS)) { flags.notesE2e = true; flags.teamspaceE2e = true; flags.shopfrontE2e = true; }
   if (any(built, CONSOLE_E2E_BUILDS)) flags.consoleE2e = true;
   if (any(built, IDENTITY_E2E_BUILDS)) flags.identityE2e = true;
   if (any(built, FEDERATION_E2E_BUILDS)) flags.federationE2e = true;
@@ -693,6 +697,7 @@ export function outputs(r) {
     marketing_site_e2e: b(r.marketingSiteE2e),
     marketing_runs_e2e: b(routineRuns),
     teamspace_e2e: b(r.teamspaceE2e),
+    shopfront_e2e: b(r.shopfrontE2e),
     e2e: tier,
     e2e_note: E2E_NOTE[tier],
   };
@@ -893,7 +898,7 @@ function decide(argv, env) {
  * node at once failed timing tests that pass alone.
  */
 export function deferToPullRequest(out) {
-  const off = ['perf', 'rest', 'host', 's3', 'upgrade', 'audit', 'notes_e2e', 'authz', 'console_e2e', 'identity_e2e', 'federation_e2e', 'marketing_site_e2e', 'marketing_runs_e2e', 'teamspace_e2e'];
+  const off = ['perf', 'rest', 'host', 's3', 'upgrade', 'audit', 'notes_e2e', 'authz', 'console_e2e', 'identity_e2e', 'federation_e2e', 'marketing_site_e2e', 'marketing_runs_e2e', 'teamspace_e2e', 'shopfront_e2e'];
   const d = { ...out, reason: `a pull request to main is open and runs everything (${out.reason})` };
   for (const k of off) d[k] = 'false';
   d.clients = '';

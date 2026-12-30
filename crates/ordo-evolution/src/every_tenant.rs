@@ -352,7 +352,7 @@ async fn gate(
         return Err(VersionRefusal::UnknownVersion(to.to_string()).into());
     };
     let program = crate::evolve::compiled(&a)?;
-    match sa::schema_state(target, &program.schema).await {
+    match sa::state_of(target, control, to, None, &program.schema).await {
         Ok(sa::SchemaState::Matches { .. }) => Ok(()),
         Ok(other) => Err(EvolveRefusal::Run {
             database: tenant.to_string(),
@@ -465,7 +465,9 @@ pub struct SoaksBack {
 /// `crate::rollouts::roll_back_soaks` opens a rollback for them, whose
 /// turns revert them through the checks a tenant's own revert runs
 /// ([`back_tenant`]). One tenant still reverts on its own (`ordo evolve
-/// --tenant <id> --revert`).
+/// --tenant <id> --revert`). Without `pools`, a step with a fill its
+/// catch-ups make is left to those turns too: its revert writes in the
+/// tenant's database (`crate::dual_writes::has_catch_up`).
 pub async fn revert_soaks_from(
     control: &Pool,
     pools: Option<&dyn PoolResolver>,
@@ -508,9 +510,10 @@ pub async fn revert_soaks_from(
     // A reverse function (D16) runs over each tenant's rows before its pin
     // moves back, with the node's functions: by the rollback's turns,
     // never inside the activation.
-    let (by_function, soaking): (Vec<_>, Vec<_>) = soaking
-        .into_iter()
-        .partition(crate::dual_writes::has_reverse_function);
+    let (by_function, soaking): (Vec<_>, Vec<_>) = soaking.into_iter().partition(|m| {
+        crate::dual_writes::has_reverse_function(m)
+            || (pools.is_none() && crate::dual_writes::has_catch_up(m))
+    });
     let by_function: Vec<String> = by_function.into_iter().map(|m| m.space).collect();
     let mut back = Vec::new();
     for m in soaking {
@@ -639,6 +642,7 @@ async fn rollout_pinned(
 /// most `limit`. Reads; changes nothing. See [`rollback_tenants`].
 async fn rollback_plan(
     control: &Pool,
+    pools: Option<&dyn PoolResolver>,
     version: &str,
     limit: usize,
 ) -> Result<Vec<RollbackEntry>, EvolveRefusal> {
@@ -676,6 +680,10 @@ async fn rollback_plan(
     let (pins, _) = v.all_pins().await?;
     let mut out = Vec::new();
     let mut renamed_by: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let schema = match v.get(version).await? {
+        Some(a) => Some(crate::evolve::compiled(&a)?.schema),
+        None => None,
+    };
     for (space, on, _) in pins {
         if on == version || out.len() >= limit {
             continue;
@@ -747,6 +755,32 @@ async fn rollback_plan(
                 }
             })
             .collect();
+        // A row with no value in a field `version` requires (B6; owner,
+        // 2026-12-29): the tenant does not go back while it holds one.
+        // Asked of each tenant for its own rows.
+        if let Some(schema) = &schema {
+            let stays = match (own.contains(&space), pools) {
+                (false, _) => no_value(control, version, schema, &space).await?,
+                (true, Some(pools)) => {
+                    match pools.resolve(&ordo_crypto::SpaceId(space.clone())).await {
+                        Ok(p) => no_value(&p, version, schema, &space).await?,
+                        Err(e) => Some(format!("its database cannot be reached ({e})")),
+                    }
+                }
+                (true, None) => match rollout {
+                    Some(_) if relaxes(control, version, &on).await => Some(format!(
+                        "a field {on} made optional may hold no value in its own database, \
+                         which this command does not ask: roll back through the door \
+                         (`--host <h>`)"
+                    )),
+                    _ => None,
+                },
+            };
+            if let Some(why) = stays {
+                out.push(row(true, format!("stays on {on}: {why}")));
+                continue;
+            }
+        }
         // **After an aborted rollout** (ruled 2026-11-25): a tenant that
         // rollout pinned with no soak goes back too, when every write is
         // kept. One that would lose a write stays.
@@ -794,6 +828,42 @@ async fn rollback_plan(
     Ok(out)
 }
 
+/// The rows that keep `space` from going back to `version`, in words
+/// ([`sa::no_value_in`]). `None`: nothing does.
+async fn no_value(
+    pool: &Pool,
+    version: &str,
+    schema: &ordo_schema::Schema,
+    space: &str,
+) -> Result<Option<String>, EvolveRefusal> {
+    let rows = sa::no_value_in(pool, version, schema, Some(space))
+        .await
+        .map_err(EvolveRefusal::Store)?;
+    Ok((!rows.is_empty()).then(|| {
+        rows.iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }))
+}
+
+/// Whether a stored step between the two versions makes a field optional.
+/// A path that cannot be read counts as one that does.
+async fn relaxes(control: &Pool, from: &str, to: &str) -> bool {
+    match crate::evolve::path(control, from, to).await {
+        Ok(steps) => steps.iter().any(|p| {
+            serde_json::from_str::<Value>(&p.receipt).is_ok_and(|r| {
+                r["changes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["code"] == "B6")
+            })
+        }),
+        Err(_) => true,
+    }
+}
+
 /// **What `ordo rollback --dry-run` to `version` says of each tenant** not
 /// on it (§2.5). Reads; changes nothing.
 ///
@@ -808,8 +878,12 @@ async fn rollback_plan(
 ///   being written when its soak closed, so what was written since is lost
 ///   to `version`. On the deployment's own database, `$renames` keeps both
 ///   columns current until a version drops the `prev` mark.
-pub async fn rollback_tenants(control: &Pool, version: &str) -> Result<Vec<Value>, EvolveRefusal> {
-    Ok(rollback_plan(control, version, DRY_RUN_LISTED)
+pub async fn rollback_tenants(
+    control: &Pool,
+    pools: Option<&dyn PoolResolver>,
+    version: &str,
+) -> Result<Vec<Value>, EvolveRefusal> {
+    Ok(rollback_plan(control, pools, version, DRY_RUN_LISTED)
         .await?
         .into_iter()
         .map(|e| {
@@ -829,10 +903,11 @@ pub async fn rollback_tenants(control: &Pool, version: &str) -> Result<Vec<Value
 /// tenants moved back. The caller holds the apply lock.
 pub async fn rollout_pins_back(
     control: &Pool,
+    pools: Option<&dyn PoolResolver>,
     version: &str,
     actor: &str,
 ) -> Result<Vec<String>, EvolveRefusal> {
-    let back: Vec<String> = rollback_plan(control, version, usize::MAX)
+    let back: Vec<String> = rollback_plan(control, pools, version, usize::MAX)
         .await?
         .into_iter()
         .filter(|e| e.back_from.is_some())
@@ -841,9 +916,15 @@ pub async fn rollout_pins_back(
     if back.is_empty() {
         return Ok(back);
     }
-    Ok(Versions::on(control)
-        .pin_back_from_rollout(&back, version, actor, ordo_exec::clock::now_secs())
-        .await?)
+    let v = Versions::on(control);
+    let v = match pools {
+        Some(pools) => v.reaching(pools),
+        None => v,
+    };
+    Ok(
+        v.pin_back_from_rollout(&back, version, actor, ordo_exec::clock::now_secs())
+            .await?,
+    )
 }
 
 /// Each field a stored step renamed, `(entity, field)` by its new name,
@@ -865,7 +946,7 @@ fn renamed_fields(receipt: &str) -> Vec<(String, String)> {
         })
         .collect();
     out.extend(
-        crate::evolve::entity_renames(&r)
+        crate::creator_lineage::entity_renames(&r)
             .into_iter()
             .map(|(entity, _)| (entity, String::new())),
     );

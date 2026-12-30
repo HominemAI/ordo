@@ -275,6 +275,19 @@ matches is decided at apply. `grant()` refuses a bad name, an empty list and a
 line that is not an op name, `/regex/` or `*`; `synth` refuses a grant passed
 twice (`grant_block`).
 
+A write op that takes many rows declares a `list` and runs over it with
+`each`. The function is handed the element, and `l.qty` prints `$lines.qty`:
+
+```ts
+op('receive', { lines: list({ product: t.id(), qty: t.int().max(lit(1000)) }, { max: 100 }) }, (b, p) =>
+  each(p.lines, (l) => [
+    b.set('products', { id: l.product, stock: f.stock.add(l.qty) }),
+  ]),
+);
+```
+
+Writes that run once go in the same array, before the first `each`.
+
 And the routine (12a). Its body is a write op's body, built with the same
 calls. The trigger is `every('15m')`, `daily('09:00Z')` or
 `when('estate.events.created', { debounce: '30s', coalesce: true })`, and the
@@ -387,7 +400,9 @@ The demo page should be corrected to match.
 | `.sort('-waterings.at')` | `.sort(desc(f.waterings.at))`, and `.sort('-waterings.at')` also works | The string form is kept as sugar; the emitter uses the explicit one. |
 | `.take('plants.id', 1)` | `.take([f.plants.id], 1)` | Keys are expressions, not strings, and the grammar writes `take[keys] n`, keys first. |
 | `t.duration('ms').default('7d')` | `t.duration('ms').default(durationLit(7, 'd'))` | A default is an expression, and `'7d'` as a string literal is a different Ordo value than a duration literal. |
+| (none) | `t.date().default(today())`, `t.datetime().default(now())`, `t.id().default(newid())` | The 3 default words, worked out when the row is created. Defaults of an entity's field only. |
 | `alerts.upsert({ … })` | absent | There is no `upsert` in the language. Create-or-converge is derived from the write's identity fields, never spelled. |
+| `each $list` | `list({ … }, { max })` and `each(p.lines, (l) => [...])` | Built. A list is a write op's parameter only. The builder refuses an empty block, a list used as a value, and a write that runs once after a block. |
 | `routine(…)` | `routine(name, { in, trigger, params }, (b, p) => [...])` | Built (12a). The trigger is one of `every`, `daily`, `when`. A body of `each(query, writes)` runs the writes per row. |
 | `route(…)` | absent | See the exclusions above. |
 | `entity('x', { … })` then `w.set(alerts, { key: 'thirsty:$plant' })` | `w.set(alerts, { key: … })` with a real expression | `'$plant'` inside a string is not interpolation in Ordo; a parameter reference is `p.plant`. |

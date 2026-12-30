@@ -448,6 +448,10 @@ functions with no runtime dependency.
   `std.E.create`; `danger` has no shipped annotation to read yet, so the
   hook proxies it from the op's `kind` (a delete is destructive by
   derivation) until `definition-language.md` §10.3's `danger` lands.
+  **A list parameter is not drawn.** A generated form has no repeating group
+  of inputs yet. The field's `kind` is `list`, and its `notice` holds the
+  sentence to show in place of an input. The page draws the rows itself and
+  sets the whole array.
   **Form layout [lean]**: field arrangement and grouping in a rendered
   form are still undecided; a field model is settled, a layout is not.
 - Static-renderer inventory beyond the four named (PDF? Slack blocks?),

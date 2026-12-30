@@ -862,6 +862,31 @@ impl<'t> Parser<'t> {
             }
             TokenKind::Param(name) => {
                 let t = self.bump();
+                // `$lines.qty`: a field of a list parameter's element, read
+                // inside `$lines each ->` (DL §3). It is a parameter whose
+                // name has a dot in it, which no author can declare, the
+                // device a routine's `each ->` uses for its row's fields.
+                // Whether `$lines` is a list, and whether this is inside
+                // its block, is the checker's question (`invalid_each`).
+                if matches!(self.peek(), TokenKind::Dot) {
+                    self.bump();
+                    let field = match self.peek().clone() {
+                        TokenKind::Ident(f) => f,
+                        TokenKind::Keyword(k) => k.as_str().to_string(),
+                        other => {
+                            return Err(self.err_here(format!(
+                                "expected a field of the list's element after `${name}.`, \
+                                 found {}",
+                                describe(&other)
+                            )))
+                        }
+                    };
+                    let end = self.bump();
+                    return Ok(Expr::Param {
+                        name: crate::decl::element_param(&name, &field),
+                        span: t.span.to(end.span),
+                    });
+                }
                 Ok(Expr::Param { name, span: t.span })
             }
             TokenKind::Keyword(Keyword::True) => {
@@ -1041,10 +1066,8 @@ impl<'t> Parser<'t> {
     /// `allocate`'s third argument is a **mode name**, not an expression.
     ///
     /// Checked here rather than in the binder because it is a question about
-    /// the written form, and because the answer must be the same wherever
-    /// `allocate` eventually becomes legal — the site is still `[lean]`, and
-    /// a rule that lives in the site's binder would be written by whoever
-    /// lands the site.
+    /// the written form, and because the answer is the same at every site,
+    /// legal or not.
     ///
     /// The refusal carries no class, like every other parse error: the
     /// closed inventory is the *compile* inventory, and a mode name is

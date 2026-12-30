@@ -123,7 +123,7 @@ front). Hooks give the same detail as `refusal` (`.class`, `.message`,
 | `not_found` | absent, or guarded from you | reload |
 | `cas_miss` | someone changed the row first | reload, show the new state |
 | `access_guard` | you may read the row but not write it | show the message |
-| `check_violation`, `bound_violation`, `invalid_param`, `missing_param` | bad input | show the message by its `param` |
+| `check_violation`, `bound_violation`, `invalid_param`, `missing_param` | bad input | show the message by its `param`; in a list param it names the element, `lines[2].qty` |
 | `duplicate` | a `unique` value is taken | show the message |
 | `server_busy`, `serialization_conflict`, `tenant_not_ready` | transient | the client already retried; show the message |
 

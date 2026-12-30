@@ -11,7 +11,7 @@ mod fail;
 mod store_fault;
 mod words;
 
-pub use fail::Fail;
+pub use fail::{Element, Fail};
 pub use store_fault::StoreFault;
 pub use words::Words;
 

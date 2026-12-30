@@ -389,6 +389,45 @@ async fn an_on_change_routine_runs_once_per_change() {
     stop(sup).await;
 }
 
+/// A call that writes a list makes one change per row, so a routine woken
+/// by the change reaches every row of it and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_on_change_routine_reaches_each_row_a_list_wrote() {
+    const DB: &str = "ordo_rt_routine_list";
+    let pool = deploy(
+        DB,
+        "op addCounters($rows: list of { n: int }) =
+  $rows each ->
+    set counters { n: $rows.n, d: 0 }
+
+routine touch {
+  trigger when shop.counters.created
+  run:
+    counters(d == 0)[id] each ->
+      set counters { id: id, d: 1 }
+}",
+    )
+    .await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    call(&rt, "addCounter($n: 9, $d: 0)").await;
+    let sup = rt.start_workers().await.expect("starts");
+
+    let rows = r#"[{\"n\":1},{\"n\":2},{\"n\":3}]"#;
+    call(&rt, &format!("addCounters($rows: \"{rows}\")")).await;
+    let touched = "SELECT \"n\" FROM \"counters\" WHERE \"d\" = 1 ORDER BY \"n\"";
+    let ran = wait_until(Duration::from_secs(20), || async {
+        column(&pool, touched).await == ["1", "2", "3"]
+    })
+    .await;
+    assert!(
+        ran,
+        "{:?}; census: {}",
+        column(&pool, touched).await,
+        sup.health()
+    );
+    stop(sup).await;
+}
+
 /// A paused tenant's runs are skipped, finished rather than retried, and
 /// each skip is a row. A routine marked `nopause` runs anyway.
 #[tokio::test(flavor = "multi_thread")]

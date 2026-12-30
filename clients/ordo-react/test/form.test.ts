@@ -21,6 +21,30 @@ describe('field derivation, per param type', () => {
     ]);
   });
 
+  it('a list is a field of its own kind, checked for its shape only', () => {
+    const doc = JSON.parse(JSON.stringify(GOLDEN)) as {
+      ops: { op: string; params: Record<string, unknown>[] }[];
+    };
+    const op = doc.ops.find((o) => o.op === 'std.customers.create')!;
+    op.params.push({ ...op.params[0], name: 'lines', type: 'list', max: '2', fields: [{ ...op.params[0], name: 'product' }, { ...op.params[0], name: 'qty' }], field_ref: null });
+    const model = deriveForm(parseInterface(doc), 'std.customers.create');
+    const lines = model.fields.find((f) => f.name === 'lines')!;
+    expect(lines.kind).toBe('list');
+    // A generated form draws no input for it, and says so.
+    expect(lines.notice).toBe(
+      'lines is a list, and this form cannot draw one. The page draws its rows and sets an array of { product, qty }.',
+    );
+    expect(model.visible).toContain(lines);
+    expect(model.fields.filter((f) => f.notice !== null)).toEqual([lines]);
+    const issue = (v: unknown) =>
+      validateForm(model, { name: 'n', lines: v } as never, parseInterface(doc)).find(
+        (x) => x.param === 'lines',
+      );
+    expect(issue([{ qty: 1 }])).toBeUndefined();
+    expect(issue('no')).toMatchObject({ class: 'invalid_param' });
+    expect(issue([{}, {}, {}])).toMatchObject({ class: 'bound_violation' });
+  });
+
   it('scalars keep their declared type — money is money, not a number', () => {
     expect(field('std.products.create', 'price').type).toBe('money');
     expect(field('std.products.create', 'price').kind).toBe('scalar');

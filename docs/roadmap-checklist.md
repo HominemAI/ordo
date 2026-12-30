@@ -13327,6 +13327,9 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
 - [ ] **27z · Audit: an `acl` added to existing rows grants the creator
       from the command log.** Ruled 2026-10-01 (ask 4), with the owner's
       flag that it needs a security audit. Board: `forward-gaps`.
+      **Built 2026-12-29 (PR 289):** the grant itself, its pre-check, receipt
+      and revert (`evolution-the-4-schema-changes-still` ask 1). The security
+      audit is still open.
 - [ ] **27aa · Turn off the extra security layers (v2).** The owner,
       2026-10-03: on the future roadmap. A deployment setting, default on,
       that switches off the security stream, signed checkpoints and

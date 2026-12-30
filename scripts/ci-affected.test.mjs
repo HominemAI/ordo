@@ -219,7 +219,12 @@ const cases = [
   {
     name: 'teamspace: its job and its own e2e',
     files: ['examples/teamspace/teamspace.ordo'],
-    want: { examples: ' teamspace ', notes_e2e: 'false', federation_e2e: 'false', teamspace_e2e: 'true' },
+    want: { examples: ' teamspace ', notes_e2e: 'false', federation_e2e: 'false', teamspace_e2e: 'true', shopfront_e2e: 'false' },
+  },
+  {
+    name: 'shopfront: its job and its own e2e',
+    files: ['examples/shopfront/web/src/ShopPage.tsx'],
+    want: { examples: ' shopfront ', notes_e2e: 'false', teamspace_e2e: 'false', shopfront_e2e: 'true' },
   },
   {
     name: 'a lockfile: the audit',
@@ -481,7 +486,7 @@ console.log('ok   testFilter');
 
   // An ordo-host change reaches every e2e suite; the tier keeps what it allows.
   const tiered = (e2e, ...files) => outputs({ ...affected({ files, packages, readersOf, io, hostMap }), e2e });
-  const off = { console_e2e: 'false', identity_e2e: 'false', federation_e2e: 'false', marketing_site_e2e: 'false', teamspace_e2e: 'false' };
+  const off = { console_e2e: 'false', identity_e2e: 'false', federation_e2e: 'false', marketing_site_e2e: 'false', teamspace_e2e: 'false', shopfront_e2e: 'false' };
   check('pull request into bleeding: reach, no e2e', tiered('none', 'crates/ordo-host/src/lib.rs'), {
     full: 'false', host: 'true', perf: 'false', notes_e2e: 'false', authz: 'true', upgrade: 'true', e2e: 'none', ...off,
   });

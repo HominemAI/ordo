@@ -1805,6 +1805,74 @@ async fn money_round_trips_at_its_places_negative_and_whole_too() {
     assert_eq!(older.rows(), 3);
 }
 
+const STAMPED: &str = "\
+entity stamps (key: stm) {
+  label: text
+  due:   date = today
+  seen:  datetime = now
+  code:  id = newid unique
+}
+";
+
+/// **An import replays what the bundle holds and works out no default.**
+/// The fields' defaults are `today`, `now` and `newid`; each row lands with
+/// the source's own values.
+#[tokio::test]
+async fn a_default_worked_out_at_the_write_is_not_worked_out_again() {
+    let art = artifact_of("vw", STAMPED);
+    let src_keys = TestProvider::with_space(SRC_SPACE);
+    let pg = scratch("ordo_imp_words_src");
+    deploy(&pg, &art);
+    pg.exec(&format!(
+        "INSERT INTO \"stamps\" (\"$space\",\"id\",\"rev\",\"label\",\"due\",\"seen\",\"code\") VALUES \
+           ('{SRC_SPACE}','stm_1',1,'a','2020-02-02','2020-02-02T03:04:05Z','stm_x1'), \
+           ('{SRC_SPACE}','stm_2',1,'b','2021-03-03','2021-03-03T04:05:06Z','stm_x2');"
+    ))
+    .expect("seed");
+    let pool = pool_for("ordo_imp_words_src").await;
+    let schema = schema_of(&art.source);
+    let mut bundle = MemoryBundle::new();
+    export_space(
+        &pool,
+        &ExportRequest {
+            space: &SpaceId(SRC_SPACE.to_string()),
+            schema: &schema,
+            artifact: &art,
+            keys: &src_keys,
+            blobs: None,
+            sealed: SealedMode::Open,
+            correlation: "cg_import_test_words",
+        },
+        &mut bundle,
+    )
+    .await
+    .expect("the source exports");
+    let dst_keys = Arc::new(TestProvider::with_space(DST_SPACE));
+    let d = dest("ordo_imp_words_dst", &art, STAMPED, dst_keys).await;
+    import_space(
+        &d.exec,
+        &d.request("words", &art, 10),
+        &MemorySource::from(&bundle),
+    )
+    .await
+    .expect("imports");
+    let stored = d
+        .all(
+            "SELECT \"label\", \"due\"::text, \
+             to_char(\"seen\" AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), \"code\" \
+             FROM \"stamps\" ORDER BY \"label\"",
+        )
+        .await;
+    let row = |c: [&str; 4]| c.map(|v| Some(v.to_string())).to_vec();
+    assert_eq!(
+        stored,
+        vec![
+            row(["a", "2020-02-02", "2020-02-02 03:04:05", "stm_x1"]),
+            row(["b", "2021-03-03", "2021-03-03 04:05:06", "stm_x2"]),
+        ]
+    );
+}
+
 // ── two imports, one database ────────────────────────────────────────────
 
 /// **Two imports into two spaces of one database do not touch each other**

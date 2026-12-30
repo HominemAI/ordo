@@ -617,6 +617,16 @@ fn literals_block() -> String {
          /** `null`. */\n\
          export function nul(): Value {\n  return new Val({ k: 'null' });\n}\n\n",
     );
+    // The default words (DL §2), from the compiler's own list.
+    for w in ordo_syntax::DefaultWord::ALL {
+        let (word, fits) = (w.as_str(), w.fits().as_str());
+        s.push_str(&format!(
+            "/** `= {word}`: the default of a field of type `{fits}`, worked out when the row is \
+             created. Not a value anywhere else. */\n\
+             export function {word}(): Value {{\n  \
+             return new Val({{ k: 'path', segments: ['{word}'] }});\n}}\n\n"
+        ));
+    }
     s
 }
 
@@ -699,13 +709,16 @@ fn functions_block() -> String {
         // compile error rather than a parse error after `synth`.
         if name == "allocate" {
             s.push_str(
-                "  /**\n   * `allocate(total, weights[, mode])` — the blessed money split.\n   *\n   \
+                "  /**\n   * `allocate(total, weight[, mode])` — the blessed money split.\n   *\n   \
+                 * Legal only in a value written inside `each(p.shares, (s) => …)`:\n   \
+                 * `fx.allocate(p.total, s.weight)` is this element's part, and the\n   \
+                 * parts sum to the total exactly.\n   *\n   \
                  * The third argument is a MODE NAME, not an expression: the parser\n   \
                  * checks the written form. Omit it for `largestRemainder`.\n   */\n  \
-                 allocate: (total: Value, weights: Value, mode?: AllocateMode): Value =>\n    \
+                 allocate: (total: Value, weight: Value, mode?: AllocateMode): Value =>\n    \
                  new Val({\n      k: 'call',\n      name: 'allocate',\n      args:\n        \
-                 mode === undefined\n          ? [total.node, weights.node]\n          \
-                 : [total.node, weights.node, { k: 'path', segments: [mode] }],\n    }),\n",
+                 mode === undefined\n          ? [total.node, weight.node]\n          \
+                 : [total.node, weight.node, { k: 'path', segments: [mode] }],\n    }),\n",
             );
             continue;
         }

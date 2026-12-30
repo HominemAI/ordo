@@ -107,6 +107,7 @@ impl Fixture {
         }
         let actor = Actor::Routine(actor.to_string());
         log.act_as_woken(actor.clone());
+        log.run_at(now);
         self.guards_passed()
             .write_woken(
                 db,
@@ -156,6 +157,7 @@ impl Fixture {
             }
             op.flags.unguarded = false;
             log.act_as_woken(actor.clone());
+            log.run_at(now);
             return self
                 .guards_passed()
                 .write_woken(db, log, op, call, actor, rows)
@@ -378,6 +380,7 @@ impl Fixture {
         let call = routine_call(routine, now);
         let actor = Actor::Routine(actor.to_string());
         log.act_as_woken(actor.clone());
+        log.run_at(now);
         // One group for the run. Opened here and closed on every path out,
         // as a leave does (`run_release_on`), so a refusal does not leave
         // the attempt's log batching.
@@ -473,34 +476,39 @@ impl Fixture {
 
 /// `$now` and `$today` as the literals the run's instant gives them.
 pub fn routine_params(r: &RoutineDecl, now: u64) -> Vec<(String, Expr)> {
-    let (y, m, d, hh, mm, ss) = civil(now);
     r.params
         .iter()
         .filter_map(|p| match p.name.name.as_str() {
-            "now" => Some((
-                "now".to_string(),
-                Expr::DatetimeLit {
-                    y: y as i32,
-                    m: m as u8,
-                    d: d as u8,
-                    hh: hh as u8,
-                    mm: mm as u8,
-                    ss: ss as u8,
-                    span: p.span,
-                },
-            )),
-            "today" => Some((
-                "today".to_string(),
-                Expr::DateLit {
-                    y: y as i32,
-                    m: m as u8,
-                    d: d as u8,
-                    span: p.span,
-                },
-            )),
+            "now" => Some(("now".to_string(), now_literal(now, p.span))),
+            "today" => Some(("today".to_string(), today_literal(now, p.span))),
             _ => None,
         })
         .collect()
+}
+
+/// An instant as a `datetime` literal.
+pub(crate) fn now_literal(now: u64, span: ordo_syntax::Span) -> Expr {
+    let (y, m, d, hh, mm, ss) = civil(now);
+    Expr::DatetimeLit {
+        y: y as i32,
+        m: m as u8,
+        d: d as u8,
+        hh: hh as u8,
+        mm: mm as u8,
+        ss: ss as u8,
+        span,
+    }
+}
+
+/// An instant's UTC day as a `date` literal.
+pub(crate) fn today_literal(now: u64, span: ordo_syntax::Span) -> Expr {
+    let (y, m, d, ..) = civil(now);
+    Expr::DateLit {
+        y: y as i32,
+        m: m as u8,
+        d: d as u8,
+        span,
+    }
 }
 
 /// A row's value, as read from the database, as the literal a write takes.
@@ -745,8 +753,10 @@ fn bound_stmt(
             entity,
             cond: Some(c),
             fields,
+            each,
             span,
         } => WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: Some(and(c)),
@@ -788,8 +798,10 @@ fn bound_stmt(
             entity,
             cond,
             subtree,
+            each,
             span,
         } => WriteStmt::Del {
+            each: each.clone(),
             entity: entity.clone(),
             cond: and(cond),
             subtree: *subtree,

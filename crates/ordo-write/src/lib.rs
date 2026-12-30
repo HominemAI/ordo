@@ -23,13 +23,15 @@ use ordo_sema::{bind, Registry};
 use ordo_syntax::parse_program;
 
 pub mod access_profile;
+pub mod creator_access;
+mod each_list;
 pub mod membership;
 pub mod routine;
 pub mod write;
 mod write_fail;
 pub use membership::{GrantPath, GroupCommand};
 use write::sql_str;
-pub use write::WriteLog;
+pub use write::{is_minted_id_sql, minted_id_sql, WriteLog};
 
 /// The compiled fixture: schema graph, DDL, and op registry.
 pub struct Fixture {

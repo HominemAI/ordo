@@ -551,6 +551,8 @@ fn each_level_asks_where_the_table_says() {
         ("std.deployment.revokeKey", false, true, true),
         ("std.deployment.pruneLog", false, true, true),
         ("std.deployment.retireListener", false, false, true),
+        ("std.deployment.planRevert", false, true, true),
+        ("std.deployment.revertGroup", false, true, true),
         ("std.space.export", false, true, true),
         ("std.space.import", false, true, true),
         ("std.space.admit", false, false, true),

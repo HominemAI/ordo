@@ -34,6 +34,27 @@ export function refusalText(e: OrdoRefusal): string {
   }
 }
 
+/** One line of a list that the deployment refused: which one, and why in words. */
+export interface LineRefusal {
+  /** Its place in the list that was sent, from 0. */
+  readonly index: number;
+  readonly text: string;
+}
+
+/**
+ * The line a refusal names, or null when it names none. The deployment writes
+ * the place as `lines[1]`, or `lines[1].quantity` when one field is wrong.
+ * `words` says what a class means for the op that was called.
+ */
+export function lineRefusal(
+  e: OrdoRefusal | null,
+  words: Readonly<Partial<Record<OrdoRefusal['class'], string>>> = {},
+): LineRefusal | null {
+  const place = /^lines\[(\d+)\]/.exec(e?.detail.param ?? '');
+  if (e === null || place === null) return null;
+  return { index: Number(place[1]), text: words[e.class] ?? refusalText(e) };
+}
+
 /** What to tell a person, in the words of this page and not the wire's. */
 export function friendly(e: unknown, origin: string, door: string = DOOR, way: Way = 'passkey'): string {
   if (e instanceof SessionEnded) return e.message;

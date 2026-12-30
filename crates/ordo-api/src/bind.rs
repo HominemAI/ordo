@@ -44,6 +44,9 @@ pub fn bind_params(op: &OpSpec, supplied: &Map<String, Value>) -> Result<BoundPa
                 .with_param(p.name.clone()));
             }
             None => {}
+            Some(v) if matches!(p.ty, ParamTy::List { .. }) => {
+                out.insert(p.name.clone(), bind_list(op, p, v)?);
+            }
             Some(v) => {
                 // 9u: canonicalize BEFORE validating, not after. DL §2 makes
                 // NFC the stored form platform-wide, so a read filtering on a
@@ -62,6 +65,100 @@ pub fn bind_params(op: &OpSpec, supplied: &Map<String, Value>) -> Result<BoundPa
         }
     }
     Ok(BoundParams(out))
+}
+
+/// Bind a `list of { … }` value: an array of objects, each field checked as
+/// the parameter it is. A refusal's `param` names the place, from 0:
+/// `lines`, `lines[2]`, `lines[2].qty`.
+fn bind_list(op: &OpSpec, p: &ParamSpec, v: &Value) -> Result<Value, ApiError> {
+    let ParamTy::List { fields, max } = &p.ty else {
+        unreachable!("called for a list")
+    };
+    let refuse =
+        |code, param: String, why: String| Err(ApiError::for_op(code, op, why).with_param(param));
+    let listing = || {
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        names.join(", ")
+    };
+    let Some(items) = v.as_array() else {
+        return refuse(
+            ErrorCode::InvalidParam,
+            p.name.clone(),
+            format!(
+                "parameter `{}` must be an array of objects, each with {}",
+                p.name,
+                listing()
+            ),
+        );
+    };
+    let setting = ordo_schema::list_limit::setting();
+    if let Some(why) = ordo_schema::list_limit::over(items.len(), *max, setting) {
+        return refuse(
+            ErrorCode::BoundViolation,
+            p.name.clone(),
+            format!("parameter `{}` {why}", p.name),
+        );
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let place = format!("{}[{i}]", p.name);
+        let Some(item) = item.as_object() else {
+            return refuse(
+                ErrorCode::InvalidParam,
+                place.clone(),
+                format!("parameter `{place}` must be an object with {}", listing()),
+            );
+        };
+        if let Some(key) = item.keys().find(|k| fields.iter().all(|f| f.name != **k)) {
+            return refuse(
+                ErrorCode::UnknownParam,
+                format!("{place}.{key}"),
+                format!(
+                    "unknown parameter `{place}.{key}` — an element of `{}` has: {}",
+                    p.name,
+                    listing()
+                ),
+            );
+        }
+        let mut bound = Map::new();
+        for f in fields {
+            let named = format!("{place}.{}", f.name);
+            match item.get(&f.name).filter(|v| !v.is_null()) {
+                None if f.required => {
+                    return refuse(
+                        ErrorCode::MissingParam,
+                        named.clone(),
+                        format!("missing required parameter `{named}`"),
+                    );
+                }
+                None => {}
+                // The one floor an element's field has is a weight's:
+                // `allocate` splits by it (DL §3, Allocation).
+                Some(v)
+                    if f.bounds.as_ref().is_some_and(|b| b.min.is_some())
+                        && v.as_i64().is_some_and(|n| n < 0) =>
+                {
+                    return refuse(
+                        ErrorCode::InvalidParam,
+                        named.clone(),
+                        format!("parameter `{named}`: a weight is 0 or more"),
+                    );
+                }
+                Some(v) => {
+                    // The one checker, told where the value sits.
+                    let at = ParamSpec {
+                        name: named,
+                        ..f.clone()
+                    };
+                    let v = canonicalize(v);
+                    validate_value(op, &at, &v)?;
+                    bound.insert(f.name.clone(), v);
+                }
+            }
+        }
+        out.push(Value::Object(bound));
+    }
+    Ok(Value::Array(out))
 }
 
 /// A caller's value in its stored form.
@@ -98,7 +195,7 @@ pub fn coerce_query(op: &OpSpec, query: &HashMap<String, String>) -> Map<String,
             // A document in a query string is its JSON text; one that
             // does not parse stays the string, which is itself a JSON
             // value, so the caller gets back exactly what they sent.
-            Some(ParamTy::Json) => {
+            Some(ParamTy::Json | ParamTy::List { .. }) => {
                 serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone()))
             }
             Some(ParamTy::Bool) => match raw.as_str() {
@@ -261,6 +358,9 @@ fn validate_value(op: &OpSpec, p: &ParamSpec, v: &Value) -> Result<(), ApiError>
             )
             .with_param(p.name.clone())),
         },
+        // An element's own fields are bound one by one ([`bind_list`]);
+        // nothing asks for the list itself to be checked as one value.
+        ParamTy::List { .. } => invalid("an array of objects"),
         // A file handle, as the blob door mints and an op answers it. Only
         // its shape is checked here; whether it names a file the caller
         // may read is the row guard's, when the function reads it.
@@ -280,7 +380,7 @@ fn validate_value(op: &OpSpec, p: &ParamSpec, v: &Value) -> Result<(), ApiError>
             let Some(s) = v.as_str() else {
                 return invalid("a URI string like `https://example.com/x`");
             };
-            if !is_uri(s) {
+            if !ordo_syntax::is_uri(s) {
                 return invalid(
                     "a URI string like `https://example.com/x` — a scheme, then a body, \
                      no spaces or control characters, at most 2048 bytes",
@@ -405,32 +505,6 @@ pub(crate) fn is_datetime(s: &str) -> bool {
     // would make the door disagree with the clocks that emit them.
     let ss: u8 = s[17..19].parse().unwrap_or(99);
     hh <= 23 && mm <= 59 && ss <= 60
-}
-
-/// A syntactic address: `scheme:body`.
-///
-/// Deliberately not a full RFC 3986 parser. What the door owes a `uri`
-/// parameter is the check that distinguishes an address from a string
-/// somebody pasted into the wrong field, plus the refusal of the shapes
-/// that are never addresses and often are attacks — control characters
-/// (which end up in a log line or a header), whitespace (which splits a
-/// header), and unbounded length.
-pub(crate) fn is_uri(s: &str) -> bool {
-    if s.is_empty() || s.len() > 2048 {
-        return false;
-    }
-    if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let Some((scheme, body)) = s.split_once(':') else {
-        return false;
-    };
-    !body.is_empty()
-        && !scheme.is_empty()
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 ///

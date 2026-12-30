@@ -322,6 +322,34 @@ fn backfill_line(b: &serde_json::Value) -> String {
                 .join(", ")
         ));
     }
+    // An entity that gains `acl`: the rows given to who made them, and
+    // those only the tenant's owners reach. Never a name.
+    let a = &p["access"];
+    if a.is_object() {
+        let left = a["ownersOnly"].as_i64().unwrap_or(0);
+        line.push_str(&format!(
+            "; {} row(s) given to the person who made them, {left} to the tenant's owners only",
+            a["granted"].as_i64().unwrap_or(0)
+        ));
+        let rows = a["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !rows.is_empty() {
+            line.push_str(&format!(
+                ": {}",
+                rows.iter()
+                    .map(|r| format!(
+                        "{}/{} ({})",
+                        r["space"].as_str().unwrap_or("?"),
+                        r["row"].as_str().unwrap_or("?"),
+                        r["class"].as_str().unwrap_or("?")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if left > rows.len() as i64 {
+            line.push_str(", and more: `ordo evolve --failures` lists them");
+        }
+    }
     line
 }
 

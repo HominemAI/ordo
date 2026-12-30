@@ -44,10 +44,11 @@
 //! per entity); the suffix is the condensed source, truncated to fit
 //! Postgres's 63-byte identifier limit.
 
-use ordo_syntax::ast::{CmpOp, Condition, Expr, TextOp};
-use ordo_syntax::decl::CheckDecl;
+use ordo_syntax::ast::{BinOp, CmpOp, Condition, Expr, TextOp};
+use ordo_syntax::decl::{CheckDecl, ScalarTy};
 
 use crate::ddl::q;
+use crate::temporal::{self, TimeOp};
 use crate::{Field, FieldTy, SchemaError};
 
 /// One compiled row invariant, carried on the [`crate::Entity`].
@@ -77,14 +78,11 @@ pub fn build_checks(
         .iter()
         .enumerate()
         .map(|(i, d)| {
-            let sql = render_cond(
-                entity,
-                &Cx {
-                    fields,
-                    mapping: false,
-                },
-                &d.cond,
-            )?;
+            let cx = Cx {
+                fields,
+                mapping: false,
+            };
+            let sql = render_whole_cond(entity, &cx, &d.cond)?;
             let source = condense(&d.cond);
             Ok(CheckRule {
                 name: constraint_name(entity, i, &source),
@@ -145,29 +143,28 @@ pub fn text_bound_checks(entity: &str, fields: &[Field]) -> Vec<CheckRule> {
 /// row, no sealed field). Every refusal a check would raise is raised here
 /// as `mapping_*` and names the mapping, never a check.
 pub fn render_mapping(entity: &str, fields: &[Field], expr: &Expr) -> Result<String, SchemaError> {
-    render_expr(
-        entity,
-        &Cx {
-            fields,
-            mapping: true,
-        },
-        expr,
-    )
-    .map_err(|e| SchemaError {
-        code: match e.code {
-            "check_beyond_row" => "mapping_beyond_row",
-            "check_time_dependent" => "mapping_time_dependent",
-            "check_unknown_field" => "mapping_unknown_field",
-            "check_sealed_field" => "mapping_sealed_field",
-            "json_opaque" => "mapping_json_opaque",
-            _ => "mapping_unsupported",
-        },
-        message: e
-            .message
-            .replace("a CHECK constraint", "a backfill mapping")
-            .replace("`check` on", "the backfill mapping on"),
-        span: e.span,
-    })
+    let cx = Cx {
+        fields,
+        mapping: true,
+    };
+    temporal::type_of(expr, &|leaf| field_ty(&cx, leaf))
+        .map_err(|e| time_refused(entity, e))
+        .and_then(|_| render_expr(entity, &cx, expr))
+        .map_err(|e| SchemaError {
+            code: match e.code {
+                "check_beyond_row" => "mapping_beyond_row",
+                "check_time_dependent" => "mapping_time_dependent",
+                "check_unknown_field" => "mapping_unknown_field",
+                "check_sealed_field" => "mapping_sealed_field",
+                "json_opaque" => "mapping_json_opaque",
+                _ => "mapping_unsupported",
+            },
+            message: e
+                .message
+                .replace("a CHECK constraint", "a backfill mapping")
+                .replace("`check` on", "the backfill mapping on"),
+            span: e.span,
+        })
 }
 
 /// **A correspondence rule's condition** (`forward-gaps` ask 7): an Ordo
@@ -179,7 +176,7 @@ pub fn render_condition(
     fields: &[Field],
     cond: &Condition,
 ) -> Result<String, SchemaError> {
-    render_cond(
+    render_whole_cond(
         entity,
         &Cx {
             fields,
@@ -250,9 +247,15 @@ pub fn after_sql(t: &str, sep: &str) -> String {
     )
 }
 
+/// A condition, once its dates and durations are known to have a meaning.
+fn render_whole_cond(entity: &str, cx: &Cx, c: &Condition) -> Result<String, SchemaError> {
+    temporal::check_cond(c, &|leaf| field_ty(cx, leaf)).map_err(|e| time_refused(entity, e))?;
+    render_cond(entity, cx, c)
+}
+
 fn render_cond(entity: &str, cx: &Cx, c: &Condition) -> Result<String, SchemaError> {
     Ok(match c {
-        Condition::Compare { op, lhs, rhs, span } => {
+        Condition::Compare { op, lhs, rhs, .. } => {
             let l = render_expr(entity, cx, lhs)?;
             let r = render_expr(entity, cx, rhs)?;
             match op {
@@ -270,7 +273,6 @@ fn render_cond(entity: &str, cx: &Cx, c: &Condition) -> Result<String, SchemaErr
                         CmpOp::Ge => ">=",
                         CmpOp::Eq | CmpOp::Ne => unreachable!(),
                     };
-                    let _ = span;
                     format!("COALESCE({l} {sym} {r}, false)")
                 }
             }
@@ -493,6 +495,9 @@ fn render_expr(entity: &str, cx: &Cx, e: &Expr) -> Result<String, SchemaError> {
                     ),
                 ));
             }
+            if let Some(sql) = render_time(entity, cx, *op, lhs, rhs)? {
+                return Ok(sql);
+            }
             let l = render_expr(entity, cx, lhs)?;
             let r = render_expr(entity, cx, rhs)?;
             // `+` over text concatenates (DL §3, Text), a non-text side in
@@ -519,9 +524,9 @@ fn render_expr(entity: &str, cx: &Cx, e: &Expr) -> Result<String, SchemaError> {
                 "check_unsupported",
                 *span,
                 format!(
-                    "`check` on `{entity}` uses a duration literal — duration \
-                     arithmetic carries unit classes this row-local slice does not \
-                     type; state the rule in the stored unit's integers"
+                    "`check` on `{entity}` uses a duration literal away from a date: add it \
+                     to a date or a datetime (`due <= start + 1mo`), or state the rule in \
+                     the stored unit's integers"
                 ),
             ))
         }
@@ -644,6 +649,57 @@ fn render_expr(entity: &str, cx: &Cx, e: &Expr) -> Result<String, SchemaError> {
             ))
         }
     })
+}
+
+/// The type of a path in a row-local expression: its field's.
+fn field_ty(cx: &Cx, e: &Expr) -> Option<ScalarTy> {
+    match e {
+        Expr::Path { segments, .. } if segments.len() == 1 => cx
+            .fields
+            .iter()
+            .find(|f| f.name == segments[0].name)
+            .map(|f| f.ty.value_ty()),
+        _ => None,
+    }
+}
+
+fn time_refused(entity: &str, (why, span): (temporal::Refusal, ordo_syntax::Span)) -> SchemaError {
+    err(
+        "check_unsupported",
+        span,
+        format!("`check` on `{entity}`: {}", why.message),
+    )
+}
+
+/// A date or a datetime moved by a duration, or two of them subtracted,
+/// rendered as every other path renders it. `None`: ordinary arithmetic.
+fn render_time(
+    entity: &str,
+    cx: &Cx,
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+) -> Result<Option<String>, SchemaError> {
+    let ty = |e| {
+        temporal::type_of(e, &|leaf| field_ty(cx, leaf))
+            .ok()
+            .flatten()
+    };
+    let (Some(l), Some(r)) = (ty(lhs), ty(rhs)) else {
+        return Ok(None);
+    };
+    let t = match temporal::time_op(op, l, r) {
+        Ok(Some(t @ (TimeOp::Shift { .. } | TimeOp::Between { .. }))) => t,
+        // What has no meaning was refused before anything was rendered.
+        _ => return Ok(None),
+    };
+    let operand = |e: &Expr| match (temporal::written(e), e) {
+        (Some((n, _)), _) => Ok(n.to_string()),
+        // With its zone, which the move in UTC needs.
+        (None, Expr::DatetimeLit { .. }) => crate::ddl::literal(e),
+        _ => render_expr(entity, cx, e),
+    };
+    Ok(Some(t.sql(op, &operand(lhs)?, &operand(rhs)?)))
 }
 
 /// `int(t)` over text: the whole number `t` spells, spaces around it

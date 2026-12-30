@@ -345,6 +345,17 @@ fn check_params(r: &RoutineDecl) -> Result<(), SchemaError> {
             .iter()
             .find(|(n, _)| *n == p.name.name)
             .map(|(_, t)| *t);
+        if p.list.is_some() {
+            return Err(refuse(
+                "invalid_each",
+                p.span,
+                format!(
+                    "routine `{}`: `${}` is a list, and nobody calls a routine, so nobody sends \
+                     one. A routine runs over rows: `<pipeline> each -> <writes>`",
+                    r.name.name, p.name.name
+                ),
+            ));
+        }
         let ty_ok = matches!(
             (want, &p.ty),
             (Some("datetime"), ScalarTy::Datetime) | (Some("date"), ScalarTy::Date)
@@ -473,7 +484,6 @@ fn check_woken_body(schema: &Schema, b: &WokenBody<'_>) -> Result<(), SchemaErro
                 ),
             ));
         }
-        let mut params = Vec::new();
         match stmt {
             WriteStmt::Set { cond, fields, .. } => {
                 for (f, v) in fields {
@@ -487,11 +497,27 @@ fn check_woken_body(schema: &Schema, b: &WokenBody<'_>) -> Result<(), SchemaErro
                             ),
                         ));
                     }
-                    expr_params(v, &mut params);
+                    // The run is held to the changed rows before the list
+                    // is read, so a row an element names in the braces
+                    // cannot be checked then. As a condition it can.
+                    if *bounded
+                        && f.name == "id"
+                        && matches!(v, Expr::Param { name, .. } if name.contains('.'))
+                    {
+                        return Err(refuse(
+                            "routine_out_of_bound",
+                            f.span,
+                            format!(
+                                "{what} is woken by a change, so it may write only rows \
+                                 reachable from the changed rows, and `set {} {{ id: … }}` \
+                                 takes its row from a list's element. Write `unguarded` \
+                                 {unguarded_at} to range wider on purpose",
+                                entity.name
+                            ),
+                        ));
+                    }
                 }
-                if let Some(c) = cond {
-                    cond_params(c, &mut params);
-                } else if *bounded && !fields.iter().any(|(f, _)| f.name == "id") {
+                if cond.is_none() && *bounded && !fields.iter().any(|(f, _)| f.name == "id") {
                     return Err(refuse(
                         "routine_out_of_bound",
                         span,
@@ -507,9 +533,9 @@ fn check_woken_body(schema: &Schema, b: &WokenBody<'_>) -> Result<(), SchemaErro
                     ));
                 }
             }
-            WriteStmt::Del { cond, .. } => cond_params(cond, &mut params),
+            WriteStmt::Del { .. } => {}
         }
-        check_params_used(b, params)?;
+        check_params_used(b, params_of_write(stmt))?;
     }
     Ok(())
 }
@@ -539,7 +565,7 @@ fn check_params_used(b: &WokenBody<'_>, params: Found) -> Result<(), SchemaError
                 ),
             ));
         }
-        if !b.params.iter().any(|d| d.name.name == p) {
+        if ordo_syntax::declared_param(b.params, &p).is_none() {
             return Err(refuse(
                 code,
                 sp,
@@ -552,23 +578,71 @@ fn check_params_used(b: &WokenBody<'_>, params: Found) -> Result<(), SchemaError
 
 type Found = Vec<(String, ordo_syntax::Span)>;
 
-fn expr_params(e: &Expr, out: &mut Found) {
-    match e {
-        Expr::Param { name, span } => out.push((name.clone(), *span)),
-        Expr::Neg { expr, .. } => expr_params(expr, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            expr_params(lhs, out);
-            expr_params(rhs, out);
+/// Every `$name` a write statement uses, `$list.field` as `list.field`.
+pub fn params_of_write(stmt: &WriteStmt) -> Vec<(String, ordo_syntax::Span)> {
+    let mut out = Vec::new();
+    visit_write(stmt, &mut |x| {
+        if let Expr::Param { name, span } = x {
+            out.push((name.clone(), *span));
         }
-        Expr::FnCall { args, .. } => args.iter().for_each(|a| expr_params(a, out)),
+    });
+    out
+}
+
+/// Every `$name` a pipeline uses.
+pub fn params_of_read(pl: &Pipeline) -> Vec<(String, ordo_syntax::Span)> {
+    let mut out = Vec::new();
+    pipeline_params(pl, &mut out);
+    out
+}
+
+fn expr_params(e: &Expr, out: &mut Found) {
+    visit_expr(e, &mut |x| {
+        if let Expr::Param { name, span } = x {
+            out.push((name.clone(), *span));
+        }
+    });
+}
+
+fn cond_params(c: &Condition, out: &mut Found) {
+    visit_cond(c, &mut |x| {
+        if let Expr::Param { name, span } = x {
+            out.push((name.clone(), *span));
+        }
+    });
+}
+
+/// Every expression in a write statement, each before the ones inside it.
+pub fn visit_write(stmt: &WriteStmt, f: &mut dyn FnMut(&Expr)) {
+    match stmt {
+        WriteStmt::Set { cond, fields, .. } => {
+            fields.iter().for_each(|(_, v)| visit_expr(v, f));
+            if let Some(c) = cond {
+                visit_cond(c, f);
+            }
+        }
+        WriteStmt::Del { cond, .. } => visit_cond(cond, f),
+    }
+}
+
+fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match e {
+        Expr::Neg { expr, .. } => visit_expr(expr, f),
+        Expr::Binary { lhs, rhs, .. } => {
+            visit_expr(lhs, f);
+            visit_expr(rhs, f);
+        }
+        Expr::FnCall { args, .. } => args.iter().for_each(|a| visit_expr(a, f)),
         Expr::Cond { arms, else_, .. } => {
             for a in arms {
-                cond_params(&a.condition, out);
-                expr_params(&a.value, out);
+                visit_cond(&a.condition, f);
+                visit_expr(&a.value, f);
             }
-            expr_params(else_, out);
+            visit_expr(else_, f);
         }
-        Expr::IntLit { .. }
+        Expr::Param { .. }
+        | Expr::IntLit { .. }
         | Expr::DecimalLit { .. }
         | Expr::StrLit { .. }
         | Expr::DateLit { .. }
@@ -580,30 +654,30 @@ fn expr_params(e: &Expr, out: &mut Found) {
     }
 }
 
-fn cond_params(c: &Condition, out: &mut Found) {
+fn visit_cond(c: &Condition, f: &mut dyn FnMut(&Expr)) {
     match c {
         Condition::Compare { lhs, rhs, .. } | Condition::Text { lhs, rhs, .. } => {
-            expr_params(lhs, out);
-            expr_params(rhs, out);
+            visit_expr(lhs, f);
+            visit_expr(rhs, f);
         }
         Condition::In { expr, list, .. } => {
-            expr_params(expr, out);
-            list.iter().for_each(|x| expr_params(x, out));
+            visit_expr(expr, f);
+            list.iter().for_each(|x| visit_expr(x, f));
         }
-        Condition::IsNull { expr, .. } => expr_params(expr, out),
+        Condition::IsNull { expr, .. } => visit_expr(expr, f),
         Condition::Since { expr, dur, .. } => {
-            expr_params(expr, out);
-            expr_params(dur, out);
+            visit_expr(expr, f);
+            visit_expr(dur, f);
         }
         Condition::Under { expr, id, .. } | Condition::Above { expr, id, .. } => {
-            expr_params(expr, out);
-            expr_params(id, out);
+            visit_expr(expr, f);
+            visit_expr(id, f);
         }
-        Condition::BareBool(e) => expr_params(e, out),
+        Condition::BareBool(e) => visit_expr(e, f),
         Condition::And { items, .. } | Condition::Or { items, .. } => {
-            items.iter().for_each(|i| cond_params(i, out))
+            items.iter().for_each(|i| visit_cond(i, f))
         }
-        Condition::Not { inner, .. } => cond_params(inner, out),
+        Condition::Not { inner, .. } => visit_cond(inner, f),
     }
 }
 

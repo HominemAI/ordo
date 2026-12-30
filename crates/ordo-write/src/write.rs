@@ -34,7 +34,7 @@
 //!   range (G11), never an error, exactly like rows a guard hides from a
 //!   read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ordo_commandlog::store::Store;
 use ordo_commandlog::{
@@ -45,14 +45,17 @@ use ordo_plan::plan;
 use ordo_schema::{Entity, FieldTy};
 use ordo_sema::ir::{BCond, BExpr, From as QFrom, Query};
 use ordo_sema::{
-    bind_as, create_write_query, fold_neg_lit, guard_filter_query, CreateGate, CreateVal,
+    bind_write_range, create_write_query, fold_neg_lit, guard_filter_query, instant_text,
+    param_literal, CreateGate, CreateVal,
 };
 use ordo_syntax::{
-    parse_pipeline, Condition, Expr, OpBody, Pipeline, ProjItem, ScalarTy, Source, SourceArg, Span,
-    WriteStmt,
+    parse_pipeline, Condition, DefaultWord, Expr, OpBody, Pipeline, ProjItem, ScalarTy, Source,
+    SourceArg, Span, WriteStmt,
 };
 use serde_json::{json, Value};
 
+use crate::creator_access::{members_sql, CreatorAccess};
+use crate::each_list::Params;
 use crate::refuse;
 pub use crate::write_fail::WriteFail;
 use crate::Fixture;
@@ -386,6 +389,13 @@ pub struct WriteLog {
     /// `function:<name>@<version>` and no user (DL §8, "Its attribution is
     /// its third [constraint]").
     woken: Option<Actor>,
+    /// The instant of the run a trigger woke, the one its `$now` holds. Set
+    /// by [`WriteLog::run_at`] on an attempt, never inherited.
+    run_instant: Option<u64>,
+    /// **One write has one now.** The instant the write in flight worked a
+    /// default out from, once it has needed one; its commands are stamped
+    /// with the same. See [`WriteLog::moment`].
+    moment: Option<u64>,
 }
 
 /// How a [`WriteLog`] mints the ids and times a write stamps.
@@ -403,6 +413,25 @@ enum Minting {
     },
 }
 
+/// The part of [`minted_id_sql`] that follows the entity's key.
+const MINTED_SQL: &str = "lpad(to_hex((extract(epoch FROM clock_timestamp()) * 1000)::bigint), \
+                          12, '0') || left(gen_random_uuid()::text, 8) \
+                          || left(gen_random_uuid()::text, 8) || '_000000000001'";
+
+/// **A fresh id of `key`'s kind as SQL**, another for each row: what a
+/// serving log's `mint` gives a create, for a statement that
+/// fills many rows at once (a migration's `newid`). The time in
+/// milliseconds, then 64 random bits where a log has its prefix, then the
+/// count: each row reads as the first id of a log of its own.
+pub fn minted_id_sql(key: &str) -> String {
+    format!("'{}_w' || {MINTED_SQL}", key.replace('\'', "''"))
+}
+
+/// Whether `sql` is [`minted_id_sql`] of some key.
+pub fn is_minted_id_sql(sql: &str) -> bool {
+    sql.ends_with(MINTED_SQL)
+}
+
 impl WriteLog {
     pub fn new() -> WriteLog {
         WriteLog {
@@ -414,6 +443,8 @@ impl WriteLog {
             batch: None,
             agent: None,
             woken: None,
+            run_instant: None,
+            moment: None,
         }
     }
 
@@ -467,6 +498,8 @@ impl WriteLog {
             // not carry it, so it starts empty and the executor sets it.
             agent: None,
             woken: None,
+            run_instant: None,
+            moment: None,
         }
     }
 
@@ -485,6 +518,12 @@ impl WriteLog {
     /// [`Actor::Function`]. The one producer of both (12e).
     pub fn act_as_woken(&mut self, actor: Actor) {
         self.woken = Some(actor);
+    }
+
+    /// The instant of the run this attempt's writes belong to, so a default
+    /// of `now` is the run's `$now` and not a second reading of the clock.
+    pub fn run_at(&mut self, now: u64) {
+        self.run_instant = Some(now);
     }
 
     /// The actor a group built by this log names for `caller`:
@@ -597,7 +636,8 @@ impl WriteLog {
     /// minted in one log sort in the order they were minted, and an id
     /// minted a millisecond later in any log sorts after. Two logs in the
     /// same millisecond order by prefix, as two UUIDv7s in one millisecond
-    /// order by their random bits.
+    /// order by their random bits. [`minted_id_sql`] gives the same shape in
+    /// SQL: change the two together.
     pub(crate) fn mint(&mut self) -> String {
         let n = self.next();
         match &self.minting {
@@ -612,8 +652,28 @@ impl WriteLog {
         }
     }
 
+    /// A fresh id of `key`'s kind: every id the write path mints.
+    pub(crate) fn fresh_id(&mut self, key: &str) -> String {
+        format!("{key}_w{}", self.mint())
+    }
+
+    /// The instant a default of `today` or `now` is worked out from: the
+    /// run's for a routine, else the clock commands are stamped with, read
+    /// once for the whole write and then kept for its stamps.
+    fn moment(&mut self) -> u64 {
+        if let Some(at) = self.run_instant {
+            return at;
+        }
+        let at = self.stamp();
+        self.moment = Some(at);
+        at
+    }
+
     /// The time a command is stamped with.
     pub(crate) fn stamp(&mut self) -> u64 {
+        if let Some(at) = self.moment {
+            return at;
+        }
         if let Minting::Serving { clock, .. } = &self.minting {
             return clock();
         }
@@ -964,6 +1024,22 @@ impl Fixture {
         caller: Option<&str>,
         owner_administration: bool,
     ) -> Result<Value, WriteFail> {
+        // Each write has its own now, a retry included, and leaves none
+        // behind on a log another write may use.
+        log.moment = None;
+        let done = self.run_write_steps(db, log, call, caller, owner_administration);
+        log.moment = None;
+        done
+    }
+
+    fn run_write_steps(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        call: &str,
+        caller: Option<&str>,
+        owner_administration: bool,
+    ) -> Result<Value, WriteFail> {
         // Wrapped once, here, so every statement the protocol issues below
         // is audited on its way out (see `SpaceAudit`). Nothing further
         // down holds the unwrapped db.
@@ -983,11 +1059,14 @@ impl Fixture {
         let [src] = pl.sources.as_slice() else {
             return Err("a write call is one op, not a source list".into());
         };
-        let op = self
+        let mut op = self
             .registry
             .get(&src.name.name)
             .ok_or_else(|| format!("unknown_source: no op `{}`", src.name.name))?
             .clone();
+        // From here an element's part of a total is a parameter.
+        let splits = ordo_plan::each_list::lift_allocates(&self.schema, &mut op)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
         let OpBody::Write(stmts) = &op.body else {
             return Err(refuse!(
                 "`{}` is a read op — run it, don't write it",
@@ -1021,14 +1100,33 @@ impl Fixture {
             let SourceArg::Named { name, value, .. } = a else {
                 return Err("unbound_required_param: write calls bind by name".into());
             };
-            params.push((name.name.clone(), fold_neg_lit(value)));
+            let mut value = fold_neg_lit(value);
+            if let Some(p) = op.params.iter().find(|p| p.name.name == name.name) {
+                value = param_literal(&value, p.ty)
+                    .map_err(|e| format!("{}: `${}`: {}", e.code, name.name, e.message))?;
+            }
+            params.push((name.name.clone(), value));
         }
         for p in &op.params {
             if params.iter().any(|(n, _)| n == &p.name.name) {
                 continue;
             }
             match &p.default {
-                Some(d) => params.push((p.name.name.clone(), d.clone())),
+                Some(d) => {
+                    // A derived create's parameter mirrors its field's
+                    // default, a word included (`default_word_on_param`
+                    // refuses one an author writes).
+                    let v = match DefaultWord::of(d) {
+                        Some(w) => {
+                            let e = self.entity_taking(stmts, &p.name.name)?;
+                            default_word(w, e, log, d.span())
+                        }
+                        None => param_literal(&fold_neg_lit(d), p.ty).map_err(|e| {
+                            format!("{}: `${}`: {}", e.code, p.name.name, e.message)
+                        })?,
+                    };
+                    params.push((p.name.name.clone(), v))
+                }
                 None => {
                     return Err(refuse!(
                         "unbound_required_param: `${}` has no value and no default",
@@ -1039,139 +1137,26 @@ impl Fixture {
         }
 
         // ── plan every statement's mutations, then run them as one batch ─
-        let mut summaries = Vec::new();
-        let mut mutation_sql: Vec<String> = Vec::new();
-        let mut commands: Vec<PendingCommand> = Vec::new();
-        let mut post: Vec<PostRow> = Vec::new();
-        // `let x = set E { … }` — the row descriptors bound by the
-        // statements planned so far (DL §3, "Naming a freshly created row
-        // in the same op"). Statements are planned in order, so a name
-        // reaches only the statements after the one that bound it, which
-        // is exactly the scope rule; the registration gate
-        // (`ordo_plan::writes`) has already proved that every reference
-        // here resolves and that every bound statement is a create.
-        let mut bound: Vec<(String, Vec<(String, Expr)>)> = Vec::new();
-        // `(entity, id)` for every row this group has already created —
-        // see `plan_insert`'s `group` parameter for why the parent check
-        // needs it and why admitting them is not a hole in G12.
-        let mut group_rows: Vec<(String, String)> = Vec::new();
-        for stmt in stmts {
-            // Substituted BEFORE planning, so the whole write protocol —
-            // guards, refs, images, the command log — sees a statement
-            // whose right-hand sides are the ordinary closed set. A
-            // descriptor member is not a new kind of value; it is the
-            // expression the create already wrote, plus the id the mint
-            // just produced.
-            let stmt = &substitute_bound(stmt, &bound)?;
-            // Then the row-free half of every computed right-hand side, for
-            // the same reason and by the same means: after this, a value the
-            // platform can hold IS one, and only the values that genuinely
-            // need the row are still expressions.
-            // Money literals in major units become the minor units the
-            // column holds, once, here (27ak). After this a money field's
-            // literal is in stored units and nothing converts it again.
-            let stmt = &self.fit_scaled_literals(stmt, &params)?;
-            let stmt = &self.fold_computed_rhs(db, stmt, &params, caller)?;
-            let s = self.plan_write_stmt(db, log, stmt, &params, caller, &group_rows)?;
-            if let (Some(entity), Some(id)) = (
-                s.summary.get("entity").and_then(|v| v.as_str()),
-                s.summary.get("created").and_then(|v| v.as_str()),
-            ) {
-                group_rows.push((entity.to_string(), id.to_string()));
-            }
-            if let WriteStmt::Set {
-                binding: Some(name),
-                fields,
-                ..
-            } = stmt
-            {
-                let Some(id) = s.summary.get("created").and_then(|v| v.as_str()) else {
-                    // Unreachable through a registered op: `unbindable_write`
-                    // refuses every non-creating binding at registration.
-                    // Kept because "the descriptor is empty" would otherwise
-                    // surface as a null id in somebody's foreign key.
-                    return Err(refuse!(
-                        "internal: `let {}` bound a statement that created no row",
-                        name.name
-                    ));
-                };
-                bound.push((name.name.clone(), descriptor(id, fields)));
-            }
-            summaries.push(s.summary);
-            mutation_sql.extend(s.sql);
-            commands.extend(s.commands);
-            post.extend(s.post);
-        }
-        for stmt in &mutation_sql {
-            db.rows(stmt)?;
-        }
-        // The post-image obligation: the write guard must still hold for
-        // every row as it now IS. A caller who moved a row into a parent
-        // they do not control fails here, and (on the transactional path)
-        // the whole group rolls back — so the escalation never lands.
-        for row in &post {
-            let (entity, id) = match row {
-                PostRow::Id { entity, id } => (entity.clone(), id.clone()),
-                PostRow::Key {
-                    entity,
-                    columns,
-                    literals,
-                    expect,
-                } => {
-                    let found = self.row_by_key(db, entity, columns, literals, false)?;
-                    match (found, expect) {
-                        (None, _) => {
-                            return Err(refuse!(
-                                "internal: the keyed write on `{entity}` left no row holding \
-                                 its own addressing key"
-                            ))
-                        }
-                        // The create branch's race, answered as the
-                        // caller's belief demands: a create-once statement
-                        // that finds another row holding its key did not
-                        // create, and must not report that it did.
-                        (Some(other), Some(want)) if &other != want => {
-                            return Err(refuse!(
-                                "expected_absent: `{entity}` row `{other}` already holds this \
-                                 write's key — it was created while this create-once statement \
-                                 ran, and nothing here was applied to it"
-                            ))
-                        }
-                        (Some(found), _) => (entity.clone(), found),
-                    }
-                }
-            };
-            if !self.row_visible(db, &entity, &id, caller, true)? {
-                return Err(refuse!(
-                    "access_guard: the change would move `{id}` ({entity}) outside your write view"
-                ));
+        //
+        // One pass for an ordinary op. A `$list each ->` block adds one
+        // pass per element. A pass is planned, run, checked and imaged
+        // before the next is planned, so an element's guard only ever
+        // reads rows an approved write left: the list writes what one
+        // call per element, in order, would. All passes are one group in
+        // one transaction, so a refusal at any of them undoes them all.
+        let passes = crate::each_list::passes(&op, stmts, &splits, params)?;
+        let mut batch = Batch::default();
+        for pass in &passes {
+            // A name an element binds is that element's own.
+            let outer = batch.bound.len();
+            self.run_pass(db, log, pass, caller, &mut batch)
+                .map_err(|e| pass.placed(e))?;
+            if pass.element.is_some() {
+                batch.bound.truncate(outer);
             }
         }
-
-        // ── after-images for converges, then the group append ───────────
-        let mut group_cmds = Vec::new();
-        for c in commands {
-            let after = match c.kind {
-                CommandKind::Create => c.after,
-                CommandKind::Delete => None,
-                CommandKind::Converge => Some(
-                    self.row_image(db, log, &c.entity_name, &c.row_id)?
-                        .ok_or_else(|| {
-                            format!("converged row `{}` vanished mid-batch", c.row_id)
-                        })?,
-                ),
-            };
-            group_cmds.push(Command {
-                id: CommandId(format!("cmd_{}", log.mint())),
-                space: SpaceId(self.space().0.clone()),
-                entity: c.entity_name,
-                row_id: c.row_id,
-                kind: c.kind,
-                before: c.before,
-                after,
-                at: Timestamp(log.stamp()),
-            });
-        }
+        let group_cmds = batch.landed;
+        let summaries = batch.summaries;
         if !group_cmds.is_empty() {
             let group = CommandGroup {
                 // The batch's correlation when a bulk import has one open,
@@ -1226,6 +1211,182 @@ impl Fixture {
             log.stage_group(group)?;
         }
         Ok(Value::Array(summaries))
+    }
+
+    /// Plan one pass's statements in order, run what they planned, then
+    /// check and image the rows.
+    ///
+    /// Every guard is evaluated before any of the pass's SQL runs, so no
+    /// statement of an op can use authority another one's write gave it.
+    fn run_pass(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        pass: &crate::each_list::Pass<'_>,
+        caller: &str,
+        batch: &mut Batch,
+    ) -> Result<(), WriteFail> {
+        let params = &pass.params;
+        let first = batch.landed.len();
+        let mut planned: Vec<PlannedStmt> = Vec::new();
+        for stmt in &pass.stmts {
+            // Substituted BEFORE planning, so the whole write protocol —
+            // guards, refs, images, the command log — sees a statement
+            // whose right-hand sides are the ordinary closed set. A
+            // descriptor member is not a new kind of value; it is the
+            // expression the create already wrote, plus the id the mint
+            // just produced.
+            let stmt = &substitute_bound(stmt, &batch.bound)?;
+            // Then the row-free half of every computed right-hand side, for
+            // the same reason and by the same means: after this, a value the
+            // platform can hold IS one, and only the values that genuinely
+            // need the row are still expressions.
+            // Money literals in major units become the minor units the
+            // column holds, once, here (27ak). After this a money field's
+            // literal is in stored units and nothing converts it again.
+            let stmt = &self.fit_scaled_literals(stmt, params)?;
+            let stmt = &self.fold_computed_rhs(db, stmt, params, caller)?;
+            let s = self.plan_write_stmt(db, log, stmt, params, caller, &batch.group_rows)?;
+            if let (Some(entity), Some(id)) = (
+                s.summary.get("entity").and_then(|v| v.as_str()),
+                s.summary.get("created").and_then(|v| v.as_str()),
+            ) {
+                batch.group_rows.push((entity.to_string(), id.to_string()));
+            }
+            if let WriteStmt::Set {
+                binding: Some(name),
+                fields,
+                ..
+            } = stmt
+            {
+                let Some(id) = s.summary.get("created").and_then(|v| v.as_str()) else {
+                    // Unreachable through a registered op: `unbindable_write`
+                    // refuses every non-creating binding at registration.
+                    // Kept because "the descriptor is empty" would otherwise
+                    // surface as a null id in somebody's foreign key.
+                    return Err(refuse!(
+                        "internal: `let {}` bound a statement that created no row",
+                        name.name
+                    ));
+                };
+                batch
+                    .bound
+                    .push((name.name.clone(), descriptor(id, fields)));
+            }
+            planned.push(s);
+        }
+        for mut s in planned {
+            // A row this pass already wrote: that write is checked and
+            // imaged before this one changes the row again.
+            let written: HashSet<_> = batch.commands.iter().map(PendingCommand::row).collect();
+            if s.commands.iter().any(|c| written.contains(&c.row())) {
+                self.settle(db, log, caller, batch)?;
+            }
+            follow(&batch.landed[first..], &mut s.commands)?;
+            for sql in &s.sql {
+                db.rows(sql)?;
+            }
+            batch.summaries.push(s.summary);
+            batch.commands.extend(s.commands);
+            batch.post.extend(s.post);
+        }
+        self.settle(db, log, caller, batch)
+    }
+
+    /// Check and image every write that has run and is still owed both.
+    ///
+    /// The post-image obligation: the write guard must still hold for
+    /// every row as it now IS. A caller who moved a row into a parent they
+    /// do not control fails here, and (on the transactional path) the whole
+    /// group rolls back, so the escalation never lands.
+    fn settle(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        caller: &str,
+        batch: &mut Batch,
+    ) -> Result<(), WriteFail> {
+        for row in std::mem::take(&mut batch.post) {
+            self.check_post(db, &row, caller)?;
+        }
+        let commands = std::mem::take(&mut batch.commands);
+        batch.landed.extend(self.landed(db, log, commands)?);
+        Ok(())
+    }
+
+    /// The write guard, for one row as it now is.
+    fn check_post(&self, db: &dyn WriteDb, row: &PostRow, caller: &str) -> Result<(), WriteFail> {
+        let (entity, id) = match row {
+            PostRow::Id { entity, id } => (entity.clone(), id.clone()),
+            PostRow::Key {
+                entity,
+                columns,
+                literals,
+                expect,
+            } => {
+                let found = self.row_by_key(db, entity, columns, literals, false)?;
+                match (found, expect) {
+                    (None, _) => {
+                        return Err(refuse!(
+                            "internal: the keyed write on `{entity}` left no row holding \
+                             its own addressing key"
+                        ))
+                    }
+                    // The create branch's race, answered as the
+                    // caller's belief demands: a create-once statement
+                    // that finds another row holding its key did not
+                    // create, and must not report that it did.
+                    (Some(other), Some(want)) if &other != want => {
+                        return Err(refuse!(
+                            "expected_absent: `{entity}` row `{other}` already holds this \
+                             write's key — it was created while this create-once statement \
+                             ran, and nothing here was applied to it"
+                        ))
+                    }
+                    (Some(found), _) => (entity.clone(), found),
+                }
+            }
+        };
+        if !self.row_visible(db, &entity, &id, caller, true)? {
+            return Err(refuse!(
+                "access_guard: the change would move `{id}` ({entity}) outside your write view"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The commands of statements that have run, each converge with the row
+    /// as it now is.
+    fn landed(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        commands: Vec<PendingCommand>,
+    ) -> Result<Vec<Command>, WriteFail> {
+        let mut out = Vec::new();
+        for c in commands {
+            let after = match c.kind {
+                CommandKind::Create => c.after,
+                CommandKind::Delete => None,
+                CommandKind::Converge => Some(
+                    self.row_image(db, log, &c.entity_name, &c.row_id)?
+                        .ok_or_else(|| {
+                            format!("converged row `{}` vanished mid-batch", c.row_id)
+                        })?,
+                ),
+            };
+            out.push(Command {
+                id: CommandId(format!("cmd_{}", log.mint())),
+                space: SpaceId(self.space().0.clone()),
+                entity: c.entity_name,
+                row_id: c.row_id,
+                kind: c.kind,
+                before: c.before,
+                after,
+                at: Timestamp(log.stamp()),
+            });
+        }
+        Ok(out)
     }
 
     /// The platform's own converge: one blob upload, run as the write the
@@ -1721,7 +1882,7 @@ impl Fixture {
         db: &dyn WriteDb,
         log: &mut WriteLog,
         stmt: &WriteStmt,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         group: &[(String, String)],
     ) -> Result<PlannedStmt, WriteFail> {
@@ -1828,7 +1989,7 @@ impl Fixture {
         log: &mut WriteLog,
         entity: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         group: &[(String, String)],
     ) -> Result<PlannedStmt, WriteFail> {
@@ -1944,7 +2105,7 @@ impl Fixture {
         entity: &str,
         key: &[String],
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         group: &[(String, String)],
     ) -> Result<PlannedStmt, WriteFail> {
@@ -2017,7 +2178,7 @@ impl Fixture {
         log: &mut WriteLog,
         entity: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         upsert: Option<Upsert>,
         // `(entity, id)` for every row an EARLIER statement of this
@@ -2044,6 +2205,7 @@ impl Fixture {
         self.refuse_unwritable(&e)?;
 
         // Supplied values.
+        let mut defaults = RowDefaults::default();
         let mut vals: BTreeMap<String, EvaledVal> = BTreeMap::new();
         for (name, expr) in fields {
             let f = e.field(&name.name).ok_or_else(|| {
@@ -2065,7 +2227,16 @@ impl Fixture {
                 if let Rhs::RowReading(sql) =
                     self.classify_rhs(&e, f, expr, params, caller, "creates-or-converges")?
                 {
-                    let v = self.create_branch_literal(db, &e, f, &sql, expr.span(), caller)?;
+                    let v = self.create_branch_literal(
+                        db,
+                        &e,
+                        f,
+                        &sql,
+                        expr.span(),
+                        caller,
+                        &mut defaults,
+                        log,
+                    )?;
                     vals.insert(name.name.clone(), eval_expr(&v, params, caller)?);
                     continue;
                 }
@@ -2084,15 +2255,14 @@ impl Fixture {
             if f.implicit || vals.contains_key(&f.name) {
                 continue;
             }
-            if let Some(d) = &f.default {
-                // A money default is written in major units; the column
-                // holds minor units (27ak). The schema build refused one
-                // that does not fit, so this conversion cannot fail.
-                let d = match ordo_schema::stored_numeric(f.ty.value_ty(), &fold_neg_lit(d)) {
-                    Ok(Some(stored)) => stored,
-                    _ => d.clone(),
-                };
-                vals.insert(f.name.clone(), eval_expr(&d, &[], caller)?);
+            if let Some(d) = defaults.of(&e, f, log) {
+                let mut v = eval_expr(&d, &[], caller)?;
+                // An id is one whatever its length; `eval_expr` guesses
+                // from the text.
+                if let (ScalarTy::Id, CreateVal::Text(t)) = (f.ty.value_ty(), &v.gate) {
+                    v.gate = CreateVal::Id(t.clone());
+                }
+                vals.insert(f.name.clone(), v);
             } else if f.optional {
                 vals.insert(
                     f.name.clone(),
@@ -2131,7 +2301,7 @@ impl Fixture {
         // The id this create will hold, minted before anything is sealed
         // because a sealed value is bound to the row it lives on: the seal
         // below names it.
-        let id = format!("{}_w{}", e.key, log.mint());
+        let id = log.fresh_id(&e.key);
 
         // F4: sealed fields store an AEAD envelope, never plaintext; an
         // indexed one also stores its blind digest (over the NORMALIZED
@@ -2556,42 +2726,20 @@ impl Fixture {
             None => false,
             Some(_) => self.caller_is_space_member(db, caller)?,
         };
-        if let Some(levels) = acl_root.filter(|_| grants) {
-            let top = levels.last().expect("acl has levels").clone();
-            let access = format!("{entity}Access");
-            let back = entity.strip_suffix('s').unwrap_or(entity).to_string();
-            let ae = self
-                .schema
-                .entity(&access)
-                .ok_or_else(|| format!("derived `{access}` missing"))?;
-            let aid = format!("{}_w{}", ae.key, log.mint());
+        if grants {
+            let access = CreatorAccess::of(&self.schema, entity)
+                .ok_or_else(|| format!("derived access entity of `{entity}` missing"))?;
+            let aid = log.fresh_id(&access.key);
             sql.push(format!(
-                "INSERT INTO {} ({}, {}, {}, {}, {}, {}) VALUES ({}, {}, {}, {}, {}, 1);",
-                q_ident(&access),
-                q_ident(ordo_schema::SPACE_COLUMN),
-                q_ident("id"),
-                q_ident(&back),
-                q_ident("member"),
-                q_ident("level"),
-                q_ident("rev"),
-                self.space_lit(),
-                sql_str(&aid),
-                sql_str(&id),
-                sql_str(caller),
-                sql_str(&top),
+                "{};",
+                access.insert_sql(&self.space().0, &[(&aid, &id, caller)])
             ));
-            let mut aimg: Image = BTreeMap::new();
-            aimg.insert("id".into(), LogValue::Id(aid.clone()));
-            aimg.insert("rev".into(), LogValue::Int(1));
-            aimg.insert(back, LogValue::Id(id.clone()));
-            aimg.insert("member".into(), LogValue::Id(caller.to_string()));
-            aimg.insert("level".into(), LogValue::Text(top));
             commands.push(PendingCommand {
-                entity_name: access,
-                row_id: aid,
+                row_id: aid.clone(),
+                entity_name: access.link.clone(),
                 kind: CommandKind::Create,
                 before: None,
-                after: Some(aimg),
+                after: Some(access.image(&aid, &id, caller)),
             });
         }
 
@@ -2640,7 +2788,7 @@ impl Fixture {
         entity: &str,
         id: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
@@ -2911,7 +3059,7 @@ impl Fixture {
         entity: &str,
         cond: &Condition,
         fields: Option<&[(ordo_syntax::Ident, Expr)]>,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
@@ -2939,7 +3087,7 @@ impl Fixture {
             steps: Vec::new(),
             span,
         };
-        let mut q = bind_as(
+        let mut q = bind_write_range(
             &self.schema,
             &self.registry,
             &pl,
@@ -3135,6 +3283,23 @@ impl Fixture {
         )
     }
 
+    /// The entity whose field a statement of `stmts` gives `$param`.
+    fn entity_taking(&self, stmts: &[WriteStmt], param: &str) -> Result<&Entity, WriteFail> {
+        stmts
+            .iter()
+            .find_map(|s| match s {
+                WriteStmt::Set { entity, fields, .. }
+                    if fields
+                        .iter()
+                        .any(|(_, v)| matches!(v, Expr::Param { name, .. } if name == param)) =>
+                {
+                    self.schema.entity(&entity.name)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| refuse!("internal: `${param}` has a field's default and fills none"))
+    }
+
     fn entity_for_write(&self, entity: &str) -> Result<Entity, WriteFail> {
         let e = self
             .schema
@@ -3227,7 +3392,7 @@ impl Fixture {
         e: &Entity,
         id: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<Option<String>, WriteFail> {
         let Some((tref, _)) = self.tree_ref(e) else {
@@ -3643,7 +3808,7 @@ impl Fixture {
         e: &Entity,
         id: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<(), WriteFail> {
         for (name, expr) in fields {
@@ -3886,7 +4051,7 @@ impl Fixture {
         db: &dyn WriteDb,
         entity: &str,
         cond: &Condition,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<Option<String>, WriteFail> {
         let Some(eqs) = flat_equalities(cond) else {
@@ -3970,14 +4135,7 @@ impl Fixture {
         if caller.is_empty() {
             return Ok(false);
         }
-        let rows = db.rows(&format!(
-            "SELECT {r} FROM {} WHERE {sp} AND {} = {} AND {r} IS NOT NULL",
-            q_ident("members"),
-            q_ident("id"),
-            sql_str(caller),
-            r = q_ident("role"),
-            sp = self.space_pred(),
-        ))?;
+        let rows = db.rows(&members_sql(&self.space().0, &[caller]))?;
         Ok(!rows.is_empty())
     }
 
@@ -4189,7 +4347,7 @@ impl Fixture {
         &self,
         e: &Entity,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<Vec<(String, String, bool)>, WriteFail> {
         let mut out = Vec::new();
@@ -4227,7 +4385,7 @@ impl Fixture {
     fn split_rev(
         &self,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         addressed: bool,
     ) -> Result<(RevBelief, Vec<(ordo_syntax::Ident, Expr)>), WriteFail> {
@@ -4313,7 +4471,7 @@ impl Fixture {
         db: &dyn WriteDb,
         e: &Entity,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<(), WriteFail> {
         for (target, v, owned) in self.reassigned_refs(e, fields, params, caller)? {
@@ -4342,7 +4500,7 @@ impl Fixture {
         e: &Entity,
         f: &ordo_schema::Field,
         expr: &Expr,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         label: &str,
     ) -> Result<Rhs, WriteFail> {
@@ -4355,9 +4513,9 @@ impl Fixture {
         let bound = ordo_sema::write_value_expr(
             &self.schema,
             &e.name,
-            &e.name,
             expr,
             params,
+            &|name| params.part(name),
             Some(caller),
             f.ty.value_ty(),
         )
@@ -4455,13 +4613,14 @@ impl Fixture {
     fn fit_scaled_literals(
         &self,
         stmt: &WriteStmt,
-        params: &[(String, Expr)],
+        params: &Params,
     ) -> Result<WriteStmt, WriteFail> {
         let WriteStmt::Set {
             binding,
             entity,
             cond,
             fields,
+            each,
             span,
         } = stmt
         else {
@@ -4476,7 +4635,10 @@ impl Fixture {
                 continue;
             };
             let ty = f.ty.value_ty();
-            if !matches!(ty, ScalarTy::Money(_) | ScalarTy::Decimal(_)) {
+            if !matches!(
+                ty,
+                ScalarTy::Money(_) | ScalarTy::Decimal(_) | ScalarTy::Text
+            ) {
                 continue;
             }
             let resolved = match &*expr {
@@ -4488,6 +4650,13 @@ impl Fixture {
                 }
                 other => fold_neg_lit(other),
             };
+            // `label: $now` on a text field stores the instant as sent.
+            if ty == ScalarTy::Text {
+                if let Some(text) = instant_text(&resolved) {
+                    *expr = text;
+                }
+                continue;
+            }
             match ordo_schema::stored_numeric(ty, &resolved) {
                 Ok(Some(stored)) => *expr = stored,
                 Ok(None) => {}
@@ -4500,6 +4669,7 @@ impl Fixture {
             }
         }
         Ok(WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: cond.clone(),
@@ -4516,6 +4686,7 @@ impl Fixture {
     /// One renderer for both halves, so the two branches cannot disagree on
     /// what `+` means. Every field the value reads has a default:
     /// [`ordo_plan::writes::create_branch_reads`] refused it otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn create_branch_literal(
         &self,
         db: &dyn WriteDb,
@@ -4524,15 +4695,16 @@ impl Fixture {
         sql: &str,
         span: Span,
         caller: &str,
+        row: &mut RowDefaults,
+        log: &mut WriteLog,
     ) -> Result<Expr, WriteFail> {
         let mut defaults = Vec::new();
         for d in &e.fields {
-            let (false, false, Some(v)) = (d.implicit, d.sealed, &d.default) else {
+            if d.implicit || d.sealed {
                 continue;
-            };
-            let v = match ordo_schema::stored_numeric(d.ty.value_ty(), &fold_neg_lit(v)) {
-                Ok(Some(stored)) => stored,
-                _ => v.clone(),
+            }
+            let Some(v) = row.of(e, d, log) else {
+                continue;
             };
             let v = fit_json(&e.name, d, eval_expr(&v, &[], caller)?)?;
             defaults.push(format!("{} AS {}", v.sql, q_ident(&d.column())));
@@ -4580,7 +4752,7 @@ impl Fixture {
         &self,
         db: &dyn WriteDb,
         stmt: &WriteStmt,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<WriteStmt, WriteFail> {
         let WriteStmt::Set {
@@ -4588,6 +4760,7 @@ impl Fixture {
             entity,
             cond,
             fields,
+            each,
             span,
         } = stmt
         else {
@@ -4643,6 +4816,7 @@ impl Fixture {
             fields[*i].1 = folded_literal(row.get(k).cloned().flatten(), &e.name, f, sp)?;
         }
         Ok(WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: cond.clone(),
@@ -4659,7 +4833,7 @@ impl Fixture {
         &self,
         e: &Entity,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         label: &str,
         row: &str,
@@ -4985,6 +5159,58 @@ enum PostRow {
     },
 }
 
+/// One new row's defaults, each worked out at most once, so a value that
+/// reads a field (`label: "n " + code`) and the field itself agree.
+#[derive(Default)]
+struct RowDefaults(BTreeMap<String, Expr>);
+
+impl RowDefaults {
+    /// What `f` holds on the new row when the statement does not give it,
+    /// as the literal its column stores. `None`: `f` declares no default.
+    fn of(&mut self, e: &Entity, f: &ordo_schema::Field, log: &mut WriteLog) -> Option<Expr> {
+        let d = f.default.as_ref()?;
+        if let Some(known) = self.0.get(&f.name) {
+            return Some(known.clone());
+        }
+        let v = match (DefaultWord::of(d), fold_neg_lit(d)) {
+            (Some(w), _) => default_word(w, e, log, d.span()),
+            // Written in its own unit, stored in the field's. The schema
+            // build refused one with no exact value there.
+            (None, Expr::DurationLit { n, unit, span }) => match f.ty.value_ty() {
+                ScalarTy::Duration(to) => {
+                    ordo_schema::ddl::convert_duration(i128::from(n), unit, to)
+                        .map(|value| Expr::IntLit { value, span })
+                        .unwrap_or_else(|| d.clone())
+                }
+                _ => d.clone(),
+            },
+            // A money default is written in major units; the column holds
+            // minor units (27ak). The schema build refused one that does
+            // not fit, so this conversion cannot fail.
+            (None, folded) => match ordo_schema::stored_numeric(f.ty.value_ty(), &folded) {
+                Ok(Some(stored)) => stored,
+                _ => folded,
+            },
+        };
+        self.0.insert(f.name.clone(), v.clone());
+        Some(v)
+    }
+}
+
+/// `today`, `now` or `newid` for one row of `e`, as the literal the write
+/// protocol then carries, stores and records. The one place a default word
+/// becomes a value.
+fn default_word(w: DefaultWord, e: &Entity, log: &mut WriteLog, span: Span) -> Expr {
+    match w {
+        DefaultWord::Today => crate::routine::today_literal(log.moment(), span),
+        DefaultWord::Now => crate::routine::now_literal(log.moment(), span),
+        DefaultWord::NewId => Expr::StrLit {
+            value: log.fresh_id(&e.key),
+            span,
+        },
+    }
+}
+
 /// The addressing half of a converge-or-create, resolved before any guard
 /// runs: which unique key the braces cover, where it lives in SQL, whether
 /// it already names a row, and what the caller believes about it.
@@ -5014,12 +5240,72 @@ impl Upsert {
     }
 }
 
+/// What the passes of one call have planned and run so far.
+#[derive(Default)]
+struct Batch {
+    summaries: Vec<Value>,
+    /// Commands that have run and whose after-images are not read yet.
+    commands: Vec<PendingCommand>,
+    /// Commands whose rows are checked and imaged.
+    landed: Vec<Command>,
+    post: Vec<PostRow>,
+    /// `let x = set E { … }`: the row descriptors bound by the statements
+    /// planned so far (DL §3, "Naming a freshly created row in the same
+    /// op"). Statements are planned in order, so a name reaches only the
+    /// statements after the one that bound it, which is exactly the scope
+    /// rule; the registration gate (`ordo_plan::writes`) has already proved
+    /// that every reference here resolves and that every bound statement
+    /// is a create.
+    bound: Vec<(String, Vec<(String, Expr)>)>,
+    /// `(entity, id)` for every row this group has already created. See
+    /// `plan_insert`'s `group` parameter for why the parent check needs it
+    /// and why admitting them is not a hole in G12.
+    group_rows: Vec<(String, String)>,
+}
+
 struct PendingCommand {
     entity_name: String,
     row_id: String,
     kind: CommandKind,
     before: Option<Image>,
     after: Option<Image>,
+}
+
+impl PendingCommand {
+    fn row(&self) -> (&str, &str) {
+        (&self.entity_name, &self.row_id)
+    }
+}
+
+/// Make a statement's commands follow the ones its pass already landed.
+///
+/// Before-images are read while planning, ahead of any SQL. Where an
+/// earlier statement of the pass wrote the row since, that write's
+/// after-image is the row this command changes, and a revert steps back
+/// through the two in turn.
+fn follow(landed: &[Command], commands: &mut Vec<PendingCommand>) -> Result<(), WriteFail> {
+    if landed.is_empty() {
+        return Ok(());
+    }
+    // The last image of each row: a later command replaces an earlier one's.
+    let rows: HashMap<(&str, &str), &Option<Image>> = landed
+        .iter()
+        .map(|l| ((l.entity.as_str(), l.row_id.as_str()), &l.after))
+        .collect();
+    let mut kept = Vec::with_capacity(commands.len());
+    for mut c in std::mem::take(commands) {
+        match (rows.get(&c.row()).copied(), c.kind) {
+            (None, _) => {}
+            // Deleted already: a second delete changes nothing and is not
+            // recorded; a converge has no row to land on.
+            (Some(None), CommandKind::Delete) => continue,
+            (Some(None), _) => return Err(NOT_FOUND.into()),
+            (Some(Some(image)), _) => c.before = Some(image.clone()),
+        }
+        kept.push(c);
+    }
+    *commands = kept;
+    Ok(())
 }
 
 /// A condition that is nothing but `field == <literal or param>`
@@ -5255,8 +5541,10 @@ fn substitute_bound(
             entity,
             cond: c,
             fields,
+            each,
             span,
         } => WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: c.as_ref().map(|c| cond(c, bound)).transpose()?,
@@ -5270,8 +5558,10 @@ fn substitute_bound(
             entity,
             cond: c,
             subtree,
+            each,
             span,
         } => WriteStmt::Del {
+            each: each.clone(),
             entity: entity.clone(),
             cond: cond(c, bound)?,
             subtree: *subtree,
@@ -5468,10 +5758,10 @@ fn folded_literal(
                 span,
             }
         }
-        // **Scoped out, by name rather than by a wrong literal.** A
-        // computed `datetime` has no spelling the database's answer
-        // round-trips through (a written literal is held, `eval_expr`
-        // renders it), and `blob`/`uri` are content:
+        // `created + 7d`, as the literal a written one would have been.
+        Datetime => crate::routine::row_value(Some(v), Datetime, span)?,
+        // **Scoped out, by name rather than by a wrong literal.**
+        // `blob`/`uri` are content:
         // a handle is minted by an upload and an address is validated at
         // the door, so neither is something an expression may compute.
         // `decimal` is expression-only (DL §2) and is never a column, so

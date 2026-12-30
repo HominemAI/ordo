@@ -1,22 +1,10 @@
 //! Checklist 9f′ — `allocate`'s distribution rule, executed.
 //!
-//! **Read this before reading the tests.** `allocate` is two things, and only
-//! one of them is owed:
-//!
-//! * its **semantics** — DL §3 *Allocation* is headed `[settled]`, and the
-//!   paragraph that marks the syntax lean says so in as many words: *"The
-//!   allocation semantics above are settled; the spelling lands with that
-//!   construct."* The same rule is restated in `glossary.md` and `traps.md`.
-//!   That is what [`ordo_plan::allocate`] implements and what this file pins.
-//! * its **home** — `allocate` is legal only inside an `each` emission over a
-//!   `list of { … }` parameter, and DL §1 marks both **`[lean]`**. Checklist
-//!   9e′ ruled that a `[lean]` construct is **not owed**. So there is no Ordo
-//!   program that can call this, by design, and nothing here writes one.
-//!
-//! Splitting the item that way is the whole finding. 9c declined to build the
-//! algorithm because its home is unsettled; the correction is that the *rule*
-//! is settled independently of the *site*, and holding an unbuilt rule
-//! hostage to an unbuilt site loses the half that was pinned.
+//! `allocate` splits a total among the elements of a list. Its **rule** is
+//! what this file pins, against [`ordo_plan::allocate`]. Its **home** is one
+//! place in the language, `$list each ->` (DL §3, Allocation): what may be
+//! written there and what a call then stores are `each_list.rs` and
+//! `ordo-host/tests/each_list.rs`.
 //!
 //! ### What each test is for
 //!
@@ -34,8 +22,7 @@
 //!    against a real server. DL's determinism clause is "so both venues
 //!    agree"; until now nothing checked that, because there was no second
 //!    venue to check against.
-//! 5. `has_no_legal_site_in_the_surface_language` — the other half, asserted
-//!    rather than assumed.
+//! 5. `has_no_legal_site_in_a_read` — the binder's half of the site rule.
 //!
 //! ### And the modes (9f⁗)
 //!
@@ -61,6 +48,9 @@
 //!     the one that is excluded by ruling rather than by omission.
 //! 12. `a_part_too_large_for_the_type_is_the_ruled_arithmetic_error` — a
 //!     panic found while widening this, on input no document forbids.
+//! 13. `parts_sum_at_every_size_and_every_places` — the guarantee again, in
+//!     the units a program writes, at every places value and up to the
+//!     default limit of 500 elements.
 
 use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_plan::{allocate, allocate_at_places, allocate_with, AllocateMode};
@@ -559,11 +549,10 @@ fn the_same_input_is_the_same_output() {
 /// matters enough to state twice. `allocate` reads the whole weight vector to
 /// answer for one element, so it is a windowed computation over the list
 /// relation — it can never lower through `Planner::function`, which renders a
-/// scalar expression over the current row. What the real lowering looks like
-/// depends on how a `list of { … }` parameter arrives, and that is the
-/// **`[lean]`** shape this work is under orders not to invent. So the
-/// relation here is a `VALUES` list belonging to this test, exactly as
-/// `aggregates.rs` builds relations to assert identities the language states.
+/// scalar expression over the current row. A program's call is computed by the
+/// host, over the list it was sent. So the relation here is a `VALUES` list
+/// belonging to this test, exactly as `aggregates.rs` builds relations to
+/// assert identities the language states.
 ///
 /// It is still worth running, because it catches the hazard a host-only test
 /// cannot see: **Postgres integer division truncates toward zero and the
@@ -713,19 +702,11 @@ fn agrees_with_postgres_over_the_same_inputs() {
     );
 }
 
-// ── 5 · the half that is not owed ────────────────────────────────────────
+// ── 5 · a read has no list to split over ─────────────────────────────
 
-/// **There is no legal site, and this asserts it rather than trusting the
-/// refusal's own message.**
-///
-/// DL §3 is exhaustive by construction — "inside an `each` emission over a
-/// list parameter … Anywhere else it is `invalid_allocate`" — and `each` has
-/// no grammar while `list of { … }` has no `ParamTy`. So *every* site the
-/// surface language can currently express is an illegal one, which is why
-/// [`ordo_plan::allocate`] has no caller and is not going to acquire one by
-/// anything short of `each` being settled.
+/// Every expression position of a read is refused by name.
 #[test]
-fn has_no_legal_site_in_the_surface_language() {
+fn has_no_legal_site_in_a_read() {
     let f = Fixture::load().expect("fixture");
     for src in [
         "orderItems[part: allocate(amount, qty)]",
@@ -737,22 +718,9 @@ fn has_no_legal_site_in_the_surface_language() {
             .compile(src)
             .expect_err("no expression position is a legal home");
         assert!(e.contains("invalid_allocate"), "{src}\n{e}");
+        assert!(e.contains("each ->"), "it says where it is legal: {e}");
+        assert!(!e.contains("not built"), "{e}");
     }
-
-    // And the construct it WOULD be legal in does not parse — asserted so
-    // that the day `each` lands, this test fails and sends whoever landed
-    // it back to this file.
-    assert!(
-        ordo_syntax::parse_program(
-            "op splitBill($shares: list of { member: id, weight: int }, $total: money) =\n\
-             set billShares each $shares { member: item.member, \
-             amount: allocate($total, item.weight) }\n"
-        )
-        .is_err(),
-        "`each` over a `list of {{ … }}` parameter parses now — DL §1 marks both \
-         [lean], 9e′ ruled a [lean] construct is not owed, and `ordo_plan::allocate` \
-         has been waiting for exactly this. Wire it up."
-    );
 }
 
 // ── 6 · the mode is a closed grammar, and it fails closed ────────────────
@@ -769,8 +737,7 @@ fn has_no_legal_site_in_the_surface_language() {
 /// inventory) and not a new class: the third argument position is a mode
 /// name, so a word that is not a mode is text outside the closed grammar,
 /// which is what that class means. Deciding it in the parser also puts it
-/// where it survives the site landing — `each` is still `[lean]`, and a rule
-/// living in the site's binder would be written by whoever lands the site.
+/// where every site, legal or not, has it.
 ///
 /// `rotation` gets its own case because it is the mode people reach for and
 /// the reason it is absent is a **ruling**, not an oversight: spreading the
@@ -902,4 +869,76 @@ fn allocate_splits_in_the_minor_units_of_the_declared_places() {
     // A total finer than the places has no value to split.
     let e = allocate_at_places("100.005", 2, &[1, 1], lr).unwrap_err();
     assert!(e.starts_with("implicit_rounding"), "{e}");
+}
+
+/// **The parts sum to the total exactly**, in the major units a program
+/// writes: odd totals, 1 to 500 weights, every places value, zero weights
+/// among them, a refund, and the largest amount a `money` holds. Every mode,
+/// and the same answer when asked again.
+#[test]
+fn parts_sum_at_every_size_and_every_places() {
+    use ordo_syntax::numeric::{major_spelling, minor_units};
+    let totals = [
+        1,
+        99,
+        10_001,
+        -10_001,
+        999_999_999_999,
+        i64::MAX,
+        i64::MIN + 1,
+    ];
+    // `money(p)` takes 0 to 12 places.
+    // A fixed sequence, not random: a failure is the same failure again.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for n in [1usize, 2, 3, 7, 97, 499, 500] {
+        // About 1 in 5 weighs nothing; the first never does, so the sum is
+        // never 0.
+        let mut weights: Vec<i64> = (0..n)
+            .map(|_| {
+                if next() % 5 == 0 {
+                    0
+                } else {
+                    (next() % 1000) as i64
+                }
+            })
+            .collect();
+        weights[0] = 1;
+        for places in 0..=12 {
+            for total in totals {
+                let spelled = major_spelling(i128::from(total), places);
+                for mode in AllocateMode::ALL.iter().copied() {
+                    let parts = allocate_at_places(&spelled, places, &weights, mode)
+                        .unwrap_or_else(|e| panic!("{spelled} over {n} at {places}: {e}"));
+                    assert_eq!(parts.len(), n);
+                    let minor: Vec<i128> = parts
+                        .iter()
+                        .map(|p| i128::from(minor_units(p, places).expect("a money value")))
+                        .collect();
+                    assert_eq!(
+                        minor.iter().sum::<i128>(),
+                        i128::from(total),
+                        "{spelled} over {n} at {places}, {mode:?}"
+                    );
+                    // A weight of 0 takes an odd unit only where the mode's
+                    // order reaches it, and never more than that one.
+                    for (w, m) in weights.iter().zip(&minor) {
+                        assert!(*w != 0 || (0..=1).contains(m), "{m} for a weight of 0");
+                    }
+                    let again = allocate_at_places(&spelled, places, &weights, mode).unwrap();
+                    assert_eq!(parts, again);
+                }
+            }
+        }
+    }
+    // All zero, at any size: nobody to split among.
+    for n in [0usize, 1, 500] {
+        let e = allocate_at_places("1.00", 2, &vec![0; n], AllocateMode::First).unwrap_err();
+        assert!(e.starts_with("arithmetic_error:"), "{e}");
+    }
 }

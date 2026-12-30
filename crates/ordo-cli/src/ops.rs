@@ -479,6 +479,21 @@ fn program_param(p: &Value, default: Option<String>, entities: &[Value]) -> Para
             ("id", Some(e), _, _) => format!("id({e})"),
             (_, _, Some(n), _) => format!("{pty}({n})"),
             ("text", _, _, Some(n)) => format!("text({n})"),
+            // The element's fields, spelled as parameters are.
+            ("list", ..) => {
+                let fields: Vec<String> = p["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| {
+                        let f = program_param(f, None, entities);
+                        let bound = f.max.map_or(String::new(), |m| format!(" <= {m}"));
+                        let optional = if f.required { "" } else { "?" };
+                        format!("{}{optional}: {}{bound}", f.name, f.ty)
+                    })
+                    .collect();
+                format!("list of {{ {} }}", fields.join(", "))
+            }
             _ => pty.to_string(),
         }
     };

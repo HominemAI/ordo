@@ -30,7 +30,7 @@ use ordo_syntax::decl::{
     ScalarTy,
 };
 use ordo_syntax::span::Span;
-use ordo_syntax::Expr;
+use ordo_syntax::{DefaultWord, Expr};
 
 pub mod auth;
 pub mod check;
@@ -40,8 +40,10 @@ pub mod function;
 pub mod grant_reach;
 pub mod image;
 pub mod json;
+pub mod list_limit;
 pub mod prev;
 pub mod routine;
+pub mod temporal;
 
 pub use ddl::{ddl_for, SPACE_COLUMN};
 pub use diff::{diff, diff_with, Change, Class, LiveColumn, LiveShape, LiveTable, PlacesChoice};
@@ -1669,7 +1671,7 @@ fn lower_entity(decl: &EntityDecl, keys: &KeyTable) -> Result<Entity, SchemaErro
         // `$caller` is the member of it that is not merely unsupported but
         // *wrong* — see `check_default`.
         if let Some(d) = &f.default {
-            check_default(&decl.name.name, &f.name.name, d)?;
+            check_default(&decl.name.name, f, &ty, d)?;
         }
 
         // A money or decimal default is written in major units and must fit
@@ -2082,7 +2084,23 @@ fn check_content_modifiers(entity: &str, f: &ordo_syntax::FieldDecl) -> Result<(
 ///
 /// Checked recursively: `= coalesce($caller, "")` is the same mistake with
 /// a function around it.
-fn check_default(entity: &str, field: &str, e: &Expr) -> Result<(), SchemaError> {
+///
+/// The rest of the set is closed too: a literal of the field's own type
+/// ([`literal_misfit`]), or a [`DefaultWord`] on the one type it fits. A
+/// sealed field's rule is the same: sealing changes how a value is stored,
+/// not which values the type has.
+fn check_default(
+    entity: &str,
+    decl: &ordo_syntax::FieldDecl,
+    ty: &FieldTy,
+    e: &Expr,
+) -> Result<(), SchemaError> {
+    let field = &decl.name.name;
+    let misfit = |why: String| SchemaError {
+        code: "default_type_mismatch",
+        message: format!("`{entity}.{field}`: {why}"),
+        span: e.span(),
+    };
     fn find_caller(e: &Expr) -> Option<Span> {
         match e {
             Expr::Param { name, span } if name == "caller" => Some(*span),
@@ -2105,8 +2123,24 @@ fn check_default(entity: &str, field: &str, e: &Expr) -> Result<(), SchemaError>
                 .or_else(|| find_caller(else_)),
         }
     }
+    if let Some(w) = DefaultWord::of(e) {
+        return word_misfit(w, ty).map_or(Ok(()), |why| Err(misfit(why)));
+    }
     match find_caller(e) {
-        None => Ok(()),
+        None if ddl::literal(e).is_ok() => {
+            literal_misfit(decl, ty, e).map_or(Ok(()), |why| Err(misfit(why)))
+        }
+        None => Err(SchemaError {
+            code: "unsupported_default",
+            message: format!(
+                "`{entity}.{field}` defaults to `{}`, and a default is a literal, `today` on a \
+                 `date`, `now` on a `datetime`, or `newid` on an `id`. Nothing else is worked \
+                 out in a default: give the field its value on the statement that creates the \
+                 row",
+                diff::render_default(e)
+            ),
+            span: e.span(),
+        }),
         Some(span) => Err(SchemaError {
             code: "caller_in_default",
             message: format!(
@@ -2116,6 +2150,106 @@ fn check_default(entity: &str, field: &str, e: &Expr) -> Result<(), SchemaError>
             ),
             span,
         }),
+    }
+}
+
+/// Why the literal `e` cannot be the default of the field, or none when it
+/// can. Without this, Postgres answered: some literals failed when the
+/// schema was applied, some on the first create, and some were converted
+/// (`int = 1.5` stored 2, `money(2) = "1"` stored one minor unit).
+///
+/// Places (`money`, `decimal`) and a duration's unit have their own checks
+/// and classes, and a `json` field's defaults are [`check_json_modifiers`]'.
+fn literal_misfit(f: &ordo_syntax::FieldDecl, ty: &FieldTy, e: &Expr) -> Option<String> {
+    let given = diff::render_default(e);
+    if matches!(e, Expr::NullLit { .. }) {
+        return (!f.optional).then(|| {
+            "it defaults to `null`, and the field is required. Mark the type `?`, or give a value"
+                .to_string()
+        });
+    }
+    let (spelled, scalar) = match ty {
+        FieldTy::Ref { target, .. } => (format!("a ref to `{target}`"), ScalarTy::Id),
+        FieldTy::Scalar(t) => (format!("`{}`", t.spelled()), *t),
+    };
+    let (neg, lit) = match e {
+        Expr::Neg { expr, .. } => (true, expr.as_ref()),
+        other => (false, other),
+    };
+    // What the type takes, as an author writes it, when `lit` is not that.
+    let takes = match (scalar, lit) {
+        (ScalarTy::Int | ScalarTy::Duration(_), Expr::IntLit { value, .. }) => {
+            let value = if neg { -value } else { *value };
+            return i64::try_from(value).is_err().then(|| {
+                format!("its default `{given}` is too large for {spelled}, a 64-bit whole number")
+            });
+        }
+        (
+            ScalarTy::Money(_) | ScalarTy::Decimal(_),
+            Expr::IntLit { .. } | Expr::DecimalLit { .. },
+        ) => return None,
+        (ScalarTy::Text, Expr::StrLit { value, .. }) if !neg => {
+            let (max, has) = (f.text_max?, value.chars().count());
+            return (has > max as usize).then(|| {
+                format!("its default has {has} characters, and `text({max})` holds {max}")
+            });
+        }
+        (ScalarTy::Uri, Expr::StrLit { value, .. }) if !neg => {
+            if ordo_syntax::is_uri(value) {
+                return None;
+            }
+            "an address with its scheme, such as `\"https://example.com\"`"
+        }
+        (ScalarTy::Id, Expr::StrLit { .. })
+        | (ScalarTy::Bool, Expr::BoolLit { .. })
+        | (ScalarTy::Date, Expr::DateLit { .. })
+        | (ScalarTy::Datetime, Expr::DatetimeLit { .. })
+        | (ScalarTy::Duration(_), Expr::DurationLit { .. })
+        | (ScalarTy::Json, _)
+            if !neg =>
+        {
+            return None
+        }
+        (ScalarTy::Int, _) => "a whole number, such as `0`",
+        (ScalarTy::Money(_) | ScalarTy::Decimal(_), _) => "a number, such as `1.50`",
+        (ScalarTy::Text | ScalarTy::Json, _) => "a quoted text, such as `\"open\"`",
+        (ScalarTy::Uri, _) => "a quoted address, such as `\"https://example.com\"`",
+        (ScalarTy::Id, _) => "a quoted id",
+        (ScalarTy::Bool, _) => "`true` or `false`",
+        (ScalarTy::Date, _) => "a date without quotes, such as `2026-01-31`, or `today`",
+        (ScalarTy::Datetime, _) => {
+            "a date and time without quotes, such as `2026-01-31T09:00:00Z`, or `now`"
+        }
+        (ScalarTy::Duration(_), _) => "a duration without quotes or a sign, such as `7d`",
+        // A blob takes no default at all, refused before this.
+        (ScalarTy::Blob, _) => "no default",
+    };
+    Some(format!(
+        "the field is {spelled} and its default is `{given}`. It takes {takes}"
+    ))
+}
+
+/// Why the word cannot be the default of a field of type `ty`, or none
+/// when it can.
+fn word_misfit(w: DefaultWord, ty: &FieldTy) -> Option<String> {
+    let (word, fits) = (w.as_str(), w.fits().as_str());
+    match ty {
+        FieldTy::Scalar(t) if *t == w.fits() => None,
+        FieldTy::Scalar(t) => {
+            let instead = DefaultWord::ALL.into_iter().find(|w| w.fits() == *t);
+            Some(format!(
+                "`{word}` is a default for `{fits}` fields, and this one is `{}`{}",
+                t.spelled(),
+                instead
+                    .map(|w| format!("; write `= {}`", w.as_str()))
+                    .unwrap_or_default()
+            ))
+        }
+        FieldTy::Ref { target, .. } => Some(format!(
+            "`{word}` is a default for `{fits}` fields, and this one names a row of \
+             `{target}`; a new id names no row, so pass the row's id on the statement that \
+             creates this one"
+        )),
     }
 }
 
@@ -2266,6 +2400,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
         max: None,
         text_max: None,
         filled: false,
+        list: None,
         span: sp,
     };
     let param_ref = |n: &str| Expr::Param {
@@ -2333,6 +2468,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
                     (ident("member"), param_ref("member")),
                     (ident("level"), param_ref("level")),
                 ],
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2343,6 +2479,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
                 entity: ident(&link_name),
                 cond: addresses(&key),
                 subtree: false,
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2361,6 +2498,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
                 entity: ident(&link_name),
                 cond: Some(addresses(&key)),
                 fields: vec![(ident("level"), param_ref("level"))],
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2501,6 +2639,7 @@ pub fn std_ops(schema: &Schema) -> Program {
             // A derived op fills nothing: every value it takes is data the
             // caller holds, never the caller's clock.
             filled: false,
+            list: None,
             span: sp,
         }
     };
@@ -2730,6 +2869,18 @@ pub fn std_ops(schema: &Schema) -> Program {
             .iter()
             .map(|f| {
                 let default = match (&f.default, f.optional) {
+                    // The parameter is in the field's unit, and `= 2d` on a
+                    // `duration(h)` is checked to have an exact value there.
+                    (Some(Expr::DurationLit { n, unit, span }), _) => match f.ty.value_ty() {
+                        ScalarTy::Duration(to) => ddl::convert_duration(i128::from(*n), *unit, to)
+                            .and_then(|n| n.try_into().ok())
+                            .map(|n| Expr::DurationLit {
+                                n,
+                                unit: to,
+                                span: *span,
+                            }),
+                        _ => f.default.clone(),
+                    },
                     (Some(d), _) => Some(d.clone()),
                     (None, true) => Some(Expr::NullLit { span: sp }),
                     (None, false) => None,
@@ -2770,6 +2921,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                     entity: ident(&e.name),
                     cond: None,
                     fields: write_fields(extra),
+                    each: None,
                     span: sp,
                 }]),
             ));
@@ -2786,6 +2938,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                     entity: ident(&e.name),
                     cond: None,
                     fields: write_fields(None),
+                    each: None,
                     span: sp,
                 }]),
             ));
@@ -2821,6 +2974,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                 entity: ident(&e.name),
                 cond: Some(addressed()),
                 fields: update_fields,
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2835,6 +2989,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                 entity: ident(&e.name),
                 cond: addressed(),
                 subtree: false,
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2846,6 +3001,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                     entity: ident(&e.name),
                     cond: addressed(),
                     subtree: true,
+                    each: None,
                     span: sp,
                 }]),
             ));

@@ -25,7 +25,8 @@ why a missing `access write` is a compile error rather than a quiet hole.
 
 **Trap:** `at: date = today` is legal *as a field default*. `today` and `now` are
 legal **nowhere else**, not in a query condition, not in a projection, and
-**not on the right-hand side of a write**. All three of these fail to parse:
+**not on the right-hand side of a write**. All three of these are
+refused by `ordo check` (`default_word_in_op`):
 
 ```
 | at <= today - everyDays                    # ✗ not in conditions
@@ -36,7 +37,21 @@ op recent = waterings(at >= now - 7d)[at]    # ✗ `now` is not query vocabulary
 The write-RHS case is the dangerous one: the right-hand side of a `set` *is* the
 full expression grammar, so it looks like `today` should work there. It does
 not. `today` is not part of the expression grammar. It is one of three closed
-default expressions (`today`, `now`, `newid`, §3).
+default expressions (`today`, `now`, `newid`, §3). They are not a parameter's
+default either (`default_word_on_param`).
+
+So when the date is the day the row is created, declare it on the field and
+leave it out of the `set`. The log records the day it got:
+
+```
+entity waterings {
+  plant -> plants
+  at: date = today
+}
+
+op water($plant: id) =
+  set waterings { plant: $plant }                      # ✓ stamped by the server
+```
 
 **Why:** execution-relative values are nondeterminism, and Ordo gives
 nondeterminism exactly two visible homes: `since` in a condition, and a
@@ -44,7 +59,8 @@ nondeterminism exactly two visible homes: `since` in a condition, and a
 the catalog, is recorded in the command log with its resolved value, and can be
 pinned for replay. A bare `today` scattered through bodies is none of those.
 
-**Fix:** take the value as a parameter and let the SDK fill it at call time.
+**Fix:** elsewhere, take the value as a parameter and let the SDK fill it at
+call time.
 
 ```
 op thirsty($today: date) =                   # ✓ declared, typed, visible
@@ -61,9 +77,9 @@ op water($plant: id, $by: text, $today: date) =
 defaults**, because converge touches only the fields you describe. So a
 converge-or-create statement cannot stamp a server-side date at all. If the
 row's timestamp must move, you must describe the field, which means passing
-`$today`, which means the timestamp is caller-supplied. Today only SDK
-convention keeps that honest; a server-stamped-on-converge form is an open
-question, not a settled feature. Don't build an audit guarantee on it. The
+`$today`, which means the timestamp is caller-supplied. Only SDK convention
+keeps that honest; a server-stamped-on-converge form is an open question, not a
+settled feature. Don't build an audit guarantee on it. The
 command log's own timestamp is the attributable one.
 
 (§2 Parameters, §3 Shapes/defaults, §6 Writes. This exact trap produced two
@@ -530,16 +546,17 @@ construction**. `allocate(100.00, (1, 1, 1))` is 33.34 / 33.33 / 33.33, never
 ```
 op splitBill($bill: id, $shares: list of { member: id, weight: int },
              $total: money) =
-  set billShares each $shares {
-    bill:   $bill,
-    member: item.member,
-    amount: allocate($total, item.weight)   # ✓ THIS element's part; the
-  }                                         #   function reads item.weight
-                                            #   across the whole list
+  $shares each ->
+    set billShares {
+      bill:   $bill,
+      member: $shares.member,
+      amount: allocate($total, $shares.weight)   # ✓ THIS element's part; the
+    }                                            #   function reads the weight
+                                                 #   across the whole list
 ```
 
 **You decide who gets the odd penny.** An optional
-third argument names it, `allocate($total, item.weight, last)`, from the
+third argument names it, `allocate($total, $shares.weight, last)`, from the
 closed set `largestRemainder` (the default, and what accounting texts assume) ·
 `first` · `last` · `largestShare`. Every mode floors the shares and hands the
 leftover minor units out one apiece; the mode picks only who is first in line,
@@ -555,15 +572,18 @@ own data and pass the weights in the order it says; then the rotation is visible
 to an auditor and is not hidden in the compiler.
 
 **Where `allocate` is legal is narrow, so read this before you reach for it:**
-inside an `each` emission over a **list parameter**, with the weight written as
-the element field (`item.weight`). The whole weight vector is then a parameter,
+inside `$shares each ->`, over a **list parameter**, with the weight written as
+the element's field (`$shares.weight`). The whole weight vector is then a parameter,
 known at the door before planning, so the split is bounded arithmetic. It is
 not neighbor-math over query results. Anywhere else it is `invalid_allocate`. Splitting by
 *query-derived* weights (allocate across the rows a pipeline produced) is not
 expressible, for the same reason running totals are not: the caller passes the
 weights it already fetched, or the split is materialized by a rule.
-(`each` over a list parameter is itself **[lean]**. The allocation semantics
-are settled; the spelling moves if `each` does.)
+
+**A weight is 0 or more, and they may not all be 0.** A negative one is
+`invalid_param`, and `param` names it: `shares[3].weight`. Weights that sum to 0
+are `arithmetic_error`, and so is an empty list, because there is nobody to
+split among. Check for an empty list before you send it.
 
 Two more things about division worth knowing before they find you:
 
@@ -574,6 +594,34 @@ Two more things about division worth knowing before they find you:
   division, a possible `/ 0`, and a decimal; `done * 2 < members` is exact
   integer arithmetic that cannot fail. Cross-multiply. (§2 Numeric semantics,
   Division; §3 Expression functions.)
+
+## Inside `$lines each ->`, a bare name is the row's column
+
+**Trap:** writing the element's field without its list.
+
+```
+op receive($lines: list of { product: id, qty: int }) =
+  $lines each ->
+    set products { id: $lines.product, stock: stock + qty }     # ✗
+```
+
+`qty` alone means `products.qty`. There is no such column, so this is
+`projection_unknown_field`. Where the entity does have a column of that name,
+it compiles and reads the column, not what the caller sent.
+
+**Fix:** write the list's name: `stock: stock + $lines.qty`.
+
+## A list is one write, so one bad element refuses all of it
+
+**Trap:** sending 200 lines and expecting the 199 good ones to land.
+
+A call is one command group. The door checks every element first, and a write
+refused for one element undoes the ones before it. The refusal names the
+element, counting from 0: `param` is `lines[7].qty` or `lines[7]`.
+
+**Fix:** correct that element and send the whole call again. If rows should
+land one by one, make one call for each. Over `ORDO_LIST_MAX_ELEMENTS` (500
+unless the deployment owner changed it), send several calls.
 
 ## `$caller` is never client-suppliable and never expands a group
 

@@ -178,11 +178,26 @@ fn only_the_write_protocol_updates_entity_rows() {
         (
             "ordo-evolution/src/backfill.rs",
             "the backfill worker (plan-versions.md increment 10b): it fills a column a \
-             stored plan makes required, from a mapping over each row's own fields, in \
+             stored plan makes required, from a mapping over each row's own fields (or, for \
+             an entity that becomes a tree, its path and depth from its parents), in \
              chunks under the migration's own lock. Only rows whose new column is null are \
              set. Every backfill appends to each space's chain: a summarised record by \
              default, or full before and after images per chunk (ruled 2026-09-08 and \
              2026-09-20)",
+        ),
+        (
+            "ordo-write/src/creator_access.rs",
+            "the write protocol's own statement for the access row a create grants its \
+             creator, in a file of its own so the backfill worker grants with the same one. \
+             It renders SQL and sends none: `write.rs` stages the row's command in the \
+             create's group, and the worker logs a create for each row it lands",
+        ),
+        (
+            "ordo-evolution/src/creator_grants.rs",
+            "a step that adds `acl` to an entity with rows (A6): the delete of access rows \
+             that step granted and nobody wrote since, at a revert or when their maker has \
+             left. The backfill worker runs it and logs a delete with the before image for \
+             each, in the same transaction",
         ),
         (
             "ordo-exec/src/overlay.rs",

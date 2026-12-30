@@ -409,3 +409,15 @@ fn a_mark_names_where_it_is_written() {
     assert_eq!(r.errors[0].mark.text(), "people.fullName prev(first, last)");
     assert!(r.errors[0].mark.line > 0);
 }
+
+/// While both versions write, the database fills the renamed column. A
+/// default worked out at the write is not there to fill it.
+#[test]
+fn a_required_rename_needs_a_literal_default_and_not_a_word() {
+    let issue = one_error(
+        "entity people {\n  met: datetime\n}",
+        "entity people {\n  seen: datetime = now prev(met)\n}",
+    );
+    assert_eq!(issue.class, "prev_default_required");
+    assert!(issue.fix.contains("literal"), "{}", issue.fix);
+}

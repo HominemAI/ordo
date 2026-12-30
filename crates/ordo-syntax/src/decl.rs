@@ -922,7 +922,64 @@ pub struct ParamDecl {
     /// compile error: filling from a clock is the nondeterminism the flag
     /// forbids.
     pub filled: bool,
+    /// `$lines: list of { product: id, qty: int <= 1000 } <= 100`: the
+    /// element's shape and the op's own limit (`plan-each-list-parameter.md`).
+    ///
+    /// The value rides a call as a JSON document, so `ty` is
+    /// [`ScalarTy::Json`] when this is set. A list is a parameter type of a
+    /// write op only, so it is a fact beside the type and not a member of
+    /// `ScalarTy`, which every field and every expression shares. Its value
+    /// is read through its elements (`$lines.product`) and never whole.
+    pub list: Option<ListTy>,
     pub span: Span,
+}
+
+/// The most elements `<= N` may declare on a list parameter, and the most
+/// `ORDO_LIST_MAX_ELEMENTS` may be set to.
+pub const LIST_MAX_ELEMENTS_CAP: u32 = 10_000;
+
+/// `list of { <field>: <type>, … } [<= N]` (DL §2 Parameters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListTy {
+    /// The element's fields: each a parameter declaration without the `$`.
+    pub fields: Vec<ParamDecl>,
+    /// `<= N`: the op's own limit on the number of elements. The setting
+    /// `ORDO_LIST_MAX_ELEMENTS` applies as well, and the smaller wins.
+    pub max: Option<u32>,
+}
+
+/// The name an element's field has as a parameter: `$lines.qty` is the
+/// parameter `lines.qty`. A `.` cannot appear in a name an author declares,
+/// so it collides with nothing. A routine's `each ->` names its row's
+/// fields the same way.
+pub fn element_param(list: &str, field: &str) -> String {
+    format!("{list}.{field}")
+}
+
+/// The declaration `$name` refers to: a parameter, or for `list.field` the
+/// element's field.
+pub fn declared_param<'a>(params: &'a [ParamDecl], name: &str) -> Option<&'a ParamDecl> {
+    if let Some(p) = params.iter().find(|p| p.name.name == name) {
+        return Some(p);
+    }
+    let (list, field) = name.split_once('.')?;
+    params
+        .iter()
+        .find(|p| p.name.name == list)?
+        .list
+        .as_ref()?
+        .fields
+        .iter()
+        .find(|f| f.name.name == field)
+}
+
+/// The `$list each ->` block a write statement belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EachOf {
+    /// The list parameter whose elements the block runs over.
+    pub list: Ident,
+    /// Which block of the op, from 0: two blocks over one list are two.
+    pub block: u32,
 }
 
 /// Registration flags (engine-plan G9). Reserved words, so an op named
@@ -977,6 +1034,11 @@ pub enum WriteStmt {
         entity: Ident,
         cond: Option<Condition>,
         fields: Vec<(Ident, Expr)>,
+        /// The `$list each ->` block this statement is in, when it is in
+        /// one: it runs once for each element. Carried on the statement
+        /// and not as a wrapper around it, for the reason `binding` is:
+        /// everything that asks what an op writes must keep seeing it.
+        each: Option<EachOf>,
         span: Span,
     },
     Del {
@@ -1006,8 +1068,27 @@ pub enum WriteStmt {
         /// addressed delete, which is refused with the child count. A
         /// forgotten `subtree` under-deletes; it can never over-delete.
         subtree: bool,
+        /// See [`WriteStmt::Set::each`].
+        each: Option<EachOf>,
         span: Span,
     },
+}
+
+impl WriteStmt {
+    /// The `$list each ->` block this statement is in, when it is in one.
+    pub fn each(&self) -> Option<&EachOf> {
+        match self {
+            WriteStmt::Set { each, .. } | WriteStmt::Del { each, .. } => each.as_ref(),
+        }
+    }
+
+    /// This statement as one of the block `of`.
+    pub(crate) fn within(mut self, of: &EachOf) -> WriteStmt {
+        match &mut self {
+            WriteStmt::Set { each, .. } | WriteStmt::Del { each, .. } => *each = Some(of.clone()),
+        }
+        self
+    }
 }
 
 /// An op body is a read pipeline or a write group — never both. A write

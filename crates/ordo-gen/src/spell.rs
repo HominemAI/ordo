@@ -151,9 +151,8 @@ pub fn keyword(k: Keyword) -> Spelling {
         Keyword::Set => Offered("w.set"),
         Keyword::Del => Offered("w.del"),
         Keyword::Subtree => Offered(".subtree"),
-        // A routine's `<pipeline> each -> <writes>` body. `each` over a
-        // `list of { … }` parameter is [lean] (definition-language.md §1)
-        // and does not parse; the word is offered for the form that does.
+        // A routine's `<pipeline> each -> <writes>` body, and a block over a
+        // `list of { … }` parameter.
         Keyword::Each => Offered("each"),
 
         // ── declarations, clauses and field modifiers ──

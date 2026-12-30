@@ -623,6 +623,15 @@ assets and reminders, editorial approval, and invitations. Test credentials
 are kept only under the ignored stack directory. The bootstrap origin is
 separate so Playwright cannot mistake early startup for a ready test stack.
 
+### The shopfront suite
+
+`examples/shopfront/e2e` drives the login page, the shop and the staff console
+in Chromium and Firefox, in the job `shopfront e2e` of `examples-e2e.yml`. Its
+stack is one door on 4860, the identity service on 4864 and the pages on 5400
+to 5402. It runs `dev/seed.mjs`, so every order the seed places covers
+`placeOrder` with a list. A test makes a member staff with
+`seed.mjs make-staff`. The coverage run leaves this suite out.
+
 ### Routine runs on 2 replicas
 
 `e2e/tests/api/routine-runs.spec.ts` guards change-triggered routine runs.

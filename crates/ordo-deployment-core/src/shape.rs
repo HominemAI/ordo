@@ -233,6 +233,8 @@ fn placeholder(ty: &ParamTy) -> Option<&'static str> {
         ParamTy::Uri => Some("\"https://example.invalid/probe\""),
         // The empty document, as the string literal a call carries it in.
         ParamTy::Json => Some("\"{}\""),
+        // An empty list: its block runs 0 times.
+        ParamTy::List { .. } => Some("\"[]\""),
         // Duration literals carry a unit that belongs to the declaration,
         // not to the type inventory the door sees. Rather than guess one,
         // the op is named undescribable and stays visible in the report.
@@ -268,6 +270,10 @@ fn probe_call(spec: &OpSpec) -> Option<String> {
 ///
 /// A table or column missing outright is drift, reported and refused by the
 /// drift gate, and is not repeated here.
+///
+/// A column a later version made optional (B6) is not gone: the host holds
+/// each write of a version that requires it to a value (`$held`), and a
+/// tenant whose rows hold none does not go back to such a version.
 pub async fn never_null_gone(
     pool: &Pool,
     schema: &ordo_schema::Schema,
@@ -306,10 +312,15 @@ pub async fn never_null_gone(
         .filter_map(|r| r.into_iter().next().flatten())
         .collect();
 
+    let relaxed = pool.relaxed_in(pool.schema()).await?;
+
     let mut gone = Vec::new();
     for (table, columns) in ordo_sema::not_null_columns(schema).iter() {
         for column in columns {
-            if nullable.contains(&(table.clone(), column.clone())) {
+            let given_up = relaxed
+                .iter()
+                .any(|r| r.entity == *table && r.column == *column);
+            if nullable.contains(&(table.clone(), column.clone())) && !given_up {
                 gone.push(format!(
                     "`{table}`.`{column}` allows nulls; the program compares it as never \
                      null. Set it NOT NULL."

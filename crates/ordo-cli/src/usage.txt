@@ -431,15 +431,18 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       the object store from ORDO_BLOB_STORE, the same two sources `ordo
       keys` and the server itself read. Reports each handle's outcome and
       exits 3 on the first one the chain and the object disagree about.
-  ordo checkpoint --space <spc> [--control-db <name>]
+  ordo checkpoint --direct --space <spc> [--db <name>] [--control-db <name>]
       verify the suffix and sign a marker at the current head, under
       ORDO_CHECKPOINT_KEY / ORDO_CHECKPOINT_KEY_ID. Prints the verifying
       key to publish; receivers need nothing else. Every signed head is
       also recorded in the control database's $chainwitness, which a
       restore of the space cannot roll back; --control-db names that
       database and defaults to --db. A witness that cannot be written
-      signs nothing.
-  ordo checkpoint --security (--space <spc> | --deployment)
+      signs nothing. This command opens the database from this machine,
+      because its signing key is kept apart from the server on purpose.
+      The use is recorded in the control database, and on the security
+      log at the next boot.
+  ordo checkpoint --direct --security (--space <spc> | --deployment)
       the same act for the SECURITY stream, under its own key
       (ORDO_SECURITY_CHECKPOINT_KEY / _KEY_ID). --security selects the
       artifact rather than adding one: reading both in one command is
@@ -507,14 +510,19 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       (`std.deployment.tenants`). Quarantine, the connection budget and
       installed credential labels are a replica's own state and are not
       here — see /health/ready.
-  ordo revert     <dir|file.ordo> --space <spc> --group <id> --as <principal>
-                  [--dry-run]
+  ordo revert     --space <spc> --group <id> [--as <member>] [--dry-run]
+                  --host <h> --home <s>
       apply the inverse of a command group as NEW history, in one
-      transaction, with every touched row checked against `--as`'s WRITE
-      guard before and after. History is never rewritten.
-      `--as` is asserted, not authenticated: this is a deployment owner tool
-      holding database credentials. It checks authorization, not
-      identity. See the `deployment` module docs.
+      transaction, on the version and keys the space is served with.
+      History is never rewritten. The deployment owner runs it, and the
+      space's log and the security log name them. Every touched row is
+      checked against a WRITE guard before and after: `--as` names the
+      member whose access is asked, and without it yours is. A group that
+      changed members, roles or groups is refused: those have their own
+      commands. `--dry-run` makes every check and shows the rows and
+      fields it would write. Both ask you to reauth, and both are on the
+      security log, because they show the space's values. `--space` names
+      the tenant; `--home` or ORDO_SPACE is the deployment's own space.
 
 limits and metering:
   ordo quota set  --space <spc> --quantity <requests|rows_returned>

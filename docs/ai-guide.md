@@ -312,6 +312,27 @@ op startProject($name: text(120), $first: text, $today: date) =
 - Several statements in one op are one atomic group.
 - `let x = set ...` binds a create only. `x.id` is usable in later
   statements of the same op.
+- **Many rows in one call**: a `list of { ... }` param, and a block that
+  runs once for each element. `$tags.label` is the element's field; a bare
+  name is still the row's own. What runs once goes before the block.
+
+```ordo
+op addTags($project: id, $tags: list of { label: text(40) } <= 50) =
+  $tags each ->
+    set tags { project: $project, label: $tags.label }
+```
+
+- **Splitting a total**: `amount: allocate($total, $shares.weight)` in a
+  block is this element's part. The parts sum to `$total` exactly; dividing
+  and rounding loses a cent. `$total` is a `money` param, `weight` an `int`
+  field of the element. A third argument names who takes the odd cent:
+  `largestRemainder` (default), `first`, `last`, `largestShare`.
+- A block's statement writes at most 1 row for each element: no
+  `set e(condition)` or `del e(condition)` in it. A list is a write op's
+  only, and never a `public` op's.
+- One bad element refuses the whole call. The refusal's `param` names it,
+  from 0: `tags[2].label`. A list holds at most 500 elements unless the
+  deployment owner changed `ORDO_LIST_MAX_ELEMENTS`.
 
 ## Functions and secrets
 
@@ -403,6 +424,7 @@ or a drop is refused by name.
 | a role check in code | the role's op list (`guards-and-roles.md`) |
 | `created_at DEFAULT now()` | a `$today: date` param the page sends |
 | a transaction | several statements in one op |
+| `INSERT ... VALUES (...), (...)` | a `list of { ... }` param and `$list each ->` |
 
 # The rules generated code drifts on
 
@@ -410,10 +432,12 @@ Each rule below is one `ordo check` refuses, or one that compiles and means
 something other than what was meant. The examples add to the `studio`
 program in `language.md`.
 
-**`today` and `now` are not values.** Take the date as a param.
+**`today`, `now` and `newid` are defaults of a field, never values in an op.**
+For the day a row is created, declare `posted: date = today` and leave the
+field out of the `set`. In an op, take the date as a param.
 
 ```ordo-refused
-# refused: unknown_field
+# refused: default_word_in_op
 op stale = notes(posted <= today)[body]
 ```
 
@@ -836,7 +860,11 @@ export function NewNote({ project, onDone }: { project: string; onDone: () => vo
   `undefined` and `null`.
 - `f.kind`: `scalar`, `enum` (`f.options`), `reference`
   (`await form.searchCandidates(f.name)` gives rows for a picker), `json`,
-  `rev` (hidden).
+  `list`, `rev` (hidden).
+- A `list` param has no input to generate. Show `f.notice`, which says so,
+  or draw a row of inputs per element and set the whole array:
+  `form.setValue('lines', [{ product, quantity: 2 }])`. A refusal names the
+  element: `param` is `lines[1].quantity`, or `lines[1]`.
 - For a CAS form: `add.commit(form.params, row.rev)`.
 
 ## Platform ops
@@ -1220,7 +1248,7 @@ front). Hooks give the same detail as `refusal` (`.class`, `.message`,
 | `not_found` | absent, or guarded from you | reload |
 | `cas_miss` | someone changed the row first | reload, show the new state |
 | `access_guard` | you may read the row but not write it | show the message |
-| `check_violation`, `bound_violation`, `invalid_param`, `missing_param` | bad input | show the message by its `param` |
+| `check_violation`, `bound_violation`, `invalid_param`, `missing_param` | bad input | show the message by its `param`; in a list param it names the element, `lines[2].qty` |
 | `duplicate` | a `unique` value is taken | show the message |
 | `server_busy`, `serialization_conflict`, `tenant_not_ready` | transient | the client already retried; show the message |
 

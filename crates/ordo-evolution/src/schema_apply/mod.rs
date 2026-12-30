@@ -101,6 +101,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+mod acl;
 mod applying;
 mod assessed;
 mod choices;
@@ -109,19 +110,23 @@ mod execution;
 mod fail;
 mod forward;
 mod map;
+mod migration_value;
 mod naming;
 mod planning;
 mod probes;
 mod program;
 mod recording;
+mod relax;
 mod rename;
 mod seal;
 mod split_move;
 mod state;
 mod statement;
 mod steps;
+mod tree;
 mod triaging;
 
+pub use acl::gained_acl;
 pub use applying::{
     all_safe, apply, apply_planned, apply_safe, apply_with, safe_changes_enabled,
     safe_changes_value, Applied, ApplyRefusal, ExecFailed, SafeApply, SAFE_CHANGES_SETTING,
@@ -152,6 +157,8 @@ pub use recording::{
     check_held, execute_recorded, land_step, record, record_step, Landing, NotLanded, NotRecorded,
     Record, Sent,
 };
+pub use relax::{no_value_in, still_missing, NoValue};
+pub(crate) use relax::{required_of, requires_what_is_optional};
 pub use rename::{
     is_rename_record, land_entity_rename, link_reference_name, references_into, rename_field_steps,
 };
@@ -160,7 +167,9 @@ pub use seal::{
     reindex_column, reindex_end, restore_kept_indexes, seal_column, trade_kept, KeptIndex,
 };
 pub use split_move::{move_pick, unmatched};
-pub use state::{create_schema, holds, schema_state, Created, NotHeld, SchemaState};
+pub use state::{create_schema, holds, schema_state, state_of, Created, NotHeld, SchemaState};
 pub use statement::{Phase, Refused, Step};
 pub use steps::{after_step, BackfillStep, Held, HeldKind, MapStep, ReverseSet, REVERSE_FILL_CODE};
+pub(crate) use tree::trees_flat_in;
+pub use tree::TreePlaces;
 pub use triaging::{triage, triage_counted, triage_with, Triaged};

@@ -55,6 +55,13 @@ describe('a round trip per terminal verb', () => {
     // §1: `Idempotency-Key` is honored on POST/DELETE.
     expect(door.last.headers['Idempotency-Key']).toBe('idem-0');
   });
+
+  it('.commit() on a delete that takes a list: the list is JSON text in the query', async () => {
+    const door = new MockDoor().program({ body: { op: 'std.tasks.delete', mode: 'deletes', rows: [] } });
+    const gone = [{ id: 'task_1' }, { id: 'task_2' }];
+    await client(door).commit('std.tasks.delete', { params: { id: 'task_0', gone } });
+    expect(JSON.parse(door.last.query.get('gone') ?? '')).toEqual(gone);
+  });
 });
 
 describe('the terminal-verb contract is enforced, not merely documented', () => {

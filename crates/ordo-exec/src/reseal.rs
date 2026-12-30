@@ -257,6 +257,12 @@ pub enum ResealError {
     },
     /// A pass over the epoch new writes seal under would never terminate.
     EpochIsCurrent(Epoch),
+    /// The space's rows are in a database of its own, so a count over the
+    /// one the keys are in is 0 whatever the tenant holds. See [`countable`].
+    RowsElsewhere {
+        space: String,
+        db: String,
+    },
     /// A stored value did not decode as Postgres hex, or an object's
     /// header did not decode as one.
     Malformed {
@@ -280,6 +286,13 @@ impl std::fmt::Display for ResealError {
             ResealError::EpochIsCurrent(e) => write!(
                 f,
                 "re-seal: epoch {e} is the one new writes seal under; rotate first"
+            ),
+            ResealError::RowsElsewhere { space, db } => write!(
+                f,
+                "the rows of `{space}` are in its own database `{db}`, and this command reads \
+                 only the database the keys are in. Counting and re-sealing a tenant's own \
+                 database is not built yet, so what is still under an old epoch is not known. \
+                 Keep every epoch. Nothing was changed"
             ),
             ResealError::Malformed { at } => {
                 write!(f, "re-seal: `{at}` does not decode as stored")
@@ -309,6 +322,7 @@ impl ordo_fault::Faulty for ResealError {
             ResealError::Key(e) => e.class(),
             ResealError::Store(e) if e.class().is_busy() => FaultClass::Retryable,
             ResealError::Store(e) => e.class(),
+            ResealError::RowsElsewhere { .. } => FaultClass::Refused,
             _ => FaultClass::Broken,
         }
     }
@@ -522,6 +536,27 @@ pub async fn remaining(
     })
 }
 
+/// Whether [`remaining`] over `pool` can answer for `space`: `Ok` when the
+/// space's rows are in that database, [`ResealError::RowsElsewhere`] when the
+/// tenant directory there names another one.
+///
+/// Asked before a count is believed. Over a tenant with a database of its own
+/// every count is 0, which reads as "nothing is under this epoch" and would
+/// destroy the key of live data. A database with no directory has no such
+/// tenant.
+pub async fn countable(pool: &Pool, space: &SpaceId) -> Result<(), ResealError> {
+    if !pool.table_exists(crate::spacedb::SPACEDB_TABLE).await? {
+        return Ok(());
+    }
+    match crate::spacedb::lookup(pool, space).await? {
+        None => Ok(()),
+        Some(own) => Err(ResealError::RowsElsewhere {
+            space: space.0.clone(),
+            db: own.db,
+        }),
+    }
+}
+
 // ── the gate ─────────────────────────────────────────────────────────────
 
 /// K2's answer to "may this epoch be destroyed".
@@ -547,6 +582,8 @@ pub enum Gate {
 /// or out of it. The horizon is therefore not consulted separately, and
 /// the confirmation prints the one thing the pass cannot reach, which is
 /// a backup taken before it finished.
+///
+/// A space whose rows are in another database is refused ([`countable`]).
 pub async fn destroy_gate(
     pool: &Pool,
     schema: &Schema,
@@ -557,6 +594,7 @@ pub async fn destroy_gate(
     if keys.current_epoch(space)? == epoch {
         return Ok(Gate::Current);
     }
+    countable(pool, space).await?;
     let left = remaining(pool, schema, space, epoch).await?;
     if let Some((population, count)) = left.first_nonzero() {
         return Ok(Gate::Refused { population, count });

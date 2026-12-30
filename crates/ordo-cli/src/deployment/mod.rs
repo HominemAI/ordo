@@ -83,7 +83,7 @@ mod version_settings;
 mod versions;
 
 pub(crate) use apply::{direct_peer_client, render_apply, served_version};
-pub(crate) use connect::{attachment, connect};
+pub(crate) use connect::connect;
 pub use dispatch::{run, run_with_input};
 pub(crate) use door::{door_only, tenant_door, DOOR_FLAGS};
 pub use flags::Flags;

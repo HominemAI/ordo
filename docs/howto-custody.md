@@ -182,9 +182,19 @@ destroyed. Destroy only after a backup taken since the re-seal completed.
 to proceed: add `--confirm acme:3`
 ```
 
-**A tenant with a database of its own is refused.** The command counts in the database the keys are in, and such a tenant's rows are not there, so it cannot tell whether live values still need the epoch. It says so and destroys nothing. Keep the epoch: a retired one stays readable.
-
 The token names the space and the epoch, so a command copied from another space refuses. With the token, the wrapped DEK is deleted, and every envelope still sealed under it anywhere (a captured copy, an old backup) can never be opened again: this is the post-compromise recovery the envelope design exists for, and the same property that makes losing key material unrecoverable. The destruction is recorded in the space's security-event stream.
+
+### A tenant with a database of its own
+
+Counting and re-sealing a tenant's own database is not built yet. The keys are in the control database and such a tenant's rows are not, so these commands cannot tell what is still under an old epoch. Each says so and names the tenant's database:
+
+| Command | What it does for such a tenant |
+|---|---|
+| `status` | lists the epochs, and gives no counts and no standing |
+| `reseal` | refuses, and enqueues nothing |
+| `destroy` | refuses, and destroys nothing |
+
+`rotate` mints the next epoch and new writes seal under it. The pass it enqueues does not move the tenant's rows, and the counts it prints are not the tenant's. Keep every epoch: the old ones are still needed to read the rows.
 
 ### What the pass never does
 

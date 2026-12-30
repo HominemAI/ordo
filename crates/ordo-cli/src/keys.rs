@@ -578,6 +578,25 @@ fn iso_date(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// What `status` can say of a space whose rows it cannot count: the epochs
+/// there are, and why nothing is said about what is under them.
+fn uncounted(s: &Session, why: &reseal::ResealError) -> Outcome {
+    let epochs = match s.rt.block_on(keystore::epochs(&s.pool, &s.space)) {
+        Ok(v) => v,
+        Err(e) => return Outcome::failed(format!("{e}\n")),
+    };
+    Outcome::ok(format!(
+        "space    {}\ncurrent  epoch {}\nepochs   {}\nnote     {why}\n",
+        s.space.0,
+        s.provider.current_epoch(&s.space).unwrap_or(0),
+        epochs
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    ))
+}
+
 /// `ordo keys status --space <s> --as <who>`
 ///
 /// Current epoch; every live epoch with its four counts and what stands
@@ -591,6 +610,11 @@ fn status(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(s) => s,
         Err(o) => return o,
     };
+    match s.rt.block_on(reseal::countable(&s.pool, &s.space)) {
+        Ok(()) => {}
+        Err(why @ reseal::ResealError::RowsElsewhere { .. }) => return uncounted(&s, &why),
+        Err(e) => return Outcome::failed(format!("{e}\n")),
+    }
     let (schema, note) = match deployed_schema(&s) {
         Ok(v) => v,
         Err(o) => return o,
@@ -752,6 +776,9 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(s) => s,
         Err(o) => return o,
     };
+    if let Err(e) = s.rt.block_on(reseal::countable(&s.pool, &s.space)) {
+        return Outcome::failed(format!("{e}\n"));
+    }
     let (schema, note) = match deployed_schema(&s) {
         Ok(v) => v,
         Err(o) => return o,
@@ -835,9 +862,8 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
 /// population by name with the count; prints the consequence and asks
 /// for the token; destroys; records.
 ///
-/// The count reads the database the keys are in. A tenant with a database of
-/// its own has no rows there, so its count is always 0 and says nothing: the
-/// command refuses it before counting.
+/// The gate itself refuses a tenant whose rows are in a database of its own,
+/// which it cannot count.
 fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(LIFECYCLE_FLAGS) {
         return Outcome::usage(e);
@@ -851,26 +877,6 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(s) => s,
         Err(o) => return o,
     };
-    let tenant = ordo_commandlog::SpaceId(s.space.0.clone());
-    match s
-        .rt
-        .block_on(crate::deployment::attachment(&s.pool, &tenant))
-    {
-        Ok(None) => {}
-        Ok(Some(own)) => {
-            return Outcome::failed(format!(
-                "refused: the rows of `{0}` are in its own database `{1}`, and this command \
-                 counts what is still under epoch {epoch} only in `{2}`, where the keys are. \
-                 It cannot tell whether live values need this key. Nothing was destroyed\n  \
-                 there is no command yet that counts a tenant's own database, so keep the \
-                 epoch: a retired one stays readable\n",
-                s.space.0,
-                own.db,
-                s.pool.config().db,
-            ))
-        }
-        Err(o) => return o,
-    }
     let (schema, note) = match deployed_schema(&s) {
         Ok(v) => v,
         Err(o) => return o,

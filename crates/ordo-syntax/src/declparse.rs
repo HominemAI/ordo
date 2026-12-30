@@ -3423,14 +3423,19 @@ fn op_decl(p: &mut Parser) -> Result<OpDecl, ParseError> {
     skip_newlines(p);
     // A body opening with `set`/`del` — or with a `let` bound to one — is a
     // write group; statements chain until the next declaration.
-    if starts_write_stmt(p) {
+    if starts_write_stmt(p) || starts_each_block(p) {
         let mut writes = Vec::new();
-        loop {
+        while starts_write_stmt(p) {
             writes.push(write_stmt(p)?);
             skip_newlines(p);
-            if !starts_write_stmt(p) {
-                break;
-            }
+        }
+        // `$lines each ->` and its statements. A block runs to the next
+        // one or to the end of the op, so what runs once comes first and
+        // blocks cannot nest.
+        let mut block = 0;
+        while starts_each_block(p) {
+            each_block(p, block, &mut writes)?;
+            block += 1;
         }
         let span = start.to(p.tok().span);
         return Ok(OpDecl {
@@ -3479,6 +3484,40 @@ fn starts_write_stmt(p: &Parser) -> bool {
         }
         _ => false,
     }
+}
+
+/// Does a `$list each ->` block start here?
+fn starts_each_block(p: &Parser) -> bool {
+    matches!(p.peek(), TokenKind::Param(_))
+        && matches!(p.peek_at(1), TokenKind::Keyword(Keyword::Each))
+}
+
+/// `$lines each ->` and the statements it runs for each element, added to
+/// `writes`.
+fn each_block(p: &mut Parser, block: u32, writes: &mut Vec<WriteStmt>) -> Result<(), ParseError> {
+    let t = p.bump();
+    let TokenKind::Param(name) = t.kind else {
+        unreachable!("`starts_each_block` saw a parameter");
+    };
+    let of = EachOf {
+        list: Ident { name, span: t.span },
+        block,
+    };
+    p.bump(); // `each`
+    p.expect(&TokenKind::Arrow, "`->` after `each`")?;
+    skip_newlines(p);
+    if !starts_write_stmt(p) {
+        return Err(p.err_here(format!(
+            "`${} each ->` runs write statements, so a `set` or a `del` follows it; blocks do \
+             not nest",
+            of.list.name
+        )));
+    }
+    while starts_write_stmt(p) {
+        writes.push(write_stmt(p)?.within(&of));
+        skip_newlines(p);
+    }
+    Ok(())
 }
 
 fn write_stmt(p: &mut Parser) -> Result<WriteStmt, ParseError> {
@@ -3555,6 +3594,7 @@ fn write_stmt(p: &mut Parser) -> Result<WriteStmt, ParseError> {
             entity,
             cond,
             subtree,
+            each: None,
             span: start.to(end),
         });
     }
@@ -3568,6 +3608,18 @@ fn write_stmt(p: &mut Parser) -> Result<WriteStmt, ParseError> {
         p.bump();
         cond = Some(p.condition()?);
         p.expect(&TokenKind::RParen, "`)` closing the condition")?;
+    }
+    // The spelling the reference used to show and nothing ever parsed.
+    if matches!(p.peek(), TokenKind::Keyword(Keyword::Each)) {
+        let list = match p.peek_at(1) {
+            TokenKind::Param(n) => n.clone(),
+            _ => "list".to_string(),
+        };
+        return Err(p.err_here(format!(
+            "a write over a list names the list first: `${list} each -> set {} {{ … }}`, and \
+             an element's field is `${list}.<field>`",
+            entity.name
+        )));
     }
     p.expect(&TokenKind::LBrace, "`{` opening the field block")?;
     let mut fields = Vec::new();
@@ -3590,6 +3642,7 @@ fn write_stmt(p: &mut Parser) -> Result<WriteStmt, ParseError> {
         entity,
         cond,
         fields,
+        each: None,
         span: start.to(end.span),
     })
 }
@@ -3648,6 +3701,21 @@ fn param_decl(p: &mut Parser) -> Result<ParamDecl, ParseError> {
         span: t.span,
     };
     p.expect(&TokenKind::Colon, "`:` after the parameter name")?;
+    // `list` and `of` are words here and nowhere else, so a field or an
+    // entity of either name stays legal.
+    if at_word(p, 0, "list") {
+        let list = list_ty(p, &name.name)?;
+        return Ok(ParamDecl {
+            span: name.span,
+            name,
+            ty: ScalarTy::Json,
+            max: None,
+            text_max: None,
+            default: None,
+            filled: false,
+            list: Some(list),
+        });
+    }
     let (ty, text_max) = scalar_ty(p)?;
     let max = param_bound(p, ty)?;
     // `filled` — DL §2 Parameters, "`filled` — the SDK-supplied marker
@@ -3686,8 +3754,159 @@ fn param_decl(p: &mut Parser) -> Result<ParamDecl, ParseError> {
         text_max,
         default,
         filled,
+        list: None,
         span,
     })
+}
+
+/// Is the token `n` ahead the contextual word `w`?
+fn at_word(p: &Parser, n: usize, w: &str) -> bool {
+    matches!(p.peek_at(n), TokenKind::Ident(i) if i == w)
+}
+
+/// `list of { product: id, qty: int <= 1000 } [<= N]`.
+///
+/// An element is a flat record of named scalars. A field takes the bound
+/// and the default a parameter of its type takes, and nothing else: no
+/// `filled`, no document, no file and no list inside a list.
+fn list_ty(p: &mut Parser, param: &str) -> Result<ListTy, ParseError> {
+    const SPELLING: &str = "`list of { <field>: <type>, … }`";
+    let word = p.bump(); // `list`
+    if !at_word(p, 0, "of") {
+        return Err(p.err_at(
+            word.span,
+            format!("a list parameter says what its elements are: {SPELLING}"),
+        ));
+    }
+    p.bump(); // `of`
+    if !matches!(p.peek(), TokenKind::LBrace) {
+        return Err(p.err_here(format!(
+            "a list's element is a record of named fields: {SPELLING}. A list of ids is \
+             `list of {{ id: id }}`"
+        )));
+    }
+    p.bump();
+    let mut fields: Vec<ParamDecl> = Vec::new();
+    loop {
+        if let TokenKind::Param(n) = p.peek() {
+            let m = format!("an element's field is declared without the `$`: `{n}: …`");
+            return Err(p.err_here(m));
+        }
+        let name = ident(p, "a field of the list's element")?;
+        if fields.iter().any(|f| f.name.name == name.name) {
+            return Err(p.err_at(
+                name.span,
+                format!("the elements of `${param}` declare `{}` twice", name.name),
+            ));
+        }
+        p.expect(&TokenKind::Colon, "`:` after the element's field name")?;
+        if at_word(p, 0, "list") {
+            return Err(p.err_here("a list's element holds no list: its fields are scalars"));
+        }
+        let at = p.tok().span;
+        let (ty, text_max) = scalar_ty(p)?;
+        if matches!(ty, ScalarTy::Json | ScalarTy::Blob) {
+            return Err(p.err_at(
+                at,
+                format!(
+                    "a list's element holds no `{0}`: `{1}` is `text`, `int`, `money`, \
+                     `decimal`, `bool`, `date`, `datetime`, `duration`, `id` or `uri`",
+                    ty.as_str(),
+                    name.name
+                ),
+            ));
+        }
+        let max = param_bound(p, ty)?;
+        if matches!(p.peek(), TokenKind::Keyword(Keyword::Filled)) {
+            return Err(p.err_here(
+                "`filled` marks a parameter, not a field of a list's element: the caller sends \
+                 every element whole",
+            ));
+        }
+        let mut default = None;
+        if matches!(p.peek(), TokenKind::Eq) {
+            p.bump();
+            let start = p.tok().span;
+            let e = p.expr()?;
+            if !is_literal(&e) {
+                return Err(p.err_at(
+                    start.to(e.span()),
+                    format!(
+                        "the default of `{}` is a literal: an element's field cannot be \
+                         computed",
+                        name.name
+                    ),
+                ));
+            }
+            default = Some(e);
+        }
+        fields.push(ParamDecl {
+            span: name.span,
+            name,
+            ty,
+            max,
+            text_max,
+            default,
+            filled: false,
+            list: None,
+        });
+        if matches!(p.peek(), TokenKind::Comma) {
+            p.bump();
+            continue;
+        }
+        break;
+    }
+    p.expect(&TokenKind::RBrace, "`}` closing the list's element")?;
+    if matches!(p.peek(), TokenKind::GtEq) {
+        return Err(p.err_here("a list's limit is `<= <n>`; it has no minimum"));
+    }
+    let mut max = None;
+    if matches!(p.peek(), TokenKind::LtEq) {
+        p.bump();
+        max = match p.peek().clone() {
+            TokenKind::Int(n) if (1..=i128::from(LIST_MAX_ELEMENTS_CAP)).contains(&n) => {
+                p.bump();
+                Some(n as u32)
+            }
+            other => {
+                return Err(p.err_here(format!(
+                    "a list's limit counts elements, so it is a whole number from 1 to \
+                     {LIST_MAX_ELEMENTS_CAP}, found {}",
+                    match &other {
+                        TokenKind::Int(n) => format!("`{n}`"),
+                        t => describe(t),
+                    }
+                )))
+            }
+        };
+    }
+    match p.peek() {
+        TokenKind::Eq => Err(p.err_here(format!(
+            "`${param}` is a list and has no default: a caller with nothing to send sends `[]`"
+        ))),
+        TokenKind::Keyword(Keyword::Filled) => Err(p.err_here(format!(
+            "`${param}` is a list, and `filled` marks a `date` or a `datetime`"
+        ))),
+        _ => Ok(ListTy { fields, max }),
+    }
+}
+
+/// A literal, a negated number, or `null`.
+fn is_literal(e: &Expr) -> bool {
+    match e {
+        Expr::IntLit { .. }
+        | Expr::DecimalLit { .. }
+        | Expr::StrLit { .. }
+        | Expr::DateLit { .. }
+        | Expr::DatetimeLit { .. }
+        | Expr::DurationLit { .. }
+        | Expr::BoolLit { .. }
+        | Expr::NullLit { .. } => true,
+        Expr::Neg { expr, .. } => {
+            matches!(**expr, Expr::IntLit { .. } | Expr::DecimalLit { .. })
+        }
+        _ => false,
+    }
 }
 
 /// `<= <literal>` after a parameter's type (DL §2 Parameters).

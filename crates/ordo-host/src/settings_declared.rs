@@ -203,6 +203,14 @@ pub const JSON_MAX_DEPTH: Number = Number::new(
 )
 .at_least(1)
 .hint("A limit of 0 refuses every json document");
+/// The most elements a list parameter may carry.
+pub const LIST_MAX_ELEMENTS: Number = Number::new(
+    ordo_schema::list_limit::SETTING,
+    Unit::Count,
+    ordo_schema::list_limit::DEFAULT_MAX_ELEMENTS as u64,
+)
+.at_least(1)
+.at_most(ordo_syntax::LIST_MAX_ELEMENTS_CAP as u64);
 /// The file of extra key abbreviations.
 pub const KEY_ABBREVIATIONS_ENV: &str = "ORDO_KEY_ABBREVIATIONS";
 
@@ -346,6 +354,7 @@ pub static NUMBERS: &[Number] = &[
     SHARE_LINK_DEFAULT,
     JSON_MAX_BYTES,
     JSON_MAX_DEPTH,
+    LIST_MAX_ELEMENTS,
     SYNC_PAGE_ROWS,
     SYNC_PAGE_WAIT,
     PROVIDER_HANDOFF,
@@ -446,6 +455,7 @@ pub fn install_language_settings() {
         max_bytes: JSON_MAX_BYTES.checked() as usize,
         max_depth: JSON_MAX_DEPTH.checked() as usize,
     });
+    ordo_schema::list_limit::install(LIST_MAX_ELEMENTS.checked() as usize);
 }
 
 #[cfg(test)]
@@ -462,6 +472,8 @@ mod tests {
             ("ORDO_RESEAL_PAUSE_MS", "250ms", "of milliseconds"),
             ("ORDO_FN_RUN_RETENTION_DAYS", "3651", "from 1 to 3650"),
             ("ORDO_JSON_MAX_BYTES", "0", "refuses every json document"),
+            ("ORDO_LIST_MAX_ELEMENTS", "0", "from 1 to 10000"),
+            ("ORDO_LIST_MAX_ELEMENTS", "10001", "from 1 to 10000"),
             ("ORDO_SHARE_MAX_SECS", "0", "no ceiling"),
             ("ORDO_PG_TENANT_PORT", "65536", "from 1 to 65535"),
             ("ORDO_BRANCH_IDLE_LIST_AFTER", "soon", "<n>d"),

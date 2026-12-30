@@ -37,9 +37,18 @@
  * list of kinds that could drift from the parser's.
  */
 
-import { Body, Q, paramNode, type ParamsOf, type TypeSpec, type WriteLike } from './build.js';
+import {
+  Body,
+  ListEach,
+  ListParam,
+  paramNode,
+  type ParamsOf,
+  type Q,
+  type TypeSpec,
+  type WriteLike,
+} from './build.js';
 import type { PipelineNode, RoutineNode, RoutineTriggerNode, WriteStmtNode } from './ir.js';
-import { makeParams } from './value.js';
+import { makeParams, type Value } from './value.js';
 
 /** A routine's trigger, as the clause body prints it. */
 export type RoutineTrigger = RoutineTriggerNode;
@@ -210,12 +219,39 @@ export interface EachOptions {
 /**
  * `each ->`: run `writes` once for each row `q` produces. Inside the writes'
  * braces, and in an addressed delete's `id`, the names are the row's fields.
+ *
+ * Over an op's {@link ListParam}, `writes` is a function of the element:
+ * `each(p.shares, (s) => [b.set('shares', { member: s.member })])` prints
+ * `$shares each ->` and the element's field as `$shares.member`.
  */
-export function each(q: Q, writes: WriteLike | WriteLike[], options: EachOptions = {}): Each {
-  const statements = (Array.isArray(writes) ? writes : [writes]).map((w) => w.node());
-  if (statements.length === 0) {
-    throw new Error('each: `each ->` needs at least one write to run for each row');
+export function each(q: Q, writes: WriteLike | WriteLike[], options?: EachOptions): Each;
+export function each<F extends Record<string, TypeSpec>>(
+  list: ListParam<F>,
+  writes: (element: { readonly [K in keyof F]: Value }) => WriteLike | WriteLike[],
+): ListEach;
+export function each(
+  over: Q | ListParam,
+  writes: WriteLike | WriteLike[] | ((element: Record<string, Value>) => WriteLike | WriteLike[]),
+  options: EachOptions = {},
+): Each | ListEach {
+  const nodes = (w: WriteLike | WriteLike[], what: string): WriteStmtNode[] => {
+    const statements = (Array.isArray(w) ? w : [w]).map((s) => s.node());
+    if (statements.length === 0) {
+      throw new Error(`each: \`each ->\` needs at least one write to run for each ${what}`);
+    }
+    return statements;
+  };
+  if (over instanceof ListParam) {
+    if (typeof writes !== 'function') {
+      throw new Error(`each: over the list \`$${over.name}\`, the writes are a function of its element`);
+    }
+    return new ListEach(over.name, nodes(writes(over.element()), 'element'));
   }
+  if (typeof writes === 'function') {
+    throw new Error('each: over a pipeline, name the row\'s fields with `f`, not with a function');
+  }
+  const q = over;
+  const statements = nodes(writes, 'row');
   const peerAt = Object.entries(options.peerAt ?? {}).map(([peer, field]) => ({ peer, field }));
   return new Each(q.node(), statements, peerAt);
 }

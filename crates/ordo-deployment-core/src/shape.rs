@@ -233,6 +233,8 @@ fn placeholder(ty: &ParamTy) -> Option<&'static str> {
         ParamTy::Uri => Some("\"https://example.invalid/probe\""),
         // The empty document, as the string literal a call carries it in.
         ParamTy::Json => Some("\"{}\""),
+        // An empty list: its block runs 0 times.
+        ParamTy::List { .. } => Some("\"[]\""),
         // Duration literals carry a unit that belongs to the declaration,
         // not to the type inventory the door sees. Rather than guess one,
         // the op is named undescribable and stays visible in the report.

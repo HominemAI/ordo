@@ -44,6 +44,7 @@ fn dummy(ty: &ParamTy) -> &'static str {
         ParamTy::Json => "x",
         // A function's only; no op has one.
         ParamTy::Blob => "0123456789abcdef0123456789abcdef",
+        ParamTy::List { .. } => "[]",
     }
 }
 

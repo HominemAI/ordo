@@ -120,6 +120,12 @@ pub enum ExecFail {
     /// whose correlation names its work ([`triggers::Run::correlation`])
     /// reads it as "already done".
     AlreadyLogged(ordo_commandlog::AppendError),
+    /// Raised by the statements of one element of a list parameter
+    /// (`ordo_fault::Fail::At`). `fail` says what.
+    At {
+        element: ordo_fault::Element,
+        fail: Box<ExecFail>,
+    },
 }
 
 impl ExecFail {
@@ -127,6 +133,7 @@ impl ExecFail {
     pub fn pool_error(&self) -> Option<&PoolError> {
         match self {
             ExecFail::Pool(e) => Some(e),
+            ExecFail::At { fail, .. } => fail.pool_error(),
             ExecFail::Compile(_)
             | ExecFail::Venue(_)
             | ExecFail::Peer { .. }
@@ -141,6 +148,10 @@ impl ExecFail {
         match e {
             ordo_write::write::WriteFail::Store(f) => ExecFail::Pool(pool_of(f)),
             ordo_write::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
+            ordo_write::write::WriteFail::At { element, fail } => ExecFail::At {
+                element: element.clone(),
+                fail: Box::new(ExecFail::of_write(fail)),
+            },
         }
     }
 
@@ -205,6 +216,7 @@ impl std::fmt::Display for ExecFail {
             ExecFail::Peer { code, message } => write!(f, "{code}: {message}"),
             ExecFail::Pool(e) => write!(f, "{e}"),
             ExecFail::AlreadyLogged(e) => write!(f, "log_append_failed: {e}"),
+            ExecFail::At { element, fail } => f.write_str(&element.leads(&fail.to_string())),
         }
     }
 }

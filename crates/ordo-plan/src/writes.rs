@@ -26,7 +26,7 @@
 
 use ordo_schema::Schema;
 use ordo_sema::{Registry, SemaError};
-use ordo_syntax::decl::{OpBody, ScalarTy, WriteStmt};
+use ordo_syntax::decl::{OpBody, OpDecl, ScalarTy, WriteStmt};
 use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
 
 /// Where, if anywhere, an unconverted `decimal` is hiding in a write RHS.
@@ -203,7 +203,8 @@ pub fn no_default_on_create(entity: &str, written: &str, read: &str) -> String {
 /// real host-side check standing between the statement and the database,
 /// and a value the database computes arrives after all of them. Refusing
 /// here rather than at runtime means the op does not deploy.
-fn check_computed_rhs(schema: &Schema, op: &str, stmt: &WriteStmt) -> Result<(), SemaError> {
+fn check_computed_rhs(schema: &Schema, decl: &OpDecl, stmt: &WriteStmt) -> Result<(), SemaError> {
+    let op = &decl.name.name;
     let WriteStmt::Set { entity, fields, .. } = stmt else {
         return Ok(()); // `del` carries no braces.
     };
@@ -232,11 +233,19 @@ fn check_computed_rhs(schema: &Schema, op: &str, stmt: &WriteStmt) -> Result<(),
         // the write path answers with it on the LEFT of the colon, and the
         // right of the colon is the same braces and the same mistake.
         if let Some((bad, span)) = paths.iter().find(|(p, _)| e.field(&p.name).is_none()) {
+            // Inside `$lines each ->` the likeliest slip is the element's
+            // field written without its list.
+            let element = stmt
+                .each()
+                .map(|e| ordo_syntax::element_param(&e.list.name, &bad.name))
+                .filter(|n| ordo_syntax::declared_param(&decl.params, n).is_some())
+                .map(|n| format!(". The element's field is written `${n}`"))
+                .unwrap_or_default();
             return Err(SemaError {
                 code: "projection_unknown_field",
                 message: format!(
                     "`{op}` writes `{}.{}` from `{}`, and `{}` has no field `{}` — a \
-                     right-hand side names columns of the row being written",
+                     right-hand side names columns of the row being written{element}",
                     entity.name, f.name, bad.name, entity.name, bad.name,
                 ),
                 span: *span,
@@ -306,8 +315,10 @@ fn check_computed_rhs(schema: &Schema, op: &str, stmt: &WriteStmt) -> Result<(),
 }
 
 /// **`allocate` has one legal home, and a write's braces are not it**
-/// (DL §3, Allocation: "inside an `each` emission over a list parameter
-/// … Anywhere else it is `invalid_allocate`").
+/// (DL §3, Allocation: inside `$list each ->`; anywhere else it is
+/// `invalid_allocate`). That home is step 2 of
+/// `plan-each-list-parameter.md` and is not built yet, so this check exempts
+/// no position today.
 ///
 /// The binder refuses `allocate` in every read position and the planner
 /// refuses it at lowering, but a write's right-hand side is bound by the
@@ -315,8 +326,7 @@ fn check_computed_rhs(schema: &Schema, op: &str, stmt: &WriteStmt) -> Result<(),
 /// `set p(id == $id) { m: allocate($x, 1) }` sailed through: the call
 /// folds to a constant and the statement registered. This is the gate for
 /// that position. It walks the braces for the call and refuses by the
-/// class DL names, so the day `each` parses the only change is the
-/// position this check exempts.
+/// class DL names.
 fn check_allocate_site(op: &str, stmt: &WriteStmt) -> Result<(), SemaError> {
     fn find(e: &Expr) -> Option<Span> {
         match e {
@@ -344,9 +354,9 @@ fn check_allocate_site(op: &str, stmt: &WriteStmt) -> Result<(), SemaError> {
                 code: "invalid_allocate",
                 message: format!(
                     "`{op}` writes `{}.{}` from `allocate(…)` — `allocate(total, weights)` is \
-                     legal only inside an `each` emission over a list parameter, where the \
-                     weights are the element field; a single write has no vector to split \
-                     among (DL §3, Allocation)",
+                     legal only inside `$list each ->`, where the weights are the element's \
+                     field (`allocate($total, $list.weight)`), and it is not built there yet; \
+                     a single write has no vector to split among (DL §3, Allocation)",
                     entity.name, f.name
                 ),
                 span,
@@ -493,7 +503,19 @@ fn check_bindings(schema: &Schema, stmts: &[WriteStmt]) -> Result<(), SemaError>
     // (name, the members it offers) — in binding order, which is statement
     // order, so `in_scope` is exactly "bound by an EARLIER statement".
     let mut in_scope: Vec<(&str, Vec<&str>)> = Vec::new();
+    // A name bound inside `$list each ->` is one element's row, so it goes
+    // out of scope with its block; a name bound before the block stays.
+    let mut block = None;
+    let mut before_block = 0;
     for stmt in stmts {
+        let here = stmt.each().map(|e| e.block);
+        if here != block {
+            if block.is_some() {
+                in_scope.truncate(before_block);
+            }
+            before_block = in_scope.len();
+            block = here;
+        }
         // Checked BEFORE this statement's own binding joins the scope: a
         // name is not usable in the statement that produced it.
         for (head, member, span) in dotted_paths(stmt) {
@@ -744,6 +766,8 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         let Some(op) = registry.get(name) else {
             continue;
         };
+        // An element's field is a typed parameter from here on.
+        let op = &*crate::each_list::with_element_params(op);
         let OpBody::Write(stmts) = &op.body else {
             continue;
         };
@@ -752,7 +776,7 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         check_platform_entities(schema, stmts)?;
         check_subtree_targets(schema, stmts)?;
         for stmt in stmts {
-            check_computed_rhs(schema, name, stmt)?;
+            check_computed_rhs(schema, op, stmt)?;
             check_allocate_site(name, stmt)?;
         }
         for stmt in stmts {

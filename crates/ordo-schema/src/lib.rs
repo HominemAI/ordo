@@ -40,6 +40,7 @@ pub mod function;
 pub mod grant_reach;
 pub mod image;
 pub mod json;
+pub mod list_limit;
 pub mod prev;
 pub mod routine;
 
@@ -2262,6 +2263,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
         max: None,
         text_max: None,
         filled: false,
+        list: None,
         span: sp,
     };
     let param_ref = |n: &str| Expr::Param {
@@ -2329,6 +2331,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
                     (ident("member"), param_ref("member")),
                     (ident("level"), param_ref("level")),
                 ],
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2339,6 +2342,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
                 entity: ident(&link_name),
                 cond: addresses(&key),
                 subtree: false,
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2357,6 +2361,7 @@ pub fn acl_admin_ops(schema: &Schema) -> Program {
                 entity: ident(&link_name),
                 cond: Some(addresses(&key)),
                 fields: vec![(ident("level"), param_ref("level"))],
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2497,6 +2502,7 @@ pub fn std_ops(schema: &Schema) -> Program {
             // A derived op fills nothing: every value it takes is data the
             // caller holds, never the caller's clock.
             filled: false,
+            list: None,
             span: sp,
         }
     };
@@ -2766,6 +2772,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                     entity: ident(&e.name),
                     cond: None,
                     fields: write_fields(extra),
+                    each: None,
                     span: sp,
                 }]),
             ));
@@ -2782,6 +2789,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                     entity: ident(&e.name),
                     cond: None,
                     fields: write_fields(None),
+                    each: None,
                     span: sp,
                 }]),
             ));
@@ -2817,6 +2825,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                 entity: ident(&e.name),
                 cond: Some(addressed()),
                 fields: update_fields,
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2831,6 +2840,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                 entity: ident(&e.name),
                 cond: addressed(),
                 subtree: false,
+                each: None,
                 span: sp,
             }]),
         ));
@@ -2842,6 +2852,7 @@ pub fn std_ops(schema: &Schema) -> Program {
                     entity: ident(&e.name),
                     cond: addressed(),
                     subtree: true,
+                    each: None,
                     span: sp,
                 }]),
             ));

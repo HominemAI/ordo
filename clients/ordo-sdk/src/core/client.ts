@@ -25,7 +25,7 @@ import type {
   ResolvedBusyRetry,
   ResolvedConflictRetry,
 } from './busy.js';
-import { isJsonValue, type JsonValue } from './json.js';
+import { isJsonValue, queryText, type JsonValue } from './json.js';
 import { TenantVersions, type VersionChange } from './versions.js';
 import { PEER_SPACE_HEADER, peerSpaceHeader, withPeerSpace, type PeerSpaces } from './peer-space.js';
 import { callFunction, type FunctionCallOptions, type FunctionResponse } from './function.js';
@@ -516,7 +516,7 @@ export class OrdoClient {
     const q = new URLSearchParams({ live: '1', sync: '1' });
     for (const [k, v] of Object.entries(params)) {
       if (v === null || v === undefined) continue;
-      q.set(k, String(v));
+      q.set(k, queryText(v));
     }
     if (where !== null) q.set('$refine', where);
     // Never through the browser's HTTP cache. A stream it caches holds the
@@ -575,7 +575,7 @@ export class OrdoClient {
       const q = new URLSearchParams();
       for (const [k, v] of Object.entries(params)) {
         if (v === null || v === undefined) continue;
-        q.set(k, String(v));
+        q.set(k, queryText(v));
       }
       // The router's GET form (`ordo-api/src/router.rs`): `$refine` is one
       // query key whose value is the envelope as JSON, URL-encoded.

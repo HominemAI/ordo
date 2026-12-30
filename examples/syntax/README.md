@@ -54,6 +54,7 @@ below and "What the compiler does not accept" say that.
 | [19-json-documents.ordo](19-json-documents.ordo) | `json`, `json?`, defaults `{}` and `[]`, `sealed`, whole-document writes, `is null`, filtering on a path inside a document | DL 2 "JSON documents" |
 | [20-routines.ordo](20-routines.ordo) | `routine` with `trigger every`, `every day 09:00Z`, `when ... debounce`; `$now`, `$today`; `each ->` bodies; the change bound | DL 7, 8, docs/howto-routines.md |
 | [21-public.ordo](21-public.ordo) | `public` on a field, `public` / `public*` on an entity, the `public` op flag, and what is refused | DL 3 "`public`", docs/howto-public.md |
+| [22-list-parameters.ordo](22-list-parameters.ordo) | A `list of { … }` parameter and `$lines each ->`, which writes once for each element | DL 3 "`each` over a list parameter" |
 
 DL is `docs/definition-language.md`.
 
@@ -366,7 +367,7 @@ The reference marks these as settled, lean or illustrative. The parser reads
 | `principal`, `client`, `policy`, `channel`, `route`, `app`, `page` | DL 8 | `` `principal` is reserved and not implemented ... `` (one message per word) |
 | `domain finance @ 2.1.0 { shapes ... ops ... }` | DL 8 "Domain package" | `expected a declaration (...), found {` (only `domain name @ version` parses) |
 | `enum("open", "done")` | DL 2 [lean] | `` `enum` takes no parenthesis ``, naming the types that do |
-| `$lines: list of {...}` and `set e each $lines {...}` | DL 2 [lean] | `unknown type list`; `expected { opening the field block, found each` |
+| `allocate($total, $lines.weight)` inside `$lines each ->` | DL 3 "Expression functions" [settled], owed | `invalid_allocate` (the block itself is built, file 22) |
 | `restock: duration = 7d` (bare `duration`) | DL 2 "Types" [settled], owed | `expected ( , duration declares its unit`; spell `duration(d)` |
 | `check assignee.org == customer.org` | DL 3 "check may walk refs" [settled], owed | `check_beyond_row`: a CHECK sees one row, the ref-walking form is owed |
 | `products[photo.mime, photo.size]` | DL 2 "Content types" [settled], owed | `not_a_ref`: `photo` is not a ref, so `.mime` has nothing to walk to |

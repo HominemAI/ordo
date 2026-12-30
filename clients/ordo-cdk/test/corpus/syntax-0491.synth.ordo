@@ -1,0 +1,7 @@
+op splitInvoice($invoice: id, $split: list of { workItem: id, weight: int }, $total: money) =
+  $split each ->
+    set invoiceLines { invoice: $invoice, workItem: $split.workItem, amount: allocate($total, $split.weight) }
+
+op splitFee($fee: id, $split: list of { party: id, weight: int }, $total: money) =
+  $split each ->
+    set feeLines { fee: $fee, party: $split.party, amount: allocate($total, $split.weight, last) }

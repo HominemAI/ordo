@@ -577,6 +577,9 @@ pub fn check_registration(schema: &Schema, registry: &Registry) -> Result<(), Se
     registry.check_entity_names(schema)?;
     registry.check_reserved_params()?;
     registry.check_content_params()?;
+    // Before anything looks a parameter up by name or type: a list, its
+    // elements and the blocks over it are where they may be.
+    crate::each_list::check_lists(schema, registry)?;
     registry.check_param_places()?;
     registry.check_filled_types()?;
     registry.check_take_bounds()?;

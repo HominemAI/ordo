@@ -6,18 +6,19 @@ use ordo_syntax::ScalarTy;
 const TODAY_SQL: &str = "(now() AT TIME ZONE 'UTC')::date";
 /// The time the row's chunk began.
 const NOW_SQL: &str = "now()";
-/// A fresh id for each row, in the shape the write path mints: the time in
-/// milliseconds first, so ids sort by age, then random digits.
-const NEWID_SQL: &str = "lpad(to_hex((extract(epoch FROM clock_timestamp()) * 1000)::bigint), 12, \
-                         '0') || replace(gen_random_uuid()::text, '-', '')";
+
+/// One word: its name, the type it fits, its SQL for a row of an entity.
+type Word = (&'static str, ScalarTy, fn(&ordo_schema::Entity) -> String);
 
 /// The words a fill may give in place of an expression, each the value the
 /// migration itself makes (`forward-gaps` ask 3): the word, the type it
-/// fits, and its SQL.
-const WORDS: [(&str, ScalarTy, &str); 3] = [
-    ("today", ScalarTy::Date, TODAY_SQL),
-    ("now", ScalarTy::Datetime, NOW_SQL),
-    ("newid", ScalarTy::Id, NEWID_SQL),
+/// fits, and its SQL for a row of the entity. `newid` is a fresh id for each
+/// row, of the row's own entity, in the shape a create mints
+/// ([`ordo_write::minted_id_sql`]): the door takes it as an `id`.
+const WORDS: [Word; 3] = [
+    ("today", ScalarTy::Date, |_| TODAY_SQL.to_string()),
+    ("now", ScalarTy::Datetime, |_| NOW_SQL.to_string()),
+    ("newid", ScalarTy::Id, |e| ordo_write::minted_id_sql(&e.key)),
 ];
 
 /// The SQL of a mapping that is one of the migration's own values, for
@@ -28,14 +29,14 @@ pub(super) fn migration_value(
     e: &ordo_schema::Entity,
     f: &ordo_schema::Field,
     src: &str,
-) -> Option<Result<&'static str, String>> {
+) -> Option<Result<String, String>> {
     let (word, ty, sql) = WORDS.iter().find(|(w, ..)| *w == src.trim())?;
     if e.fields.iter().any(|x| x.name == *word && x.name != f.name) {
         return None;
     }
     let fits = matches!(&f.ty, ordo_schema::FieldTy::Scalar(t) if t == ty);
     Some(if fits {
-        Ok(sql)
+        Ok(sql(e))
     } else {
         let kind = match ty {
             ScalarTy::Date => "a `date`",
@@ -53,7 +54,7 @@ pub(super) fn migration_value(
 /// another value each time it runs, so a row that holds one keeps it, and
 /// verify compares nothing with it.
 pub(super) fn is_migration_value(sql: &str) -> bool {
-    WORDS.iter().any(|(.., s)| *s == sql)
+    sql == TODAY_SQL || sql == NOW_SQL || ordo_write::is_minted_id_sql(sql)
 }
 
 /// The migration's own value for a default worked out at the write, as the

@@ -669,9 +669,7 @@ pub(super) fn backfill_step(
     // An expression over the row's own fields, lowered to SQL.
     let lower = |src: &str| -> Result<String, Box<Refused>> {
         if let Some(own) = migration_value(e, f, src) {
-            return own
-                .map(str::to_string)
-                .map_err(|why| refuse("mapping_invalid", why));
+            return own.map_err(|why| refuse("mapping_invalid", why));
         }
         let expr = ordo_syntax::parse_expr(src).map_err(|err| {
             refuse(

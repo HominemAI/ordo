@@ -403,6 +403,25 @@ enum Minting {
     },
 }
 
+/// The part of [`minted_id_sql`] that follows the entity's key.
+const MINTED_SQL: &str = "lpad(to_hex((extract(epoch FROM clock_timestamp()) * 1000)::bigint), \
+                          12, '0') || left(gen_random_uuid()::text, 8) \
+                          || left(gen_random_uuid()::text, 8) || '_000000000001'";
+
+/// **A fresh id of `key`'s kind as SQL**, another for each row: what a
+/// serving log's `mint` gives a create, for a statement that
+/// fills many rows at once (a migration's `newid`). The time in
+/// milliseconds, then 64 random bits where a log has its prefix, then the
+/// count: each row reads as the first id of a log of its own.
+pub fn minted_id_sql(key: &str) -> String {
+    format!("'{}_w' || {MINTED_SQL}", key.replace('\'', "''"))
+}
+
+/// Whether `sql` is [`minted_id_sql`] of some key.
+pub fn is_minted_id_sql(sql: &str) -> bool {
+    sql.ends_with(MINTED_SQL)
+}
+
 impl WriteLog {
     pub fn new() -> WriteLog {
         WriteLog {
@@ -597,7 +616,8 @@ impl WriteLog {
     /// minted in one log sort in the order they were minted, and an id
     /// minted a millisecond later in any log sorts after. Two logs in the
     /// same millisecond order by prefix, as two UUIDv7s in one millisecond
-    /// order by their random bits.
+    /// order by their random bits. [`minted_id_sql`] gives the same shape in
+    /// SQL: change the two together.
     pub(crate) fn mint(&mut self) -> String {
         let n = self.next();
         match &self.minting {

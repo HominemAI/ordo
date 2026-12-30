@@ -312,7 +312,11 @@ pub async fn remove(
             .await
             .map_err(|e| cannot_move(&named, &to_named, &tenants, e))?;
         for space in &tenants {
-            match v.pin_as(space, &target, actor, at, PinCause::Remove).await {
+            match v
+                .reaching(ops.pools.as_ref())
+                .pin_as(space, &target, actor, at, PinCause::Remove)
+                .await
+            {
                 Ok(_) => moved.push(space.clone()),
                 // Reaped meanwhile: nothing to move.
                 Err(VersionRefusal::NoTenant { .. }) => {}

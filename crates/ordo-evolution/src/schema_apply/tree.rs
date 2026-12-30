@@ -202,8 +202,13 @@ pub(super) fn tree_step(
             ),
         ));
     }
-    Ok(BackfillStep {
-        code: c.code(),
+    Ok(places_fill(c.code(), e, parent))
+}
+
+/// The fill that works out every row's place in `e` from `parent`.
+fn places_fill(code: &'static str, e: &Entity, parent: &ordo_schema::Field) -> BackfillStep {
+    BackfillStep {
+        code,
         entity: e.name.clone(),
         // The field a tree declares and the version before does not: that
         // version's writes empty the path, and the new one's keep it.
@@ -219,7 +224,26 @@ pub(super) fn tree_step(
         sealing_from: None,
         indexing_from: None,
         kept_plaintext: None,
-    })
+    }
+}
+
+/// **The fills for each tree of `y` that `x` writes flat**: what `x`
+/// writes there keeps no place, so a space moving from `x` to `y` has its
+/// places worked out again (`crate::tree_places`). An entity `x` does not
+/// hold under this name or the one it was renamed from has no such rows.
+pub(crate) fn trees_flat_in(
+    x: &ordo_schema::Schema,
+    y: &ordo_schema::Schema,
+) -> Vec<(BackfillStep, Entity)> {
+    let renames = ordo_schema::prev::renames(Some(x), y);
+    y.entities
+        .iter()
+        .filter_map(|e| {
+            let parent = parent_of(e)?;
+            let was = x.native(renames.entity_from(&e.name).unwrap_or(&e.name))?;
+            (!was.is_tree).then(|| (places_fill("B9", e, parent), e.clone()))
+        })
+        .collect()
 }
 
 /// The columns a tree adds, `(name, type)`: open to nulls until each row

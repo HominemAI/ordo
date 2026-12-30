@@ -185,6 +185,15 @@ A program whose entities changed needs the database moved before the artifact ca
 
 **An entity that becomes a tree** moves the same way, with the same hold: a row the old version moves takes its whole subtree with it, so the last catch-up works every place out again. If the refusal is `tree_rows_broken`, it lists the rows that reach no root and why. Set their parent through the app and run the move again; the tenant stays on the old version meanwhile. `definition-language.md` ("An entity becomes a tree") has the rules.
 
+**A tree made with `ordo evolve --run`**, before the version is activated:
+
+- The old version still serves, and may move rows. It can no longer add rows to that entity: each needs a place, and it gives none. Activate soon after the run, or move tenants one at a time (`ordo evolve --tenant`, or a rollout), where the old version keeps adding.
+- The places of moved rows are worked out again when a space moves to the new version: at an activation, a rollback onto it, a rollout's step, a pin, or the end of a tenant's catch-up.
+- Every write in that database waits meanwhile, for at most `backfill.switch_hold_max` (10 seconds by default). Reads do not wait.
+- A refusal moves no pin, releases the writes and leaves the old version serving. `tree_rows_broken` lists the rows to fix. `switch_hold_exceeded` names the setting to raise.
+- A tenant on a revoked version does not move by itself in its maintenance window when its own database needs this (`tree_places_unheld`). Move it with `ordo evolve --tenant <id> --to <version>`.
+- `ordo versions revoke <version> --move-to <tree version>` is refused while a space still writes the rows flat. Activate the tree version first (`ordo rollback --version <version>`), then revoke.
+
 `ordo migrate --apply --direct` is removed (ruled 2026-11-05: every evolution command is a door op). Typed, it refuses and names `ordo evolve`.
 
 **Healthy result** (`ordo evolve --from 0.3.0 --to 0.3.1 --run`):

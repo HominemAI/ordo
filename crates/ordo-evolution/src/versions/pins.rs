@@ -11,6 +11,7 @@ use super::pin_lock::{active_in, pin_lock_sql, repin, repin_sql, PINNED_STATES};
 use super::revocations::{ensure_revocations, mark_in};
 use super::settings::settings_in;
 use super::*;
+use crate::tree_places::{self, Moving};
 
 /// Who a pin change made at boot, by no person, is recorded as.
 pub const SYSTEM_ACTOR: &str = "ordo:versions";
@@ -274,6 +275,26 @@ impl<'a> Versions<'a> {
         actor: &str,
         at: u64,
     ) -> Result<bool, VersionRefusal> {
+        let held = tree_places::hold(self, version, Moving::Own).await?;
+        let moved = self
+            .pin_own_held(space, version, rollout, actor, at)
+            .await?;
+        if let Some(held) = held {
+            held.release(self).await?;
+        }
+        Ok(moved)
+    }
+
+    /// [`Versions::pin_own`] for a caller that holds the writes itself: a
+    /// move's own switch (`crate::dual_writes::move_own_space`).
+    pub(crate) async fn pin_own_held(
+        &self,
+        space: &str,
+        version: &str,
+        rollout: i64,
+        actor: &str,
+        at: u64,
+    ) -> Result<bool, VersionRefusal> {
         ensure_revocations(self.pool).await?;
         if self.pool.rows(OWN_PIN_DDL).await.is_err() {
             self.pool.rows(OWN_PIN_DDL).await?;
@@ -362,6 +383,7 @@ impl<'a> Versions<'a> {
         if self.pool.rows(OWN_PIN_DDL).await.is_err() {
             self.pool.rows(OWN_PIN_DDL).await?;
         }
+        let held = tree_places::hold(self, version, Moving::Own).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -371,6 +393,9 @@ impl<'a> Versions<'a> {
         let moved =
             repin_own_in(&tx, version, actor, PinCause::Move, at, None, Some(space)).await?;
         tx.commit().await?;
+        if let Some(held) = held {
+            held.release(self).await?;
+        }
         Ok(moved)
     }
 
@@ -412,6 +437,7 @@ impl<'a> Versions<'a> {
         at: u64,
     ) -> Result<Option<PinChange>, VersionRefusal> {
         ensure_revocations(self.pool).await?;
+        let held = tree_places::hold(self, version, Moving::Tenant(space)).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -422,14 +448,14 @@ impl<'a> Versions<'a> {
             tx.rollback().await?;
             return Err(e);
         }
-        let held = tx
+        let row = tx
             .rows(&format!(
                 "SELECT \"version\" FROM \"$spaces\" \
                  WHERE \"$space\" = {} AND \"state\" IN {PINNED_STATES}",
                 sql_lit(space)
             ))
             .await?;
-        let Some(row) = held.first() else {
+        let Some(row) = row.first() else {
             tx.rollback().await?;
             return Err(VersionRefusal::NoTenant {
                 space: space.to_string(),
@@ -454,6 +480,9 @@ impl<'a> Versions<'a> {
         ))
         .await?;
         tx.commit().await?;
+        if let Some(held) = held {
+            held.release(self).await?;
+        }
         if moved.is_empty() {
             return Ok(None);
         }
@@ -717,6 +746,12 @@ impl<'a> Versions<'a> {
         self.require_arrival(&version).await?;
         ensure_revocations(self.pool).await?;
         ensure_build_tables(self.pool).await?;
+        // A restored database holds the places its backup was taken with,
+        // and serves nothing until this pin.
+        let held = match cause {
+            PinCause::Restore => None,
+            _ => tree_places::hold(self, &version, Moving::Tenant(space)).await?,
+        };
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, &version).await? {
@@ -730,14 +765,14 @@ impl<'a> Versions<'a> {
             tx.rollback().await?;
             return Err(e);
         }
-        let held = tx
+        let row = tx
             .rows(&format!(
                 "SELECT \"version\", \"pin_epoch\" FROM \"$spaces\" \
                  WHERE \"$space\" = {} AND \"state\" IN {PINNED_STATES}",
                 sql_lit(space)
             ))
             .await?;
-        let Some(row) = held.first() else {
+        let Some(row) = row.first() else {
             tx.rollback().await?;
             return Err(VersionRefusal::NoTenant {
                 space: space.to_string(),
@@ -788,6 +823,9 @@ impl<'a> Versions<'a> {
             .await?;
         }
         tx.commit().await?;
+        if let Some(held) = held {
+            held.release(self).await?;
+        }
         let epoch = self.pin_of(space).await?.map(|p| p.epoch).unwrap_or(0);
         Ok(PinChange {
             seq: 0,

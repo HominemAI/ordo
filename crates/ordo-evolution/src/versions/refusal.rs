@@ -8,6 +8,7 @@ use ordo_fault::FaultClass;
 
 use super::settings::command_of;
 use super::*;
+use crate::evolve::EvolveRefusal;
 
 /// What a caller can do about a [`VersionRefusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,8 +162,22 @@ pub enum VersionRefusal {
         build: String,
         version: String,
     },
+    /// The pin would take a space onto a tree whose rows could not be
+    /// placed with its writes held (`crate::tree_places`): a broken tree,
+    /// a hold past its bound, a database not reached. No pin moved.
+    Places(Box<EvolveRefusal>),
     /// The database. Its class says whether a retry can help.
     Store(PoolError),
+}
+
+/// A database fault on the way stays the client's own.
+impl From<EvolveRefusal> for VersionRefusal {
+    fn from(e: EvolveRefusal) -> VersionRefusal {
+        match e {
+            EvolveRefusal::Version(v) => v,
+            other => VersionRefusal::Places(Box::new(other)),
+        }
+    }
 }
 
 impl VersionRefusal {
@@ -198,6 +213,8 @@ impl VersionRefusal {
             | VersionRefusal::RolloutOpen { .. }
             | VersionRefusal::InBuild { .. } => Remedy::Refuse,
             VersionRefusal::NoMove { .. } => Remedy::FixInput,
+            VersionRefusal::Places(e) if e.transient() => Remedy::Retry,
+            VersionRefusal::Places(_) => Remedy::Refuse,
             VersionRefusal::Store(e) => match e.class() {
                 // A broken store is the deployment's to mend, and the
                 // same call may pass once it is.
@@ -212,6 +229,7 @@ impl VersionRefusal {
     pub fn class(&self) -> FaultClass {
         match self {
             VersionRefusal::Store(e) => e.class(),
+            VersionRefusal::Places(e) if e.transient() => FaultClass::Retryable,
             _ => FaultClass::Refused,
         }
     }
@@ -262,6 +280,7 @@ impl VersionRefusal {
             | VersionRefusal::NoMove { .. }
             | VersionRefusal::NoTenant { .. }
             | VersionRefusal::NotOnRevoked { .. } => ExecError::new(ErrorCode::NotFound, message),
+            VersionRefusal::Places(e) => e.to_exec_error(what),
             VersionRefusal::Store(e) => {
                 ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, message)
             }
@@ -272,6 +291,7 @@ impl VersionRefusal {
 impl std::fmt::Display for VersionRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            VersionRefusal::Places(e) => write!(f, "{e}"),
             VersionRefusal::RestoreNotStored {
                 version,
                 newer: true,

@@ -436,9 +436,82 @@ async fn hold_writes(
     Ok(tx)
 }
 
+/// The walk [`hold_and_catch_up`] made, verified under live writes and
+/// closed, once the version that keeps the places serves.
+pub(crate) async fn verify(
+    target: &Pool,
+    step: &str,
+    to: &str,
+    fills: &[(BackfillStep, ordo_schema::Entity)],
+    ctx: &StepContext,
+    space: Option<&str>,
+) -> Result<(), crate::backfill::BackfillRefusal> {
+    catch_up(target, step, to, fills, ctx, CatchUp::After, space)
+        .await
+        .map(|_| ())
+}
+
+/// Why [`hold_and_catch_up`] holds no write. Every write is released.
+pub(crate) enum NotHeld {
+    /// `backfill.switch_hold_max` passed before the walk ended.
+    Exceeded(std::time::Duration),
+    /// The bound is at or above the database's statement timeout, so a
+    /// held write would time out.
+    Bound(crate::backfill::BackfillRefusal),
+    /// The walk refused, naming the row.
+    Fill(crate::backfill::BackfillRefusal),
+    Store(ordo_exec::PoolError),
+}
+
+/// **Hold every write of `target`, and walk each fill to its end under
+/// the hold** (owner ruling 2026-12-02, ask 5). The one hold a pin moves
+/// behind: a move's switch ([`RunMove::hold_for_switch`]) and a space
+/// moving onto a tree a direct run made ([`crate::tree_places`]). Bounded
+/// by `backfill.switch_hold_max`. The caller moves the pin, raises the
+/// fence and commits what comes back; dropping it releases the writes.
+pub(crate) async fn hold_and_catch_up(
+    target: &Pool,
+    step: &str,
+    to: &str,
+    fills: &[(BackfillStep, ordo_schema::Entity)],
+    ctx: &StepContext,
+    space: Option<&str>,
+) -> Result<(ordo_exec::TxConn, Vec<Value>), NotHeld> {
+    let max = ctx.settings.switch_hold_max;
+    let started = std::time::Instant::now();
+    crate::backfill::check_hold_under_timeout(max, target.limits().statement_timeout)
+        .map_err(NotHeld::Bound)?;
+    let held = match hold_writes(target, max).await {
+        Ok(tx) => tx,
+        Err(e) if e.is_lock_timeout() || matches!(e, ordo_exec::PoolError::StatementTimeout(_)) => {
+            return Err(NotHeld::Exceeded(max))
+        }
+        Err(e) => return Err(NotHeld::Store(e)),
+    };
+    let left = max.saturating_sub(started.elapsed());
+    let caught = tokio::time::timeout(
+        left,
+        Box::pin(catch_up(target, step, to, fills, ctx, CatchUp::Held, space)),
+    )
+    .await;
+    let refused = match caught {
+        Ok(Ok(mut caught)) => {
+            let ms = started.elapsed().as_millis() as u64;
+            for r in &mut caught {
+                r["heldMs"] = json!(ms);
+            }
+            return Ok((held, caught));
+        }
+        Ok(Err(e)) => NotHeld::Fill(e),
+        Err(_) => NotHeld::Exceeded(max),
+    };
+    let _ = held.rollback().await;
+    Err(refused)
+}
+
 /// Each fill's walk started over, so the next switch's catch-up reads
 /// every row again: a revert hands the rows back to the version before.
-async fn reopen(
+pub(crate) async fn reopen(
     target: &Pool,
     step: &str,
     to: &str,
@@ -850,16 +923,31 @@ async fn expanded(target: &Pool, overlay: &Value) -> Result<bool, EvolveRefusal>
 /// Raise the pin fence in the tenant's database to `epoch`: a node still
 /// under an older pin, with the older overlays, writes nothing more there.
 pub async fn raise_fence(target: &Pool, space: &str, epoch: i64) -> Result<(), EvolveRefusal> {
+    raise_fences(target, &[(space.to_string(), epoch)]).await
+}
+
+/// [`raise_fence`] for several spaces of one database, in one statement.
+pub(crate) async fn raise_fences(
+    target: &Pool,
+    fences: &[(String, i64)],
+) -> Result<(), EvolveRefusal> {
+    if fences.is_empty() {
+        return Ok(());
+    }
     target
         .rows(ordo_exec::PIN_FENCE_DDL)
         .await
         .map_err(|e| EvolveRefusal::Store(ordo_exec::store_fault(e)))?;
+    let rows: Vec<String> = fences
+        .iter()
+        .map(|(space, epoch)| format!("({}, {epoch})", sql_lit(space)))
+        .collect();
     target
         .rows(&format!(
-            "INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES ({}, {epoch}) \
+            "INSERT INTO \"$pin_fence\" (\"space\", \"epoch\") VALUES {} \
              ON CONFLICT (\"space\") DO UPDATE \
              SET \"epoch\" = GREATEST(\"$pin_fence\".\"epoch\", EXCLUDED.\"epoch\")",
-            sql_lit(space)
+            rows.join(", ")
         ))
         .await
         .map_err(|e| EvolveRefusal::Store(ordo_exec::store_fault(e)))?;
@@ -1586,93 +1674,45 @@ impl RunMove<'_> {
         let hold = if fills.is_empty() {
             None
         } else {
-            let max = ctx.settings.switch_hold_max;
-            let started = std::time::Instant::now();
-            let exceeded = || {
-                cx.err(
-                    tenant,
-                    &plan.from,
-                    &plan.to,
+            let refused =
+                |class, why, transient| cx.err(tenant, &plan.from, &plan.to, class, why, transient);
+            let (held, caught) = hold_and_catch_up(
+                target,
+                &plan.digest,
+                &plan.to,
+                fills,
+                ctx,
+                self.walk_space(),
+            )
+            .await
+            .map_err(|e| match e {
+                NotHeld::Exceeded(max) => refused(
                     "switch_hold_exceeded",
                     format!(
                         "the switch held the tenant's writes for {}s, the most \
-                         `{}` allows, and the last catch-up had not ended. The writes \
+                         `{setting}` allows, and the last catch-up had not ended. The writes \
                          were released and the tenant serves `{}`. Run the move again \
                          (`ordo evolve --tenant {tenant} --to {}`), or raise the bound \
-                         (`ordo versions set {} 30s --reason \"...\"`)",
+                         (`ordo versions set {setting} 30s --reason \"...\"`)",
                         max.as_secs(),
-                        crate::backfill::SWITCH_HOLD_MAX_SETTING,
                         plan.from,
                         plan.to,
-                        crate::backfill::SWITCH_HOLD_MAX_SETTING,
+                        setting = crate::backfill::SWITCH_HOLD_MAX_SETTING,
                     ),
                     true,
-                )
-            };
-            // A bound at or above the statement timeout (stored before the
-            // timeout was lowered) would time held writes out: refused,
-            // nothing held, the tenant on the version before.
-            crate::backfill::check_hold_under_timeout(max, target.limits().statement_timeout)
-                .map_err(|e| {
-                    cx.err(
-                        tenant,
-                        &plan.from,
-                        &plan.to,
-                        "invalid_param",
-                        e.to_string(),
-                        false,
-                    )
-                })?;
-            let held = match hold_writes(target, max).await {
-                Ok(tx) => tx,
-                Err(e)
-                    if e.is_lock_timeout()
-                        || matches!(e, ordo_exec::PoolError::StatementTimeout(_)) =>
-                {
-                    return Err(exceeded())
-                }
-                Err(e) => {
-                    return Err(cx.err(
-                        tenant,
-                        &plan.from,
-                        &plan.to,
-                        "store_failed",
-                        format!("holding the tenant's writes for the switch: {e}"),
-                        true,
-                    ))
-                }
-            };
-            let left = max.saturating_sub(started.elapsed());
-            let caught = tokio::time::timeout(
-                left,
-                Box::pin(catch_up(
-                    target,
-                    &plan.digest,
-                    &plan.to,
-                    fills,
-                    ctx,
-                    CatchUp::Held,
-                    self.walk_space(),
-                )),
-            )
-            .await;
-            match caught {
-                Ok(Ok(mut caught)) => {
-                    let ms = started.elapsed().as_millis() as u64;
-                    for r in &mut caught {
-                        r["heldMs"] = json!(ms);
-                    }
-                    reports.extend(caught);
-                }
-                Ok(Err(e)) => {
-                    let _ = held.rollback().await;
-                    return Err(fail(e));
-                }
-                Err(_) => {
-                    let _ = held.rollback().await;
-                    return Err(exceeded());
-                }
-            }
+                ),
+                // A bound at or above the statement timeout (stored before
+                // the timeout was lowered) would time held writes out:
+                // refused, nothing held, the tenant on the version before.
+                NotHeld::Bound(e) => refused("invalid_param", e.to_string(), false),
+                NotHeld::Fill(e) => fail(e),
+                NotHeld::Store(e) => refused(
+                    "store_failed",
+                    format!("holding the tenant's writes for the switch: {e}"),
+                    true,
+                ),
+            })?;
+            reports.extend(caught);
             Some(held)
         };
         Ok(hold)
@@ -2143,7 +2183,7 @@ pub async fn move_own_space(
             .await?;
         let hold = rm.hold_for_switch(&fills, &mut reports).await?;
         let at = ordo_exec::clock::now_secs();
-        let epoch = match v.pin_own(home, &plan.to, rollout, actor, at).await {
+        let epoch = match v.pin_own_held(home, &plan.to, rollout, actor, at).await {
             Ok(_) => v.own_pin().await?.map(|(_, _, e)| e).unwrap_or(0),
             Err(e) => {
                 if let Some(h) = hold {

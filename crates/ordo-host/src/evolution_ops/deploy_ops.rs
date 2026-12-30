@@ -1262,6 +1262,7 @@ async fn pin(
     let v = crate::versions::Versions::on(&ops.pool);
     refuse_pin_apart_from_kept(ops, tenant, version).await?;
     let moved = v
+        .reaching(ops.pools.as_ref())
         .pin(tenant, version, caller, ordo_exec::clock::now_secs())
         .await
         .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
@@ -1327,6 +1328,7 @@ async fn move_off_revoked(
 ) -> Result<serde_json::Value, ExecError> {
     let tenant = text(bound, "tenant").unwrap_or_default();
     let moved = crate::versions::Versions::on(&ops.pool)
+        .reaching(ops.pools.as_ref())
         .move_off_revoked(
             tenant,
             caller,

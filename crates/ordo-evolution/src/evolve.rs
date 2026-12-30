@@ -3467,6 +3467,17 @@ fn waits_for_catch_up(b: &Value) -> bool {
     b["function"].is_object() || b["treeOf"].is_string()
 }
 
+/// Whether a stored step makes an entity a tree.
+fn tree_step(p: &StoredPlan) -> bool {
+    serde_json::from_str::<Value>(&p.receipt).is_ok_and(|r| {
+        r["backfills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|b| b["treeOf"].is_string())
+    })
+}
+
 /// Whether a stored step fills a field with a backend function, gives a
 /// split's old field back by one, or makes an entity a tree. On the deployment's own database such
 /// a move walks one tenant's rows (`crate::dual_writes`), and a rollout
@@ -3976,15 +3987,21 @@ async fn run_evolved(
     // version's index on this database until the activation
     // (`sa::reindex_end`): every space here, the own space
     // included, stays on the active version and needs no fence.
+    // **A tree** (B9): the version before serves until the activation, and
+    // what it writes is placed again there with the writes held
+    // (`crate::tree_places`). The own space is served under a pin from
+    // here too, so that activation can fence it.
     let sealing = sealing_step(&done.plan) && !reindex_only(&done.plan);
-    if sealing {
+    if sealing || tree_step(&done.plan) {
         let own = Versions::on(pool)
             .own_pin_made(&ops.home, caller, ordo_exec::clock::now_secs())
             .await
             .map_err(|e| e.to_exec_error("the plan was stored and not run"))?;
         if let Some((version, epoch)) = own {
             take_own(ops, &version, epoch, false).await;
-            ctx.fence = Some((ops.home.clone(), epoch + 1));
+            if sealing {
+                ctx.fence = Some((ops.home.clone(), epoch + 1));
+            }
         }
     }
     let ran = Box::pin(run_step_with(
@@ -4386,6 +4403,7 @@ async fn replay_pinned(
     }
     holds_version(&v, &target, tenant, &done, &to).await?;
     let moved = v
+        .reaching(ops.pools.as_ref())
         .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
         .await
         .map_err(|e| {

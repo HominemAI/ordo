@@ -201,6 +201,7 @@
     "crates/ordo-evolution/src/tenant_builds.rs",
     "crates/ordo-evolution/src/tenant_erased.rs",
     "crates/ordo-evolution/src/tenants.rs",
+    "crates/ordo-evolution/src/tree_places.rs",
     "crates/ordo-evolution/src/version_removal.rs",
     "crates/ordo-evolution/src/versions/client.rs",
     "crates/ordo-evolution/src/versions/mod.rs",

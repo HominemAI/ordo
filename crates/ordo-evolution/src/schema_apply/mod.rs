@@ -165,5 +165,6 @@ pub use split_move::{move_pick, unmatched};
 pub use state::{create_schema, holds, schema_state, Created, NotHeld, SchemaState};
 pub use statement::{Phase, Refused, Step};
 pub use steps::{after_step, BackfillStep, Held, HeldKind, MapStep, ReverseSet, REVERSE_FILL_CODE};
+pub(crate) use tree::trees_flat_in;
 pub use tree::TreePlaces;
 pub use triaging::{triage, triage_counted, triage_with, Triaged};

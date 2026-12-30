@@ -2150,6 +2150,10 @@ entity customers (key: cust, prev: clients) {
   - It runs from a stored plan (`ordo evolve`, a tenant's move or a
     rollout). While a tenant moves, the version before keeps writing.
     Moving one row places its whole subtree again before the switch.
+  - After `ordo evolve --run` the version before still serves, until the
+    activation, the rollout's step or the pin. That change holds the writes
+    of the database, works every place out again, and moves the pin. It is
+    refused with `tree_rows_broken` when a row reaches no root.
   - A revert in the soak loses nothing: both versions keep the parent.
   - A change made to its rows before the step can no longer be undone
     (`unrevertable_tree`). The receipt says so.
@@ -2434,6 +2438,7 @@ serving, nothing is checked and the program is created as declared:
 | `tree_parent_required` | `tree` on an entity that had no parent ref in the version before |
 | `tree_needs_stored_plan` | an entity made a tree through `ordo apply` |
 | `tree_rows_broken` | a row in a cycle, under a parent that is not there, or more than 64 levels down, written since the pre-check |
+| `tree_places_unheld` | a pin onto a tree from a command that does not reach the tenant's own database, so its writes cannot be held |
 | `map_fill_required` | a split's or a merge's new field with no `--fill` |
 | `one_way_unconfirmed` | an old field with no `--reverse`, and no `--one-way` |
 | `map_needs_stored_plan`, `map_needs_move` | a split or a merge through `ordo apply`, or `ordo evolve --run` |

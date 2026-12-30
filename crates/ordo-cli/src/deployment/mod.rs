@@ -22,7 +22,8 @@
 //! that can only be performed by the thing under suspicion is not a
 //! verification; the key ceremonies run before a server can boot; `restore`
 //! and `identity recover` run when the server cannot serve; the first
-//! `apply` has no host to ask. [`crate::direct`] holds the table of which is
+//! `apply` has no host to ask; `checkpoint` signs with a key kept apart from
+//! the server on purpose (owner, 2026-12-29, "for now"). [`crate::direct`] holds the table of which is
 //! which, and the record each `--direct` use leaves for the next boot.
 //!
 //! The cost is honest and worth stating: `ordo-cli` depends on

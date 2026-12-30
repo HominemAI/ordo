@@ -400,7 +400,7 @@ one op call form a command group: one transaction, one actor, one correlation id
 Each group is one link in the tenant's chain: `hash = SHA-256(prev || body)`.
 
 ```
-ordo checkpoint --space spc_7kq                 # sign the head
+ordo checkpoint --direct --space spc_7kq        # sign the head
 ordo verify --direct --space spc_7kq --db ordo --key-id chain-2026 --public-key <hex>
 # VERIFIED 112 groups · head index 511 = 357b69…
 ```
@@ -425,13 +425,13 @@ rewritten. A restore is a different act: the whole database came back from a bac
 and the platform records that fact before it serves the tenant again.
 
 ```
-ordo revert examples/concepts/06-undo-and-history.ordo \
-    --space spc_acme --group <correlation id> --as ops:ada --dry-run
+ordo revert --space spc_acme --group <correlation id> --as mem_ada --dry-run
 ordo restore --record --direct --space spc_acme --as ada --source pitr --at 1757000000
 ```
 
 **Guarantees.** A revert is checked: every touched row is tested against the
-`--as` principal's write guard before and after. Reverting a revert is allowed and
+`--as` member's write guard before and after, and the log names the deployment
+owner who ran it. Reverting a revert is allowed and
 is a redo. A group already reverted is refused. A restored tenant whose chain moved
 backwards without a record is closed (`QUARANTINE`) while every other tenant keeps
 serving. Take both backups: continuous PITR for "the disk is gone", the per-tenant
@@ -636,7 +636,7 @@ tenant has one, and the deployment has one that belongs to no tenant.
 
 ```
 ordo verify --direct --deployment --db ordo --security-key-id sec-2026 --security-public-key <hex>
-ordo checkpoint --security --deployment
+ordo checkpoint --direct --security --deployment
 ```
 
 **Guarantees.** It is hash-chained and checkpointed like the command log, and signed

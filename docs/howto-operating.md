@@ -23,9 +23,10 @@ a development host nobody signs in to. It is refused unless you name `--direct`:
 ordo apply ./myprogram.ordo --direct --as my-service
 ```
 
-`--direct` records its use in the database the command acts on. `--db <name>`
-names that database; without it, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER and
-ORDO_PG_DB do. Set those first.
+`--direct` records its use in the database `--control-db <name>` names, else the
+one `--db <name>` names; without either, ORDO_PG_HOST, ORDO_PG_PORT, ORDO_PG_USER
+and ORDO_PG_DB do. Set those first. The next boot reads the control database only,
+so a tenant's own database is refused there, naming the flag to add.
 
 A program with a `peer` block calls another deployment. `--direct` checks it
 against each granter's grant as the door does: an op the granter does not grant
@@ -1398,8 +1399,10 @@ By default, verification starts from the latest signed checkpoint if one exists 
 
 **To sign a checkpoint:**
 ```
-ordo checkpoint --space myspace
+ordo checkpoint --direct --space myspace
 ```
+
+It opens the database, so it needs `--direct`. The signing key is kept apart from the server on purpose, and a door action would put it there (`deploying.md`, "Why `ordo checkpoint` is not on the door").
 
 Output includes the signature and the public key to publish. Checkpoints are the only legal cut point for `ordo prune`.
 
@@ -1471,7 +1474,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - Read `NOT FOUND` before you act on it: a run that changed nothing reads the same.
 
 - The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.
-- `group` is the correlation of the run's entry. `ordo revert --group` takes it.
+- `group` is the correlation of the run's entry. `ordo revert --space <tenant> --group` takes it.
 - A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
 - A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.

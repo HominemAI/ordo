@@ -143,7 +143,7 @@ use crate::cadence::LogPolicy;
 use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, PgStore, APPEND_LOCK_NS};
 use crate::sealed;
 use crate::undo::{self, Agreement, Anchor, Db, VerifyFailure};
-use crate::{sql_lit, OpClass, Pool, PoolError, TxConn};
+use crate::{sql_lit, OpClass, Pool, PoolError, SecurityLogTx, TxConn};
 
 /// Create `$logconsumers` if it is not there. See
 /// [`crate::cadence::ensure_tables`] for why this is not in
@@ -1046,6 +1046,20 @@ pub async fn prune(
     policy: &LogPolicy,
     now: u64,
 ) -> Result<Pruned, PruneRefusal> {
+    prune_recorded(pool, space, verifier, policy, now, None).await
+}
+
+/// [`prune`], with the security entries of the act. `record` is given what
+/// was removed, and its entries commit with the delete. A run that removes
+/// nothing never calls it.
+pub async fn prune_recorded(
+    pool: &Pool,
+    space: &SpaceId,
+    verifier: &CheckpointVerifier,
+    policy: &LogPolicy,
+    now: u64,
+    record: Option<undo::RecordOf<'_, Pruned>>,
+) -> Result<Pruned, PruneRefusal> {
     let tx = pool
         .begin_for(OpClass::AddressedWrite)
         .await
@@ -1139,14 +1153,23 @@ pub async fn prune(
     let verifiable_from = first_stored_in(&tx, space)
         .await
         .map_err(PruneRefusal::Store)?;
-    tx.commit().await.map_err(PruneRefusal::Store)?;
-
-    Ok(Pruned::Removed {
+    let removed = Pruned::Removed {
         floor,
         entries: before.saturating_sub(after),
         payloads,
         verifiable_from,
-    })
+    };
+    if let Some(record) = record {
+        tx.append_security_entries(&record(&removed))
+            .await
+            .map_err(|e| {
+                PruneRefusal::Store(PoolError::db(format!(
+                    "the record could not be written, so nothing was pruned: {e}"
+                )))
+            })?;
+    }
+    tx.commit().await.map_err(PruneRefusal::Store)?;
+    Ok(removed)
 }
 
 async fn count_entries(tx: &TxConn, space: &SpaceId) -> Result<u64, PoolError> {

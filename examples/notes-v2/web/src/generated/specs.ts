@@ -19,7 +19,7 @@ import type { OpSpec } from '@hominemai/ordo-sdk/core/spec.js';
 export const DESCRIPTOR = {
   schemaVersion: 'ordo.interface/2',
   domain: 'notes',
-  digest: '50d641c511236f35',
+  digest: 'a5d0d1c78dd73429',
 } as const;
 
 export const spec_addAttachment = {
@@ -298,6 +298,24 @@ export const spec_pinNote = {
       { name: 'pinned', type: 'bool', required: true, idEntity: null, enumValues: null, min: null, max: null, places: null },
     ],
     refusals: ['access_denied', 'access_guard', 'cas_miss', 'idempotency_in_flight', 'idempotency_mismatch', 'invalid_param', 'log_append_failed', 'method_mismatch', 'missing_param', 'not_found', 'serialization_conflict', 'unknown_param', 'version_skew'],
+    standingError: null,
+} as const satisfies OpSpec;
+
+export const spec_publicNotes = {
+    op: 'publicNotes',
+    version: 'a4526d96a45d9a95',
+    method: 'GET',
+    kind: 'read',
+    terminal: ['fetch', 'live', 'pages'],
+    paged: true,
+    singleRow: false,
+    sync: { entity: 'notes', key: 'id' },
+    order: { keys: [{ path: 'created', desc: true }, { path: 'id', desc: false }], stated: true },
+    refine: { tier: 'basic', fields: ['id', 'title', 'body', 'created'], decimals: [], types: { id: 'id', title: 'text', body: 'text', created: 'datetime' }, sealed: [], limits: { conditions: 16, inValues: 200 } },
+    casParam: null,
+    params: [
+    ],
+    refusals: ['access_denied', 'invalid_cursor', 'invalid_refinement', 'method_mismatch', 'refinement_unbounded', 'unknown_param', 'version_skew'],
     standingError: null,
 } as const satisfies OpSpec;
 
@@ -981,6 +999,7 @@ export const SPECS = {
   notesTagged: spec_notesTagged,
   oneNote: spec_oneNote,
   pinNote: spec_pinNote,
+  publicNotes: spec_publicNotes,
   removeAttachment: spec_removeAttachment,
   retitleNote: spec_retitleNote,
   revokeNotesAccess: spec_revokeNotesAccess,

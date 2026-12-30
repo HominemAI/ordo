@@ -791,8 +791,9 @@ the command, so history never depends on knowing what a default used to be.
 - A derived `std` create or put that leaves a parameter out leaves the field
   out. A put that finds the row keeps what the row holds, for a defaulted field
   and for an optional field with no default. On the row it creates, a
-  defaulted field takes its default and the optional field is empty. To empty a
-  stored value, give `null`. A unique key left out takes its default, and
+  defaulted field takes its default and the optional field is empty. A `null`
+  written in a call's text empties a stored value. The door reads a `null`
+  param as left out, so over the wire a derived `put` keeps the value. A unique key left out takes its default, and
   that value addresses the row.
 - **Rows already there** when such a field is added get no default, and the
   step that adds it does not run until the stored plan says what they hold:

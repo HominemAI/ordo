@@ -744,8 +744,18 @@ fn ops_file(ops: &[Value], entities: &[Value]) -> String {
                 // the default: the key is required, and the caller says
                 // the current value (keep) or `null` (clear) every time.
                 let empties = !required && fill.is_none() && fills_optional(p, entities);
-                let kept = empties && converges(op);
-                if kept {
+                let left = kept_when_left_out(op, p, entities);
+                let kept = empties && converges(op) && !left;
+                if left {
+                    notes.push(
+                        "left out, a stored row keeps its value; a new row takes its default \
+                         or is empty"
+                            .to_string(),
+                    );
+                    if empties {
+                        notes.push("null reads as left out".to_string());
+                    }
+                } else if kept {
                     notes.push(
                         "always written: pass the current value to keep it, or null to write \
                          the default (null clears it when the default is null)"
@@ -1028,6 +1038,35 @@ fn fills_optional(p: &Value, entities: &[Value]) -> bool {
         .and_then(|e| e["fields"].as_array())
         .and_then(|fs| fs.iter().find(|f| Some(&f["name"]) == fr.get("field")))
         .is_some_and(|f| f["optional"].as_bool().unwrap_or(false))
+}
+
+/// Whether leaving `p` out of a derived `std.E.put` keeps what a stored row
+/// holds (owner, 2026-12-30): every optional param of a `put`, except one
+/// that fills part of the unique key, whose default addresses the row.
+/// `op` and `p` are the interface descriptor's.
+pub fn kept_when_left_out(op: &Value, p: &Value, entities: &[Value]) -> bool {
+    let name = op["op"].as_str().unwrap_or("");
+    if !(name.starts_with("std.") && name.ends_with(".put"))
+        || p["required"].as_bool().unwrap_or(true)
+    {
+        return false;
+    }
+    let field = &p["field_ref"]["field"];
+    let Some(e) = entities
+        .iter()
+        .find(|e| e["entity"] == p["field_ref"]["entity"])
+    else {
+        return false;
+    };
+    let unique = e["fields"].as_array().is_some_and(|fs| {
+        fs.iter()
+            .any(|f| f["name"] == *field && f["unique"] == true)
+    });
+    let in_key = e["unique_keys"].as_array().is_some_and(|keys| {
+        keys.iter()
+            .any(|k| k.as_array().is_some_and(|k| k.contains(field)))
+    });
+    !unique && !in_key
 }
 
 /// Whether a write converges an existing row (`converges`,

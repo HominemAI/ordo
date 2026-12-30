@@ -511,7 +511,10 @@ op orphanNote($p: id, $body: text) =
 its default. An "edit" op with `$lead: id = null` clears the lead whenever
 the page leaves it out. Split such fields into their own ops.
 
-**`null` from the page means "use the default".** It never clears a field by
+**The built-in `std.E.put` is the exception.** A field left out keeps the
+stored value. On a new row it takes its default or is empty.
+
+**`null` from the page means "left out".** It never clears a field by
 itself. Clearing is `{ field: null }` written in the op.
 
 **Words that do not exist:** `if` and `CASE` (use `cond`), `uniq` (use
@@ -1178,7 +1181,8 @@ await setLead(client, { id: p.id, lead: member }).commit(); // sets or keeps it
 - `rev` is an ordinary param of a CAS op here. Left out, the call is
   refused before the wire (`missing_param`).
 - An optional param: leave it out, or pass `null`, to send its default.
-  The door reads `null` as left out.
+  The door reads `null` as left out. On a built-in `std.E.put`, a param
+  left out keeps the stored value.
 - **Clearing an optional field.** On an op that converges a row (an edit),
   every field in its braces is written, so a param that fills an optional
   field is required in the types: pass the current value to keep it, or

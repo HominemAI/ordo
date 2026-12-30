@@ -1715,11 +1715,11 @@ export type StdProductsPutParams = {
   readonly category: string;
   /** `money` · fills `products.price` */
   readonly price: string;
-  /** `int` · fills `products.stock` · has a default; omit to take it */
+  /** `int` · fills `products.stock` · left out, a stored row keeps its value; a new row takes its default or is empty */
   readonly stock?: number;
-  /** `bool` · fills `products.active` · has a default; omit to take it */
+  /** `bool` · fills `products.active` · left out, a stored row keeps its value; a new row takes its default or is empty */
   readonly active?: boolean;
-  /** `json` · fills `products.attributes` · has a default; omit to take it */
+  /** `json` · fills `products.attributes` · left out, a stored row keeps its value; a new row takes its default or is empty */
   readonly attributes?: JsonValue;
 };
 
@@ -2028,7 +2028,7 @@ export type StdShipmentsPutParams = {
   readonly line: Ids.OrderLinesId;
   /** `datetime` · fills `shipments.shipped` */
   readonly shipped: string;
-  /** `text` · fills `shipments.carrier` · has a default; omit to take it */
+  /** `text` · fills `shipments.carrier` · left out, a stored row keeps its value; a new row takes its default or is empty */
   readonly carrier?: string;
 };
 

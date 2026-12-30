@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const SHOPFRONT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/shopfront");
 const TEAMSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/teamspace");
 
 fn ordo(args: &[&str]) -> (i32, String, String) {
@@ -92,6 +93,45 @@ fn an_op_name_prints_its_card_with_calls_and_how_to_clear() {
     let (_, out, _) = ordo(&["ops", TEAMSPACE, "board"]);
     assert!(out.contains("const page = await board(client, { project }).fetch();"));
     assert!(out.contains("useOpQuery('board', { params: { project } });"));
+}
+
+/// A derived `put` keeps what it is not given, so nothing may say that a
+/// field left out of it takes `null` or its default.
+#[test]
+fn a_derived_put_claims_no_default_for_a_field_left_out() {
+    let dir = tempdir("put-docs");
+    let src = dir.join("src");
+    let (code, _, err) = ordo(&["gen", "ts", SHOPFRONT, "--app", src.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    let md = std::fs::read_to_string(src.join("generated/OPS.md")).unwrap();
+    assert!(
+        md.contains("`std.*.put`: a field left out keeps the stored value"),
+        "{md}"
+    );
+    let line = |op: &str| {
+        md.lines()
+            .find(|l| l.starts_with(&format!("{op}  ")))
+            .unwrap_or_else(|| panic!("{op} missing:\n{md}"))
+    };
+    assert!(line("std.products.put").contains("stock?: int, active?: bool,"));
+    assert!(line("std.products.create").contains("stock?: int = 0, active?: bool = true,"));
+
+    let (_, card, _) = ordo(&["ops", SHOPFRONT, "std.products.put"]);
+    assert!(
+        card.contains("a stored row keeps its value and a new row takes default 0"),
+        "{card}"
+    );
+
+    let ts = std::fs::read_to_string(src.join("generated/ops.ts")).unwrap();
+    let params = ts
+        .split("export type StdProductsPutParams = {")
+        .nth(1)
+        .and_then(|s| s.split("};").next())
+        .expect("the put's params");
+    assert!(
+        params.contains("a stored row keeps its value") && !params.contains("has a default"),
+        "{params}"
+    );
 }
 
 #[test]

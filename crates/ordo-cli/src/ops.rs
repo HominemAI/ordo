@@ -144,6 +144,8 @@ struct Param {
     max: Option<String>,
     /// The field it fills, and whether that field may be empty.
     fills: Option<(String, String, bool)>,
+    /// A derived `put`'s param: left out, a stored row keeps its value.
+    kept: bool,
 }
 
 /// One op, everything the output says about it.
@@ -242,7 +244,9 @@ impl Catalog {
                         .and_then(|d| d.params.iter().find(|dp| dp.name.name == pname))
                         .and_then(|dp| dp.default.as_ref())
                         .map(ordo_schema::diff::render_default);
-                    program_param(p, default, entities)
+                    let mut out = program_param(p, default, entities);
+                    out.kept = ordo_gen::sdk::kept_when_left_out(op, p, entities);
+                    out
                 })
                 .collect();
             let artifact_op = scopes.get(name.as_str()).copied().unwrap_or(&Value::Null);
@@ -395,6 +399,12 @@ impl Catalog {
                 self.domain,
                 ops.len()
             ));
+            if ops.iter().any(|o| o.params.iter().any(|p| p.kept)) {
+                s.push_str(
+                    "`std.*.put`: a field left out keeps the stored value; on a new row it takes \
+                     its default or is empty.\n",
+                );
+            }
         }
         let mut groups: BTreeMap<(u8, &str), Vec<&Op>> = BTreeMap::new();
         for o in ops {
@@ -517,6 +527,7 @@ fn program_param(p: &Value, default: Option<String>, entities: &[Value]) -> Para
         max: max.filter(|_| pty != "text" || !enums.is_empty()),
         default,
         fills,
+        kept: false,
         ty,
     }
 }
@@ -548,6 +559,7 @@ fn platform_ops() -> Vec<Op> {
                     min: None,
                     max: None,
                     fills: None,
+                    kept: false,
                 }
             })
             .collect();
@@ -628,7 +640,7 @@ fn param_short(p: &Param) -> String {
     if p.filled {
         s.push_str(" filled");
     }
-    if let Some(d) = &p.default {
+    if let Some(d) = p.default.as_ref().filter(|_| !p.kept) {
         s.push_str(&format!(" = {d}"));
     }
     s
@@ -701,6 +713,11 @@ fn clearing(o: &Op, p: &Param) -> Option<String> {
         return None;
     }
     let field = format!("{e}.{f}");
+    if p.kept {
+        return Some(format!(
+            "this op cannot clear {field}: null is read as left out, so a stored value is kept"
+        ));
+    }
     Some(match (&p.default, p.required) {
         (Some(d), _) if d == "null" => {
             let mut s = format!(
@@ -755,6 +772,14 @@ fn card(o: &Op) -> String {
             );
         } else if p.required {
             notes.push("required".to_string());
+        } else if p.kept {
+            let new = match &p.default {
+                Some(d) if d != "null" => format!("takes default {d}"),
+                _ => "is empty".to_string(),
+            };
+            notes.push(format!(
+                "optional; left out, a stored row keeps its value and a new row {new}"
+            ));
         } else {
             match &p.default {
                 Some(d) => notes.push(format!("optional, default {d}")),

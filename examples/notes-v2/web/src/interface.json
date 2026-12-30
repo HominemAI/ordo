@@ -1,5 +1,5 @@
 {
-  "digest": "50d641c511236f35",
+  "digest": "a5d0d1c78dd73429",
   "domain": "notes",
   "entities": [
     {
@@ -932,6 +932,11 @@
         },
         {
           "op": "notesTagged",
+          "param": null,
+          "single_row": false
+        },
+        {
+          "op": "publicNotes",
           "param": null,
           "single_row": false
         },
@@ -3104,6 +3109,134 @@
         }
       ],
       "version": "7bdd95510fe07739"
+    },
+    {
+      "call": {
+        "cas": false,
+        "live": true,
+        "method": "GET",
+        "paged": true,
+        "refinable": true,
+        "terminal": [
+          "fetch",
+          "live",
+          "pages"
+        ]
+      },
+      "cost": {
+        "class": "sql",
+        "rows": "<= 100"
+      },
+      "disclosures": {
+        "bypassed_guards": [
+          "notes.read"
+        ],
+        "guards": [
+          {
+            "entity": "notes",
+            "read": "notesAccess(member == $caller) or notesAccess(member.groupMembers.group(member == $caller))",
+            "source": "acl-derived",
+            "write": "notesAccess(member == $caller and level == \"write\" or member == $caller and level == \"admin\") or notesAccess(member.groupMembers.group(member == $caller) and level == \"write\" or member.groupMembers.group(member == $caller) and level == \"admin\")"
+          }
+        ],
+        "key_release": null,
+        "unbounded": false,
+        "unguarded": true
+      },
+      "error": null,
+      "kind": "read",
+      "mode": null,
+      "op": "publicNotes",
+      "params": [],
+      "platform": false,
+      "refine": {
+        "fields": [
+          "id",
+          "title",
+          "body",
+          "created"
+        ],
+        "limits": {
+          "conditions": 16,
+          "in_values": 200
+        },
+        "tier": "basic"
+      },
+      "refusals": [
+        "access_denied",
+        "invalid_cursor",
+        "invalid_refinement",
+        "method_mismatch",
+        "refinement_unbounded",
+        "unknown_param",
+        "version_skew"
+      ],
+      "result": {
+        "order": {
+          "keys": [
+            {
+              "desc": true,
+              "path": "created"
+            },
+            {
+              "desc": false,
+              "path": "id"
+            }
+          ],
+          "stated": true
+        },
+        "outputs": [
+          {
+            "align": "left",
+            "id_entity": "notes",
+            "name": "id",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "id"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "title",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "left",
+            "id_entity": null,
+            "name": "body",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "text"
+          },
+          {
+            "align": "tabular",
+            "id_entity": null,
+            "name": "created",
+            "places": null,
+            "refinable": true,
+            "sealed": false,
+            "type": "datetime"
+          }
+        ],
+        "row_identity": {
+          "entity": "notes",
+          "key": "note"
+        },
+        "shape": "rows",
+        "single_row": false,
+        "sync": {
+          "id": "id",
+          "syncable": true
+        },
+        "synthetic_rows": false
+      },
+      "statements": [],
+      "version": "a4526d96a45d9a95"
     },
     {
       "call": {

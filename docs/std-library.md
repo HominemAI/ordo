@@ -122,8 +122,9 @@ Notes:
 - **A `put` keeps what it is not given.** Every field left out of a `put`
   that finds the row keeps the stored value, whether or not the field has a
   default. On the row the `put` creates, a defaulted field takes its default
-  and an optional field with no default is empty. To empty a stored value,
-  give `null`.
+  and an optional field with no default is empty. The door reads a `null`
+  param as left out, so over the wire a derived `put` cannot empty a stored
+  value. An authored op that writes `field: null` does.
 - **Write results are protocol-standard**: addressed writes return the
   written row (post-defaults, post-`rev`); deletes return affected-id
   descriptors. `duplicate` / `cas_miss` / `conflicting_identity` pass

@@ -4,6 +4,7 @@ Search with `ordo ops .. <query>`; one op in full with `ordo ops .. <op>`.
 shopfront: 90 ops. `ordo ops .. <op>` shows one in full; any other word searches.
 Roles are the built-in defaults; a deployment's ORDO_ACCESS_TEMPLATE changes them.
 `name?` is optional (`= default`); `filled` is sent from the caller's clock when left out.
+`std.*.put`: a field left out keeps the stored value; on a new row it takes its default or is empty.
 
 ## members
 me  read  () -> rows {id, displayName, role}  [viewer,editor,manager,owner]
@@ -37,7 +38,7 @@ std.products.create  write  (shop: id(shops), sku: text, name: text, category: t
 std.products.delete  delete  (id: id(products)) -> products deleted count  [manager,owner; rows guarded: products,shops,shopsAccess]
 std.products.get  read  (id: id(products)) -> rows {id, rev, shop, sku, name, category, price, stock, active, attributes}  [manager,owner]
 std.products.list  read  () -> rows {id, rev, shop, sku, name, category, price, stock, active, attributes}  [manager,owner]
-std.products.put  write  (shop: id(shops), sku: text, name: text, category: text, price: money(2), stock?: int = 0, active?: bool = true, attributes?: json = "{}") -> products created|converged id  [manager,owner; rows guarded: products,shops,shopsAccess]
+std.products.put  write  (shop: id(shops), sku: text, name: text, category: text, price: money(2), stock?: int, active?: bool, attributes?: json) -> products created|converged id  [manager,owner; rows guarded: products,shops,shopsAccess]
 std.products.update  write  (id: id(products), rev: int, shop: id(shops), sku: text, name: text, category: text, price: money(2), stock: int, active: bool, attributes: json) -> products updated count  [manager,owner; rows guarded: products,shops,shopsAccess]
 
 ## shipments
@@ -46,7 +47,7 @@ std.shipments.create  write  (line: id(orderLines), shipped: datetime, carrier?:
 std.shipments.delete  delete  (id: id(shipments)) -> shipments deleted count  [manager,owner; rows guarded: orderLines,orders,products,shipments,shops,shopsAccess]
 std.shipments.get  read  (id: id(shipments)) -> rows {id, rev, line, shipped, carrier}  [manager,owner; rows guarded: orderLines,orders,shipments,shops,shopsAccess]
 std.shipments.list  read  () -> rows {id, rev, line, shipped, carrier}  [manager,owner; rows guarded: orderLines,orders,shipments,shops,shopsAccess]
-std.shipments.put  write  (line: id(orderLines), shipped: datetime, carrier?: text = "") -> shipments created|converged id  [manager,owner; rows guarded: orderLines,orders,products,shipments,shops,shopsAccess]
+std.shipments.put  write  (line: id(orderLines), shipped: datetime, carrier?: text) -> shipments created|converged id  [manager,owner; rows guarded: orderLines,orders,products,shipments,shops,shopsAccess]
 std.shipments.update  write  (id: id(shipments), rev: int, line: id(orderLines), shipped: datetime, carrier: text) -> shipments updated count  [manager,owner; rows guarded: orderLines,orders,products,shipments,shops,shopsAccess]
 
 ## shops

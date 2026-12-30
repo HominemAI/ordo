@@ -117,8 +117,8 @@ pub fn register_command(name: &str) -> String {
 /// The command that records where an environment's door is.
 pub fn door_command(name: &str) -> String {
     format!(
-        "ordo environments door {name} <address> --space <its own space> --handle <its \
-         handle at the identity service> --reason \"...\""
+        "ordo environments door {name} <address> <its space> --handle <its handle at \
+         the identity service> --reason \"...\""
     )
 }
 

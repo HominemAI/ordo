@@ -958,7 +958,7 @@ async fn each_refusal_names_its_fix() {
     )
     .await
     .unwrap_err();
-    assert!(e.to_string().contains("ordo tenants"), "{e}");
+    assert!(e.to_string().contains("ordo fleet"), "{e}");
 
     // A clone into the deployment it comes from.
     let e = clones::clone_in(
@@ -1128,7 +1128,10 @@ async fn a_shared_database_without_the_versions_tables_is_refused_naming_promote
     let text = e.to_string();
     assert!(text.contains("does not hold the tables of 0.1.0"), "{text}");
     assert!(text.contains("ordo promote 0.1.0"), "{text}");
-    assert!(text.contains("ordo evolve --to 0.1.0 --run"), "{text}");
+    assert!(
+        text.contains("ordo evolve --from <version> --to 0.1.0 --run"),
+        "{text}"
+    );
     // Only the first clone is recorded.
     assert_eq!(clones::clones(&p.staging).await.unwrap().len(), 1);
 }

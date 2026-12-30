@@ -645,6 +645,69 @@ fn rotate_status_and_destroy_walk_the_epoch_lifecycle() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// Destroying an epoch waits for every running server to have read the keys
+/// since, and then for what was being written. Each refusal destroys nothing,
+/// names who is in the way and says what to do.
+#[test]
+fn destroy_waits_for_the_servers_and_for_what_is_being_written() {
+    use ordo_exec::nodes::{self, Node};
+    let t = OwnDatabase::sealed_in("servers", false);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let pool = rt
+        .block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(&t.control)))
+        .expect("pool");
+    let destroy = || {
+        t.keys(
+            "destroy",
+            &["--epoch", "1", "--confirm", "acme:1", "--wait-secs", "1"],
+        )
+    };
+    let refused_by = |what: &[&str]| {
+        let out = destroy();
+        assert_eq!(out.code, 1, "{}", out.report);
+        for needle in what.iter().chain(&["nothing was destroyed", "--wait-secs"]) {
+            assert!(out.report.contains(needle), "{needle}: {}", out.report);
+        }
+        let space = ordo_crypto::SpaceId("acme".into());
+        let epochs = rt.block_on(ordo_exec::keystore::epochs(&pool, &space));
+        assert_eq!(epochs.expect("epochs"), [1, 2]);
+    };
+    let says = |at_ms: Option<u64>| {
+        let node = Node {
+            node: "replica-a".into(),
+            beat_secs: 600,
+            keys_read: at_ms.map(|at_ms| ordo_crypto::KeysRead {
+                at_ms,
+                max_age_secs: 300,
+            }),
+            ..Node::default()
+        };
+        rt.block_on(async {
+            nodes::ensure_table(&pool).await.expect("$nodes");
+            nodes::beat(&pool, &node).await.expect("a beat");
+        });
+    };
+
+    says(Some(1));
+    refused_by(&["replica-a: last read the keys", "restart or stop them"]);
+    says(None);
+    refused_by(&["replica-a: does not say", "upgrade it or stop it"]);
+
+    // Every server has read them. A transaction that was open before is not
+    // over yet.
+    says(Some(u64::MAX >> 1));
+    let writing = rt.block_on(pool.begin()).expect("begin");
+    rt.block_on(writing.rows("SELECT 1")).expect("open");
+    refused_by(&["(process ", "let them finish"]);
+    rt.block_on(writing.commit()).expect("over");
+
+    let done = destroy();
+    assert_eq!(done.code, 0, "{}", done.report);
+    for needle in ["every server has read the keys", "destroyed epoch 1"] {
+        assert!(done.report.contains(needle), "{needle}: {}", done.report);
+    }
+}
+
 /// A tenant as production keeps one: its keys in the control database, its
 /// rows in a database of its own, 1 live value sealed under epoch 1, and the
 /// epoch rotated to 2.
@@ -659,6 +722,12 @@ struct OwnDatabase {
 
 impl OwnDatabase {
     fn new(name: &str) -> OwnDatabase {
+        Self::sealed_in(name, true)
+    }
+
+    /// Without `own_rows` the tenant has no database of its own: its rows are
+    /// in the control database, and it has none.
+    fn sealed_in(name: &str, own_rows: bool) -> OwnDatabase {
         use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
         use ordo_exec::{spacedb, Pool};
 
@@ -703,6 +772,7 @@ impl OwnDatabase {
                 "$spacedb",
                 "$artifacts",
                 "$activations",
+                "$nodes",
             ] {
                 pg.exec(&format!(r#"DROP TABLE IF EXISTS "{table}""#)).ok();
             }
@@ -728,9 +798,11 @@ impl OwnDatabase {
                 attached_at: 1,
                 attached_by: "user:ada".into(),
             };
-            spacedb::attach(&control, &space, &to)
-                .await
-                .expect("attached");
+            if own_rows {
+                spacedb::attach(&control, &space, &to)
+                    .await
+                    .expect("attached");
+            }
 
             let tenant = Pool::connect(own).await.expect("tenant");
             tenant.ensure_platform_tables().await.expect("tables");

@@ -258,6 +258,72 @@ async fn a_running_server_hears_a_key_rotation() {
     }
 }
 
+/// The notice connection is cut and cannot be opened for a while. A key
+/// rotated and a program applied in that time are announced to nobody. The
+/// server hears neither, opens the connection again by itself, and catches up
+/// on both. One lost connection made it deaf until a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_lost_its_notice_connection_catches_up() {
+    use ordo_crypto::KeyProvider;
+    const DB: &str = "ordo_noprog_relisten";
+    let admin = empty_database(DB);
+    seal();
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let (keys, deployment) = (rt.keys.clone(), rt.platform.deployment.clone());
+    let space = ordo_crypto::SpaceId(ordo_host::provision::SYSTEM_SPACE.into());
+    assert_eq!(keys.current_epoch(&space).expect("custody"), 1);
+    tokio::spawn(runtime::serve(rt));
+    listens(&admin, DB).await;
+
+    // Everything this test needs is dialled before the door is shut.
+    let master = ordo_crypto::master::open_sealed_master(&key_file(), PASSPHRASE.as_bytes());
+    let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
+    let command =
+        ordo_crypto::LocalKeyProvider::from_master(master.expect("opens"), Box::new(store));
+    let pool = ordo_exec::Pool::connect(pg_cfg(DB)).await.expect("pool");
+    let warm = || pool.rows("SELECT pg_sleep(0.3)");
+    for dialled in futures::future::join_all((0..5).map(|_| warm())).await {
+        dialled.expect("a connection");
+    }
+
+    let open = |yes: bool| {
+        admin
+            .exec(&format!("ALTER DATABASE {DB} WITH ALLOW_CONNECTIONS {yes}"))
+            .expect("the door");
+    };
+    open(false);
+    let cut = format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = '{DB}' AND query = 'LISTEN \"ordo_pins\"'"
+    );
+    assert_eq!(admin.query(&cut).expect("cut").len(), 1);
+    assert_eq!(command.rotate(&space, "test").expect("rotates"), 2);
+    let program = ordo_host::schema_apply::Program::compile(PROGRAM).expect("compiles");
+    ordo_host::apply_op::run_program(
+        &pool,
+        &ordo_exec::route::SinglePool::new(pool.clone()),
+        &program,
+        vec![],
+        "dev:ada",
+        "t",
+        true,
+    )
+    .await
+    .expect("applies");
+    assert_eq!(keys.current_epoch(&space).expect("custody"), 1, "not heard");
+    assert_eq!(deployment.current().version, "", "not heard");
+    open(true);
+
+    // Sooner than the key refresh, which is 30 seconds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while keys.current_epoch(&space).expect("custody") != 2
+        || deployment.current().version.is_empty()
+    {
+        assert!(std::time::Instant::now() < deadline, "it never caught up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn with_passkeys() {
     const DB: &str = "ordo_noprog_door";
     let admin = empty_database(DB);

@@ -451,8 +451,15 @@ A node can serve more than one version at once. The active version is the one an
 
 - **How a server learns of it.** The change notifies every server as it commits. Each server also reads all wrapped keys again every `ORDO_KEYS_REFRESH_SECS` (30 s, from 1 to 3600), so a missed notice costs at most that long.
 - **Values from another server.** A server that meets a value under an epoch it does not hold reads the keys again once before it refuses the value.
-- **If the read fails.** The server goes on with the keys it holds, logs `keys: not read again`, and tries at the next refresh.
-- **Before you destroy an epoch.** Wait longer than `ORDO_KEYS_REFRESH_SECS` after the rotation that replaced it. Until then a server that missed the notice may still seal under it.
+- **If the read fails.** The server goes on with the keys it holds, logs `keys: not read again`, and tries at the next refresh. Once its keys are older than `ORDO_KEYS_MAX_AGE_SECS` (300 s) it still opens what is stored, and refuses to seal with `server_busy` until a read works. Raise the setting, up to a day, to seal through a longer outage.
+- **If the notice connection is lost.** The server opens it again, logs `notices: listening again`, and reads everything it may have missed: keys, deploys, tenants, pins and members. No restart is needed. `ORDO_LISTEN_CHECK_SECS` (5 s) sets how soon a silent, dead connection is found.
+- **`ordo keys destroy` is safe in a script.** It can run straight after a re-seal, with no pause of your own, because it makes these checks itself, in this order:
+  1. It asks every server to read the keys again, and waits until each one says it has. A server that stopped answering is waited for until its keys are older than it may seal with.
+  2. It waits for every transaction that was open in the database at that moment to end.
+  3. It locks the key, counts what is still sealed under it, and deletes it only if that is nothing.
+- **When it refuses.** It exits 1, destroys nothing, and names the servers or the database processes in the way. Restart or stop those, or give a longer wait with `--wait-secs <n>`, and run it again. The wait is `ORDO_APPLY_WAIT_SECS` (300 s) unless you give one. `--no-wait` checks once.
+- **What it cannot see.** A server that is still starting has not reported yet. Do not start servers while you destroy an epoch.
+- **What Ordo keeps sealed for itself.** Stored secrets, authenticator secrets, tenants' sign-in connections and the deployment's own signing and clone keys are not moved by a re-seal yet. `ordo keys destroy` refuses an epoch any of them is under, even if `ordo keys status` calls it destroyable. Keep that epoch.
 - **After `ordo keys rewrap-master`.** Running servers keep working with the master key they started with, and still follow rotations. Give them the new master before their next restart. A tenant made after the re-wrap opens on them only after that restart.
 
 ## Health Endpoints

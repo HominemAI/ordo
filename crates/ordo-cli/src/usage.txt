@@ -566,9 +566,13 @@ custody nobody performed:
                    [--master-key-file <f> --passphrase-file <p>]
       queue a pass for every retired epoch that still holds anything.
   ordo keys destroy --direct --space <spc> --epoch <n> --as <who> [--confirm]
+                   [--wait-secs <n> | --no-wait]
                    [--db <name>] [--master-key-file <f> --passphrase-file <p>]
       destroy a retired DEK once nothing is sealed under it. Refuses by
-      name while any count is non-zero.
+      name while any count is non-zero. It first waits until every running
+      server has read the keys since the rotation and every open
+      transaction is over; past `--wait-secs` (or ORDO_APPLY_WAIT_SECS,
+      default 300) it destroys nothing and names what is in the way.
   ordo keys rewrap-master --direct --from <f> --from-passphrase-file <p>
                           --to <f> --to-passphrase-file <p> --as <who> [--dry-run]
       re-wrap every space's SMK from one master to another, in one

@@ -568,8 +568,99 @@ pub enum Gate {
     Clear { resealed_at: Option<u64> },
     /// Rows remain, and this is the first population that has any.
     Refused { population: Population, count: i64 },
+    /// Values Ordo itself keeps are under it, in the table named, and no pass
+    /// moves those ([`KEPT`]).
+    Kept { table: &'static str, count: usize },
     /// The epoch new writes seal under. Rotate first.
     Current,
+}
+
+/// A table of Ordo's own that holds sealed values outside every population
+/// above: the pass does not move them, so the epoch they are under has to
+/// stay. `row` is what each value is sealed at.
+struct Kept {
+    table: &'static str,
+    row: &'static str,
+    value: &'static str,
+    /// The column is hex text and not `bytea`.
+    hex: bool,
+    entity: &'static str,
+    field: &'static str,
+}
+
+/// Every one of them. `$idempotency` is left out: a stored answer that no
+/// longer opens is a request made again, by its design.
+const KEPT: [Kept; 6] = [
+    Kept::new("$secrets", "name", "value", false, "value"),
+    Kept::new("$rehearsal_key", "id", "sealed", false, "seed"),
+    Kept::new("$clone_key", "id", "sealed", false, "secret"),
+    Kept::new("$secondfactor", "id", "secret", true, "secret"),
+    Kept::new("$securitykey", "name", "sealed", true, "seed"),
+    Kept::new("$tenantconnection", "key", "secret", true, "client_secret"),
+];
+
+impl Kept {
+    const fn new(
+        table: &'static str,
+        row: &'static str,
+        value: &'static str,
+        hex: bool,
+        field: &'static str,
+    ) -> Kept {
+        Kept {
+            table,
+            row,
+            value,
+            hex,
+            entity: table,
+            field,
+        }
+    }
+
+    /// How many of its values open under `epoch` of `space`. Opened and not
+    /// only counted, because most of these tables do not say whose key a value
+    /// is under, and every space has an epoch 1.
+    async fn under(
+        &self,
+        pool: &Pool,
+        keys: &dyn KeyProvider,
+        space: &SpaceId,
+        epoch: Epoch,
+    ) -> Result<usize, ResealError> {
+        if !pool.table_exists(self.table).await? {
+            return Ok(0);
+        }
+        let value = match self.hex {
+            true => format!("decode({}, 'hex')", q(self.value)),
+            false => q(self.value),
+        };
+        let rows = pool
+            .rows(&format!(
+                "SELECT {}::text, encode({value}, 'hex') FROM {} WHERE {}",
+                q(self.row),
+                q(self.table),
+                under(&value, epoch)
+            ))
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let lease = keys.release(space, Purpose::Read, "keys-destroy")?;
+        let mut count = 0;
+        for row in rows {
+            let (Some(Some(at)), Some(Some(sealed))) = (row.first(), row.get(1)) else {
+                continue;
+            };
+            let at = ordo_crypto::Anchor::Row(at);
+            match keys.open_at(&lease, self.entity, self.field, at, &unhex(sealed)?) {
+                Ok(_) => count += 1,
+                // Another space's.
+                Err(KeyError::Seal) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(count)
+    }
 }
 
 /// Count all four populations and resolve the gate. The check
@@ -599,6 +690,15 @@ pub async fn destroy_gate(
     if let Some((population, count)) = left.first_nonzero() {
         return Ok(Gate::Refused { population, count });
     }
+    for kept in &KEPT {
+        let count = kept.under(pool, keys, space, epoch).await?;
+        if count > 0 {
+            return Ok(Gate::Kept {
+                table: kept.table,
+                count,
+            });
+        }
+    }
     let resealed_at = passes(pool, space)
         .await?
         .into_iter()
@@ -606,6 +706,65 @@ pub async fn destroy_gate(
         .filter_map(|r| r.finished_at)
         .max();
     Ok(Gate::Clear { resealed_at })
+}
+
+/// **The gate, and the destruction if it is clear, as one act.** The answer
+/// is the gate's; the key is gone when it is [`Gate::Clear`].
+///
+/// The caller first makes sure that nothing seals under the epoch any more,
+/// and that what did has ended, in this order:
+///
+/// 1. every server has read the keys since the rotation
+///    ([`crate::nodes::keys_behind`]), so none begins to;
+/// 2. every transaction that was open then has ended ([`open_transactions`]),
+///    so what one sealed is in the count or was never written.
+///
+/// What was sealed before its transaction began is an upload, and that one
+/// holds the key itself ([`crate::Executor::attach_write`]).
+///
+/// A lock the writer takes on the key's row is not enough by itself: a
+/// deletion that waited for the writer would still go on, on a count made
+/// before it. Here the row is locked first and the count made after.
+pub async fn destroy(
+    pool: &Pool,
+    schema: &Schema,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Gate, ResealError> {
+    let gate = crate::keystore::destroy_epoch_when(
+        pool,
+        space,
+        epoch,
+        destroy_gate(pool, schema, keys, space, epoch),
+        |gate| matches!(gate, Gate::Clear { .. }),
+    )
+    .await?;
+    // This process holds the key too.
+    keys.forget(space);
+    Ok(gate)
+}
+
+/// The transactions open in this database now, but for this connection's own.
+/// Each has a name no later one is given. Read from the locks every
+/// transaction holds on itself, which every role may see, as
+/// `CREATE INDEX CONCURRENTLY` does.
+pub async fn open_transactions(
+    pool: &Pool,
+) -> Result<std::collections::BTreeSet<String>, PoolError> {
+    let rows = pool
+        .rows(
+            "SELECT l.\"virtualtransaction\" || ' (process ' || l.\"pid\" || ')' \
+             FROM pg_locks l JOIN pg_stat_activity a ON a.\"pid\" = l.\"pid\" \
+             WHERE l.\"locktype\" = 'virtualxid' AND l.\"granted\" \
+               AND a.\"datname\" = current_database() AND a.\"usename\" IS NOT NULL \
+               AND l.\"pid\" <> pg_backend_pid()",
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect())
 }
 
 // ── the pass ─────────────────────────────────────────────────────────────

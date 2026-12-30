@@ -308,7 +308,7 @@ pub struct TenantProviderStore {
 }
 
 impl TenantProviderStore {
-    fn new(keys: Arc<dyn KeyProvider>) -> TenantProviderStore {
+    pub fn new(keys: Arc<dyn KeyProvider>) -> TenantProviderStore {
         TenantProviderStore {
             keys,
             ensured: Mutex::new(HashSet::new()),

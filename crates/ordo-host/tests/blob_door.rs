@@ -3674,3 +3674,39 @@ async fn an_upload_reads_a_moved_pin_again() {
     let (status, body) = send().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
+
+/// An upload takes as long as it takes, and is sealed under the epoch it
+/// began with. If that epoch was destroyed before it ended, its reference row
+/// would name a file nobody can open. It is refused as a conflict, writes
+/// nothing, and lands while the key stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_whose_key_was_destroyed_meanwhile_writes_nothing() {
+    let h = harness("ordo_blobdoor_key_gone").await;
+    insert_doc(&h.pool, "doc_1", OWNER, "owner's file").await;
+    // The rig seals with the test provider, which keeps no custody table:
+    // this one says what a destruction leaves, the master key and epoch 2.
+    ordo_exec::keystore::ensure_tables(&h.pool)
+        .await
+        .expect("custody table");
+    let key = |kind: &str, epoch: u8| {
+        format!(
+            "INSERT INTO \"$keycustody\" (\"space\", \"kind\", \"epoch\", \"wrapped\") \
+             VALUES ('{}', '{kind}', {epoch}, '\\x00')",
+            ordo_host::DEFAULT_SPACE
+        )
+    };
+    h.pool.rows("DELETE FROM \"$keycustody\"").await.unwrap();
+    for row in [key("smk", 0), key("dek", 2)] {
+        h.pool.rows(&row).await.expect("a key");
+    }
+    let put = || put_blob(&h.app, "docs", "scan", "doc_1", OWNER, b"a scan".to_vec());
+    let (status, body) = put().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "serialization_conflict", "{body}");
+    assert_eq!(blobref_count(&h.pool).await, 0);
+    assert_eq!(scan_column(&h.pool, "doc_1").await, None);
+
+    h.pool.rows(&key("dek", 1)).await.expect("the key stands");
+    let (status, body) = put().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}

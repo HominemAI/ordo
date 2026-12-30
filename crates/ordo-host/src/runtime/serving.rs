@@ -250,9 +250,7 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
         }
     };
 
-    if let Some(task) = deploys {
-        task.abort();
-    }
+    deploys.abort();
     // Gone from `$nodes`, so an apply does not wait for this node.
     heartbeat.abort();
     rt.node_status.leave().await;

@@ -45,6 +45,12 @@
 //!   Ordo that takes a row over under the same name moves `seen_at` alone, so
 //!   where the 2 differ `stale_lists` is what the node before it said.
 //!
+//! - `keys_at`: when this node's last whole read of the wrapped keys began, in
+//!   milliseconds by the database's clock. `ordo keys destroy` waits until it
+//!   is past the rotation on every node. A time, so what an older Ordo leaves
+//!   in it is only ever too old. Null for a node that does not say.
+//! - `keys_max_secs`: how old that read may be before the node stops sealing.
+//!
 //! `seen_at` is the database's clock, both when written and when read, so
 //! two machines with different clocks still agree on which rows are live.
 //!
@@ -74,7 +80,9 @@ ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"new_tenant\" text NOT NULL DEF
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"not_loaded\" text NOT NULL DEFAULT '[]'; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"loading\" text NOT NULL DEFAULT ''; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"stale_lists\" text; \
-ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"lists_at\" bigint";
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"lists_at\" bigint; \
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"keys_at\" bigint; \
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"keys_max_secs\" bigint";
 
 /// What one node last said about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -97,6 +105,8 @@ pub struct Node {
     /// The door's lists past their limit here, by name. Empty only on a node
     /// that is ready to serve, `None` when the node does not say.
     pub stale_lists: Option<Vec<String>>,
+    /// This node's last read of the wrapped keys, `None` when it does not say.
+    pub keys_read: Option<ordo_crypto::KeysRead>,
     pub beat_secs: u64,
     /// Seconds since this node last wrote its row, by the database's clock.
     pub age_secs: u64,
@@ -133,9 +143,9 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
     pool.rows(&format!(
         "INSERT INTO \"{NODES_TABLE}\" (\"node\", \"serving\", \"caught_up\", \"held\", \
            \"retrying\", \"sweep_ms\", \"beat_secs\", \"also_serving\", \"new_tenant\", \
-           \"not_loaded\", \"loading\", \"stale_lists\", \"seen_at\", \
-           \"lists_at\") \
-         VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
+           \"not_loaded\", \"loading\", \"stale_lists\", \"keys_at\", \
+           \"keys_max_secs\", \"seen_at\", \"lists_at\") \
+         VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
            extract(epoch from statement_timestamp())::bigint, \
            extract(epoch from statement_timestamp())::bigint) \
          ON CONFLICT (\"node\") DO UPDATE SET \
@@ -146,6 +156,8 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
            \"new_tenant\" = EXCLUDED.\"new_tenant\", \
            \"not_loaded\" = EXCLUDED.\"not_loaded\", \"loading\" = EXCLUDED.\"loading\", \
            \"stale_lists\" = EXCLUDED.\"stale_lists\", \
+           \"keys_at\" = EXCLUDED.\"keys_at\", \
+           \"keys_max_secs\" = EXCLUDED.\"keys_max_secs\", \
            \"seen_at\" = EXCLUDED.\"seen_at\", \"lists_at\" = EXCLUDED.\"lists_at\"",
         sql_lit(&n.node),
         sql_lit(&n.serving),
@@ -161,6 +173,9 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
         n.stale_lists.as_ref().map_or("NULL".into(), |l| {
             sql_lit(&serde_json::to_string(l).unwrap_or_else(|_| "[]".into()))
         }),
+        n.keys_read.map_or("NULL".into(), |k| k.at_ms.to_string()),
+        n.keys_read
+            .map_or("NULL".into(), |k| k.max_age_secs.to_string()),
     ))
     .await?;
     Ok(())
@@ -180,13 +195,21 @@ pub async fn leave(pool: &Pool, node: &str) -> Result<(), PoolError> {
 /// Every node whose row is fresh, in node order. An absent table is no
 /// nodes: a deployment whose nodes predate this table has none to wait for.
 pub async fn live(pool: &Pool) -> Result<Vec<Node>, PoolError> {
+    let mut nodes = every(pool).await?;
+    nodes.retain(|n| n.age_secs <= stale_after(n.beat_secs));
+    Ok(nodes)
+}
+
+/// Every row, a node that stopped without saying so included.
+async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
     let rows = match pool
         .rows(&format!(
             "SELECT \"node\", \"serving\", \"caught_up\", \"held\", \"retrying\"::text, \
                \"sweep_ms\", \"beat_secs\", \
                extract(epoch from clock_timestamp())::bigint - \"seen_at\", \
                \"also_serving\", \"new_tenant\", \"not_loaded\", \"loading\", \
-               CASE WHEN \"lists_at\" = \"seen_at\" THEN \"stale_lists\" END \
+               CASE WHEN \"lists_at\" = \"seen_at\" THEN \"stale_lists\" END, \
+               \"keys_at\", \"keys_max_secs\" \
              FROM \"{NODES_TABLE}\" ORDER BY \"node\""
         ))
         .await
@@ -222,10 +245,55 @@ pub async fn live(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                     .map(str::to_string)
                     .collect(),
                 stale_lists: serde_json::from_str(cell(12)).ok(),
+                keys_read: match (cell(13).parse(), cell(14).parse()) {
+                    (Ok(at_ms), Ok(max_age_secs)) => Some(ordo_crypto::KeysRead {
+                        at_ms,
+                        max_age_secs,
+                    }),
+                    _ => None,
+                },
             }
         })
-        .filter(|n| n.age_secs <= stale_after(n.beat_secs))
         .collect())
+}
+
+/// The nodes that may still seal under a key replaced before `since`, each
+/// with why ([`crate::keystore::ask_to_read_again`] gives `since`). The table
+/// is brought up to date first, so that a node of an older Ordo is named and
+/// not overlooked.
+pub async fn keys_behind(pool: &Pool, since_ms: u64) -> Result<Vec<(String, String)>, PoolError> {
+    ensure_table(pool).await?;
+    Ok(behind(&every(pool).await?, since_ms))
+}
+
+/// A node that went silent may be running and unable to write its row. It is
+/// waited for until its keys are too old to seal under, which is when it stops
+/// by itself.
+fn behind(nodes: &[Node], since_ms: u64) -> Vec<(String, String)> {
+    nodes
+        .iter()
+        .filter_map(|n| {
+            let silent = n.age_secs > stale_after(n.beat_secs);
+            let why = match n.keys_read {
+                Some(k) if k.at_ms >= since_ms => return None,
+                Some(k) if silent && n.age_secs > k.max_age_secs => return None,
+                Some(k) if silent => format!(
+                    "has said nothing for {} s. If it is running it may seal until {} s have \
+                     passed",
+                    n.age_secs, k.max_age_secs
+                ),
+                Some(k) => format!(
+                    "last read the keys {} s before this command asked it to",
+                    (since_ms - k.at_ms).div_ceil(1000)
+                ),
+                None if silent => return None,
+                None => "does not say when it last read the keys. It runs an older Ordo, or the \
+                         `test` key provider: upgrade it or stop it"
+                    .to_string(),
+            };
+            Some((n.node.clone(), why))
+        })
+        .collect()
 }
 
 /// Where a version stands across the live nodes.
@@ -331,6 +399,28 @@ mod tests {
             p.held,
             vec![("a".into(), "db1".into(), "unreachable: refused".into())]
         );
+    }
+
+    #[test]
+    fn a_node_is_behind_until_it_read_the_keys_or_cannot_seal() {
+        let with = |name: &str, at_ms: Option<u64>, age_secs: u64| Node {
+            keys_read: at_ms.map(|at_ms| ordo_crypto::KeysRead {
+                at_ms,
+                max_age_secs: 300,
+            }),
+            age_secs,
+            ..node(name, "v1", "v1")
+        };
+        let nodes = [
+            with("read", Some(10_000), 1),
+            with("stale", Some(9_999), 1),
+            with("silent", Some(1), 299),
+            with("dead", Some(1), 301),
+            with("older", None, 1),
+            with("older and gone", None, 60),
+        ];
+        let named: Vec<String> = behind(&nodes, 10_000).into_iter().map(|b| b.0).collect();
+        assert_eq!(named, ["stale", "silent", "older"]);
     }
 
     #[test]

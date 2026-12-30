@@ -2217,16 +2217,13 @@ impl OpRegistry for Deployment {
 /// multiply the connections every replica holds idle to learn about events
 /// that arrive a handful of times a day. The receiver carries
 /// `Notification::channel`, so one task tells them apart.
+///
+/// The session is opened again when it is lost, and the caller is told: see
+/// [`ordo_exec::jobs::keep_listening`].
 pub async fn listen_for_changes(
     cfg: &PoolConfig,
-) -> Result<
-    (
-        ordo_exec::jobs::Listener,
-        tokio::sync::mpsc::UnboundedReceiver<ordo_exec::jobs::Notification>,
-    ),
-    ordo_exec::PoolError,
-> {
-    ordo_exec::jobs::listen(
+) -> tokio::sync::mpsc::UnboundedReceiver<ordo_exec::jobs::Heard> {
+    ordo_exec::jobs::keep_listening(
         cfg,
         &[
             artifacts::DEPLOY_CHANNEL,

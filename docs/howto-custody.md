@@ -148,7 +148,7 @@ Two rotations run at the same time mint two epochs, each with its own pass. Neit
 
 - **A notice.** The rotation notifies every server as it commits. Each reads the space's keys again on their next use.
 - **A refresh.** Every server reads all wrapped keys again every `ORDO_KEYS_REFRESH_SECS` (30 s), so a missed notice costs at most that long.
-- **A look before a refusal.** A value under an epoch a server does not hold makes it read the keys again once. Only then does it say the epoch is not available.
+- **A look before a refusal.** A value under a newer epoch than a server holds makes it read the keys again once. Only then does it say the epoch is not available. An older epoch it does not hold was destroyed, and is refused at once.
 
 A destroyed epoch reaches the servers by the same notice and the same refresh.
 
@@ -190,7 +190,9 @@ destroyed. Destroy only after a backup taken since the re-seal completed.
 to proceed: add `--confirm acme:3`
 ```
 
-Wait longer than `ORDO_KEYS_REFRESH_SECS` between a rotation and destroying the epoch it replaced. A server that missed the notice seals under the old epoch until its next refresh, and `destroy` cannot see a value that is written after it counted.
+With the token, `destroy` first makes sure nothing can still be written under the epoch. It asks every server to read the keys again and waits until each has. Then it waits for the transactions that were open at that moment. Only then does it lock the key and count again. You need no pause between a rotation and a destroy. If the wait runs out it refuses, destroys nothing, and names what is in the way. [Rotating Keys](howto-operating.md#rotating-keys) says what to do then.
+
+It also refuses while a value Ordo seals for itself is under the epoch, and names the table: stored secrets, authenticator secrets, tenants' sign-in connections, and the deployment's signing and clone keys. A re-seal does not move those yet, so keep that epoch.
 
 The token names the space and the epoch, so a command copied from another space refuses. With the token, the wrapped DEK is deleted, and every envelope still sealed under it anywhere (a captured copy, an old backup) can never be opened again: this is the post-compromise recovery the envelope design exists for, and the same property that makes losing key material unrecoverable. The destruction is recorded in the space's security-event stream.
 

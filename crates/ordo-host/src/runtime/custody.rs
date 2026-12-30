@@ -225,13 +225,15 @@ pub(super) fn build_custody(
     cfg: &RuntimeConfig,
     store_pool: Pool,
 ) -> Result<Arc<dyn KeyProvider>, BootRefusal> {
+    let fresh =
+        ordo_exec::keystore::Freshness::from_settings().map_err(|detail| BootRefusal::Invalid {
+            var: ordo_exec::settings::KEYS_MAX_AGE.name,
+            detail,
+        })?;
     open_custody(
         &cfg.custody,
         &cfg.space,
-        || {
-            let refresh_every = ordo_exec::settings::KEYS_REFRESH.checked_duration();
-            ordo_exec::keystore::PgKeyStore::open_on(store_pool, refresh_every)
-        },
+        || ordo_exec::keystore::PgKeyStore::open_on(store_pool, fresh),
         true,
     )
 }

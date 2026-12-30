@@ -1559,6 +1559,18 @@ impl ordo_crypto::KeyProvider for MeteredKeys {
         self.inner.forget(space)
     }
 
+    fn read_again(&self) {
+        self.inner.read_again()
+    }
+
+    fn last_read(&self) -> Option<ordo_crypto::KeysRead> {
+        self.inner.last_read()
+    }
+
+    fn sealing(&self) -> Result<(), ordo_crypto::KeyError> {
+        self.inner.sealing()
+    }
+
     /// Forwarded for [`MeteredKeys::destroy_space`]'s reason, read the
     /// other way: a wrapper answering on its own would report custody that
     /// does not exist, and the first write into the new space would be the

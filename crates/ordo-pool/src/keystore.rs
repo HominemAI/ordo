@@ -55,14 +55,23 @@
 //! until a restart. It is brought up to date three ways, as the pins are:
 //!
 //! - **On the notice.** Adding or deleting an epoch notifies
-//!   [`crate::jobs::KEYS_CHANNEL`] in the same statement. A server that hears
-//!   it calls [`WrappedKeyStore::forget`], and the next use reads again.
+//!   [`crate::jobs::KEYS_CHANNEL`] in the same statement, and so does erasing
+//!   a space. A server that hears it calls [`WrappedKeyStore::forget`], so the
+//!   next use reads again, and [`WrappedKeyStore::read_again`], so an erased
+//!   space's keys leave its memory without a next use.
 //! - **On the tick.** A store opened with a refresh interval
 //!   ([`PgKeyStore::open_on`], [`crate::settings::KEYS_REFRESH`]) reads the
 //!   whole table that often, so a missed notice costs at most one interval.
 //! - **On a miss.** A value under an epoch the cache does not hold is looked
 //!   up once before it is refused ([`WrappedKeyStore::reread_deks`]). "Not
 //!   available" is read as destroyed, so a cache alone may not say it.
+//!
+//! **A server that cannot read the keys stops sealing.** Past
+//! [`crate::settings::KEYS_MAX_AGE`] since the last whole read that worked,
+//! [`WrappedKeyStore::sealing`] refuses as busy: the epoch held here may have
+//! been destroyed since, and what is sealed under it could never be opened.
+//! Reads go on. Each server says when it last read them in `$nodes`
+//! ([`crate::nodes`]), and `ordo keys destroy` waits until all of them have.
 //!
 //! **One thread applies every change.** A statement and what it does to the
 //! cache are one [`Job`], and jobs run one after another. A read that began
@@ -75,13 +84,14 @@
 //! stays the same.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use ordo_crypto::{Epoch, KeyError, SpaceId, WrappedKeyStore};
+use ordo_crypto::{Epoch, KeyError, KeysRead, SpaceId, WrappedKeyStore};
 use ordo_fault::FaultClass;
 
-use crate::{sql_lit, Pool, PoolConfig, PoolError, TextRow};
+use crate::{sql_lit, Pool, PoolConfig, PoolError, TextRow, TxConn};
 
 /// The wrapped-key table. `epoch` is `0` for an SMK row — SMKs have no
 /// epoch, and a sentinel in a `NOT NULL` column keeps the primary key one
@@ -144,11 +154,23 @@ impl SpaceKeys {
     /// that has not changed says the SMK inside has not either. After an
     /// erasure and a new provision every DEK differs, and the new SMK is
     /// taken.
-    fn replacing(mut self, held: Option<&SpaceKeys>) -> SpaceKeys {
+    ///
+    /// It is taken too when a re-wrap comes with no DEK row in common: the
+    /// rows held here were all destroyed since. This process may not be able
+    /// to open it, and then refuses every use of the space's keys. The log
+    /// says what that is and what ends it.
+    fn replacing(mut self, space: &SpaceId, held: Option<&SpaceKeys>) -> SpaceKeys {
         if let Some(held) = held {
             let same_smk = self.deks.iter().any(|(e, w)| held.deks.get(e) == Some(w));
             if same_smk && self.smk.is_some() && held.smk.is_some() {
                 self.smk.clone_from(&held.smk);
+            } else if self.smk.is_some() && held.smk.is_some() && self.smk != held.smk {
+                eprintln!(
+                    "keys: the master key of space {} was replaced: the space was erased and \
+                     made again, or `ordo keys rewrap-master` ran. If its sealed values do not \
+                     open here, restart this server with the master key it was wrapped under",
+                    space.0
+                );
             }
         }
         self
@@ -173,6 +195,53 @@ enum Job {
     },
     /// Mark a space's keys stale once every read already under way is done.
     Forget(SpaceId),
+    /// Read the whole table again: the tick, or [`WrappedKeyStore::read_again`].
+    Refresh,
+}
+
+/// The last read of the whole table that worked.
+#[derive(Clone, Copy)]
+struct LastRead {
+    /// The database's clock as the read began.
+    at_ms: u64,
+    /// This process's, before it was sent.
+    begun: Instant,
+}
+
+/// What a store does in a process that keeps running.
+#[derive(Debug, Clone, Copy)]
+pub struct Freshness {
+    /// How often it reads the whole table again
+    /// ([`crate::settings::KEYS_REFRESH`]).
+    pub refresh_every: Duration,
+    /// How old the last read may be before it refuses to seal
+    /// ([`crate::settings::KEYS_MAX_AGE`]).
+    pub max_age: Duration,
+}
+
+impl Freshness {
+    /// As the settings say. A limit that a refresh on time would pass is
+    /// refused: this process would turn sealing off and on for ever.
+    pub fn from_settings() -> Result<Freshness, String> {
+        use crate::settings::{KEYS_MAX_AGE, KEYS_REFRESH};
+        let (refresh_every, max_age) = (
+            KEYS_REFRESH.checked_duration(),
+            KEYS_MAX_AGE.checked_duration(),
+        );
+        if max_age < refresh_every * 2 {
+            return Err(format!(
+                "it is {} s, and {} is {} s. Set it to at least twice that, so that one failed \
+                 read does not stop sealing",
+                max_age.as_secs(),
+                KEYS_REFRESH.name,
+                refresh_every.as_secs()
+            ));
+        }
+        Ok(Freshness {
+            refresh_every,
+            max_age,
+        })
+    }
 }
 
 /// `LocalKeyProvider`'s Postgres-backed store.
@@ -185,6 +254,11 @@ pub struct PgKeyStore {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     cache: Arc<RwLock<Cache>>,
+    last: Arc<Mutex<Option<LastRead>>>,
+    /// A [`Job::Refresh`] is queued already.
+    asked: Arc<AtomicBool>,
+    /// `None` for a command, which ends before its keys grow old.
+    max_age: Option<Duration>,
     /// [`crate::jobs::KEYS_CHANNEL`] as this deployment spells it.
     channel: String,
 }
@@ -236,19 +310,22 @@ impl PgKeyStore {
     /// The pool passed here is a separate one (`ORDO_PG_STORE_POOL_SIZE`).
     ///
     /// This is the constructor of a process that keeps running, so it takes
-    /// how often to read the whole table again
-    /// ([`crate::settings::KEYS_REFRESH`]).
-    pub fn open_on(pool: Pool, refresh_every: Duration) -> Result<PgKeyStore, KeyError> {
-        PgKeyStore::start(Source::Shared(pool), Some(refresh_every))
+    /// how often to read the whole table again and how old a read may grow.
+    pub fn open_on(pool: Pool, fresh: Freshness) -> Result<PgKeyStore, KeyError> {
+        PgKeyStore::start(Source::Shared(pool), Some(fresh))
     }
 
     /// The one thread, runtime and job loop both constructors use.
-    fn start(source: Source, refresh_every: Option<Duration>) -> Result<PgKeyStore, KeyError> {
+    fn start(source: Source, fresh: Option<Freshness>) -> Result<PgKeyStore, KeyError> {
         let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
         let (ready, ready_rx) = std::sync::mpsc::sync_channel::<Result<String, KeyError>>(1);
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let cache = Arc::new(RwLock::new(Cache::new()));
         let held = cache.clone();
+        let last = Arc::new(Mutex::new(None));
+        let read_last = last.clone();
+        let asked = Arc::new(AtomicBool::new(false));
+        let was_asked = asked.clone();
 
         let thread = std::thread::Builder::new()
             .name("ordo-keystore".into())
@@ -287,7 +364,7 @@ impl PgKeyStore {
                     // dialled it, and this loop must still await, because
                     // the pool's futures resolve only when that runtime
                     // drives them.
-                    let mut tick = refresh_every.map(|every| {
+                    let mut tick = fresh.map(|f| f.refresh_every).map(|every| {
                         let first = tokio::time::Instant::now() + every;
                         let mut tick = tokio::time::interval_at(first, every);
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -296,27 +373,45 @@ impl PgKeyStore {
                     loop {
                         let job = tokio::select! {
                             job = rx.recv() => job,
-                            () = ticked(&mut tick) => {
-                                let sql = select_sql(None);
-                                let read = tokio::select! {
-                                    read = pool.rows(&sql) => read,
-                                    _ = &mut stopped => break,
-                                };
-                                if let Err(e) = read.map_err(store_error).and_then(|rows| {
-                                    take_all(&rows, &mut held.write().expect("key store"))
-                                }) {
-                                    eprintln!(
-                                        "keys: not read again ({e}); this process goes on with \
-                                         the keys it holds, and the next refresh tries again"
-                                    );
-                                }
-                                continue;
-                            }
+                            () = ticked(&mut tick) => Some(Job::Refresh),
                         };
                         match job {
                             Some(Job::Sql { sql, apply }) => apply(pool.rows(&sql).await, &held),
                             Some(Job::Forget(space)) => {
                                 mark_stale(&mut held.write().expect("key store"), &space)
+                            }
+                            Some(Job::Refresh) => {
+                                // Before the read: one asked for from here on
+                                // may be about a change this one misses.
+                                was_asked.store(false, Ordering::SeqCst);
+                                let (sql, begun) = (select_sql(None), Instant::now());
+                                let read = tokio::select! {
+                                    read = pool.rows(&sql) => read,
+                                    _ = &mut stopped => break,
+                                };
+                                match read.map_err(store_error).and_then(|rows| {
+                                    take_all(&rows, &mut held.write().expect("key store"))
+                                }) {
+                                    Ok(at) => note_read(&read_last, at, begun),
+                                    Err(e) => {
+                                        let last = *read_last.lock().expect("key store");
+                                        let on = fresh.is_none_or(|f| {
+                                            last.is_some_and(|l| l.begun.elapsed() <= f.max_age)
+                                        });
+                                        eprintln!(
+                                            "keys: not read again ({e}); this process {}, and the \
+                                             next refresh tries again",
+                                            match on {
+                                                true => "goes on with the keys it holds".into(),
+                                                false => format!(
+                                                    "still opens values and seals none, because \
+                                                     the keys it holds are older than {} allows",
+                                                    crate::settings::KEYS_MAX_AGE.name
+                                                ),
+                                            }
+                                        );
+                                    }
+                                }
                             }
                             None => break,
                         }
@@ -338,6 +433,9 @@ impl PgKeyStore {
             stop: Some(stop),
             thread: Some(thread),
             cache,
+            last,
+            asked,
+            max_age: fresh.map(|f| f.max_age),
             channel,
         };
         store.refresh()?;
@@ -347,7 +445,11 @@ impl PgKeyStore {
     /// Re-read every wrapped key from Postgres. One query, a handful of rows
     /// per space. A store opened with a refresh interval does it by itself.
     pub fn refresh(&self) -> Result<(), KeyError> {
-        self.act(select_sql(None), |rows, cache| take_all(&rows, cache))
+        let (last, begun) = (self.last.clone(), Instant::now());
+        self.act(select_sql(None), move |rows, cache| {
+            note_read(&last, take_all(&rows, cache)?, begun);
+            Ok(())
+        })
     }
 
     /// Does any wrapped value the cache holds equal `needle`, byte for byte?
@@ -417,7 +519,7 @@ impl PgKeyStore {
             let Some(keys) = read else {
                 return Ok(SpaceKeys::default());
             };
-            let keys = keys.replacing(held.as_ref());
+            let keys = keys.replacing(&wanted, held.as_ref());
             cache.insert(wanted, keys.clone());
             Ok(keys)
         })
@@ -434,12 +536,17 @@ async fn ticked(tick: &mut Option<tokio::time::Interval>) {
     }
 }
 
-/// Every wrapped key, or one space's.
+/// Every wrapped key, or one space's, each row with the database's clock as
+/// the read began. What was committed before that instant is in the read.
 fn select_sql(space: Option<&SpaceId>) -> String {
     let only = space
         .map(|s| format!(r#" WHERE "space" = {}"#, sql_lit(&s.0)))
         .unwrap_or_default();
-    format!(r#"SELECT "space", "kind", "epoch", encode("wrapped", 'hex') FROM "$keycustody"{only}"#)
+    format!(
+        r#"SELECT "space", "kind", "epoch", encode("wrapped", 'hex'),
+             floor(extract(epoch from statement_timestamp()) * 1000)::bigint
+           FROM "$keycustody"{only}"#
+    )
 }
 
 fn parse(rows: &[TextRow]) -> Result<Cache, KeyError> {
@@ -468,19 +575,34 @@ fn parse(rows: &[TextRow]) -> Result<Cache, KeyError> {
     Ok(out)
 }
 
-/// Take a read of the whole table. A read that does not parse changes
-/// nothing.
-fn take_all(rows: &[TextRow], cache: &mut Cache) -> Result<(), KeyError> {
+/// Take a read of the whole table, and answer the database's clock as it
+/// began. A read that does not parse changes nothing. An empty table has no
+/// clock to give, and no key to be wrong about.
+fn take_all(rows: &[TextRow], cache: &mut Cache) -> Result<Option<u64>, KeyError> {
     let read = parse(rows)?;
+    let at = match rows.first() {
+        Some(row) => Some(
+            col(row, 4)?
+                .parse()
+                .map_err(|_| KeyError::broken("$keycustody: the read has no time"))?,
+        ),
+        None => None,
+    };
     let held = std::mem::take(cache);
     *cache = read
         .into_iter()
         .map(|(space, keys)| {
-            let keys = keys.replacing(held.get(&space));
+            let keys = keys.replacing(&space, held.get(&space));
             (space, keys)
         })
         .collect();
-    Ok(())
+    Ok(at)
+}
+
+fn note_read(last: &Mutex<Option<LastRead>>, at_ms: Option<u64>, begun: Instant) {
+    if let Some(at_ms) = at_ms {
+        *last.lock().expect("key store") = Some(LastRead { at_ms, begun });
+    }
 }
 
 fn mark_stale(cache: &mut Cache, space: &SpaceId) {
@@ -646,15 +768,7 @@ impl WrappedKeyStore for PgKeyStore {
     }
 
     fn drop_dek(&self, space: &SpaceId, epoch: Epoch) -> Result<(), KeyError> {
-        let sql = format!(
-            r#"WITH "gone" AS (
-                 DELETE FROM "$keycustody"
-                 WHERE "space" = {} AND "kind" = 'dek' AND "epoch" = {epoch}
-                 RETURNING "space")
-               SELECT pg_notify({}, "space") FROM "gone""#,
-            sql_lit(&space.0),
-            sql_lit(&self.channel),
-        );
+        let sql = drop_dek_sql(space, epoch, &self.channel);
         let space = space.clone();
         self.act(sql, move |_, cache| {
             if let Some(keys) = cache.get_mut(&space) {
@@ -678,12 +792,17 @@ impl WrappedKeyStore for PgKeyStore {
         // waited for it would still delete by what it saw before the wait:
         // the new DEK would outlive its SMK. At READ COMMITTED the `DELETE`
         // looks again after the lock is granted.
+        //
+        // The notice goes with the commit: every other replica then drops the
+        // keys it holds of the space, whether or not anything uses them again.
         let sql = format!(
             r#"SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
                SELECT 1 FROM "$keycustody"
                WHERE "space" = {0} AND "kind" = 'smk' FOR UPDATE;
-               DELETE FROM "$keycustody" WHERE "space" = {0}"#,
-            sql_lit(&space.0)
+               DELETE FROM "$keycustody" WHERE "space" = {0};
+               SELECT pg_notify({1}, {0})"#,
+            sql_lit(&space.0),
+            sql_lit(&self.channel),
         );
         // Database first here too, and for the sharper version of the same
         // reason: a cache cleared before a failed delete would report a
@@ -708,6 +827,127 @@ impl WrappedKeyStore for PgKeyStore {
             let _ = jobs.send(Job::Forget(space.clone()));
         }
     }
+
+    fn read_again(&self) {
+        // One queued read answers everyone who asked before it began.
+        if !self.asked.swap(true, Ordering::SeqCst) {
+            if let Some(jobs) = &self.jobs {
+                let _ = jobs.send(Job::Refresh);
+            }
+        }
+    }
+
+    fn last_read(&self) -> Option<KeysRead> {
+        let last = (*self.last.lock().expect("key store"))?;
+        Some(KeysRead {
+            at_ms: last.at_ms,
+            max_age_secs: self.max_age?.as_secs(),
+        })
+    }
+
+    fn sealing(&self) -> Result<(), KeyError> {
+        let Some(most) = self.max_age else {
+            return Ok(());
+        };
+        let last = *self.last.lock().expect("key store");
+        match last.map(|l| l.begun.elapsed()) {
+            Some(age) if age <= most => Ok(()),
+            age => Err(KeyError::of_class(
+                FaultClass::Busy,
+                format!(
+                    "nothing is sealed until the keys are read again: the last read that worked \
+                     was {}, and {} allows {} s. A key replaced since then may be destroyed, and \
+                     what is sealed under it could never be opened. Values are still read",
+                    age.map_or("never".into(), |a| format!("{} s ago", a.as_secs())),
+                    crate::settings::KEYS_MAX_AGE.name,
+                    most.as_secs()
+                ),
+            )),
+        }
+    }
+}
+
+/// Delete one epoch's key and say so, as one statement.
+fn drop_dek_sql(space: &SpaceId, epoch: Epoch, channel: &str) -> String {
+    format!(
+        r#"WITH "gone" AS (
+             DELETE FROM "$keycustody"
+             WHERE "space" = {} AND "kind" = 'dek' AND "epoch" = {epoch}
+             RETURNING "space")
+           SELECT pg_notify({}, "space") FROM "gone""#,
+        sql_lit(&space.0),
+        sql_lit(channel),
+    )
+}
+
+/// **Destroy an epoch's key if nothing is under it, with no write between the
+/// question and the answer.** `ask` counts, and `clear` reads its answer. The
+/// key's row is locked before `ask` begins, and a write that attaches what it
+/// sealed earlier holds that row until it commits ([`stands_sql`]): it is
+/// either counted, or finds the key gone and refuses.
+pub async fn destroy_epoch_when<T, E: From<KeyError>>(
+    pool: &Pool,
+    space: &SpaceId,
+    epoch: Epoch,
+    ask: impl std::future::Future<Output = Result<T, E>>,
+    clear: impl FnOnce(&T) -> bool,
+) -> Result<T, E> {
+    let failed = |e: PoolError| E::from(store_error(e));
+    let tx: TxConn = pool.begin().await.map_err(failed)?;
+    tx.rows(&format!(
+        r#"SELECT 1 FROM "$keycustody"
+           WHERE "space" = {} AND "kind" = 'dek' AND "epoch" = {epoch} FOR UPDATE"#,
+        sql_lit(&space.0)
+    ))
+    .await
+    .map_err(failed)?;
+    let answer = ask.await?;
+    if !clear(&answer) {
+        tx.rollback().await.map_err(failed)?;
+        return Ok(answer);
+    }
+    let channel = pool.channel(crate::jobs::KEYS_CHANNEL);
+    tx.rows(&drop_dek_sql(space, epoch, &channel))
+        .await
+        .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(answer)
+}
+
+/// The space's master key and `epoch`'s data key, those that are there, held
+/// until the transaction ends. For a write that attaches what was sealed
+/// before it began. A master key with no data key beside it is an epoch that
+/// was destroyed. A tenant with its own database has no row here, and no epoch
+/// of it can be destroyed.
+pub fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
+    format!(
+        r#"SELECT "kind" FROM "$keycustody" WHERE "space" = {}
+           AND ("kind" = 'smk' OR ("kind" = 'dek' AND "epoch" = {epoch}))
+           FOR KEY SHARE"#,
+        sql_lit(&space.0)
+    )
+}
+
+/// Ask every server to read the keys of `space` again, and answer the time to
+/// wait for: the database's clock, in milliseconds. A server whose last read
+/// began at or after it ([`KeysRead::at_ms`]) holds every change committed
+/// before this call.
+pub async fn ask_to_read_again(pool: &Pool, space: &SpaceId) -> Result<u64, KeyError> {
+    let rows = pool
+        .rows(&format!(
+            "SELECT ceil(extract(epoch from clock_timestamp()) * 1000)::bigint, \
+             pg_notify({}, {})",
+            sql_lit(&pool.channel(crate::jobs::KEYS_CHANNEL)),
+            sql_lit(&space.0)
+        ))
+        .await
+        .map_err(store_error)?;
+    let row = rows
+        .first()
+        .ok_or_else(|| KeyError::broken("the database gave no time"))?;
+    col(row, 0)?
+        .parse()
+        .map_err(|_| KeyError::broken("the database gave no time"))
 }
 
 /// Whether `$keycustody` holds any wrapped space key at all.

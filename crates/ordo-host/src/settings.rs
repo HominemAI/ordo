@@ -1069,6 +1069,18 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_KEYS_MAX_AGE_SECS",
+        "Custody and keys",
+        r#"300 s"#,
+        r#"10 to 86400, and at least twice `ORDO_KEYS_REFRESH_SECS`"#,
+    ),
+    s(
+        "ORDO_LISTEN_CHECK_SECS",
+        "Workers and periods",
+        r#"5 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
         "ORDO_KEYS_REFRESH_SECS",
         "Custody and keys",
         r#"30 s"#,

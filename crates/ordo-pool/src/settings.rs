@@ -79,3 +79,18 @@ pub const ERASE_WAIT: Number = Number::new(
 pub const KEYS_REFRESH: Number = Number::new("ORDO_KEYS_REFRESH_SECS", Unit::Secs, 30)
     .at_least(1)
     .at_most(3_600);
+/// How old the last whole read of the wrapped keys may be before a server
+/// refuses to seal under them ([`crate::keystore`]). At least twice
+/// [`KEYS_REFRESH`], checked at boot. Floor 10: below it a slow read stops
+/// sealing. Cap a day: until it passes, a server cut off from the keys may
+/// seal under one that was replaced, and `ordo keys destroy` waits for it.
+pub const KEYS_MAX_AGE: Number = Number::new("ORDO_KEYS_MAX_AGE_SECS", Unit::Secs, 300)
+    .at_least(10)
+    .at_most(86_400);
+/// How often the notice connection is checked while nothing arrives, and how
+/// long a server waits between two tries to open a lost one
+/// ([`crate::jobs::keep_listening`]). Floor 1: each try is a dial. Cap 5
+/// minutes: until it is open again, nothing said on it is heard.
+pub const LISTEN_CHECK: Number = Number::new("ORDO_LISTEN_CHECK_SECS", Unit::Secs, 5)
+    .at_least(1)
+    .at_most(300);

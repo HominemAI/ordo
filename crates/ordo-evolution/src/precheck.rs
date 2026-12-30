@@ -816,16 +816,29 @@ async fn access_counts(
     (preview, broken)
 }
 
+/// What every database is asked: the step, and whether values are shown.
+struct Asked<'a> {
+    x: &'a Program,
+    y: &'a Program,
+    options: &'a sa::Choices,
+    plan: &'a StoredPlan,
+    grants: &'a [CreatorGrants],
+    show: bool,
+}
+
 async fn check_one(
     label: String,
     pool: Result<Pool, String>,
-    x: &Program,
-    y: &Program,
-    options: &sa::Choices,
-    plan: &StoredPlan,
-    grants: &[CreatorGrants],
-    show: bool,
+    asked: &Asked<'_>,
 ) -> (String, Answer) {
+    let Asked {
+        x,
+        y,
+        options,
+        plan,
+        grants,
+        show,
+    } = *asked;
     let pool = match pool {
         Ok(p) => p,
         Err(why) => {
@@ -966,8 +979,16 @@ pub async fn precheck(
     let targets = resolver.targets().await.map_err(|e| {
         EvolveRefusal::Store(ordo_exec::store_fault_in("could not list the databases", e))
     })?;
+    let asked = Asked {
+        x: &x,
+        y: &y,
+        options: &options,
+        plan,
+        grants: &grants,
+        show,
+    };
     let mut answers: Vec<(String, Answer)> = futures::stream::iter(targets)
-        .map(|t| check_one(t.label, t.pool, &x, &y, &options, plan, &grants, show))
+        .map(|t| check_one(t.label, t.pool, &asked))
         .buffer_unordered(resolver.walk_concurrency().max(1))
         .collect()
         .await;

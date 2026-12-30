@@ -4203,10 +4203,14 @@ fn proj_item(p: &mut Parser) -> Result<ProjItem, ParseError> {
         // A path head. A reserved word heads a path only when a dot
         // follows it (`group.displayName` over `groupMembers`): the word
         // then names the platform's ref and nothing else could — see
-        // `segment`. A bare keyword here is still the keyword.
+        // `segment`. A bare keyword here is still the keyword, but for
+        // `principal`: it names `members.principal` and no step or literal
+        // is spelled so.
         TokenKind::Ident(_) | TokenKind::Keyword(_)
-            if matches!(p.peek(), TokenKind::Ident(_))
-                || matches!(p.peek_at(1), TokenKind::Dot) =>
+            if matches!(
+                p.peek(),
+                TokenKind::Ident(_) | TokenKind::Keyword(Keyword::Principal)
+            ) || matches!(p.peek_at(1), TokenKind::Dot) =>
         {
             let mut path = vec![segment(p, "a field name")?];
             while matches!(p.peek(), TokenKind::Dot) {
@@ -5859,6 +5863,24 @@ op orderMemos unbounded =
         assert_eq!(e.code, "parse_error");
         let e = parse_program("entity x { group: text }").unwrap_err();
         assert_eq!(e.code, "parse_error", "`group` still cannot be declared");
+    }
+
+    /// `members.principal` is queryable like any field, and `principal`
+    /// is a reserved word no step or literal is spelled with, so the bare
+    /// word heads a path. It still cannot be declared as a field.
+    #[test]
+    fn bare_principal_heads_a_path() {
+        for src in [
+            "op q =\n  members[id, principal]\n",
+            "op q($x: text) =\n  members(principal == $x)[id]\n",
+            "op q =\n  members[id]\n  sort -principal, id\n",
+            "op q =\n  members[p: principal]\n",
+            "op q =\n  tasks[assignee.principal]\n",
+        ] {
+            parse_program(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        }
+        let e = parse_program("entity x { principal: text }").unwrap_err();
+        assert_eq!(e.code, "parse_error", "`principal` cannot be declared");
     }
 
     /// DL §3, "Sealed fields and derived std ops — `std sealed`

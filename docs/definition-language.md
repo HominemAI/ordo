@@ -109,6 +109,8 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   to a pass (`entity x { read: int }` is legal).
   After a dot, a reserved word is a path segment (`groupMembers.group`): nothing
   but a segment can follow a dot, so the position decides there too.
+  `principal` also heads a path with no dot (`members[id, principal]`): it
+  names `members.principal`, and it still cannot be declared as a field.
 - **String literals**: double quotes; escapes exactly `\" \\ \n \t`, a closed
   set. No other escapes, no single quotes, no interpolation (concatenation
   is `+`).
@@ -133,7 +135,8 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   steps is a `let` first.
 - **`since` anchor precision**: `since` on a `date` field compares against the
   execution-time UTC **date**; on a `datetime` field against the
-  execution-time UTC **instant**.
+  execution-time UTC **instant**. Not built yet for `datetime`: the anchor is
+  the date, and a unit under a day (`since 2h`) is refused.
 - **`since <months>` clamping [settled]**: `since 1mo` means "at or after
   (execution anchor − 1mo)", and the subtraction uses the **same clamping rule
   as all month arithmetic** (see Duration semantics): the day-of-month is
@@ -403,6 +406,7 @@ same.
 | Expression | Gives |
 |---|---|
 | `date ± duration`, `duration + date` | `date` |
+| `date ± int`, `int + date` | `date`, the `int` counting days |
 | `datetime ± duration`, `duration + datetime` | `datetime` |
 | `date - date` | `duration(d)` |
 | `datetime - datetime` | `duration(ms)` |

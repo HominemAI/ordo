@@ -3,7 +3,8 @@
 //! Five of these rows carry a decision rather than a transcription, and the
 //! decisions are on the types.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ordo_commandlog::{Ed25519Signer, SpaceId as LogSpace, Timestamp};
@@ -14,7 +15,7 @@ use ordo_exec::triggers;
 use ordo_exec::usage;
 
 use crate::auth::store_failure::auth_fault;
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, UsageCounters};
 use crate::quotas::PgQuotas;
 use crate::set_aside::SetAside;
 use crate::settings_declared;
@@ -653,47 +654,187 @@ impl Worker for CommandlogPrune {
 /// The period is this worker's own tick, not a `$schedules` claim — like
 /// `CommandlogCheckpoint`, letting the supervisor claim a schedule on top
 /// would be two claims of one cadence, obligation 2's bug.
+///
+/// # Counts that could not be written
+///
+/// They go back into the ledger and the next pass writes them, under the
+/// period it writes in. Each pass is one transaction, in which a space whose
+/// row is refused undoes its own row alone. When the commit itself fails the
+/// rows may be there: the next pass asks the database before it does anything
+/// else, because a second write would add to the first.
 pub struct UsageFlush {
-    pub metrics: Arc<Metrics>,
-    pub replica: String,
-    pub period: Duration,
+    metrics: Arc<Metrics>,
+    replica: String,
+    period: Duration,
     /// 17n M2: refreshed on every tick, **after** this replica's rows are
     /// written — so a limit this replica's own traffic just crossed is
     /// visible on the very next request rather than one flush interval
     /// later. `None` when quotas are off (the ledger is off), the same
     /// posture `usage.rollup`'s registration takes.
-    pub quotas: Option<Arc<PgQuotas>>,
+    quotas: Option<Arc<PgQuotas>>,
+    /// The transaction whose commit failed, and the counts it held.
+    unsure: Mutex<Option<(String, Counts)>>,
 }
 
+/// What each space used.
+type Counts = BTreeMap<String, UsageCounters>;
+
 impl UsageFlush {
+    pub fn new(
+        metrics: Arc<Metrics>,
+        replica: String,
+        period: Duration,
+        quotas: Option<Arc<PgQuotas>>,
+    ) -> UsageFlush {
+        UsageFlush {
+            metrics,
+            replica,
+            period,
+            quotas,
+            unsure: Mutex::default(),
+        }
+    }
+
+    fn unsure(&self) -> MutexGuard<'_, Option<(String, Counts)>> {
+        self.unsure.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Drain the ledger and write one `$usage_replica` row per space that
     /// had traffic, all under the current period. Returns the number of
     /// spaces written and the period's own bounds, so `run` and
     /// `on_shutdown` can each decide what to close.
     async fn flush(&self, ctx: &WorkerCtx) -> Result<(u64, u64, u64), WorkerError> {
-        let taken = self.metrics.usage_take();
+        self.settle(&ctx.pool).await?;
+        let mut taken = self.metrics.usage_take();
         let units = taken.len() as u64;
-        let (period_start, period_end) = usage::period_of(ctx.now(), self.period.as_secs());
-        for (space, counters) in taken {
+        let period = usage::period_of(ctx.now(), self.period.as_secs());
+        if units > 0 {
+            match self.write(&ctx.pool, &taken, period).await {
+                Ok(refused) => {
+                    if let Some((_, e)) = refused.last() {
+                        let e = e.clone();
+                        taken.retain(|space, _| refused.iter().any(|(s, _)| s == space));
+                        self.metrics.usage_put_back(taken);
+                        return Err(e.into());
+                    }
+                }
+                Err((None, e)) => {
+                    self.metrics.usage_put_back(taken);
+                    return Err(e.into());
+                }
+                Err((Some(id), e)) => {
+                    *self.unsure() = Some((id, taken));
+                    // Now if the database answers, or else at the next pass.
+                    let _ = self.settle(&ctx.pool).await;
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok((units, period.0, period.1))
+    }
+
+    /// Write every row of `counts`, and answer the spaces whose row was
+    /// refused. An error wrote nothing, unless it names the transaction: then
+    /// its commit failed, and it may have been made.
+    async fn write(
+        &self,
+        pool: &ordo_exec::Pool,
+        counts: &Counts,
+        (period_start, period_end): (u64, u64),
+    ) -> Result<Vec<(String, ordo_exec::PoolError)>, (Option<String>, ordo_exec::PoolError)> {
+        let unmade = |e| (None, e);
+        let tx = pool.begin().await.map_err(unmade)?;
+        let id = tx.id().await.map_err(unmade)?;
+        let mut refused = Vec::new();
+        for (space, counters) in counts {
             let row = usage::ReplicaRow {
-                space: LogSpace(space),
+                space: LogSpace(space.clone()),
                 period_start,
                 period_end,
                 replica: self.replica.clone(),
                 requests: counters
                     .requests
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v))
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), *v))
                     .collect(),
                 rows_returned: counters.rows_returned,
                 worker_runs: counters.worker_runs,
                 state: usage::ReplicaState::Open,
                 method_version: usage::METHOD_VERSION.to_string(),
             };
-            usage::add_replica(&ctx.pool, &row).await?;
+            let added = tx.attempt(usage::add_replica_in(&tx, &row)).await;
+            if let Err(e) = added.map_err(unmade)? {
+                refused.push((space.clone(), e));
+            }
         }
-        Ok((units, period_start, period_end))
+        tx.commit().await.map_err(|e| (Some(id), e))?;
+        Ok(refused)
     }
+
+    /// Find out how the transaction whose commit failed ended, and put its
+    /// counts back if it did not commit.
+    async fn settle(&self, pool: &ordo_exec::Pool) -> Result<(), WorkerError> {
+        let Some((id, _)) = self.unsure().clone() else {
+            return Ok(());
+        };
+        let outcome = pool.outcome(&id).await?;
+        if outcome == ordo_exec::Outcome::InProgress {
+            return Err(ordo_exec::PoolError::db(
+                "the last flush's transaction has not ended, so its counts are neither \
+                 written nor lost yet",
+            )
+            .into());
+        }
+        let Some((_, counts)) = self.unsure().take() else {
+            return Ok(());
+        };
+        match outcome {
+            ordo_exec::Outcome::Aborted => self.metrics.usage_put_back(counts),
+            ordo_exec::Outcome::Forgotten => eprintln!(
+                "worker usage.flush: the database no longer knows whether these counts were \
+                 written. They are taken as written: {}",
+                said(&counts)
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The replica stops and holds counts it could not write: a gap for each
+    /// space, or a log line when that cannot be written either.
+    async fn give_up(&self, ctx: &WorkerCtx, why: &WorkerError) {
+        let mut left = self.metrics.usage_take();
+        if let Some((_, counts)) = self.unsure().take() {
+            self.metrics.usage_put_back(std::mem::take(&mut left));
+            self.metrics.usage_put_back(counts);
+            left = self.metrics.usage_take();
+        }
+        let (from, to) = usage::period_of(ctx.now(), self.period.as_secs());
+        let target = format!("replica {}", self.replica);
+        for (space, counts) in left {
+            let counts = Counts::from([(space, counts)]);
+            let space = counts.keys().next().expect("one space");
+            let reason = format!(
+                "not known to be written at shutdown: {}: {why}",
+                said(&counts)
+            );
+            let gap =
+                usage::record_gap(&ctx.pool, space, from, to, &target, &reason, ctx.now()).await;
+            if gap.is_err() {
+                eprintln!("worker usage.flush: {reason}");
+            }
+        }
+    }
+}
+
+/// `counts` for a person to read.
+fn said(counts: &Counts) -> String {
+    let one = |(space, c): (&String, &UsageCounters)| {
+        let requests: u64 = c.requests.values().sum();
+        let (rows, runs) = (c.rows_returned, c.worker_runs);
+        format!("{space} {requests} requests, {rows} rows, {runs} runs")
+    };
+    counts.iter().map(one).collect::<Vec<_>>().join("; ")
 }
 
 impl Worker for UsageFlush {
@@ -721,7 +862,11 @@ impl Worker for UsageFlush {
     }
     fn on_shutdown<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
         Box::pin(async move {
-            let (_, _, period_end) = self.flush(ctx).await?;
+            let flushed = self.flush(ctx).await;
+            if let Err(e) = &flushed {
+                self.give_up(ctx, e).await;
+            }
+            let (_, _, period_end) = flushed?;
             // Unlike `run`, also close the period just written: this
             // replica will never flush again, so nothing it wrote this
             // period can still arrive.

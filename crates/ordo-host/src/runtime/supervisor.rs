@@ -728,12 +728,12 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
     // `rt.spaces` can reach. Same gate as `usage.flush` above, for the same
     // reason — there is nothing for either to do with the ledger off.
     if rt.metrics.usage_enabled() {
-        workers.push(Arc::new(UsageFlush {
-            metrics: rt.metrics.clone(),
-            replica: rt.replica.clone(),
-            period: rt.usage_flush,
-            quotas: rt.quotas.clone(),
-        }));
+        workers.push(Arc::new(UsageFlush::new(
+            rt.metrics.clone(),
+            rt.replica.clone(),
+            rt.usage_flush,
+            rt.quotas.clone(),
+        )));
         workers.push(Arc::new(UsageRollup::new(
             rt.spaces.clone(),
             rt.usage_rollup,

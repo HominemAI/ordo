@@ -167,11 +167,16 @@ As built. The rule is in one place, `ordo-host/src/set_aside.rs`.
 - Removes the second half of F4.
 
 ### C5. `usage.flush` puts back what it did not write. Size S.
-- Rows not written are added back into the ledger. Memory is bounded by the number of tenants, because counts add.
-- On shutdown, rows still unwritten become `$usage_gaps` rows if that write works, and a log line naming the counts if not.
-- Unverified: that `usage::add_replica` adds to an existing row. If it does, only unwritten rows may be put back, or a retry counts twice.
-- Files: `ordo-metrics/src/metrics.rs`, `ordo-host/src/workers.rs`.
-- Tests: the second of 3 writes fails; after the next good pass the 3 totals are exact, none doubled.
+As built.
+
+- Counts that were not written go back into the ledger, and the next pass writes them. Memory is bounded by the number of tenants, because counts add. They are booked in the period they are written in.
+- `usage::add_replica` adds to an existing row, checked. So a retry of a row that was written would count twice.
+- One pass is one transaction. A tenant whose row is refused undoes its own row and is put back; the others are written.
+- A commit that fails can have been made. The transaction's id is kept and the database is asked how it ended (`Pool::outcome`, `pg_xact_status`) before anything is put back.
+- On shutdown, counts still unwritten become a `$usage_gaps` row for each tenant, with the numbers in its reason, or a log line if that cannot be written.
+- A server that is killed still loses what it counted since its last pass.
+- Files: `ordo-metrics/src/metrics.rs`, `ordo-host/src/workers.rs`, `ordo-pool/src/usage.rs`, `ordo-pool/src/lib.rs`.
+- Tests: `counts_that_could_not_be_written_are_written_later_and_once`, `counts_still_unwritten_at_shutdown_are_a_gap` (`tests/usage.rs`), `how_a_transaction_ended_can_be_asked_afterwards` (`ordo-exec/tests/pool.rs`).
 - Removes F6.
 
 ### C6. A leader whose leader-only job keeps failing gives leadership away. Size M.
@@ -235,7 +240,7 @@ C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. 
 | C3 | The set-aside list grows forever | It is in memory, one entry per tenant, removed on that tenant's next good pass or when the tenant is deleted |
 | C3 | A tenant set aside for days pins its log | Only in its own database. Health shows `since`. Stated, not fixed |
 | C4 | More jobs, more rows on health | 3 more rows. Accepted |
-| C5 | Counts put back are counted twice | Only unwritten rows are put back. Depends on the unverified point in C5 |
+| C5 | Counts put back are counted twice | Only unwritten rows are put back, and a failed commit is asked about first |
 | C6 | Leadership moves round and round | Once per replica per job until that job succeeds there |
 | C6 | Each move stops the other leader-only jobs for a leadership tick (5 s) | Accepted. Each is safe to run late, by its own doc comment |
 | C7 | An hourly job now retries every few seconds | It follows C2's wait, which doubles to the ceiling |

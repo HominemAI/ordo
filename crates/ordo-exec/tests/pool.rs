@@ -80,6 +80,28 @@ async fn dropping_an_uncommitted_transaction_aborts_it() {
     pool.rows("DROP TABLE pool_probe").await.unwrap();
 }
 
+/// A failed commit is asked about by its transaction's id, so what must not
+/// be done twice is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn how_a_transaction_ended_can_be_asked_afterwards() {
+    use ordo_exec::Outcome;
+    let pool = Pool::connect(cfg(2)).await.expect("boot");
+    let tx = pool.begin().await.unwrap();
+    let made = tx.id().await.unwrap();
+    assert_eq!(pool.outcome(&made).await.unwrap(), Outcome::InProgress);
+    tx.commit().await.unwrap();
+    assert_eq!(pool.outcome(&made).await.unwrap(), Outcome::Committed);
+
+    let tx = pool.begin().await.unwrap();
+    let undone = tx.id().await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(pool.outcome(&undone).await.unwrap(), Outcome::Aborted);
+
+    // From a server that failed over to this one before it heard of it.
+    let unheard = (made.parse::<u64>().unwrap() + 1_000_000_000).to_string();
+    assert_eq!(pool.outcome(&unheard).await.unwrap(), Outcome::Aborted);
+}
+
 /// The read executor over the pool: the same guarded narrowing the psql
 /// harness proves, now through tokio-postgres.
 #[tokio::test(flavor = "multi_thread")]

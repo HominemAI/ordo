@@ -212,12 +212,12 @@ async fn usage_flush_supervisor(
     let deployment =
         ordo_host::deploy::Deployment::empty(space.clone(), pool.clone(), keys.clone())
             .expect("an empty deployment");
-    let worker = Arc::new(UsageFlush {
-        metrics: metrics.clone(),
-        replica: replica.to_string(),
+    let worker = Arc::new(UsageFlush::new(
+        metrics.clone(),
+        replica.to_string(),
         period,
-        quotas: None,
-    });
+        None,
+    ));
     Supervisor::start(
         pool.clone(),
         keys,
@@ -394,6 +394,110 @@ async fn a_flush_writes_one_open_row_per_space_and_closes_the_previous_period() 
     assert_eq!(open.rows_returned, 5);
 
     sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// `$usage_replica` over an empty table, which refuses each row of
+/// `refused`: at once, or `at_commit`.
+async fn refusing_usage(db: &str, refused: &str, at_commit: bool) -> Pool {
+    let pool = raw_pool(db).await;
+    let (kind, when) = match at_commit {
+        true => (
+            "CONSTRAINT TRIGGER refuse AFTER",
+            "DEFERRABLE INITIALLY DEFERRED",
+        ),
+        false => ("TRIGGER refuse BEFORE", ""),
+    };
+    pool.rows(&format!(
+        "TRUNCATE \"$usage_replica\", \"$usage_gaps\"; \
+         DROP TRIGGER IF EXISTS refuse ON \"$usage_replica\"; \
+         CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.\"space\" = '{refused}' THEN RAISE EXCEPTION 'refused'; END IF; \
+           RETURN NEW; END $$; \
+         CREATE {kind} INSERT OR UPDATE ON \"$usage_replica\" {when} \
+           FOR EACH ROW EXECUTE FUNCTION refuse()"
+    ))
+    .await
+    .expect("the trigger");
+    pool
+}
+
+/// The requests written for each space, over every period.
+async fn requests_written(pool: &Pool, spaces: [&str; 3]) -> [u64; 3] {
+    let mut all = [0; 3];
+    for (n, space) in all.iter_mut().zip(spaces) {
+        let (_, rows) = usage::between(pool, space, 0, u64::MAX).await.unwrap();
+        *n = rows.iter().flat_map(|r| r.requests.values()).sum();
+    }
+    all
+}
+
+/// The second of 3 rows cannot be written. Its counts and the third's were
+/// lost: the ledger was already empty when the write failed. Now each total
+/// is exact once the write works, however many passes failed before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_that_could_not_be_written_are_written_later_and_once() {
+    const SPACES: [&str; 3] = ["spc_a", "spc_b", "spc_c"];
+    for (db, at_commit) in [
+        ("ordo_usage_put_back", false),
+        ("ordo_usage_put_back_commit", true),
+    ] {
+        let pool = refusing_usage(db, "spc_b", at_commit).await;
+        let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+        for (n, space) in SPACES.iter().enumerate() {
+            for _ in 0..=n {
+                metrics.usage_request(space, ordo_api::CostClass::Sql, Some(1));
+            }
+        }
+        let tick = Duration::from_secs(1);
+        let sup = usage_flush_supervisor(db, metrics.clone(), "r-put-back", tick).await;
+        let failed = poll(WAIT, || async {
+            (sup.health()["usage.flush"]["failures"].as_u64() >= Some(2)).then_some(())
+        })
+        .await;
+        assert!(failed.is_some(), "{}", sup.health());
+        // A quota still sees what is not written.
+        let unseen = metrics.usage_peek("spc_b").requests.get("sql").copied();
+        assert_eq!(unseen, Some(2), "at_commit: {at_commit}");
+
+        pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
+            .await
+            .unwrap();
+        poll(WAIT, || async {
+            let done = requests_written(&pool, SPACES).await == [1, 2, 3];
+            done.then_some(())
+        })
+        .await;
+        sup.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(
+            requests_written(&pool, SPACES).await,
+            [1, 2, 3],
+            "at_commit: {at_commit}"
+        );
+    }
+}
+
+/// A replica that stops with counts it cannot write says which spaces they
+/// are missing from.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_still_unwritten_at_shutdown_are_a_gap() {
+    let db = "ordo_usage_shutdown_gap";
+    let pool = refusing_usage(db, "spc_b", false).await;
+    let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+    let tick = Duration::from_secs(3600);
+    let sup = usage_flush_supervisor(db, metrics.clone(), "r-gap", tick).await;
+    metrics.usage_request("spc_a", ordo_api::CostClass::Sql, Some(1));
+    metrics.usage_request("spc_b", ordo_api::CostClass::Sql, Some(4));
+    sup.shutdown(Duration::from_secs(5)).await;
+    let written = requests_written(&pool, ["spc_a", "spc_b", "spc_c"]).await;
+    assert_eq!(written, [1, 0, 0]);
+    let gaps = usage::gaps_between(&pool, "spc_b", 0, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].target, "replica r-gap");
+    assert!(gaps[0].reason.contains("4 rows"), "{gaps:?}");
+    let none = usage::gaps_between(&pool, "spc_a", 0, u64::MAX).await;
+    assert!(none.unwrap().is_empty());
 }
 
 /// Two replicas flushing the same space in the same period are two rows,
@@ -652,12 +756,12 @@ async fn a_periods_rows_reconstruct_what_the_test_issued() {
         .expect("an empty deployment");
     let spaces = ordo_host::spaces::Spaces::new(deployment.clone());
 
-    let flush = Arc::new(UsageFlush {
-        metrics: metrics.clone(),
-        replica: "r-rollup-reconstruct".into(),
-        period: Duration::from_secs(1),
-        quotas: None,
-    });
+    let flush = Arc::new(UsageFlush::new(
+        metrics.clone(),
+        "r-rollup-reconstruct".into(),
+        Duration::from_secs(1),
+        None,
+    ));
     let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let sup = usage_supervisor(
         DB,

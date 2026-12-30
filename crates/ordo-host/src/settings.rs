@@ -2157,7 +2157,7 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_TRIGGERS_MAX_ROUNDS",
         "Workers and periods",
         r#"20"#,
-        r#"1 to 1000"#,
+        r#"0 to 1000"#,
     ),
     s(
         "ORDO_TRIGGERS_BACKOFF_MAX_SECS",

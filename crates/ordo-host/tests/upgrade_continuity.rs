@@ -68,6 +68,9 @@
 
 mod mail_support;
 
+mod test_ports;
+use test_ports::free_port;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -104,11 +107,6 @@ fn fixture(version: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/upgrade_fixture")
         .join(version)
-}
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    l.local_addr().expect("addr").port()
 }
 
 fn drop_database(name: &str) {

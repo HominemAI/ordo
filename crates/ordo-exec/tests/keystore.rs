@@ -340,10 +340,14 @@ async fn the_store_answers_the_trait_the_way_the_memory_one_does() {
     let mem = ordo_crypto::MemoryKeyStore::new();
     for s in [&pg as &dyn WrappedKeyStore, &mem as &dyn WrappedKeyStore] {
         assert_eq!(s.smk(&space).expect("smk"), None);
-        s.put_smk(&space, b"wrapped-smk").expect("put");
+        assert!(!s.add_dek(&space, 1, b"no-smk").expect("add"), "no SMK");
+        assert!(s
+            .mint(&space, b"wrapped-smk", b"wrapped-dek-1")
+            .expect("mint"));
+        assert!(!s.mint(&space, b"other", b"other").expect("mint"), "once");
         assert_eq!(s.smk(&space).expect("smk"), Some(b"wrapped-smk".to_vec()));
-        s.put_dek(&space, 1, b"wrapped-dek-1").expect("put");
-        s.put_dek(&space, 2, b"wrapped-dek-2").expect("put");
+        assert!(s.add_dek(&space, 2, b"wrapped-dek-2").expect("add"));
+        assert!(!s.add_dek(&space, 2, b"other").expect("add"), "once");
         assert_eq!(
             s.deks(&space).expect("deks"),
             vec![
@@ -360,5 +364,258 @@ async fn the_store_answers_the_trait_the_way_the_memory_one_does() {
         s.drop_space(&space).expect("drop");
         assert_eq!(s.smk(&space).expect("smk"), None);
         assert!(s.deks(&space).expect("deks").is_empty());
+        assert!(!s.add_dek(&space, 3, b"late").expect("add"), "erased");
     }
+}
+
+// ── custody is minted once (2026-12-30) ──────────────────────────────────
+//
+// `crates/ordo-crypto/tests/custody_mint_once.rs` states the property over
+// the in-memory store. These hold it over two `PgKeyStore`s, each with a
+// cache of its own: two replicas, or a replica and a command.
+
+fn provider(db: &str) -> LocalKeyProvider {
+    LocalKeyProvider::new(MASTER, Box::new(store(db)))
+}
+
+fn seal(p: &LocalKeyProvider, space: &SpaceId, value: &[u8]) -> Vec<u8> {
+    let lease = p.release(space, Purpose::Write, "once").expect("lease");
+    p.seal_at(
+        &lease,
+        "note",
+        "body",
+        ordo_crypto::Anchor::Row("r1"),
+        value,
+    )
+    .expect("sealed")
+}
+
+/// Open with a provider that starts from the rows alone.
+fn open_afresh(db: &str, space: &SpaceId, sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
+    let p = provider(db);
+    let lease = p.release(space, Purpose::Read, "once").expect("lease");
+    p.open_at(
+        &lease,
+        "note",
+        "body",
+        ordo_crypto::Anchor::Row("r1"),
+        sealed,
+    )
+}
+
+/// What runs between a store's first look for an SMK and its answer.
+type Between = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+/// A `PgKeyStore` whose first miss answers only after another store has
+/// minted.
+struct Overtaken {
+    inner: PgKeyStore,
+    between: Between,
+}
+
+impl WrappedKeyStore for Overtaken {
+    fn smk(&self, s: &SpaceId) -> Result<Option<Vec<u8>>, KeyError> {
+        let found = self.inner.smk(s)?;
+        if found.is_none() {
+            let run = self.between.lock().expect("between").take();
+            if let Some(run) = run {
+                run();
+            }
+        }
+        Ok(found)
+    }
+    fn mint(&self, s: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError> {
+        self.inner.mint(s, smk, dek)
+    }
+    fn deks(&self, s: &SpaceId) -> Result<Vec<(u8, Vec<u8>)>, KeyError> {
+        self.inner.deks(s)
+    }
+    fn add_dek(&self, s: &SpaceId, e: u8, w: &[u8]) -> Result<bool, KeyError> {
+        self.inner.add_dek(s, e, w)
+    }
+    fn drop_dek(&self, s: &SpaceId, e: u8) -> Result<(), KeyError> {
+        self.inner.drop_dek(s, e)
+    }
+    fn drop_space(&self, s: &SpaceId) -> Result<(), KeyError> {
+        self.inner.drop_space(s)
+    }
+}
+
+/// Another store mints and seals between this one's look and its write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mint_overtaken_by_another_store_keeps_its_keys() {
+    const DB: &str = "ordo_rt_keystore_overtaken";
+    let pool = prepared(DB).await;
+    let space = SpaceId("acme".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (winner, theirs) = (provider(DB), space.clone());
+    let loser = LocalKeyProvider::new(
+        MASTER,
+        Box::new(Overtaken {
+            inner: store(DB),
+            between: std::sync::Mutex::new(Some(Box::new(move || {
+                winner.create_space(&theirs).expect("the winner mints");
+                tx.send(seal(&winner, &theirs, b"first")).expect("sent");
+            }))),
+        }),
+    );
+    loser.create_space(&space).expect("the loser answers Ok");
+
+    let first = rx.recv().expect("the winner sealed");
+    assert_eq!(
+        open_afresh(DB, &space, &first).expect("the winner's value still opens"),
+        b"first"
+    );
+    // The loser's cache holds the winner's keys, not the ones it drew.
+    let second = seal(&loser, &space, b"second");
+    assert_eq!(
+        open_afresh(DB, &space, &second).expect("the loser seals under them too"),
+        b"second"
+    );
+    assert_eq!(rows_for(&pool, "acme").await, 2, "one SMK and one DEK");
+}
+
+/// The first boot of several replicas on an empty database, as
+/// `runtime::assemble` does it: make the table, open a store, mint the
+/// system space. `ordo keys init` run twice at once is the same three steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_booting_together_agree_on_one_custody() {
+    const DB: &str = "ordo_rt_keystore_first_boot";
+    const REPLICAS: usize = 4;
+    let pool = prepared(DB).await;
+    for round in 0..5 {
+        pool.rows(r#"DROP TABLE "$keycustody""#)
+            .await
+            .expect("empty");
+        let space = SpaceId("system".into());
+        let start = std::sync::Barrier::new(REPLICAS);
+        let rt = tokio::runtime::Handle::current();
+        let sealed: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let replicas: Vec<_> = (0..REPLICAS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        rt.block_on(keystore::ensure_tables(&pool)).expect("table");
+                        let p = provider(DB);
+                        start.wait();
+                        p.create_space(&space).expect("custody");
+                        seal(&p, &space, b"mine")
+                    })
+                })
+                .collect();
+            replicas
+                .into_iter()
+                .map(|r| r.join().expect("replica"))
+                .collect()
+        });
+        for value in &sealed {
+            assert_eq!(
+                open_afresh(DB, &space, value).expect("every replica's value opens"),
+                b"mine",
+                "round {round}"
+            );
+        }
+        assert_eq!(rows_for(&pool, "system").await, 2, "round {round}");
+    }
+}
+
+/// An SMK with no data key, which a crash between two writes used to leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn custody_with_no_data_key_is_finished_by_a_retry() {
+    const DB: &str = "ordo_rt_keystore_half";
+    let pool = prepared(DB).await;
+    let space = SpaceId("acme".into());
+    provider(DB).create_space(&space).expect("custody");
+    pool.rows(r#"DELETE FROM "$keycustody" WHERE "kind" = 'dek'"#)
+        .await
+        .expect("the crash");
+
+    let p = provider(DB);
+    p.create_space(&space).expect("the retry");
+    let sealed = seal(&p, &space, b"after");
+    assert_eq!(open_afresh(DB, &space, &sealed).expect("opens"), b"after");
+}
+
+/// A store that has not seen another's rotation rotates to an epoch of its
+/// own. It needs no race: the cache alone is enough to pick a taken number.
+/// Each rotation leaves a re-seal pass for the epoch it replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_from_a_stale_cache_never_reuses_an_epoch() {
+    const DB: &str = "ordo_rt_keystore_stale_rotate";
+    let pool = prepared(DB).await;
+    ordo_exec::reseal::ensure_tables(&pool)
+        .await
+        .expect("$reseal");
+    pool.rows(r#"DELETE FROM "$reseal""#).await.expect("clean");
+    let space = SpaceId("acme".into());
+    let a = provider(DB);
+    a.create_space(&space).expect("custody");
+    let b = provider(DB);
+
+    let rotate = |p| ordo_exec::reseal::enqueue_rotation(&pool, p, &space, "test", 1);
+    assert_eq!(rotate(&a).await.expect("rotates"), 2);
+    let sealed = seal(&a, &space, b"under 2");
+    let minted = rotate(&b).await.expect("rotates");
+
+    assert_eq!(
+        open_afresh(DB, &space, &sealed).expect("epoch 2 still opens"),
+        b"under 2"
+    );
+    assert_eq!(minted, 3);
+    let mut from: Vec<_> = ordo_exec::reseal::passes(&pool, &space)
+        .await
+        .expect("passes")
+        .iter()
+        .map(|p| p.from_epoch)
+        .collect();
+    from.dedup();
+    assert_eq!(from, [1, 2], "both replaced epochs have a pass");
+}
+
+/// An erasure that meets a rotation under way takes the epoch it adds too.
+/// The rotation holds the SMK row; the erasure waits for it, and must then
+/// see the DEK that was written while it waited. One left behind has no SMK,
+/// and the space's id could never be given custody again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_that_waited_for_a_rotation_leaves_no_key() {
+    const DB: &str = "ordo_rt_keystore_erase_rotate";
+    let pool = prepared(DB).await;
+    let space = SpaceId("acme".into());
+    let p = provider(DB);
+    p.create_space(&space).expect("custody");
+
+    // What `add_dek` sends, held open before its commit.
+    let rotation = pool.begin().await.expect("begin");
+    rotation
+        .rows(
+            r#"INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
+               SELECT "space", 'dek', 2, "wrapped" FROM "$keycustody"
+               WHERE "space" = 'acme' AND "kind" = 'smk' FOR KEY SHARE"#,
+        )
+        .await
+        .expect("epoch 2");
+    let erasing = {
+        let space = space.clone();
+        std::thread::spawn(move || {
+            p.destroy_space(&space).expect("erased");
+            p
+        })
+    };
+    let waiting = r#"SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                     AND query LIKE '%$keycustody%' AND datname = current_database()"#;
+    let started = std::time::Instant::now();
+    while pool.rows(waiting).await.expect("activity").is_empty() {
+        assert!(started.elapsed().as_secs() < 10, "the erasure never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    rotation.commit().await.expect("the rotation lands");
+    let p = erasing.join().expect("the erasure ends");
+
+    assert_eq!(
+        rows_for(&pool, "acme").await,
+        0,
+        "a key outlived the erasure"
+    );
+    p.create_space(&space).expect("the id takes custody again");
 }

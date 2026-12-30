@@ -616,8 +616,8 @@ pub fn backoff_secs(attempts: i32, max: u64) -> u64 {
 
 /// How often a failed run is tried, and how long it waits in between
 /// (`ORDO_TRIGGERS_MAX_ATTEMPTS`, `ORDO_TRIGGERS_BACKOFF_MAX_SECS`), and how
-/// many rounds one gets that loses every try to other writes
-/// ([`MAX_ROUNDS_ENV`]).
+/// many rounds one gets that loses every try to other writes, or that
+/// Postgres has no room for ([`MAX_ROUNDS_ENV`], 0 for no end).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retries {
     pub max_attempts: i32,
@@ -754,12 +754,9 @@ pub fn settle_failed(claim: &Claim, reason: &str, retries: &Retries) -> Settle {
 /// [`Retries::max_rounds`] are spent (owner, 2026-12-27). The count is on the
 /// row, so every replica adds to the same one.
 pub fn settle_round(claim: &Claim, why: &str, retries: &Retries) -> Settle {
-    let round = claim.rounds.saturating_add(1);
-    if round < retries.max_rounds {
-        return Settle::Round {
-            wait_secs: backoff_secs(claim.rounds, retries.backoff_max_secs),
-        };
-    }
+    let Some(round) = last_round(claim, retries) else {
+        return another_round(claim, retries);
+    };
     let reason = format!(
         "it could not finish beside the other writes of its tenant in {round} round(s), the most \
          {MAX_ROUNDS_ENV} allows. It finishes if its writes take less time, or with more of {}, \
@@ -768,6 +765,34 @@ pub fn settle_round(claim: &Claim, why: &str, retries: &Retries) -> Settle {
         crate::WRITE_RETRIES_ENV,
     );
     dead_letter(claim.attempt(), &reason)
+}
+
+/// [`settle_round`] for a run Postgres had no room for (SQLSTATE 53200). The
+/// server's load passes; a run whose own transaction is too large meets it on
+/// every try, so it has the same number of rounds.
+pub fn settle_out_of_memory(claim: &Claim, why: &str, retries: &Retries) -> Settle {
+    let Some(round) = last_round(claim, retries) else {
+        return another_round(claim, retries);
+    };
+    let reason = format!(
+        "Postgres had no room for it (SQLSTATE 53200) in {round} round(s), the most \
+         {MAX_ROUNDS_ENV} allows. It finishes if it reads and writes less in one transaction, or \
+         with a higher Postgres max_pred_locks_per_transaction (or max_locks_per_transaction, \
+         as the Postgres log says). The last round: {why}"
+    );
+    dead_letter(claim.attempt(), &reason)
+}
+
+/// The number of the round just lost, when it is the last one allowed.
+fn last_round(claim: &Claim, retries: &Retries) -> Option<i32> {
+    let round = claim.rounds.saturating_add(1);
+    (retries.max_rounds != 0 && round >= retries.max_rounds).then_some(round)
+}
+
+fn another_round(claim: &Claim, retries: &Retries) -> Settle {
+    Settle::Round {
+        wait_secs: backoff_secs(claim.rounds, retries.backoff_max_secs),
+    }
 }
 
 /// How many queued runs have lost a round, in every tenant whose runs are

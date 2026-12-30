@@ -317,6 +317,23 @@ async fn the_render_refuses_a_split_until_its_rule_is_given() {
     );
     assert_eq!(errs[0].0, "split_default_required", "{errs:?}");
 
+    // A word default is a default, and the column holds none of it: the
+    // refusal says that, not "no default".
+    const SEEN: &str = "  seen: date = today\n";
+    let (_pg3, worded) = deployment(
+        "ordo_split_word",
+        &whole().replace("  street: text?\n", &format!("  street: text?\n{SEEN}")),
+        &split("1.1.0", LINK, &format!("{FIELDS}{SEEN}")),
+    )
+    .await;
+    let errs = errors_of(
+        render(&worded, "1.1.0", &options("address.person"))
+            .await
+            .expect_err("a word default"),
+    );
+    assert_eq!(errs[0].0, "split_default_required", "{errs:?}");
+    assert!(errs[0].1.contains("(`= today`) is worked out"), "{errs:?}");
+
     // Two parts of an entity that is gone: refused, naming the whole.
     store(
         &pool,

@@ -5,7 +5,8 @@
 //!   records that value, never the word.
 //! - One write has one now: every row it creates, and its commands, hold
 //!   the same instant. A routine's is its run's `$now`.
-//! - A converge never applies a default. A value given is kept.
+//! - A converge never applies a default, a derived put's included. A value
+//!   given is kept.
 //! - A write that loses a race runs again: what is stored and recorded is
 //!   the try that committed.
 //! - A revert puts the recorded values back.
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use ordo_commandlog::{CommandGroup, CommandKind, SpaceId, Timestamp, Value};
 use ordo_conformance::{Fixture, Pg, RunOnPsql, WriteLog};
+use ordo_crypto::{Anchor, Purpose};
 use ordo_exec::{undo, Executor, LoggedExecutor, Pool, PoolConfig};
 
 const PROGRAM: &str = r#"
@@ -63,6 +65,21 @@ op relabel($id: id, $label: text) =
 
 op dropStamp($id: id) =
   del stamps { id: $id }
+
+entity kepts (key: kpt) {
+  name:  text unique
+  title: text
+  n:     int = 5
+  due:   date = today
+  seen:  datetime = now
+  code:  id = newid
+  later: date? = today
+  hid:   text sealed = "h"
+}
+
+op keepEach($lines: list of { name: text, title: text }) =
+  $lines each ->
+    set kepts { name: $lines.name, title: $lines.title }
 
 op tally($name: text) =
   set tallies { name: $name, n: n + 1, until: due, tag: code }
@@ -306,6 +323,116 @@ async fn a_derived_create_resolves_the_words_it_is_not_given() {
     assert_eq!(held[1], instant(c.at));
     assert!(held[2].starts_with("stm_w"), "{}", held[2]);
     assert_eq!(held[3], day(c.at));
+}
+
+const KEPT: [&str; 7] = ["n", "due", "seen", "code", "later", "title", "hid"];
+
+/// The sealed `kepts.hid` of one row, opened.
+fn hid(e: &Env, id: &str) -> String {
+    let raw = e.row("kepts", id, &["hid"]).remove(0);
+    let bytes = ordo_crypto::sealed::unhex(&raw).expect("an envelope");
+    let keys = &e.fixture.keys;
+    let lease = keys
+        .release(&ordo_conformance::fixture_space(), Purpose::Read, "assert")
+        .expect("a lease");
+    let plain = keys
+        .open_at(&lease, "kepts", "hid", Anchor::Row(id), &bytes)
+        .expect("the row's own envelope opens");
+    String::from_utf8(plain).expect("utf8")
+}
+
+/// A put that leaves a defaulted field out of an existing row keeps what
+/// the row holds (owner, 2026-12-30). The row it creates takes the defaults.
+///
+/// A regression looks like `n` back at 5, or a date or a code that moves on
+/// every put.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_derived_put_keeps_what_it_is_not_given() {
+    let e = env("ordo_words_put").await;
+    let g = e.write(r#"std.kepts.put($name: "a", $title: "one")"#).await;
+    let id = g.commands[0].row_id.clone();
+    assert_eq!(g.commands[0].kind, CommandKind::Create);
+    let made = e.row("kepts", &id, &KEPT);
+    assert_eq!(made[0], "5");
+    assert_eq!(made[1], day(g.commands[0].at));
+    assert_eq!(made[2], instant(g.commands[0].at));
+    assert!(made[3].starts_with("kpt_w"), "{}", made[3]);
+    assert_eq!(made[4], made[1]);
+
+    // Values that are none of the defaults.
+    e.write(
+        r#"std.kepts.put($name: "a", $title: "one", $n: 9, $due: 2020-02-02, $seen: "2020-02-02T03:04:05Z", $code: "kpt_mine", $later: null, $hid: "secret")"#,
+    )
+    .await;
+    let stored = e.row("kepts", &id, &KEPT);
+    assert_eq!(
+        stored[..5],
+        [
+            "9",
+            "2020-02-02",
+            "2020-02-02T03:04:05Z",
+            "kpt_mine",
+            "null"
+        ]
+    );
+
+    assert_eq!(hid(&e, &id), "secret");
+
+    let g = e.write(r#"std.kepts.put($name: "a", $title: "two")"#).await;
+    let c = &g.commands[0];
+    assert_eq!(c.kind, CommandKind::Converge);
+    let now = e.row("kepts", &id, &KEPT);
+    assert_eq!(now[..5], stored[..5]);
+    assert_eq!(now[5], "two");
+    assert_eq!(now[6], stored[6], "the sealed envelope is not written");
+    // The log says what was written: nothing else of the row changed.
+    let before = c.before.as_ref().expect("a before-image");
+    let after = c.after.as_ref().expect("an after-image");
+    // Each image of a sealed field names its own payload, so `hid` is read
+    // from the row above.
+    for field in ["n", "due", "seen", "code", "later"] {
+        assert_eq!(before.get(field), after.get(field), "{field}");
+    }
+
+    undo::revert(
+        &e.pool,
+        &e.fixture.schema,
+        Some(e.fixture.keys.as_ref()),
+        None,
+        None,
+        &SpaceId("conformance".into()),
+        &g.correlation,
+        "mem_1",
+        Timestamp(START + 50 * STEP),
+    )
+    .await
+    .expect("reverts");
+    // A revert seals a sealed value again, so it is compared opened.
+    assert_eq!(e.row("kepts", &id, &KEPT)[..6], stored[..6]);
+    assert_eq!(hid(&e, &id), "secret");
+}
+
+/// The same inside `each`: the rows found keep theirs, the row made takes
+/// the defaults.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converge_or_create_in_each_keeps_what_it_is_not_given() {
+    let e = env("ordo_words_put_each").await;
+    let g = e
+        .write(r#"std.kepts.put($name: "a", $title: "one", $n: 9, $due: 2020-02-02, $code: "kpt_mine", $hid: "secret")"#)
+        .await;
+    let id = g.commands[0].row_id.clone();
+    let stored = e.row("kepts", &id, &KEPT);
+    let g = e
+        .write(r#"keepEach($lines: "[{\"name\":\"a\",\"title\":\"two\"},{\"name\":\"b\",\"title\":\"new\"}]")"#)
+        .await;
+    let now = e.row("kepts", &id, &KEPT);
+    assert_eq!(now[..5], stored[..5]);
+    assert_eq!(now[5], "two");
+    assert_eq!(now[6], stored[6]);
+    let made = e.row("kepts", &g.commands[1].row_id, &KEPT);
+    assert_eq!(made[0], "5");
+    assert_eq!(made[1], day(g.commands[1].at));
+    assert_eq!(hid(&e, &g.commands[1].row_id), "h");
 }
 
 /// The write's first try resolves the defaults, then waits for a row

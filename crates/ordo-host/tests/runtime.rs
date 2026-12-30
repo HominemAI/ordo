@@ -9,12 +9,17 @@
 //!
 //! Needs the conformance cluster (`scripts/conformance-pg.sh start`).
 
+mod test_ports;
+use test_ports::{free_port, BOUND};
+
 use ordo_crypto::{KeyProvider as _, SpaceId};
 use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
 use ordo_exec::CommandLogTx;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::os::fd::OwnedFd;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,41 +52,6 @@ fn cfg(db: &str) -> PoolConfig {
         size: 2,
         ..PoolConfig::from_env()
     }
-}
-
-/// A free port for one spawned server, never handed out twice by this
-/// process.
-///
-/// The probe listener closes before the child binds, so the kernel may
-/// give the same number to a later `bind(:0)`. macOS counts up and does
-/// not; Linux starts each search at a random port, so on CI two of this
-/// file's ~45 servers, booting in parallel, could be handed the same port.
-/// One server then failed to bind, while `wait_for_live` saw the other's
-/// socket open and the test's requests reached a deployment that was not
-/// its own. CI for 782a8b86: an upload answered with an empty 404, which is
-/// axum's answer for a route that is not mounted, from a server booted
-/// without a blob store. The window is not microseconds either:
-/// `a_program_with_a_stored_blob_field_needs_a_store` holds its port across
-/// two refused boots before it binds.
-///
-/// Every test binds its children through this, so remembering every port
-/// handed out closes the race inside this file's process, and cargo runs
-/// test binaries one at a time.
-fn free_port() -> u16 {
-    static HANDED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    for _ in 0..1000 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-        let port = l.local_addr().expect("addr").port();
-        if HANDED
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(port)
-        {
-            return port;
-        }
-    }
-    panic!("no port this process has not handed out already in 1000 tries");
 }
 
 /// A deployment an operator has already `apply`d and `keys init`ed: the
@@ -313,11 +283,12 @@ fn json_body(raw: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// Wait for the door to answer, or give up loudly. Thirty seconds: a
-/// sealed master file runs its key derivation before binding, and under a
-/// loaded machine (a full workspace run beside other builds) that alone
-/// passed ten.
+/// Wait for this child to serve on `port`, or give up loudly. Thirty
+/// seconds: a sealed master file runs its key derivation before binding,
+/// and under a loaded machine (a full workspace run beside other builds)
+/// that alone passed ten.
 fn wait_for_live(port: u16, child: &mut Child) {
+    let bound = watch_for_bound(child);
     for _ in 0..600 {
         if let Ok(Some(status)) = child.try_wait() {
             let mut err = String::new();
@@ -330,7 +301,7 @@ fn wait_for_live(port: u16, child: &mut Child) {
             }
             panic!("the binary exited before serving: {status}\n{out}\n{err}");
         }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if bound.load(Ordering::SeqCst) && TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -341,6 +312,29 @@ fn wait_for_live(port: u16, child: &mut Child) {
         let _ = e.read_to_string(&mut err);
     }
     panic!("the binary never bound {port} in 30 s\n{err}");
+}
+
+/// Set once the child prints [`BOUND`]. Its stdout is passed on, whole,
+/// through a second pipe that takes its place, so a test still reads it.
+fn watch_for_bound(child: &mut Child) -> Arc<AtomicBool> {
+    let bound = Arc::new(AtomicBool::new(false));
+    let from = child.stdout.take().expect("a piped stdout");
+    let (reader, mut writer) = std::io::pipe().expect("a pipe");
+    child.stdout = Some(ChildStdout::from(OwnedFd::from(reader)));
+    let seen = bound.clone();
+    std::thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        let mut line = Vec::new();
+        while matches!(from.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            if line.starts_with(BOUND.as_bytes()) {
+                seen.store(true, Ordering::SeqCst);
+            }
+            // A test that dropped its end still has the child drained.
+            let _ = writer.write_all(&line);
+            line.clear();
+        }
+    });
+    bound
 }
 
 fn kill(child: &mut Child, signal: &str) {

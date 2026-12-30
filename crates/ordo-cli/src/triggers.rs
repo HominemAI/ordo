@@ -158,7 +158,8 @@ async fn show(flags: Flags) -> Result<Outcome, Outcome> {
             if rounds > 0 {
                 out.push_str(&format!(
                     "ROUNDS LOST  {rounds}. Each time, other writes of the space won on every \
-                     try, or it was over {}. After {} of them it is dead-lettered\n",
+                     try, it was over {}, or Postgres had no room for it (53200). After {} of them (0: never) \
+                     it is dead-lettered\n",
                     ordo_exec::WRITE_ALONE_MAX_ENV,
                     ordo_exec::triggers::MAX_ROUNDS_ENV,
                 ));

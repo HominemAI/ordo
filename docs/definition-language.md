@@ -801,6 +801,8 @@ Refused at `ordo check`:
 - `default_word_on_param`: a word as a parameter's default.
 - `default_word_in_op`: a word in an op. Declare `$today: date filled` or
   `$now: datetime filled` and use that.
+- `invalid_guard_walk`: a word in a guard, which cannot read the clock. Keep
+  the fact in a field that a routine sets, and compare that with a literal.
 - `unsupported_default`: anything else in a default, such as `today + 7d`.
 
 ### Row invariants: `check` [settled]

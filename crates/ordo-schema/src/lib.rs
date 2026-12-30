@@ -3657,17 +3657,10 @@ fn validate_walk(
                     // R-G3: `==` tests against `$caller` or a literal. The
                     // parser reads any expression there. One no plan can
                     // render failed every read, update and delete under it.
-                    if lit.as_ref().is_some_and(|e| ddl::literal(e).is_err()) {
-                        let path: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
+                    if let Some(rhs) = lit.as_ref().filter(|e| ddl::literal(e).is_err()) {
                         return Err(SchemaError {
                             code: "invalid_guard_walk",
-                            message: format!(
-                                "`{}` is compared with another field or an expression, and a \
-                                 walk compares with `$caller` or a literal only. State the \
-                                 rule in terms of `$caller`, or keep the fact in a field of \
-                                 the row itself and compare that with a literal",
-                                path.join(".")
-                            ),
+                            message: not_a_literal(&entities[by_name[home]], path, rhs),
                             span: *span,
                         });
                     }
@@ -3760,6 +3753,31 @@ fn validate_walk(
         }
     }
     Ok(())
+}
+
+/// Why a walk's `==` cannot take `rhs`, and what to write instead. `today`
+/// and `now` get their own words, unless the row has a field of that name:
+/// an author who writes one wants the clock, which a walk has not.
+fn not_a_literal(home: &Entity, path: &[ordo_syntax::Ident], rhs: &Expr) -> String {
+    let path: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
+    let path = path.join(".");
+    let word = DefaultWord::of(rhs)
+        .filter(|w| *w != DefaultWord::NewId && home.field(w.as_str()).is_none());
+    match word {
+        Some(w) => format!(
+            "`{path}` is compared with `{0}`, and a walk cannot read the clock: it compares with \
+             `$caller` or a literal only. Keep the fact in a field of the row that a routine \
+             sets, and compare that with a literal. To narrow one op's rows by time, take \
+             `${0}: {1} filled` as a parameter of the op",
+            w.as_str(),
+            w.fits().as_str()
+        ),
+        None => format!(
+            "`{path}` is compared with another field or an expression, and a walk compares with \
+             `$caller` or a literal only. State the rule in terms of `$caller`, or keep the \
+             fact in a field of the row itself and compare that with a literal"
+        ),
+    }
 }
 
 /// Forward hops ending at a field; sealed anywhere is guard_on_sealed (G3).

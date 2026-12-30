@@ -798,6 +798,30 @@ fn guard_rejects_carry_their_corpus_classes() {
         .unwrap(),
     )
     .expect("a literal beside `$caller` is the walk's own grammar");
+    // `today` and `now` are defaults of a field. A guard that names one is
+    // told about the clock, unless the row has a field of that name.
+    let said = |fields: &str, rhs: &str| {
+        let e = build(
+            &parse_program(&format!(
+                "entity x {{ due: date\n at: datetime\n {fields}\n owner -> members\n access read owner == $caller and {rhs}\n access write owner == $caller }}"
+            ))
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "invalid_guard_walk", "{rhs}");
+        e.message
+    };
+    for (rhs, param) in [
+        ("due == today", "`$today: date filled`"),
+        ("at == now", "`$now: datetime filled`"),
+    ] {
+        let m = said("n: int", rhs);
+        assert!(
+            m.contains("cannot read the clock") && m.contains(param),
+            "{m}"
+        );
+    }
+    assert!(said("today: date", "due == today").contains("another field"));
     // members is platform-provided.
     assert_eq!(err_code("entity members { n: text }"), "parse_error");
     // reserved derived name.

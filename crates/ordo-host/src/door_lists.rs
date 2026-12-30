@@ -12,8 +12,14 @@
 //! correctly"). Each says so in its `$nodes` row, by the database's clock,
 //! and only when it watches every list and its other readiness checks pass. A
 //! process whose `ORDO_WORKERS` leaves one of the jobs out does not say so,
-//! and neither does one that has answered nothing but probes since it
-//! started: it may have no traffic routed to it at all.
+//! and neither does one that no person's request reached of late
+//! (`ORDO_TRAFFIC_SEEN_SECS`): it may have no traffic routed to it at all.
+//! Only a request with a token this deployment issued says that it has, so a
+//! stranger who reaches a process that runs jobs alone cannot make it count.
+//! Where that is not known, as after a restart that nobody noticed, no replica
+//! counts as fresh and a stale one keeps serving. That is the ruling's own
+//! side: it leaves only when another is known to serve correctly. What it
+//! costs is what one replica alone costs, and health says `degraded`.
 //! It leaves only once its own row has said for one look that it is stale. So
 //! 2 replicas that go stale together never both leave: each writes its own row
 //! before it reads the other's.
@@ -184,6 +190,8 @@ pub(crate) struct DoorLists {
     /// The readiness checks still running from an earlier look. A check that
     /// hangs is waited for, and not started again.
     asking: tokio::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
+    /// How long a person's request says that traffic is routed here.
+    traffic_seen: Duration,
     /// The time between 2 looks.
     every_look: Duration,
     /// The lists that were stale at the last look.
@@ -216,6 +224,7 @@ impl DoorLists {
             every,
             ready: OnceLock::new(),
             asking: tokio::sync::Mutex::default(),
+            traffic_seen: declared::TRAFFIC_SEEN.checked_duration(),
             every_look,
             stale: Mutex::default(),
         }
@@ -251,7 +260,7 @@ impl DoorLists {
 
     /// What this replica's row says of its lists ([`ListWatch::node`]).
     async fn row(&self, stale: &[&'static str]) -> Option<Vec<String>> {
-        let serves = self.every && self.watch.node.takes_traffic();
+        let serves = self.every && self.watch.node.takes_traffic(self.traffic_seen);
         if stale.is_empty() && !(serves && self.is_ready().await) {
             return None;
         }
@@ -307,15 +316,6 @@ impl DoorLists {
     /// This process's `$nodes` row.
     pub(crate) fn node(&self) -> &NodeStatus {
         &self.watch.node
-    }
-
-    /// Whether the rows say that no other replica runs now. Rows that cannot
-    /// be read say nothing.
-    pub(crate) async fn only_replica(&self, pool: &Pool) -> bool {
-        let me = self.watch.node.node();
-        ordo_exec::nodes::live(pool)
-            .await
-            .is_ok_and(|all| !all.is_empty() && all.iter().all(|n| n.node == me))
     }
 
     fn record(&self, act: &str, detail: String, now: u64) {

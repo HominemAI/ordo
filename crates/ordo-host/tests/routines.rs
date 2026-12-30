@@ -4405,10 +4405,84 @@ async fn a_scheduled_run_that_was_missed_is_recorded_and_never_run_late() {
     // and nothing said so.
     let only = NO_RUN_FOR_SPOILED.replace("'spoiled'", "'fine'");
     s.pool.rows(&only).await.expect("the trigger");
+    // One entry, however often it happens.
     assert_eq!(fire(9 * 3600).await.unwrap().runs.len(), 1);
-    let last = ("missed-32400-32400:tick@1".to_string(), 1);
+    assert_eq!(fire(10 * 3600).await.unwrap().runs.len(), 1);
+    let last = ("unqueued:tick@1".to_string(), 2);
     assert_eq!(missed("fine").await.last(), Some(&last));
+    assert_eq!(missed("fine").await.len(), 3);
     assert_eq!(missed(SPACE).await.len(), 2);
+
+    // The record is kept for `ORDO_ROUTINE_SKIPS_RETENTION_DAYS`.
+    let old = ordo_exec::skips::forget_before(&s.pool, 7 * 3600, 1).await;
+    assert_eq!(old.unwrap(), 1, "at most as many as it is asked");
+    let old = ordo_exec::skips::forget_before(&s.pool, 7 * 3600, 100).await;
+    assert_eq!(old.unwrap(), 1);
+    assert_eq!(missed("fine").await.len(), 2);
+}
+
+/// Review of PR 306. The lead goes to a replica whose clock is an hour ahead.
+/// It called a run late that was on time, and skipped it. The database here
+/// is an hour behind this process, which is the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replicas_own_clock_makes_no_run_late() {
+    const DB: &str = "ordo_rt_routine_skew";
+    const HOURLY: &str = "routine sweep {
+  trigger every 1h
+  run:
+    set orders(status == \"new\") { status: \"seen\" }
+}";
+    let s = several_of(DB, HOURLY, &["fine"]).await;
+    s.pool
+        .rows(&format!(
+            "CREATE OR REPLACE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql \
+               AS $$ SELECT pg_catalog.clock_timestamp() - interval '1 hour' $$; \
+             ALTER DATABASE {DB} SET search_path = public, pg_catalog"
+        ))
+        .await
+        .expect("the database's clock");
+    let pool = ordo_exec::Pool::connect(pg_cfg(DB)).await.expect("a pool");
+    let behind = pool.now_secs().await.expect("its time");
+    let schedules = &s.rt.routines.current().clock;
+    ordo_exec::triggers::register_clock(&pool, schedules, behind)
+        .await
+        .unwrap();
+    pool.rows(&format!(
+        "DELETE FROM \"$routineskips\"; DELETE FROM \"$triggerruns\"; \
+         UPDATE \"$schedules\" SET \"next_due\" = {} WHERE \"name\" LIKE '%sweep%'",
+        behind - 1
+    ))
+    .await
+    .unwrap();
+    let clock = ordo_host::workers::TriggersClock::new(s.rt.routines.clone());
+    let sup = ordo_host::supervisor::Supervisor::start(
+        pool.clone(),
+        s.rt.keys.clone(),
+        s.rt.deployment.clone(),
+        s.rt.metrics.clone(),
+        s.rt.space.clone(),
+        pg_cfg(DB),
+        ordo_host::supervisor::Plan {
+            workers: vec![Arc::new(clock)],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let shown = || sup.health()["triggers.clock"].clone();
+    let ran = wait_until(Duration::from_secs(20), || async {
+        shown()["units"].as_u64() > Some(0)
+    })
+    .await;
+    sup.shutdown(Duration::from_secs(5)).await;
+    let skips = ordo_host::routines::skips(&pool, "fine").await.unwrap();
+    pool.rows(&format!(
+        "ALTER DATABASE {DB} RESET search_path; DROP FUNCTION public.clock_timestamp()"
+    ))
+    .await
+    .unwrap();
+    assert!(ran, "{} {skips:?}", shown());
+    assert!(skips.is_empty(), "{skips:?}");
 }
 
 /// Review of PR 302. Every write of a table is refused. Each tenant with work

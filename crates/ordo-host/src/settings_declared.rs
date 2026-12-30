@@ -212,6 +212,11 @@ pub const LEADER_STEP_DOWN: Number = Number::new("ORDO_LEADER_STEP_DOWN_SECS", U
 /// calls it well.
 pub const WORKER_SETTLE: Number =
     Number::new("ORDO_WORKER_SETTLE_SECS", Unit::Secs, 300).at_most(DAY);
+/// How long a request with a token this deployment issued says that traffic
+/// is routed to the replica that got it (`crate::door_lists`).
+pub const TRAFFIC_SEEN: Number = Number::new("ORDO_TRAFFIC_SEEN_SECS", Unit::Secs, 600)
+    .at_least(10)
+    .at_most(DAY);
 pub const WORKER_BUSY_RAISE: Number = Number::new("ORDO_WORKER_BUSY_RAISE_SECS", Unit::Secs, 60)
     .at_least(5)
     .at_most(3600);
@@ -395,6 +400,8 @@ pub static NUMBERS: &[Number] = &[
     LEADER_STEP_DOWN,
     WORKER_SETTLE,
     ordo_exec::triggers::CLOCK_LATE,
+    ordo_exec::skips::SKIPS_RETENTION,
+    TRAFFIC_SEEN,
     SESSIONS_STALE,
     MEMBERS_STALE,
     PAUSES_STALE,

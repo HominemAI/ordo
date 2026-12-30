@@ -349,7 +349,7 @@ pub fn door(rt: &Runtime) -> axum::Router {
     ))
     .merge(crate::serve::platform_router(rt.platform.clone()))
     .layer(axum::middleware::from_fn_with_state(
-        rt.node_status.clone(),
+        (rt.node_status.clone(), rt.access.clone()),
         note_traffic,
     ));
     // An API key sent from a browser is refused here, on every route, inside
@@ -371,15 +371,20 @@ pub fn door(rt: &Runtime) -> axum::Router {
     )
 }
 
-/// A request that no probe sends says that traffic is routed to this process
-/// ([`crate::door_lists`]).
+/// A request with a token this deployment issued, on a route no probe asks,
+/// says that traffic is routed to this process ([`crate::door_lists`]).
 async fn note_traffic(
-    State(node): State<Arc<crate::node_status::NodeStatus>>,
+    State((node, access)): State<(
+        Arc<crate::node_status::NodeStatus>,
+        Arc<super::SwappableAccess>,
+    )>,
     request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if !path.starts_with("/health") && path != "/metrics" {
+    let probe = path.starts_with("/health") || path == "/metrics";
+    let token = ordo_api::router::bearer(request.headers());
+    if !probe && token.is_some_and(|t| ordo_api::AccessChecker::token_known(&*access, t)) {
         node.took_request();
     }
     next.run(request).await

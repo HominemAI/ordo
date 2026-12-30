@@ -1608,9 +1608,11 @@ which wins start its leader-only workers on their next pass, and a leader
 whose connection died stop them before their next unit.
 
 **A leader whose leader-only worker is quarantined steps down** (owner,
-2026-12-30), when another replica is live. It stays out for
-`ORDO_LEADER_STEP_DOWN_SECS` (60), once for each worker until that worker has
-worked on it (`Overseer::steps_down`).
+2026-12-30), when each replica that could take the lead runs all the
+leader's workers and does not hold off itself. It stays out for
+`ORDO_LEADER_STEP_DOWN_SECS` (60) at most, and comes back when no other
+leads. Once for each worker until that worker has worked, here or where the
+lead went (`Overseer::steps_down`).
 
 Two things the build added around it. `Supervisor::shutdown` releases
 leadership by taking the connection out of its mutex rather than by being

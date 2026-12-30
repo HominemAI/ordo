@@ -2247,6 +2247,18 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_TRIGGERS_CLOCK_LATE_SECS",
         "Workers and periods",
         r#"300 s"#,
+        r#"0 to 86400"#,
+    ),
+    s(
+        "ORDO_ROUTINE_SKIPS_RETENTION_DAYS",
+        "Workers and periods",
+        r#"90"#,
+        r#"1 to 3650"#,
+    ),
+    s(
+        "ORDO_TRAFFIC_SEEN_SECS",
+        "Workers and periods",
+        r#"600 s"#,
         r#"10 to 86400"#,
     ),
     s(

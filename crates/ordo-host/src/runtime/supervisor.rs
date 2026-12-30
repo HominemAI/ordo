@@ -365,6 +365,7 @@ fn removal_workers(rt: &Runtime, census: &mut Census) -> Result<(), BootRefusal>
     match rt.platform.auth.as_ref().and_then(|a| a.account()) {
         Some(accounts) => workers.push(Arc::new(crate::account_removal::AccountSeats::new(
             accounts.release.clone(),
+            rt.access.recorder.clone(),
         ))),
         None => disabled.push((
             crate::account_removal::AccountSeats::NAME.into(),
@@ -455,6 +456,7 @@ fn removal_workers(rt: &Runtime, census: &mut Census) -> Result<(), BootRefusal>
     match crate::fn_runs::retention_from_env() {
         Ok(keep_days) => workers.push(Arc::new(crate::fn_runs::FnRunSweep {
             keep_days,
+            keep_skips_days: ordo_exec::skips::SKIPS_RETENTION.checked(),
             every: Duration::from_secs(crate::fn_runs::FnRunSweep::DEFAULT_SECS),
         })),
         Err(detail) => {
@@ -572,7 +574,9 @@ async fn trigger_workers(
         ));
     } else {
         if !clock.is_empty() {
-            ordo_exec::triggers::register_clock(&rt.pool, clock, now_secs())
+            let now = rt.pool.now_secs().await;
+            let now = now.map_err(|e| BootRefusal::Database(e.to_string()))?;
+            ordo_exec::triggers::register_clock(&rt.pool, clock, now)
                 .await
                 .map_err(|e| BootRefusal::Database(e.to_string()))?;
         }

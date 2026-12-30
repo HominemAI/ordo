@@ -90,6 +90,8 @@ struct Aside {
     /// The [`kind`] of refusal the deployment's own database gave, until any
     /// tenant's work is done there.
     kind: Option<String>,
+    /// Given up on, but for a slow try: health is no longer `degraded` for it.
+    given_up: bool,
 }
 
 /// Do 2 tenants meet one refusal in the deployment's database, with no
@@ -210,9 +212,19 @@ impl SetAside {
         shared(&self.all()).then(|| Duration::from_secs(self.longest))
     }
 
-    /// Tenants whose work failed again when it was tried again.
+    /// Tenants whose work failed again when it was tried again, but for those
+    /// given up on.
     pub fn failing(&self) -> usize {
-        self.all().values().filter(|a| a.tries > 1).count()
+        let all = self.all();
+        all.values().filter(|a| a.tries > 1 && !a.given_up).count()
+    }
+
+    /// `space` is tried next at `next_at`, for a worker that paces its own
+    /// tries. `given_up`: it wrote that down, and goes on trying slowly.
+    pub(crate) fn paced(&self, space: &str, next_at: u64, given_up: bool) {
+        if let Some(a) = self.all().get_mut(space) {
+            (a.next_at, a.given_up) = (next_at, given_up);
+        }
     }
 
     /// `space`'s work failed with `e`, where the same work was done for
@@ -236,6 +248,7 @@ impl SetAside {
             why,
             said: false,
             kind: None,
+            given_up: false,
         });
         a.why = why;
         if why == Why::Busy {
@@ -310,6 +323,7 @@ impl SetAside {
                 "since_secs": a.since,
                 "next_try_secs": a.next_at,
                 "reason": a.reason,
+                "given_up": a.given_up,
             })
         };
         all.iter().map(entry).collect()

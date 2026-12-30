@@ -2642,36 +2642,56 @@ async fn a_request_that_is_no_probe_says_that_traffic_comes_here() {
     const DB: &str = "ordo_rt_sup_takes_traffic";
     deployment_ready(DB).await;
     let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
+    with_identity(&rt).await;
     let sup = watching(&rt, DB, every_list(), false, Default::default()).await;
     let (addr, server) = door_over(&mut rt, sup.clone()).await;
     for probe in ["/health/live", "/health/ready", "/metrics"] {
         http(addr, "GET", probe, None, "").await;
     }
-    assert!(!rt.node_status.takes_traffic(), "a probe is not traffic");
+    let hour = Duration::from_secs(3600);
+    let routed = || rt.node_status.takes_traffic(hour);
+    let owner = ISSUER.person_fresh();
+    http(addr, "GET", "/health/ready", Some(&owner), "").await;
+    assert!(!routed(), "a probe is not traffic");
+    // A stranger may reach a process that only runs jobs.
     http(addr, "GET", "/op/noSuchOp", None, "").await;
-    assert!(rt.node_status.takes_traffic());
+    http(addr, "GET", "/op/noSuchOp", Some("not.a.token"), "").await;
+    assert!(!routed(), "nobody of this deployment asked");
+    http(addr, "GET", "/op/noSuchOp", Some(&owner), "").await;
+    assert!(routed());
+    assert!(
+        !rt.node_status.takes_traffic(Duration::ZERO),
+        "it wears off"
+    );
     server.abort();
     sup.shutdown(Duration::from_secs(5)).await;
 }
 
 /// A job only the leader runs, which fails while `broken`.
 struct Leads {
+    name: &'static str,
     broken: std::sync::atomic::AtomicBool,
     worked: AtomicU64,
+    aside: Arc<ordo_host::set_aside::SetAside>,
 }
 
 impl Leads {
     fn new(broken: bool) -> Arc<Leads> {
+        Leads::named("test.leads", broken)
+    }
+    fn named(name: &'static str, broken: bool) -> Arc<Leads> {
         Arc::new(Leads {
+            name,
             broken: broken.into(),
             worked: AtomicU64::new(0),
+            aside: Arc::new(ordo_host::set_aside::SetAside::new(name)),
         })
     }
 }
 
 impl Worker for Leads {
     fn name(&self) -> &'static str {
-        "test.leads"
+        self.name
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_millis(20))
@@ -2679,9 +2699,13 @@ impl Worker for Leads {
     fn requires_leadership(&self) -> bool {
         true
     }
-    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+    fn set_aside(&self) -> Option<Arc<ordo_host::set_aside::SetAside>> {
+        Some(self.aside.clone())
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             if self.broken.load(Ordering::SeqCst) {
+                self.aside.unreached("spc_t", "away".into(), ctx.now());
                 return Err("for the test".into());
             }
             self.worked.fetch_add(1, Ordering::SeqCst);
@@ -2690,81 +2714,186 @@ impl Worker for Leads {
     }
 }
 
-/// 2 supervisors on one database, each with its own `Leads`. The first leads.
-async fn two_that_lead(db: &str, jobs: [Arc<Leads>; 2], step_down: Duration) -> Vec<Supervisor> {
-    let (pool, _, keys, deployment) = bare(db).await;
-    let mut both: Vec<Supervisor> = Vec::new();
-    for job in jobs {
-        let sup = Supervisor::start(
-            pool.clone(),
-            keys.clone(),
-            deployment.clone(),
-            Arc::new(ordo_host::metrics::Metrics::new()),
-            ordo_crypto::SpaceId(SPACE.into()),
-            pg_cfg(db),
-            Plan {
-                workers: vec![job],
-                timing: ordo_host::supervisor::Timing {
-                    backoff_unit: Duration::from_millis(5),
-                    leader_tick: Duration::from_millis(100),
-                    step_down,
-                    ..Default::default()
+/// The replicas of one deployment, each with jobs only the leader runs. The
+/// first leads.
+struct Replicas {
+    sups: Vec<Arc<Supervisor>>,
+    beats: Vec<tokio::task::JoinHandle<()>>,
+    pool: Pool,
+}
+
+const TICK: Duration = Duration::from_millis(100);
+const BEAT: Duration = Duration::from_secs(1);
+
+impl Replicas {
+    async fn new(db: &str, jobs: Vec<Vec<Arc<Leads>>>, step_down: Duration) -> Replicas {
+        let (pool, _, keys, deployment) = bare(db).await;
+        ordo_exec::nodes::ensure_table(&pool).await.expect("$nodes");
+        pool.rows("TRUNCATE \"$nodes\"").await.unwrap();
+        let (mut sups, mut beats) = (Vec::new(), Vec::new());
+        for (n, jobs) in jobs.into_iter().enumerate() {
+            let node = ordo_host::node_status::NodeStatus::new(pool.clone(), format!("r{n}"), BEAT);
+            let sup = Supervisor::start(
+                pool.clone(),
+                keys.clone(),
+                deployment.clone(),
+                Arc::new(ordo_host::metrics::Metrics::new()),
+                ordo_crypto::SpaceId(SPACE.into()),
+                pg_cfg(db),
+                Plan {
+                    workers: jobs.into_iter().map(|j| j as Arc<dyn Worker>).collect(),
+                    timing: ordo_host::supervisor::Timing {
+                        backoff_unit: Duration::from_millis(5),
+                        leader_tick: TICK,
+                        step_down,
+                        ..Default::default()
+                    },
+                    lists: Some(ordo_host::door_lists::ListWatch {
+                        limits: Default::default(),
+                        serve: false,
+                        unread: vec![],
+                        node: node.clone(),
+                        stream: Default::default(),
+                    }),
+                    ..Plan::default()
                 },
-                ..Plan::default()
-            },
-        )
-        .await
-        .expect("starts");
-        if both.is_empty() {
-            let leads = wait_for(Duration::from_secs(15), || sup.is_leader()).await;
-            assert!(leads, "{}", sup.overview());
+            )
+            .await
+            .expect("starts");
+            beats.push(node.spawn_heartbeat());
+            if n == 0 {
+                let leads = wait_for(Duration::from_secs(15), || sup.is_leader()).await;
+                assert!(leads, "{}", sup.overview());
+            }
+            sups.push(Arc::new(sup));
         }
-        both.push(sup);
+        Replicas { sups, beats, pool }
     }
-    both
+
+    /// How often the lead came or went, over all of them.
+    fn changes(&self) -> u64 {
+        let of = |s: &Arc<Supervisor>| s.overview()["leadership"]["changes"].as_u64().unwrap();
+        self.sups.iter().map(of).sum()
+    }
+
+    /// Watch from now on. Answers the longest time that nobody led.
+    fn longest_gap(&self) -> impl FnOnce() -> Duration {
+        let (sups, longest) = (self.sups.clone(), Arc::new(AtomicU64::new(0)));
+        let seen = longest.clone();
+        let watch = tokio::spawn(async move {
+            let mut led = std::time::Instant::now();
+            loop {
+                if sups.iter().any(|s| s.is_leader()) {
+                    led = std::time::Instant::now();
+                }
+                seen.fetch_max(led.elapsed().as_millis() as u64, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        move || {
+            watch.abort();
+            Duration::from_millis(longest.load(Ordering::SeqCst))
+        }
+    }
+
+    async fn stop(self) {
+        for b in &self.beats {
+            b.abort();
+        }
+        for s in &self.sups {
+            s.shutdown(Duration::from_secs(5)).await;
+        }
+    }
 }
 
 /// Owner, 2026-12-30: a leader whose job keeps failing gives leadership to
 /// another replica. It kept the lead, and the job ran nowhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leader_whose_job_keeps_failing_gives_the_lead_to_another() {
-    let jobs = [Leads::new(true), Leads::new(false)];
-    let long = Duration::from_secs(600);
-    let both = two_that_lead("ordo_rt_sup_steps_down", jobs.clone(), long).await;
-    let ran = || jobs[1].worked.load(Ordering::SeqCst) > 0;
+    let (bad, good) = (Leads::new(true), Leads::new(false));
+    let all = vec![vec![bad], vec![good.clone()]];
+    let both = Replicas::new("ordo_rt_sup_steps_down", all, Duration::from_secs(600)).await;
+    let gap = both.longest_gap();
+    let ran = || good.worked.load(Ordering::SeqCst) > 0;
+    let [first, second] = [&both.sups[0], &both.sups[1]];
     assert!(
         wait_for(Duration::from_secs(30), ran).await,
         "the job runs nowhere: {} {}",
-        both[0].health(),
-        both[1].overview()
+        first.health(),
+        second.overview()
     );
-    assert!(both[1].is_leader() && !both[0].is_leader());
-    // The one that failed says nothing of it now: it does not run the job.
-    let shown = || both[0].health()["test.leads"]["quarantined"] == false;
-    assert!(wait_for(Duration::from_secs(5), shown).await);
-    for s in &both {
-        s.shutdown(Duration::from_secs(5)).await;
-    }
+    assert!(second.is_leader() && !first.is_leader());
+    // The one that failed says nothing of it now: it does not run the job,
+    // and it has worked where the lead went.
+    let shown = || first.health()["test.leads"].clone();
+    let clear = || first.failing().is_empty() && shown()["gave_lead_away"].is_null();
+    let clear = wait_for(Duration::from_secs(5), clear).await;
+    assert!(clear, "{}", shown());
+    let gap = gap();
+    assert!(gap < Duration::from_secs(3), "nobody led for {gap:?}");
+    both.stop().await;
 }
 
 /// "Once per replica per job": a cause both share moves the lead once from
-/// each, and then it stays.
+/// each, and then it stays, and health says so. The second gave it away to the
+/// first while that one still held off, and nobody led until it was done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_that_fails_on_every_replica_moves_the_lead_once_from_each() {
-    let jobs = [Leads::new(true), Leads::new(true)];
     let away = Duration::from_secs(8);
-    let both = two_that_lead("ordo_rt_sup_steps_once", jobs, away).await;
-    let changes = |s: &Supervisor| s.overview()["leadership"]["changes"].as_u64().unwrap();
-    let total = || changes(&both[0]) + changes(&both[1]);
+    let all = vec![vec![Leads::new(true)], vec![Leads::new(true)]];
+    let both = Replicas::new("ordo_rt_sup_steps_once", all, away).await;
+    let gap = both.longest_gap();
     // The first took it and left it, the second too, and one has it again.
-    let settled = wait_for(Duration::from_secs(60), || total() >= 5).await;
-    assert!(settled, "{} {}", both[0].overview(), both[1].overview());
+    let settled = wait_for(Duration::from_secs(60), || both.changes() >= 5).await;
+    assert!(settled, "{}", both.changes());
     tokio::time::sleep(away + Duration::from_secs(2)).await;
-    assert_eq!(total(), 5, "the lead goes round and round");
-    assert!(both[0].is_leader() || both[1].is_leader());
-    for s in &both {
-        s.shutdown(Duration::from_secs(5)).await;
+    let gap = gap();
+    assert!(gap < Duration::from_secs(3), "nobody led for {gap:?}");
+    assert_eq!(both.changes(), 5, "the lead goes round and round");
+    let leads = both.sups.iter().find(|s| s.is_leader()).expect("a leader");
+    let shown = leads.health()["test.leads"].clone();
+    assert_eq!(shown["gave_lead_away"], true, "{shown}");
+    assert_eq!(leads.failing(), ["test.leads"]);
+    both.stop().await;
+}
+
+/// The other replica runs only some of the leader's jobs (`ORDO_WORKERS`). It
+/// would lead, and the rest would run nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lead_is_never_left_to_a_replica_without_the_leaders_jobs() {
+    let all = vec![
+        vec![Leads::new(true), Leads::named("test.leads2", false)],
+        vec![Leads::new(false)],
+    ];
+    let both = Replicas::new("ordo_rt_sup_steps_subset", all, Duration::from_secs(600)).await;
+    let failing = || both.sups[0].health()["test.leads"]["quarantined"] == true;
+    assert!(wait_for(Duration::from_secs(30), failing).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(both.sups[0].is_leader());
+    assert_eq!(both.changes(), 1, "it never moved");
+    both.stop().await;
+}
+
+/// The replica that was to take the lead was killed: its row still said that
+/// it would. The one that left it takes it back once the row is old, and does
+/// not wait out `ORDO_LEADER_STEP_DOWN_SECS`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_nobody_took_goes_back_to_the_replica_that_left_it() {
+    let all = vec![vec![Leads::new(true)]];
+    let one = Replicas::new("ordo_rt_sup_steps_nobody", all, Duration::from_secs(600)).await;
+    let ghost = ordo_host::node_status::NodeStatus::new(one.pool.clone(), "killed".into(), BEAT);
+    ghost.jobs(serde_json::json!({ "leader": false, "can_lead": ["test.leads"] }));
+    for _ in 0..300 {
+        if !one.sups[0].is_leader() {
+            break;
+        }
+        ghost.write().await;
+        tokio::time::sleep(TICK).await;
     }
+    assert!(!one.sups[0].is_leader(), "it left the lead");
+    let back = wait_for(Duration::from_secs(10), || one.sups[0].is_leader()).await;
+    assert!(back, "{}", one.sups[0].overview());
+    one.stop().await;
 }
 
 /// Runs once a day, and fails its first `0` passes.

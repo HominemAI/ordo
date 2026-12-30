@@ -238,9 +238,12 @@ A scheduled run is missed when no server was up to start it, or when it could no
 - **A missed run is recorded as skipped. It is not run late.**
 - The record is a row in the control database's `$routineskips`, with the reason `missed`.
 - One outage makes one row for each tenant and routine. `count` is how many runs were missed. The key, `missed-<first>-<last>:<routine>@<version>`, holds the first and last time missed, in Unix seconds.
-- The log has a line for it too.
-- A run that is up to `ORDO_TRIGGERS_CLOCK_LATE_SECS` late still begins (300 s by default). So a restart loses nothing.
-- After a longer outage only the last time can still run, and only within that limit. The next run is at the next time on the schedule.
+- A tenant whose run could not be queued has one row for each routine and version, `unqueued:<routine>@<version>`. Its `count` rises each time and `at` is the last.
+- A row is kept 90 days after it was last written (`ORDO_ROUTINE_SKIPS_RETENTION_DAYS`).
+- The log has a line for an outage too.
+- **What counts as late: more than 300 s after its time**, by the database's clock. Up to then the run still begins, so a short restart loses nothing. `ORDO_TRIGGERS_CLOCK_LATE_SECS` changes it, from 0 to 86400.
+- With 0 no run begins late. A run whose time comes during a restart is then missed. The clock looks once a second, so a run found within 2 s is on time.
+- Of several times that passed, only the last can still run, and only within that limit. The next run is at the next time on the schedule.
 - A change trigger misses nothing. The server reads the log from where it stopped.
 
 To see them, in the control database:

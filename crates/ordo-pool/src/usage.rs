@@ -134,54 +134,33 @@ pub struct Gap {
     pub recorded_at: u64,
 }
 
-/// Record (or refresh) a gap. Last writer wins, [`crate::fleet::confirm`]'s
-/// reasoning: a later pass over a still-open period is a fresher
-/// observation of the same trouble, not a second event to keep beside the
-/// first.
+/// Record a gap, or refresh the one `target` already has in this period, and
+/// answer the start it is kept under. The table holds one gap for each space
+/// and start, so where that place is another target's this one takes the next
+/// second that is free, up to the period's end: none overwrites another.
+/// `None` when there was none left.
 pub async fn record_gap(
     pool: &Pool,
     space: &str,
-    period_start: u64,
-    period_end: u64,
+    (from, to): (u64, u64),
     target: &str,
     reason: &str,
     at: u64,
-) -> Result<(), PoolError> {
-    pool.rows(&format!(
-        "INSERT INTO \"$usage_gaps\" \
-           (\"space\", \"period_start\", \"period_end\", \"target\", \"reason\", \"recorded_at\") \
-         VALUES ({space}, {period_start}, {period_end}, {target}, {reason}, {at}) \
-         ON CONFLICT (\"space\", \"period_start\") DO UPDATE SET \
-           \"period_end\" = EXCLUDED.\"period_end\", \
-           \"target\" = EXCLUDED.\"target\", \
-           \"reason\" = EXCLUDED.\"reason\", \
-           \"recorded_at\" = EXCLUDED.\"recorded_at\"",
-        space = sql_lit(space),
-        period_start = period_start,
-        period_end = period_end,
-        target = sql_lit(target),
-        reason = sql_lit(reason),
-        at = at,
-    ))
-    .await?;
-    Ok(())
-}
-
-/// Record (or refresh) the gap of one `replica`, and answer the start it is
-/// kept under. The table holds one gap for each space and start. Where that
-/// place is another's (a second replica with the same trouble, or the
-/// rollup), this one takes the next second that is free, up to the period's
-/// end, so none overwrites another. `None` when there was none left.
-pub async fn record_replica_gap(
-    pool: &Pool,
-    space: &str,
-    (from, to): (u64, u64),
-    replica: &str,
-    reason: &str,
-    at: u64,
 ) -> Result<Option<u64>, PoolError> {
-    let (space, target) = (sql_lit(space), sql_lit(&replica_target(replica)));
-    let reason = sql_lit(reason);
+    let (space, target, reason) = (sql_lit(space), sql_lit(target), sql_lit(reason));
+    let kept = pool
+        .rows(&format!(
+            "UPDATE \"$usage_gaps\" SET \"period_end\" = {to}, \"reason\" = {reason}, \
+               \"recorded_at\" = {at} \
+             WHERE \"space\" = {space} AND \"target\" = {target} \
+               AND \"period_start\" >= {from} AND \"period_start\" < {to} \
+             RETURNING \"period_start\""
+        ))
+        .await?;
+    let start = kept.into_iter().next().and_then(|r| r.into_iter().next());
+    if let Some(start) = start.flatten() {
+        return Ok(start.parse().ok());
+    }
     for start in from..to {
         let kept = pool
             .rows(&format!(
@@ -189,9 +168,7 @@ pub async fn record_replica_gap(
                    (\"space\", \"period_start\", \"period_end\", \"target\", \"reason\", \
                     \"recorded_at\") \
                  VALUES ({space}, {start}, {to}, {target}, {reason}, {at}) \
-                 ON CONFLICT (\"space\", \"period_start\") DO UPDATE SET \
-                   \"reason\" = EXCLUDED.\"reason\", \"recorded_at\" = EXCLUDED.\"recorded_at\" \
-                 WHERE \"$usage_gaps\".\"target\" = EXCLUDED.\"target\" \
+                 ON CONFLICT (\"space\", \"period_start\") DO NOTHING \
                  RETURNING \"space\""
             ))
             .await?;
@@ -202,25 +179,21 @@ pub async fn record_replica_gap(
     Ok(None)
 }
 
-/// The counts of `replica`'s gap at `start` were written after all.
-pub async fn close_replica_gap(
+/// What `target`'s gap at `start` stood for was measured after all.
+pub async fn close_gap(
     pool: &Pool,
     space: &str,
     start: u64,
-    replica: &str,
+    target: &str,
 ) -> Result<(), PoolError> {
     pool.rows(&format!(
         "DELETE FROM \"$usage_gaps\" WHERE \"space\" = {} AND \"period_start\" = {start} \
          AND \"target\" = {}",
         sql_lit(space),
-        sql_lit(&replica_target(replica))
+        sql_lit(target)
     ))
     .await
     .map(drop)
-}
-
-fn replica_target(replica: &str) -> String {
-    format!("replica {replica}")
 }
 
 /// Every gap recorded for a space with `period_start` in `[from, to)`,

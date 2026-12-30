@@ -203,13 +203,17 @@ As built.
 ### C6. A leader whose leader-only job keeps failing gives leadership away. Size M.
 As built.
 
-- With no other live row in `$nodes` the leader keeps the lead, and the once is not used up.
+- Each replica says in `$nodes.jobs` which leader's jobs it runs (`can_lead`) and whether it holds off (`holds_off`). The leader steps down only when another could take the lead, and each that could runs all of the leader's jobs. Otherwise it keeps the lead, and the once is not used up.
+- The first build counted any live row. The second replica then gave the lead back to a first that still held off, and nobody led for up to `ORDO_LEADER_STEP_DOWN_SECS` (review of PR 306).
+- The replica that left the lead comes back before its time when no other leads: 3 looks after it left, or once the row of a leader that was killed is 1 beat and 2 s old.
+- When the job fails on every replica the lead stays where it is. Health has `gave_lead_away` and `quarantined` for it, and the log 1 line.
+- The once is over when the job has worked, here or on the replica the lead went to.
 - When a leader-only job passes the limit on the leader, the leader releases the lock and does not contend for a hold-off.
 - Setting: `ORDO_LEADER_STEP_DOWN_SECS`, default 60, floor 10, cap 3600. 0 turns it off.
 - A replica steps down at most once for a given job until that job has succeeded on it. So a shared cause moves leadership once per replica and then stops.
 - A deployment with 1 replica takes the lock back after the hold-off.
 - Files: `ordo-host/src/supervisor.rs` (`Overseer::contend`, `fail`), `settings_declared.rs`, `docs/plan-runtime.md` §3.5.
-- Tests (`tests/supervisor.rs`): `a_leader_whose_job_keeps_failing_gives_the_lead_to_another`, `a_job_that_fails_on_every_replica_moves_the_lead_once_from_each`.
+- Tests (`tests/supervisor.rs`): `a_leader_whose_job_keeps_failing_gives_the_lead_to_another`, `a_job_that_fails_on_every_replica_moves_the_lead_once_from_each`, `the_lead_is_never_left_to_a_replica_without_the_leaders_jobs`, `a_lead_nobody_took_goes_back_to_the_replica_that_left_it`.
 - Removes F2.
 
 ### C7. A failed scheduled pass is owed. Size S, or M with the four self-claiming jobs.
@@ -240,13 +244,14 @@ No new table. Each kind of work already has a home.
 As built.
 
 - Owner: a missed scheduled run is recorded as skipped and not run late.
-- The clock counts the times that passed when it next claims. The last one still runs if it is at most `ORDO_TRIGGERS_CLOCK_LATE_SECS` old (300, floor 10, cap 86400). The others are 1 `$routineskips` row for each tenant and routine, reason `missed`, with the count.
-- A tenant whose run could not be queued while others' were gets such a row, count 1.
+- The clock counts the times that passed when it next claims. The last one still runs if it is at most `ORDO_TRIGGERS_CLOCK_LATE_SECS` old (300, 0 to 86400), by the database's clock. The others are 1 `$routineskips` row for each tenant and routine, reason `missed`, with the count.
+- A tenant whose run could not be queued while others' were gets 1 row for each routine and version, and its count rises.
+- Entries are kept `ORDO_ROUTINE_SKIPS_RETENTION_DAYS` (90).
 - `$nodes` has a `jobs` column: who leads, and what fails.
-- `tenant.erased` writes `deleted-tenant-database-not-dropped` and `deleted-tenant-database-dropped`, once each for an episode.
+- `tenant.erased` writes `deleted-tenant-database-not-dropped` and `deleted-tenant-database-dropped`, once each for an episode. A new leader writes `not-dropped` again, and always writes `dropped`.
 - Replay: trigger dead letters are read-only today ("there is no retry yet", `supervisor.rs:611`). A replay command for them is its own task. Drain work needs none: the cursor did not move, so C2 and C3 resume it.
 - Files: `ordo-exec/src/triggers.rs`, `ordo-host/src/routines.rs`, `ordo-pool/src/nodes.rs`, `ordo-metrics/src/node_status.rs`, `ordo-evolution/src/tenant_erased.rs`, `ordo-host/src/workers.rs`.
-- Tests: `a_scheduled_run_that_was_missed_is_recorded_and_never_run_late` (`tests/routines.rs`), `a_schedule_runs_for_the_last_time_it_was_due_and_never_late` (`ordo-exec/src/triggers.rs`), `a_deleted_tenants_database_that_stays_is_2_security_events` (`tests/tenant_create.rs`).
+- Tests: `a_scheduled_run_that_was_missed_is_recorded_and_never_run_late` (`tests/routines.rs`), `a_replicas_own_clock_makes_no_run_late` (`tests/routines.rs`), `a_schedule_runs_for_the_last_time_it_was_due_and_never_late` (`ordo-exec/src/triggers.rs`), `a_deleted_tenants_database_that_stays_is_2_security_events` (`tests/tenant_create.rs`).
 - Removes the rest of F3.
 
 ### C9. Any replica shows every replica. Size S for health, M with the console.
@@ -268,11 +273,12 @@ Found on 306f4f8c. All are built. Each bullet says what was found, then what was
 - **The reverse.** 1 tenant's statement timeout or oversized batch counts as the job's fault (`ordo-host/src/set_aside.rs:37`). Repeated, it slows the drain for every tenant.
   - Built: a statement timeout and SQLSTATE class 54 are the tenant's own, unless a second tenant meets them too. Test: `a_fault_of_the_deployments_database_is_never_a_tenants`.
 - **A refused usage row is recorded only at a clean shutdown.** `$usage_gaps` is written then and not before (`ordo-host/src/workers.rs`, `UsageFlush::give_up`). A server that is killed loses the counts with no record.
-  - Built: the gap is written at the first refusal, and removed once the counts are written. Tests: `one_refused_usage_row_keeps_nothing_from_the_other_tenants`, `two_replicas_gaps_for_one_space_and_period_are_both_kept`. A server that is killed still loses what it counted since its last pass.
+  - Built: the gap is written at the first refusal, and removed once the counts are written. Tests: `one_refused_usage_row_keeps_nothing_from_the_other_tenants`, `two_gaps_for_one_space_and_period_are_both_kept`, `a_process_that_takes_a_killed_ones_name_keeps_the_record_of_its_counts`. A server that is killed still loses what it counted since its last pass.
 - **A failover that lost the commit** loses 1 replica's usage flush, silently (`ordo-pool/src/lib.rs:2138`, review finding 10). A sure answer needs a marker row for each flush.
-  - Built: `$usage_replica` has a `flush` column, and the row says which flush wrote it. Test: `a_usage_row_says_which_flush_wrote_it`.
+  - Built: `$usage_replica` has a `flush` column, and the row says which flush wrote it. Tests: `a_usage_row_says_which_flush_wrote_it`, `counts_of_a_commit_that_a_failover_lost_are_written_again`.
 - **A process with all 4 list jobs and no traffic counts as fresh** (`ordo-host/src/door_lists.rs`, `DoorLists::row`). Nothing in the process says that no traffic is routed to it.
-  - Built: a process counts as fresh only after a request that is not a probe. Tests: `a_request_that_is_no_probe_says_that_traffic_comes_here`, `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`.
+  - Built: a process counts as fresh only for `ORDO_TRAFFIC_SEEN_SECS` (600, 10 to 86400) after a request with a token this deployment issued, on a route no probe asks. A stranger cannot make it count.
+  - After a restart in a quiet hour no replica counts, and a stale one keeps serving. That is the ruling's side: it leaves "as long as others are serving correctly", and that is not known. The exposure is that of 1 replica alone, and health and the security events say so. An app that only has public ops is always in this case. Tests: `a_request_that_is_no_probe_says_that_traffic_comes_here`, `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`.
 - **`degraded` flickers** when a job alternates success and failure (`ordo-host/src/supervisor.rs`, `leave_quarantine`; `ordo-host/src/serve.rs:982`).
   - Built: a job counts as failing for `ORDO_WORKER_SETTLE_SECS` (300, 0 to 86400) after it works again. Test: `a_job_that_was_quarantined_counts_as_failing_until_it_has_settled`.
 
@@ -280,7 +286,7 @@ Found on 306f4f8c. All are built. Each bullet says what was found, then what was
 Board task `seat-marking-is-tried-once`.
 
 - A seat that could not be marked when the account was deleted is written down as a row in `$schedules` (`account.seats:...`).
-- `accounts.seats` tries each every 60 s, on the leader, and removes the row once the seat is marked. It needs no account row, so it also works when the account was removed at once.
+- `accounts.seats` tries each after 1 minute, then 2, 4 and on, up to `ORDO_WORKER_RETRY_MAX_SECS`, on the leader, and removes the row once the seat is marked. After `ORDO_WORKER_QUARANTINE_AFTER` tries it writes 1 security event, health is no longer `degraded` for it, and the slow tries go on. The row counts the tries. It needs no account row, so it also works when the account was removed at once.
 - `$jobs` was not used: nothing consumes or removes the `invalidate` rows it already holds.
 - Test: `a_seat_the_delete_could_not_mark_is_marked_by_the_job` (`tests/member_release.rs`).
 
@@ -303,7 +309,7 @@ C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. 
 | C4 | More jobs, more rows on health | 3 more rows. Accepted |
 | C5 | Counts put back are counted twice | Only unwritten rows are put back, and a failed commit is asked about first |
 | C6 | Leadership moves round and round | Once per replica per job until that job succeeds there |
-| C6 | Each move stops the other leader-only jobs for a leadership tick (5 s) | Accepted. Each is safe to run late, by its own doc comment |
+| C6 | Each move stops the leader-only jobs until another replica looks: up to 5 s. Up to 20 s when the replica that was to take the lead was killed or cannot reach the lock | Accepted. Each is safe to run late, by its own doc comment. A scheduled run up to `ORDO_TRIGGERS_CLOCK_LATE_SECS` late still begins |
 | C7 | An hourly job now retries every few seconds | It follows C2's wait, which doubles to the ceiling |
 | C8 | Security stream flood from a job that fails, recovers, fails | 2 entries per episode, and an episode starts only past the limit, which takes `limit` seconds to reach |
 | C8 | `$routineskips` grows | One row per tenant and routine per outage, with a count |

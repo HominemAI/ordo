@@ -1611,7 +1611,8 @@ async fn a_seat_the_delete_could_not_mark_is_marked_by_the_job() {
     assert_eq!(owed().await, 1, "it is written down");
 
     use ordo_host::supervisor::Worker as _;
-    let job = account_removal::AccountSeats::new(h.release.clone());
+    let stream = Arc::new(ordo_secevent::Recorder::default());
+    let job = account_removal::AccountSeats::new(h.release.clone(), stream.clone());
     let every = account_removal::AccountSeats::DEFAULT_SECS;
     assert_eq!(job.pass(NOW).await.expect("a pass"), 0, "not due yet");
     let mut now = NOW + every;
@@ -1620,11 +1621,32 @@ async fn a_seat_the_delete_could_not_mark_is_marked_by_the_job() {
     assert_eq!(aside.json()[0]["space"], h.space, "{}", aside.json());
     assert_eq!(seat(&h, VIEWER).await.2, "left");
 
+    // It waits longer each time, and is given up on after 10 tries: written
+    // down once, no longer `degraded`, and still tried slowly.
+    now += every;
+    job.pass(now).await.expect("a pass");
+    assert_eq!(aside.failing(), 1);
+    job.pass(now + every).await.expect("a pass");
+    assert_eq!(aside.json()[0]["next_try_secs"], now + 2 * every);
+    for _ in 0..12 {
+        now += 900;
+        job.pass(now).await.expect("a pass");
+    }
+    assert_eq!(aside.failing(), 0, "{}", aside.json());
+    assert_eq!(aside.json()[0]["given_up"], true, "{}", aside.json());
+    let acts = stream.drain_all(ordo_commandlog::Timestamp(u64::MAX));
+    let acts: Vec<_> = acts.iter().map(|e| format!("{:?}", e.kind)).collect();
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(
+        acts[0].contains("deleted-account-seats-not-marked"),
+        "{acts:?}"
+    );
+
     h.pool
         .rows("DROP TRIGGER no_mark ON \"members\"")
         .await
         .expect("dropped");
-    now += every;
+    now += 900;
     assert_eq!(job.pass(now).await.expect("a pass"), 1);
     assert_eq!(seat(&h, VIEWER).await.2, "deleted");
     assert!(aside.is_empty(), "{}", aside.json());

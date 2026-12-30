@@ -4,6 +4,7 @@
 //! clock ([`crate::triggers::fire_clock_in`]) the ones nobody could start.
 
 use ordo_commandlog::SpaceId;
+use ordo_env::{Number, Unit};
 
 use crate::triggers::Run;
 use crate::{sql_lit, Pool, PoolError, TxConn};
@@ -17,13 +18,16 @@ use crate::{sql_lit, Pool, PoolError, TxConn};
 /// `peer`, a `count` of the rows skipped so far, the latest `reason` (the
 /// granter's sentence) and the latest `at`. **The bound:** such entries
 /// cannot outnumber a tenant's declared routines times the peers they
-/// read, whatever the number of runs, so no cap or retention setting is
-/// needed. Run skips (`paused`, `undeclared`, `deleted`) stay one row per
+/// read, whatever the number of runs. Run skips (`paused`, `undeclared`, `deleted`) stay one row per
 /// run, as before.
 ///
 /// Scheduled runs that were `missed` are one row for each tenant, routine
 /// and outage, with a `count` of the runs, keyed
-/// `missed-<first>-<last>:<routine>@<version>` by the times they were due.
+/// `missed-<first>-<last>:<routine>@<version>` by the times they were due. A
+/// tenant whose run could not be queued has one row for each routine and
+/// version, `unqueued:<routine>@<version>`, however often that happens.
+///
+/// Every entry goes once its time is [`SKIPS_RETENTION`] old.
 pub const SKIPS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$routineskips\" ( \
   \"space\" text NOT NULL, \
@@ -40,6 +44,12 @@ const SKIPS_UPGRADE: [&str; 2] = [
     "ALTER TABLE \"$routineskips\" ADD COLUMN IF NOT EXISTS \"peer\" text NOT NULL DEFAULT ''",
     "ALTER TABLE \"$routineskips\" ADD COLUMN IF NOT EXISTS \"count\" bigint NOT NULL DEFAULT 1",
 ];
+
+/// How long an entry is kept after it was last written.
+pub const SKIPS_RETENTION: Number =
+    Number::new("ORDO_ROUTINE_SKIPS_RETENTION_DAYS", Unit::Days, 90)
+        .at_least(1)
+        .at_most(3_650);
 
 /// Why a run was not executed.
 pub const SKIP_PAUSED: &str = "paused";
@@ -134,52 +144,84 @@ pub async fn record_refused(
     reason: &str,
     at: u64,
 ) -> Result<(), PoolError> {
-    pool.rows(&format!(
-        "INSERT INTO \"$routineskips\" (\"space\", \"run_key\", \"routine\", \"reason\", \
-         \"at\", \"peer\", \"count\") VALUES ({}, {}, {}, {}, {at}, {}, {rows}) \
-         ON CONFLICT (\"space\", \"run_key\") DO UPDATE SET \
-         \"count\" = \"$routineskips\".\"count\" + EXCLUDED.\"count\", \
-         \"reason\" = EXCLUDED.\"reason\", \"at\" = EXCLUDED.\"at\"",
-        sql_lit(space),
-        sql_lit(&format!("refused:{routine}:{peer}")),
-        sql_lit(routine),
-        sql_lit(reason),
-        sql_lit(peer),
-    ))
-    .await
-    .map(|_| ())
+    let key = format!("refused:{routine}:{peer}");
+    let entry = [(space, rows)];
+    match folded(entry.into_iter(), &key, routine, reason, peer, at) {
+        Some(sql) => pool.rows(&sql).await.map(drop),
+        None => Ok(()),
+    }
 }
 
-/// The runs of `routine` that were due from `first` to `last` were not
-/// started in any of `spaces`: one row for each, in the transaction that
-/// moves the schedule past them.
-pub(crate) async fn record_missed(
+/// Scheduled runs of `routine` that were not started: for each tenant, how
+/// many. In the transaction that moves the schedule past them. `key` names
+/// the entry ([`missed_key`], [`unqueued_key`]).
+pub(crate) async fn record_missed<'a>(
     tx: &TxConn,
-    spaces: impl Iterator<Item = &SpaceId>,
-    (routine, version): (&str, &str),
-    (first, last): (u64, u64),
+    spaces: impl Iterator<Item = &'a SpaceId>,
+    key: &str,
+    routine: &str,
     count: u64,
     at: u64,
 ) -> Result<(), PoolError> {
-    let key = sql_lit(&format!("missed-{first}-{last}:{routine}@{version}"));
-    let (routine, reason) = (sql_lit(routine), sql_lit(SKIP_MISSED));
-    let rows: Vec<String> = spaces
-        .map(|s| {
-            format!(
-                "({}, {key}, {routine}, {reason}, {at}, {count})",
-                sql_lit(&s.0)
-            )
-        })
-        .collect();
-    if rows.is_empty() {
-        return Ok(());
+    let rows = spaces.map(|s| (s.0.as_str(), count));
+    match folded(rows, key, routine, SKIP_MISSED, "", at) {
+        Some(sql) => tx.rows(&sql).await.map(drop),
+        None => Ok(()),
     }
-    tx.rows(&format!(
-        "INSERT INTO \"$routineskips\" \
-           (\"space\", \"run_key\", \"routine\", \"reason\", \"at\", \"count\") \
-         VALUES {} ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
-        rows.join(", ")
-    ))
-    .await
-    .map(|_| ())
+}
+
+/// One outage: the first and last time that was missed.
+pub(crate) fn missed_key((routine, version): (&str, &str), (first, last): (u64, u64)) -> String {
+    format!("missed-{first}-{last}:{routine}@{version}")
+}
+
+/// A tenant whose run could not be queued. One entry however often.
+pub(crate) fn unqueued_key((routine, version): (&str, &str)) -> String {
+    format!("unqueued:{routine}@{version}")
+}
+
+/// One entry under `key` for each space. Where there is one, its count rises
+/// and its reason and time are the latest. `None` for no space.
+fn folded<'a>(
+    spaces: impl Iterator<Item = (&'a str, u64)>,
+    key: &str,
+    routine: &str,
+    reason: &str,
+    peer: &str,
+    at: u64,
+) -> Option<String> {
+    let all = [key, routine, reason, peer].map(sql_lit);
+    let [key, routine, reason, peer] = all;
+    let row = |(space, count): (&str, u64)| {
+        let space = sql_lit(space);
+        format!("({space}, {key}, {routine}, {reason}, {at}, {peer}, {count})")
+    };
+    let rows: Vec<String> = spaces.map(row).collect();
+    (!rows.is_empty()).then(|| {
+        format!(
+            "INSERT INTO \"$routineskips\" (\"space\", \"run_key\", \"routine\", \"reason\", \
+             \"at\", \"peer\", \"count\") VALUES {} \
+             ON CONFLICT (\"space\", \"run_key\") DO UPDATE SET \
+             \"count\" = \"$routineskips\".\"count\" + EXCLUDED.\"count\", \
+             \"reason\" = EXCLUDED.\"reason\", \"at\" = EXCLUDED.\"at\"",
+            rows.join(", ")
+        )
+    })
+}
+
+/// Delete up to `limit` entries whose time is before `cutoff`, the oldest
+/// first. Answers how many went.
+pub async fn forget_before(pool: &Pool, cutoff: u64, limit: u64) -> Result<u64, PoolError> {
+    if !pool.table_exists("$routineskips").await? {
+        return Ok(0);
+    }
+    let rows = pool
+        .rows(&format!(
+            "DELETE FROM \"$routineskips\" WHERE (\"space\", \"run_key\") IN ( \
+               SELECT \"space\", \"run_key\" FROM \"$routineskips\" WHERE \"at\" < {cutoff} \
+               ORDER BY \"at\" LIMIT {limit}) \
+             RETURNING \"run_key\""
+        ))
+        .await?;
+    Ok(rows.len() as u64)
 }

@@ -1066,7 +1066,8 @@ impl LiveRoutines {
             ensure_tables(control).await?;
         }
         if !next.clock.is_empty() {
-            triggers::register_clock(control, &next.clock, now_secs()).await?;
+            let now = control.now_secs().await?;
+            triggers::register_clock(control, &next.clock, now).await?;
         }
         // What the drain knows of each tenant carries over: which version
         // its cursors were registered under (so a tenant whose version

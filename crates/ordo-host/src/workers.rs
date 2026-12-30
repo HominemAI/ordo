@@ -301,7 +301,12 @@ impl Worker for TriggersClock {
             // due, so an idle clock costs one query a second whatever the
             // number of tenants (audit 2026-10-08 finding 7).
             let wiring = self.live.current();
-            if !triggers::clock_due(&ctx.pool, &wiring.clock, ctx.now()).await? {
+            if wiring.clock.is_empty() {
+                return Ok(Progress::idle());
+            }
+            // The database's: see `triggers::register_clock`.
+            let now = ctx.pool.now_secs().await?;
+            if !triggers::clock_due(&ctx.pool, &wiring.clock, now).await? {
                 return Ok(Progress::idle());
             }
             // A paused tenant is listed too. Its run is enqueued and the
@@ -312,8 +317,7 @@ impl Worker for TriggersClock {
             // the clock and the runner (`plan-tenant-pause.md` §5).
             let Some(t) = &wiring.tenants else {
                 let spaces = vec![LogSpace(ctx.space.0.clone())];
-                let fired =
-                    triggers::fire_clock_in(&ctx.pool, &spaces, &wiring.clock, ctx.now()).await?;
+                let fired = triggers::fire_clock_in(&ctx.pool, &spaces, &wiring.clock, now).await?;
                 return settle_fired(ctx, &self.aside, &wiring, fired).await;
             };
             // The schedules are the union over served versions
@@ -332,9 +336,8 @@ impl Worker for TriggersClock {
                     .cloned()
                     .map(LogSpace)
                     .collect();
-                let one =
-                    triggers::fire_clock_in(&ctx.pool, &spaces, std::slice::from_ref(r), ctx.now())
-                        .await?;
+                let one = triggers::fire_clock_in(&ctx.pool, &spaces, std::slice::from_ref(r), now)
+                    .await?;
                 fired.runs.extend(one.runs);
                 fired.failed.extend(one.failed);
                 fired.missed.extend(one.missed);
@@ -393,24 +396,12 @@ impl Worker for CommandlogCheckpoint {
                 Ok(ordo_exec::undo::Checkpointed::AlreadyAt(_)) => Ok(Progress::idle()),
                 Ok(_) => Ok(Progress::did(1)),
                 Err(e) => {
-                    give_back(ctx, CHECKPOINT_SCHEDULE, now, self.policy.checkpoint).await;
+                    let claimed = now + self.policy.checkpoint.as_secs();
+                    ctx.give_back(CHECKPOINT_SCHEDULE, claimed as i64).await;
                     Err(WorkerError::of(e))
                 }
             }
         })
-    }
-}
-
-/// The pass that claimed `schedule` at `now` failed: it is owed, and not for a
-/// period from now.
-async fn give_back(ctx: &WorkerCtx, schedule: &str, now: u64, period: Duration) {
-    let claimed = (now + period.as_secs()) as i64;
-    let given = ctx.pool.give_back_schedule(schedule, claimed, now as i64);
-    if let Err(e) = given.await {
-        eprintln!(
-            "worker {schedule}: its schedule could not be given back, so the failed pass waits \
-             for the next period: {e}"
-        );
     }
 }
 
@@ -449,7 +440,8 @@ impl Worker for CommandlogAttest {
                 Ok(ordo_exec::cadence::Attested::Signed(_)) => Ok(Progress::did(1)),
                 Ok(_) => Ok(Progress::idle()),
                 Err(e) => {
-                    give_back(ctx, ATTEST_SCHEDULE, now, self.policy.attest_or).await;
+                    let claimed = now + self.policy.attest_or.as_secs();
+                    ctx.give_back(ATTEST_SCHEDULE, claimed as i64).await;
                     Err(e.into())
                 }
             }
@@ -711,6 +703,9 @@ impl Worker for CommandlogPrune {
 pub struct UsageFlush {
     metrics: Arc<Metrics>,
     replica: String,
+    /// Whose gaps these are: this process's. One that has the replica's name
+    /// after it lost what this one held, and must not close the record of it.
+    target: String,
     period: Duration,
     /// Told after this replica's rows are written ([`QuotasRefresh`]).
     written: Arc<Notify>,
@@ -753,8 +748,10 @@ struct Flushed {
 
 impl UsageFlush {
     pub fn new(metrics: Arc<Metrics>, replica: String, period: Duration) -> UsageFlush {
+        let process = ordo_secevent::correlation::mint().0;
         UsageFlush {
             metrics,
+            target: format!("replica {replica}, process {process}"),
             replica,
             period,
             written: Arc::default(),
@@ -781,11 +778,11 @@ impl UsageFlush {
     /// already open for it if one is.
     async fn gap(&self, ctx: &WorkerCtx, space: &str, now: (u64, u64), reason: &str) {
         let (period, from) = self.gaps().get(space).copied().unwrap_or((now, now.0));
-        let kept = usage::record_replica_gap(
+        let kept = usage::record_gap(
             &ctx.pool,
             space,
             (from, period.1),
-            &self.replica,
+            &self.target,
             reason,
             ctx.now(),
         );
@@ -807,7 +804,7 @@ impl UsageFlush {
             .collect();
         for (space, start) in written {
             // One that cannot be closed is tried at the next pass.
-            if usage::close_replica_gap(pool, &space, start, &self.replica)
+            if usage::close_gap(pool, &space, start, &self.target)
                 .await
                 .is_ok()
             {
@@ -1251,8 +1248,7 @@ impl Worker for UsageRollup {
                         usage::record_gap(
                             &ctx.pool,
                             &space.0,
-                            period_start,
-                            period_end,
+                            (period_start, period_end),
                             &label,
                             reason,
                             ctx.now(),
@@ -1303,8 +1299,7 @@ impl Worker for UsageRollup {
                         usage::record_gap(
                             &ctx.pool,
                             &m.space,
-                            period_start,
-                            period_end,
+                            (period_start, period_end),
                             &m.target,
                             &why,
                             ctx.now(),

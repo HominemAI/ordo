@@ -39,17 +39,7 @@ impl DeletedFinisher {
     }
 
     fn record(&self, action: String, now: u64) {
-        self.stream.observe(
-            ordo_secevent::Observation {
-                space: None,
-                subject: ordo_secevent::Subject::platform("tenant.erased"),
-                op: "tenant.erased".into(),
-                kind: ordo_secevent::EventKind::CustodyAction { action },
-                at: ordo_commandlog::Timestamp(now),
-                correlation: ordo_secevent::correlation::mint(),
-            },
-            ordo_secevent::Relationship::Custodian,
-        );
+        crate::worker::record_act(&self.stream, "tenant.erased", action, now);
     }
 
     /// `ORDO_ERASED_FINISH_SECS`, checked at boot.
@@ -75,7 +65,9 @@ impl Worker for DeletedFinisher {
         Box::pin(async move {
             let now = ctx.now();
             let swept = self.finisher.sweep(now).await?;
-            for tenant in swept.dropped.iter().filter(|t| self.aside.holds(t)) {
+            // Each one, also when it works at the first try here: the replica
+            // that led before may have written that it did not.
+            for tenant in &swept.dropped {
                 self.record(format!("deleted-tenant-database-dropped {tenant}"), now);
             }
             self.aside

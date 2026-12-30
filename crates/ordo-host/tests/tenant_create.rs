@@ -2146,47 +2146,58 @@ async fn a_deleted_tenants_database_that_stays_is_2_security_events() {
     delete_row(&h, &id).await;
     let held = Arc::new(Switched(false.into(), harness_credentials(true)));
     let stream = Arc::new(ordo_secevent::Recorder::default());
-    let job = ordo_host::tenant_erased::DeletedFinisher::new(
-        Arc::new(finisher(&h, held.clone())),
-        std::time::Duration::from_millis(200),
-        stream.clone(),
-    );
-    let space = ordo_crypto::SpaceId("spc_events".into());
-    let keys: Arc<dyn ordo_crypto::KeyProvider> =
-        Arc::new(ordo_crypto::TestProvider::with_space(&space.0));
-    let sup = Supervisor::start(
-        h.pool.clone(),
-        keys.clone(),
-        ordo_host::deploy::Deployment::empty(space.clone(), h.pool.clone(), keys)
-            .expect("an empty deployment"),
-        Arc::new(ordo_host::metrics::Metrics::new()),
-        space,
-        ordo_exec::PoolConfig {
-            db: DB.into(),
-            ..ordo_exec::PoolConfig::from_env()
-        },
-        Plan {
-            workers: vec![Arc::new(job)],
-            ..Plan::default()
-        },
-    )
-    .await
-    .expect("starts");
-    let shown = || sup.health()["tenant.erased"].clone();
-    let until = |done: fn(&Value) -> bool| async move {
+    let start = || async {
+        let job = ordo_host::tenant_erased::DeletedFinisher::new(
+            Arc::new(finisher(&h, held.clone())),
+            std::time::Duration::from_millis(200),
+            stream.clone(),
+        );
+        let space = ordo_crypto::SpaceId("spc_events".into());
+        let keys: Arc<dyn ordo_crypto::KeyProvider> =
+            Arc::new(ordo_crypto::TestProvider::with_space(&space.0));
+        Supervisor::start(
+            h.pool.clone(),
+            keys.clone(),
+            ordo_host::deploy::Deployment::empty(space.clone(), h.pool.clone(), keys)
+                .expect("an empty deployment"),
+            Arc::new(ordo_host::metrics::Metrics::new()),
+            space,
+            ordo_exec::PoolConfig {
+                db: DB.into(),
+                ..ordo_exec::PoolConfig::from_env()
+            },
+            Plan {
+                workers: vec![Arc::new(job)],
+                ..Plan::default()
+            },
+        )
+        .await
+        .expect("starts")
+    };
+    async fn until(sup: &Supervisor, done: fn(&Value) -> bool) -> bool {
         for _ in 0..150 {
-            if done(&shown()) {
+            if done(&sup.health()["tenant.erased"]) {
                 return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         false
-    };
-    let tried = until(|w| w["runs"].as_u64() > Some(3) && !w["not_done"].is_null()).await;
-    assert!(tried, "{}", shown());
-    assert_eq!(shown()["not_done"][0]["space"], id, "{}", shown());
+    }
+    let sup = start().await;
+    let tried = until(&sup, |w| {
+        w["runs"].as_u64() > Some(3) && !w["not_done"].is_null()
+    });
+    assert!(tried.await, "{}", sup.health());
+    let shown = sup.health()["tenant.erased"].clone();
+    assert_eq!(shown["not_done"][0]["space"], id, "{shown}");
+    sup.shutdown(std::time::Duration::from_secs(5)).await;
+
+    // The replica that leads next drops it at its first try. It never saw it
+    // fail, and wrote nothing (review of PR 306).
     held.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(until(|w| w["not_done"].is_null()).await, "{}", shown());
+    let sup = start().await;
+    let done = until(&sup, |w| w["units"].as_u64() == Some(1)).await;
+    assert!(done, "{}", sup.health());
     assert!(!database_exists(&h.pool, &db).await);
     sup.shutdown(std::time::Duration::from_secs(5)).await;
     let acts: Vec<String> = stream

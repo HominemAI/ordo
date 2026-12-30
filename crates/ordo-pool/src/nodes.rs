@@ -45,10 +45,16 @@
 //!   Ordo that takes a row over under the same name moves `seen_at` alone, so
 //!   where the 2 differ `stale_lists` is what the node before it said.
 //!
-//! - `jobs`: this node's background jobs, as JSON: `leader`, whether it runs
-//!   the leader's, and `failing`, one entry for each job that keeps failing
-//!   here. So any node can say what fails on another (2026-12-30). Null for
-//!   a node that does not say.
+//! - `jobs`: this node's background jobs, as JSON, so any node can say what
+//!   fails on another and a leader knows whom to leave the lead to
+//!   (2026-12-30). Null for a node that does not say.
+//!   - `leader`: whether it leads, and `failing`: one entry for each job that
+//!     keeps failing here.
+//!   - `can_lead`: the leader's jobs it runs when it leads.
+//!   - `holds_off`: it gave the lead away and does not take it now.
+//!   - `gave_away`: the jobs it gave the lead away over, that have not worked
+//!     since.
+//!   - `worked`: the leader's jobs that worked here since it leads.
 //!
 //! `seen_at` is the database's clock, both when written and when read, so
 //! two machines with different clocks still agree on which rows are live.
@@ -103,7 +109,7 @@ pub struct Node {
     /// The door's lists past their limit here, by name. Empty only on a node
     /// that is ready to serve, `None` when the node does not say.
     pub stale_lists: Option<Vec<String>>,
-    /// Its background jobs: `{"leader": bool, "failing": [..]}`.
+    /// Its background jobs, as the module doc says.
     pub jobs: Option<serde_json::Value>,
     pub beat_secs: u64,
     /// Seconds since this node last wrote its row, by the database's clock.
@@ -117,12 +123,28 @@ impl Node {
         failing.map_or(&[], Vec::as_slice)
     }
 
+    /// The names under `key` in what this node says of its jobs, or `None`
+    /// when it does not say.
+    pub fn jobs_under(&self, key: &str) -> Option<Vec<&str>> {
+        let names = self.jobs.as_ref()?[key].as_array()?;
+        Some(names.iter().filter_map(|n| n.as_str()).collect())
+    }
+
+    /// Whether what this node says of its jobs has `key` set.
+    pub fn jobs_say(&self, key: &str) -> bool {
+        self.jobs.as_ref().is_some_and(|j| j[key] == true)
+    }
+
+    /// Not one missed beat. Stricter than [`stale_after`], for what is left
+    /// to this node because its row says it can.
+    pub fn heard_now(&self) -> bool {
+        self.age_secs <= self.beat_secs.max(1) + 2
+    }
+
     /// Whether this node serves with every list of the door fresh, as far as
-    /// a row can say. Read more strictly than [`stale_after`]: one missed
-    /// beat is enough to doubt it, because traffic is left to it.
+    /// a row can say.
     pub fn serves_fresh(&self) -> bool {
-        self.stale_lists.as_ref().is_some_and(Vec::is_empty)
-            && self.age_secs <= self.beat_secs.max(1) + 2
+        self.stale_lists.as_ref().is_some_and(Vec::is_empty) && self.heard_now()
     }
 }
 

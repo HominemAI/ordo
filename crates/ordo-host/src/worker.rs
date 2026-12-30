@@ -177,8 +177,8 @@ pub struct Timing {
     /// How long the database may turn a worker away as busy before it is
     /// raised (`ORDO_WORKER_BUSY_RAISE_SECS`).
     pub busy_raise_after: Duration,
-    /// How long a leader whose job keeps failing leaves the lead to the
-    /// others (`ORDO_LEADER_STEP_DOWN_SECS`). Zero: it keeps it.
+    /// How long a leader whose job keeps failing leaves the lead to another
+    /// that takes it (`ORDO_LEADER_STEP_DOWN_SECS`). Zero: it keeps it.
     pub step_down: Duration,
     /// How long a job that was quarantined goes without a failure before
     /// health calls it well (`ORDO_WORKER_SETTLE_SECS`).
@@ -251,6 +251,20 @@ impl WorkerCtx {
         (self.now)()
     }
 
+    /// The pass that claimed `schedule` until `claimed` did not work, and is
+    /// not tried again here: it is due again, for the next pass, the replica
+    /// that leads next or after a restart.
+    pub(crate) async fn give_back(&self, schedule: &str, claimed: i64) {
+        let now = self.now() as i64;
+        let given = self.pool.give_back_schedule(schedule, claimed, now);
+        if let Err(e) = given.await {
+            eprintln!(
+                "worker: the schedule {schedule} could not be given back, so its failed pass \
+                 waits for the next period: {e}"
+            );
+        }
+    }
+
     /// Record how many of `worker`'s parts wait at a log entry a newer Ordo
     /// wrote, and log `why` when that number changes. A wait is not a
     /// failure: ten of those stop the whole worker, and here the rest of its
@@ -269,6 +283,21 @@ impl WorkerCtx {
             }
         }
     }
+}
+
+/// Write what `job` did, or could not do, in the deployment's security events.
+pub(crate) fn record_act(stream: &ordo_secevent::Recorder, job: &str, action: String, now: u64) {
+    stream.observe(
+        ordo_secevent::Observation {
+            space: None,
+            subject: ordo_secevent::Subject::platform(job),
+            op: job.into(),
+            kind: ordo_secevent::EventKind::CustodyAction { action },
+            at: ordo_commandlog::Timestamp(now),
+            correlation: ordo_secevent::correlation::mint(),
+        },
+        ordo_secevent::Relationship::Custodian,
+    );
 }
 
 /// One unit of supervised work.

@@ -527,7 +527,8 @@ async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
     };
     let open = gaps().await;
     assert_eq!(open.len(), 1, "one, however many passes: {open:?}");
-    assert_eq!(open[0].target, "replica r-one");
+    let of = &open[0].target;
+    assert!(of.starts_with("replica r-one, process "), "{of}");
     assert!(open[0].reason.contains("1 requests"), "{open:?}");
 
     pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
@@ -544,13 +545,13 @@ async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
     sup.shutdown(Duration::from_secs(5)).await;
 }
 
-/// 2 replicas are refused the same space in the same period. The table has
-/// room for one gap at each start, and the second overwrote the first.
+/// The table has room for one gap at each start, and the second target there
+/// overwrote the first: a replica's lost counts by the rollup's own gap too.
 #[tokio::test(flavor = "multi_thread")]
-async fn two_replicas_gaps_for_one_space_and_period_are_both_kept() {
+async fn two_gaps_for_one_space_and_period_are_both_kept() {
     let pool = refusing_usage("ordo_usage_two_gaps", "nobody", false).await;
-    let kept = |replica: &'static str, why: &'static str| {
-        usage::record_replica_gap(&pool, "spc", (60, 120), replica, why, 61)
+    let kept = |target: &'static str, why: &'static str| {
+        usage::record_gap(&pool, "spc", (60, 120), target, why, 61)
     };
     assert_eq!(kept("r1", "a").await.unwrap(), Some(60));
     assert_eq!(kept("r2", "b").await.unwrap(), Some(61));
@@ -562,10 +563,83 @@ async fn two_replicas_gaps_for_one_space_and_period_are_both_kept() {
         all.into_iter().map(|g| g.reason).collect::<Vec<_>>()
     };
     assert_eq!(all().await, ["again", "b"]);
-    usage::close_replica_gap(&pool, "spc", 60, "r1")
+    usage::close_gap(&pool, "spc", 60, "r1").await.unwrap();
+    assert_eq!(kept("r2", "still").await.unwrap(), Some(61), "its own");
+    assert_eq!(all().await, ["still"]);
+}
+
+/// Review of PR 306. A replica is killed while counts wait, and another
+/// process starts under its fixed `ORDO_REPLICA_ID`. It wrote its own gap over
+/// the first one's, and removed it once its own counts were written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_takes_a_killed_ones_name_keeps_the_record_of_its_counts() {
+    const DB: &str = "ordo_usage_same_name";
+    let pool = refusing_usage(DB, "spc_b", false).await;
+    let gaps = || async {
+        let all = usage::gaps_between(&pool, "spc_b", 0, u64::MAX).await;
+        all.unwrap()
+            .into_iter()
+            .map(|g| g.reason)
+            .collect::<Vec<_>>()
+    };
+    let starts = |requests: u64| async move {
+        let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+        for _ in 0..requests {
+            metrics.usage_request("spc_b", ordo_api::CostClass::Sql, Some(1));
+        }
+        // 1 pass as it starts, and none after it.
+        usage_flush_supervisor(DB, metrics, "r-one", Duration::from_secs(86_400)).await
+    };
+    let _killed = starts(7).await;
+    let first = poll(WAIT, || async { (gaps().await.len() == 1).then_some(()) }).await;
+    assert!(first.is_some(), "{:?}", gaps().await);
+    let after = starts(2).await;
+    let both = poll(WAIT, || async { (gaps().await.len() == 2).then_some(()) }).await;
+    assert!(both.is_some(), "{:?}", gaps().await);
+    pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
         .await
         .unwrap();
-    assert_eq!(all().await, ["b"]);
+    after.shutdown(Duration::from_secs(5)).await;
+    let left = gaps().await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("7 requests"), "{left:?}");
+}
+
+/// Review of PR 302, finding 10, through the flush itself. Its commit is lost,
+/// and the database says of the transaction's id that it committed, as the new
+/// server after a failover does when it gave the id to another transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_of_a_commit_that_a_failover_lost_are_written_again() {
+    const DB: &str = "ordo_usage_lost_commit";
+    let pool = refusing_usage(DB, "spc_b", true).await;
+    pool.rows(&format!(
+        "CREATE OR REPLACE FUNCTION public.pg_xact_status(xid8) RETURNS text LANGUAGE sql \
+           AS $$ SELECT 'committed'::text $$; \
+         ALTER DATABASE {DB} SET search_path = public, pg_catalog"
+    ))
+    .await
+    .expect("the database says so");
+    let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+    for _ in 0..3 {
+        metrics.usage_request("spc_b", ordo_api::CostClass::Sql, Some(1));
+    }
+    let tick = Duration::from_secs(1);
+    let sup = usage_flush_supervisor(DB, metrics, "r-lost", tick).await;
+    let failed = || async { (sup.health()["usage.flush"]["failures"] != 0).then_some(()) };
+    let failed = poll(WAIT, failed).await;
+    pool.rows(&format!(
+        "DROP TRIGGER refuse ON \"$usage_replica\"; \
+         ALTER DATABASE {DB} RESET search_path; DROP FUNCTION public.pg_xact_status(xid8)"
+    ))
+    .await
+    .unwrap();
+    assert!(failed.is_some(), "{}", sup.health());
+    let spaces = ["spc_b", "none", "none"];
+    let all = || async { (requests_written(&pool, spaces).await[0] == 3).then_some(()) };
+    let written = poll(WAIT, all).await;
+    let now = requests_written(&pool, spaces).await;
+    assert!(written.is_some(), "3 were counted, and written: {now:?}");
+    sup.shutdown(Duration::from_secs(5)).await;
 }
 
 /// Review of PR 302, finding 10. After a failover the id of a transaction the
@@ -620,7 +694,8 @@ async fn counts_still_unwritten_at_shutdown_are_a_gap() {
         .await
         .unwrap();
     assert_eq!(gaps.len(), 1, "{gaps:?}");
-    assert_eq!(gaps[0].target, "replica r-gap");
+    let of = &gaps[0].target;
+    assert!(of.starts_with("replica r-gap, process "), "{of}");
     assert!(gaps[0].reason.contains("4 rows"), "{gaps:?}");
     let none = usage::gaps_between(&pool, "spc_a", 0, u64::MAX).await;
     assert!(none.unwrap().is_empty());

@@ -84,16 +84,16 @@ impl Pool {
     /// The schedules whose name starts with `prefix` and that are due at
     /// `now`, the longest due first, `limit` at most. For work that is owed
     /// once: it has a row under its own name until it is done
-    /// ([`Pool::unschedule`]).
+    /// ([`Pool::unschedule`]). Each with how often it was fired.
     pub async fn due_under(
         &self,
         prefix: &str,
         now: i64,
         limit: i64,
-    ) -> Result<Vec<String>, PoolError> {
+    ) -> Result<Vec<(String, u64)>, PoolError> {
         let rows = self
             .rows(&format!(
-                "SELECT \"name\" FROM \"$schedules\" \
+                "SELECT \"name\", \"fires\" FROM \"$schedules\" \
                  WHERE starts_with(\"name\", {}) AND \"next_due\" <= {now} \
                  ORDER BY \"next_due\", \"name\" LIMIT {limit}",
                 sql_lit(prefix)
@@ -101,7 +101,7 @@ impl Pool {
             .await?;
         Ok(rows
             .into_iter()
-            .filter_map(|r| r.into_iter().next().flatten())
+            .filter_map(|r| Some((r.first()?.clone()?, r.get(1)?.clone()?.parse().ok()?)))
             .collect())
     }
 
@@ -237,18 +237,11 @@ impl TxConn {
         now: i64,
         period: i64,
     ) -> Result<bool, PoolError> {
-        let rows = self
-            .rows(&format!(
-                "UPDATE \"$schedules\" SET \"next_due\" = {now} + {period}, \
-                 \"fires\" = \"fires\" + 1 WHERE \"name\" IN ( \
-                   SELECT \"name\" FROM \"$schedules\" \
-                   WHERE \"name\" = {} AND \"next_due\" <= {now} \
-                   FOR UPDATE SKIP LOCKED \
-                 ) RETURNING \"name\"",
-                sql_lit(name)
-            ))
-            .await?;
-        Ok(!rows.is_empty())
+        if self.due_schedule(name, now).await?.is_none() {
+            return Ok(false);
+        }
+        self.advance_schedule(name, now + period, true).await?;
+        Ok(true)
     }
 
     /// The moment `name` was due at, when that is not after `now`. The row

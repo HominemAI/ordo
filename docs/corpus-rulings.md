@@ -12832,3 +12832,28 @@ Ask 3 ("A leader whose leader-only job keeps failing: should it give leadership 
 The lead's account, not the owner's words: the condition on ask 2 means a replica leaves traffic only while at least one other replica is fresh; when every replica is stale, or there is 1 replica, it keeps serving and the stale state is recorded. How a replica learns that another is fresh is design work, not ruled.
 
 Asks 5 to 7 of the same task, the same day. Ask 5 ("Should a stale security list on a replica be written to the deployment's security events?", recommendation: yes, 2 entries per episode): "yes". Ask 6 ("3 jobs get split from their housekeeping. Names: `sessions.sweep`, `live-updates.refresh`, `quotas.refresh`?"): "ok". Ask 7 ("Keep the word `quarantined` on the health page once it means retrying slowly and no longer stopped?", recommendation: keep it): "ok". Ask 4 (missed scheduled runs: recorded as skipped, or run late) was answered "yes" to an either/or question and is not recorded as a ruling until the owner confirms which.
+
+Ask 4 of the same task, put again as one question the same day ("Scheduled routine runs missed while the job was down: is it right to record each one as skipped and NOT run it late?"): "yes - just document it". The lead's account, not the owner's words: the guide for routines and the operating guide say that a missed run is recorded as skipped, is not run late, and how to replay one.
+
+## A `put` never overwrites a stored value it was not given (owner, 2026-12-30)
+
+Board task `a-put-that-leaves-out-a`, ask 2. The question: a `put` that leaves
+out an optional field with no default sets it to empty today; should it keep
+the stored value?
+
+The owner's words: "It should leave it as its existing value. Why would you
+leave a value that was set or maybe default before, and then suddenly overwrite
+it in another case. "one rule" would be we don't overwrite values that exist.
+That is simple to operate by. Optionally for roadmap we could have an overwrite
+mode that does empty + default values."
+
+What follows from it:
+
+- A `put` leaves every field it was not given as stored, whether the field has
+  a default or not. This joins ask 1 (fields with a default, PR 298).
+- An overwrite mode, where a `put` sets what it was not given to empty or to
+  its default, is roadmap work and is not built now.
+
+The lead's account, not the owner's words: PR 298 covers fields with a default
+only. The optional field with no default is a follow-up build on the same
+code (`leave_to_the_row` in `crates/ordo-write/src/write.rs`).

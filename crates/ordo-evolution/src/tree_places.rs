@@ -147,7 +147,11 @@ fn compiled(a: &Artifact) -> Result<Program, PlacesRefusal> {
 /// Which spaces a pin change moves.
 #[derive(Clone, Copy)]
 pub(crate) enum Moving<'a> {
-    /// Every space on the deployment's own database: an activation.
+    /// Every space on the deployment's own database: an activation. In
+    /// production that is the deployment's own space and the system space,
+    /// since every tenant has a database of its own. A space already on the
+    /// version is not walked: with none left to move, nothing is held
+    /// (`Versions::spaces_off`).
     Shared,
     /// The deployment's own space.
     Own,

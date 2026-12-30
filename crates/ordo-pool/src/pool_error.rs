@@ -432,6 +432,11 @@ impl PoolError {
         self.detail()?.sqlstate()
     }
 
+    /// The server ran out of a memory table or pool ([`OUT_OF_MEMORY`]).
+    pub fn is_out_of_memory(&self) -> bool {
+        self.sqlstate() == Some(OUT_OF_MEMORY)
+    }
+
     /// A table the statement named does not exist (SQLSTATE 42P01): the
     /// deployment has not created its platform tables, or not this one yet.
     pub fn is_missing_table(&self) -> bool {

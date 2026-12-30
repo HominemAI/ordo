@@ -271,6 +271,7 @@ See `howto-pause.md` for what a pause is.
   - `ordo_trigger_rounds_lost_total` counts the rounds, by listener. They are not in `ordo_trigger_spared_total`, which is load.
   - `/health/deep` shows `runs_losing` under `triggers.runner`: how many waiting runs have lost a round, on any server. The metric is `ordo_trigger_runs_losing`.
   - `ordo triggers show` says how many rounds a run has lost. The log says so each time.
+- **A run Postgres has no room for (SQLSTATE 53200) counts such a round too.** It reads as busy and uses no attempt. After `ORDO_TRIGGERS_MAX_ROUNDS` rounds it goes to the dead letters; 0 means never.
 - A page that waited 30 s behind a run (`ORDO_PG_STATEMENT_TIMEOUT_MS`) is told `server_busy`, and the SDK sends it again.
 - **A slow run does not hold up another tenant.** 1 write that keeps losing may stop the writes of a whole database, and it asks for that for `ORDO_WRITE_ALONE_WAIT_MS` at most, 250 ms by default.
 - **Keep the writes of a run to seconds, also for the database's sake.** Postgres remembers what every write read for as long as an older write is open. When that table is full it refuses writes in every tenant on that Postgres cluster (`out of shared memory`, answered as `server_busy`). The table is one per cluster, so tenants on another cluster are not affected. With the default `max_pred_locks_per_transaction` of 64 and 100 connections, a run of 10 s beside about 175 writes a second was enough. Raise the setting if you need such runs.

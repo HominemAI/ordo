@@ -674,10 +674,10 @@ The setting takes effect only after a Postgres restart.
 
 A single transaction too large for the pool or for
 `max_locks_per_transaction` on its own also answers `server_busy`, and it
-fails the same way on every try. A routine run like that is put back and
-never dead-lettered. If `ordo_trigger_spared_total` keeps rising for one
-listener while the server is quiet, read the Postgres log for
-`out of shared memory`.
+fails the same way on every try. A routine run like that uses no attempt,
+and after `ORDO_TRIGGERS_MAX_ROUNDS` rounds (20 by default, 0 for never)
+it is dead-lettered with 53200 and this setting in the reason.
+`ordo_trigger_rounds_lost_total` counts the rounds.
 
 ### 2c · Which tenant is holding it
 

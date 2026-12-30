@@ -151,7 +151,7 @@ pub const TRIGGERS_MAX_ROUNDS: Number = Number::new(
     Unit::Count,
     ordo_exec::triggers::MAX_ROUNDS as u64,
 )
-.at_least(1)
+.at_least(0)
 .at_most(1000);
 pub const TRIGGERS_BACKOFF_MAX: Number = Number::new(
     "ORDO_TRIGGERS_BACKOFF_MAX_SECS",

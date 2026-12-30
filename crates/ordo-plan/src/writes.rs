@@ -782,6 +782,8 @@ fn check_time_arithmetic(
 /// decimal parameter gets the value that lands most easily, a whole one, so
 /// a value some call can write still registers.
 ///
+/// A value that calls `int` is put to it too, whatever it reads.
+///
 /// Only the refusals about types count. The binder says others of a value
 /// the call would have filled in first (`order.id` of a `let`).
 fn check_money_params(
@@ -793,11 +795,16 @@ fn check_money_params(
     value: &Expr,
 ) -> Result<(), SemaError> {
     let money = |name: &str| money.iter().find(|(n, _)| n == name).map(|(_, m)| *m);
-    let mut reads_money = false;
+    let mut asks = false;
     ordo_schema::routine::visit_expr(value, &mut |x| {
-        reads_money |= matches!(x, Expr::Param { name, .. } if money(name).is_some());
+        asks |= match x {
+            Expr::Param { name, .. } => money(name).is_some(),
+            // `int(price)` is refused of a field too.
+            Expr::FnCall { name, .. } => name.name == "int",
+            _ => false,
+        };
     });
-    if !reads_money {
+    if !asks {
         return Ok(());
     }
     let params: Vec<(String, Expr)> = op

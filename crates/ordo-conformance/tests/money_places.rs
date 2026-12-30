@@ -488,6 +488,13 @@ fn spelling_never_decides(field: &str) {
             "cond($n > 1 -> {x}, 0)",
             "cond({x} > 5 -> 1, 0)",
             "cond({x} == 10 -> 1, 0)",
+            "cond({x} > $n -> 1, 0)",
+            "cond({x} > $d -> 1, 0)",
+            "cond({x} == $y -> 1, 0)",
+            "cond({x} == $b -> 1, 0)",
+            "cond({x} == yen -> 1, 0)",
+            "floor({x} / 3)",
+            "round({x}, 0)",
             "\"r\" + {x}",
             "{x} + \"r\"",
             "\"r\" + {x} * 2",
@@ -673,5 +680,106 @@ fn a_money_parameter_beside_a_decimal_or_a_duration() {
             Err(e) => e.to_string(),
         };
         assert!(e.contains("argument_type_mismatch"), "`{value}`: {e}");
+    }
+}
+
+/// Every conversion and comparison means the same for a money parameter as
+/// for a money field holding the amount.
+#[test]
+fn a_money_parameter_converts_and_compares_as_a_money_field() {
+    let pg = db("ordo_money_param_convert");
+    let shapes = format!("domain m @ 1.0.0\n{CLUSTER}");
+    let op = |field: &str, value: &str| {
+        Fixture::from_source(
+            &format!(
+                "{shapes}\nop add =\n  set items {{ name: \"a\", price: 10.50 }}\n\
+                 op t($i: id, $a: money(2), $y: money, $m: int, $d: decimal(4)) =\n  \
+                 set items {{ id: $i, {field}: {value} }}\n"
+            ),
+            "",
+        )
+        .map_err(|e| e.to_string())
+    };
+    let base = op("n", "1").expect("compiles");
+    base.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    for (field, value, want) in [
+        ("n", "round({x})", "11"),
+        ("n", "floor({x})", "10"),
+        ("n", "ceil({x})", "11"),
+        ("fee", "round({x}, 1)", "1050"),
+        ("n", "int($y)", "7"),
+        ("name", "text({x})", "10.50"),
+        ("n", "cond({x} > $m -> 1, 0)", "0"),
+        ("n", "cond({x} > 10 -> 1, 0)", "1"),
+        ("n", "cond({x} > $d -> 1, 0)", "1"),
+        ("n", "cond({x} == 10.5 -> 1, 0)", "1"),
+        ("n", "cond({x} > $y -> 1, 0)", "1"),
+    ] {
+        for x in ["price", "$a"] {
+            let value = value.replace("{x}", x);
+            let f = op(field, &value).unwrap_or_else(|e| panic!("`{value}`: {e}"));
+            let i = add(&base, &pg, &mut log, "add");
+            for a in ["10.5", "10.50"] {
+                let call = format!("t($i: \"{i}\", $a: {a}, $y: 7.0, $m: 11, $d: 0.5)");
+                f.run_write_as(&pg, &mut log, &call, ANA)
+                    .unwrap_or_else(|e| panic!("`{value}`: {e}"));
+                assert_eq!(col(&pg, &i, field), want, "`{field}: {value}` by {call}");
+            }
+        }
+    }
+    // `int` reads the whole number a text spells. Of an amount with places
+    // it was the count of cents for a field and null for a parameter.
+    for value in ["int($a)", "int($a * 2)", "int(price)", "int(price) + 1"] {
+        for field in ["n", "fee"] {
+            let e = match op(field, value) {
+                Ok(_) => panic!("`{field}: {value}` registered"),
+                Err(e) => e,
+            };
+            assert!(
+                e.contains("argument_type_mismatch") && e.contains("round(x, 0)"),
+                "`{value}`: {e}"
+            );
+        }
+    }
+    for value in ["int(price)", "int(rate)"] {
+        let e = base
+            .run_case(&pg, &format!("items[x: {value}]"))
+            .expect_err("a read refuses it too");
+        assert!(e.to_string().contains("argument_type_mismatch"), "{e}");
+    }
+    base.run_case(&pg, "items[x: int(yen)]")
+        .expect("money(0) is whole");
+}
+
+/// **A money field joined to a text reads in its currency's places**, as a
+/// money parameter does. `"r" + price` printed `r1050` for $10.50.
+#[test]
+fn a_money_field_joins_a_text_in_dollars() {
+    let pg = db("ordo_money_field_text");
+    let src = format!(
+        "domain m @ 1.0.0\n{CLUSTER}\nop add($p: money(2)) =\n  \
+         set items {{ name: \"a\", price: $p, yen: 7 }}\n\
+         op label($i: id) =\n  set items {{ id: $i, name: \"r\" + price }}\n"
+    );
+    let f = Fixture::from_source(&src, "").expect("compiles");
+    f.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    let i = add(&f, &pg, &mut log, "add($p: 10.50)");
+    f.run_write_as(&pg, &mut log, &format!("label($i: \"{i}\")"), ANA)
+        .expect("runs");
+    assert_eq!(col(&pg, &i, "name"), "r10.50");
+    for (value, want) in [
+        ("\"r\" + price", "r10.50"),
+        ("price + \"r\"", "10.50r"),
+        ("\"r\" + price * 2", "r21.00"),
+        ("text(price)", "10.50"),
+        ("\"r\" + yen", "r7"),
+        ("\"r\" + fee + \"/\" + n", "r1.50/25"),
+    ] {
+        let rows = f
+            .run_case(&pg, &format!("items[x: {value}]"))
+            .unwrap_or_else(|e| panic!("`{value}`: {e}"));
+        assert_eq!(rows[0]["x"], want, "`{value}`");
     }
 }

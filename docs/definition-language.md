@@ -1128,13 +1128,16 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
   whitespace), `before(t, sep)` and `after(t, sep)` (the part before or
   after the first `sep`, null when `sep` is not in `t`; built 2026-11-25
   for field splits, legal anywhere), and `+` for concatenation
-  (`"lease ends " + end`; non-text operands render canonically); matching
+  (`"lease ends " + end`; non-text operands render canonically, a money in
+  its currency's places: `"r" + price` is `r10.50`); matching
   stays in operators
 - Conversions (built 2026-11-25 for type casts on a rename, legal
   anywhere): `text(x)`, the value's canonical text; `int(t)`, the whole
   number `t` spells, spaces around it allowed; `bool(t)`, `true` or `false`
   as `t` spells it, in any case. Each is null where the value does not
-  convert, never an error
+  convert, never an error. `int` of a `decimal(p)` or a `money(p)` with
+  places is `argument_type_mismatch`: write `round(x, 0)`, `floor(x)` or
+  `ceil(x)`
 - Dates (built 2026-11-25, legal anywhere): `date(t)`, the date `t` spells
   as `YYYY-MM-DD`; `date(t, "DD/MM/YYYY")`, the date in the format named;
   `datetime(t)`, the ISO 8601 instant `t` spells (`2026-11-25T09:30`,

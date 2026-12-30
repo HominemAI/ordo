@@ -429,19 +429,23 @@ export const fx = {
   /** `hash(…)` — 1..1 argument(s). */
   hash: (a0: Value): Value => new Val({ k: 'call', name: 'hash', args: [a0.node] }),
   /**
-   * `allocate(total, weights[, mode])` — the blessed money split.
+   * `allocate(total, weight[, mode])` — the blessed money split.
+   *
+   * Legal only in a value written inside `each(p.shares, (s) => …)`:
+   * `fx.allocate(p.total, s.weight)` is this element's part, and the
+   * parts sum to the total exactly.
    *
    * The third argument is a MODE NAME, not an expression: the parser
    * checks the written form. Omit it for `largestRemainder`.
    */
-  allocate: (total: Value, weights: Value, mode?: AllocateMode): Value =>
+  allocate: (total: Value, weight: Value, mode?: AllocateMode): Value =>
     new Val({
       k: 'call',
       name: 'allocate',
       args:
         mode === undefined
-          ? [total.node, weights.node]
-          : [total.node, weights.node, { k: 'path', segments: [mode] }],
+          ? [total.node, weight.node]
+          : [total.node, weight.node, { k: 'path', segments: [mode] }],
     }),
   /** `coalesce(…)` — 2..2 argument(s). */
   coalesce: (a0: Value, a1: Value): Value => new Val({ k: 'call', name: 'coalesce', args: [a0.node, a1.node] }),

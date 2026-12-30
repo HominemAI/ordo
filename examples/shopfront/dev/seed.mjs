@@ -91,7 +91,7 @@ class Person {
 
   // One op call. A read carries its parameters in the query, a write in a
   // JSON body. `retry` waits for the door to learn of a new membership.
-  async op(name, params = {}, { write = true, space = SPACE, retry = false } = {}) {
+  async op(name, params = {}, { write = true, space = SPACE, retry = false, page } = {}) {
     const deadline = Date.now() + (retry ? 30000 : 0);
     for (;;) {
       const headers = { 'X-Ordo-Space': space, Authorization: `Bearer ${this.token}` };
@@ -101,6 +101,7 @@ class Person {
         headers['Idempotency-Key'] = `seed-${runId}-${counter++}`;
         r = await call('POST', `/op/${name}`, { headers, body: JSON.stringify(params) });
       } else {
+        if (page) headers['X-Ordo-Page'] = page;
         r = await call('GET', `/op/${name}`, { headers, query: params });
       }
       if (r.status === 200) return r.json;
@@ -112,6 +113,18 @@ class Person {
     }
   }
   read(name, params, opts) { return this.op(name, params, { ...opts, write: false }); }
+
+  // Every row of a read. The door answers 50 at a time.
+  async all(name) {
+    const rows = [];
+    let page;
+    do {
+      const got = await this.read(name, {}, { page });
+      rows.push(...(got.rows ?? []));
+      page = got.next;
+    } while (page);
+    return rows;
+  }
 }
 
 // A person who is in seed-keys.json signs in. Others register.
@@ -246,28 +259,35 @@ async function seedCmd() {
     plan.sort((a, b) => a.at - b.at);
     const notes = ['', '', '', 'Leave at the door', 'Gift, please wrap', 'Call on arrival', 'Second one for my sister'];
     for (const o of plan) {
-      const quantity = 1 + Math.floor(r() * 3);
-      let pi;
-      do { pi = Math.floor(r() * products.length); } while (left[pi] < quantity);
-      left[pi] -= quantity;
+      // 1 to 3 lines, each a product of its own.
+      const lines = [];
+      const count = 1 + Math.floor(r() * 3);
+      while (lines.length < count) {
+        const quantity = 1 + Math.floor(r() * 3);
+        const pi = Math.floor(r() * products.length);
+        if (left[pi] < quantity || lines.some((l) => l.product === ids[pi])) continue;
+        left[pi] -= quantity;
+        lines.push({ product: ids[pi], quantity });
+      }
       await customers[o.ci].op('placeOrder', {
-        product: ids[pi], quantity, placed: iso(o.at),
-        note: notes[Math.floor(r() * notes.length)],
+        placed: iso(o.at), note: notes[Math.floor(r() * notes.length)], lines,
       });
     }
   }
 
   // f. Sam ships about half of them.
-  const orders = (await sam.read('allOrders')).rows ?? [];
+  const orders = await sam.all('allOrders');
+  const lines = await sam.all('allOrderLines');
   const r2 = prng(5);
   let shipped = 0;
   for (const o of orders) {
-    if (o.shipped) continue;
+    const waiting = lines.filter((l) => l.order === o.id && !l.shipped);
+    if (waiting.length === 0) continue;
     if (r2() < 0.5) {
       const at = Date.parse(o.placed) + (1 + Math.floor(r2() * 3)) * 86400000;
       await sam.op('markShipped', {
-        order: o.id, product: o.product, quantity: o.quantity,
         shipped: iso(at), carrier: CARRIERS[Math.floor(r2() * CARRIERS.length)],
+        lines: waiting.map((l) => ({ line: l.id, product: l.product, quantity: l.quantity })),
       });
       shipped++;
     }
@@ -275,7 +295,7 @@ async function seedCmd() {
 
   // g. Done.
   writeFileSync(join(DATA, 'seeded'), new Date().toISOString());
-  const total = (await sam.read('allOrders')).rows?.length ?? 0;
+  const total = (await sam.all('allOrders')).length;
   console.log(
     `Seeded shop ${shop}: ${ids.length} products, ${total} orders (${shipped} shipped now). ` +
     `People: ${['Olive (owner)', 'Sam (staff)', ...names].join(', ')}.`,

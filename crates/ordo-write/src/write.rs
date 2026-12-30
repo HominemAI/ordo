@@ -55,6 +55,7 @@ use ordo_syntax::{
 use serde_json::{json, Value};
 
 use crate::creator_access::{members_sql, CreatorAccess};
+use crate::each_list::Params;
 use crate::refuse;
 pub use crate::write_fail::WriteFail;
 use crate::Fixture;
@@ -1058,11 +1059,14 @@ impl Fixture {
         let [src] = pl.sources.as_slice() else {
             return Err("a write call is one op, not a source list".into());
         };
-        let op = self
+        let mut op = self
             .registry
             .get(&src.name.name)
             .ok_or_else(|| format!("unknown_source: no op `{}`", src.name.name))?
             .clone();
+        // From here an element's part of a total is a parameter.
+        let splits = ordo_plan::each_list::lift_allocates(&self.schema, &mut op)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
         let OpBody::Write(stmts) = &op.body else {
             return Err(refuse!(
                 "`{}` is a read op — run it, don't write it",
@@ -1140,7 +1144,7 @@ impl Fixture {
         // reads rows an approved write left: the list writes what one
         // call per element, in order, would. All passes are one group in
         // one transaction, so a refusal at any of them undoes them all.
-        let passes = crate::each_list::passes(&op, stmts, params)?;
+        let passes = crate::each_list::passes(&op, stmts, &splits, params)?;
         let mut batch = Batch::default();
         for pass in &passes {
             // A name an element binds is that element's own.
@@ -1878,7 +1882,7 @@ impl Fixture {
         db: &dyn WriteDb,
         log: &mut WriteLog,
         stmt: &WriteStmt,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         group: &[(String, String)],
     ) -> Result<PlannedStmt, WriteFail> {
@@ -1985,7 +1989,7 @@ impl Fixture {
         log: &mut WriteLog,
         entity: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         group: &[(String, String)],
     ) -> Result<PlannedStmt, WriteFail> {
@@ -2101,7 +2105,7 @@ impl Fixture {
         entity: &str,
         key: &[String],
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         group: &[(String, String)],
     ) -> Result<PlannedStmt, WriteFail> {
@@ -2174,7 +2178,7 @@ impl Fixture {
         log: &mut WriteLog,
         entity: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         upsert: Option<Upsert>,
         // `(entity, id)` for every row an EARLIER statement of this
@@ -2784,7 +2788,7 @@ impl Fixture {
         entity: &str,
         id: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
@@ -3055,7 +3059,7 @@ impl Fixture {
         entity: &str,
         cond: &Condition,
         fields: Option<&[(ordo_syntax::Ident, Expr)]>,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<PlannedStmt, WriteFail> {
         let e = self.entity_for_write(entity)?;
@@ -3388,7 +3392,7 @@ impl Fixture {
         e: &Entity,
         id: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<Option<String>, WriteFail> {
         let Some((tref, _)) = self.tree_ref(e) else {
@@ -3804,7 +3808,7 @@ impl Fixture {
         e: &Entity,
         id: &str,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<(), WriteFail> {
         for (name, expr) in fields {
@@ -4047,7 +4051,7 @@ impl Fixture {
         db: &dyn WriteDb,
         entity: &str,
         cond: &Condition,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<Option<String>, WriteFail> {
         let Some(eqs) = flat_equalities(cond) else {
@@ -4343,7 +4347,7 @@ impl Fixture {
         &self,
         e: &Entity,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<Vec<(String, String, bool)>, WriteFail> {
         let mut out = Vec::new();
@@ -4381,7 +4385,7 @@ impl Fixture {
     fn split_rev(
         &self,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         addressed: bool,
     ) -> Result<(RevBelief, Vec<(ordo_syntax::Ident, Expr)>), WriteFail> {
@@ -4467,7 +4471,7 @@ impl Fixture {
         db: &dyn WriteDb,
         e: &Entity,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<(), WriteFail> {
         for (target, v, owned) in self.reassigned_refs(e, fields, params, caller)? {
@@ -4496,7 +4500,7 @@ impl Fixture {
         e: &Entity,
         f: &ordo_schema::Field,
         expr: &Expr,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         label: &str,
     ) -> Result<Rhs, WriteFail> {
@@ -4509,9 +4513,9 @@ impl Fixture {
         let bound = ordo_sema::write_value_expr(
             &self.schema,
             &e.name,
-            &e.name,
             expr,
             params,
+            &|name| params.part(name),
             Some(caller),
             f.ty.value_ty(),
         )
@@ -4609,7 +4613,7 @@ impl Fixture {
     fn fit_scaled_literals(
         &self,
         stmt: &WriteStmt,
-        params: &[(String, Expr)],
+        params: &Params,
     ) -> Result<WriteStmt, WriteFail> {
         let WriteStmt::Set {
             binding,
@@ -4748,7 +4752,7 @@ impl Fixture {
         &self,
         db: &dyn WriteDb,
         stmt: &WriteStmt,
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
     ) -> Result<WriteStmt, WriteFail> {
         let WriteStmt::Set {
@@ -4829,7 +4833,7 @@ impl Fixture {
         &self,
         e: &Entity,
         fields: &[(ordo_syntax::Ident, Expr)],
-        params: &[(String, Expr)],
+        params: &Params,
         caller: &str,
         label: &str,
         row: &str,

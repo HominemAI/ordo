@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DependencyList } from 'react';
+import { OrdoRefusal } from '@hominemai/ordo-sdk/core/refusal.js';
 import { friendly } from './errors.js';
 
 export interface Loaded<T> {
@@ -47,23 +48,32 @@ export function useLoad<T>(read: () => Promise<T>, deps: DependencyList, enabled
 export function useAct(): {
   readonly busy: boolean;
   readonly error: string | null;
+  /** What the deployment refused the last write with, if it was a refusal. */
+  readonly refusal: OrdoRefusal | null;
   readonly run: (work: () => Promise<unknown>) => Promise<boolean>;
   readonly clear: () => void;
 } {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<OrdoRefusal | null>(null);
+  const clear = useCallback(() => {
+    setError(null);
+    setRefusal(null);
+  }, []);
   const run = useCallback(async (work: () => Promise<unknown>) => {
     setBusy(true);
     setError(null);
+    setRefusal(null);
     try {
       await work();
       return true;
     } catch (e) {
       setError(friendly(e, window.location.origin));
+      setRefusal(e instanceof OrdoRefusal ? e : null);
       return false;
     } finally {
       setBusy(false);
     }
   }, []);
-  return { busy, error, run, clear: () => setError(null) };
+  return { busy, error, refusal, run, clear };
 }

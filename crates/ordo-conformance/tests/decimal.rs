@@ -367,12 +367,9 @@ fn sql_for_the_two_lowerings() {
     }
 }
 
-/// `allocate` parses and is refused by name. It is the settled money-split
-/// primitive, and `invalid_allocate` is the class the closed inventory
-/// already named for every site outside an `each` emission over a list
-/// parameter — which, since `each` does not parse, is every site the
-/// language can currently express. Before this, `allocate(…)` was an
-/// unknown function and the class had no producer at all.
+/// `allocate` in a read is refused by name (`invalid_allocate`), and not as
+/// an unknown function: its one home is a write inside `$list each ->`
+/// (`each_list.rs`).
 #[test]
 fn allocate_is_refused_by_name_rather_than_as_an_unknown_function() {
     let f = Fixture::load().expect("fixture");

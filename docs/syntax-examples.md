@@ -488,7 +488,7 @@ op setRent($lease: id, $rev: int, $annual: money) =
 ```
 
 ```
-# planned: `allocate` inside `$list each ->` is not built; it is refused today.
+# One total split over a list's weights. The parts sum to it exactly.
 op splitInvoice($invoice: id, $split: list of { workItem: id, weight: int },
                 $total: money) =
   $split each ->
@@ -515,7 +515,7 @@ op splitFee($fee: id, $split: list of { party: id, weight: int },
 # Legal ONLY inside `$list each ->` over a LIST PARAMETER, with
 # the weight as the element's field. Anywhere else gives `invalid_allocate`.
 # Query-derived weights are not expressible; the caller passes what it fetched.
-# (The allocation semantics are settled; the block that holds them is not built.)
+# A negative weight is `invalid_param`; weights that sum to 0, `arithmetic_error`.
 ```
 
 Every `del`, like every other callable thing, lives inside an `op` wrapper.

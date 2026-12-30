@@ -32,7 +32,7 @@ pub fn build_specs(f: &Fixture) -> Vec<OpSpec> {
                 // type has no wire form before an op can be registered, so
                 // a `None` here means that refusal regressed and an op is
                 // one line away from binding bytes as a string.
-                ty: param_ty(p).unwrap_or_else(|| {
+                ty: param_ty(op, p).unwrap_or_else(|| {
                     panic!(
                         "op `{name}` declares `${}: {}`, which is not a parameter type — \
                          `ordo_sema` refuses it at compile time, so reaching the door \
@@ -42,7 +42,7 @@ pub fn build_specs(f: &Fixture) -> Vec<OpSpec> {
                     )
                 }),
                 required: p.default.is_none(),
-                bounds: param_bounds(op, p),
+                bounds: param_bounds(op, p, &p.name.name),
             })
             .collect();
         // Whether this read reaches an external entity, decided from the one
@@ -446,15 +446,23 @@ fn op_version(f: &Fixture, name: &str, op: &impl std::fmt::Debug) -> String {
 /// construct, not from the declaration, so it costs the author nothing and
 /// cannot be forgotten.
 ///
-/// The derivation itself is now [`ordo_plan::artifact::take_count_param`]
+/// The derivation itself is now [`ordo_plan::artifact::floored_param`]
 /// rather than a walk of this crate's own, and moving it closed a hole: the
 /// floor lived only here, so the artifact and the interface descriptor
 /// carried a `max` and said nothing about a bound the door was already
 /// enforcing. One producer, two readers — the rule the field-scope manifest
 /// follows, applied to the other half of a bound.
-fn param_bounds(op: &ordo_syntax::OpDecl, p: &ordo_syntax::ParamDecl) -> Option<ordo_api::Bounds> {
+///
+/// `key` is the name the body uses for it: `n`, or `shares.weight`. A weight
+/// `allocate` splits by has the same floor (DL §3, Allocation), which the
+/// door answers `invalid_param`.
+fn param_bounds(
+    op: &ordo_syntax::OpDecl,
+    p: &ordo_syntax::ParamDecl,
+    key: &str,
+) -> Option<ordo_api::Bounds> {
     let max = declared_max(p);
-    let min = ordo_plan::artifact::take_count_param(op, &p.name.name).then(|| "0".to_string());
+    let min = ordo_plan::artifact::floored_param(op, key).then(|| "0".to_string());
     if max.is_none() && min.is_none() {
         return None;
     }
@@ -498,10 +506,10 @@ fn declared_max(p: &ordo_syntax::ParamDecl) -> Option<String> {
 ///   here would mean that refusal regressed — which the caller treats as
 ///   the invariant violation it is rather than defaulting to text.
 pub fn param_ty_of(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
-    param_ty(p)
+    scalar_ty(p)
 }
 
-fn param_ty(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
+fn param_ty(op: &ordo_syntax::OpDecl, p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
     if let Some(list) = &p.list {
         return Some(ParamTy::List {
             fields: list
@@ -510,18 +518,23 @@ fn param_ty(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
                 .map(|f| {
                     Some(ParamSpec {
                         name: f.name.name.clone(),
-                        ty: param_ty(f)?,
+                        ty: scalar_ty(f)?,
                         required: f.default.is_none(),
-                        bounds: declared_max(f).map(|max| ordo_api::Bounds {
-                            min: None,
-                            max: Some(max),
-                        }),
+                        bounds: param_bounds(
+                            op,
+                            f,
+                            &ordo_syntax::element_param(&p.name.name, &f.name.name),
+                        ),
                     })
                 })
                 .collect::<Option<_>>()?,
             max: list.max,
         });
     }
+    scalar_ty(p)
+}
+
+fn scalar_ty(p: &ordo_syntax::ParamDecl) -> Option<ParamTy> {
     Some(match &p.ty {
         // `$payee: text(64)` — the declared length bound rides to the
         // door, which counts characters and answers `bound_violation`

@@ -14,9 +14,11 @@
 #     the refusal names the place: `lines[2].qty`.
 #   - A statement in a block writes at most 1 row for each element. A bulk
 #     `set` or `del` there is `invalid_each`.
+#   - `allocate($total, $shares.weight)` is this element's part of the total.
+#     The parts sum to it exactly. It is legal only in a block.
 #
 # Reference: docs/definition-language.md section 3 "`each` over a list
-# parameter".
+# parameter" and "Expression functions".
 
 domain shop @ 1.0.0
 
@@ -41,6 +43,16 @@ entity orderLines (key: line) {
   qty:     int
 }
 
+entity bills (key: bill) {
+  customer -> customers
+}
+
+entity billShares (key: share) {
+  bill   -> bills
+  member -> members
+  amount: money(2)
+}
+
 # One order, its lines, and the stock they take, all or nothing.
 op placeOrder($customer: id, $date: date,
               $lines: list of { product: id, qty: int <= 1000 = 1 } <= 100) =
@@ -48,3 +60,8 @@ op placeOrder($customer: id, $date: date,
   $lines each ->
     set orderLines { order: order.id, product: $lines.product, qty: $lines.qty }
     set products   { id: $lines.product, stock: stock - $lines.qty }
+
+# 100.00 over weights 1, 1 and 1 writes 33.34, 33.33 and 33.33.
+op splitBill($bill: id, $shares: list of { member: id, weight: int } <= 100, $total: money(2)) =
+  $shares each ->
+    set billShares { bill: $bill, member: $shares.member, amount: allocate($total, $shares.weight) }

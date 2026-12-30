@@ -53,7 +53,7 @@ fn ir(src: &str) -> String {
 fn rhs(value: &str, declared: ScalarTy) -> Result<BExpr, SemaError> {
     let (s, _) = env();
     let e = parse_expr(value).expect("expression parses");
-    write_value_expr(&s, "items", "items", &e, &[], None, declared).map(|w| w.expr)
+    write_value_expr(&s, "items", &e, &[], &|_| None, None, declared).map(|w| w.expr)
 }
 
 /// Antagonist finding 6, fixed by the conversion: `price > 29.99` on a

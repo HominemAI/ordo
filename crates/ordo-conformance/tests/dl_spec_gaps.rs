@@ -102,7 +102,7 @@ fn since_without_reproducible_still_registers() {
     compiles("op recentOrdersSince =\n  orders(placed since 7d)[id, total]\n  take 5\n");
 }
 
-// ── allocate outside each ────────────────────────────────────────────────
+// ── allocate outside `$list each ->` ────────────────────────────────────────────────
 
 #[test]
 fn allocate_in_a_write_is_invalid_allocate() {

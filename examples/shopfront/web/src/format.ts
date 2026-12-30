@@ -55,7 +55,21 @@ export function parseAttributes(text: string): { ok: true; value: Record<string,
   }
 }
 
-/** Whether a row from `myOrders` or `allOrders` has shipped. */
-export function shipped(row: { readonly shipped?: unknown }): boolean {
-  return typeof row.shipped === 'string' && row.shipped !== '';
+/** Whether a line has shipped. */
+export function shipped(line: { readonly shipped?: unknown }): boolean {
+  return typeof line.shipped === 'string' && line.shipped !== '';
+}
+
+/** Each order with its lines, in the order the orders came. */
+export function withLines<O extends { readonly id: string }, L extends { readonly order: string }>(
+  orders: readonly O[],
+  lines: readonly L[],
+): Array<O & { readonly lines: readonly L[] }> {
+  const byOrder = new Map<string, L[]>();
+  for (const line of lines) {
+    const held = byOrder.get(line.order);
+    if (held) held.push(line);
+    else byOrder.set(line.order, [line]);
+  }
+  return orders.map((o) => ({ ...o, lines: byOrder.get(o.id) ?? [] }));
 }

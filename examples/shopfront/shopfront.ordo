@@ -41,26 +41,37 @@ entity products {
   access write shop.shopsAccess(member == $caller)
 }
 
-# A customer reads and places their own orders. Staff read them all.
+# One order: who placed it, and when. What it holds is its lines.
+# A customer reads and writes their own. Staff read the orders that hold a
+# product of their shop.
 entity orders {
   customer -> members
-  product -> products
-  quantity: int
   placed: datetime
   note: text = ""
+  access read customer == $caller or orderLines(product.shop.shopsAccess(member == $caller))
+  access write customer == $caller
+}
+
+# One product on an order. A line is written only into the caller's own
+# order, and it goes when its order goes.
+entity orderLines (key: line) {
+  order -> orders owned
+  product -> products
+  quantity: int
   check quantity >= 1
-  access read customer == $caller or product.shop.shopsAccess(member == $caller)
-  access write customer == $caller or product.shop.shopsAccess(member == $caller)
+  access read order.customer == $caller or product.shop.shopsAccess(member == $caller)
+  access write order.customer == $caller
 }
 
 # Shipping is its own row, so a customer who may write their order still
-# cannot say it shipped.
+# cannot say it shipped. It is one row per line, so the staff who ship a line
+# are the staff of the shop that sells it.
 entity shipments {
-  order -> orders unique
+  line -> orderLines unique
   shipped: datetime
   carrier: text = ""
-  access read order.customer == $caller or order.product.shop.shopsAccess(member == $caller)
-  access write order.product.shop.shopsAccess(member == $caller)
+  access read line.order.customer == $caller or line.product.shop.shopsAccess(member == $caller)
+  access write line.product.shop.shopsAccess(member == $caller)
 }
 
 # ── Anyone signed in ────────────────────────────────────────────────────────
@@ -87,13 +98,25 @@ op productsWhere($color: text) unbounded =
 
 # ── Customers ───────────────────────────────────────────────────────────────
 
-op placeOrder($product: id, $quantity: int, $placed: datetime, $note: text) =
-  set orders { customer: $caller, product: $product, quantity: $quantity, placed: $placed, note: $note }
+# An order and its lines, in one call. `$lines each ->` writes one row for each
+# line sent. It is all or nothing: a line that is refused leaves no order, and
+# the refusal names it (`lines[1]`).
+op placeOrder($placed: datetime, $note: text,
+              $lines: list of { product: id, quantity: int <= 1000 } <= 100) =
+  let o = set orders { customer: $caller, placed: $placed, note: $note }
+  $lines each ->
+    set orderLines { order: o.id, product: $lines.product, quantity: $lines.quantity }
 
-# The total is read at the catalogue's current price.
+# The caller's orders, each with its total. Ordo adds the total up from the
+# lines, at the catalogue's current price. Nobody sends one.
 op myOrders unbounded =
-  orders(customer == $caller)[id, quantity, placed, note, productName: product.name, price: product.price, total: quantity * product.price]  shipments[shipped, carrier]
+  let sums = orders(customer == $caller)[id] orderLines group orders.id { total: sum (orderLines.quantity * orderLines.product.price) }
+  orders(customer == $caller)[id, placed, note]  sums[total]
   sort -placed
+
+op myOrderLines unbounded =
+  orderLines(order.customer == $caller)[id, order, quantity, productName: product.name, price: product.price, total: quantity * product.price]  shipments[shipped, carrier]
+  sort productName
 
 # ── Staff ───────────────────────────────────────────────────────────────────
 
@@ -103,8 +126,13 @@ op openShop($name: text) =
 # Every order the caller may read: all of them for staff, a customer's own
 # for a customer.
 op allOrders unbounded =
-  orders[id, quantity, placed, note, product, customer: customer.displayName, productName: product.name, price: product.price, total: quantity * product.price]  shipments[shipped, carrier]
+  let sums = orders[id] orderLines group orders.id { total: sum (orderLines.quantity * orderLines.product.price) }
+  orders[id, placed, note, customer: customer.displayName]  sums[total]
   sort -placed
+
+op allOrderLines unbounded =
+  orderLines[id, order, product, quantity, productName: product.name, price: product.price, total: quantity * product.price]  shipments[shipped, carrier]
+  sort productName
 
 # Converges on `sku`, so adding the same product twice changes it in place.
 op addProduct($shop: id, $sku: text, $name: text, $category: text, $price: money(2), $stock: int, $attributes: json) =
@@ -116,11 +144,14 @@ op editProduct($id: id, $rev: int, $name: text, $category: text, $price: money(2
 op restock($product: id, $by: int) =
   set products(id == $product) { stock: stock + $by }
 
-# Ship once: `rev: null` refuses a second shipment for the same order, so the
-# stock is taken once. `check stock >= 0` refuses shipping more than is held.
-op markShipped($order: id, $product: id, $quantity: int, $shipped: datetime, $carrier: text) =
-  set shipments { order: $order, shipped: $shipped, carrier: $carrier, rev: null }
-  set products(id == $product) { stock: stock - $quantity }
+# Ship some lines, in one call. `rev: null` refuses a second shipment of the
+# same line, so its stock is taken once. `check stock >= 0` refuses shipping
+# more than is held. One refused line ships none of them.
+op markShipped($shipped: datetime, $carrier: text,
+               $lines: list of { line: id, product: id, quantity: int <= 1000 } <= 100) =
+  $lines each ->
+    set shipments { line: $lines.line, shipped: $shipped, carrier: $carrier, rev: null }
+    set products  { id: $lines.product, stock: stock - $lines.quantity }
 
 # Who works in the shop. Only people who hold a level on it see any rows.
 op staffOf($shop: id) unbounded =

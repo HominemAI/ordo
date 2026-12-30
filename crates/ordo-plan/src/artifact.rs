@@ -1995,8 +1995,8 @@ struct ParamSites {
 
 /// Is this parameter the count of a `take` anywhere in the op's body?
 ///
-/// The producer of `params[].min`, and the one `ordo_host::param_bounds`
-/// calls for `ordo_api::Bounds::min` — one function, because the floor the
+/// Half of [`floored_param`], the producer of `params[].min` and of
+/// `ordo_api::Bounds::min` — one function, because the floor the
 /// door refuses below and the floor this document discloses are one fact.
 /// It was two: the derivation lived only in the wiring crate, so the
 /// artifact and the descriptor carried a `max` and stayed silent about a
@@ -2015,6 +2015,14 @@ pub fn take_count_param(op: &ordo_syntax::decl::OpDecl, pname: &str) -> bool {
             })
     }
     op.read_pipeline().is_some_and(|pl| walk(pl, pname))
+}
+
+/// Does the construct that uses this parameter refuse a value below 0? The
+/// producer of `params[].min` and of the door's floor: a `take` count
+/// ([`take_count_param`]), or a weight an `allocate` splits by, named
+/// `shares.weight`.
+pub fn floored_param(op: &ordo_syntax::OpDecl, key: &str) -> bool {
+    take_count_param(op, key) || crate::each_list::weight_params(op).iter().any(|w| w == key)
 }
 
 /// One parameter's facts, or one field's of a list's element. `key` is the
@@ -2097,11 +2105,11 @@ fn param_facts(
         // document never did. There is no `>=` in the language
         // (X-077's range form is proposed, not settled), so this is
         // never a transcription of a declaration: it is derived from
-        // the CONSTRUCT by [`take_count_param`], which is also the
+        // the CONSTRUCT by [`floored_param`], which is also the
         // producer `ordo_host::param_bounds` reads, so the number the
         // door refuses below and the number this document states are
         // one number rather than two spellings of one intent.
-        "min": match take_count_param(op, key) {
+        "min": match floored_param(op, key) {
             true => Value::from("0"),
             false => Value::Null,
         },

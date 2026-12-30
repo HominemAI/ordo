@@ -26,29 +26,38 @@ pub enum Fail {
     /// The store failed under the step. Class and cause are kept.
     Store(StoreFault),
     /// Either of the two, raised for one element of a list a caller sent
-    /// ([`Fail::for_element`]). `fail` is the failure itself, never another
+    /// ([`Fail::for_element`]) or for the list as a whole
+    /// ([`Fail::for_list`]). `fail` is the failure itself, never another
     /// `At`; the edge answers its class and names the element.
     At { element: Element, fail: Box<Fail> },
 }
 
-/// One element of a list parameter, as a refusal names it.
+/// One element of a list parameter, or the whole list, as a refusal names
+/// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Element {
     /// The list parameter's name.
     pub list: String,
-    /// The element's place, from 0.
-    pub index: usize,
+    /// The element's place, from 0. `None` is the list itself.
+    pub index: Option<usize>,
 }
 
 impl Element {
-    /// Where on the wire: `lines[7]`.
+    /// Where on the wire: `lines[7]`, or `lines`.
     pub fn param(&self) -> String {
-        format!("{}[{}]", self.list, self.index)
+        match self.index {
+            Some(i) => format!("{}[{i}]", self.list),
+            None => self.list.clone(),
+        }
     }
 
-    /// A refusal's words, led by the element: ``element 7 of `lines`: …``.
+    /// A refusal's words, led by the element: ``element 7 of `lines`: …``,
+    /// or by the list: ``parameter `lines`: …``.
     pub fn leads(&self, words: &str) -> String {
-        format!("element {} of `{}`: {words}", self.index, self.list)
+        match self.index {
+            Some(i) => format!("element {i} of `{}`: {words}", self.list),
+            None => format!("parameter `{}`: {words}", self.list),
+        }
     }
 }
 
@@ -69,6 +78,17 @@ impl Fail {
     /// busy or conflicting store is no element's doing and stays as it is,
     /// so the retry that reads its type still does.
     pub fn for_element(self, list: &str, index: usize) -> Fail {
+        self.placed(list, Some(index))
+    }
+
+    /// The same failure, raised for the list `list` as a whole: what its
+    /// elements are together, and no one of them alone. Only for what
+    /// [`Fail::for_element`] is for.
+    pub fn for_list(self, list: &str) -> Fail {
+        self.placed(list, None)
+    }
+
+    fn placed(self, list: &str, index: Option<usize>) -> Fail {
         let theirs = match &self {
             Fail::Refused(_) => true,
             Fail::Store(f) => f.class() == FaultClass::Refused,
@@ -197,6 +217,12 @@ mod tests {
             panic!("placed")
         };
         assert_eq!(element.param(), "lines[7]");
+        let f = Fail::from("arithmetic_error: no").for_list("lines");
+        assert_eq!(f.to_string(), "arithmetic_error: parameter `lines`: no");
+        let Fail::At { element, .. } = &f else {
+            panic!("placed")
+        };
+        assert_eq!(element.param(), "lines");
         let f = Fail::from("bad Words: x").for_element("lines", 0);
         assert_eq!(f.to_string(), "element 0 of `lines`: bad Words: x");
         let check = std::io::Error::other("23514");

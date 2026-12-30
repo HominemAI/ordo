@@ -1072,6 +1072,16 @@ fn refusals(m: &Value, entities: &[Value], ops: &[Value]) -> Value {
         out.insert("invalid_param");
         out.insert("missing_param");
         out.insert("unknown_param");
+        // A field with a floor is a weight `allocate` splits by, and
+        // weights that sum to 0 have nobody to split among.
+        if params
+            .iter()
+            .filter_map(|p| p["fields"].as_array())
+            .flatten()
+            .any(|f| !f["min"].is_null())
+        {
+            out.insert("arithmetic_error");
+        }
     }
     // Opening a sealed envelope is a step that can fail, and only an op with
     // a key release ever takes it.

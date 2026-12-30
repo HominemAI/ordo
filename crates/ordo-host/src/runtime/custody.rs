@@ -225,11 +225,7 @@ pub(super) fn build_custody(
     cfg: &RuntimeConfig,
     store_pool: Pool,
 ) -> Result<Arc<dyn KeyProvider>, BootRefusal> {
-    let fresh =
-        ordo_exec::keystore::Freshness::from_settings().map_err(|detail| BootRefusal::Invalid {
-            var: ordo_exec::settings::KEYS_MAX_AGE.name,
-            detail,
-        })?;
+    let fresh = freshness()?;
     open_custody(
         &cfg.custody,
         &cfg.space,
@@ -238,21 +234,31 @@ pub(super) fn build_custody(
     )
 }
 
+/// How often the keys are read again and how old they may grow, as set.
+fn freshness() -> Result<ordo_exec::keystore::Freshness, BootRefusal> {
+    ordo_exec::keystore::Freshness::from_settings().map_err(|detail| BootRefusal::Invalid {
+        var: ordo_exec::settings::KEYS_MAX_AGE.name,
+        detail,
+    })
+}
+
 /// Custody as the boot reads it, for a command that acts on the database
 /// with no host up (`ordo apply --direct`): the same settings
 /// (`ORDO_KEY_PROVIDER` and what each provider reads), the same master
 /// check, over a key store that dials `store` itself. It mints nothing:
 /// the system space is the boot's to create, and a space with no custody is
-/// refused naming `ordo keys init`.
+/// refused naming `ordo keys init`. The command may run for hours, so it
+/// follows a rotation as a server does.
 pub fn direct_custody(
     space: &SpaceId,
     store: PoolConfig,
 ) -> Result<Arc<dyn KeyProvider>, BootRefusal> {
     let (choice, _) = custody_from_env()?;
+    let fresh = freshness()?;
     open_custody(
         &choice,
         space,
-        || ordo_exec::keystore::PgKeyStore::open(store),
+        || ordo_exec::keystore::PgKeyStore::open_fresh(store, fresh),
         false,
     )
 }

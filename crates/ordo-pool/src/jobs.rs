@@ -409,9 +409,27 @@ pub enum Heard {
     Reopened,
 }
 
+/// How long to wait before try `attempt` (from 0) to open a lost connection:
+/// a window that doubles up to `max`, of which half is certain and half is
+/// drawn, so servers that lost it together do not come back together.
+fn reopen_after(
+    attempt: u32,
+    first: std::time::Duration,
+    max: std::time::Duration,
+    draw: u64,
+) -> std::time::Duration {
+    let half = first
+        .saturating_mul(1u32 << attempt.min(16))
+        .min(max.max(first))
+        / 2;
+    let millis = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
+    half + std::time::Duration::from_millis(draw % millis.saturating_add(1))
+}
+
 /// [`listen`] for the life of the process: a session that ends is opened
-/// again, and one that would not open is tried until it does, every
-/// [`crate::settings::LISTEN_CHECK`]. It ends when the receiver is dropped.
+/// again, and one that would not open is tried until it does, at growing
+/// waits up to [`crate::settings::LISTEN_RETRY_MAX`]. It ends when the receiver
+/// is dropped.
 ///
 /// The first try is made before this returns, so a caller that reads the
 /// state it follows right after misses nothing.
@@ -424,13 +442,15 @@ pub async fn keep_listening(
     channels: &'static [&'static str],
 ) -> tokio::sync::mpsc::UnboundedReceiver<Heard> {
     let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
-    let every = crate::settings::LISTEN_CHECK.checked_duration();
+    let first = crate::settings::LISTEN_CHECK.checked_duration();
+    let max = crate::settings::LISTEN_RETRY_MAX.checked_duration();
     let cfg = cfg.clone();
     let mut session = listen(&cfg, channels).await;
     tokio::spawn(async move {
+        let mut attempt = 0;
         loop {
             let opened = tokio::time::Instant::now();
-            match session {
+            let failed = match session {
                 Ok((_listener, mut notes)) => {
                     loop {
                         let note = tokio::select! {
@@ -442,17 +462,22 @@ pub async fn keep_listening(
                             return;
                         }
                     }
-                    eprintln!("notices: the connection was lost; it is opened again");
+                    // One that ends as it opens is not a new start.
+                    if opened.elapsed() >= max {
+                        attempt = 0;
+                    }
+                    "the connection was lost".to_string()
                 }
-                Err(e) => eprintln!(
-                    "notices: not listening ({e}); tried again every {} s",
-                    every.as_secs()
-                ),
-            }
-            // At once after a session that lasted, and no faster than the
-            // setting when each one ends as it opens.
+                Err(e) => format!("not listening ({e})"),
+            };
+            let wait = reopen_after(attempt, first, max, crate::random_u64());
+            attempt = attempt.saturating_add(1);
+            eprintln!(
+                "notices: {failed}; opened again in {:.1} s",
+                wait.as_secs_f64()
+            );
             tokio::select! {
-                () = tokio::time::sleep_until(opened + every) => {}
+                () = tokio::time::sleep(wait) => {}
                 () = tx.closed() => return,
             }
             session = listen(&cfg, channels).await;
@@ -551,4 +576,25 @@ impl Leadership {
 fn realm_key(realm: &str) -> i32 {
     let d = ordo_crypto::hmac_sha256(b"ordo.supervisor.realm.v1", realm.as_bytes());
     i32::from_be_bytes([d[0], d[1], d[2], d[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reopen_after;
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_for_a_lost_connection_doubles_and_stops_at_the_setting() {
+        let s = Duration::from_secs;
+        let shortest = |attempt| reopen_after(attempt, s(5), s(30), 0);
+        assert_eq!(shortest(0), Duration::from_millis(2_500));
+        assert_eq!(shortest(1), s(5));
+        assert_eq!(shortest(2), s(10));
+        assert_eq!(shortest(40), s(15));
+        for draw in [1, 14_999, 15_000, u64::MAX] {
+            assert!(reopen_after(40, s(5), s(30), draw) <= s(30));
+        }
+        // A limit below the first wait does not make it shorter.
+        assert_eq!(reopen_after(9, s(5), s(1), 0), Duration::from_millis(2_500));
+    }
 }

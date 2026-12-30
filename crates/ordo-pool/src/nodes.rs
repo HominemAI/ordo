@@ -257,41 +257,60 @@ async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
         .collect())
 }
 
-/// The nodes that may still seal under a key replaced before `since`, each
-/// with why ([`crate::keystore::ask_to_read_again`] gives `since`). The table
-/// is brought up to date first, so that a node of an older Ordo is named and
-/// not overlooked.
-pub async fn keys_behind(pool: &Pool, since_ms: u64) -> Result<Vec<(String, String)>, PoolError> {
-    ensure_table(pool).await?;
-    Ok(behind(&every(pool).await?, since_ms))
+/// A node that may still seal under a key that was replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Behind {
+    pub node: String,
+    pub why: String,
+    /// For a node that went silent: the seconds after which it is no longer
+    /// waited for. Nobody has to act on one that was killed, and nobody can: a
+    /// server that takes its place has a name of its own.
+    pub ends_in: Option<u64>,
+}
+
+/// The nodes that may still seal under a key replaced before `since`
+/// ([`crate::keystore::ask_to_read_again`] gives it). Asked again and again, so
+/// it changes nothing: the caller runs [`ensure_table`] once before the first,
+/// or a table an older Ordo made reads as no nodes.
+pub async fn keys_behind(pool: &Pool, since_ms: u64) -> Result<Vec<Behind>, PoolError> {
+    let unsaid = crate::settings::KEYS_MAX_AGE.checked_duration().as_secs();
+    Ok(behind(&every(pool).await?, since_ms, unsaid))
 }
 
 /// A node that went silent may be running and unable to write its row. It is
 /// waited for until its keys are too old to seal under, which is when it stops
-/// by itself.
-fn behind(nodes: &[Node], since_ms: u64) -> Vec<(String, String)> {
+/// by itself. It may have read them once more after its last row, up to when
+/// the next one was due, so the age counts from there and not from the read
+/// that row names. A node that does not say its limit gets `unsaid`.
+fn behind(nodes: &[Node], since_ms: u64, unsaid: u64) -> Vec<Behind> {
     nodes
         .iter()
         .filter_map(|n| {
             let silent = n.age_secs > stale_after(n.beat_secs);
+            let over = n.beat_secs.max(1) + n.keys_read.map_or(unsaid, |k| k.max_age_secs);
+            let ends_in = silent.then(|| (over + 1).saturating_sub(n.age_secs));
             let why = match n.keys_read {
                 Some(k) if k.at_ms >= since_ms => return None,
-                Some(k) if silent && n.age_secs > k.max_age_secs => return None,
-                Some(k) if silent => format!(
-                    "has said nothing for {} s. If it is running it may seal until {} s have \
-                     passed",
-                    n.age_secs, k.max_age_secs
+                _ if ends_in == Some(0) => return None,
+                _ if silent => format!(
+                    "has said nothing for {} s. It was killed, or it cannot reach the database \
+                     and may still hold the old key. It is waited for another {} s",
+                    n.age_secs,
+                    ends_in.unwrap_or_default()
                 ),
                 Some(k) => format!(
                     "last read the keys {} s before this command asked it to",
                     (since_ms - k.at_ms).div_ceil(1000)
                 ),
-                None if silent => return None,
                 None => "does not say when it last read the keys. It runs an older Ordo, or the \
                          `test` key provider: upgrade it or stop it"
                     .to_string(),
             };
-            Some((n.node.clone(), why))
+            Some(Behind {
+                node: n.node.clone(),
+                why,
+                ends_in,
+            })
         })
         .collect()
 }
@@ -414,13 +433,24 @@ mod tests {
         let nodes = [
             with("read", Some(10_000), 1),
             with("stale", Some(9_999), 1),
-            with("silent", Some(1), 299),
-            with("dead", Some(1), 301),
+            // A row is due 5 s after the last, and the keys last 300.
+            with("silent", Some(1), 305),
+            with("dead", Some(1), 306),
             with("older", None, 1),
-            with("older and gone", None, 60),
+            with("older and silent", None, 60),
+            with("older and dead", None, 606),
         ];
-        let named: Vec<String> = behind(&nodes, 10_000).into_iter().map(|b| b.0).collect();
-        assert_eq!(named, ["stale", "silent", "older"]);
+        let named: Vec<_> = behind(&nodes, 10_000, 600)
+            .into_iter()
+            .map(|b| (b.node, b.ends_in))
+            .collect();
+        let want = [
+            ("stale", None),
+            ("silent", Some(1)),
+            ("older", None),
+            ("older and silent", Some(546)),
+        ];
+        assert_eq!(named, want.map(|(n, s)| (n.to_string(), s)));
     }
 
     #[test]

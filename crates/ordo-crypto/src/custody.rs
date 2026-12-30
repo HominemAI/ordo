@@ -786,6 +786,13 @@ pub trait KeyProvider: Send + Sync {
     /// how fresh its keys are. Defaulted, and forwarded, as [`Self::forget`].
     fn read_again(&self) {}
 
+    /// Read every key again and wait for it. For a server that is starting:
+    /// what changed since it opened its custody was announced before it could
+    /// hear. Defaulted, and forwarded, as [`Self::forget`].
+    fn read_now(&self) -> Result<(), KeyError> {
+        Ok(())
+    }
+
     /// When this process last read every key, for its row in `$nodes`:
     /// `ordo keys destroy` waits on it. `None` for a provider that caches
     /// nothing, and before the first read.
@@ -856,6 +863,10 @@ pub trait WrappedKeyStore: Send + Sync {
     fn forget(&self, _space: &SpaceId) {}
     /// [`KeyProvider::read_again`].
     fn read_again(&self) {}
+    /// [`KeyProvider::read_now`].
+    fn read_now(&self) -> Result<(), KeyError> {
+        Ok(())
+    }
     /// [`KeyProvider::last_read`].
     fn last_read(&self) -> Option<KeysRead> {
         None
@@ -1277,6 +1288,10 @@ impl KeyProvider for LocalKeyProvider {
 
     fn read_again(&self) {
         self.store.read_again()
+    }
+
+    fn read_now(&self) -> Result<(), KeyError> {
+        self.store.read_now()
     }
 
     fn last_read(&self) -> Option<KeysRead> {

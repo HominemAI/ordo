@@ -258,6 +258,44 @@ async fn a_running_server_hears_a_key_rotation() {
     }
 }
 
+/// A key rotated and destroyed while a server is still starting: after it
+/// opened its custody, and before it listens or has a row that `ordo keys
+/// destroy` would wait for. It reads the keys once more before anything seals.
+/// It went on under the destroyed epoch until its next refresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_destroyed_while_a_server_starts_is_not_sealed_under() {
+    use ordo_crypto::KeyProvider;
+    const DB: &str = "ordo_noprog_boot_rotation";
+    let admin = empty_database(DB);
+    seal();
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let keys = rt.keys.clone();
+    let space = ordo_crypto::SpaceId(ordo_host::provision::SYSTEM_SPACE.into());
+    assert_eq!(keys.current_epoch(&space).expect("custody"), 1);
+
+    let master = ordo_crypto::master::open_sealed_master(&key_file(), PASSPHRASE.as_bytes());
+    let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
+    let command =
+        ordo_crypto::LocalKeyProvider::from_master(master.expect("opens"), Box::new(store));
+    assert_eq!(command.rotate(&space, "test").expect("rotates"), 2);
+    let pg = Pg::named(DB);
+    // The announcement is over before the server listens.
+    let table = pg
+        .query("SELECT to_regclass('\"$nodes\"') IS NULL")
+        .expect("asked");
+    assert_eq!(
+        table[0][0].as_deref(),
+        Some("t"),
+        "no destruction waits for it"
+    );
+    command.destroy_epoch(&space, 1).expect("destroyed");
+    assert_eq!(keys.current_epoch(&space).expect("custody"), 1);
+
+    tokio::spawn(runtime::serve(rt));
+    listens(&admin, DB).await;
+    assert_eq!(keys.current_epoch(&space).expect("custody"), 2);
+}
+
 /// The notice connection is cut and cannot be opened for a while. A key
 /// rotated and a program applied in that time are announced to nobody. The
 /// server hears neither, opens the connection again by itself, and catches up
@@ -315,7 +353,7 @@ async fn a_server_that_lost_its_notice_connection_catches_up() {
     open(true);
 
     // Sooner than the key refresh, which is 30 seconds.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(28);
     while keys.current_epoch(&space).expect("custody") != 2
         || deployment.current().version.is_empty()
     {

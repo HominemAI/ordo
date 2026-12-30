@@ -1563,6 +1563,10 @@ impl ordo_crypto::KeyProvider for MeteredKeys {
         self.inner.read_again()
     }
 
+    fn read_now(&self) -> Result<(), ordo_crypto::KeyError> {
+        self.inner.read_now()
+    }
+
     fn last_read(&self) -> Option<ordo_crypto::KeysRead> {
         self.inner.last_read()
     }

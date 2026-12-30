@@ -1152,3 +1152,107 @@ async fn an_external_object_is_resealed_to_a_new_handle() {
     }
     assert!(completed, "with the old pairs gone the pass completes");
 }
+
+/// **Every place in the source that seals a value, and what keeps its key from
+/// being destroyed under it.** A new one fails here until it says which: a
+/// population the pass moves, a table `ordo keys destroy` refuses for, or why
+/// losing the value is nothing.
+#[test]
+fn every_place_that_seals_is_counted_before_a_key_is_destroyed() {
+    enum By {
+        /// One of the four populations `reseal::remaining` counts.
+        Pass,
+        Kept(&'static str),
+        Nothing(#[allow(dead_code)] &'static str),
+    }
+    use By::*;
+    let known: [(&str, usize, By); 14] = [
+        ("ordo-blob/src/pipeline.rs", 4, Pass),
+        // 2 that seal, and 1 call of the function around the first.
+        ("ordo-evolution/src/backfill.rs", 3, Pass),
+        ("ordo-exec/src/overlay.rs", 1, Pass),
+        ("ordo-exec/src/reseal.rs", 2, Pass),
+        ("ordo-exec/src/undo.rs", 1, Pass),
+        ("ordo-write/src/write.rs", 2, Pass),
+        ("ordo-evolution/src/clones.rs", 1, Kept("$clone_key")),
+        (
+            "ordo-evolution/src/rehearsals.rs",
+            1,
+            Kept("$rehearsal_key"),
+        ),
+        ("ordo-host/src/secrets.rs", 1, Kept("$secrets")),
+        ("ordo-host/src/security_key.rs", 1, Kept("$securitykey")),
+        (
+            "ordo-signin/src/second_factors.rs",
+            1,
+            Kept("$secondfactor"),
+        ),
+        (
+            "ordo-signin/src/tenant_providers.rs",
+            1,
+            Kept("$tenantconnection"),
+        ),
+        (
+            "ordo-exec/src/replay_cache.rs",
+            1,
+            Nothing("a stored answer that does not open is a request made again"),
+        ),
+        (
+            "ordo-metrics/src/metrics.rs",
+            2,
+            Nothing("it hands the call on to the provider it counts for"),
+        ),
+    ];
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders: Vec<_> = std::fs::read_dir(&crates)
+        .expect("crates")
+        .map(|e| e.expect("an entry").path().join("src"))
+        // The provider itself.
+        .filter(|p| p.is_dir() && !p.ends_with("ordo-crypto/src"))
+        .collect();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).expect("a folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("source");
+            let code = text
+                .split("\n#[cfg(test)]\nmod ")
+                .next()
+                .unwrap_or_default();
+            let seals = code
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .map(|l| l.matches(".seal_at(").count() + l.matches(".seal_chunk(").count())
+                .sum::<usize>();
+            if seals > 0 {
+                let name = path.strip_prefix(&crates).expect("under crates");
+                found.insert(name.to_string_lossy().into_owned(), seals);
+            }
+        }
+    }
+    let want: std::collections::BTreeMap<String, usize> =
+        known.iter().map(|k| (k.0.to_string(), k.1)).collect();
+    assert_eq!(
+        found, want,
+        "a place that seals is new or gone. Say here what counts its values before their key \
+         is destroyed, and add the table to `KEPT` in reseal.rs if the pass does not move them"
+    );
+    let mut listed: Vec<&str> = known
+        .iter()
+        .filter_map(|k| match k.2 {
+            Kept(table) => Some(table),
+            _ => None,
+        })
+        .collect();
+    let mut kept = reseal::kept_tables();
+    listed.sort_unstable();
+    kept.sort_unstable();
+    assert_eq!(listed, kept);
+}

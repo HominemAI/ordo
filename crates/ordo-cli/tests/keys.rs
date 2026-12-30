@@ -689,9 +689,24 @@ fn destroy_waits_for_the_servers_and_for_what_is_being_written() {
     };
 
     says(Some(1));
-    refused_by(&["replica-a: last read the keys", "restart or stop them"]);
+    refused_by(&[
+        "replica-a: last read the keys",
+        "restart or stop the servers",
+    ]);
     says(None);
     refused_by(&["replica-a: does not say", "upgrade it or stop it"]);
+
+    // A server that was killed: nothing to do but wait, and for how long.
+    says(Some(1));
+    rt.block_on(pool.rows(
+        "UPDATE \"$nodes\" SET \"beat_secs\" = 5, \
+         \"seen_at\" = extract(epoch from clock_timestamp())::bigint - 100",
+    ))
+    .expect("it says nothing now");
+    refused_by(&[
+        "replica-a: has said nothing for",
+        "a server that was killed",
+    ]);
 
     // Every server has read them. A transaction that was open before is not
     // over yet.

@@ -171,31 +171,18 @@ fn refused_to_seal(e: &ordo_write::write::WriteFail) -> bool {
     }
 }
 
-/// Hold the key of `epoch` until this transaction ends, or refuse if it was
-/// destroyed ([`keystore::stands_sql`]). A database with no custody table is a
-/// tenant's own, whose epochs are never destroyed.
+/// [`keystore::key_stands`] for a write's own transaction.
 fn key_stands(
     db: &BlockingTx,
     space: &ordo_crypto::SpaceId,
     epoch: ordo_crypto::Epoch,
 ) -> Result<(), ordo_write::write::WriteFail> {
     use ordo_write::write::WriteDb;
-    let is = |r: &Vec<Option<String>>, what: &str| r.first() == Some(&Some(what.to_string()));
-    let here = db.rows(r#"SELECT (to_regclass('"$keycustody"') IS NOT NULL)::int"#)?;
-    if !here.iter().any(|r| is(r, "1")) {
+    if db.rows(keystore::CUSTODY_HERE_SQL)?.is_empty() {
         return Ok(());
     }
     let held = db.rows(&keystore::stands_sql(space, epoch))?;
-    if held.iter().any(|r| is(r, "smk")) && !held.iter().any(|r| is(r, "dek")) {
-        return Err(store_fault(PoolError::Serialization(
-            "the tenant's key was replaced and destroyed while this was being uploaded. Nothing \
-             was written, and the same upload can be sent again"
-                .to_string()
-                .into(),
-        ))
-        .into());
-    }
-    Ok(())
+    keystore::stands(&held).map_err(|e| store_fault(e).into())
 }
 
 /// An append that failed, with what a caller can do about it kept.

@@ -296,6 +296,13 @@ impl PgKeyStore {
         PgKeyStore::start(Source::Dial(PoolConfig { size: 1, ..cfg }), None)
     }
 
+    /// [`PgKeyStore::open`] for a command that seals for as long as it runs: a
+    /// backfill by `ordo apply --direct`. It reads the keys again and stops
+    /// sealing when they are old, as a server does.
+    pub fn open_fresh(cfg: PoolConfig, fresh: Freshness) -> Result<PgKeyStore, KeyError> {
+        PgKeyStore::start(Source::Dial(PoolConfig { size: 1, ..cfg }), Some(fresh))
+    }
+
     /// The same, **on a connection somebody else owns**: the one the
     /// deployment's single-connection stores share.
     ///
@@ -823,6 +830,10 @@ impl WrappedKeyStore for PgKeyStore {
         }
     }
 
+    fn read_now(&self) -> Result<(), KeyError> {
+        self.refresh()
+    }
+
     fn read_again(&self) {
         // One queued read answers everyone who asked before it began.
         if !self.asked.swap(true, Ordering::SeqCst) {
@@ -921,6 +932,57 @@ pub fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
            FOR KEY SHARE"#,
         sql_lit(&space.0)
     )
+}
+
+/// Whether this database has a custody table at all. One without is a tenant's
+/// own, whose epochs are never destroyed.
+pub const CUSTODY_HERE_SQL: &str = r#"SELECT 1 WHERE to_regclass('"$keycustody"') IS NOT NULL"#;
+
+/// What the answer to [`stands_sql`] says: `Ok` while the key stands. The
+/// refusal is a lost race, so the same request can be made again.
+pub fn stands(held: &[TextRow]) -> Result<(), PoolError> {
+    let has = |kind: &str| {
+        held.iter()
+            .any(|r| matches!(r.first(), Some(Some(k)) if k == kind))
+    };
+    if has("smk") && !has("dek") {
+        return Err(PoolError::Serialization(
+            "the key this was sealed under was replaced and destroyed before it was stored. \
+             Nothing was written, and the same request can be made again"
+                .to_string()
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Hold the key of `epoch` until `tx` ends, or refuse if it was destroyed.
+/// **Every write of a value that was sealed outside its transaction asks this
+/// inside it**: `ordo keys destroy` then counts the value, or the write finds
+/// the key gone. Without it a write that stalled lands after the count, and
+/// nothing opens it again.
+pub async fn key_stands(tx: &TxConn, space: &SpaceId, epoch: Epoch) -> Result<(), PoolError> {
+    if tx.rows(CUSTODY_HERE_SQL).await?.is_empty() {
+        return Ok(());
+    }
+    stands(&tx.rows(&stands_sql(space, epoch)).await?)
+}
+
+/// Run `sql`, the one statement that stores `sealed`, while its key is held
+/// ([`key_stands`]). For the values Ordo keeps for itself.
+pub async fn write_sealed(
+    pool: &Pool,
+    space: &SpaceId,
+    sealed: &[u8],
+    sql: &str,
+) -> Result<Vec<TextRow>, PoolError> {
+    let tx = pool.begin().await?;
+    if let Some(epoch) = ordo_crypto::envelope_epoch(sealed) {
+        key_stands(&tx, space, epoch).await?;
+    }
+    let rows = tx.rows(sql).await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 /// Ask every server to read the keys of `space` again, and answer the time to

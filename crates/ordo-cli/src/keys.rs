@@ -1003,6 +1003,10 @@ fn gate_refusal(
             "refused: {count} value(s) in `{table}` are under epoch {epoch} of `{space}`, and \
              re-sealing does not move them yet. Destroying the epoch would lose them. Keep it\n"
         ),
+        reseal::Gate::Unreadable { table, count } => format!(
+            "refused: {count} value(s) in `{table}` say epoch {epoch}, and no key of any space \
+             opens them. They may be under this one. Set them again or remove them first\n"
+        ),
         reseal::Gate::Clear { .. } => String::new(),
     }
 }
@@ -1019,12 +1023,15 @@ async fn nothing_seals_under(
     let started = Instant::now();
     let refused = |held: Vec<String>, why: &str, fix: &str| {
         format!(
-            "refused: nothing was destroyed. Waited {} s, and {why}:\n{}  {fix}, or wait \
-             longer with `--wait-secs <n>`, and run this again\n",
+            "refused: nothing was destroyed. Waited {} s, and {why}:\n{}  {fix}\n",
             started.elapsed().as_secs(),
             held.iter().map(|h| format!("  {h}\n")).collect::<String>()
         )
     };
+    // Once, before the first look: a node of an older Ordo is then named.
+    ordo_exec::nodes::ensure_table(&s.pool)
+        .await
+        .map_err(|e| format!("$nodes: {e}\n"))?;
     let since = keystore::ask_to_read_again(&s.pool, &s.space)
         .await
         .map_err(|e| format!("{e}\n"))?;
@@ -1034,14 +1041,32 @@ async fn nothing_seals_under(
             .map_err(|e| format!("the servers could not be read: {e}"))
     };
     if let Err(last) = deploy_wait::until(limit, look, Vec::is_empty).await {
-        let held = match last {
-            Ok(nodes) => nodes.iter().map(|(n, w)| format!("{n}: {w}")).collect(),
-            Err(e) => vec![e],
+        let nodes = last.as_deref().unwrap_or_default();
+        let mut fix: Vec<String> = Vec::new();
+        if last.is_err() || nodes.iter().any(|n| n.ends_in.is_none()) {
+            fix.push(
+                "restart or stop the servers that answer, or wait longer with `--wait-secs \
+                 <n>`, and run this again"
+                    .into(),
+            );
+        }
+        if let Some(most) = nodes.iter().filter_map(|n| n.ends_in).max() {
+            fix.push(format!(
+                "nothing has to be done about a server that was killed: run this again with \
+                 `--wait-secs {most}`, or in {most} s"
+            ));
+        }
+        let held = match &last {
+            Ok(nodes) => nodes
+                .iter()
+                .map(|n| format!("{}: {}", n.node, n.why))
+                .collect(),
+            Err(e) => vec![e.clone()],
         };
         return Err(refused(
             held,
             &format!("these servers may still seal under epoch {epoch}"),
-            "restart or stop them",
+            &fix.join("\n  "),
         ));
     }
     let open = || async {
@@ -1059,7 +1084,7 @@ async fn nothing_seals_under(
         return Err(refused(
             last.unwrap_or_else(|e| vec![e]),
             &format!("these transactions were open and may have sealed under epoch {epoch}"),
-            "let them finish",
+            "let them finish, or wait longer with `--wait-secs <n>`, and run this again",
         ));
     }
     Ok(format!(

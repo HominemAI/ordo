@@ -87,10 +87,18 @@ pub const KEYS_REFRESH: Number = Number::new("ORDO_KEYS_REFRESH_SECS", Unit::Sec
 pub const KEYS_MAX_AGE: Number = Number::new("ORDO_KEYS_MAX_AGE_SECS", Unit::Secs, 300)
     .at_least(10)
     .at_most(86_400);
-/// How often the notice connection is checked while nothing arrives, and how
-/// long a server waits between two tries to open a lost one
+/// How often the notice connection is checked while nothing arrives, and the
+/// first wait before a lost one is opened again
 /// ([`crate::jobs::keep_listening`]). Floor 1: each try is a dial. Cap 5
 /// minutes: until it is open again, nothing said on it is heard.
 pub const LISTEN_CHECK: Number = Number::new("ORDO_LISTEN_CHECK_SECS", Unit::Secs, 5)
+    .at_least(1)
+    .at_most(300);
+/// The longest wait between two tries to open a lost notice connection. The
+/// wait starts at [`LISTEN_CHECK`] and doubles, with a random part, so that
+/// the servers of one deployment do not all dial a database that just came
+/// back. Below [`LISTEN_CHECK`] it counts as that. Floor 1 and cap 5 minutes
+/// for the reasons given there.
+pub const LISTEN_RETRY_MAX: Number = Number::new("ORDO_LISTEN_RETRY_MAX_SECS", Unit::Secs, 30)
     .at_least(1)
     .at_most(300);

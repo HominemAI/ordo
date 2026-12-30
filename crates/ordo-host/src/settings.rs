@@ -1081,6 +1081,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 300"#,
     ),
     s(
+        "ORDO_LISTEN_RETRY_MAX_SECS",
+        "Workers and periods",
+        r#"30 s"#,
+        r#"1 to 300"#,
+    ),
+    s(
         "ORDO_KEYS_REFRESH_SECS",
         "Custody and keys",
         r#"30 s"#,

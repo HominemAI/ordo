@@ -28,6 +28,8 @@ pub(super) async fn spawn_deploy_listener(
     }
     let mut rx = deploy::listen_for_changes(&rt.pg).await;
     let l = Listening::of(rt);
+    // A key changed before the channel opened was not heard.
+    l.keys.read_again();
     // The serving version's functions, read before the first call can come.
     load_served_functions(&l).await;
     // The boot's sweep: a tenant whose database was left behind while this
@@ -68,16 +70,19 @@ pub(super) async fn spawn_deploy_listener(
     let again = ordo_exec::settings::LISTEN_CHECK.checked_duration();
     tokio::spawn(async move {
         // The channel was opened again, and what it missed is not read yet.
-        let mut behind = false;
+        // A time and not a pause: notices that keep coming do not put it off.
+        let mut behind: Option<tokio::time::Instant> = None;
         loop {
             let heard = tokio::select! {
                 heard = rx.recv() => heard,
-                () = tokio::time::sleep(again), if behind => Some(Heard::Reopened),
+                () = tokio::time::sleep_until(behind.unwrap_or_else(tokio::time::Instant::now)),
+                    if behind.is_some() => Some(Heard::Reopened),
             };
             let note = match heard {
                 Some(Heard::Notice(note)) => note,
                 Some(Heard::Reopened) => {
-                    behind = !catch_up(&l, &pins, &rebuild).await;
+                    let done = catch_up(&l, &pins, &rebuild).await;
+                    behind = (!done).then(|| tokio::time::Instant::now() + again);
                     continue;
                 }
                 None => return,
@@ -119,9 +124,8 @@ pub(super) async fn spawn_deploy_listener(
 
 /// Read again everything the notices would have announced, after a time in
 /// which none could be heard: keys, pauses, tenants and members, the active
-/// version and the pins. `false` when the active version could not be read;
-/// nothing else would ever say that one was missed, so it is tried again. The
-/// rest has a refresh of its own.
+/// version and the pins. `false` when any of them could not be read: all are
+/// read again until one pass reads every one.
 async fn catch_up<R, F>(
     l: &Listening,
     pins: &Arc<crate::pin_stream::PinStream>,
@@ -131,12 +135,15 @@ where
     R: Fn(crate::pin_stream::Read) -> F + Clone + Send + Sync + 'static,
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    l.keys.read_again();
+    let mut missed: Vec<String> = Vec::new();
+    if let Err(e) = l.keys.read_now() {
+        missed.push(format!("the keys were not read ({e})"));
+    }
     if let Err(e) = crate::pause::reload(&l.spaces, &l.pool).await {
-        eprintln!("notices: pause register not reloaded ({e}); the refresh tick tries again");
+        missed.push(format!("the pause register was not read ({e})"));
     }
     if let Err(e) = l.pg_bus.refresh().await {
-        eprintln!("notices: live updates not attached yet ({e})");
+        missed.push(format!("live updates are not attached ({e})"));
     }
     if let Err(e) = refresh_access(
         &l.deployment,
@@ -149,7 +156,7 @@ where
     )
     .await
     {
-        eprintln!("notices: the access engine did not rebuild ({e}); the refresh tick tries again");
+        missed.push(format!("the access engine did not rebuild ({e})"));
     }
     let active = crate::versions::Versions::on(&l.pool)
         .active_version()
@@ -162,12 +169,13 @@ where
         // here.
         Ok(_) => match pins.reload().await {
             Ok(read) => rebuild(read).await,
-            Err(e) => eprintln!("pins: not read ({e}); the reconcile tick reads them"),
+            Err(e) => missed.push(format!("the pins were not read ({e})")),
         },
-        Err(e) => {
-            eprintln!("notices: the active version was not read ({e}); tried again");
-            return false;
-        }
+        Err(e) => missed.push(format!("the active version was not read ({e})")),
+    }
+    if !missed.is_empty() {
+        eprintln!("notices: {}; tried again shortly", missed.join("; "));
+        return false;
     }
     println!("notices: caught up on what was not heard");
     true

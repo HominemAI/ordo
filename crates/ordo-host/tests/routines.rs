@@ -3868,7 +3868,11 @@ struct Several {
 const CUT: &str = "cut";
 
 async fn several(db: &str, others: &[&str]) -> Several {
-    let pool = deploy(db, REVIEW_ON_CREATE).await;
+    several_of(db, REVIEW_ON_CREATE, others).await
+}
+
+async fn several_of(db: &str, routine: &str, others: &[&str]) -> Several {
+    let pool = deploy(db, routine).await;
     let own = format!("{db}_cut");
     let admin = Pool::connect(pg_cfg("postgres")).await.expect("pool");
     let _ = admin.rows(&format!("CREATE DATABASE {own}")).await;
@@ -4057,6 +4061,127 @@ async fn a_fault_that_is_no_one_tenants_fails_the_drain() {
     s.pool.rows(&rename("state", "gone")).await.unwrap();
     t.list(&s.pool).await.expect_err("the registry is not read");
     s.pool.rows(&rename("gone", "state")).await.unwrap();
+}
+
+/// Security review of PR 302. The batches cannot be written, in the
+/// deployment's database. The 1 tenant with something to batch was set aside
+/// for it, the idle ones were served, and health said `ok`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fault_of_the_deployments_database_is_never_a_tenants() {
+    let s = several("ordo_rt_routine_control", &["fine"]).await;
+    let t = s.tenants();
+    let listeners = s.rt.triggers.listeners.clone();
+    let version = t.version.clone();
+    let place = "placeOrder($placed: \"2026-01-01T00:00:00Z\")";
+    let drain = |now| t.drain_pass(&s.rt.pool, &listeners, &version, 256, now);
+    drain(100).await.expect("drains");
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+
+    let rename = |from: &str, to: &str| format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+    s.pool
+        .rows(&rename("$triggerbatches", "gone"))
+        .await
+        .unwrap();
+    for now in [101, 102] {
+        let e = drain(now).await.expect_err("the batches are not written");
+        assert!(e.to_string().contains("$triggerbatches"), "{now}: {e}");
+        assert!(t.aside().is_empty(), "{}", t.aside().json());
+    }
+    s.pool
+        .rows(&rename("gone", "$triggerbatches"))
+        .await
+        .unwrap();
+    assert_eq!(drain(103).await.expect("drains").units, 1, "at once");
+}
+
+/// The clock and the batches as the supervisor runs them. A run that cannot
+/// be queued for anybody is the worker's failure and the tick stays due; one
+/// that cannot be queued for 1 tenant is that tenant's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clock_and_the_batches_tell_a_tenants_fault_from_the_deployments() {
+    const EVERY_SECOND: &str = "routine sweep {
+  trigger every 1s
+  run:
+    set orders(status == \"new\") { status: \"seen\" }
+}";
+    let routines = format!("{EVERY_SECOND}\n{REVIEW_ON_CREATE}");
+    let s = several_of("ordo_rt_routine_workers", &routines, &["spoiled", "fine"]).await;
+    let rename = |from: &str, to: &str| format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+    let place = "placeOrder($placed: \"2026-01-01T00:00:00Z\")";
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+
+    let live = s.rt.routines.clone();
+    let workers: Vec<Arc<dyn ordo_host::supervisor::Worker>> = vec![
+        Arc::new(ordo_host::workers::TriggersClock::new(live.clone())),
+        Arc::new(ordo_host::workers::TriggersBatch::new(live.clone())),
+    ];
+    // Batched and registered by hand, so the queue is the only thing gone.
+    let t = live.current();
+    let tenants = t.tenants.clone().expect("tenants");
+    let version = tenants.version.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pass = tenants.drain_pass(&s.pool, &t.listeners, &version, 256, now);
+    pass.await.expect("drains");
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+    let pass = tenants.drain_pass(&s.pool, &t.listeners, &version, 256, now + 5);
+    assert!(pass.await.expect("drains").units > 0);
+    ordo_exec::triggers::register_clock(&s.pool, &t.clock, 0)
+        .await
+        .expect("registered");
+    s.pool.rows(&rename("$triggerruns", "gone")).await.unwrap();
+
+    let sup = ordo_host::supervisor::Supervisor::start(
+        s.pool.clone(),
+        s.rt.keys.clone(),
+        s.rt.deployment.clone(),
+        s.rt.metrics.clone(),
+        s.rt.space.clone(),
+        pg_cfg(&s.dbs[0]),
+        ordo_host::supervisor::Plan {
+            workers,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let names = ["triggers.clock", "triggers.batch"];
+    let shown = |name: &str| sup.health()[name].clone();
+    for name in names {
+        let failed = wait_until(Duration::from_secs(20), || async {
+            shown(name)["failures"].as_u64() >= Some(2)
+        });
+        assert!(failed.await, "{name}: {}", shown(name));
+        let aside = shown(name)["not_done"].clone();
+        let none = aside.as_array().is_none_or(Vec::is_empty);
+        assert!(none, "{name}: {aside}");
+    }
+
+    s.pool.rows(&rename("gone", "$triggerruns")).await.unwrap();
+    s.pool.rows(NO_RUN_FOR_SPOILED).await.expect("the trigger");
+    let queued = || async {
+        let sql =
+            "SELECT DISTINCT \"space\", (\"run_key\" LIKE 'clock-%')::text FROM \"$triggerruns\"";
+        let mut rows = s.pool.rows(sql).await.expect("reads");
+        rows.sort();
+        let cell = |c: &Option<String>| c.clone().unwrap();
+        let rows = rows.iter().map(|r| (cell(&r[0]), cell(&r[1])));
+        rows.collect::<Vec<_>>()
+    };
+    let swept = |space: &str| (space.to_string(), "true".to_string());
+    let all = wait_until(Duration::from_secs(30), || async {
+        let q = queued().await;
+        q.contains(&swept(SPACE)) && q.contains(&swept("fine")) && q.len() > 2
+    });
+    assert!(all.await, "{:?}: {}", queued().await, sup.health());
+    let named = wait_until(Duration::from_secs(20), || async {
+        shown("triggers.clock")["not_done"][0]["space"] == "spoiled"
+    });
+    assert!(named.await, "{}", sup.health());
+    assert!(!queued().await.contains(&swept("spoiled")));
+    stop(Arc::new(sup)).await;
 }
 
 /// A trigger that refuses a queued run of `spoiled` alone.

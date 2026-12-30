@@ -171,7 +171,8 @@ pub const WORKER_QUARANTINE_AFTER: Number =
         .at_least(2)
         .at_most(1000);
 /// The longest wait between two tries of a worker past
-/// [`WORKER_QUARANTINE_AFTER`]. 0 stops such a worker until the next restart.
+/// [`WORKER_QUARANTINE_AFTER`]. 0 stops such a worker until the next restart,
+/// unless it keeps a list the door answers from.
 pub const WORKER_RETRY_MAX: Number = Number::new("ORDO_WORKER_RETRY_MAX_SECS", Unit::Secs, 900)
     .at_least(5)
     .at_most(DAY)

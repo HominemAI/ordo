@@ -127,6 +127,10 @@ pub(super) async fn start_supervisor(
             lists: Some(crate::door_lists::ListWatch {
                 limits,
                 serve,
+                unread: (!rt.second_levels.were_read())
+                    .then_some(crate::door_lists::SECOND_STEP_JOB)
+                    .into_iter()
+                    .collect(),
                 node: rt.node_status.clone(),
                 stream: rt.access.recorder.clone(),
             }),

@@ -8,7 +8,7 @@ Owner, 2026-12-30:
 
 - "Retries should be allowed for the possibility of self-heal."
 - "Restarting a whole system for 1 worker is not effective design."
-- A replica whose list of revoked sessions, members or paused tenants is stale stops taking traffic: "yes, as long as others are serving correctly." So it leaves traffic only while at least 1 other replica is fresh. If every replica is stale, or there is 1 replica, it keeps serving and the state is recorded. A setting keeps it serving regardless.
+- A replica whose list of revoked sessions, members or paused tenants is stale stops taking traffic: "yes, as long as others are serving correctly." So it leaves traffic only while at least 1 other replica serves with fresh lists. If every replica is stale, or there is 1 replica, it keeps serving and the state is recorded. A setting keeps it serving regardless.
 - A leader whose leader-only job keeps failing gives leadership to another replica, once per replica per job: "yes".
 - A stale security list is written to the deployment's security events: "yes". 2 entries per episode: went stale, and recovered.
 - The split-out jobs are `sessions.sweep`, `live-updates.refresh` and `quotas.refresh`: "ok".
@@ -122,36 +122,42 @@ As built (`ordo-host/src/door_lists.rs`).
 
 - The 4 lists: `revoked-sessions`, `members`, `paused-tenants`, `second-step-levels`. Since C4 one job reads each and does nothing else. So a list is as old as its job's last pass that worked, and the stores keep no time of their own.
 - A list past its limit is stale. The limits are `ORDO_SESSIONS_STALE_SECS`, `ORDO_MEMBERS_STALE_SECS`, `ORDO_PAUSES_STALE_SECS` and `ORDO_SECOND_STEP_STALE_SECS`: 300, floor 2 reads of that list, cap 86400. One that is not set is 300 or 2 reads, the longer, so a deployment with a long period still boots.
-- Each replica writes its stale lists into its `$nodes` row (`stale_lists`), by the database's clock.
-- `/health/ready` answers 503 for `workers` only when a list here is stale and a live row says another replica has none stale. A replica of an older Ordo writes nothing there, and is not counted as fresh.
+- Each replica writes its stale lists into its `$nodes` row (`stale_lists`), by the database's clock. An empty list is a claim: this process watches all 4 lists, each is fresh, and its other readiness checks pass. A process that cannot claim it writes NULL. So does one that has just started and one that has begun to stop.
+- `/health/ready` answers 503 for `workers` only when a list here is stale and a row makes that claim. The row must have been written within 1 beat and 2 s.
+- `lists_at` is the time of the beat that wrote `stale_lists`. An older Ordo that takes the row over, after a rollback under the same `ORDO_REPLICA_ID`, moves `seen_at` alone. Then the claim is not believed.
+- A list the boot could not read is stale from the start (`age_secs` null). The boot refuses without the other 3, so this is `second-step-levels`.
+- Ages are by the process's monotonic clock, so a clock set back does not keep a list fresh.
 - If every replica is stale, or there is 1, they serve and `/health/deep` is `degraded`.
 - `ORDO_SERVE_WHEN_STALE` (off) keeps a stale replica in traffic regardless. The 503 text names it.
 - Any other job past the failure limit makes `/health/deep` `degraded` and is named there. It never causes a 503. Proven before the change: a failing `auth.ceremony.sweep` answered 503.
 - 2 security events for each episode, kind `door-list`: `stale` and `recovered`, in the deployment's stream. A replica that stops while stale writes no `recovered`.
-- "Serving correctly" is read as: alive, and no stale list. A replica that fails another readiness check still counts as fresh.
-- A process whose `ORDO_WORKERS` leaves a refresh job out is not watched for that list.
+- "Serving correctly" is read as: ready by every other check, with all 4 lists fresh. The first build read it as alive with no stale list. A process that runs jobs only then counted as fresh, and the only door left traffic: a full outage (security review of PR 302).
+- A process whose `ORDO_WORKERS` leaves a refresh job out never counts as fresh for others. It is not watched for that list itself, so do not route traffic to it.
+- A replica that is killed still counts for up to 1 beat and 2 s.
 - One tenant whose members cannot be read is still `ORDO_DOOR_STALE_GRACE_SECS`'s business. It does not make the member list stale.
 - Files: `ordo-host/src/door_lists.rs`, `ordo-host/src/serve.rs`, `ordo-host/src/supervisor.rs`, `ordo-host/src/runtime/supervisor.rs`, `ordo-pool/src/nodes.rs`, `ordo-metrics/src/node_status.rs`, `ordo-secevent/src/event.rs`.
-- Tests (`tests/supervisor.rs`): `a_failing_job_that_protects_nothing_leaves_the_replica_in_traffic`, `a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh`, `a_setting_keeps_a_stale_replica_in_traffic`.
+- Tests (`tests/supervisor.rs`): `a_failing_job_that_protects_nothing_leaves_the_replica_in_traffic`, `a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh`, `a_setting_keeps_a_stale_replica_in_traffic`, `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`, `a_row_that_does_not_say_so_now_is_no_fresh_replica`, `a_list_the_boot_could_not_read_is_stale_from_the_start`. With 3 processes (`tests/runtime.rs`): `a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process`.
 - Removes F5, and the outage in F1.
 
 ### C2. A failing job keeps trying; it never ends. Size M.
 - The loop no longer returns. After `ORDO_WORKER_QUARANTINE_AFTER` counted failures the wait keeps doubling past the job's own tick, up to a ceiling.
 - Setting: `ORDO_WORKER_RETRY_MAX_SECS`, default 900, floor 5, cap 86400. Each wait is spread by up to 20% at random so replicas do not retry in step.
 - The 4 refresh jobs of C1 never wait longer than their own period. They are cheap reads, and their age is what readiness measures.
-- One success puts the job back on its cadence, under the reset rule already there (`supervisor.rs:1048`).
+- One success puts the job back on its cadence and ends the count, so the next failure waits 1 backoff. The first build kept the count for 64 s more, and a failure in that time waited up to 15 minutes.
 - `quarantined` stays in the health answer and means "past the limit, retrying slowly". Beside it: `failing_since_secs`, `next_try_secs`, and the last error in `reason`.
 - Log: one line when it passes the limit, one for each slow wait, one when it recovers.
-- 0 stops a quarantined job until the next restart, as before.
+- 0 stops a quarantined job until the next restart, as before. The 4 refresh jobs of C1 never stop, whatever the setting: a single replica would answer from a frozen deny list.
 - Files: `ordo-host/src/supervisor.rs` (`worker_loop`, `fail`, `retry_wait`), `ordo-host/src/worker.rs` (`Timing`), `settings_declared.rs`, `docs/plan-runtime.md` §3.3, `docs/howto-operating.md`.
-- Tests (`ordo-host/tests/supervisor.rs`): a job that fails 12 times then succeeds is running again with no restart. The wait never passes the ceiling. A refresh job that fails for a day logs about 100 lines, not 5760.
+- Tests (`ordo-host/tests/supervisor.rs`): a job that fails 12 times then succeeds is running again with no restart. The wait never passes the ceiling. A refresh job that fails for a day logs about 100 lines, not 5760. `after_a_pass_that_works_the_next_failure_waits_briefly`, `a_job_that_keeps_a_door_list_never_stops_for_good`.
 - Removes the restart from every finding.
 
 ### C3. One tenant fails alone in the jobs that walk tenants. Size M.
 As built. The rule is in one place, `ordo-host/src/set_aside.rs`.
 
 - A tenant whose work fails is set aside and tried again after 2, 4, 8 s and on, up to `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60, floor 1, cap 86400). A tenant turned away because its pool is full is tried again the next second.
-- The pass fails for 2 reasons only. The deployment's own database does not answer. Or every tenant is set aside, for a fault that is not its own database being away.
+- The pass fails for 2 reasons only. The deployment's own database is at fault. Or every tenant is set aside, for a fault that is not its own database being away.
+- Which database failed is known from the call, not from a probe (`DrainFault`). A fault of the deployment's database is the job's, after the other tenants had their turn. The exception is an answer about the row itself: a constraint, a value that does not fit, a trigger that raised. That is the tenant's.
+- The first build asked the database whether it answers, with a read. Batches that could not be written were then the fault of each tenant that had one, the idle tenants were served, and health said `ok`.
 - "Every visited tenant failed" was the first rule, and it is wrong for the drain. An idle tenant is visited less often, so the broken one can be the only one visited.
 - `triggers.drain`: proven before the change with an entry that does not decode, and with a tenant database that stopped taking connections. Each ended the pass.
 - `usage.rollup`: a tenant that cannot be read gets a `$usage_gaps` row and the loop goes on.
@@ -162,7 +168,7 @@ As built. The rule is in one place, `ordo-host/src/set_aside.rs`.
 - At boot, a tenant whose listeners cannot be registered is logged and left to the drain. It refused the boot before.
 - `/health/deep` has `not_done: [{space, since_secs, next_try_secs, reason}]` under the job. The gauge is `ordo_worker_tenants_set_aside{worker}`. The log has one line when a tenant is set aside and one when it is served again.
 - Files: `ordo-host/src/set_aside.rs`, `ordo-host/src/routines.rs`, `ordo-host/src/workers.rs`, `ordo-exec/src/triggers.rs`, `ordo-host/src/tenant_ops/create.rs`, `ordo-pool/src/lib.rs`.
-- Tests: `one_tenants_fault_does_not_keep_the_drain_from_the_others`, `a_fault_that_is_no_one_tenants_fails_the_drain`, `one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back` (`tests/routines.rs`), `a_tenant_that_cannot_be_measured_leaves_a_gap_and_the_others_a_row` (`tests/usage.rs`), `a_setup_that_cannot_be_marked_stuck_keeps_no_other_back` (`tests/provision_own.rs`).
+- Tests: `one_tenants_fault_does_not_keep_the_drain_from_the_others`, `a_fault_that_is_no_one_tenants_fails_the_drain`, `one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back`, `a_fault_of_the_deployments_database_is_never_a_tenants`, `the_clock_and_the_batches_tell_a_tenants_fault_from_the_deployments` (`tests/routines.rs`), `a_tenant_that_cannot_be_measured_leaves_a_gap_and_the_others_a_row` (`tests/usage.rs`), `a_setup_that_cannot_be_marked_stuck_keeps_no_other_back` (`tests/provision_own.rs`).
 - Removes F1's cause and the first half of F3.
 
 ### C4. Split what protects from what tidies. Size S.
@@ -182,12 +188,13 @@ As built.
 
 - Counts that were not written go back into the ledger, and the next pass writes them. Memory is bounded by the number of tenants, because counts add. They are booked in the period they are written in.
 - `usage::add_replica` adds to an existing row, checked. So a retry of a row that was written would count twice.
-- One pass is one transaction. A tenant whose row is refused undoes its own row and is put back; the others are written.
+- One pass is one transaction. A tenant whose row is refused undoes its own row, is put back and is named as `not_done`. The others are written, their periods close and the quotas are re-read.
 - A commit that fails can have been made. The transaction's id is kept and the database is asked how it ended (`Pool::outcome`, `pg_xact_status`) before anything is put back.
 - On shutdown, counts still unwritten become a `$usage_gaps` row for each tenant, with the numbers in its reason, or a log line if that cannot be written.
 - A server that is killed still loses what it counted since its last pass.
+- Known limit: after a failover to a standby that had not received the commit, the new primary can give the same transaction id to another transaction. If that one committed, 1 flush is taken as written and is lost.
 - Files: `ordo-metrics/src/metrics.rs`, `ordo-host/src/workers.rs`, `ordo-pool/src/usage.rs`, `ordo-pool/src/lib.rs`.
-- Tests: `counts_that_could_not_be_written_are_written_later_and_once`, `counts_still_unwritten_at_shutdown_are_a_gap` (`tests/usage.rs`), `how_a_transaction_ended_can_be_asked_afterwards` (`ordo-exec/tests/pool.rs`).
+- Tests: `counts_that_could_not_be_written_are_written_later_and_once`, `counts_still_unwritten_at_shutdown_are_a_gap`, `one_refused_usage_row_keeps_nothing_from_the_other_tenants` (`tests/usage.rs`), `how_a_transaction_ended_can_be_asked_afterwards` (`ordo-exec/tests/pool.rs`).
 - Removes F6.
 
 ### C6. A leader whose leader-only job keeps failing gives leadership away. Size M.
@@ -244,6 +251,7 @@ C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. 
 |---|---|---|
 | C1 | A shared cause (the deny list table cannot be read on any replica) makes every list stale at once | They keep serving, because no replica is fresh, and health says `degraded`. Somebody signed out elsewhere may be served meanwhile. The security events say from when to when |
 | C1 | Flap: ready, not ready, ready | Age only falls on a good read and only passes the limit after `limit` seconds with none. A job that alternates never reaches it |
+| C1 | A process that cannot serve is taken for a fresh replica, and nobody serves | The row claims it only when the process watches all 4 lists and is ready |
 | C2 | Retry storm as a database returns | Waits are spread by 20%. A job past the limit makes 1 pass per wait |
 | C2 | A job retrying forever hides that it is broken | `failing_since` on health, the gauge, `degraded`, and C9 on every replica |
 | C2 | The ceiling makes a short fault cost 15 minutes | The wait grows by doubling from the tick. 15 minutes is reached only after about 15 minutes of failing |

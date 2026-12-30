@@ -6,7 +6,7 @@
 //! Such a tenant is set aside, tried again more and more slowly up to
 //! [`WORKER_TENANT_RETRY_MAX`], and named on `/health/deep` under the worker.
 //! The pass goes on with the others. The worker itself fails only for what is
-//! not one tenant's: the deployment's own database does not answer
+//! not one tenant's: a fault of the deployment's own database
 //! ([`SetAside::take`]), or no tenant's work can be done
 //! ([`SetAside::holds_all`]).
 
@@ -28,6 +28,30 @@ pub(crate) async fn answers(pool: &Pool) -> bool {
     tokio::time::timeout(Duration::from_secs(2), pool.rows(writes))
         .await
         .is_ok_and(|r| r.is_ok_and(|rows| !rows.is_empty()))
+}
+
+/// Whether the deployment's database refused what one tenant asked of it, and
+/// not the work of every tenant: the tenant's own data, or a wait for itself.
+/// Anything else it answers (a table that is gone, no more room, no
+/// permission) it would answer to them all.
+pub(crate) fn is_the_rows(e: &PoolError) -> bool {
+    match e {
+        PoolError::Arithmetic(_)
+        | PoolError::CheckViolation(_)
+        | PoolError::InvalidInput(_)
+        | PoolError::Serialization(_)
+        | PoolError::RetryExhausted { .. }
+        | PoolError::SpaceSaturated
+        | PoolError::NewerForm(_) => true,
+        PoolError::Db(d) => match d.sqlstate() {
+            // A constraint, or a trigger that raised.
+            Some(code) => code.starts_with("23") || code == "P0001",
+            // With no driver error under it, it is this platform's own word
+            // on what it read.
+            None => d.cause().is_none(),
+        },
+        _ => false,
+    }
 }
 
 /// Why a tenant's work was not done.
@@ -56,8 +80,10 @@ struct Aside {
 /// tenant's next pass that works, or with the tenant.
 pub struct SetAside {
     worker: &'static str,
-    /// [`WORKER_TENANT_RETRY_MAX`].
+    /// [`WORKER_TENANT_RETRY_MAX`], or the worker's own period where it tries
+    /// every tenant on each pass.
     longest: u64,
+    each_pass: bool,
     all: Mutex<BTreeMap<String, Aside>>,
     /// Every tenant was set aside at the last look, so the fault is the
     /// worker's. Its own slower tries are then the pace, and each visits
@@ -70,8 +96,18 @@ impl SetAside {
         SetAside {
             worker,
             longest: WORKER_TENANT_RETRY_MAX.checked(),
+            each_pass: false,
             all: Mutex::default(),
             everyone: AtomicBool::new(false),
+        }
+    }
+
+    /// For a worker that tries every tenant each `period`, whatever failed.
+    pub fn each_pass(worker: &'static str, period: Duration) -> SetAside {
+        SetAside {
+            longest: period.as_secs().max(1),
+            each_pass: true,
+            ..SetAside::new(worker)
         }
     }
 
@@ -92,28 +128,35 @@ impl SetAside {
         all.into_iter().partition(|s| self.rests(s, now))
     }
 
-    /// `space`'s work failed with `e`, over its `own` database when that is
-    /// not known to be the deployment's. Set it aside, or answer `e` back:
-    /// the deployment's database does not answer, so the fault is not this
-    /// tenant's.
+    /// `space`'s work failed with `e` in the database `at`. Set it aside, or
+    /// answer `e` back: `at` is the deployment's own database, and the fault
+    /// is not one tenant's ([`is_the_rows`]). An idle tenant would not have
+    /// met it, so that others were served says nothing about it.
     pub async fn take(
         &self,
         control: &Pool,
-        own: Option<&Pool>,
+        at: &Pool,
         space: &str,
         e: PoolError,
         now: u64,
     ) -> Result<(), PoolError> {
-        if !answers(control).await {
+        let own = !at.same_database(control);
+        if (!own && !is_the_rows(&e)) || !answers(control).await {
             return Err(e);
         }
-        let why = match (e.class(), own) {
-            (FaultClass::Busy, _) => Why::Busy,
-            (_, Some(own)) if !answers(own).await => Why::Away,
+        let why = match e.class() {
+            FaultClass::Busy => Why::Busy,
+            _ if own && !answers(at).await => Why::Away,
             _ => Why::Broken,
         };
         self.put(space, e.to_string(), why, now);
         Ok(())
+    }
+
+    /// `space`'s work failed with `e`, where the same work was done for
+    /// others in the same pass: the fault is its own.
+    pub fn alone(&self, space: &str, e: &PoolError, now: u64) {
+        self.put(space, e.to_string(), Why::Broken, now);
     }
 
     /// `space`'s own database could not be reached at all.
@@ -136,14 +179,22 @@ impl SetAside {
             a.next_at = now + 1;
         } else {
             a.tries = a.tries.saturating_add(1);
-            a.next_at = now + triggers::backoff_secs(a.tries, self.longest);
+            a.next_at = now
+                + match self.each_pass {
+                    true => self.longest,
+                    false => triggers::backoff_secs(a.tries, self.longest),
+                };
             // Once, and not at each try: `/health/deep` has the rest.
             if !a.said {
                 a.said = true;
+                let paced = match self.each_pass {
+                    true => String::new(),
+                    false => format!(" ({})", WORKER_TENANT_RETRY_MAX.name),
+                };
                 eprintln!(
-                    "worker {}: {space} is set aside and tried again up to every {} s ({}). \
+                    "worker {}: {space} is set aside and tried again at least every {} s{paced}. \
                      The other tenants go on — {reason}",
-                    self.worker, self.longest, WORKER_TENANT_RETRY_MAX.name
+                    self.worker, self.longest
                 );
             }
         }

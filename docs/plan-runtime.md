@@ -1315,12 +1315,13 @@ effective design."
 
 - Each wait is twice the one before, past the worker's own tick, up to
   `ORDO_WORKER_RETRY_MAX_SECS` (900). Less up to a fifth at random, so the
-  replicas do not try together. 0 restores the stop.
-- One pass that works puts the worker back on its cadence. The counter then
-  resets under the rule above.
+  replicas do not try together. 0 restores the stop, except for the 4
+  workers below.
+- One pass that works puts the worker back on its cadence and clears the
+  counter, so the next failure waits 1 backoff.
 - The 4 workers that re-read the lists the door answers from keep their own
-  period (`Worker::keeps_its_period`). They are cheap reads and their age is
-  what matters.
+  period (`Worker::keeps_its_period`) and never stop. They are cheap reads
+  and their age is what matters.
 - `/health/deep` has `quarantined`, `reason`, `failing_since_secs` and
   `next_try_secs`. The log has one line for each slow wait, so a dependency
   that stays broken does not hide every other fault.
@@ -1332,14 +1333,14 @@ effective design."
 
 **Readiness asks about the lists the door answers from, not about workers.**
 Until 2026-12-30 any quarantined worker answered 503 on `/health/ready`. Now
-only a list past its age does, and only while another replica is fresh
-(`door_lists.rs`). A quarantined worker makes `/health/deep` say `degraded`.
+only a list past its age does, and only while another replica is ready and
+has every list fresh (`door_lists.rs`). A quarantined worker makes `/health/deep` say `degraded`.
 
 **One tenant fails alone.** A worker that walks tenants sets aside the one
 whose work fails, tries it again more and more slowly up to
 `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60), names it as `not_done` on
 `/health/deep`, and serves the others (`set_aside.rs`). The worker fails only
-when the deployment's database does not answer, or when every tenant is set
+for a fault of the deployment's database, or when every tenant is set
 aside for a fault other than its own database being away.
 
 The design is `docs/plan-host-jobs.md`.

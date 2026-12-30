@@ -468,9 +468,12 @@ Point a Kubernetes readiness probe at this endpoint (see
     members, paused tenants and second-step levels. A list is stale past
     `ORDO_SESSIONS_STALE_SECS`, `ORDO_MEMBERS_STALE_SECS`,
     `ORDO_PAUSES_STALE_SECS` or `ORDO_SECOND_STEP_STALE_SECS` (300 s each by
-    default). A stale replica fails this check only while another replica
-    is fresh. If all are stale, or there is 1 replica, it keeps serving and
-    `/health/deep` says `degraded`. `ORDO_SERVE_WHEN_STALE=on` keeps it
+    default), and from the start when the boot could not read it. A stale
+    replica fails this check only while another replica serves: ready by
+    every other check, with all 4 lists fresh. A process whose
+    `ORDO_WORKERS` leaves one of the 4 refresh workers out never counts as
+    one. If no other serves, this one keeps serving and `/health/deep` says
+    `degraded`. `ORDO_SERVE_WHEN_STALE=on` keeps it
     serving in every case. Any other failing worker is named here and fails
     nothing. A process with no supervisor passes.
   - `deploy_path`: the database role this deployment connects as can
@@ -510,11 +513,11 @@ Point a Kubernetes readiness probe at this endpoint (see
   - The deployment's key provider type (e.g., `TestProvider`).
   - Whether the database and key provider are reachable.
   - `database.busy`: `null`, or since when the database has been busy for the background workers of this server, and which ones. It appears after `ORDO_WORKER_BUSY_RAISE_SECS` (60 s by default), with one line in the service log that starts `database busy:`. A second line says when it is over. `status` is `degraded` meanwhile. `/health/ready` has no such entry, and its own database check is unchanged.
-  - `stale_lists`: each list the door answers from that is past its age, with `list`, `job`, `age_secs`, `limit_secs`, `setting` and `reason`. Empty is the ordinary answer. The deployment's security events have a `door-list` entry when a list goes stale and one when it recovers. Between the 2, that replica may have served somebody who was signed out or removed elsewhere.
+  - `stale_lists`: each list the door answers from that is past its age, with `list`, `job`, `age_secs`, `limit_secs`, `setting` and `reason`. `age_secs` is `null` for a list that was never read since the boot. Empty is the ordinary answer. The deployment's security events have a `door-list` entry when a list goes stale and one when it recovers. Between the 2, that replica may have served somebody who was signed out or removed elsewhere.
   - `status` is `degraded` while a list is stale or any worker is `quarantined`.
   - Each worker's own counts under `workers`. `busy` is how many of its passes a busy database turned away. Those are tried again, are not in `failures`, and never quarantine the worker. A pass that failed while the database was away or read-only is in `failures`, and does not count toward quarantine either.
-    - `quarantined` is `true` for a worker that failed `ORDO_WORKER_QUARANTINE_AFTER` times in a row (10 by default). It keeps trying, each wait twice the one before, up to `ORDO_WORKER_RETRY_MAX_SECS` (900 s by default). `reason` is the last error, `failing_since_secs` when the failures began and `next_try_secs` when it tries next, both in Unix seconds. One pass that works clears all of it. The service log has a line for each slow try and one when it works again. **You need no restart.** Mend the cause and wait for the next try. With `ORDO_WORKER_RETRY_MAX_SECS=0` the worker stops instead, `enabled` is `false`, and only a restart starts it.
-    - `not_done` lists the tenants a worker set aside because their own work fails: `space`, `since_secs`, `next_try_secs` and `reason`. The other tenants are served. Each is tried again up to every `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60 s by default). It is absent when there are none.
+    - `quarantined` is `true` for a worker that failed `ORDO_WORKER_QUARANTINE_AFTER` times in a row (10 by default). It keeps trying, each wait twice the one before, up to `ORDO_WORKER_RETRY_MAX_SECS` (900 s by default). `reason` is the last error, `failing_since_secs` when the failures began and `next_try_secs` when it tries next, both in Unix seconds. One pass that works clears all of it. The service log has a line for each slow try and one when it works again. **You need no restart.** Mend the cause and wait for the next try. With `ORDO_WORKER_RETRY_MAX_SECS=0` the worker stops instead, `enabled` is `false`, and only a restart starts it. The 4 workers that re-read the lists the door answers from never stop.
+    - `not_done` lists the tenants a worker set aside because their own work fails: `space`, `since_secs`, `next_try_secs` and `reason`. The other tenants are served. Each is tried again up to every `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60 s by default). It is absent when there are none. A fault of the deployment's own database is not a tenant's: the worker itself fails, with the reason.
   - The current program version and op count.
   - Shape verification status: which ops were verified, which have no result shape (writes, deletes), which could not be posed to the database, and any live-schema drift.
 - If drift is present, the deployment is serving but the database schema does not match what the program asserts. This happens if a deployment was pinned (booted directly without a registry) and later the database drifted, or if a schema change was applied after the program was deployed.

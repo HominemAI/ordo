@@ -238,7 +238,8 @@ impl Worker for TenantSetupSweep {
             self.aside
                 .keep(swept.unmarked.iter().map(|(id, _)| id.as_str()));
             for (id, e) in swept.unmarked {
-                self.aside.take(&ctx.pool, None, &id, e, ctx.now()).await?;
+                let control = &ctx.pool;
+                self.aside.take(control, control, &id, e, ctx.now()).await?;
             }
             Ok(if swept.started == 0 {
                 Progress::idle()

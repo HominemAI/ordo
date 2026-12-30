@@ -2764,6 +2764,83 @@ async fn a_list_limit_under_2_reads_refuses_the_boot_by_name() {
     );
 }
 
+/// 3 processes of one deployment: 2 with a door, and one that runs a single
+/// job and takes no traffic. One door's deny list goes stale. It leaves
+/// traffic while the other door serves, and comes back the moment that one
+/// begins to stop, though the third process is still up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process() {
+    const DB: &str = "ordo_rt_host_two_doors";
+    // The view below stays behind in the database.
+    let _ = (Pg {
+        db: DB.into(),
+        ..Pg::default()
+    })
+    .exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    custody_only(DB).await;
+    let start = |name: &str, stale_secs: &str, timeout_ms: &str, workers: Option<&str>| {
+        let port = free_port();
+        let mut c = host(DB, port);
+        c.env("ORDO_REPLICA_ID", name)
+            .env("ORDO_AUTH_METHODS", "password")
+            .env("ORDO_PG_POOL_SIZE", "4")
+            .env("ORDO_NODE_BEAT_SECS", "1")
+            .env("ORDO_WORKER_SESSIONS_REFRESH_TICK_MS", "200")
+            .env("ORDO_SESSIONS_STALE_SECS", stale_secs)
+            .env("ORDO_PG_STATEMENT_TIMEOUT_MS", timeout_ms);
+        if let Some(workers) = workers {
+            c.env("ORDO_WORKERS", workers);
+        }
+        let mut child = c.spawn().expect("spawn");
+        wait_for_live(port, &mut child);
+        (port, child)
+    };
+    let (stale, mut stale_child) = start("stale", "2", "1000", None);
+    let (good, mut good_child) = start("good", "20", "30000", None);
+    let (_, mut jobs_child) = start("jobs", "20", "30000", Some("usage.rollup"));
+    let ready = |port| request(port, "GET", "/health/ready", &[], "").0;
+    assert_eq!((ready(stale), ready(good)), (200, 200));
+
+    // The deny list takes 1.5 s to read, longer than 1 replica waits.
+    let pool = Pool::connect(cfg(DB)).await.expect("pool");
+    pool.rows(
+        "ALTER TABLE \"$sessionrevocation\" RENAME TO \"sessions_real\"; \
+         CREATE VIEW \"$sessionrevocation\" AS \
+           WITH slow AS MATERIALIZED (SELECT pg_sleep(1.5)) \
+           SELECT r.* FROM slow LEFT JOIN \"sessions_real\" r ON true",
+    )
+    .await
+    .expect("the slow list");
+    let becomes = |port, status: u16| {
+        let until = Instant::now() + Duration::from_secs(40);
+        while ready(port) != status {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    };
+    let left = becomes(stale, 503);
+    let other = ready(good);
+    kill(&mut good_child, "TERM");
+    let _ = good_child.wait();
+    let back = becomes(stale, 200);
+    // Still so when the row of the one that stopped is long gone.
+    std::thread::sleep(Duration::from_secs(6));
+    let stays = ready(stale);
+    let up = jobs_child.try_wait().expect("asked").is_none();
+    for child in [&mut stale_child, &mut jobs_child] {
+        kill(child, "TERM");
+        let _ = child.wait();
+    }
+    assert!(left, "the stale replica never left traffic");
+    assert_eq!(other, 200, "the fresh replica serves");
+    assert!(back, "nobody serves");
+    assert_eq!(stays, 200, "it left traffic to a process with no door");
+    assert!(up, "the job process stopped by itself");
+}
+
 /// **What tidies does not stop what protects.** The sweep of idle renewals
 /// fails, no expired row can be deleted, and the quotas cannot be read. The
 /// deny list still picks up a session another replica ended, and usage is

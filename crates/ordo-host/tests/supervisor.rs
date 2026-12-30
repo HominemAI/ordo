@@ -1921,9 +1921,23 @@ async fn watching(
     serve: bool,
     stream: Arc<ordo_secevent::Recorder>,
 ) -> Arc<Supervisor> {
+    watching_as(rt, db, (jobs, None), rt.node_status.clone(), serve, stream).await
+}
+
+/// [`watching`], as another process of the deployment: under its own `node`,
+/// with the jobs `ORDO_WORKERS` allows it.
+async fn watching_as(
+    rt: &runtime::Runtime,
+    db: &str,
+    (jobs, allow): (Vec<Arc<dyn Worker>>, Option<Vec<String>>),
+    node: Arc<ordo_host::node_status::NodeStatus>,
+    serve: bool,
+    stream: Arc<ordo_secevent::Recorder>,
+) -> Arc<Supervisor> {
     use ordo_host::door_lists::{ListWatch, DOOR_LISTS};
     let plan = Plan {
         workers: jobs,
+        allow,
         timing: ordo_host::supervisor::Timing {
             backoff_unit: Duration::from_millis(5),
             leader_tick: Duration::from_millis(100),
@@ -1932,7 +1946,8 @@ async fn watching(
         lists: Some(ListWatch {
             limits: DOOR_LISTS.iter().map(|l| (l.job, 1)).collect(),
             serve,
-            node: rt.node_status.clone(),
+            unread: vec![],
+            node,
             stream,
         }),
         ..Plan::default()
@@ -2063,6 +2078,254 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
     assert_eq!(words, ["stale", "recovered"], "{acts:?}");
     assert!(acts[0].1.contains("list=revoked-sessions"), "{acts:?}");
     assert!(acts[0].1.contains(&format!("node={me}")), "{acts:?}");
+}
+
+/// This replica with a stale list, and what it does about its traffic. The
+/// other processes are `another_process`es over the same deployment.
+async fn stale_door(db: &str) -> (runtime::Runtime, Arc<Supervisor>) {
+    deployment_ready(db).await;
+    let rt = runtime::assemble(config(db)).await.expect("assembles");
+    ordo_exec::nodes::ensure_table(&rt.pool)
+        .await
+        .expect("$nodes");
+    rt.pool.rows("TRUNCATE \"$nodes\"").await.unwrap();
+    let jobs: Vec<Arc<dyn Worker>> = vec![Named::new("sessions.refresh", true)];
+    let sup = watching(&rt, db, jobs, false, Default::default()).await;
+    let is_stale = || sup.stale_lists()[0]["list"] == "revoked-sessions";
+    assert!(wait_for(Duration::from_secs(20), is_stale).await);
+    (rt, sup)
+}
+
+fn every_list() -> Vec<Arc<dyn Worker>> {
+    let lists = ordo_host::door_lists::DOOR_LISTS.iter();
+    lists.map(|l| Named::new(l.job, false) as _).collect()
+}
+
+/// Another process of `rt`'s deployment, whose health checks ask `keys`.
+async fn another_process(
+    rt: &runtime::Runtime,
+    db: &str,
+    name: &str,
+    allow: Option<Vec<String>>,
+    keys: Arc<dyn ordo_crypto::KeyProvider>,
+) -> (
+    Arc<ordo_host::node_status::NodeStatus>,
+    Arc<Supervisor>,
+    ordo_host::serve::PlatformState,
+) {
+    let beat = Duration::from_secs(1);
+    let node = ordo_host::node_status::NodeStatus::new(rt.pool.clone(), name.into(), beat);
+    let mut jobs = every_list();
+    jobs.push(Named::new("triggers.batch", false));
+    let sup = watching_as(
+        rt,
+        db,
+        (jobs, allow),
+        node.clone(),
+        false,
+        Default::default(),
+    )
+    .await;
+    node.write().await;
+    let mut door = rt.platform.clone();
+    door.keys = keys;
+    let door = door.with_supervisor(sup.clone());
+    (node, sup, door)
+}
+
+/// Whether the replica leaves traffic within 2 s: long enough for several
+/// looks of every process.
+async fn leaves(rt: &runtime::Runtime, others: &[&ordo_host::node_status::NodeStatus]) -> bool {
+    let sup = rt.platform.supervisor.as_ref().expect("a supervisor");
+    for _ in 0..20 {
+        for node in others {
+            node.write().await;
+        }
+        if matches!(
+            sup.traffic().await,
+            ordo_host::door_lists::Traffic::Leaves(_)
+        ) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// Security review of PR 302. A process that runs only trigger jobs takes no
+/// traffic and reads none of the door's lists. Its row said "no list is
+/// stale", so the only replica with a door left traffic: a full outage. And
+/// a replica another readiness check fails is not "serving correctly".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve() {
+    const DB: &str = "ordo_rt_sup_stale_peers";
+    let (mut rt, sup) = stale_door(DB).await;
+    rt.platform = rt.platform.clone().with_supervisor(sup.clone());
+
+    let only = Some(vec!["triggers.batch".to_string()]);
+    let (jobs, jobs_sup, _door) =
+        another_process(&rt, DB, "jobs-only", only, rt.keys.clone()).await;
+    assert!(!leaves(&rt, &[&jobs]).await, "a process with no lists");
+
+    let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
+    let wrong = ordo_crypto::LocalKeyProvider::from_master([9; 32], Box::new(store));
+    let wrong = Arc::new(wrong);
+    let (locked, locked_sup, _door) = another_process(&rt, DB, "locked", None, wrong).await;
+    let both = [&*jobs, &*locked];
+    assert!(!leaves(&rt, &both).await, "a replica with no custody");
+    let all = ordo_exec::nodes::live(&rt.pool).await.expect("read");
+    for name in ["jobs-only", "locked"] {
+        let row = all.iter().find(|n| n.node == name).expect("its row");
+        assert_eq!(row.stale_lists, None, "{name}");
+    }
+
+    let (good, good_sup, _door) = another_process(&rt, DB, "good", None, rt.keys.clone()).await;
+    assert!(leaves(&rt, &[&good]).await, "one that serves");
+    // It begins to stop, and is not one to leave the traffic to.
+    good.stopping().await;
+    assert!(!leaves(&rt, &[&good]).await, "one that is stopping");
+    for s in [sup, jobs_sup, locked_sup, good_sup] {
+        s.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+/// What a row does not say now is not known: one written by an Ordo older
+/// than the lists, a newer Ordo's row an older one took over under the same
+/// `ORDO_REPLICA_ID`, and one whose last beat did not come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_does_not_say_so_now_is_no_fresh_replica() {
+    use ordo_exec::nodes;
+    const DB: &str = "ordo_rt_sup_stale_rows";
+    let (mut rt, sup) = stale_door(DB).await;
+    rt.platform = rt.platform.clone().with_supervisor(sup.clone());
+    let older = |node: &str| {
+        format!(
+            "INSERT INTO \"$nodes\" (\"node\", \"serving\", \"caught_up\", \"held\", \
+               \"retrying\", \"sweep_ms\", \"beat_secs\", \"seen_at\") \
+             VALUES ('{node}', '1', '1', '[]', false, 0, 5, \
+               extract(epoch from clock_timestamp())::bigint + 1) \
+             ON CONFLICT (\"node\") DO UPDATE SET \"seen_at\" = EXCLUDED.\"seen_at\""
+        )
+    };
+    let fresh = nodes::Node {
+        node: "fixed".into(),
+        beat_secs: 5,
+        stale_lists: Some(vec![]),
+        ..nodes::Node::default()
+    };
+    rt.pool.rows(&older("never-said")).await.unwrap();
+    assert!(!leaves(&rt, &[]).await, "an older Ordo's row");
+
+    nodes::beat(&rt.pool, &fresh).await.unwrap();
+    assert!(leaves(&rt, &[]).await, "a row that says so");
+    rt.pool.rows(&older("fixed")).await.unwrap();
+    assert!(!leaves(&rt, &[]).await, "rolled back, under the same name");
+
+    nodes::beat(&rt.pool, &fresh).await.unwrap();
+    assert!(leaves(&rt, &[]).await, "a row that says so again");
+    let missed = "UPDATE \"$nodes\" SET \"seen_at\" = \"seen_at\" - 9, \
+                  \"lists_at\" = \"lists_at\" - 9";
+    rt.pool.rows(missed).await.unwrap();
+    assert!(!leaves(&rt, &[]).await, "a beat was missed");
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// `ORDO_WORKER_RETRY_MAX_SECS=0` stops a failing job until the restart. It
+/// stopped the jobs that keep the door's lists too, and a single replica then
+/// answered from a frozen deny list for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_keeps_a_door_list_never_stops_for_good() {
+    const DB: &str = "ordo_rt_sup_keeps_lists";
+    let (pool, metrics, keys, deployment) = bare(DB).await;
+    let lists = Named::new("sessions.refresh", true);
+    let plan = Plan {
+        workers: vec![lists.clone()],
+        timing: ordo_host::supervisor::Timing {
+            backoff_unit: Duration::from_millis(5),
+            retry_max: Duration::ZERO,
+            ..Default::default()
+        },
+        ..Plan::default()
+    };
+    let space = ordo_crypto::SpaceId(SPACE.into());
+    let sup = Supervisor::start(pool, keys, deployment, metrics, space, pg_cfg(DB), plan)
+        .await
+        .expect("starts");
+    let shown = || sup.health()["sessions.refresh"].clone();
+    let past = wait_for(Duration::from_secs(20), || shown()["quarantined"] == true).await;
+    assert!(past, "{}", shown());
+    let failures = || shown()["failures"].as_u64().unwrap();
+    let before = failures();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let tried = failures() - before;
+    assert!((1..=11).contains(&tried), "{tried} tries at 100 ms");
+    lists.broken.store(false, Ordering::SeqCst);
+    let back = wait_for(Duration::from_secs(5), || shown()["quarantined"] == false).await;
+    assert!(back, "{}", shown());
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Fails 14 times, works once, fails once more, and then works.
+#[derive(Default)]
+struct Blip(std::sync::Mutex<Vec<std::time::Instant>>);
+
+impl Worker for Blip {
+    fn name(&self) -> &'static str {
+        "test.blip"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(20))
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            let mut runs = self.0.lock().unwrap();
+            runs.push(std::time::Instant::now());
+            match runs.len() {
+                1..=14 | 16 => Err("for the test".into()),
+                _ => Ok(Progress::did(1)),
+            }
+        })
+    }
+}
+
+/// A pass that works ends the long wait. The failure after it waited as long
+/// as the last one before: up to 15 minutes, in which the clock fires nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_pass_that_works_the_next_failure_waits_briefly() {
+    let blip = Arc::new(Blip::default());
+    let jobs: Vec<Arc<dyn Worker>> = vec![blip.clone()];
+    let (_, _, sup) = on_one_connection("ordo_rt_sup_blip", jobs, Duration::from_secs(60)).await;
+    let runs = || blip.0.lock().unwrap().clone();
+    assert!(wait_for(Duration::from_secs(20), || runs().len() > 17).await);
+    let runs = runs();
+    let wait = runs[16] - runs[15];
+    assert!(wait < Duration::from_millis(250), "it waited {wait:?}");
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// The boot could not read the tenants' second-step levels, and said nothing:
+/// the replica held no tenant to its level and called the list fresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_the_boot_could_not_read_is_stale_from_the_start() {
+    const DB: &str = "ordo_rt_sup_unread_levels";
+    deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let sup = rt.start_workers().await.expect("starts");
+    assert_eq!(sup.stale_lists(), serde_json::json!([]), "all were read");
+    sup.shutdown(Duration::from_secs(5)).await;
+    rt.pool
+        .rows(
+            "ALTER TABLE \"$admissionpolicy\" ALTER \"second_factor\" DROP DEFAULT, \
+             ALTER \"second_factor\" TYPE integer USING 0",
+        )
+        .await
+        .expect("a column the read refuses");
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let sup = rt.start_workers().await.expect("starts");
+    let stale = sup.stale_lists();
+    sup.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(stale[0]["list"], "second-step-levels", "{stale}");
+    assert_eq!(stale[0]["age_secs"], serde_json::Value::Null, "{stale}");
 }
 
 /// `ORDO_SERVE_WHEN_STALE`: the replica stays, and health still says so.

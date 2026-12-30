@@ -7,6 +7,7 @@
 //! `ordo apply` reads the rows to wait until a new version is served, and
 //! `GET /health/deploy` shows them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ pub struct NodeStatus {
     /// One write at a time, so a slow heartbeat cannot land after a newer
     /// write and put an older state back.
     writing: tokio::sync::Mutex<()>,
+    /// The process is on its way out ([`NodeStatus::stopping`]).
+    stopping: AtomicBool,
 }
 
 impl NodeStatus {
@@ -31,10 +34,10 @@ impl NodeStatus {
             row: Mutex::new(Node {
                 node,
                 beat_secs: beat.as_secs().max(1),
-                stale_lists: Some(Vec::new()),
                 ..Node::default()
             }),
             writing: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
         })
     }
 
@@ -48,7 +51,11 @@ impl NodeStatus {
 
     /// What this node last said, for `/health/deploy`.
     pub fn snapshot(&self) -> Node {
-        self.row.lock().expect("node row lock").clone()
+        let mut row = self.row.lock().expect("node row lock").clone();
+        if self.stopping.load(Ordering::SeqCst) {
+            row.stale_lists = None;
+        }
+        row
     }
 
     /// The door now serves `version`: the swap is installed and the access
@@ -92,9 +99,21 @@ impl NodeStatus {
         true
     }
 
-    /// The lists this node's door answers from that are past their limit.
-    pub fn stale_lists(&self, names: Vec<String>) {
-        self.row.lock().expect("node row lock").stale_lists = Some(names);
+    /// The lists this node's door answers from that are past their limit, or
+    /// `None` when it cannot say that it serves ([`Node::stale_lists`]).
+    /// True when that changed, so the caller writes the row now.
+    pub fn stale_lists(&self, names: Option<Vec<String>>) -> bool {
+        let mut row = self.row.lock().expect("node row lock");
+        let changed = row.stale_lists != names;
+        row.stale_lists = names;
+        changed
+    }
+
+    /// The process began to stop. From here on no other node leaves its
+    /// traffic to this one.
+    pub async fn stopping(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.write().await;
     }
 
     /// `versions.new_tenant` as this node last read it from the control

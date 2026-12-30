@@ -282,6 +282,18 @@ impl PlatformState {
         mut self,
         supervisor: Arc<crate::supervisor::Supervisor>,
     ) -> PlatformState {
+        // Without the supervisor, which will hold it.
+        self.supervisor = None;
+        let state = self.clone();
+        supervisor.judged_by(Arc::new(move || {
+            let state = state.clone();
+            Box::pin(async move {
+                let live = state.deployment.current();
+                let mut c = Checks::default();
+                checks_but_the_lists(&state, &live, &mut c).await;
+                c.failed.is_empty()
+            })
+        }));
         self.supervisor = Some(supervisor);
         self
     }
@@ -525,13 +537,8 @@ async fn health_ready(State(state): State<PlatformState>, headers: HeaderMap) ->
     let live = state.deployment.current();
     let mut c = Checks::default();
 
-    let db_ok = check_database(&state, &mut c).await;
-    check_custody(&state, &mut c);
-    check_config(&state, &live, &mut c);
+    let held = checks_but_the_lists(&state, &live, &mut c).await;
     check_workers(&state, &mut c).await;
-    check_deploy_path(&state, db_ok, &mut c).await;
-    let held = quarantined_spaces(&state);
-    check_continuity(&state, &held, &mut c);
     let Checks { checks, failed } = c;
 
     // Whether a program is active is a fact, not a gate: a deployment with
@@ -596,6 +603,25 @@ async fn health_ready(State(state): State<PlatformState>, headers: HeaderMap) ->
         }),
     )
 }
+
+/// Every readiness check but `workers`, whose answer is about the other
+/// replicas too. Answers the spaces held closed. It is also what a replica
+/// asks of itself before its `$nodes` row says that it serves
+/// ([`crate::door_lists`]).
+async fn checks_but_the_lists(
+    state: &PlatformState,
+    live: &crate::deploy::Loaded,
+    c: &mut Checks,
+) -> Vec<(String, String)> {
+    let db_ok = check_database(state, c).await;
+    check_custody(state, c);
+    check_config(state, live, c);
+    check_deploy_path(state, db_ok, c).await;
+    let held = quarantined_spaces(state);
+    check_continuity(state, &held, c);
+    held
+}
+
 /// The readiness checks as they are answered: each check's object, and the
 /// names of those that failed.
 #[derive(Default)]

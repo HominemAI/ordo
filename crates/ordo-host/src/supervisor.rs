@@ -164,6 +164,8 @@ pub struct WorkerStatus {
     /// backoff and nothing else.
     pub away: AtomicU64,
     pub last_success_secs: AtomicU64,
+    /// The same moment by the clock that only goes forward.
+    last_success: std::sync::Mutex<Option<std::time::Instant>>,
     pub leader: AtomicBool,
 }
 
@@ -173,6 +175,16 @@ impl WorkerStatus {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn succeeded(&self, now: u64) {
+        self.last_success_secs.store(now, Ordering::Relaxed);
+        let mut last = self.last_success.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn last_success(&self) -> Option<std::time::Instant> {
+        *self.last_success.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn set_reason(&self, why: String) {
@@ -484,6 +496,7 @@ impl Supervisor {
         });
 
         let mut disabled = plan.disabled;
+        let mut omitted = Vec::new();
         let mut registered = Vec::new();
         let mut tasks = Vec::new();
         let mut wants_leader = false;
@@ -494,6 +507,7 @@ impl Supervisor {
             if let Some(allow) = &plan.allow {
                 if !allow.iter().any(|a| a == name) {
                     disabled.push((name.into(), "not in ORDO_WORKERS".into()));
+                    omitted.push(name);
                     continue;
                 }
             }
@@ -545,7 +559,7 @@ impl Supervisor {
         // already answer. The overseer repeats both on its slow tick.
         let lists = plan
             .lists
-            .map(|w| Arc::new(DoorLists::new(w, &registered, ctx.now())));
+            .map(|w| Arc::new(DoorLists::new(w, &registered, &omitted)));
         let overseer = Overseer {
             ctx: ctx.clone(),
             lists: lists.clone(),
@@ -777,11 +791,19 @@ impl Supervisor {
             .collect()
     }
 
+    /// What answers whether this replica could serve, its lists aside: its
+    /// `$nodes` row says that it does only then.
+    pub(crate) fn judged_by(&self, ready: crate::door_lists::Ready) {
+        if let Some(l) = &self.lists {
+            l.judged_by(ready);
+        }
+    }
+
     /// Whether this replica belongs in traffic, by the age of the lists its
     /// door answers from.
     pub async fn traffic(&self) -> Traffic {
         match &self.lists {
-            Some(l) => l.traffic(&self.ctx.pool, self.ctx.now()).await,
+            Some(l) => l.traffic(&self.ctx.pool).await,
             None => Traffic::Fresh,
         }
     }
@@ -789,7 +811,7 @@ impl Supervisor {
     /// The door's lists past their limit, for `/health/deep`.
     pub fn stale_lists(&self) -> serde_json::Value {
         match &self.lists {
-            Some(l) => l.json(self.ctx.now()),
+            Some(l) => l.json(),
             None => serde_json::json!([]),
         }
     }
@@ -1113,10 +1135,13 @@ async fn worker_loop(
                     ctx.metrics
                         .incr_by(WORKER_UNITS, &[("worker", name)], progress.units);
                 }
-                status.last_success_secs.store(ctx.now(), Ordering::Relaxed);
+                status.succeeded(ctx.now());
                 status.away.store(0, Ordering::Relaxed);
                 if status.leave_quarantine() {
                     eprintln!("worker {name}: works again, and is back on its own period");
+                    // The next failure is the first again, so it waits 1
+                    // backoff and not the slow wait this pass ended.
+                    status.consecutive.store(0, Ordering::Relaxed);
                 }
                 // **The reset rule.** Consecutive failures reset once the
                 // worker *has gone on succeeding for longer than the current
@@ -1205,7 +1230,8 @@ async fn claim(
 #[derive(Debug, PartialEq, Eq)]
 enum Then {
     Go,
-    /// Quarantined, and `ORDO_WORKER_RETRY_MAX_SECS` is 0.
+    /// Quarantined, and `ORDO_WORKER_RETRY_MAX_SECS` is 0. Never for a worker
+    /// that [keeps its period](Worker::keeps_its_period).
     Stop,
 }
 
@@ -1300,7 +1326,12 @@ impl Job<'_> {
             "quarantined after {n} consecutive failures: {what}"
         ));
         let first = !status.quarantined.swap(true, Ordering::Relaxed);
-        if ctx.timing.retry_max.is_zero() {
+        let mut timing = ctx.timing;
+        if timing.retry_max.is_zero() && self.keeps_its_period {
+            // The door would go on answering from what it read last.
+            timing.retry_max = Timing::default().retry_max;
+        }
+        if timing.retry_max.is_zero() {
             status.enabled.store(false, Ordering::Relaxed);
             eprintln!(
                 "worker {name}: {outcome}, QUARANTINED after {n} consecutive failures, the \
@@ -1311,7 +1342,7 @@ impl Job<'_> {
             );
             return Then::Stop;
         }
-        let slow = slow_wait(&ctx.timing, n - limit, self.tick);
+        let slow = slow_wait(&timing, n - limit, self.tick);
         let wait = if self.keeps_its_period {
             retry_wait(ctx.timing.backoff(n), self.tick).min(slow)
         } else {
@@ -1326,7 +1357,7 @@ impl Job<'_> {
                  ({} s). Nothing is dropped: its work waits — {what}",
                 crate::settings_declared::WORKER_QUARANTINE_AFTER.name,
                 crate::settings_declared::WORKER_RETRY_MAX.name,
-                ctx.timing.retry_max.as_secs(),
+                timing.retry_max.as_secs(),
             );
         } else if says(n - limit, wait, slow) {
             eprintln!(

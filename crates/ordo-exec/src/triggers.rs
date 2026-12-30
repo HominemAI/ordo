@@ -1077,7 +1077,26 @@ pub async fn drain_listener(
     limit: usize,
     now: u64,
 ) -> Result<usize, PoolError> {
-    drain_listener_to(pool, store, pool, space, listener, limit, now).await
+    drain_listener_to(pool, store, pool, space, listener, limit, now)
+        .await
+        .map_err(DrainFault::into_error)
+}
+
+/// Why a drain failed, by the database that refused it.
+#[derive(Debug, Clone)]
+pub enum DrainFault {
+    /// The one the tenant's chain and cursors are in.
+    Log(PoolError),
+    /// The one the batches and runs are in.
+    Runs(PoolError),
+}
+
+impl DrainFault {
+    pub fn into_error(self) -> PoolError {
+        match self {
+            DrainFault::Log(e) | DrainFault::Runs(e) => e,
+        }
+    }
 }
 
 /// [`drain_listener`] for a tenant whose chain is in a database of its own
@@ -1107,29 +1126,36 @@ pub async fn drain_listener_to(
     listener: &Listener,
     limit: usize,
     now: u64,
-) -> Result<usize, PoolError> {
-    let Some(from) = registered_cursor(log_pool, space, listener).await? else {
+) -> Result<usize, DrainFault> {
+    use DrainFault::{Log, Runs};
+    let Some(from) = registered_cursor(log_pool, space, listener)
+        .await
+        .map_err(Log)?
+    else {
         return Ok(0);
     };
     let mut from = from;
-    let mut rows = store.try_rows(space, from, limit).await?;
+    let mut rows = store.try_rows(space, from, limit).await.map_err(Log)?;
     // Until 2026-12-26 a cursor counted the rows still stored. When one lies
     // before the first stored entry it can only be such a count, because an
     // index cursor holds the prune's floor. It is that many rows past the
     // first. (0 means the first entry either way.)
     if from > 0 && rows.first().is_some_and(|(first, _)| *first > from) {
-        let base = prune::verifiable_from(log_pool, space).await?;
+        let base = prune::verifiable_from(log_pool, space).await.map_err(Log)?;
         if from < base {
             from += base;
-            rows = store.try_rows(space, from, limit).await?;
+            rows = store.try_rows(space, from, limit).await.map_err(Log)?;
         }
     }
     let mut groups = Vec::with_capacity(rows.len());
     let mut next = from;
     let mut stopped = None;
     for (idx, row) in &rows {
-        let stored = read_group(&row.body)
-            .map_err(|e| PoolError::db(format!("chain entry {idx} will not decode: {e}")))?;
+        let stored = read_group(&row.body).map_err(|e| {
+            Log(PoolError::db(format!(
+                "chain entry {idx} will not decode: {e}"
+            )))
+        })?;
         match stored.understood() {
             Ok(group) => groups.push(group.clone()),
             Err(newer) => {
@@ -1140,7 +1166,7 @@ pub async fn drain_listener_to(
         next = idx + 1;
     }
     if groups.is_empty() {
-        return stopped.map_or(Ok(0), Err);
+        return stopped.map_or(Ok(0), |e| Err(Log(e)));
     }
     let read = groups.len();
     let window: Vec<&CorrelationId> = groups.iter().map(|g| &g.correlation).collect();
@@ -1157,13 +1183,15 @@ pub async fn drain_listener_to(
     for group in groups.iter().skip(seen) {
         for event in events_of(group) {
             if listener.matches(&event) {
-                accumulate(&tx, listener, &event, now).await?;
+                accumulate(&tx, listener, &event, now).await.map_err(Runs)?;
             }
         }
     }
-    tx.commit().await?;
-    prune::advance_consumer(log_pool, space, &listener.key(), next, now).await?;
-    stopped.map_or(Ok(read), Err)
+    tx.commit().await.map_err(Runs)?;
+    prune::advance_consumer(log_pool, space, &listener.key(), next, now)
+        .await
+        .map_err(Log)?;
+    stopped.map_or(Ok(read), |e| Err(Log(e)))
 }
 
 /// How far a listener's batches have read a tenant's log.
@@ -1197,9 +1225,10 @@ async fn open_window(
     from: u64,
     next: u64,
     window: &[&CorrelationId],
-) -> Result<(TxConn, usize), PoolError> {
+) -> Result<(TxConn, usize), DrainFault> {
+    use DrainFault::{Log, Runs};
     let Some(end) = window.last() else {
-        return Ok((runs_pool.begin().await?, 0));
+        return Ok((runs_pool.begin().await.map_err(Runs)?, 0));
     };
     let row = format!(
         "\"space\" = {} AND \"listener\" = {}",
@@ -1211,13 +1240,17 @@ async fn open_window(
             .rows(&format!(
                 "SELECT \"position\", \"last\" FROM \"$triggerdrains\" WHERE {row}"
             ))
-            .await?;
-        let held = held.first().map(|r| drained_of(r)).transpose()?;
+            .await
+            .map_err(Runs)?;
+        let held = held.first().map(|r| drained_of(r)).transpose();
+        let held = held.map_err(Runs)?;
         let seen = match &held {
             None => 0,
-            Some(d) => already_batched(store, space, d, from, window).await?,
+            Some(d) => already_batched(store, space, d, from, window)
+                .await
+                .map_err(Log)?,
         };
-        let tx = runs_pool.begin().await?;
+        let tx = runs_pool.begin().await.map_err(Runs)?;
         if seen == window.len() {
             return Ok((tx, seen));
         }
@@ -1238,12 +1271,12 @@ async fn open_window(
                 sql_lit(&d.last.0)
             ),
         };
-        if !tx.rows(&moved).await?.is_empty() {
+        if !tx.rows(&moved).await.map_err(Runs)?.is_empty() {
             return Ok((tx, seen));
         }
         // Another drain moved it since it was read, and committed. Look
         // again: each turn here is a window some drain finished.
-        tx.rollback().await?;
+        tx.rollback().await.map_err(Runs)?;
     }
 }
 

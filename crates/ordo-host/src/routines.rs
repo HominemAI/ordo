@@ -38,11 +38,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ordo_commandlog::SpaceId as LogSpace;
-use ordo_exec::triggers::{self, ClockRoutine, Listener, Run};
+use ordo_exec::triggers::{self, ClockRoutine, DrainFault, Listener, Run};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_syntax::{RoutineDecl, RoutineTrigger};
 
-use crate::set_aside::SetAside;
+use crate::set_aside::{answers, SetAside};
 use crate::spaces::{SpaceRefusal, Spaces};
 use crate::woken::{settle, woken_peers, RowBound, NOTHING_CHANGED};
 use crate::worker::{BoxFut, RunHandler, Start, WorkerCtx, TRIGGER_REPEATS_REFUSED};
@@ -433,8 +433,9 @@ impl Tenants {
     /// version retires nothing, because its listeners are the old ones.
     ///
     /// A tenant whose own work fails is set aside ([`Tenants::aside`]) and
-    /// the pass goes on. The pass fails when the deployment's database does
-    /// not answer, or when no tenant can be drained.
+    /// the pass goes on. The pass fails for a fault of the deployment's
+    /// database, after the tenants it did not touch, or when no tenant can be
+    /// drained.
     pub async fn drain_pass(
         &self,
         control: &Pool,
@@ -448,6 +449,7 @@ impl Tenants {
         let aside = self.aside();
         aside.keep(tenants.iter().map(|t| t.id.as_str()));
         let mut last = None;
+        let mut fault = None;
         for tenant in &tenants {
             let space = &tenant.id;
             // A paused tenant is not drained: its listeners hold their
@@ -480,11 +482,23 @@ impl Tenants {
                 .await;
             match drained {
                 Ok(()) => aside.works(space),
-                Err(e) => {
+                Err(failed) => {
+                    let (at, e) = match failed {
+                        DrainFault::Log(e) => (&pool, e),
+                        DrainFault::Runs(e) => (control, e),
+                    };
                     last = Some(e.clone());
-                    aside.take(control, Some(&pool), space, e, now).await?;
+                    if let Err(e) = aside.take(control, at, space, e, now).await {
+                        if !answers(control).await {
+                            return Err(e);
+                        }
+                        fault.get_or_insert(e);
+                    }
                 }
             }
+        }
+        if let Some(e) = fault {
+            return Err(e);
         }
         let served = tenants.iter().map(|t| t.id.as_str());
         let served = served.filter(|s| !pass.held.iter().any(|h| h == s));
@@ -501,8 +515,8 @@ impl Tenants {
         Ok(pass)
     }
 
-    /// One visit of [`Tenants::drain_pass`]. An error is this tenant's, as
-    /// far as the visit can tell.
+    /// One visit of [`Tenants::drain_pass`]. An error says which database it
+    /// came from.
     #[allow(clippy::too_many_arguments)]
     async fn drain_tenant(
         &self,
@@ -514,7 +528,8 @@ impl Tenants {
         limit: usize,
         now: u64,
         pass: &mut DrainPass,
-    ) -> Result<(), PoolError> {
+    ) -> Result<(), DrainFault> {
+        use DrainFault::Log;
         let space = &tenant.id;
         // Only the listeners the tenant's own version declares (§1.10). A
         // tenant whose version is not loaded here keeps its cursors where
@@ -524,11 +539,12 @@ impl Tenants {
         }
         let listeners = &self.listeners_for(space, listeners)[..];
         self.register_on_reach(control, pool, tenant, listeners, now)
-            .await?;
+            .await
+            .map_err(Log)?;
         let id = LogSpace(space.clone());
         let store =
             ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
-        let head = store.try_head(&id).await?;
+        let head = store.try_head(&id).await.map_err(Log)?;
         if self.unmoved(space, head) {
             self.back_off(space, now);
             return Ok(());
@@ -542,7 +558,7 @@ impl Tenants {
                 Ok(read) => read,
                 // This listener waits at an entry a newer Ordo wrote. The
                 // other listeners and tenants go on.
-                Err(e @ PoolError::NewerForm(_)) => {
+                Err(Log(e @ PoolError::NewerForm(_))) => {
                     waiting.push(format!("{space}: listener `{}`: {e}", l.key()));
                     continue;
                 }
@@ -553,7 +569,7 @@ impl Tenants {
         }
         pass.more |= more;
         if retire {
-            for old in self.retire_caught_up(pool, &id, now).await? {
+            for old in self.retire_caught_up(pool, &id, now).await.map_err(Log)? {
                 pass.retired.push((space.clone(), old));
             }
         }

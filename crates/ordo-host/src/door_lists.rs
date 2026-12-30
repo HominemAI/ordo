@@ -7,17 +7,20 @@
 //! that worked. A replica whose list is older than its limit may serve
 //! somebody it should refuse.
 //!
-//! Such a replica leaves traffic, but only while another replica holds every
-//! list fresh (owner, 2026-12-30: "yes, as long as others are serving
-//! correctly"). Each says so in its `$nodes` row, by the database's clock.
+//! Such a replica leaves traffic, but only while another replica serves with
+//! every list fresh (owner, 2026-12-30: "yes, as long as others are serving
+//! correctly"). Each says so in its `$nodes` row, by the database's clock,
+//! and only when it watches every list and its other readiness checks pass. A
+//! process whose `ORDO_WORKERS` leaves one of the jobs out does not say so.
 //! When none does, or there is 1 replica, it keeps serving. Either way the
 //! list is on `/health/deep`, and both ends of it are in the deployment's
 //! security events.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ordo_commandlog::Timestamp;
 use ordo_env::Number;
@@ -37,6 +40,10 @@ pub struct DoorList {
     pub limit: Number,
 }
 
+/// The one job whose list the boot goes on without. The others' it reads, or
+/// refuses.
+pub(crate) const SECOND_STEP_JOB: &str = "second-step.levels.refresh";
+
 pub const DOOR_LISTS: [DoorList; 4] = [
     DoorList {
         name: "revoked-sessions",
@@ -55,7 +62,7 @@ pub const DOOR_LISTS: [DoorList; 4] = [
     },
     DoorList {
         name: "second-step-levels",
-        job: "second-step.levels.refresh",
+        job: SECOND_STEP_JOB,
         limit: declared::SECOND_STEP_STALE,
     },
 ];
@@ -88,6 +95,9 @@ pub struct ListWatch {
     pub limits: HashMap<&'static str, u64>,
     /// [`SERVE_WHEN_STALE`].
     pub serve: bool,
+    /// The jobs in [`DOOR_LISTS`] whose list the boot could not read. It is
+    /// stale from the start.
+    pub unread: Vec<&'static str>,
     pub node: Arc<NodeStatus>,
     pub stream: Arc<ordo_secevent::Recorder>,
 }
@@ -97,7 +107,8 @@ pub struct ListWatch {
 pub struct Stale {
     pub list: &'static str,
     pub job: &'static str,
-    pub age_secs: u64,
+    /// `None`: it was never read.
+    pub age_secs: Option<u64>,
     pub limit_secs: u64,
     pub setting: &'static str,
     /// The job's last error, or empty: a pass that never ended has none.
@@ -115,6 +126,21 @@ impl Stale {
             "reason": self.reason,
         })
     }
+
+    fn says(&self) -> String {
+        let Stale {
+            list,
+            setting,
+            limit_secs,
+            ..
+        } = self;
+        match self.age_secs {
+            Some(age) => {
+                format!("`{list}` was last read {age} s ago, past {setting} ({limit_secs} s)")
+            }
+            None => format!("`{list}` was never read"),
+        }
+    }
 }
 
 /// Whether this replica belongs in traffic, as far as its lists go.
@@ -123,83 +149,136 @@ pub enum Traffic {
     Fresh,
     /// Stale and serving, with why.
     Keeps(String),
-    /// Stale, and another replica is fresh.
+    /// Stale, and another replica serves with fresh lists.
     Leaves(String),
+}
+
+/// This replica's readiness checks other than the lists'.
+pub(crate) type Ready = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// How long the readiness checks may take before the replica counts as not
+/// ready.
+const READY_WAIT: Duration = Duration::from_secs(2);
+
+/// A list whose job this replica runs.
+struct Watched {
+    list: DoorList,
+    limit_secs: u64,
+    status: Arc<WorkerStatus>,
+    /// When the boot read it, if it did.
+    booted: Option<Instant>,
 }
 
 /// The lists whose jobs this replica runs.
 pub(crate) struct DoorLists {
     watch: ListWatch,
-    lists: Vec<(DoorList, u64, Arc<WorkerStatus>)>,
-    /// The boot read every list, or refused.
-    since: u64,
+    lists: Vec<Watched>,
+    /// `ORDO_WORKERS` leaves none of the jobs out.
+    every: bool,
+    ready: OnceLock<Ready>,
+    /// The readiness checks still running from an earlier look. A check that
+    /// hangs is waited for, and not started again.
+    asking: tokio::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
     /// The lists that were stale at the last look.
     stale: Mutex<Vec<&'static str>>,
 }
 
 impl DoorLists {
-    pub(crate) fn new(watch: ListWatch, registered: &[Registered], now: u64) -> DoorLists {
-        let lists = DOOR_LISTS.into_iter().filter_map(|l| {
-            let r = registered.iter().find(|r| r.status.name == l.job)?;
-            let limit = watch.limits.get(l.job).copied();
-            Some((l, limit, r.status.clone()))
-        });
-        let lists = lists
-            .map(|(l, limit, status)| {
-                let limit = limit.unwrap_or(l.limit.default());
-                (l, limit, status)
+    /// `omitted` are the jobs `ORDO_WORKERS` leaves out.
+    pub(crate) fn new(
+        watch: ListWatch,
+        registered: &[Registered],
+        omitted: &[&'static str],
+    ) -> DoorLists {
+        let now = Instant::now();
+        let every = !DOOR_LISTS.iter().any(|l| omitted.contains(&l.job));
+        let lists = DOOR_LISTS.into_iter().filter_map(|list| {
+            let r = registered.iter().find(|r| r.status.name == list.job)?;
+            let limit = watch.limits.get(list.job).copied();
+            Some(Watched {
+                limit_secs: limit.unwrap_or(list.limit.default()),
+                status: r.status.clone(),
+                booted: (!watch.unread.contains(&list.job)).then_some(now),
+                list,
             })
-            .collect();
+        });
         DoorLists {
+            lists: lists.collect(),
             watch,
-            lists,
-            since: now,
+            every,
+            ready: OnceLock::new(),
+            asking: tokio::sync::Mutex::default(),
             stale: Mutex::default(),
         }
     }
 
-    /// Every list past its limit at `now`.
-    pub(crate) fn stale(&self, now: u64) -> Vec<Stale> {
-        let past = self.lists.iter().filter_map(|(l, limit, status)| {
-            let read = status.last_success_secs.load(Ordering::Relaxed);
-            let age_secs = now.saturating_sub(read.max(self.since));
-            (age_secs > *limit).then(|| Stale {
-                list: l.name,
-                job: l.job,
+    /// What answers whether this replica could serve, its lists aside. Until
+    /// it is given, the replica's row does not say that it does.
+    pub(crate) fn judged_by(&self, ready: Ready) {
+        let _ = self.ready.set(ready);
+    }
+
+    /// Every list past its limit. Ages are by this process's own clock that
+    /// only goes forward, so a clock set back does not keep a list fresh.
+    pub(crate) fn stale(&self) -> Vec<Stale> {
+        let past = self.lists.iter().filter_map(|w| {
+            let read = w.status.last_success().max(w.booted);
+            let age_secs = read.map(|at| at.elapsed().as_secs());
+            age_secs.is_none_or(|a| a > w.limit_secs).then(|| Stale {
+                list: w.list.name,
+                job: w.list.job,
                 age_secs,
-                limit_secs: *limit,
-                setting: l.limit.name,
-                reason: status.reason(),
+                limit_secs: w.limit_secs,
+                setting: w.list.limit.name,
+                reason: w.status.reason(),
             })
         });
         past.collect()
     }
 
-    pub(crate) fn json(&self, now: u64) -> serde_json::Value {
-        self.stale(now).iter().map(Stale::json).collect()
+    pub(crate) fn json(&self) -> serde_json::Value {
+        self.stale().iter().map(Stale::json).collect()
+    }
+
+    /// What this replica's row says of its lists ([`ListWatch::node`]).
+    async fn row(&self, stale: &[&'static str]) -> Option<Vec<String>> {
+        if stale.is_empty() && !(self.every && self.is_ready().await) {
+            return None;
+        }
+        Some(stale.iter().map(|s| s.to_string()).collect())
+    }
+
+    async fn is_ready(&self) -> bool {
+        let Some(ready) = self.ready.get() else {
+            return false;
+        };
+        let mut asking = self.asking.lock().await;
+        let checks = asking.get_or_insert_with(|| tokio::spawn(ready()));
+        match tokio::time::timeout(READY_WAIT, checks).await {
+            Ok(answered) => {
+                *asking = None;
+                answered.unwrap_or(false)
+            }
+            Err(_) => false,
+        }
     }
 
     /// Say what changed since the last look: in the log, in the deployment's
     /// security events, and in this replica's row for the others to read.
     pub(crate) async fn look(&self, now: u64) {
-        let stale = self.stale(now);
+        let stale = self.stale();
         let names: Vec<&'static str> = stale.iter().map(|s| s.list).collect();
         let before = {
             let mut last = self.stale.lock().unwrap_or_else(|e| e.into_inner());
-            if *last == names {
-                return;
-            }
             std::mem::replace(&mut *last, names.clone())
         };
         let node = self.watch.node.node();
         for s in stale.iter().filter(|s| !before.contains(&s.list)) {
-            eprintln!(
-                "door: the list `{}` was last read {} s ago, past {} ({} s). `{}` reads it: {}",
-                s.list, s.age_secs, s.setting, s.limit_secs, s.job, s.reason
-            );
+            eprintln!("door: {}. `{}` reads it: {}", s.says(), s.job, s.reason);
+            let age = s.age_secs.map_or("never-read".into(), |a| a.to_string());
             let detail = format!(
-                "list={} node={node} age_secs={} limit_secs={}",
-                s.list, s.age_secs, s.limit_secs
+                "list={} node={node} age_secs={age} limit_secs={}",
+                s.list, s.limit_secs
             );
             self.record("stale", detail, now);
         }
@@ -207,10 +286,10 @@ impl DoorLists {
             eprintln!("door: the list `{list}` is fresh again");
             self.record("recovered", format!("list={list} node={node}"), now);
         }
-        self.watch
-            .node
-            .stale_lists(names.into_iter().map(str::to_string).collect());
-        self.watch.node.write().await;
+        let row = self.row(&names).await;
+        if self.watch.node.stale_lists(row) {
+            self.watch.node.write().await;
+        }
     }
 
     fn record(&self, act: &str, detail: String, now: u64) {
@@ -232,31 +311,25 @@ impl DoorLists {
 
     /// Whether this replica belongs in traffic now. The others are read only
     /// when a list here is stale.
-    pub(crate) async fn traffic(&self, pool: &Pool, now: u64) -> Traffic {
-        let stale = self.stale(now);
+    pub(crate) async fn traffic(&self, pool: &Pool) -> Traffic {
+        let stale = self.stale();
         if stale.is_empty() {
             return Traffic::Fresh;
         }
-        let each = stale.iter().map(|s| {
-            let (list, age, setting, limit) = (s.list, s.age_secs, s.setting, s.limit_secs);
-            format!("`{list}` was last read {age} s ago, past {setting} ({limit} s)")
-        });
-        let what = each.collect::<Vec<_>>().join("; ");
+        let what = stale.iter().map(Stale::says).collect::<Vec<_>>().join("; ");
         if self.watch.serve {
             return Traffic::Keeps(format!(
                 "{what}. It keeps serving: {SERVE_WHEN_STALE} is on"
             ));
         }
         let me = self.watch.node.node();
-        // `None` is a replica of an older Ordo, which does not say. One that
-        // cannot be read is not known to be fresh either.
-        let fresh = ordo_exec::nodes::live(pool).await.is_ok_and(|all| {
-            all.iter()
-                .any(|n| n.node != me && n.stale_lists.as_ref().is_some_and(Vec::is_empty))
-        });
+        // Rows that cannot be read are of replicas not known to be fresh.
+        let fresh = ordo_exec::nodes::live(pool)
+            .await
+            .is_ok_and(|all| all.iter().any(|n| n.node != me && n.serves_fresh()));
         if fresh {
             Traffic::Leaves(format!(
-                "{what}. Another replica is fresh, so this one leaves traffic until it reads \
+                "{what}. Another replica serves with fresh lists, so this one leaves traffic until it reads \
                  again. {SERVE_WHEN_STALE}=on keeps it serving"
             ))
         } else {

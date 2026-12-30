@@ -205,6 +205,11 @@ async fn usage_flush_supervisor(
     replica: &str,
     period: Duration,
 ) -> Supervisor {
+    let worker = UsageFlush::new(metrics.clone(), replica.to_string(), period);
+    usage_flush_over(db, metrics, Arc::new(worker)).await
+}
+
+async fn usage_flush_over(db: &str, metrics: Arc<Metrics>, worker: Arc<UsageFlush>) -> Supervisor {
     let pool = raw_pool(db).await;
     let space = ordo_crypto::SpaceId("spc_usage_worker_space".into());
     let keys: Arc<dyn ordo_crypto::KeyProvider> =
@@ -212,11 +217,6 @@ async fn usage_flush_supervisor(
     let deployment =
         ordo_host::deploy::Deployment::empty(space.clone(), pool.clone(), keys.clone())
             .expect("an empty deployment");
-    let worker = Arc::new(UsageFlush::new(
-        metrics.clone(),
-        replica.to_string(),
-        period,
-    ));
     Supervisor::start(
         pool.clone(),
         keys,
@@ -449,8 +449,15 @@ async fn counts_that_could_not_be_written_are_written_later_and_once() {
         }
         let tick = Duration::from_secs(1);
         let sup = usage_flush_supervisor(db, metrics.clone(), "r-put-back", tick).await;
+        // A commit that fails is the whole flush's failure. A refused row is
+        // its own space's.
         let failed = poll(WAIT, || async {
-            (sup.health()["usage.flush"]["failures"].as_u64() >= Some(2)).then_some(())
+            let shown = &sup.health()["usage.flush"];
+            let failed = match at_commit {
+                true => shown["failures"].as_u64() >= Some(2),
+                false => shown["not_done"][0]["space"] == "spc_b",
+            };
+            failed.then_some(())
         })
         .await;
         assert!(failed.is_some(), "{}", sup.health());
@@ -473,6 +480,55 @@ async fn counts_that_could_not_be_written_are_written_later_and_once() {
             "at_commit: {at_commit}"
         );
     }
+}
+
+/// One space's row is refused. The others' periods close and the quotas are
+/// told, and health names the one: the whole pass failed for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
+    let db = "ordo_usage_one_refused";
+    let pool = refusing_usage(db, "spc_b", false).await;
+    let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+    let worker = Arc::new(UsageFlush::new(
+        metrics.clone(),
+        "r-one".into(),
+        Duration::from_secs(1),
+    ));
+    let written = worker.written();
+    let sup = usage_flush_over(db, metrics.clone(), worker).await;
+    for space in ["spc_a", "spc_b"] {
+        metrics.usage_request(space, ordo_api::CostClass::Sql, Some(1));
+    }
+    let shown = || sup.health()["usage.flush"].clone();
+    let named = poll(WAIT, || async {
+        (shown()["not_done"][0]["space"] == "spc_b").then_some(())
+    })
+    .await;
+    assert!(named.is_some(), "{}", shown());
+    // One is kept from any pass before this, and the next is this one's.
+    for _ in 0..2 {
+        let told = tokio::time::timeout(WAIT, written.notified()).await;
+        assert!(told.is_ok(), "the quotas are not told");
+    }
+    let closed = poll(WAIT, || async {
+        let sql = "SELECT 1 FROM \"$usage_replica\" WHERE \"space\" = 'spc_a' \
+                   AND \"state\" <> 'open'";
+        (pool.rows(sql).await.unwrap().len() == 1).then_some(())
+    })
+    .await;
+    assert!(closed.is_some(), "no period closes");
+    assert_eq!(shown()["failures"], 0, "{}", shown());
+
+    pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
+        .await
+        .unwrap();
+    let done = poll(WAIT, || async {
+        let all = requests_written(&pool, ["spc_a", "spc_b", "spc_c"]).await;
+        (all == [1, 1, 0] && shown()["not_done"].as_array().is_none_or(Vec::is_empty)).then_some(())
+    })
+    .await;
+    assert!(done.is_some(), "{}", shown());
+    sup.shutdown(Duration::from_secs(5)).await;
 }
 
 /// A replica that stops with counts it cannot write says which spaces they

@@ -216,6 +216,21 @@ pub async fn leave(pool: &Pool, node: &str) -> Result<(), PoolError> {
     Ok(())
 }
 
+/// Delete the rows of nodes that stopped without saying so. [`live`] already
+/// passes over them. A node takes a new name at each start, so nothing else
+/// would ever remove one. A node that was only held up writes its row again.
+pub async fn forget_gone(pool: &Pool) -> Result<(), PoolError> {
+    // Twice [`stale_after`], so that no reader still counts what goes.
+    pool.rows(&format!(
+        "DELETE FROM \"{NODES_TABLE}\" WHERE \"seen_at\" < \
+           extract(epoch from clock_timestamp())::bigint \
+             - 2 * (3 * GREATEST(\"beat_secs\", 1) + 2)"
+    ))
+    .await
+    .map(drop)
+    .or_else(|e| if e.is_missing_table() { Ok(()) } else { Err(e) })
+}
+
 /// Every node whose row is fresh, in node order. An absent table is no
 /// nodes: a deployment whose nodes predate this table has none to wait for.
 pub async fn live(pool: &Pool) -> Result<Vec<Node>, PoolError> {

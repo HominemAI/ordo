@@ -568,6 +568,28 @@ async fn two_gaps_for_one_space_and_period_are_both_kept() {
     assert_eq!(all().await, ["still"]);
 }
 
+/// Each process writes gaps under its own name, so they add up with every
+/// restart, and nothing deleted them.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_gaps_are_deleted_the_oldest_first() {
+    let pool = refusing_usage("ordo_usage_old_gaps", "nobody", false).await;
+    for at in [100, 200, 300] {
+        usage::record_gap(&pool, "spc", (at, at + 60), "r1", "a", at)
+            .await
+            .unwrap();
+    }
+    let left = || async {
+        let all = usage::gaps_between(&pool, "spc", 0, u64::MAX).await;
+        let all = all.unwrap().into_iter();
+        all.map(|g| g.recorded_at).collect::<Vec<_>>()
+    };
+    let forget = |before, limit| usage::forget_gaps_before(&pool, before, limit);
+    assert_eq!(forget(300, 1).await.unwrap(), 1);
+    assert_eq!(left().await, [200, 300]);
+    assert_eq!(forget(300, 10).await.unwrap(), 1);
+    assert_eq!(left().await, [300]);
+}
+
 /// Review of PR 306. A replica is killed while counts wait, and another
 /// process starts under its fixed `ORDO_REPLICA_ID`. It wrote its own gap over
 /// the first one's, and removed it once its own counts were written.
@@ -1002,6 +1024,8 @@ async fn a_periods_rows_reconstruct_what_the_test_issued() {
 /// A short, shared period on both the schedule claim and the period
 /// bucket (`usage::period_of`) is what lets the two passes land in
 /// different periods without the test forcing the clock.
+///
+/// Its pass also deletes the gaps past `ORDO_USAGE_GAPS_RETENTION_DAYS`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
     const DB: &str = "ordo_usage_rollup_continues";
@@ -1014,6 +1038,13 @@ async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
         ))
         .await
         .unwrap();
+    }
+
+    let now = pool.now_secs().await.unwrap();
+    for at in [now - 401 * 86_400, now - 399 * 86_400] {
+        usage::record_gap(&pool, "spc_gaps", (at, at + 60), "r1", "a", at)
+            .await
+            .unwrap();
     }
 
     // Batch 1: 2 writes, 5 commands.
@@ -1041,6 +1072,9 @@ async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
     })
     .await
     .expect("the first rollup never wrote a row");
+    let gaps = usage::gaps_between(&pool, "spc_gaps", 0, u64::MAX).await;
+    let kept: Vec<u64> = gaps.unwrap().iter().map(|g| g.recorded_at).collect();
+    assert_eq!(kept, [now - 399 * 86_400]);
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(first[0].writes, 2, "{first:?}");
     assert_eq!(first[0].rows_written, 5, "{first:?}");

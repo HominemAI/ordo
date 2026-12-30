@@ -216,6 +216,20 @@ pub async fn gaps_between(
     Ok(rows.iter().filter_map(|r| gap_row_of(space, r)).collect())
 }
 
+/// Delete up to `limit` gaps recorded before `cutoff`, the oldest first.
+/// Answers how many went.
+pub async fn forget_gaps_before(pool: &Pool, cutoff: u64, limit: u64) -> Result<u64, PoolError> {
+    let rows = pool
+        .rows(&format!(
+            "DELETE FROM \"$usage_gaps\" WHERE (\"space\", \"period_start\") IN ( \
+               SELECT \"space\", \"period_start\" FROM \"$usage_gaps\" \
+               WHERE \"recorded_at\" < {cutoff} ORDER BY \"recorded_at\" LIMIT {limit}) \
+             RETURNING \"space\""
+        ))
+        .await?;
+    Ok(rows.len() as u64)
+}
+
 fn gap_row_of(space: &str, r: &[Option<String>]) -> Option<Gap> {
     Some(Gap {
         space: SpaceId(space.to_string()),

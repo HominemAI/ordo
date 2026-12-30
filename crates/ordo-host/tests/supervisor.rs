@@ -1939,6 +1939,8 @@ async fn watching_as(
     look: Duration,
 ) -> Arc<Supervisor> {
     use ordo_host::door_lists::{ListWatch, DOOR_LISTS};
+    // As a deployment's `ORDO_TAKES_TRAFFIC=off` on a process for jobs.
+    let takes_traffic = node.node() != "every-job";
     let plan = Plan {
         workers: jobs,
         allow,
@@ -1950,6 +1952,7 @@ async fn watching_as(
         lists: Some(ListWatch {
             limits: DOOR_LISTS.iter().map(|l| (l.job, 1)).collect(),
             serve,
+            takes_traffic,
             unread: vec![],
             node,
             stream,
@@ -1987,7 +1990,6 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
     let stream = Arc::new(ordo_secevent::Recorder::default());
     let jobs: Vec<Arc<dyn Worker>> = vec![revoked.clone(), members];
     let sup = watching(&rt, DB, jobs, false, stream.clone()).await;
-    rt.node_status.took_request();
     let (addr, server) = door_over(&mut rt, sup.clone()).await;
     let owner = ISSUER.person_fresh();
     let ready = || async {
@@ -2055,6 +2057,8 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
     }
     let (anyone, _) = http(addr, "GET", "/health/ready", None, "").await;
     assert_eq!(anyone, 503, "a load balancer asks with no token");
+    let (live, _) = http(addr, "GET", "/health/live", None, "").await;
+    assert_eq!(live, 200, "it is stale and not to be restarted for it");
     let mut said = None;
     for _ in 0..100 {
         said = says().await;
@@ -2180,14 +2184,12 @@ async fn a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve() {
     let only = Some(vec!["triggers.batch".to_string()]);
     let (jobs, jobs_sup, _door) =
         another_process(&rt, DB, "jobs-only", only, rt.keys.clone()).await;
-    jobs.took_request();
     assert!(!leaves(&rt, &[&jobs]).await, "a process with no lists");
 
     let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
     let wrong = ordo_crypto::LocalKeyProvider::from_master([9; 32], Box::new(store));
     let wrong = Arc::new(wrong);
     let (locked, locked_sup, _door) = another_process(&rt, DB, "locked", None, wrong).await;
-    locked.took_request();
     let both = [&*jobs, &*locked];
     assert!(!leaves(&rt, &both).await, "a replica with no custody");
     let all = ordo_exec::nodes::live(&rt.pool).await.expect("read");
@@ -2196,16 +2198,19 @@ async fn a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve() {
         assert_eq!(row.stale_lists, None, "{name}");
     }
 
-    // One that could serve, and that nobody sends a request to: it may be
-    // outside the load balancer (review of PR 302).
+    // One that runs every job, and that no request is routed to.
+    let keys = rt.keys.clone();
+    let (idle, idle_sup, _door) = another_process(&rt, DB, "every-job", None, keys).await;
+    assert!(!leaves(&rt, &[&idle]).await, "a process for jobs alone");
+
+    // Owner, 2026-12-30: one that serves counts, though nobody has sent it a
+    // request. On a quiet deployment the stale one kept serving.
     let (good, good_sup, _door) = another_process(&rt, DB, "good", None, rt.keys.clone()).await;
-    assert!(!leaves(&rt, &[&good]).await, "one with no traffic");
-    good.took_request();
     assert!(leaves(&rt, &[&good]).await, "one that serves");
     // It begins to stop, and is not one to leave the traffic to.
     good.stopping().await;
     assert!(!leaves(&rt, &[&good]).await, "one that is stopping");
-    for s in [sup, jobs_sup, locked_sup, good_sup] {
+    for s in [sup, jobs_sup, locked_sup, idle_sup, good_sup] {
         s.shutdown(Duration::from_secs(5)).await;
     }
 }
@@ -2232,7 +2237,6 @@ async fn two_replicas_that_go_stale_in_one_look_never_both_leave() {
         let quiet = Default::default();
         let sup = watching_as(&rt, DB, (jobs, None), node.clone(), false, quiet, look).await;
         let door = rt.platform.clone().with_supervisor(sup.clone());
-        node.took_request();
         both.push((sup, node.spawn_heartbeat(), node, door));
     }
     let fresh = |all: Vec<ordo_exec::nodes::Node>| all.iter().filter(|n| n.serves_fresh()).count();
@@ -2636,40 +2640,6 @@ async fn a_log_held_by_a_newer_entry_shows_on_the_prune_worker() {
     sup.shutdown(Duration::from_secs(5)).await;
 }
 
-/// The door tells the traffic it answers from the probes, on every route.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_that_is_no_probe_says_that_traffic_comes_here() {
-    const DB: &str = "ordo_rt_sup_takes_traffic";
-    deployment_ready(DB).await;
-    let mut rt = runtime::assemble(config(DB)).await.expect("assembles");
-    with_identity(&rt).await;
-    let sup = watching(&rt, DB, every_list(), false, Default::default()).await;
-    let (addr, server) = door_over(&mut rt, sup.clone()).await;
-    for probe in ["/health/live", "/health/ready", "/metrics"] {
-        http(addr, "GET", probe, None, "").await;
-    }
-    let hour = Duration::from_secs(3600);
-    let routed = || rt.node_status.takes_traffic(hour);
-    let owner = ISSUER.person_fresh();
-    http(addr, "GET", "/health/ready", Some(&owner), "").await;
-    assert!(!routed(), "a probe is not traffic");
-    // A stranger may reach a process that only runs jobs.
-    http(addr, "GET", "/op/noSuchOp", None, "").await;
-    http(addr, "GET", "/op/noSuchOp", Some("not.a.token"), "").await;
-    assert!(!routed(), "nobody of this deployment asked");
-    // Nor does the deployment owner's own command to 1 process say it.
-    http(addr, "GET", "/op/noSuchOp", Some(&owner), "").await;
-    assert!(!routed(), "that is no person's traffic");
-    http(addr, "GET", "/op/noSuchOp", Some(&token("mem_1")), "").await;
-    assert!(routed());
-    assert!(
-        !rt.node_status.takes_traffic(Duration::ZERO),
-        "it wears off"
-    );
-    server.abort();
-    sup.shutdown(Duration::from_secs(5)).await;
-}
-
 /// A job only the leader runs, which fails while `broken`.
 struct Leads {
     name: &'static str,
@@ -2722,55 +2692,109 @@ impl Worker for Leads {
 struct Replicas {
     sups: Vec<Arc<Supervisor>>,
     beats: Vec<tokio::task::JoinHandle<()>>,
+    streams: Vec<Arc<ordo_secevent::Recorder>>,
     pool: Pool,
+    db: String,
+    step_down: Duration,
 }
 
 const TICK: Duration = Duration::from_millis(100);
 const BEAT: Duration = Duration::from_secs(1);
+/// The longest that nobody may lead when the lead moves. The other replica
+/// asks for it each tick, so this is 10 of them.
+const HANDOVER: Duration = Duration::from_secs(1);
 
 impl Replicas {
     async fn new(db: &str, jobs: Vec<Vec<Arc<Leads>>>, step_down: Duration) -> Replicas {
-        let (pool, _, keys, deployment) = bare(db).await;
+        let (pool, _, _, _) = bare(db).await;
         ordo_exec::nodes::ensure_table(&pool).await.expect("$nodes");
         pool.rows("TRUNCATE \"$nodes\"").await.unwrap();
-        let (mut sups, mut beats) = (Vec::new(), Vec::new());
-        for (n, jobs) in jobs.into_iter().enumerate() {
-            let node = ordo_host::node_status::NodeStatus::new(pool.clone(), format!("r{n}"), BEAT);
-            let sup = Supervisor::start(
-                pool.clone(),
-                keys.clone(),
-                deployment.clone(),
-                Arc::new(ordo_host::metrics::Metrics::new()),
-                ordo_crypto::SpaceId(SPACE.into()),
-                pg_cfg(db),
-                Plan {
-                    workers: jobs.into_iter().map(|j| j as Arc<dyn Worker>).collect(),
-                    timing: ordo_host::supervisor::Timing {
-                        backoff_unit: Duration::from_millis(5),
-                        leader_tick: TICK,
-                        step_down,
-                        ..Default::default()
-                    },
-                    lists: Some(ordo_host::door_lists::ListWatch {
-                        limits: Default::default(),
-                        serve: false,
-                        unread: vec![],
-                        node: node.clone(),
-                        stream: Default::default(),
-                    }),
-                    ..Plan::default()
-                },
-            )
-            .await
-            .expect("starts");
-            beats.push(node.spawn_heartbeat());
-            if n == 0 {
-                let leads = wait_for(Duration::from_secs(15), || sup.is_leader()).await;
-                assert!(leads, "{}", sup.overview());
-            }
-            sups.push(Arc::new(sup));
+        let mut all = Replicas {
+            sups: Vec::new(),
+            beats: Vec::new(),
+            streams: Vec::new(),
+            pool,
+            db: db.into(),
+            step_down,
+        };
+        for jobs in jobs {
+            all.join(jobs).await;
         }
-        Replicas { sups, beats, pool }
+        all
+    }
+
+    /// One more replica starts.
+    async fn join(&mut self, jobs: Vec<Arc<Leads>>) {
+        let (pool, _, keys, deployment) = bare(&self.db).await;
+        let n = self.sups.len();
+        let node = ordo_host::node_status::NodeStatus::new(pool.clone(), format!("r{n}"), BEAT);
+        let stream = Arc::new(ordo_secevent::Recorder::default());
+        let sup = Supervisor::start(
+            pool,
+            keys,
+            deployment,
+            Arc::new(ordo_host::metrics::Metrics::new()),
+            ordo_crypto::SpaceId(SPACE.into()),
+            pg_cfg(&self.db),
+            Plan {
+                workers: jobs.into_iter().map(|j| j as Arc<dyn Worker>).collect(),
+                timing: ordo_host::supervisor::Timing {
+                    backoff_unit: Duration::from_millis(5),
+                    leader_tick: TICK,
+                    step_down: self.step_down,
+                    census_every: BEAT,
+                    ..Default::default()
+                },
+                lists: Some(ordo_host::door_lists::ListWatch {
+                    limits: Default::default(),
+                    serve: false,
+                    takes_traffic: true,
+                    unread: vec![],
+                    node: node.clone(),
+                    stream: stream.clone(),
+                }),
+                ..Plan::default()
+            },
+        )
+        .await
+        .expect("starts");
+        self.beats.push(node.spawn_heartbeat());
+        if n == 0 {
+            let leads = wait_for(Duration::from_secs(15), || sup.is_leader()).await;
+            assert!(leads, "{}", sup.overview());
+        }
+        self.sups.push(Arc::new(sup));
+        self.streams.push(stream);
+    }
+
+    /// The row of a replica that is no process here: it says `jobs`, and
+    /// takes nothing.
+    fn ghost(
+        &self,
+        name: &str,
+        jobs: serde_json::Value,
+    ) -> Arc<ordo_host::node_status::NodeStatus> {
+        let ghost = ordo_host::node_status::NodeStatus::new(self.pool.clone(), name.into(), BEAT);
+        ghost.jobs(jobs);
+        ghost
+    }
+
+    /// Beat `ghost` until the first replica has left the lead.
+    async fn left_to(&self, ghost: &ordo_host::node_status::NodeStatus) {
+        for _ in 0..300 {
+            if !self.sups[0].is_leader() {
+                return;
+            }
+            ghost.write().await;
+            tokio::time::sleep(TICK).await;
+        }
+        panic!("it kept the lead: {}", self.sups[0].overview());
+    }
+
+    /// The security events of replica `n` since the last call.
+    fn acts(&self, n: usize) -> Vec<String> {
+        let all = self.streams[n].drain_all(ordo_commandlog::Timestamp(u64::MAX));
+        all.iter().map(|e| format!("{:?}", e.kind)).collect()
     }
 
     /// How often the lead came or went, over all of them.
@@ -2832,8 +2856,13 @@ async fn a_leader_whose_job_keeps_failing_gives_the_lead_to_another() {
     let clear = || first.failing().is_empty() && shown()["gave_lead_away"].is_null();
     let clear = wait_for(Duration::from_secs(5), clear).await;
     assert!(clear, "{}", shown());
+    // Nor of the tenant it had set aside: that is the leader's to try now.
+    assert!(shown()["not_done"].is_null(), "{}", shown());
     let gap = gap();
-    assert!(gap < Duration::from_secs(3), "nobody led for {gap:?}");
+    assert!(gap < HANDOVER, "nobody led for {gap:?}");
+    let acts = both.acts(0);
+    let moved = "leadership-given-away to r1 over test.leads";
+    assert!(acts.len() == 1 && acts[0].contains(moved), "{acts:?}");
     both.stop().await;
 }
 
@@ -2851,7 +2880,7 @@ async fn a_job_that_fails_on_every_replica_moves_the_lead_once_from_each() {
     assert!(settled, "{}", both.changes());
     tokio::time::sleep(away + Duration::from_secs(2)).await;
     let gap = gap();
-    assert!(gap < Duration::from_secs(3), "nobody led for {gap:?}");
+    assert!(gap < HANDOVER, "nobody led for {gap:?}");
     assert_eq!(both.changes(), 5, "the lead goes round and round");
     let leads = both.sups.iter().find(|s| s.is_leader()).expect("a leader");
     let shown = leads.health()["test.leads"].clone();
@@ -2874,28 +2903,108 @@ async fn the_lead_is_never_left_to_a_replica_without_the_leaders_jobs() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(both.sups[0].is_leader());
     assert_eq!(both.changes(), 1, "it never moved");
+    let kept = || both.sups[0].overview()["leadership"]["kept_because"].to_string();
+    let why = "replica r1 could take it and does not run test.leads2";
+    assert!(kept().contains(why), "{}", kept());
+
+    // One of an older version says nothing of its jobs.
+    both.beats[1].abort();
+    both.sups[1].shutdown(Duration::from_secs(5)).await;
+    both.pool
+        .rows("DELETE FROM \"$nodes\" WHERE \"node\" = 'r1'")
+        .await
+        .unwrap();
+    let old = ordo_host::node_status::NodeStatus::new(both.pool.clone(), "old".into(), BEAT);
+    let why = "replica old does not say which jobs it runs";
+    for _ in 0..100 {
+        if kept().contains(why) {
+            break;
+        }
+        old.write().await;
+        tokio::time::sleep(TICK).await;
+    }
+    assert!(kept().contains(why), "{}", kept());
     both.stop().await;
 }
 
 /// The replica that was to take the lead was killed: its row still said that
 /// it would. The one that left it takes it back once the row is old, and does
 /// not wait out `ORDO_LEADER_STEP_DOWN_SECS`.
+///
+/// Second review of PR 306: that used up the once, though the job was tried
+/// nowhere else, and the lead then stayed for good beside a replica that
+/// could do the work.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lead_nobody_took_goes_back_to_the_replica_that_left_it() {
+async fn a_lead_nobody_took_goes_back_and_is_given_to_the_next_that_can_take_it() {
     let all = vec![vec![Leads::new(true)]];
-    let one = Replicas::new("ordo_rt_sup_steps_nobody", all, Duration::from_secs(600)).await;
-    let ghost = ordo_host::node_status::NodeStatus::new(one.pool.clone(), "killed".into(), BEAT);
-    ghost.jobs(serde_json::json!({ "leader": false, "can_lead": ["test.leads"] }));
-    for _ in 0..300 {
-        if !one.sups[0].is_leader() {
-            break;
-        }
+    let mut both = Replicas::new("ordo_rt_sup_steps_nobody", all, Duration::from_secs(600)).await;
+    let takes = serde_json::json!({ "leader": false, "can_lead": ["test.leads"] });
+    let ghost = both.ghost("killed", takes);
+    both.left_to(&ghost).await;
+    let back = wait_for(Duration::from_secs(10), || both.sups[0].is_leader()).await;
+    assert!(back, "{}", both.sups[0].overview());
+    let shown = both.sups[0].health()["test.leads"].clone();
+    assert!(shown["gave_lead_away"].is_null(), "{shown}");
+    let acts = both.acts(0);
+    let none = "leadership-not-taken over test.leads";
+    assert!(acts.len() == 1 && acts[0].contains(none), "{acts:?}");
+
+    // One that lets it go by is not asked again and again.
+    let changes = both.changes();
+    for _ in 0..20 {
         ghost.write().await;
         tokio::time::sleep(TICK).await;
     }
-    assert!(!one.sups[0].is_leader(), "it left the lead");
+    assert_eq!(both.changes(), changes, "it was left to the same one again");
+
+    let good = Leads::new(false);
+    both.join(vec![good.clone()]).await;
+    let ran = || good.worked.load(Ordering::SeqCst) > 0;
+    let ran = wait_for(Duration::from_secs(10), ran).await;
+    assert!(ran, "{}", both.sups[0].overview());
+    assert!(both.sups[1].is_leader() && !both.sups[0].is_leader());
+
+    // Each start takes a new name, so the killed one's row is nobody's. It
+    // stayed for good.
+    let mut left = 1;
+    for _ in 0..200 {
+        let rows = both
+            .pool
+            .rows("SELECT 1 FROM \"$nodes\" WHERE \"node\" = 'killed'");
+        left = rows.await.unwrap().len();
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(TICK).await;
+    }
+    assert_eq!(left, 0, "the row of a replica that is gone");
+    both.stop().await;
+}
+
+/// The replica that took the lead was killed, and its row still says that it
+/// leads. The one that left it waits for as long as the row is of now, and no
+/// longer. The once is used up: the job was the other's to run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_whose_taker_was_killed_comes_back_once_its_row_is_old() {
+    let all = vec![vec![Leads::new(true)]];
+    let one = Replicas::new("ordo_rt_sup_steps_taker", all, Duration::from_secs(600)).await;
+    let says = |leads: bool| serde_json::json!({ "leader": leads, "can_lead": ["test.leads"] });
+    let ghost = one.ghost("taker", says(false));
+    one.left_to(&ghost).await;
+    ghost.jobs(says(true));
+    // Longer than the 3 looks in which somebody has to take it.
+    for _ in 0..20 {
+        ghost.write().await;
+        tokio::time::sleep(TICK).await;
+        assert!(!one.sups[0].is_leader(), "another says that it leads");
+    }
+    let acts = one.acts(0);
+    let taken = "leadership-given-away to taker over test.leads";
+    assert!(acts.len() == 1 && acts[0].contains(taken), "{acts:?}");
     let back = wait_for(Duration::from_secs(10), || one.sups[0].is_leader()).await;
     assert!(back, "{}", one.sups[0].overview());
+    let shown = one.sups[0].health()["test.leads"].clone();
+    assert_eq!(shown["gave_lead_away"], true, "{shown}");
     one.stop().await;
 }
 

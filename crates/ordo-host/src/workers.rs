@@ -1103,6 +1103,8 @@ const ROLLUP_SPACE_BATCH: usize = 64;
 pub struct UsageRollup {
     pub spaces: Arc<crate::spaces::Spaces>,
     pub period: Duration,
+    /// `ORDO_USAGE_GAPS_RETENTION_DAYS`.
+    pub keep_gaps_days: u64,
     aside: Arc<SetAside>,
 }
 
@@ -1111,10 +1113,14 @@ impl UsageRollup {
         UsageRollup {
             spaces,
             period,
+            keep_gaps_days: crate::settings_declared::USAGE_GAPS_RETENTION.checked(),
             aside: Arc::new(SetAside::new("usage.rollup")),
         }
     }
 }
+
+/// How many old gaps one statement deletes.
+const GAPS_FORGET_BATCH: u64 = 1_000;
 
 /// One space the rollup measures: where its log is, and what it holds.
 struct Measured {
@@ -1189,6 +1195,14 @@ impl Worker for UsageRollup {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
+            // A target that is down makes a gap for each of its tenants in
+            // each period, so all that are due go, and not one batch.
+            let cutoff = ctx.now().saturating_sub(self.keep_gaps_days * 86_400);
+            while usage::forget_gaps_before(&ctx.pool, cutoff, GAPS_FORGET_BATCH).await?
+                == GAPS_FORGET_BATCH
+                && !ctx.cancel.is_cancelled()
+            {}
+
             let (period_start, period_end) = usage::period_of(ctx.now(), self.period.as_secs());
             let targets = self
                 .spaces

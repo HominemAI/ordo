@@ -356,8 +356,10 @@ impl AccountSeats {
             longest => longest,
         };
         let every = self.every.as_secs();
-        let doubled = 1u64 << tries.saturating_sub(1).min(20);
-        (every * doubled).min(longest.max(every))
+        let tries = i32::try_from(tries.saturating_sub(1)).unwrap_or(i32::MAX);
+        every
+            .saturating_mul(ordo_exec::triggers::backoff_secs(tries, longest))
+            .min(longest.max(every))
     }
 
     /// One pass over the accounts that are due at `now`. Answers how many

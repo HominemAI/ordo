@@ -205,6 +205,8 @@ As built.
 
 - Each replica says in `$nodes.jobs` which leader's jobs it runs (`can_lead`) and whether it holds off (`holds_off`). The leader steps down only when another could take the lead, and each that could runs all of the leader's jobs. Otherwise it keeps the lead, and the once is not used up.
 - The first build counted any live row. The second replica then gave the lead back to a first that still held off, and nobody led for up to `ORDO_LEADER_STEP_DOWN_SECS` (review of PR 306).
+- The once is used up when another replica's row says that it leads, and not before (second review of PR 306). When none took the lead, it comes back, and the replicas that let it go by are asked again after `ORDO_WORKER_RETRY_MAX_SECS`. A replica that is new is asked at once.
+- Health names what is in the way of the move (`supervisor.leadership.kept_because`). Each move is 1 security event: `leadership-given-away` or `leadership-not-taken`.
 - The replica that left the lead comes back before its time when no other leads: 3 looks after it left, or once the row of a leader that was killed is 1 beat and 2 s old.
 - When the job fails on every replica the lead stays where it is. Health has `gave_lead_away` and `quarantined` for it, and the log 1 line.
 - The once is over when the job has worked, here or on the replica the lead went to.
@@ -213,8 +215,18 @@ As built.
 - A replica steps down at most once for a given job until that job has succeeded on it. So a shared cause moves leadership once per replica and then stops.
 - A deployment with 1 replica takes the lock back after the hold-off.
 - Files: `ordo-host/src/supervisor.rs` (`Overseer::contend`, `fail`), `settings_declared.rs`, `docs/plan-runtime.md` §3.5.
-- Tests (`tests/supervisor.rs`): `a_leader_whose_job_keeps_failing_gives_the_lead_to_another`, `a_job_that_fails_on_every_replica_moves_the_lead_once_from_each`, `the_lead_is_never_left_to_a_replica_without_the_leaders_jobs`, `a_lead_nobody_took_goes_back_to_the_replica_that_left_it`.
+- Tests (`tests/supervisor.rs`): `a_leader_whose_job_keeps_failing_gives_the_lead_to_another`, `a_job_that_fails_on_every_replica_moves_the_lead_once_from_each`, `the_lead_is_never_left_to_a_replica_without_the_leaders_jobs`, `a_lead_nobody_took_goes_back_and_is_given_to_the_next_that_can_take_it`, `a_lead_whose_taker_was_killed_comes_back_once_its_row_is_old`.
 - Removes F2.
+
+#### Replicas as pods
+Owner, 2026-12-30: "at some point replicas will run across k8s pods."
+
+- **A new name at each start.** Nothing here needs a replica to keep its name. `gave_away` and the hold-off are in memory, so a new process starts without them. The replicas that let the lead go by are remembered by name, and a new name is a new one.
+- **Rows of pods that are gone.** A `$nodes` row stops counting for the lead and for traffic after 1 beat and 2 s (7 s), and for a deploy after 3 beats and 2 s (17 s). Nothing deleted it. The leader does now, after twice that. `$usage_gaps` rows go after `ORDO_USAGE_GAPS_RETENTION_DAYS`.
+- **A rolling deploy.** A replica that begins to stop says at once that it does not serve. Each new process may give the lead away once for a job, so a job that always fails moves the lead again after a deploy.
+- **A pod that is killed.** Its connection closes and the lead is free at the next look. When the machine is lost the connection does not close, and Postgres kept the lead for over 2 hours. It is `ORDO_LEADER_LOST_SECS` (30) now.
+- **Probes.** A stale replica fails `/health/ready` and never `/health/live`, so it is not restarted for being stale.
+- **What does not hold.** A pod that was killed still counts as fresh for up to 7 s, so a stale one may fail its readiness checks for that long with nobody else serving. Only the lead's connection notices a lost machine: other connections of that machine keep their locks until Postgres's own default (roadmap: the audit of connections that do not heal).
 
 ### C7. A failed scheduled pass is owed. Size S, or M with the four self-claiming jobs.
 As built.
@@ -276,9 +288,10 @@ Found on 306f4f8c. All are built. Each bullet says what was found, then what was
   - Built: the gap is written at the first refusal, and removed once the counts are written. Tests: `one_refused_usage_row_keeps_nothing_from_the_other_tenants`, `two_gaps_for_one_space_and_period_are_both_kept`, `a_process_that_takes_a_killed_ones_name_keeps_the_record_of_its_counts`. A server that is killed still loses what it counted since its last pass.
 - **A failover that lost the commit** loses 1 replica's usage flush, silently (`ordo-pool/src/lib.rs:2138`, review finding 10). A sure answer needs a marker row for each flush.
   - Built: `$usage_replica` has a `flush` column, and the row says which flush wrote it. Tests: `a_usage_row_says_which_flush_wrote_it`, `counts_of_a_commit_that_a_failover_lost_are_written_again`.
-- **A process with all 4 list jobs and no traffic counts as fresh** (`ordo-host/src/door_lists.rs`, `DoorLists::row`). Nothing in the process says that no traffic is routed to it.
-  - Built: a process counts as fresh only for `ORDO_TRAFFIC_SEEN_SECS` (600, 10 to 86400) after a request with a token this deployment issued, on a route no probe asks. A stranger cannot make it count.
-  - After a restart in a quiet hour no replica counts, and a stale one keeps serving. That is the ruling's side: it leaves "as long as others are serving correctly", and that is not known. The exposure is that of 1 replica alone, and health and the security events say so. An app that only has public ops is always in this case. Tests: `a_request_that_is_no_probe_says_that_traffic_comes_here`, `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`.
+- **A process with all 4 list jobs and no traffic counts as fresh** (`ordo-host/src/door_lists.rs`, `DoorLists::row`). Nothing in the process said that no traffic is routed to it.
+  - Ruled (owner, 2026-12-30): on a quiet deployment a stale replica leaves traffic when another is fresh and ready, even if no request has been seen there. The first build counted a replica only after a person's request, and that is taken out.
+  - Built: `ORDO_TAKES_TRAFFIC` (on). A process that only runs jobs sets it to `off` and never counts.
+  - Tests: `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`, `a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process`.
 - **`degraded` flickers** when a job alternates success and failure (`ordo-host/src/supervisor.rs`, `leave_quarantine`; `ordo-host/src/serve.rs:982`).
   - Built: a job counts as failing for `ORDO_WORKER_SETTLE_SECS` (300, 0 to 86400) after it works again. Test: `a_job_that_was_quarantined_counts_as_failing_until_it_has_settled`.
 

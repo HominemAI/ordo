@@ -476,7 +476,7 @@ Point a Kubernetes readiness probe at this endpoint (see
     replica fails this check only while another replica serves: ready by
     every other check, with all 4 lists fresh. A process whose
     `ORDO_WORKERS` leaves one of the 4 refresh workers out never counts as
-    one. If no other serves, this one keeps serving and `/health/deep` says
+    one, nor does one with `ORDO_TAKES_TRAFFIC=off`. If no other serves, this one keeps serving and `/health/deep` says
     `degraded`. `ORDO_SERVE_WHEN_STALE=on` keeps it
     serving in every case. Any other failing worker is named here and fails
     nothing. A process with no supervisor passes.
@@ -532,10 +532,10 @@ Point a Kubernetes readiness probe at this endpoint (see
 
 ### A worker that keeps failing
 
-- **On the leader.** Some workers run on one replica only, the leader. When such a worker is quarantined there, the leader gives the lead to another replica that runs the same workers, and stays out for up to `ORDO_LEADER_STEP_DOWN_SECS` (60 s by default). If no other replica takes the lead, it takes it back sooner. It does so once for each worker. If the worker fails on every replica, the lead moves once from each and then stays. The worker then has `gave_lead_away` and `quarantined` on the leader, and is tried slowly until it works.
+- **On the leader.** Some workers run on one replica only, the leader. When such a worker is quarantined there, the leader gives the lead to another replica that runs the same workers, and stays out for up to `ORDO_LEADER_STEP_DOWN_SECS` (60 s by default). If no other replica takes the lead, it takes it back sooner. It does so once for each worker, and only a replica that really took the lead uses that up. When another replica is in the way, `supervisor.leadership.kept_because` in `/health/deep` names it: it does not run all of the leader's workers, or it is of an older version. The deployment's security events have `leadership-given-away to <replica> over <worker>`, or `leadership-not-taken over <worker>`. If the worker fails on every replica, the lead moves once from each and then stays. The worker then has `gave_lead_away` and `quarantined` on the leader, and is tried slowly until it works.
 - **A pass on a schedule.** A daily or hourly pass that fails is tried again after a short wait, and not a period later. A replica that stops, or loses the lead, leaves the pass due for the next one.
 - **A deleted tenant's database that cannot be dropped.** The deployment's security events have `deleted-tenant-database-not-dropped <tenant>` when it starts and `deleted-tenant-database-dropped <tenant>` when it is done. A change of leader meanwhile writes the first one again. The tenant is under `not_done` of `tenant.erased` meanwhile.
-- **A replica no request reaches.** A stale replica leaves traffic only for one that serves. A process counts as one that serves for `ORDO_TRAFFIC_SEEN_SECS` (600 s by default) after a request with a token this deployment issued. `/health` and `/metrics` do not count. With no such request on any replica, a stale one keeps serving and `status` is `degraded`.
+- **A process that only runs jobs.** A stale replica leaves traffic when another replica is ready and holds the 4 lists fresh. It does not matter whether that one has had a request. So set `ORDO_TAKES_TRAFFIC=off` on a process that no request is routed to, unless its `ORDO_WORKERS` already leaves out one of the 4 refresh workers. Otherwise the only replica people reach may leave its traffic to it.
 
 ### Scheduled runs that were missed
 

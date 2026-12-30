@@ -10,16 +10,12 @@
 //! Such a replica leaves traffic, but only while another replica serves with
 //! every list fresh (owner, 2026-12-30: "yes, as long as others are serving
 //! correctly"). Each says so in its `$nodes` row, by the database's clock,
-//! and only when it watches every list and its other readiness checks pass. A
-//! process whose `ORDO_WORKERS` leaves one of the jobs out does not say so,
-//! and neither does one that no person's request reached of late
-//! (`ORDO_TRAFFIC_SEEN_SECS`): it may have no traffic routed to it at all.
-//! Only a request with a token this deployment issued says that it has, so a
-//! stranger who reaches a process that runs jobs alone cannot make it count.
-//! Where that is not known, as after a restart that nobody noticed, no replica
-//! counts as fresh and a stale one keeps serving. That is the ruling's own
-//! side: it leaves only when another is known to serve correctly. What it
-//! costs is what one replica alone costs, and health says `degraded`.
+//! and only when it watches every list and its other readiness checks pass. It
+//! needs no request to say so: on a quiet deployment a stale replica leaves
+//! too (owner, 2026-12-30). A process that serves nobody must not count, and
+//! that is its own configuration's to say: one whose `ORDO_WORKERS` leaves one
+//! of the jobs out does not, and neither does one with
+//! `ORDO_TAKES_TRAFFIC=off`.
 //! It leaves only once its own row has said for one look that it is stale. So
 //! 2 replicas that go stale together never both leave: each writes its own row
 //! before it reads the other's.
@@ -43,6 +39,10 @@ use crate::supervisor::{Registered, WorkerStatus};
 
 /// Keeps a stale replica in traffic whatever the others do.
 pub const SERVE_WHEN_STALE: &str = "ORDO_SERVE_WHEN_STALE";
+
+/// Whether requests are routed to this process. Off for one that only runs
+/// jobs: a stale replica never leaves its traffic to it.
+pub const TAKES_TRAFFIC: &str = "ORDO_TAKES_TRAFFIC";
 
 /// One list, the job that re-reads it, and the setting for its limit.
 pub struct DoorList {
@@ -106,6 +106,8 @@ pub struct ListWatch {
     pub limits: HashMap<&'static str, u64>,
     /// [`SERVE_WHEN_STALE`].
     pub serve: bool,
+    /// [`TAKES_TRAFFIC`].
+    pub takes_traffic: bool,
     /// The jobs in [`DOOR_LISTS`] whose list the boot could not read. It is
     /// stale from the start.
     pub unread: Vec<&'static str>,
@@ -184,14 +186,13 @@ struct Watched {
 pub(crate) struct DoorLists {
     watch: ListWatch,
     lists: Vec<Watched>,
+    /// This process is one that serves: [`TAKES_TRAFFIC`] is on, and
     /// `ORDO_WORKERS` leaves none of the jobs out.
-    every: bool,
+    serves: bool,
     ready: OnceLock<Ready>,
     /// The readiness checks still running from an earlier look. A check that
     /// hangs is waited for, and not started again.
     asking: tokio::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
-    /// How long a person's request says that traffic is routed here.
-    traffic_seen: Duration,
     /// The time between 2 looks.
     every_look: Duration,
     /// The lists that were stale at the last look.
@@ -208,6 +209,7 @@ impl DoorLists {
     ) -> DoorLists {
         let now = Instant::now();
         let every = !DOOR_LISTS.iter().any(|l| omitted.contains(&l.job));
+        let serves = every && watch.takes_traffic;
         let lists = DOOR_LISTS.into_iter().filter_map(|list| {
             let r = registered.iter().find(|r| r.status.name == list.job)?;
             let limit = watch.limits.get(list.job).copied();
@@ -221,10 +223,9 @@ impl DoorLists {
         DoorLists {
             lists: lists.collect(),
             watch,
-            every,
+            serves,
             ready: OnceLock::new(),
             asking: tokio::sync::Mutex::default(),
-            traffic_seen: declared::TRAFFIC_SEEN.checked_duration(),
             every_look,
             stale: Mutex::default(),
         }
@@ -260,8 +261,7 @@ impl DoorLists {
 
     /// What this replica's row says of its lists ([`ListWatch::node`]).
     async fn row(&self, stale: &[&'static str]) -> Option<Vec<String>> {
-        let serves = self.every && self.watch.node.takes_traffic(self.traffic_seen);
-        if stale.is_empty() && !(serves && self.is_ready().await) {
+        if stale.is_empty() && !(self.serves && self.is_ready().await) {
             return None;
         }
         Some(stale.iter().map(|s| s.to_string()).collect())
@@ -316,6 +316,11 @@ impl DoorLists {
     /// This process's `$nodes` row.
     pub(crate) fn node(&self) -> &NodeStatus {
         &self.watch.node
+    }
+
+    /// The deployment's security events.
+    pub(crate) fn stream(&self) -> &ordo_secevent::Recorder {
+        &self.watch.stream
     }
 
     fn record(&self, act: &str, detail: String, now: u64) {

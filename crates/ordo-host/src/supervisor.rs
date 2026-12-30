@@ -287,6 +287,10 @@ pub struct LeaderState {
     /// failed), as distinct from "another replica is leader". Empty when
     /// the last attempt got an answer.
     pub last_error: std::sync::Mutex<String>,
+    /// Why the lead stays here while a job only the leader runs keeps
+    /// failing: another replica cannot run all of the leader's jobs. Empty
+    /// when nothing of the kind is in the way.
+    pub kept_because: std::sync::Mutex<String>,
 }
 
 impl LeaderState {
@@ -311,7 +315,22 @@ impl LeaderState {
         if !err.is_empty() {
             o["last_error"] = serde_json::Value::String(err);
         }
+        let kept = self.kept_because.lock().unwrap_or_else(|e| e.into_inner());
+        if !kept.is_empty() {
+            o["kept_because"] = serde_json::json!(*kept);
+        }
         o
+    }
+
+    /// Say why the lead stays here, in the log too when it is new.
+    fn keeps(&self, why: String) {
+        let mut kept = self.kept_because.lock().unwrap_or_else(|e| e.into_inner());
+        if *kept != why {
+            if !why.is_empty() {
+                eprintln!("supervisor: the lead stays here though a job keeps failing: {why}");
+            }
+            *kept = why;
+        }
     }
 
     fn set_error(&self, e: String) {
@@ -319,6 +338,30 @@ impl LeaderState {
             Ok(mut g) => *g = e,
             Err(p) => *p.into_inner() = e,
         }
+    }
+}
+
+/// The lead as this replica gave it away last.
+#[derive(Default)]
+struct Away {
+    /// Since when this replica leaves the lead to the others.
+    since: Option<std::time::Instant>,
+    /// The jobs it did so over, until another replica has the lead.
+    over: Vec<Arc<WorkerStatus>>,
+    /// The replicas that could take it then.
+    to: Vec<String>,
+    /// Since when it is known that none of `to` did.
+    untaken: Option<std::time::Instant>,
+}
+
+impl Away {
+    /// Whether one of `to` has not already let the lead go by. One that did
+    /// is asked again after `wait`, and never when that is zero: each time
+    /// costs [`HANDOVER_TICKS`] with nobody leading.
+    fn any_new(&self, to: &[String], wait: Duration) -> bool {
+        let lately = |t: std::time::Instant| wait.is_zero() || t.elapsed() < wait;
+        let passed = self.untaken.is_some_and(lately);
+        to.iter().any(|n| !passed || !self.to.contains(n))
     }
 }
 
@@ -611,7 +654,7 @@ impl Supervisor {
                 .iter()
                 .map(|r| (r.worker.clone(), r.status.clone()))
                 .collect(),
-            holds_off: std::sync::Mutex::new(None),
+            away: std::sync::Mutex::default(),
             led_since: std::sync::Mutex::new(None),
             orphans: orphans.clone(),
             dead: dead.clone(),
@@ -945,8 +988,7 @@ struct Overseer {
     leadership: Arc<tokio::sync::Mutex<Option<Leadership>>>,
     leader_only: Vec<Arc<WorkerStatus>>,
     every: Vec<(Arc<dyn Worker>, Arc<WorkerStatus>)>,
-    /// Since when this replica leaves the lead to the others.
-    holds_off: std::sync::Mutex<Option<std::time::Instant>>,
+    away: std::sync::Mutex<Away>,
     /// Since when this replica leads.
     led_since: std::sync::Mutex<Option<std::time::Instant>>,
     orphans: Arc<std::sync::Mutex<Vec<Orphan>>>,
@@ -1009,11 +1051,13 @@ impl Overseer {
             return;
         }
         if held.is_none() {
-            match tokio::time::timeout(bound, Leadership::acquire(&self.pg, &self.ctx.space.0))
-                .await
-            {
+            let dial = Leadership::acquire(&self.pg, &self.ctx.space.0, self.ctx.timing.lost);
+            match tokio::time::timeout(bound, dial).await {
                 Ok(Ok(l)) => {
                     self.lead.set_error(String::new());
+                    if l.is_some() {
+                        self.nobody_took_it();
+                    }
                     self.flip(l.is_some());
                     *held = l;
                 }
@@ -1054,11 +1098,20 @@ impl Overseer {
                 );
             }
         }
-        if away.is_zero() || failing.is_empty() || !self.another_can_lead().await {
+        if away.is_zero() || failing.is_empty() {
+            self.lead.keeps(String::new());
             return false;
         }
-        for s in &failing {
-            s.gave_away.store(true, Ordering::Relaxed);
+        let to = match self.takers().await {
+            Ok(to) => to,
+            Err(why) => {
+                self.lead.keeps(why);
+                return false;
+            }
+        };
+        self.lead.keeps(String::new());
+        if !self.away().any_new(&to, self.ctx.timing.retry_max) {
+            return false;
         }
         let names: Vec<_> = failing.iter().map(|s| s.name).collect();
         eprintln!(
@@ -1068,12 +1121,52 @@ impl Overseer {
             away.as_secs(),
             crate::settings_declared::LEADER_STEP_DOWN.name
         );
-        *self.off() = Some(std::time::Instant::now());
+        *self.away() = Away {
+            since: Some(std::time::Instant::now()),
+            over: failing.into_iter().cloned().collect(),
+            to,
+            untaken: None,
+        };
         true
     }
 
-    fn off(&self) -> std::sync::MutexGuard<'_, Option<std::time::Instant>> {
-        self.holds_off.lock().unwrap_or_else(|e| e.into_inner())
+    fn away(&self) -> std::sync::MutexGuard<'_, Away> {
+        self.away.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lead came back. If no other replica had it meanwhile, no job was
+    /// tried anywhere else, so none has used up its once.
+    fn nobody_took_it(&self) {
+        let over = {
+            let mut away = self.away();
+            away.since = None;
+            if away.over.is_empty() {
+                return;
+            }
+            away.untaken = Some(std::time::Instant::now());
+            std::mem::take(&mut away.over)
+        };
+        self.record("leadership-not-taken", &over, "");
+    }
+
+    /// Replica `to` has the lead this one gave away: the once is used up.
+    fn taken_by(&self, to: &str) {
+        let over = std::mem::take(&mut self.away().over);
+        if over.is_empty() {
+            return;
+        }
+        for s in &over {
+            s.gave_away.store(true, Ordering::Relaxed);
+        }
+        self.record("leadership-given-away", &over, &format!(" to {to}"));
+    }
+
+    fn record(&self, act: &str, over: &[Arc<WorkerStatus>], to: &str) {
+        let Some(lists) = &self.lists else { return };
+        let jobs: Vec<_> = over.iter().map(|s| s.name).collect();
+        let action = format!("{act}{to} over {}", jobs.join(", "));
+        eprintln!("supervisor: {action}");
+        crate::worker::record_act(lists.stream(), "supervisor", action, self.ctx.now());
     }
 
     /// The other replicas whose rows are of now.
@@ -1089,38 +1182,64 @@ impl Overseer {
         all
     }
 
-    /// Would the lead go to a replica that runs every job it is for? Each
-    /// that could take it has to, because this one does not choose which
-    /// does: one that `ORDO_WORKERS` gives fewer jobs, or that does not say
-    /// which it has, would leave the rest with nobody. One that gave the lead
-    /// away itself takes nothing now.
-    async fn another_can_lead(&self) -> bool {
+    /// The replicas the lead could go to, or why it must stay. Each that
+    /// could take it has to run every job it is for, because this one does
+    /// not choose which does: one that `ORDO_WORKERS` gives fewer jobs, or
+    /// that does not say which it has, would leave the rest with nobody. One
+    /// that gave the lead away itself takes nothing now.
+    async fn takers(&self) -> Result<Vec<String>, String> {
         let others = self.others().await;
-        let mut could = others.iter().filter(|n| !n.jobs_say("holds_off"));
-        let mut any = false;
-        let all = could.all(|n| {
+        // This replica has the lock, so a row that says so is an old one. It
+        // must not be read as that replica taking the lead afterwards.
+        if others.iter().any(|n| n.jobs_say("leader")) {
+            return Ok(Vec::new());
+        }
+        let mut to = Vec::new();
+        for n in others.iter().filter(|n| !n.jobs_say("holds_off")) {
             let Some(can) = n.jobs_under("can_lead") else {
-                return false;
+                return Err(format!(
+                    "replica {} does not say which jobs it runs, as one of an older version",
+                    n.node
+                ));
             };
-            any |= !can.is_empty();
-            can.is_empty() || self.leader_only.iter().all(|s| can.contains(&s.name))
-        });
-        all && any
+            let missing = self.leader_only.iter().find(|s| !can.contains(&s.name));
+            match missing {
+                _ if can.is_empty() => {}
+                Some(s) => {
+                    return Err(format!(
+                        "replica {} could take it and does not run {} (its ORDO_WORKERS)",
+                        n.node, s.name
+                    ));
+                }
+                None => to.push(n.node.clone()),
+            }
+        }
+        Ok(to)
     }
 
     /// Does this replica leave the lead to the others now? For as long as the
     /// setting says, and no longer than one of them holds it: a replica that
     /// was to take it and was killed leaves nobody.
     async fn held_off(&self) -> bool {
-        let Some(since) = *self.off() else {
-            return false;
+        let (since, waits) = {
+            let away = self.away();
+            (away.since, !away.over.is_empty())
         };
+        if since.is_none() && !waits {
+            return false;
+        }
+        let others = self.others().await;
+        let leads = others.iter().find(|n| n.jobs_say("leader"));
+        if let Some(n) = leads {
+            self.taken_by(&n.node);
+        }
         let timing = &self.ctx.timing;
-        let holds = since.elapsed() < timing.step_down
-            && (since.elapsed() < timing.leader_tick * HANDOVER_TICKS
-                || self.others().await.iter().any(|n| n.jobs_say("leader")));
+        let holds = since.is_some_and(|since| {
+            since.elapsed() < timing.step_down
+                && (since.elapsed() < timing.leader_tick * HANDOVER_TICKS || leads.is_some())
+        });
         if !holds {
-            *self.off() = None;
+            self.away().since = None;
         }
         holds
     }
@@ -1183,7 +1302,7 @@ impl Overseer {
             "leader": leads,
             "failing": all,
             "can_lead": named(&|_| true),
-            "holds_off": self.off().is_some(),
+            "holds_off": self.away().since.is_some(),
             "gave_away": named(&|s| s.gave_away.load(Ordering::Relaxed)),
             "worked": named(&|s| leads && since.is_some() && s.last_success() >= since),
         });
@@ -1202,6 +1321,9 @@ impl Overseer {
         }
         if self.lead.leader.swap(now, Ordering::SeqCst) != now {
             let to = if now { "leader" } else { "follower" };
+            if !now {
+                self.lead.keeps(String::new());
+            }
             *self.led_since.lock().unwrap_or_else(|e| e.into_inner()) =
                 now.then(std::time::Instant::now);
             for s in &self.leader_only {
@@ -1221,6 +1343,9 @@ impl Overseer {
     /// database blinked would report "no orphans" at exactly the wrong
     /// moment.
     async fn census(&self) {
+        if let Err(e) = ordo_exec::nodes::forget_gone(&self.ctx.pool).await {
+            eprintln!("supervisor: the rows of replicas that are gone were not deleted: {e}");
+        }
         let space = ordo_commandlog::SpaceId(self.ctx.space.0.clone());
         if let Ok(all) = triggers::dead_letters(&self.ctx.pool, &space).await {
             let total = all.len();

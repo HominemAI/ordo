@@ -104,12 +104,11 @@ pub(super) async fn start_supervisor(
             })?;
         limits.insert(list.job, limit);
     }
-    let serve = ordo_env::switch(crate::door_lists::SERVE_WHEN_STALE, false).map_err(|detail| {
-        BootRefusal::Invalid {
-            var: crate::door_lists::SERVE_WHEN_STALE,
-            detail,
-        }
-    })?;
+    let switch = |var, unset| {
+        ordo_env::switch(var, unset).map_err(|detail| BootRefusal::Invalid { var, detail })
+    };
+    let serve = switch(crate::door_lists::SERVE_WHEN_STALE, false)?;
+    let takes_traffic = switch(crate::door_lists::TAKES_TRAFFIC, true)?;
 
     crate::supervisor::Supervisor::start(
         rt.pool.clone(),
@@ -127,6 +126,7 @@ pub(super) async fn start_supervisor(
             lists: Some(crate::door_lists::ListWatch {
                 limits,
                 serve,
+                takes_traffic,
                 unread: (!rt.second_levels.were_read())
                     .then_some(crate::door_lists::SECOND_STEP_JOB)
                     .into_iter()
@@ -139,6 +139,7 @@ pub(super) async fn start_supervisor(
                 retry_max: crate::settings_declared::WORKER_RETRY_MAX.read_duration()?,
                 busy_raise_after: crate::settings_declared::WORKER_BUSY_RAISE.read_duration()?,
                 step_down: crate::settings_declared::LEADER_STEP_DOWN.read_duration()?,
+                lost: crate::settings_declared::LEADER_LOST.read_duration()?,
                 settle: crate::settings_declared::WORKER_SETTLE.read_duration()?,
                 ..Default::default()
             },

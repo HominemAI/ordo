@@ -347,11 +347,7 @@ pub fn door(rt: &Runtime) -> axum::Router {
         rt.platform.deployment.clone(),
         refuse_without_a_program,
     ))
-    .merge(crate::serve::platform_router(rt.platform.clone()))
-    .layer(axum::middleware::from_fn_with_state(
-        (rt.node_status.clone(), rt.access.clone()),
-        note_traffic,
-    ));
+    .merge(crate::serve::platform_router(rt.platform.clone()));
     // An API key sent from a browser is refused here, on every route, inside
     // the CORS layer so the page can read why.
     let app = crate::grant_key_browsers::apply(app, rt.access.clone());
@@ -369,25 +365,6 @@ pub fn door(rt: &Runtime) -> axum::Router {
             public_ops: Some(rt.api.registry.clone() as Arc<dyn ordo_api::cors::PublicOps>),
         },
     )
-}
-
-/// A request with a token this deployment issued, on a route no probe asks,
-/// says that traffic is routed to this process ([`crate::door_lists`]).
-async fn note_traffic(
-    State((node, access)): State<(
-        Arc<crate::node_status::NodeStatus>,
-        Arc<super::SwappableAccess>,
-    )>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let path = request.uri().path();
-    let probe = path.starts_with("/health") || path == "/metrics";
-    let token = ordo_api::router::bearer(request.headers());
-    if !probe && token.is_some_and(|t| access.signed_here(t)) {
-        node.took_request();
-    }
-    next.run(request).await
 }
 
 /// **A deployment with no program does not serve the app** (owner,

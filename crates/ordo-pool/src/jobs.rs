@@ -502,9 +502,12 @@ const LEAD_NS: i32 = 0x005D_0555;
 
 impl Leadership {
     /// Try to become leader for `realm`. `None` is "somebody else is".
+    /// `lost` is how long the server keeps the lead for a machine that went
+    /// away without closing the connection.
     pub async fn acquire(
         cfg: &crate::PoolConfig,
         realm: &str,
+        lost: std::time::Duration,
     ) -> Result<Option<Leadership>, String> {
         // Per deployment: advisory locks are per database, and two
         // deployments sharing one (`ORDO_PG_SCHEMA`) must each have a
@@ -518,6 +521,11 @@ impl Leadership {
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        // Before the lock: a session that has it must have this too.
+        client
+            .batch_execute(&notices_a_lost_client(lost))
+            .await
+            .map_err(|e| e.to_string())?;
         let got: bool = client
             .query_one(
                 &format!("SELECT pg_try_advisory_lock({LEAD_NS}, {key})"),
@@ -545,9 +553,41 @@ impl Leadership {
     }
 }
 
+/// Make the server ask whether the client is still there, and end the session
+/// `lost` after it last answered. A process that is killed closes its
+/// connection. A machine that is lost does not, and the server's own default
+/// is over 2 hours, in which no replica could lead.
+fn notices_a_lost_client(lost: std::time::Duration) -> String {
+    let secs = lost.as_secs().max(10);
+    let every = secs / 10;
+    let idle = secs - 5 * every;
+    format!(
+        "SET tcp_keepalives_idle = {idle}; SET tcp_keepalives_interval = {every}; \
+         SET tcp_keepalives_count = 5"
+    )
+}
+
 /// The realm's advisory key, derived from the space the way
 /// `space_lock_key` and `scope_lock_key` already derive theirs.
 fn realm_key(realm: &str) -> i32 {
     let d = ordo_crypto::hmac_sha256(b"ordo.supervisor.realm.v1", realm.as_bytes());
     i32::from_be_bytes([d[0], d[1], d[2], d[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::notices_a_lost_client;
+
+    #[test]
+    fn a_lost_leaders_session_ends_in_the_time_given() {
+        for secs in [10, 30, 45, 3_600] {
+            let sql = notices_a_lost_client(std::time::Duration::from_secs(secs));
+            let ns: Vec<u64> = sql
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            assert_eq!(ns[0] + ns[1] * ns[2], secs, "{sql}");
+            assert!(ns.iter().all(|n| *n > 0), "{sql}");
+        }
+    }
 }

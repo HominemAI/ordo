@@ -40,6 +40,11 @@ pub const PG_STORE_ACQUIRE_TIMEOUT: Number =
 pub const USAGE_FLUSH: Number = Number::new("ORDO_USAGE_FLUSH_SECS", Unit::Secs, 60).at_least(1);
 pub const USAGE_ROLLUP: Number =
     Number::new("ORDO_USAGE_ROLLUP_SECS", Unit::Secs, 3_600).at_least(1);
+/// How long a row of `$usage_gaps` is kept after it was last written.
+pub const USAGE_GAPS_RETENTION: Number =
+    Number::new("ORDO_USAGE_GAPS_RETENTION_DAYS", Unit::Days, 400)
+        .at_least(31)
+        .at_most(3_650);
 
 pub const SESSION: Number = Number::new(
     "ORDO_SESSION_SECS",
@@ -208,15 +213,16 @@ pub const LEADER_STEP_DOWN: Number = Number::new("ORDO_LEADER_STEP_DOWN_SECS", U
     .at_most(3600)
     .or_zero()
     .hint("0 keeps the lead on a replica whose job keeps failing");
+/// How long Postgres keeps the lead for a replica whose machine went away
+/// without closing its connection. At least 2 leadership ticks: the leader
+/// speaks on that connection each tick.
+pub const LEADER_LOST: Number = Number::new("ORDO_LEADER_LOST_SECS", Unit::Secs, 30)
+    .at_least(10)
+    .at_most(3600);
 /// How long a job that was quarantined goes without a failure before health
 /// calls it well.
 pub const WORKER_SETTLE: Number =
     Number::new("ORDO_WORKER_SETTLE_SECS", Unit::Secs, 300).at_most(DAY);
-/// How long a request with a token this deployment issued says that traffic
-/// is routed to the replica that got it (`crate::door_lists`).
-pub const TRAFFIC_SEEN: Number = Number::new("ORDO_TRAFFIC_SEEN_SECS", Unit::Secs, 600)
-    .at_least(10)
-    .at_most(DAY);
 pub const WORKER_BUSY_RAISE: Number = Number::new("ORDO_WORKER_BUSY_RAISE_SECS", Unit::Secs, 60)
     .at_least(5)
     .at_most(3600);
@@ -371,6 +377,7 @@ pub static NUMBERS: &[Number] = &[
     NODE_BEAT,
     USAGE_FLUSH,
     USAGE_ROLLUP,
+    USAGE_GAPS_RETENTION,
     RESEAL_CHUNK,
     RESEAL_PAUSE,
     BLOB_GC,
@@ -398,10 +405,10 @@ pub static NUMBERS: &[Number] = &[
     WORKER_RETRY_MAX,
     WORKER_TENANT_RETRY_MAX,
     LEADER_STEP_DOWN,
+    LEADER_LOST,
     WORKER_SETTLE,
     ordo_exec::triggers::CLOCK_LATE,
     ordo_exec::skips::SKIPS_RETENTION,
-    TRAFFIC_SEEN,
     SESSIONS_STALE,
     MEMBERS_STALE,
     PAUSES_STALE,

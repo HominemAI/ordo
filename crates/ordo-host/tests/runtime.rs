@@ -2758,8 +2758,8 @@ async fn a_list_limit_under_2_reads_refuses_the_boot_by_name() {
     );
 }
 
-/// 3 processes of one deployment: 2 with a door, and one that runs a single
-/// job and takes no traffic. One door's deny list goes stale. It leaves
+/// 3 processes of one deployment: 2 that serve, and one that runs every job
+/// and has `ORDO_TAKES_TRAFFIC=off`. Nobody sends a request. One door's deny list goes stale. It leaves
 /// traffic while the other door serves, and comes back the moment that one
 /// begins to stop, though the third process is still up.
 #[tokio::test(flavor = "multi_thread")]
@@ -2772,7 +2772,7 @@ async fn a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process(
     })
     .exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     custody_only(DB).await;
-    let start = |name: &str, stale_secs: &str, timeout_ms: &str, workers: Option<&str>| {
+    let start = |name: &str, stale_secs: &str, timeout_ms: &str, serves: bool| {
         let port = free_port();
         let mut c = host(DB, port);
         c.env("ORDO_REPLICA_ID", name)
@@ -2782,28 +2782,18 @@ async fn a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process(
             .env("ORDO_WORKER_SESSIONS_REFRESH_TICK_MS", "200")
             .env("ORDO_SESSIONS_STALE_SECS", stale_secs)
             .env("ORDO_PG_STATEMENT_TIMEOUT_MS", timeout_ms);
-        if let Some(workers) = workers {
-            c.env("ORDO_WORKERS", workers);
+        if !serves {
+            c.env("ORDO_TAKES_TRAFFIC", "off");
         }
         let mut child = c.spawn().expect("spawn");
         wait_for_live(port, &mut child);
         (port, child)
     };
-    let (stale, mut stale_child) = start("stale", "2", "1000", None);
-    let (good, mut good_child) = start("good", "20", "30000", None);
-    let (_, mut jobs_child) = start("jobs", "20", "30000", Some("usage.rollup"));
+    let (stale, mut stale_child) = start("stale", "2", "1000", true);
+    let (good, mut good_child) = start("good", "20", "30000", true);
+    let (_, mut jobs_child) = start("jobs", "20", "30000", false);
     let ready = |port| request(port, "GET", "/health/ready", &[], "").0;
     assert_eq!((ready(stale), ready(good)), (200, 200));
-    // Traffic is routed to it, which nothing but a request can tell it.
-    let person = format!("Bearer {}", token());
-    request(
-        good,
-        "GET",
-        "/op/noSuchOp",
-        &[("authorization", &person)],
-        "",
-    );
-
     // The deny list takes 1.5 s to read, longer than 1 replica waits.
     let pool = Pool::connect(cfg(DB)).await.expect("pool");
     pool.rows(
@@ -2840,7 +2830,7 @@ async fn a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process(
     assert!(left, "the stale replica never left traffic");
     assert_eq!(other, 200, "the fresh replica serves");
     assert!(back, "nobody serves");
-    assert_eq!(stays, 200, "it left traffic to a process with no door");
+    assert_eq!(stays, 200, "it left traffic to a process that takes none");
     assert!(up, "the job process stopped by itself");
 }
 

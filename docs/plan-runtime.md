@@ -1612,7 +1612,8 @@ whose connection died stop them before their next unit.
 leader's workers and does not hold off itself. It stays out for
 `ORDO_LEADER_STEP_DOWN_SECS` (60) at most, and comes back when no other
 leads. Once for each worker until that worker has worked, here or where the
-lead went (`Overseer::steps_down`).
+lead went (`Overseer::steps_down`). A lead that no other replica took does
+not count.
 
 Two things the build added around it. `Supervisor::shutdown` releases
 leadership by taking the connection out of its mutex rather than by being

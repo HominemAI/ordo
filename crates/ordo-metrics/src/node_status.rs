@@ -30,8 +30,6 @@ pub struct NodeStatus {
     fresh_until: Mutex<Option<Instant>>,
     /// Since when the stored row says that a list is stale.
     stale_since: Mutex<Option<Instant>>,
-    /// [`NodeStatus::took_request`].
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl NodeStatus {
@@ -47,7 +45,6 @@ impl NodeStatus {
             stopping: AtomicBool::new(false),
             fresh_until: Mutex::new(None),
             stale_since: Mutex::new(None),
-            last_request: Mutex::new(None),
         })
     }
 
@@ -132,19 +129,6 @@ impl NodeStatus {
         let changed = row.jobs != jobs;
         row.jobs = jobs;
         changed
-    }
-
-    /// A request came with a token this deployment issued, so its people's
-    /// traffic is routed here.
-    pub fn took_request(&self) {
-        *self.last_request.lock().expect("node row lock") = Some(Instant::now());
-    }
-
-    /// Whether such a request came in the last `within`. A process that runs
-    /// jobs and has no traffic routed to it has no other way to know.
-    pub fn takes_traffic(&self, within: Duration) -> bool {
-        let last = *self.last_request.lock().expect("node row lock");
-        last.is_some_and(|t| t.elapsed() < within)
     }
 
     /// For how long the stored row has said that a list here is stale, so that

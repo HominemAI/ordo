@@ -55,7 +55,8 @@ ordo               the deployment owner tool (apply, prune, checkpoint, revert)
 Two binaries, not one, and the split is deliberate: the deployment owner's tool and a
 serving process have different blast radii and different bases. The *role*
 half of "single static binary, role by config" is honoured by
-`ORDO_WORKERS` (below); the single-binary half is not, and should not be.
+`ORDO_WORKERS` (below), with `ORDO_TAKES_TRAFFIC=off` on a process that only
+runs jobs; the single-binary half is not, and should not be.
 
 **Three refusal postures**, and which one a variable gets is a decision:
 

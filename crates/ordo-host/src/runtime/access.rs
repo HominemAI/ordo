@@ -348,15 +348,6 @@ impl SwappableAccess {
         !self.predates_version_of(over.as_ref(), space)
     }
 
-    /// Did this deployment sign `token` for one of its people, and is it still
-    /// good? It asks nothing about access and records nothing, unlike
-    /// `token_known`.
-    pub(crate) fn signed_here(&self, token: &str) -> bool {
-        let door = self.current();
-        let now = ordo_identity::Timestamp((door.now)());
-        ordo_identity::verify(&door.key, token, now).is_ok()
-    }
-
     pub fn current(&self) -> Arc<crate::IdentityAccess> {
         self.inner.read().expect("door lock").clone()
     }

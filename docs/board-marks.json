@@ -67,6 +67,10 @@
   "mark": "done",
   "at": "2026-12-30T09:53:54+00:00"
  },
+ "a-quarantined-worker-has-no-way:8": {
+  "mark": "done",
+  "at": "2026-12-30T20:22:05+00:00"
+ },
  "a-routine-run-claimed-by-a:1": {
   "mark": "done",
   "at": "2026-12-27T05:01:42+00:00"

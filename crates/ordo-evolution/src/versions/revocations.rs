@@ -332,8 +332,8 @@ impl<'a> Versions<'a> {
         ) {
             if let Some(flat) = tree_places::written_flat(self, to).await? {
                 return Err(VersionRefusal::MoveTo(format!(
-                    "{} makes a tree of rows {} still writes flat, and a revoke does not hold \
-                     their writes to place them. Activate {to} first (`ordo rollback --version \
+                    "{} makes a tree of rows {} still writes flat, or gives `acl` to rows it \
+                     writes without, and a revoke does not hold their writes to bring them up to it. Activate {to} first (`ordo rollback --version \
                      {to}`), then revoke {version}",
                     self.named(to).await?,
                     self.named(&flat).await?

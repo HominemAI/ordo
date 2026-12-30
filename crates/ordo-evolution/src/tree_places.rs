@@ -14,6 +14,12 @@
 //! hold, its bound (`backfill.switch_hold_max`) and the walk are the ones a
 //! move's switch takes ([`crate::dual_writes::hold_and_catch_up`]).
 //!
+//! **An entity that gains `acl`** (A6) is the same: a row the version before
+//! writes after the run, or after a rollback, has no access row. The same
+//! hold gives each such row to who made it ([`crate::creator_grants`]). The
+//! first read of the command logs may be long, so it is made before the
+//! writes are held.
+//!
 //! A move with dual writes has its own switch and does not come here.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,9 +28,11 @@ use ordo_exec::{sql_lit, Pool, TxConn};
 use ordo_schema::Entity;
 
 use crate::backfill::{BackfillRefusal, SWITCH_HOLD_MAX_SETTING};
-use crate::dual_writes::{hold_and_catch_up, raise_fences, reopen, shared_spaces, verify, NotHeld};
+use crate::dual_writes::{
+    hold_and_catch_up, raise_fences, reopen, shared_spaces, verify, walk, NotHeld,
+};
 use crate::evolve::{EvolveRefusal, StepContext};
-use crate::schema_apply::{trees_flat_in, BackfillStep};
+use crate::schema_apply::{acls_new_in, trees_flat_in, BackfillStep};
 use crate::versions::{VersionRefusal, Versions};
 
 /// Which spaces a pin change moves.
@@ -87,9 +95,10 @@ async fn spaces_of(
     Ok(out)
 }
 
-/// The trees of `to` each of `from` writes flat, by version. Empty for most
-/// versions, and read from the stored source first: one with no `tree` in
-/// it compiles nothing.
+/// The trees of `to` each of `from` writes flat, and the entities with
+/// `acl` in `to` alone, by version. Empty for most
+/// versions, and read from the stored source first: one with no `tree` or
+/// `acl` in it compiles nothing.
 async fn flat_before(
     v: &Versions<'_>,
     to: &str,
@@ -100,7 +109,7 @@ async fn flat_before(
         .pool()
         .rows(&format!(
             "SELECT 1 FROM \"$artifacts\" WHERE \"version\" = {} \
-             AND strpos(\"source\", 'tree') > 0",
+             AND (strpos(\"source\", 'tree') > 0 OR strpos(\"source\", 'acl') > 0)",
             sql_lit(to)
         ))
         .await?;
@@ -116,7 +125,10 @@ async fn flat_before(
             continue;
         };
         let x = crate::evolve::compiled(&x)?;
-        let trees = trees_flat_in(&x.schema, &y.schema);
+        let mut trees = trees_flat_in(&x.schema, &y.schema);
+        let (acls, on): (Vec<_>, Vec<_>) = acls_new_in(&x.schema, &y.schema).into_iter().unzip();
+        let acls = crate::evolve::with_origins(v.pool(), &x, acls).await?;
+        trees.extend(acls.into_iter().zip(on));
         if !trees.is_empty() {
             out.insert(version.clone(), trees);
         }
@@ -187,12 +199,16 @@ async fn hold_in(
         Moving::Tenant(space) => tenant_pool(v, space, &refused).await?,
         Moving::Shared | Moving::Own => v.pool().clone(),
     };
-    let mut fills: BTreeMap<String, (BackfillStep, Entity)> = BTreeMap::new();
+    let mut fills: BTreeMap<(String, &str), (BackfillStep, Entity)> = BTreeMap::new();
     for (bf, e) in flat.into_values().flatten() {
         // A database that has not taken the step holds no place to keep:
         // the load gate speaks about it.
-        if holds_places(&target, &e.name).await? {
-            fills.insert(e.name.clone(), (bf, e));
+        let there = match bf.creator() {
+            Some(g) => holds_column(&target, &g.access.link, "id").await?,
+            None => holds_column(&target, &e.name, "$path").await?,
+        };
+        if there {
+            fills.insert((e.name.clone(), bf.code), (bf, e));
         }
     }
     let fills: Vec<(BackfillStep, Entity)> = fills.into_values().collect();
@@ -229,6 +245,15 @@ async fn hold_in(
     reopen(&target, &step, to, &fills, &ctx, space.as_deref())
         .await
         .map_err(fail)?;
+    // Each command log read, and most rows given out, with nothing held.
+    let creators: Vec<_> = fills
+        .iter()
+        .filter(|(bf, _)| bf.creator().is_some())
+        .cloned()
+        .collect();
+    walk(&target, &step, to, &creators, &ctx, space.as_deref())
+        .await
+        .map_err(fail)?;
     let (held, _) = hold_and_catch_up(&target, &step, to, &fills, &ctx, space.as_deref())
         .await
         .map_err(|e| match e {
@@ -236,8 +261,8 @@ async fn hold_in(
                 &database,
                 "switch_hold_exceeded",
                 format!(
-                    "`{serving}` wrote rows of {} after the step ran, so their places are worked \
-                     out again with every write there held. That took more than {}s, the most \
+                    "`{serving}` wrote rows of {} after the step ran, so they are brought up to \
+                     `{to}` again with every write there held. That took more than {}s, the most \
                      `{SWITCH_HOLD_MAX_SETTING}` allows. The writes were released, no pin moved \
                      and `{serving}` still serves. Make the same change again when the database \
                      is less busy, or raise the bound (`ordo versions set \
@@ -299,9 +324,9 @@ async fn tenant_pool(
             space,
             "tree_places_unheld",
             format!(
-                "the version makes a tree of rows the tenant's version still writes flat, and \
-                 this command does not reach the tenant's own database to hold its writes and \
-                 place them. No pin moved. Move the tenant with `ordo evolve --tenant {space} \
+                "the version makes a tree of rows the tenant's version still writes flat, or \
+                 gives `acl` to rows it writes without, and this command does not reach the \
+                 tenant's own database to hold its writes and bring those rows up to it. No pin moved. Move the tenant with `ordo evolve --tenant {space} \
                  --to <version>`, which does"
             ),
             false,
@@ -313,13 +338,14 @@ async fn tenant_pool(
         .map_err(|e| refused(space, "unreachable", e.to_string(), true))
 }
 
-/// Whether the database holds `entity`'s places.
-async fn holds_places(target: &Pool, entity: &str) -> Result<bool, EvolveRefusal> {
+/// Whether the database's `table` holds `column`: the step ran there.
+async fn holds_column(target: &Pool, table: &str, column: &str) -> Result<bool, EvolveRefusal> {
     Ok(!target
         .rows(&format!(
             "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() \
-             AND table_name = {} AND column_name = '$path'",
-            sql_lit(entity)
+             AND table_name = {} AND column_name = {}",
+            sql_lit(table),
+            sql_lit(column)
         ))
         .await?
         .is_empty())
@@ -351,7 +377,7 @@ impl HeldPlaces {
         .await
         {
             eprintln!(
-                "the places of {} were worked out for {} and not verified: {e}",
+                "the rows of {} were brought up to {} and not verified: {e}",
                 names(&self.fills),
                 self.to
             );

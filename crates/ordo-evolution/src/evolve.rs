@@ -3518,14 +3518,15 @@ fn waits_for_catch_up(b: &Value) -> bool {
     b["function"].is_object() || b["treeOf"].is_string() || b["creatorOf"].is_object()
 }
 
-/// Whether a stored step makes an entity a tree.
+/// Whether a stored step makes an entity a tree, or gives one `acl`: what
+/// the version before writes after it is brought up at the activation.
 fn tree_step(p: &StoredPlan) -> bool {
     serde_json::from_str::<Value>(&p.receipt).is_ok_and(|r| {
         r["backfills"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|b| b["treeOf"].is_string())
+            .any(|b| b["treeOf"].is_string() || b["creatorOf"].is_object())
     })
 }
 
@@ -4121,7 +4122,7 @@ async fn run_evolved(
     // version's index on this database until the activation
     // (`sa::reindex_end`): every space here, the own space
     // included, stays on the active version and needs no fence.
-    // **A tree** (B9): the version before serves until the activation, and
+    // **A tree** (B9), or an entity that gains `acl` (A6): the version before serves until the activation, and
     // what it writes is placed again there with the writes held
     // (`crate::tree_places`). The own space is served under a pin from
     // here too, so that activation can fence it.

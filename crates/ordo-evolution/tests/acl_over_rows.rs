@@ -530,14 +530,14 @@ async fn each_row_goes_to_who_made_it_while_both_versions_write() {
     dual_writes::close(&cx, "acme", OWNER)
         .await
         .expect("closes");
-    // The row and its access row go as one no longer: every version that
-    // writes now deletes both itself.
+    // A row still takes its access row with it: the version before may
+    // serve again after a rollback, and knows of none.
     assert_eq!(
         one(
             &pg,
             "SELECT confdeltype::text FROM pg_constraint WHERE conname = 'noteAccess$note$fk'"
         ),
-        "a"
+        "c"
     );
     assert_eq!(
         one(
@@ -800,5 +800,56 @@ async fn a_database_of_its_own_is_given_out_in_one_step() {
     assert!(
         matches!(state, sa::SchemaState::Matches { .. }),
         "{state:?}"
+    );
+}
+
+/// **Between a direct run and the activation the version before serves**:
+/// what it writes then is given out as the pin moves, and it still deletes
+/// a row that was. So is what it writes after a rollback, when the
+/// deployment goes forward again.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_written_before_an_activation_are_given_out_at_it() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let (pg, pool) = deployment("ordo_acl_active", &x, &y).await;
+    let v = Versions::on(&pool);
+    v.activate("1.0.0", OWNER, Timestamp(13))
+        .await
+        .expect("active");
+    let acme_x = node(&pg.db, &x, "acme").await;
+    acme_x.add("mem_bob", "one").await;
+    acme_x.add("mem_bob", "two").await;
+    let plan = plan_of(&pool, "1.0.0", "1.1.0").await;
+    evolve::run_step_with(&pool, &pool, "default", &plan, OWNER, &chunks(None))
+        .await
+        .expect("the step runs");
+    let id = |title: &str| one(&pg, &format!("SELECT id FROM note WHERE title = '{title}'"));
+    acme_x.add("mem_ada", "between").await;
+    acme_x.add("mem_guest", "guest").await;
+    acme_x
+        .write("mem_ada", &format!(r#"remove($id: "{}")"#, id("two")))
+        .await;
+    v.activate("1.1.0", OWNER, Timestamp(14))
+        .await
+        .expect("active");
+    assert_eq!(
+        grants(&pg, "acme"),
+        "between:mem_ada:admin one:mem_bob:admin"
+    );
+    assert_eq!(owners_only(&pg, "acme"), "guest:not_a_member");
+
+    v.activate("1.0.0", OWNER, Timestamp(15))
+        .await
+        .expect("rolled back");
+    let acme_x = node(&pg.db, &x, "acme").await;
+    acme_x.add("mem_bob", "after").await;
+    acme_x
+        .write("mem_ada", &format!(r#"remove($id: "{}")"#, id("one")))
+        .await;
+    v.activate("1.1.0", OWNER, Timestamp(16))
+        .await
+        .expect("forward again");
+    assert_eq!(
+        grants(&pg, "acme"),
+        "after:mem_bob:admin between:mem_ada:admin"
     );
 }

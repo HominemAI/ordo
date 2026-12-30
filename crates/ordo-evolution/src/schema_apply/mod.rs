@@ -126,6 +126,7 @@ mod steps;
 mod tree;
 mod triaging;
 
+pub(crate) use acl::acls_new_in;
 pub use acl::gained_acl;
 pub use applying::{
     all_safe, apply, apply_planned, apply_safe, apply_with, safe_changes_enabled,

@@ -440,6 +440,20 @@ async fn hold_writes(
     Ok(tx)
 }
 
+/// One walk of each fill with no write held, before [`hold_and_catch_up`].
+pub(crate) async fn walk(
+    target: &Pool,
+    step: &str,
+    to: &str,
+    fills: &[(BackfillStep, ordo_schema::Entity)],
+    ctx: &StepContext,
+    space: Option<&str>,
+) -> Result<(), crate::backfill::BackfillRefusal> {
+    catch_up(target, step, to, fills, ctx, CatchUp::Before, space)
+        .await
+        .map(|_| ())
+}
+
 /// The walk [`hold_and_catch_up`] made, verified under live writes and
 /// closed, once the version that keeps the places serves.
 pub(crate) async fn verify(

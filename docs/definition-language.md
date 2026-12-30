@@ -2158,6 +2158,9 @@ entity customers (key: cust, prev: clients) {
     gives the counts per tenant. Neither names a person.
   - Each grant is on the tenant's log, by the system and the step.
   - A log that does not verify stops its own tenant and no other.
+  - After `ordo evolve --run`, or after a rollback, the version before
+    serves. Rows it adds are given out when the pin moves to the version
+    with `acl`, with the writes of the database held, as for a tree.
   - A revert in the soak takes back what the step granted. A grant a person
     made or changed stays. Access a person took away from a creator does not
     come back at the next move.

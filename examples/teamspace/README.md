@@ -211,14 +211,11 @@ template (`ORDO_ACCESS_TEMPLATE`) says so, and the in-body role checks are
 gone. A tenant owner may open them to a group with `std.space.setOpAccess`
 (`docs/howto-roles.md`).
 
-1. **`members.principal` cannot be projected.** `principal` is a reserved
-   word, so `members[id, principal]` is a parse error. The page reads its own
-   seat with the `me` op instead.
-2. **`web/src/interface.ts` adds the invitation and role ops by hand.**
+1. **`web/src/interface.ts` adds the invitation and role ops by hand.**
    `clients/ordo-react/src/platform.ts` now carries `std.space.invite`,
    `invitations`, `revokeInvitation` and `setRole`. The page moves to them
    with the next package release.
-3. **A report row for a project or person with no tasks has no count
+2. **A report row for a project or person with no tasks has no count
    fields.** It has no zeros either. The page shows a missing count as 0.
 
 ## 6 · The tests

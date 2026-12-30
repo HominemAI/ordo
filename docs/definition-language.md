@@ -109,6 +109,8 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   to a pass (`entity x { read: int }` is legal).
   After a dot, a reserved word is a path segment (`groupMembers.group`): nothing
   but a segment can follow a dot, so the position decides there too.
+  `principal` also heads a path with no dot (`members[id, principal]`): it
+  names `members.principal`, and it still cannot be declared as a field.
 - **String literals**: double quotes; escapes exactly `\" \\ \n \t`, a closed
   set. No other escapes, no single quotes, no interpolation (concatenation
   is `+`).

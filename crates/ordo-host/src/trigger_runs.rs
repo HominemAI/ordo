@@ -523,6 +523,13 @@ fn raced(why: &ordo_fault::Fail) -> bool {
     )
 }
 
+/// Postgres had no room for the run (SQLSTATE 53200). Busy, but counted.
+fn out_of_memory(why: &ordo_fault::Fail) -> bool {
+    why.store()
+        .and_then(ordo_exec::pool_cause)
+        .is_some_and(PoolError::is_out_of_memory)
+}
+
 /// How often a run may be lost beside others before it runs apart: twice, or
 /// once when that leaves it no attempt. After the first loss the runs that
 /// were lost together go in parallel again, because 1 lost replica is far more
@@ -797,6 +804,9 @@ impl Runs {
         let why = match outcome {
             Ok(Ok(Ok(()))) => return Some(Settle::Finish),
             Ok(Ok(Err(why))) => {
+                if out_of_memory(&why) {
+                    return Some(self.no_room_in_postgres(ctx, run, lease.claim(), &why));
+                }
                 if why.store_class().is_some_and(|c| c.is_busy()) {
                     return Some(self.spare(ctx, run, &why, since).await);
                 }
@@ -915,6 +925,39 @@ impl Runs {
             run.run_key,
             run.space.0,
             claim.rounds + 1
+        );
+        ctx.metrics
+            .incr(TRIGGER_ROUNDS_LOST, &[("listener", &run.listener)]);
+        how
+    }
+
+    /// A round, as [`Runs::lost_a_round`] counts one: a run whose own
+    /// transaction is too large would else be spared for ever.
+    fn no_room_in_postgres(
+        &self,
+        ctx: &WorkerCtx,
+        run: &Run,
+        claim: &Claim,
+        why: &ordo_fault::Fail,
+    ) -> Settle {
+        let mut how =
+            triggers::settle_out_of_memory(claim, &why.to_string(), &self.settings.retries);
+        let next = match &mut how {
+            Settle::Round { wait_secs } => {
+                if ctx.cancel.is_cancelled() {
+                    // Another replica may have it now.
+                    *wait_secs = 0;
+                }
+                format!("is tried again in {wait_secs} s")
+            }
+            _ => "is given up on".to_string(),
+        };
+        eprintln!(
+            "worker {RUNNER}: Postgres had no room for run {} in {} (SQLSTATE 53200), for the {} \
+             time, and it {next}: {why}",
+            run.run_key,
+            run.space.0,
+            claim.rounds.saturating_add(1)
         );
         ctx.metrics
             .incr(TRIGGER_ROUNDS_LOST, &[("listener", &run.listener)]);
@@ -1189,7 +1232,8 @@ mod tests {
         }
         let rounds = |n| read(&[(MAX_ROUNDS_ENV, n)], 900).map(|s| s.retries.max_rounds);
         assert_eq!((rounds("1"), rounds("1000")), (Ok(1), Ok(1000)));
-        for bad in ["0", "1001"] {
+        assert_eq!(rounds("0"), Ok(0), "0 never gives up");
+        for bad in ["-1", "1001"] {
             let (var, why) = rounds(bad).unwrap_err();
             assert_eq!(var, MAX_ROUNDS_ENV);
             assert!(why.contains("the default, 20"), "{why}");

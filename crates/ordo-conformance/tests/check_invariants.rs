@@ -221,7 +221,7 @@ entity agents2 (key: ag) {{
 }}
 entity tickets2 (key: tik) {{
   owner -> members
-  client -> clients2
+  buyer -> clients2
   assignee -> agents2
   access read   owner == $caller
   access write  {write}
@@ -230,15 +230,15 @@ op addOrg2($name: text) = set orgs2 {{ name: $name }}
 op addClient2($org: id) = set clients2 {{ name: "c", org: $org }}
 op addAgent2($org: id) = set agents2 {{ name: "a", org: $org }}
 op addTicket2($client: id, $agent: id) =
-  set tickets2 {{ owner: $caller, client: $client, assignee: $agent }}
+  set tickets2 {{ owner: $caller, buyer: $client, assignee: $agent }}
 op assign2($ticket: id, $agent: id) = set tickets2 {{ id: $ticket, assignee: $agent }}
 "#
         )
     };
-    let alone = refusal(&shapes("client.org == assignee.org"));
+    let alone = refusal(&shapes("buyer.org == assignee.org"));
     assert!(alone.contains("invalid_guard_walk"), "{alone}");
 
-    let extra = shapes("owner == $caller and client.org == assignee.org");
+    let extra = shapes("owner == $caller and buyer.org == assignee.org");
     let f = Fixture::from_source(&format!("{FIXTURE}\n{extra}"), SEED).expect("compiles");
     let pg = db("ordo_chk_guard");
     f.reset(&pg).expect("seeded");

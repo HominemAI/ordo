@@ -30,7 +30,7 @@ use ordo_syntax::decl::{
     ScalarTy,
 };
 use ordo_syntax::span::Span;
-use ordo_syntax::Expr;
+use ordo_syntax::{DefaultWord, Expr};
 
 pub mod auth;
 pub mod check;
@@ -1665,7 +1665,7 @@ fn lower_entity(decl: &EntityDecl, keys: &KeyTable) -> Result<Entity, SchemaErro
         // `$caller` is the member of it that is not merely unsupported but
         // *wrong* — see `check_default`.
         if let Some(d) = &f.default {
-            check_default(&decl.name.name, &f.name.name, d)?;
+            check_default(&decl.name.name, &f.name.name, &ty, d)?;
         }
 
         // A money or decimal default is written in major units and must fit
@@ -2078,7 +2078,10 @@ fn check_content_modifiers(entity: &str, f: &ordo_syntax::FieldDecl) -> Result<(
 ///
 /// Checked recursively: `= coalesce($caller, "")` is the same mistake with
 /// a function around it.
-fn check_default(entity: &str, field: &str, e: &Expr) -> Result<(), SchemaError> {
+///
+/// The rest of the set is closed too: a literal, or a [`DefaultWord`] on the
+/// one type it fits.
+fn check_default(entity: &str, field: &str, ty: &FieldTy, e: &Expr) -> Result<(), SchemaError> {
     fn find_caller(e: &Expr) -> Option<Span> {
         match e {
             Expr::Param { name, span } if name == "caller" => Some(*span),
@@ -2101,8 +2104,29 @@ fn check_default(entity: &str, field: &str, e: &Expr) -> Result<(), SchemaError>
                 .or_else(|| find_caller(else_)),
         }
     }
+    if let Some(w) = DefaultWord::of(e) {
+        return match word_misfit(w, ty) {
+            None => Ok(()),
+            Some(why) => Err(SchemaError {
+                code: "default_type_mismatch",
+                message: format!("`{entity}.{field}`: {why}"),
+                span: e.span(),
+            }),
+        };
+    }
     match find_caller(e) {
-        None => Ok(()),
+        None if ddl::literal(e).is_ok() => Ok(()),
+        None => Err(SchemaError {
+            code: "unsupported_default",
+            message: format!(
+                "`{entity}.{field}` defaults to `{}`, and a default is a literal, `today` on a \
+                 `date`, `now` on a `datetime`, or `newid` on an `id`. Nothing else is worked \
+                 out in a default: give the field its value on the statement that creates the \
+                 row",
+                diff::render_default(e)
+            ),
+            span: e.span(),
+        }),
         Some(span) => Err(SchemaError {
             code: "caller_in_default",
             message: format!(
@@ -2112,6 +2136,30 @@ fn check_default(entity: &str, field: &str, e: &Expr) -> Result<(), SchemaError>
             ),
             span,
         }),
+    }
+}
+
+/// Why the word cannot be the default of a field of type `ty`, or none
+/// when it can.
+fn word_misfit(w: DefaultWord, ty: &FieldTy) -> Option<String> {
+    let (word, fits) = (w.as_str(), w.fits().as_str());
+    match ty {
+        FieldTy::Scalar(t) if *t == w.fits() => None,
+        FieldTy::Scalar(t) => {
+            let instead = DefaultWord::ALL.into_iter().find(|w| w.fits() == *t);
+            Some(format!(
+                "`{word}` is a default for `{fits}` fields, and this one is `{}`{}",
+                t.spelled(),
+                instead
+                    .map(|w| format!("; write `= {}`", w.as_str()))
+                    .unwrap_or_default()
+            ))
+        }
+        FieldTy::Ref { target, .. } => Some(format!(
+            "`{word}` is a default for `{fits}` fields, and this one names a row of \
+             `{target}`; a new id names no row, so pass the row's id on the statement that \
+             creates this one"
+        )),
     }
 }
 
@@ -2726,6 +2774,18 @@ pub fn std_ops(schema: &Schema) -> Program {
             .iter()
             .map(|f| {
                 let default = match (&f.default, f.optional) {
+                    // The parameter is in the field's unit, and `= 2d` on a
+                    // `duration(h)` is checked to have an exact value there.
+                    (Some(Expr::DurationLit { n, unit, span }), _) => match f.ty.value_ty() {
+                        ScalarTy::Duration(to) => ddl::convert_duration(i128::from(*n), *unit, to)
+                            .and_then(|n| n.try_into().ok())
+                            .map(|n| Expr::DurationLit {
+                                n,
+                                unit: to,
+                                span: *span,
+                            }),
+                        _ => f.default.clone(),
+                    },
                     (Some(d), _) => Some(d.clone()),
                     (None, true) => Some(Expr::NullLit { span: sp }),
                     (None, false) => None,

@@ -710,11 +710,35 @@ Closed default expression set: literals plus `today`, `now`, `newid`. No arbitra
 computation in defaults. On insert, resolved values (not "default") are recorded in
 the command, so history never depends on knowing what a default used to be.
 
-**Built today (2026-09-29):** literals only. `now`, `today` and `newid` are in
-the set but the write path does not resolve them yet, so `ordo check` refuses
-them with `unsupported_default` (it used to accept them and fail when the
-schema was applied). Give the field its value on the statement that creates
-the row.
+| Word | Field type | Value |
+|---|---|---|
+| `today` | `date` | the UTC day of the write |
+| `now` | `datetime` | the time of the write, UTC, to the second |
+| `newid` | `id` | a fresh id for each row, with the entity's key as its prefix, minted as row ids are |
+
+(Built 2026-12-29.) The rules:
+
+- **Only a create applies a default**, and only for a field the statement does
+  not give. A converge and an update never do. An explicit `null` on an
+  optional field is a value given.
+- **Ordo works the value out, not the database.** The column has no `DEFAULT`.
+  The value is in the `INSERT` and in the command.
+- **One write has one now.** Every row it creates holds the same instant, and
+  its commands are stamped with it. In a routine it is the run's `$now`.
+- **A write that runs again** after a conflict works the values out again. The
+  row and the log hold the ones of the try that committed.
+- **A revert, a restore and an import** write the recorded values back. They
+  work nothing out.
+- A field that reads another (`until: due`) reads the value the row gets.
+- A derived `std` create or put takes the default for a parameter left out. A
+  put that finds the row writes it too, as it does any default.
+- A renamed field (`prev(old)`) that is required needs a literal default: while
+  both versions write, the database fills the column.
+
+Refused at `ordo check`: a word on another type or on a ref
+(`default_type_mismatch`), a word as a parameter's default
+(`default_word_on_param`), and anything else in a default, such as
+`today + 7d` (`unsupported_default`).
 
 ### Row invariants: `check` [settled]
 A shape may declare row-level invariants, compiled to database CHECK

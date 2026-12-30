@@ -387,6 +387,7 @@ The demo page should be corrected to match.
 | `.sort('-waterings.at')` | `.sort(desc(f.waterings.at))`, and `.sort('-waterings.at')` also works | The string form is kept as sugar; the emitter uses the explicit one. |
 | `.take('plants.id', 1)` | `.take([f.plants.id], 1)` | Keys are expressions, not strings, and the grammar writes `take[keys] n`, keys first. |
 | `t.duration('ms').default('7d')` | `t.duration('ms').default(durationLit(7, 'd'))` | A default is an expression, and `'7d'` as a string literal is a different Ordo value than a duration literal. |
+| (none) | `t.date().default(today())`, `t.datetime().default(now())`, `t.id().default(newid())` | The 3 default words, worked out when the row is created. Defaults of an entity's field only. |
 | `alerts.upsert({ … })` | absent | There is no `upsert` in the language. Create-or-converge is derived from the write's identity fields, never spelled. |
 | `routine(…)` | `routine(name, { in, trigger, params }, (b, p) => [...])` | Built (12a). The trigger is one of `every`, `daily`, `when`. A body of `each(query, writes)` runs the writes per row. |
 | `route(…)` | absent | See the exclusions above. |

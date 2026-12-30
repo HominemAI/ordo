@@ -77,7 +77,8 @@ how a closed set stops being closed.
 | `unknown_unique_key_field` | `unique (a, b)` names a field the entity does not have |
 | `unsupported_index` | `index (…)` over a `sealed` field: the stored bytes are an envelope with a fresh nonce, so an index over them orders and matches nothing |
 | `unsupported_unique_key` | a composite `unique` this slice cannot lower |
-| `unsupported_default` | a default outside the closed set the DDL can carry (only literals are lowered) |
+| `unsupported_default` | a field's default outside the closed set: a literal, `today`, `now` or `newid`. Give the field its value on the statement that creates the row |
+| `default_type_mismatch` | `today` on a field that is not a `date`, `now` on one that is not a `datetime`, or `newid` on one that is not an `id` (a ref included: a new id names no row). The message names the word that fits |
 | `auth_unknown_method` | an `auth` method that is not built in and names no `provider` (`definition-language.md`, "Sign-in: the `auth` block") |
 | `auth_unused_provider` | an `auth` `provider` no `methods` line names |
 | `auth_unknown_preset` | a provider preset the host does not ship (`discord`, `github`, `google`, `microsoft`) |
@@ -108,6 +109,7 @@ how a closed set stops being closed.
 | `money_places_mismatch` | two `money` values with different places meet: compared, added, chosen between, or bound into a slot (`money(2)` beside `money(0)`). Different places almost always mean different currencies, and the compiler knows no exchange rate, so it converts nothing on its own (27ak, ruled 2026-10-04) |
 | `reproducible_clock` | an op marked `reproducible` reads the clock: a `since` window in its own pipeline, or a `filled` parameter (the generated client fills it from the caller's clock). `definition-language.md` §13 (the op wrapper: "`reproducible` (forbids `since`)"), §4 "`since` and reproducibility", §2 Parameters ("`filled`"). Bound the window with a date parameter instead |
 | `filled_type` | a parameter marked `filled` whose type is not `date` or `datetime`. The generated client fills a filled parameter from the caller's clock and can produce no other value on its own. `definition-language.md` §2 Parameters ("`filled`"), ruled 2026-10-05. Drop `filled` and let the caller pass the value |
+| `default_word_on_param` | `today`, `now` or `newid` as a parameter's default. They are defaults of a field (`definition-language.md` §3). Declare it there, or mark the parameter `filled` |
 | `reserved_param` | a declared parameter named `caller`: `$caller` is a session slot the door fills, never something a call site may supply (`guards-conformance.md` R-G13) |
 
 ### Internal vocabulary: never a conformance case's answer

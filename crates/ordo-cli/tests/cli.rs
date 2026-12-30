@@ -459,19 +459,24 @@ fn an_anonymous_source_reports_a_bare_line_and_column() {
     );
 }
 
-/// 25e. A default the DDL cannot lower (`= now`) passed `ordo check` and
-/// failed when the schema was applied. `check` now refuses what the DDL
-/// refuses, so the program never gets as far as a deployment.
+/// 25e. A default the DDL could not lower (`= now`, then) passed `ordo
+/// check` and failed when the schema was applied. `check` refuses what the
+/// DDL refuses, and the default words are the write path's to resolve.
 #[test]
-fn a_default_the_ddl_cannot_lower_is_refused_by_check() {
+fn a_default_outside_the_set_is_refused_by_check_and_a_word_is_not() {
     let refused = check_sources(&one(
-        "entity notes {\n  title: text\n  created: datetime = now\n}\n",
+        "entity notes {\n  title: text\n  created: datetime = tomorrow\n}\n",
     ))
-    .expect_err("`= now` cannot be lowered to a column default");
+    .expect_err("`= tomorrow` is no default");
     assert!(
-        refused.contains("unsupported_default") && refused.contains("now"),
+        refused.contains("unsupported_default") && refused.contains("tomorrow"),
         "{refused}"
     );
+    check_sources(&one(
+        "entity notes {\n  title: text\n  day: date = today\n  created: datetime = now\n  \
+         code: id = newid unique\n}\n",
+    ))
+    .expect("the default words compile");
 
     // A literal default is still fine.
     check_sources(&one(

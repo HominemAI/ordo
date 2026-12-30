@@ -170,16 +170,76 @@ fn caller_may_not_appear_in_a_shape_default() {
     );
 
     // Other parameters are not this error: a default naming `$tenant` is
-    // unresolvable for a different reason, and the DDL layer says so with
-    // `unsupported_default`. Only `$caller` is the authorization mistake
+    // outside the closed set. Only `$caller` is the authorization mistake
     // this class exists to name.
-    let s = schema_of("entity drafts { who: id = $tenant }");
-    assert!(ddl_for(&s).is_err(), "still not a lowerable default");
+    assert_eq!(
+        err_code("entity drafts { who: id = $tenant }"),
+        "unsupported_default"
+    );
 
     // `$caller` on a write's right-hand side stays legal — that is where
     // "whoever is creating this row" is sayable (R-G2), and it is the fix
     // the error message names.
     schema_of("entity m { n: text }\nentity drafts { author -> m\n body: text }");
+}
+
+// ── the default words ────────────────────────────────────────────────────
+
+/// `today`, `now` and `newid` are each the default of one type. The value is
+/// the write path's to give, so the column has no `DEFAULT`: the database's
+/// clock would answer where the log could not see it.
+#[test]
+fn a_default_word_compiles_on_its_own_type_and_never_becomes_a_column_default() {
+    let src = "entity n {\n  due: date = today\n  seen: datetime = now\n  code: id = newid\n  \
+               later: date? = today\n  hid: date sealed = today\n  kind: text = \"a\"\n}";
+    let d = ddl_of(src);
+    for want in [
+        r#""due" date NOT NULL,"#,
+        r#""seen" timestamptz NOT NULL,"#,
+        r#""code" text NOT NULL,"#,
+        r#""later" date,"#,
+        r#""hid" bytea NOT NULL,"#,
+        r#""kind" text NOT NULL DEFAULT 'a'"#,
+    ] {
+        assert!(d.contains(want), "missing {want} in:\n{d}");
+    }
+}
+
+#[test]
+fn a_default_word_on_another_type_is_refused_and_says_what_fits() {
+    for (field, says) in [
+        ("a: datetime = today", "write `= now`"),
+        ("a: date = now", "write `= today`"),
+        ("a: text = now", "for `datetime` fields"),
+        ("a: text sealed = now", "for `datetime` fields"),
+        ("a: text = newid", "for `id` fields"),
+        ("a: int = today", "for `date` fields"),
+        ("a -> n = newid", "names a row of `n`"),
+    ] {
+        let e = build(&parse_program(&format!("entity n {{ {field} }}")).expect("parses"))
+            .expect_err(field);
+        assert_eq!(e.code, "default_type_mismatch", "{field}");
+        assert!(e.message.contains(says), "{field}: {}", e.message);
+    }
+}
+
+/// The set is closed on a sealed field as on an open one: `sealed = foo`
+/// used to compile and fail on the first create.
+#[test]
+fn a_default_outside_the_closed_set_is_refused() {
+    for field in [
+        "a: date = tomorrow",
+        "a: date = today + 7d",
+        "a: text = lower(\"X\")",
+        "a: text sealed = foo",
+        "a: date = today.x",
+    ] {
+        assert_eq!(
+            err_code(&format!("entity n {{ {field} }}")),
+            "unsupported_default",
+            "{field}"
+        );
+    }
 }
 
 // ── DDL ──────────────────────────────────────────────────────────────────

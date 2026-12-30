@@ -8,6 +8,7 @@ pub mod ast;
 pub mod auth;
 pub mod decl;
 pub mod declparse;
+pub mod default_word;
 /// The one host matcher, from its own crate (`ordo-hostpattern`), the
 /// same one the egress kernel reads.
 pub use ordo_hostpattern as host;
@@ -42,6 +43,7 @@ pub use declparse::{
     bare_money_sites, is_peer_name, parse_pipeline, parse_program, parse_whole, AggShape,
     AGGREGATE_NAMES, AGGREGATE_SHAPES,
 };
+pub use default_word::DefaultWord;
 pub use host::HostPattern;
 pub use lexer::{lex, LexError};
 pub use parser::{

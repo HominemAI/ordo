@@ -62,7 +62,9 @@ DL is `docs/definition-language.md`.
 ### 01 Entities and fields
 
 An entity is a table. Every field is required (`name: text`), defaulted
-(`stock: int = 0`) or optional (`sku: text?`). The type set is closed: `text`,
+(`stock: int = 0`) or optional (`sku: text?`). Beside literals a default can be
+`today` on a `date`, `now` on a `datetime` or `newid` on an `id`, worked out
+when the row is created. The type set is closed: `text`,
 `int`, `money`, `bool`, `date`, `datetime`, `duration(unit)`, `id`, plus `blob`
 and `uri` (file 16) and `json` (file 19). `id` and `rev` exist on every entity and are never declared.
 `text(120)` bounds a field or a parameter to 120 characters. A longer

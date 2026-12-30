@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, entity, every, f, fx, g, lit, minus, not, nul, op, or, path, rel, release, routine, src, star, synth, t } from '../../src/index.js';
+import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, entity, every, f, fx, g, lit, minus, newid, not, now, nul, op, or, path, rel, release, routine, src, star, synth, t, today } from '../../src/index.js';
 
 const members = entity('members', {
   name: t.text(),
@@ -45,6 +45,10 @@ const samples = entity('samples', {
   tags: t.json().default(lit('[]')),
   extra: t.json().optional().default(nul()),
   meta: t.json().default(lit('{}')),
+  due: t.date().default(today()),
+  seen: t.datetime().default(now()),
+  code: t.id().default(newid()),
+  opened: t.date().sealed().default(today()),
 })
   .accessRead(g.walk(g.any(g.all(g.bare('team')))))
   .accessWrite(g.walk(g.any(g.all(g.step('team.teamMembers', g.any(g.all(g.eq('member'))))), g.all(g.bare('owner')))));

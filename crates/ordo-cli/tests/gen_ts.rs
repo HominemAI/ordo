@@ -164,6 +164,41 @@ fn a_filled_parameter_is_filled_by_the_generated_client() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A field with a default is optional on the derived create, the words
+/// `today`, `now` and `newid` included; the server works those out, so the
+/// client fills nothing in.
+#[test]
+fn a_field_with_a_default_word_is_optional_on_create() {
+    let dir = tempdir("gen-ts-default-words");
+    generate_ts(
+        &Sources::from_parts(vec![(
+            "tasks.ordo".to_string(),
+            "domain tasks\n\nentity tasks {\n  title: text\n  due: date = today\n  \
+             at: datetime = now\n  code: id = newid\n}\n\n\
+             op allTasks unbounded =\n  tasks[title, due, at, code]\n"
+                .to_string(),
+        )]),
+        &dir,
+    )
+    .expect("the default words compile and generate");
+    let ops =
+        std::fs::read_to_string(dir.join("clients/ordo-sdk/src/generated/ops.ts")).expect("ops.ts");
+    let create = ops
+        .split("export type StdTasksCreateParams")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .unwrap_or_else(|| panic!("no derived create in:\n{ops}"));
+    for want in [
+        "readonly title: ",
+        "readonly due?: ",
+        "readonly at?: ",
+        "readonly code?: ",
+    ] {
+        assert!(create.contains(want), "missing {want} in:\n{create}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 28b: a `json` field and a `json` parameter are `JsonValue` in the
 /// generated client, imported from the SDK's core, and the CDK has
 /// `t.json()`.

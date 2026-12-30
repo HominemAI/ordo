@@ -290,6 +290,21 @@ export function nul(): Value {
   return new Val({ k: 'null' });
 }
 
+/** `= today`: the default of a field of type `date`, worked out when the row is created. Not a value anywhere else. */
+export function today(): Value {
+  return new Val({ k: 'path', segments: ['today'] });
+}
+
+/** `= now`: the default of a field of type `datetime`, worked out when the row is created. Not a value anywhere else. */
+export function now(): Value {
+  return new Val({ k: 'path', segments: ['now'] });
+}
+
+/** `= newid`: the default of a field of type `id`, worked out when the row is created. Not a value anywhere else. */
+export function newid(): Value {
+  return new Val({ k: 'path', segments: ['newid'] });
+}
+
 /**
  * `a and b` — a same-connective chain.
  *

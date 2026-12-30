@@ -36,7 +36,21 @@ op recent = waterings(at >= now - 7d)[at]    # ✗ `now` is not query vocabulary
 The write-RHS case is the dangerous one: the right-hand side of a `set` *is* the
 full expression grammar, so it looks like `today` should work there. It does
 not. `today` is not part of the expression grammar. It is one of three closed
-default expressions (`today`, `now`, `newid`, §3).
+default expressions (`today`, `now`, `newid`, §3). They are not a parameter's
+default either (`default_word_on_param`).
+
+So when the date is the day the row is created, declare it on the field and
+leave it out of the `set`. The log records the day it got:
+
+```
+entity waterings {
+  plant -> plants
+  at: date = today
+}
+
+op water($plant: id) =
+  set waterings { plant: $plant }                      # ✓ stamped by the server
+```
 
 **Why:** execution-relative values are nondeterminism, and Ordo gives
 nondeterminism exactly two visible homes: `since` in a condition, and a
@@ -44,7 +58,8 @@ nondeterminism exactly two visible homes: `since` in a condition, and a
 the catalog, is recorded in the command log with its resolved value, and can be
 pinned for replay. A bare `today` scattered through bodies is none of those.
 
-**Fix:** take the value as a parameter and let the SDK fill it at call time.
+**Fix:** elsewhere, take the value as a parameter and let the SDK fill it at
+call time.
 
 ```
 op thirsty($today: date) =                   # ✓ declared, typed, visible
@@ -61,9 +76,9 @@ op water($plant: id, $by: text, $today: date) =
 defaults**, because converge touches only the fields you describe. So a
 converge-or-create statement cannot stamp a server-side date at all. If the
 row's timestamp must move, you must describe the field, which means passing
-`$today`, which means the timestamp is caller-supplied. Today only SDK
-convention keeps that honest; a server-stamped-on-converge form is an open
-question, not a settled feature. Don't build an audit guarantee on it. The
+`$today`, which means the timestamp is caller-supplied. Only SDK convention
+keeps that honest; a server-stamped-on-converge form is an open question, not a
+settled feature. Don't build an audit guarantee on it. The
 command log's own timestamp is the attributable one.
 
 (§2 Parameters, §3 Shapes/defaults, §6 Writes. This exact trap produced two

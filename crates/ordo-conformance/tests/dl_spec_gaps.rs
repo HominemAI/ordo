@@ -365,3 +365,22 @@ fn a_hand_written_group_walk_binds() {
         "the paged tiebreak may follow"
     );
 }
+
+/// `today`, `now` and `newid` are defaults of a field only (DL §3). As a
+/// parameter's default each registered and failed at the first call.
+#[test]
+fn a_default_word_is_refused_on_a_parameter() {
+    for (ty, word) in [("date", "today"), ("datetime", "now"), ("id", "newid")] {
+        let e = refusal(&format!(
+            "entity visits {{\n  v: {ty}\n}}\nop visit($v: {ty} = {word}) =\n  \
+             set visits {{ v: $v }}\n"
+        ));
+        assert!(e.contains("default_word_on_param"), "{word}: {e}");
+        assert!(e.contains("$v") && e.contains(word), "{word}: {e}");
+    }
+    // On the field it registers, and the derived ops with it.
+    compiles(
+        "entity visits {\n  v: date = today\n  who: text\n}\n\
+         op visit($who: text) =\n  set visits { who: $who }\n",
+    );
+}

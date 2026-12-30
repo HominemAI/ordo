@@ -34,6 +34,10 @@ entity samples {
   tags: json = "[]"
   extra: json? = null
   meta: json = "{}"
+  due: date = today
+  seen: datetime = now
+  code: id = newid
+  opened: date sealed = today
   access read team
   access write team.teamMembers(member == $caller) or owner
 }

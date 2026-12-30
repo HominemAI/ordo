@@ -7,6 +7,10 @@
 #     database keeps the bound on an open column and the write path keeps
 #     it on a sealed one. An over-long parameter answers `bound_violation`
 #     at the door; an over-long field value answers `check_violation`.
+#   - `= today`, `= now` and `= newid` get their value when the row is created
+#     and the statement leaves the field out: the UTC day, the time, a fresh
+#     id. The command log records the value. They are defaults of a `date`, a
+#     `datetime` and an `id` field, and nothing else.
 #   - `(key: prod)` picks the prefix of the typed id (prod_01J8...)
 #   - `id` and `rev` exist on every entity and are never declared
 #
@@ -24,6 +28,9 @@ entity products (key: prod) {
   updated:  datetime?
   restock:  duration(d) = 14d        # a duration always names its unit
   buyer:    id?                      # an id of any entity
+  listed:   date = today             # the day the row was created
+  added:    datetime = now
+  tag:      id = newid               # an id of its own, not the row's
 }
 
 # A read: source, projection, then steps. `id` and `rev` are implicit fields.

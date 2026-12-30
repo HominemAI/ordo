@@ -656,6 +656,44 @@ impl Registry {
         Ok(())
     }
 
+    /// **`today`, `now` and `newid` are defaults of a field, never of a
+    /// parameter** (DL §2): class `default_word_on_param`. A derived create
+    /// (`std.`, `import.`; no authored name holds a dot) carries its field's
+    /// word, which the write path resolves.
+    pub fn check_param_default_words(&self) -> Result<(), SemaError> {
+        let mut names: Vec<&String> = self.ops.keys().collect();
+        names.sort();
+        for name in names.into_iter().filter(|n| !n.contains('.')) {
+            for p in &self.ops[name].params {
+                let Some((d, w)) = p
+                    .default
+                    .as_ref()
+                    .and_then(|d| Some((d, ordo_syntax::DefaultWord::of(d)?)))
+                else {
+                    continue;
+                };
+                let instead = match w {
+                    ordo_syntax::DefaultWord::NewId => "leave the field out of the `set`",
+                    _ => {
+                        "mark the parameter `filled`, which the generated client fills, or leave \
+                         the field out of the `set`"
+                    }
+                };
+                return Err(err(
+                    "default_word_on_param",
+                    d.span(),
+                    format!(
+                        "`{name}` gives `${}` the default `{word}`, and `{word}` is a default of \
+                         an entity's field only. Declare it there and {instead}",
+                        p.name.name,
+                        word = w.as_str()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// **A `blob` is never a parameter** (DL §2, Content types).
     ///
     /// Bytes are not a JSON wire value, and `api-engine-design.md` §5's

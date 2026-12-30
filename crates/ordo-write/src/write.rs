@@ -48,8 +48,8 @@ use ordo_sema::{
     bind_as, create_write_query, fold_neg_lit, guard_filter_query, CreateGate, CreateVal,
 };
 use ordo_syntax::{
-    parse_pipeline, Condition, Expr, OpBody, Pipeline, ProjItem, ScalarTy, Source, SourceArg, Span,
-    WriteStmt,
+    parse_pipeline, Condition, DefaultWord, Expr, OpBody, Pipeline, ProjItem, ScalarTy, Source,
+    SourceArg, Span, WriteStmt,
 };
 use serde_json::{json, Value};
 
@@ -386,6 +386,13 @@ pub struct WriteLog {
     /// `function:<name>@<version>` and no user (DL §8, "Its attribution is
     /// its third [constraint]").
     woken: Option<Actor>,
+    /// The instant of the run a trigger woke, the one its `$now` holds. Set
+    /// by [`WriteLog::run_at`] on an attempt, never inherited.
+    run_instant: Option<u64>,
+    /// **One write has one now.** The instant the write in flight worked a
+    /// default out from, once it has needed one; its commands are stamped
+    /// with the same. See [`WriteLog::moment`].
+    moment: Option<u64>,
 }
 
 /// How a [`WriteLog`] mints the ids and times a write stamps.
@@ -414,6 +421,8 @@ impl WriteLog {
             batch: None,
             agent: None,
             woken: None,
+            run_instant: None,
+            moment: None,
         }
     }
 
@@ -467,6 +476,8 @@ impl WriteLog {
             // not carry it, so it starts empty and the executor sets it.
             agent: None,
             woken: None,
+            run_instant: None,
+            moment: None,
         }
     }
 
@@ -485,6 +496,12 @@ impl WriteLog {
     /// [`Actor::Function`]. The one producer of both (12e).
     pub fn act_as_woken(&mut self, actor: Actor) {
         self.woken = Some(actor);
+    }
+
+    /// The instant of the run this attempt's writes belong to, so a default
+    /// of `now` is the run's `$now` and not a second reading of the clock.
+    pub fn run_at(&mut self, now: u64) {
+        self.run_instant = Some(now);
     }
 
     /// The actor a group built by this log names for `caller`:
@@ -612,8 +629,28 @@ impl WriteLog {
         }
     }
 
+    /// A fresh id of `key`'s kind: every id the write path mints.
+    pub(crate) fn fresh_id(&mut self, key: &str) -> String {
+        format!("{key}_w{}", self.mint())
+    }
+
+    /// The instant a default of `today` or `now` is worked out from: the
+    /// run's for a routine, else the clock commands are stamped with, read
+    /// once for the whole write and then kept for its stamps.
+    fn moment(&mut self) -> u64 {
+        if let Some(at) = self.run_instant {
+            return at;
+        }
+        let at = self.stamp();
+        self.moment = Some(at);
+        at
+    }
+
     /// The time a command is stamped with.
     pub(crate) fn stamp(&mut self) -> u64 {
+        if let Some(at) = self.moment {
+            return at;
+        }
         if let Minting::Serving { clock, .. } = &self.minting {
             return clock();
         }
@@ -964,6 +1001,22 @@ impl Fixture {
         caller: Option<&str>,
         owner_administration: bool,
     ) -> Result<Value, WriteFail> {
+        // Each write has its own now, a retry included, and leaves none
+        // behind on a log another write may use.
+        log.moment = None;
+        let done = self.run_write_steps(db, log, call, caller, owner_administration);
+        log.moment = None;
+        done
+    }
+
+    fn run_write_steps(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        call: &str,
+        caller: Option<&str>,
+        owner_administration: bool,
+    ) -> Result<Value, WriteFail> {
         // Wrapped once, here, so every statement the protocol issues below
         // is audited on its way out (see `SpaceAudit`). Nothing further
         // down holds the unwrapped db.
@@ -1028,7 +1081,19 @@ impl Fixture {
                 continue;
             }
             match &p.default {
-                Some(d) => params.push((p.name.name.clone(), d.clone())),
+                Some(d) => {
+                    // A derived create's parameter mirrors its field's
+                    // default, a word included (`default_word_on_param`
+                    // refuses one an author writes).
+                    let v = match DefaultWord::of(d) {
+                        Some(w) => {
+                            let e = self.entity_taking(stmts, &p.name.name)?;
+                            default_word(w, e, log, d.span())
+                        }
+                        None => d.clone(),
+                    };
+                    params.push((p.name.name.clone(), v))
+                }
                 None => {
                     return Err(refuse!(
                         "unbound_required_param: `${}` has no value and no default",
@@ -2044,6 +2109,7 @@ impl Fixture {
         self.refuse_unwritable(&e)?;
 
         // Supplied values.
+        let mut defaults = RowDefaults::default();
         let mut vals: BTreeMap<String, EvaledVal> = BTreeMap::new();
         for (name, expr) in fields {
             let f = e.field(&name.name).ok_or_else(|| {
@@ -2065,7 +2131,16 @@ impl Fixture {
                 if let Rhs::RowReading(sql) =
                     self.classify_rhs(&e, f, expr, params, caller, "creates-or-converges")?
                 {
-                    let v = self.create_branch_literal(db, &e, f, &sql, expr.span(), caller)?;
+                    let v = self.create_branch_literal(
+                        db,
+                        &e,
+                        f,
+                        &sql,
+                        expr.span(),
+                        caller,
+                        &mut defaults,
+                        log,
+                    )?;
                     vals.insert(name.name.clone(), eval_expr(&v, params, caller)?);
                     continue;
                 }
@@ -2084,15 +2159,14 @@ impl Fixture {
             if f.implicit || vals.contains_key(&f.name) {
                 continue;
             }
-            if let Some(d) = &f.default {
-                // A money default is written in major units; the column
-                // holds minor units (27ak). The schema build refused one
-                // that does not fit, so this conversion cannot fail.
-                let d = match ordo_schema::stored_numeric(f.ty.value_ty(), &fold_neg_lit(d)) {
-                    Ok(Some(stored)) => stored,
-                    _ => d.clone(),
-                };
-                vals.insert(f.name.clone(), eval_expr(&d, &[], caller)?);
+            if let Some(d) = defaults.of(&e, f, log) {
+                let mut v = eval_expr(&d, &[], caller)?;
+                // An id is one whatever its length; `eval_expr` guesses
+                // from the text.
+                if let (ScalarTy::Id, CreateVal::Text(t)) = (f.ty.value_ty(), &v.gate) {
+                    v.gate = CreateVal::Id(t.clone());
+                }
+                vals.insert(f.name.clone(), v);
             } else if f.optional {
                 vals.insert(
                     f.name.clone(),
@@ -2131,7 +2205,7 @@ impl Fixture {
         // The id this create will hold, minted before anything is sealed
         // because a sealed value is bound to the row it lives on: the seal
         // below names it.
-        let id = format!("{}_w{}", e.key, log.mint());
+        let id = log.fresh_id(&e.key);
 
         // F4: sealed fields store an AEAD envelope, never plaintext; an
         // indexed one also stores its blind digest (over the NORMALIZED
@@ -2564,7 +2638,7 @@ impl Fixture {
                 .schema
                 .entity(&access)
                 .ok_or_else(|| format!("derived `{access}` missing"))?;
-            let aid = format!("{}_w{}", ae.key, log.mint());
+            let aid = log.fresh_id(&ae.key);
             sql.push(format!(
                 "INSERT INTO {} ({}, {}, {}, {}, {}, {}) VALUES ({}, {}, {}, {}, {}, 1);",
                 q_ident(&access),
@@ -3133,6 +3207,23 @@ impl Fixture {
             q_ident(ordo_schema::SPACE_COLUMN),
             self.space_lit()
         )
+    }
+
+    /// The entity whose field a statement of `stmts` gives `$param`.
+    fn entity_taking(&self, stmts: &[WriteStmt], param: &str) -> Result<&Entity, WriteFail> {
+        stmts
+            .iter()
+            .find_map(|s| match s {
+                WriteStmt::Set { entity, fields, .. }
+                    if fields
+                        .iter()
+                        .any(|(_, v)| matches!(v, Expr::Param { name, .. } if name == param)) =>
+                {
+                    self.schema.entity(&entity.name)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| refuse!("internal: `${param}` has a field's default and fills none"))
     }
 
     fn entity_for_write(&self, entity: &str) -> Result<Entity, WriteFail> {
@@ -4516,6 +4607,7 @@ impl Fixture {
     /// One renderer for both halves, so the two branches cannot disagree on
     /// what `+` means. Every field the value reads has a default:
     /// [`ordo_plan::writes::create_branch_reads`] refused it otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn create_branch_literal(
         &self,
         db: &dyn WriteDb,
@@ -4524,15 +4616,16 @@ impl Fixture {
         sql: &str,
         span: Span,
         caller: &str,
+        row: &mut RowDefaults,
+        log: &mut WriteLog,
     ) -> Result<Expr, WriteFail> {
         let mut defaults = Vec::new();
         for d in &e.fields {
-            let (false, false, Some(v)) = (d.implicit, d.sealed, &d.default) else {
+            if d.implicit || d.sealed {
                 continue;
-            };
-            let v = match ordo_schema::stored_numeric(d.ty.value_ty(), &fold_neg_lit(v)) {
-                Ok(Some(stored)) => stored,
-                _ => v.clone(),
+            }
+            let Some(v) = row.of(e, d, log) else {
+                continue;
             };
             let v = fit_json(&e.name, d, eval_expr(&v, &[], caller)?)?;
             defaults.push(format!("{} AS {}", v.sql, q_ident(&d.column())));
@@ -4983,6 +5076,58 @@ enum PostRow {
         /// for a create-once write losing that race IS the answer.
         expect: Option<String>,
     },
+}
+
+/// One new row's defaults, each worked out at most once, so a value that
+/// reads a field (`label: "n " + code`) and the field itself agree.
+#[derive(Default)]
+struct RowDefaults(BTreeMap<String, Expr>);
+
+impl RowDefaults {
+    /// What `f` holds on the new row when the statement does not give it,
+    /// as the literal its column stores. `None`: `f` declares no default.
+    fn of(&mut self, e: &Entity, f: &ordo_schema::Field, log: &mut WriteLog) -> Option<Expr> {
+        let d = f.default.as_ref()?;
+        if let Some(known) = self.0.get(&f.name) {
+            return Some(known.clone());
+        }
+        let v = match (DefaultWord::of(d), fold_neg_lit(d)) {
+            (Some(w), _) => default_word(w, e, log, d.span()),
+            // Written in its own unit, stored in the field's. The schema
+            // build refused one with no exact value there.
+            (None, Expr::DurationLit { n, unit, span }) => match f.ty.value_ty() {
+                ScalarTy::Duration(to) => {
+                    ordo_schema::ddl::convert_duration(i128::from(n), unit, to)
+                        .map(|value| Expr::IntLit { value, span })
+                        .unwrap_or_else(|| d.clone())
+                }
+                _ => d.clone(),
+            },
+            // A money default is written in major units; the column holds
+            // minor units (27ak). The schema build refused one that does
+            // not fit, so this conversion cannot fail.
+            (None, folded) => match ordo_schema::stored_numeric(f.ty.value_ty(), &folded) {
+                Ok(Some(stored)) => stored,
+                _ => folded,
+            },
+        };
+        self.0.insert(f.name.clone(), v.clone());
+        Some(v)
+    }
+}
+
+/// `today`, `now` or `newid` for one row of `e`, as the literal the write
+/// protocol then carries, stores and records. The one place a default word
+/// becomes a value.
+fn default_word(w: DefaultWord, e: &Entity, log: &mut WriteLog, span: Span) -> Expr {
+    match w {
+        DefaultWord::Today => crate::routine::today_literal(log.moment(), span),
+        DefaultWord::Now => crate::routine::now_literal(log.moment(), span),
+        DefaultWord::NewId => Expr::StrLit {
+            value: log.fresh_id(&e.key),
+            span,
+        },
+    }
 }
 
 /// The addressing half of a converge-or-create, resolved before any guard

@@ -579,6 +579,7 @@ pub fn check_registration(schema: &Schema, registry: &Registry) -> Result<(), Se
     registry.check_content_params()?;
     registry.check_param_places()?;
     registry.check_filled_types()?;
+    registry.check_param_default_words()?;
     registry.check_take_bounds()?;
     registry.check_reproducible()?;
     registry.check_acknowledgments()?;

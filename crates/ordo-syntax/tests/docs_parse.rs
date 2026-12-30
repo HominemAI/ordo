@@ -207,20 +207,6 @@ const ALLOWED: &[(&str, &str)] = &[
          and the page-name/op-name namespacing as still open, then: \"a manifest \
          cannot be compiled against this section until they land\"",
     ),
-    // …and the original [lean] pair, marked in §1 rather than §8. Building
-    // one would mean inventing the unsettled shape it is defined against —
-    // the mistake 9c declined to make with `allocate`, whose only legal
-    // home is this one.
-    (
-        "$lines: list of {",
-        "not owed — `list of { … }` + `each` over a list parameter is [lean] \
-         (definition-language.md §1), and the doc block marks itself `# [lean]`",
-    ),
-    (
-        "$split: list of {",
-        "not owed — `list of { … }` + `each` over a list parameter is [lean] \
-         (definition-language.md §1), and the doc block says so in its own comment",
-    ),
     // ── not Ordo source ──
     (
         "owns: leaseParties · people owns: leaseParties",

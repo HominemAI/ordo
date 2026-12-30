@@ -467,15 +467,9 @@ fn render_expr(entity: &str, cx: &Cx, e: &Expr) -> Result<String, SchemaError> {
         Expr::BoolLit { value, .. } => value.to_string(),
         Expr::NullLit { .. } => "NULL".into(),
         Expr::DateLit { y, m, d, .. } => format!("DATE '{y:04}-{m:02}-{d:02}'"),
-        Expr::DatetimeLit {
-            y,
-            m,
-            d,
-            hh,
-            mm,
-            ss,
-            ..
-        } => format!("TIMESTAMP '{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}'"),
+        // With its zone: against a `timestamptz`, a bare `TIMESTAMP` is read
+        // in the session's time zone.
+        Expr::DatetimeLit { .. } => crate::ddl::literal(e)?,
         Expr::Neg { expr, .. } => format!("(-{})", render_expr(entity, cx, expr)?),
         Expr::Binary { op, lhs, rhs, span } => {
             use ordo_syntax::ast::BinOp;
@@ -693,11 +687,9 @@ fn render_time(
         // What has no meaning was refused before anything was rendered.
         _ => return Ok(None),
     };
-    let operand = |e: &Expr| match (temporal::written(e), e) {
-        (Some((n, _)), _) => Ok(n.to_string()),
-        // With its zone, which the move in UTC needs.
-        (None, Expr::DatetimeLit { .. }) => crate::ddl::literal(e),
-        _ => render_expr(entity, cx, e),
+    let operand = |e: &Expr| match temporal::written(e) {
+        Some((n, _)) => Ok(n.to_string()),
+        None => render_expr(entity, cx, e),
     };
     Ok(Some(t.sql(op, &operand(lhs)?, &operand(rhs)?)))
 }

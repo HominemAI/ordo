@@ -621,10 +621,14 @@ pub(super) fn rename_old_default(
             ordo_schema::ddl::q(from)
         )]),
         None => Err(format!(
-            "prev_default_required: `{}.{from}` is required and has no default, and \
-             `{}.{}` declares none, so an insert by the new version could not leave it \
-             empty. Give `{}` a default (`= <value>`)",
-            e.name, e.name, f.name, f.name
+            "prev_default_required: `{}.{from}` is required and its column has no \
+             default, and `{}.{}` {}, so an insert by the new version would leave it \
+             empty. Give `{}` a literal default (`= <value>`)",
+            e.name,
+            e.name,
+            f.name,
+            ordo_schema::ddl::no_column_default(f),
+            f.name
         )),
     }
 }

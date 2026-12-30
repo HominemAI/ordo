@@ -183,6 +183,11 @@ op takeStock($team: id, $seen: list of { label: text(40), count: int <= 100 = 1,
   $gone each ->
     del samples { id: $gone.id }
 
+# Each element carries the revision its write must find.
+op retag($rows: list of { id: id, rev: int }) =
+  $rows each ->
+    set samples { id: $rows.id, rev: $rows.rev, flag: true }
+
 routine tidy {
   trigger every 1d
   run unbounded unguarded reproducible nopause:

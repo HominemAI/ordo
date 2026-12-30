@@ -944,3 +944,22 @@ async fn a_destruction_counts_after_the_write_that_holds_the_key() {
     let left = pool.rows(&keystore::stands_sql(&space, 1)).await;
     assert_eq!(left.expect("read"), [[Some("smk".to_string())]]);
 }
+
+/// A new deployment has no key when its server starts. It makes the first one
+/// and seals under it at once. The time of the read came on the rows, so an
+/// empty table counted as never read, and a first boot sealed nothing until
+/// its next refresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_opened_before_the_first_key_seals_at_once() {
+    let pool = prepared("ordo_rt_keystore_first_key").await;
+    let running = replica(&pool, std::time::Duration::from_secs(3_600));
+    assert!(running.last_read().is_some(), "an empty table was read");
+    let space = SpaceId("acme".into());
+    assert!(matches!(
+        running.current_epoch(&space),
+        Err(KeyError::UnknownSpace)
+    ));
+    running.create_space(&space).expect("custody");
+    let sealed = seal(&running, &space, b"first");
+    assert_eq!(open(&running, &space, &sealed).expect("opens"), b"first");
+}

@@ -3710,3 +3710,47 @@ async fn an_upload_whose_key_was_destroyed_meanwhile_writes_nothing() {
     let (status, body) = put().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
+
+/// An upload to a server whose keys are too old to seal with is `server_busy`,
+/// so a client sends it again, and leaves neither a file nor a record of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_may_not_be_sealed_yet_is_busy() {
+    const DB: &str = "ordo_blobdoor_keys_too_old";
+    let h = harness(DB).await;
+    insert_doc(&h.pool, "doc_1", OWNER, "owner's file").await;
+    ordo_exec::keystore::ensure_tables(&h.pool)
+        .await
+        .expect("custody table");
+    let old = std::time::Duration::from_millis(1);
+    let fresh = ordo_exec::keystore::Freshness {
+        refresh_every: std::time::Duration::from_secs(3_600),
+        max_age: old,
+    };
+    let store = ordo_exec::keystore::PgKeyStore::open_on(h.pool.clone(), fresh).expect("store");
+    let keys = Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+        [7; 32],
+        Box::new(store),
+    ));
+    tokio::time::sleep(old * 20).await;
+    let files = FsStore::shared(&h.dir).expect("store");
+    let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
+        spaces: h.spaces.clone(),
+        pipeline: BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(files)),
+            keys,
+            BlobPolicy::DEFAULT,
+        ),
+    });
+    let app = router_with_blobs(
+        h.state.clone(),
+        BlobState {
+            port,
+            limits: BlobLimits::DEFAULT,
+        },
+    );
+    let (status, body) = put_blob(&app, "docs", "scan", "doc_1", OWNER, b"late".to_vec()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    assert_eq!(open_intents(&h.pool).await, Vec::<String>::new());
+    assert_eq!(blobref_count(&h.pool).await, 0);
+}

@@ -537,21 +537,23 @@ async fn ticked(tick: &mut Option<tokio::time::Interval>) {
 }
 
 /// Every wrapped key, or one space's, each row with the database's clock as
-/// the read began. What was committed before that instant is in the read.
+/// the read began. What was committed before that instant is in the read. With
+/// no key there is 1 row, of the time alone: a deployment that has no key yet
+/// was read too, and may seal under the first one it makes.
 fn select_sql(space: Option<&SpaceId>) -> String {
     let only = space
-        .map(|s| format!(r#" WHERE "space" = {}"#, sql_lit(&s.0)))
+        .map(|s| format!(r#" AND "space" = {}"#, sql_lit(&s.0)))
         .unwrap_or_default();
     format!(
         r#"SELECT "space", "kind", "epoch", encode("wrapped", 'hex'),
              floor(extract(epoch from statement_timestamp()) * 1000)::bigint
-           FROM "$keycustody"{only}"#
+           FROM (SELECT 1) AS "always" LEFT JOIN "$keycustody" ON true{only}"#
     )
 }
 
 fn parse(rows: &[TextRow]) -> Result<Cache, KeyError> {
     let mut out = Cache::new();
-    for r in rows {
+    for r in rows.iter().filter(|r| !matches!(r.first(), Some(None))) {
         let keys = out.entry(SpaceId(col(r, 0)?.to_string())).or_default();
         let epoch: u32 = col(r, 2)?
             .parse()
@@ -576,18 +578,13 @@ fn parse(rows: &[TextRow]) -> Result<Cache, KeyError> {
 }
 
 /// Take a read of the whole table, and answer the database's clock as it
-/// began. A read that does not parse changes nothing. An empty table has no
-/// clock to give, and no key to be wrong about.
-fn take_all(rows: &[TextRow], cache: &mut Cache) -> Result<Option<u64>, KeyError> {
+/// began. A read that does not parse changes nothing.
+fn take_all(rows: &[TextRow], cache: &mut Cache) -> Result<u64, KeyError> {
     let read = parse(rows)?;
-    let at = match rows.first() {
-        Some(row) => Some(
-            col(row, 4)?
-                .parse()
-                .map_err(|_| KeyError::broken("$keycustody: the read has no time"))?,
-        ),
-        None => None,
-    };
+    let no_time = || KeyError::broken("$keycustody: the read has no time");
+    let at = col(rows.first().ok_or_else(no_time)?, 4)?
+        .parse()
+        .map_err(|_| no_time())?;
     let held = std::mem::take(cache);
     *cache = read
         .into_iter()
@@ -599,10 +596,8 @@ fn take_all(rows: &[TextRow], cache: &mut Cache) -> Result<Option<u64>, KeyError
     Ok(at)
 }
 
-fn note_read(last: &Mutex<Option<LastRead>>, at_ms: Option<u64>, begun: Instant) {
-    if let Some(at_ms) = at_ms {
-        *last.lock().expect("key store") = Some(LastRead { at_ms, begun });
-    }
+fn note_read(last: &Mutex<Option<LastRead>>, at_ms: u64, begun: Instant) {
+    *last.lock().expect("key store") = Some(LastRead { at_ms, begun });
 }
 
 fn mark_stale(cache: &mut Cache, space: &SpaceId) {

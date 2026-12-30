@@ -384,7 +384,7 @@ async fn note_traffic(
     let path = request.uri().path();
     let probe = path.starts_with("/health") || path == "/metrics";
     let token = ordo_api::router::bearer(request.headers());
-    if !probe && token.is_some_and(|t| ordo_api::AccessChecker::token_known(&*access, t)) {
+    if !probe && token.is_some_and(|t| access.signed_here(t)) {
         node.took_request();
     }
     next.run(request).await

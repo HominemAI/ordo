@@ -2657,7 +2657,10 @@ async fn a_request_that_is_no_probe_says_that_traffic_comes_here() {
     http(addr, "GET", "/op/noSuchOp", None, "").await;
     http(addr, "GET", "/op/noSuchOp", Some("not.a.token"), "").await;
     assert!(!routed(), "nobody of this deployment asked");
+    // Nor does the deployment owner's own command to 1 process say it.
     http(addr, "GET", "/op/noSuchOp", Some(&owner), "").await;
+    assert!(!routed(), "that is no person's traffic");
+    http(addr, "GET", "/op/noSuchOp", Some(&token("mem_1")), "").await;
     assert!(routed());
     assert!(
         !rt.node_status.takes_traffic(Duration::ZERO),

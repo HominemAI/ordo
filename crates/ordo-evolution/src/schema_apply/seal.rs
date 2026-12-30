@@ -465,8 +465,9 @@ pub async fn restore_kept_indexes(
             None => {
                 return Err(SchemaFail::Refused(format!(
                     "the kept index of `{entity}.{field}` does not record the normalization \
-                     of the index it would replace, so it is not traded in. `ordo rollback` \
-                     on the deployment trades it, or `ordo evolve --prune` drops it"
+                     of the index it would replace, so it is not traded in. `ordo rollback \
+                     --version <version> --host <h>` trades it, or `ordo evolve --prune \
+                     {entity}.{field} --host <h>` drops it"
                 )))
             }
         };

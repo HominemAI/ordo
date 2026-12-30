@@ -20,6 +20,10 @@ mod support {
     pub mod settings_door;
 }
 
+#[path = "../../ordo-host/tests/test_ports/mod.rs"]
+mod test_ports;
+use test_ports::free_port;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,14 +63,6 @@ async fn op(
         Ok(_) if name == SETTINGS => Json(json!({"rows": d.settings.rows()})).into_response(),
         Ok(_) => door_error(StatusCode::NOT_FOUND, "not_found", &name),
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The file the stand-in supervisor writes the deployment's environment to.

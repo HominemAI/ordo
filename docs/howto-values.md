@@ -167,6 +167,12 @@ allocate(100.00, (1, 1, 1))  # → 33.34 / 33.33 / 33.33, sums to 100.00
 
 ---
 
+## Adding days to a date
+
+A whole number added to or taken from a `date` counts days: `due + 7` is the same day as `due + 7d`. A `datetime` takes a duration only (`sent + 3d`).
+
+---
+
 ## `since` anchors to execution time
 
 `orders(placed since 30d)[total]` on 2026-06-01 shows orders from 2026-05-02 onward. The same op on 2026-07-01 shows orders from 2026-06-01 onward. The window moves with the clock.
@@ -179,7 +185,7 @@ orders(placed since 30d)[total]
 # On 2026-06-01: placed >= DATE '2026-05-02'
 ```
 
-The window is a date (`since 30d`) or a datetime (`since 2h`), depending on the type of the field being filtered. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
+Write the window in `d`, `w`, `mo` or `y`. It is anchored to the execution date, on a `datetime` field too. A shorter unit (`since 2h`) is refused: it is not built yet. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
 
 **Why:** dashboards and routine triggers need a moving window. An export or audit trail needs the same data every time, so `since` is forbidden in an op marked `reproducible` (class `reproducible_clock`). Use explicit bounds or parameters there instead. The binding-time folding is what makes this safe: the plan is reproducible because the window is data, not a function call.
 

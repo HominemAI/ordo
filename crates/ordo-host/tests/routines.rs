@@ -217,19 +217,23 @@ async fn deploy_with_code(db: &str, routines: &str, code: &[(&str, &str)]) -> Po
     pool
 }
 
-/// Run one op in the tenant, as a person would through the door.
+/// Run one op in the tenant, as a person would through the door: a try
+/// that loses a race with a routine's write is made again.
 async fn call(rt: &runtime::Runtime, op: &str) -> serde_json::Value {
     let bound = rt.spaces.resolve(SPACE).await.expect("the tenant resolves");
-    let f = bound.view.fixture.clone();
-    let op = op.to_string();
     bound
         .view
         .exec
-        .platform_write(bound.log.clone(), move |db, log| {
-            f.run_write_on(db, log, &op, Some("mem_1"))
-        })
+        .write_chained(
+            bound.view.fixture.clone(),
+            bound.log.clone(),
+            op.to_string(),
+            "mem_1".into(),
+            None,
+        )
         .await
         .expect("the op writes")
+        .unwrap_or_default()
 }
 
 /// Every command group in the tenant's chain whose actor is the routine.

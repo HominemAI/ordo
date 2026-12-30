@@ -42,6 +42,9 @@
 mod mail_support;
 mod shared_instance;
 
+mod test_ports;
+use test_ports::{free_port, log_len, wait_for_live};
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -115,11 +118,6 @@ fn cfg(db: &str) -> PoolConfig {
         size: 2,
         ..PoolConfig::from_env()
     }
-}
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    l.local_addr().expect("addr").port()
 }
 
 fn drop_database(name: &str) {
@@ -394,8 +392,9 @@ fn spawn_host_with(
     for (k, v) in extra {
         c.env(k, v);
     }
+    let from = log_len(&log);
     let mut child = c.spawn().expect("spawn");
-    wait_for_live(port, &mut child, &log);
+    wait_for_live(port, &mut child, &log, from);
     (port, child)
 }
 
@@ -625,23 +624,6 @@ impl Drop for Deployment {
         drop_database(&self.db);
         let _ = std::fs::remove_file(&self.log);
     }
-}
-
-fn wait_for_live(port: u16, child: &mut Child, log: &std::path::Path) {
-    // 60 s: under nextest several deployments boot at once on one node
-    // (run 41294339083 ran out at 15 s).
-    for _ in 0..1200 {
-        if let Ok(Some(status)) = child.try_wait() {
-            let said = std::fs::read_to_string(log).unwrap_or_default();
-            panic!("the binary exited before serving: {status}\n{said}");
-        }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let said = std::fs::read_to_string(log).unwrap_or_default();
-    panic!("the binary never bound {port} in 60 s\n{said}");
 }
 
 /// The browser's authenticator for one person: its own key and credential,
@@ -3282,16 +3264,22 @@ async fn a_share_between_a_tenant_on_v2_and_one_on_v3_reads_both_ways_and_a_disa
     );
     let v31 = d.apply_program(&reads_more, false).await;
     assert!(d.moved_to(&bo.space, &v31).await, "Bo moved on");
-    if d.pin_of(&ada.space).await.as_deref() != Some(v2.as_str()) {
-        let (status, out) = d.op(
-            HOME,
-            &deployment_owner_token(),
-            "POST",
-            "std.deployment.pin",
-            json!({"tenant": ada.space, "version": v2}),
-        );
-        assert_eq!(status, 200, "{out}");
-    }
+    // The activation moves every tenant, a pinned one too, one database at
+    // a time and in no set order. So wait for Ada's own move before pinning
+    // her back: pinned on a guess, she moved after the guess.
+    assert!(d.moved_to(&ada.space, &v31).await, "Ada moved on");
+    let (status, out) = d.op(
+        HOME,
+        &deployment_owner_token(),
+        "POST",
+        "std.deployment.pin",
+        json!({"tenant": ada.space, "version": v2}),
+    );
+    assert_eq!(status, 200, "{out}");
+    eventually("Ada's tenant serves v2 once more", || {
+        let (status, version, _) = read_window(&d, &ada.space, &ada.token);
+        (status == 200 && version.as_deref() == Some(v2.as_str())).then_some(())
+    });
 
     // Ada's window into Bo's tenant was pinned under v3, and the op now
     // reads a field more: refused by name. A window minted again is the

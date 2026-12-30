@@ -539,11 +539,16 @@ impl MapCx<'_> {
                 return Err(refuse(
                     "map_default_required",
                     format!(
-                        "`{}.{}` is required with no default and has no reverse, so the new \
+                        "`{}.{}` is required, {}, and it has no reverse, so the new \
                          version's inserts would leave it a value nobody wrote, which the \
                          version before reads as data. Give a reverse (`--reverse {}.{}=<expression>`), \
-                         or give `{}` a default in a version before this one",
-                        e.name, old.name, e.name, old.name, old.name
+                         or give `{}` a literal default in a version before this one",
+                        e.name,
+                        old.name,
+                        ordo_schema::ddl::no_column_default(old),
+                        e.name,
+                        old.name,
+                        old.name
                     ),
                 ));
             }
@@ -555,11 +560,13 @@ impl MapCx<'_> {
                     return Err(refuse(
                         "map_type_not_built",
                         format!(
-                        "`{}.{}` is a required `{other}` with no default, and the new version's \
-                             inserts do not name it. Give it a default in a version before this \
-                             one, or make it optional there",
-                        e.name, old.name
-                    ),
+                            "`{}.{}` is a required `{other}` and {}, and the new version's \
+                             inserts do not name it. Give it a literal default in a version \
+                             before this one, or make it optional there",
+                            e.name,
+                            old.name,
+                            ordo_schema::ddl::no_column_default(old)
+                        ),
                     ))
                 }
             };

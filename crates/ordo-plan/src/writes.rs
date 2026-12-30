@@ -772,77 +772,116 @@ fn check_time_arithmetic(
     Ok(())
 }
 
-/// **A value computed from a money parameter must be one some call can
-/// write.** `price: $a * $b` is a decimal for every amount, so it is refused
+/// Where a write puts an expression.
+#[derive(Clone, Copy)]
+enum Site<'a> {
+    /// A value in its braces.
+    Value(&'a ordo_schema::Field, &'a Expr),
+    /// The condition that says which rows.
+    Range(&'a Condition),
+}
+
+/// **What a write says of a money parameter must be something some call can
+/// do.** `price: $a * $b` is a decimal for every amount, so it is refused
 /// here and not at each call.
 ///
-/// The value goes to the binder the call goes to, with an amount that uses
-/// all its places in each money parameter: `yen + $a` is refused for
-/// `money(2)` as it is for a `money(2)` field, though `7.00` would fit. A
-/// decimal parameter gets the value that lands most easily, a whole one, so
-/// a value some call can write still registers.
+/// The expression goes to the binder the call goes to, with an amount that
+/// uses all its places in each money parameter: `yen + $a` is refused for
+/// `money(2)` as it is for a `money(2)` field, though `7.00` would fit.
 ///
-/// A value that calls `int` is put to it too, whatever it reads.
+/// A decimal parameter is tried twice. As a whole number, which lands most
+/// easily, so a value some call can write still registers. And with all its
+/// places, where only a function that takes no decimal counts: `int($d)`.
 ///
-/// Only the refusals about types count. The binder says others of a value
-/// the call would have filled in first (`order.id` of a `let`).
+/// An expression that calls `int` is put to it too, whatever it reads.
+///
+/// Only the refusals about types count. The binder says others of what the
+/// call would have filled in first (`order.id` of a `let`).
 fn check_money_params(
     schema: &Schema,
+    registry: &Registry,
     op: &OpDecl,
     money: &[(String, MoneyParam)],
-    e: &ordo_schema::Entity,
-    f: &ordo_schema::Field,
-    value: &Expr,
+    entity: &str,
+    site: Site<'_>,
 ) -> Result<(), SemaError> {
     let money = |name: &str| money.iter().find(|(n, _)| n == name).map(|(_, m)| *m);
     let mut asks = false;
-    ordo_schema::routine::visit_expr(value, &mut |x| {
+    let mut visit = |x: &Expr| {
         asks |= match x {
             Expr::Param { name, .. } => money(name).is_some(),
             // `int(price)` is refused of a field too.
             Expr::FnCall { name, .. } => name.name == "int",
             _ => false,
         };
-    });
+    };
+    match site {
+        Site::Value(_, value) => ordo_schema::routine::visit_expr(value, &mut visit),
+        Site::Range(cond) => ordo_schema::routine::visit_cond(cond, &mut visit),
+    }
     if !asks {
         return Ok(());
     }
-    let params: Vec<(String, Expr)> = op
-        .params
-        .iter()
-        .filter(|p| p.list.is_none())
-        .map(|p| (p.name.name.clone(), sample(p.ty, value.span())))
-        .collect();
-    let slot = f.ty.value_ty();
-    match ordo_sema::write_value_expr(schema, &e.name, value, &params, &money, Some(""), slot) {
-        Err(why)
-            if matches!(
-                why.code,
-                "implicit_rounding"
-                    | "money_places_mismatch"
-                    | "param_type_mismatch"
-                    | "argument_type_mismatch"
-            ) =>
-        {
-            Err(SemaError {
-                message: format!(
-                    "`{}` writes `{}.{}`, and no call could: {}",
-                    op.name.name, e.name, f.name, why.message
-                ),
-                ..why
-            })
+    let bind = |whole_decimals: bool| {
+        let params: Vec<(String, Expr)> = op
+            .params
+            .iter()
+            .filter(|p| p.list.is_none())
+            .map(|p| (p.name.name.clone(), sample(p.ty, whole_decimals, p.span)))
+            .collect();
+        let caller = Some("");
+        match site {
+            Site::Value(f, value) => {
+                let slot = f.ty.value_ty();
+                ordo_sema::write_value_expr(schema, entity, value, &params, &money, caller, slot)
+                    .map(|_| ())
+            }
+            Site::Range(cond) => ordo_sema::bind_write_range(
+                schema,
+                registry,
+                entity,
+                cond,
+                &params,
+                &money,
+                caller,
+                ordo_sema::Clock::CORPUS,
+            )
+            .map(|_| ()),
         }
-        _ => Ok(()),
-    }
+    };
+    let types = [
+        "argument_type_mismatch",
+        "implicit_rounding",
+        "money_places_mismatch",
+        "param_type_mismatch",
+    ];
+    let refused =
+        |r: Result<(), SemaError>, codes: &[&str]| r.err().filter(|why| codes.contains(&why.code));
+    let Some(why) = refused(bind(true), &types).or_else(|| refused(bind(false), &types[..1]))
+    else {
+        return Ok(());
+    };
+    let does = match site {
+        Site::Value(f, _) => format!("writes `{entity}.{}`", f.name),
+        Site::Range(_) => format!("asks which `{entity}` to write"),
+    };
+    Err(SemaError {
+        message: format!(
+            "`{}` {does}, and no call could: {}",
+            op.name.name, why.message
+        ),
+        ..why
+    })
 }
 
 /// A value of `ty` as a call binds one.
-fn sample(ty: ScalarTy, span: Span) -> Expr {
+fn sample(ty: ScalarTy, whole_decimals: bool, span: Span) -> Expr {
     match ty {
-        ScalarTy::Int | ScalarTy::Decimal(_) | ScalarTy::Money(0) => {
+        ScalarTy::Int | ScalarTy::Decimal(0) | ScalarTy::Money(0) => {
             Expr::IntLit { value: 1, span }
         }
-        ScalarTy::Money(p) => Expr::DecimalLit {
+        ScalarTy::Decimal(_) if whole_decimals => Expr::IntLit { value: 1, span },
+        ScalarTy::Decimal(p) | ScalarTy::Money(p) => Expr::DecimalLit {
             digits: ordo_syntax::numeric::major_spelling(1, p),
             span,
         },
@@ -970,12 +1009,6 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
                     });
                 }
             }
-            for (n, v) in fields {
-                if let Some(f) = e.field(&n.name) {
-                    check_money_params(schema, op, &money, e, f, v)?;
-                }
-            }
-
             match cond {
                 // Creation-capable: no condition addresses the row, so
                 // making the described state true may mint one.
@@ -1033,6 +1066,26 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
                         }
                     }
                 }
+            }
+        }
+        for stmt in stmts {
+            let (entity, cond, fields) = match stmt {
+                WriteStmt::Set {
+                    entity,
+                    cond,
+                    fields,
+                    ..
+                } => (entity, cond.as_ref(), fields.as_slice()),
+                WriteStmt::Del { entity, cond, .. } => (entity, Some(cond), &[][..]),
+            };
+            let Some(e) = schema.entity(&entity.name) else {
+                continue; // `unknown_source` is another check's answer.
+            };
+            let values = fields
+                .iter()
+                .filter_map(|(n, v)| Some(Site::Value(e.field(&n.name)?, v)));
+            for site in values.chain(cond.map(Site::Range)) {
+                check_money_params(schema, registry, op, &money, &e.name, site)?;
             }
         }
     }

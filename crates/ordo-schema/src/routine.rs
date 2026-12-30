@@ -655,7 +655,8 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-fn visit_cond(c: &Condition, f: &mut dyn FnMut(&Expr)) {
+/// Every expression in `c`.
+pub fn visit_cond(c: &Condition, f: &mut dyn FnMut(&Expr)) {
     match c {
         Condition::Compare { lhs, rhs, .. } | Condition::Text { lhs, rhs, .. } => {
             visit_expr(lhs, f);

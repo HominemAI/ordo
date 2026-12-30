@@ -1406,16 +1406,7 @@ pub struct WriteValue {
 /// `params` are the bound values, and `money` says which of them are money
 /// ([`MoneyParam`]).
 ///
-/// A caller's own money parameter is first read as the amount it was
-/// written as, which is how bare `money` meets a `money(2)` field
-/// (`balance + $amount` adds whole dollars). Where that reading is refused
-/// it is read as money of its declared places, so `$fee * 2` is money for
-/// `10.50` as it is for `10`. Where neither binds, the refusal is the
-/// second's: it names the declared type.
-///
-/// A money parameter arrives in its one spelling ([`param_literal`]), so
-/// which reading is taken depends on the program and never on how a caller
-/// wrote an amount.
+/// A caller's money parameter is read by [`read_money`].
 pub fn write_value_expr(
     schema: &Schema,
     entity: &str,
@@ -1425,6 +1416,30 @@ pub fn write_value_expr(
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
+    read_money(params, money, &|money| {
+        write_value_as(schema, entity, value, params, money, caller, declared)
+    })
+}
+
+/// **How a write reads its money parameters**, in a value and in a
+/// condition: as money of their declared places, as a money field holding
+/// the amount is read.
+///
+/// One case is wider than a field. Where that reading is refused, the
+/// parameter is read as the number it was written as, which is how bare
+/// `money` meets a `money(2)` field (`balance + $amount` adds whole
+/// dollars). A product of two moneys is not that case: it is a decimal at 0
+/// places too. Where neither reading binds, the refusal is the first's,
+/// which names the declared type.
+///
+/// A money parameter arrives in its one spelling ([`param_literal`]), so
+/// which reading is taken depends on the program and never on how a caller
+/// wrote an amount.
+fn read_money<T>(
+    params: &[(String, Expr)],
+    money: &dyn Fn(&str) -> Option<MoneyParam>,
+    bind: &dyn Fn(&dyn Fn(&str) -> Option<u8>) -> Result<T, SemaError>,
+) -> Result<T, SemaError> {
     let part = |name: &str| match money(name) {
         Some(MoneyParam::Part(p)) => Some(p),
         _ => None,
@@ -1433,20 +1448,24 @@ pub fn write_value_expr(
         Some(MoneyParam::Part(p) | MoneyParam::Declared(p)) => Some(p),
         None => None,
     };
-    let read = |money: &dyn Fn(&str) -> Option<u8>| {
-        write_value_as(schema, entity, value, params, money, caller, declared)
-    };
-    let as_written = read(&part);
-    if params.iter().all(|(n, _)| part(n) == every(n)) {
-        return as_written;
+    match bind(&every) {
+        Err(why)
+            if why.code != "implicit_rounding"
+                && params.iter().any(|(n, _)| part(n) != every(n)) =>
+        {
+            bind(&part).map_err(|_| why)
+        }
+        read => read,
     }
-    let as_money = read(&every);
-    match (as_written, as_money) {
-        // Two moneys multiply to a decimal at 0 places too, where the
-        // amounts read as whole numbers.
-        (Ok(_), Err(why)) if why.code == "implicit_rounding" => Err(why),
-        (Ok(v), _) => Ok(v),
-        (Err(_), as_money) => as_money,
+}
+
+/// A bound parameter. One read as money is money in arithmetic, as a money
+/// field is: its spelling (`33.34`, a decimal) does not decide that.
+fn param_lit(value: Expr, ty: ScalarTy, money: Option<u8>, span: Span) -> Result<BExpr, SemaError> {
+    let lit = BExpr::Lit { value, ty };
+    match money {
+        Some(p) if is_numeric_lit(&lit) => money_lit(lit, p, span),
+        _ => Ok(lit),
     }
 }
 
@@ -1510,14 +1529,7 @@ fn write_value_as(
                 format!("`${name}` is bound to something that is not a value"),
             )
         })?;
-        let lit = BExpr::Lit { value: v, ty };
-        // Money in arithmetic, as a money field is: its spelling (`33.34`,
-        // a decimal) does not decide that.
-        let lit = match money(name) {
-            Some(p) if is_numeric_lit(&lit) => money_lit(lit, p, span)?,
-            _ => lit,
-        };
-        env.insert(name.clone(), lit);
+        env.insert(name.clone(), param_lit(v, ty, money(name), span)?);
     }
     if let Some(id) = caller {
         env.insert(
@@ -2485,27 +2497,63 @@ pub fn bind_as(
     caller: Option<&str>,
     clock: Clock,
 ) -> Result<Query, SemaError> {
-    bind_source(schema, registry, pl, params, caller, clock, false)
+    bind_source(
+        schema,
+        registry,
+        pl,
+        params,
+        &|_| None,
+        caller,
+        clock,
+        false,
+    )
 }
 
-/// [`bind_as`] for the rows a ranged write reaches. Its condition is the
-/// write's source, which may hold stored values.
+/// The ids of the rows a ranged write reaches: a read of `entity` through
+/// `cond`. The condition is the write's source, which may hold stored
+/// values, and its money parameters are read by [`read_money`].
+#[allow(clippy::too_many_arguments)]
 pub fn bind_write_range(
     schema: &Schema,
     registry: &Registry,
-    pl: &Pipeline,
+    entity: &str,
+    cond: &Condition,
     params: &[(String, Expr)],
+    money: &dyn Fn(&str) -> Option<MoneyParam>,
     caller: Option<&str>,
     clock: Clock,
 ) -> Result<Query, SemaError> {
-    bind_source(schema, registry, pl, params, caller, clock, true)
+    let span = Span::new(0, 0, 1, 1);
+    let ident = |name: &str| ordo_syntax::Ident {
+        name: name.to_string(),
+        span,
+    };
+    let pl = Pipeline {
+        lets: Vec::new(),
+        sources: vec![Source {
+            name: ident(entity),
+            args: vec![SourceArg::Cond(cond.clone())],
+            projection: Some(vec![ProjItem::Field {
+                path: vec![ident("id")],
+                span,
+            }]),
+            span,
+        }],
+        steps: Vec::new(),
+        span,
+    };
+    read_money(params, money, &|money| {
+        bind_source(schema, registry, &pl, params, money, caller, clock, true)
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_source(
     schema: &Schema,
     registry: &Registry,
     pl: &Pipeline,
     params: &[(String, Expr)],
+    money: &dyn Fn(&str) -> Option<u8>,
     caller: Option<&str>,
     clock: Clock,
     source_holds_values: bool,
@@ -2521,7 +2569,8 @@ fn bind_source(
                 "a harness-supplied parameter is a literal",
             )
         })?;
-        env.insert(name.clone(), BExpr::Lit { value, ty });
+        let span = value.span();
+        env.insert(name.clone(), param_lit(value, ty, money(name), span)?);
     }
     let mut b = Binder {
         schema,

@@ -49,8 +49,7 @@ use ordo_sema::{
     param_literal, CreateGate, CreateVal,
 };
 use ordo_syntax::{
-    parse_pipeline, Condition, DefaultWord, Expr, OpBody, Pipeline, ProjItem, ScalarTy, Source,
-    SourceArg, Span, WriteStmt,
+    parse_pipeline, Condition, DefaultWord, Expr, OpBody, ScalarTy, SourceArg, Span, WriteStmt,
 };
 use serde_json::{json, Value};
 
@@ -3068,32 +3067,13 @@ impl Fixture {
         // The range: read view ∩ condition, through the ordinary read
         // binder so the guard, `$caller`, and the params all mean exactly
         // what they mean in a read.
-        let span = Span::new(0, 0, 1, 1);
-        let pl = Pipeline {
-            lets: Vec::new(),
-            sources: vec![Source {
-                name: ordo_syntax::Ident {
-                    name: entity.to_string(),
-                    span,
-                },
-                args: vec![SourceArg::Cond(cond.clone())],
-                projection: Some(vec![ProjItem::Field {
-                    path: vec![ordo_syntax::Ident {
-                        name: "id".into(),
-                        span,
-                    }],
-                    span,
-                }]),
-                span,
-            }],
-            steps: Vec::new(),
-            span,
-        };
         let mut q = bind_write_range(
             &self.schema,
             &self.registry,
-            &pl,
+            entity,
+            cond,
             params,
+            &|name| params.money(name),
             Some(caller),
             ordo_sema::Clock::CORPUS,
         )

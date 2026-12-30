@@ -203,8 +203,8 @@ duration comparability is ruled below.)
 > `round`/`floor`/`ceil` is read in major units (`price * 0.01` at places
 > 2), so `round(price * 0.08, 2)` is a tax to the cent and lands in a
 > `money(2)` slot. `round(x, n)` lands in `money(p)` when `n <= p`.
-> In a write's values a `money(p)` parameter, or a list element's `money(p)`
-> field, follows the same rules, and its amount means the same however it is
+> In a write's values and its condition, a `money(p)` parameter, or a list
+> element's `money(p)` field, follows the same rules, and its amount means the same however it is
 > spelled: `price: $fee * 2` is a money for `10` and for `10.00`. It does
 > not mix with money of other places, with one exception: a parameter with
 > fewer places than the field fits it, so a bare `money` parameter adds

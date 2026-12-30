@@ -443,6 +443,7 @@ pub async fn execute(
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
     let moved = Versions::on(&ops.pool)
+        .reaching(ops.pools.as_ref())
         .move_off_revoked(
             space,
             caller,

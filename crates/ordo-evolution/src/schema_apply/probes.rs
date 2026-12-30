@@ -1,5 +1,6 @@
 use super::assessed::Probe;
 use super::conversions::{json_conversion, JsonConversion};
+use super::tree::{parent_of, TreePlaces};
 use super::SAMPLE;
 use ordo_exec::migrate;
 use ordo_exec::Pool;
@@ -185,7 +186,9 @@ pub async fn probe(
             })
         }
         // B2/B5 — a required column over rows that may hold null.
-        Change::RequireField { entity, field } | Change::AddRequiredField { entity, field } => {
+        Change::RequireField { entity, field }
+        | Change::AddRequiredField { entity, field }
+        | Change::AddExecutionTimeField { entity, field, .. } => {
             let what = format!("nulls in `{entity}`.`{field}`");
             // B2 with the column absent: there is no value to count, and no
             // value to write either. Every existing row needs one and the
@@ -194,8 +197,7 @@ pub async fn probe(
                 let extent = migrate::extent(pool, entity).await?;
                 if extent.rows == 0 {
                     return Ok(Probe::Clean(format!(
-                        "{what}: `{entity}` is empty, so a required field with no default \
-                         needs no mapping"
+                        "{what}: `{entity}` is empty, so no row needs a value"
                     )));
                 }
                 return Ok(Probe::Dirty {
@@ -205,8 +207,8 @@ pub async fn probe(
                         extent.rows, extent.spaces
                     ),
                     lines: vec![
-                        "§5 B2 — a required field with no default requires a declared".into(),
-                        "mapping, and mappings are a v1 gap, so this refuses.".into(),
+                        "state it in the stored plan:".into(),
+                        format!("`ordo evolve --fill {entity}.{field}=<expression>`"),
                     ],
                 });
             }
@@ -217,8 +219,9 @@ pub async fn probe(
             let total: i64 = found.iter().map(|n| n.rows).sum();
             Ok(Probe::Dirty {
                 what: format!(
-                    "{what}: {total} row(s) in {} space(s) hold null and no mapping is \
-                     declared (§5 B2/B5 — a mapping is a v1 gap, so this refuses)",
+                    "{what}: {total} row(s) in {} space(s) hold null. State what \
+                     they get in the stored plan: `ordo evolve --fill \
+                     {entity}.{field}=<expression>`",
                     found.len()
                 ),
                 lines: found
@@ -227,6 +230,26 @@ pub async fn probe(
                     .map(|n| format!("space `{}`  {} row(s)", n.space, n.rows))
                     .collect(),
             })
+        }
+        // B9 — rows whose parents do not make a tree. With no parent ref in
+        // the database there is nothing to ask: the triage refuses by name.
+        Change::MakeTree { entity } => {
+            let parent = schema
+                .native(entity)
+                .and_then(parent_of)
+                .map(|f| f.column())
+                .filter(|p| live_has(entity, std::slice::from_ref(p)));
+            match parent {
+                Some(parent) => {
+                    TreePlaces {
+                        entity,
+                        parent: &parent,
+                    }
+                    .probe(pool)
+                    .await
+                }
+                None => Ok(Probe::None),
+            }
         }
         // B10 — a normalization change over a column that carries a unique.
         Change::Normalize {

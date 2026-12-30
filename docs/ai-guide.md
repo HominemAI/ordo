@@ -312,6 +312,22 @@ op startProject($name: text(120), $first: text, $today: date) =
 - Several statements in one op are one atomic group.
 - `let x = set ...` binds a create only. `x.id` is usable in later
   statements of the same op.
+- **Many rows in one call**: a `list of { ... }` param, and a block that
+  runs once for each element. `$tags.label` is the element's field; a bare
+  name is still the row's own. What runs once goes before the block.
+
+```ordo
+op addTags($project: id, $tags: list of { label: text(40) } <= 50) =
+  $tags each ->
+    set tags { project: $project, label: $tags.label }
+```
+
+- A block's statement writes at most 1 row for each element: no
+  `set e(condition)` or `del e(condition)` in it. A list is a write op's
+  only, and never a `public` op's.
+- One bad element refuses the whole call. The refusal's `param` names it,
+  from 0: `tags[2].label`. A list holds at most 500 elements unless the
+  deployment owner changed `ORDO_LIST_MAX_ELEMENTS`.
 
 ## Functions and secrets
 
@@ -403,6 +419,7 @@ or a drop is refused by name.
 | a role check in code | the role's op list (`guards-and-roles.md`) |
 | `created_at DEFAULT now()` | a `$today: date` param the page sends |
 | a transaction | several statements in one op |
+| `INSERT ... VALUES (...), (...)` | a `list of { ... }` param and `$list each ->` |
 
 # The rules generated code drifts on
 
@@ -1222,7 +1239,7 @@ front). Hooks give the same detail as `refusal` (`.class`, `.message`,
 | `not_found` | absent, or guarded from you | reload |
 | `cas_miss` | someone changed the row first | reload, show the new state |
 | `access_guard` | you may read the row but not write it | show the message |
-| `check_violation`, `bound_violation`, `invalid_param`, `missing_param` | bad input | show the message by its `param` |
+| `check_violation`, `bound_violation`, `invalid_param`, `missing_param` | bad input | show the message by its `param`; in a list param it names the element, `lines[2].qty` |
 | `duplicate` | a `unique` value is taken | show the message |
 | `server_busy`, `serialization_conflict`, `tenant_not_ready` | transient | the client already retried; show the message |
 

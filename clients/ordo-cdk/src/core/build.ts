@@ -34,6 +34,8 @@ import type {
   FieldNode,
   GuardClauseNode,
   LetNode,
+  ListEachNode,
+  ListParamNode,
   OpBodyNode,
   OpNode,
   ParamNode,
@@ -49,7 +51,7 @@ import type {
 } from './ir.js';
 import { printDeclaration } from './print.js';
 import { Routine } from './routine.js';
-import { Cond, intDigits, makeParams, ValueBase, type Value } from './value.js';
+import { Cond, intDigits, makeParams, param, ValueBase, type Value } from './value.js';
 
 // ── declared types ───────────────────────────────────────────────────────
 
@@ -430,6 +432,84 @@ export function paramNode(
     ...(s.filledFlag ? { filled: true } : {}),
     default: s.defaultValue,
   };
+}
+
+/** The most a list may declare (`<= N`), and the setting's own cap. */
+const LIST_MAX_ELEMENTS_CAP = 10_000;
+
+/** A list parameter's declaration, as {@link list} makes it. */
+export class ListSpec<F extends Record<string, TypeSpec> = Record<string, TypeSpec>> {
+  constructor(
+    readonly fields: F,
+    readonly max: number | null,
+  ) {}
+}
+
+/**
+ * `$shares: list of { member: id, weight: int = 1 } <= 100`: a write op's
+ * parameter that carries many rows. `max` is the op's own limit on the
+ * number of elements; the deployment's setting applies as well, and the
+ * smaller wins. The op runs over it with {@link each}.
+ */
+export function list<F extends Record<string, TypeSpec>>(
+  fields: F,
+  options: { readonly max?: number } = {},
+): ListSpec<F> {
+  const max = options.max ?? null;
+  if (Object.keys(fields).length === 0) {
+    throw new Error('list: `list of { … }` needs at least one field');
+  }
+  if (max !== null && (!Number.isInteger(max) || max < 1 || max > LIST_MAX_ELEMENTS_CAP)) {
+    throw new Error(
+      `list: \`max\` is a whole number of elements from 1 to ${LIST_MAX_ELEMENTS_CAP}, not ${max}`,
+    );
+  }
+  return new ListSpec(fields, max);
+}
+
+/** A list parameter inside an op body: what {@link each} runs over. */
+export class ListParam<F extends Record<string, TypeSpec> = Record<string, TypeSpec>> {
+  constructor(
+    readonly name: string,
+    readonly fields: F,
+  ) {}
+
+  /** A list is not a value; read here, it was written where one goes. */
+  get node(): never {
+    throw new Error(
+      `\`$${this.name}\` is a list; write its fields inside ` +
+        `\`each(p.${this.name}, (element) => …)\``,
+    );
+  }
+
+  /** The element's fields, each printed `$shares.member`. */
+  element(): { readonly [K in keyof F]: Value } {
+    const out = Object.create(null) as Record<string, Value>;
+    for (const f of Object.keys(this.fields)) out[f] = param(`${this.name}.${f}`);
+    return out as { readonly [K in keyof F]: Value };
+  }
+}
+
+/** `$shares each -> <writes>`, in an op's body. */
+export class ListEach {
+  constructor(
+    readonly list: string,
+    readonly statements: readonly WriteStmtNode[],
+  ) {}
+}
+
+function listNode(name: string, s: ListSpec): ListParamNode {
+  const fields = Object.entries(s.fields).map(([f, spec]) => {
+    const node = paramNode(`${name}.${f}`, spec);
+    if (node.ty.name === 'json') {
+      throw new Error(`\`$${name}.${f}\`: an element's field takes a scalar type, not \`json\``);
+    }
+    if (node.filled) {
+      throw new Error(`\`$${name}.${f}\`: \`filled\` marks a parameter, not an element's field`);
+    }
+    return { ...node, name: f };
+  });
+  return { name, fields, max: s.max };
 }
 
 // ── sources ──────────────────────────────────────────────────────────────
@@ -1268,7 +1348,7 @@ export function ref(target: Sourceable | string): TypeSpec {
 export class Op implements Sourceable {
   readonly kind = 'op' as const;
   readonly name: string;
-  readonly params: ParamNode[];
+  readonly params: (ParamNode | ListParamNode)[];
   readonly body: OpBodyNode;
   unboundedFlag = false;
   unguardedFlag = false;
@@ -1277,7 +1357,7 @@ export class Op implements Sourceable {
   publicFlag = false;
   downloadFlag = false;
 
-  constructor(name: string, params: ParamNode[], body: OpBodyNode) {
+  constructor(name: string, params: (ParamNode | ListParamNode)[], body: OpBodyNode) {
     this.name = name;
     this.params = params;
     this.body = body;
@@ -1359,7 +1439,9 @@ export class Op implements Sourceable {
 }
 
 /** The `p.` namespace an op body is handed, typed from its own parameters. */
-export type ParamsOf<P> = { readonly [K in keyof P]: Value };
+export type ParamsOf<P> = {
+  readonly [K in keyof P]: P[K] extends ListSpec<infer F> ? ListParam<F> : Value;
+};
 
 /**
  * `op(name, params, body)`.
@@ -1367,26 +1449,48 @@ export type ParamsOf<P> = { readonly [K in keyof P]: Value };
  * The body callback is handed the {@link Body} builder and the parameter
  * namespace. It returns a {@link Q} for a read op, or an array of statements
  * for a write group — never both, exactly as the language allows never both.
+ *
+ * A write group may end in blocks over its list parameters
+ * (`each(p.shares, (s) => […])`), after every statement that runs once.
  */
-export function op<P extends Record<string, TypeSpec>>(
+export function op<P extends Record<string, TypeSpec | ListSpec>>(
   name: string,
   params: P,
-  build: (b: Body, p: ParamsOf<P>) => Q | WriteLike | WriteLike[],
+  build: (b: Body, p: ParamsOf<P>) => Q | WriteLike | ListEach | (WriteLike | ListEach)[],
 ): Op {
-  const paramNodes = Object.entries(params).map(([n, s]) => paramNode(n, s));
-  const p = makeParams(Object.keys(params)) as ParamsOf<P>;
-  const built = build(new Body(), p);
-  const body: OpBodyNode =
-    built instanceof Q
-      ? { k: 'read', pipeline: built.node() }
-      : {
-          k: 'write',
-          statements: (Array.isArray(built) ? built : [built]).map((w) => w.node()),
-        };
-  if (body.k === 'write' && body.statements.length === 0) {
+  const paramNodes = Object.entries(params).map(([n, s]) =>
+    s instanceof ListSpec ? listNode(n, s) : paramNode(n, s),
+  );
+  const names: Record<string, Value | ListParam> = makeParams(Object.keys(params));
+  for (const [n, s] of Object.entries(params)) {
+    if (s instanceof ListSpec) names[n] = new ListParam(n, s.fields);
+  }
+  const built = build(new Body(), names as ParamsOf<P>);
+  if (built instanceof Q) {
+    return new Op(name, paramNodes, { k: 'read', pipeline: built.node() });
+  }
+  const statements: WriteStmtNode[] = [];
+  const blocks: ListEachNode[] = [];
+  for (const w of Array.isArray(built) ? built : [built]) {
+    if (w instanceof ListEach) {
+      blocks.push({ list: w.list, statements: w.statements });
+    } else if (blocks.length > 0) {
+      throw new Error(
+        `op ${name}: a write that runs once goes before \`$${blocks[0]?.list} each ->\`, ` +
+          'or inside a block to run for each element',
+      );
+    } else {
+      statements.push(w.node());
+    }
+  }
+  if (statements.length === 0 && blocks.length === 0) {
     throw new Error(`op ${name}: a write group needs at least one statement`);
   }
-  return new Op(name, paramNodes, body);
+  return new Op(name, paramNodes, {
+    k: 'write',
+    statements,
+    ...(blocks.length > 0 ? { each: blocks } : {}),
+  });
 }
 
 // ── synth ────────────────────────────────────────────────────────────────

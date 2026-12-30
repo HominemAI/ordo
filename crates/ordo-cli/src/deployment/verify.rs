@@ -480,15 +480,9 @@ async fn security_report(
 /// `--proof` both take no program. Object verification has to know which
 /// columns are blob columns before it can know which images have anything
 /// to check, and that answer lives in the schema, not in the log. So this
-/// is the one `verify` mode that takes the program positionally, the way
-/// `revert` already does and for the identical reason.
+/// is the one `verify` mode that takes the program positionally.
 ///
-/// **Real custody, unlike `ordo revert`'s.** `revert`'s own comment below
-/// explains why it still passes `None` for both handles: the deployment owner
-/// tool's custody *selection* did not exist yet, and wiring a store there
-/// first would mean a revert reporting absence for every object in a
-/// deployment it was never configured to see. This is the command that
-/// selection was deferred to. Opening a recorded digest is a key use with
+/// **Real custody.** Opening a recorded digest is a key use with
 /// no substitute, so a mode whose only job is opening digests has nothing
 /// to do without one — the master-key ceremony is the one `ordo keys`
 /// already runs (`--master-key-file`/`--passphrase-file`, or

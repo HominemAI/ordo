@@ -1908,6 +1908,11 @@ async fn one_doc(db: &str, limits: ordo_exec::PoolLimits) -> Arc<Harness> {
 
 /// A new title, as a page sends it. The status, `Retry-After`, the body.
 async fn retitle(h: &Harness, title: &str) -> (u16, Option<String>, Value) {
+    retitle_doc(h, "doc_1", title).await
+}
+
+/// [`retitle`], of this document.
+async fn retitle_doc(h: &Harness, doc: &str, title: &str) -> (u16, Option<String>, Value) {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/op/retitle")
@@ -1915,7 +1920,7 @@ async fn retitle(h: &Harness, title: &str) -> (u16, Option<String>, Value) {
         .header("x-ordo-space", HERE)
         .header("content-type", "application/json")
         .body(Body::from(
-            serde_json::json!({"doc": "doc_1", "title": title}).to_string(),
+            serde_json::json!({"doc": doc, "title": title}).to_string(),
         ))
         .unwrap();
     let resp = h.app.clone().oneshot(req).await.unwrap();
@@ -2178,4 +2183,175 @@ async fn pages_get_in_while_runs_of_2_replicas_wait_behind_a_slow_write() {
         longest < std::time::Duration::from_millis(1500),
         "{longest:?}"
     );
+}
+
+// ── a caller who leaves while their write holds up the others ────────────
+
+/// Wait until this `SELECT` of 1 boolean says yes, and how long that took.
+async fn until(h: &Harness, sql: &str) -> std::time::Duration {
+    let from = std::time::Instant::now();
+    loop {
+        let rows = h.pool.rows(sql).await.expect("reads");
+        if rows[0][0].as_deref() == Some("t") {
+            return from.elapsed();
+        }
+        assert!(from.elapsed().as_secs() < 25, "never: {sql}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A write has the database's lock for itself, or a tenant's gate.
+fn held_alone() -> String {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE granted AND mode = 'ExclusiveLock' \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+         AND (relation = '\"$renames\"'::regclass \
+              OR locktype = 'advisory' AND classid::bigint = {}))",
+        ordo_exec::turn::GATE_LOCK_NS
+    )
+}
+
+const SLEEPS: &str = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event = 'PgSleep')";
+
+/// 2 documents in `HERE`. A write of the title `never` loses its first try,
+/// and its second, the last, has the database for itself and then sleeps for
+/// `nap` seconds: in its body, or `at_the_commit`.
+async fn a_last_try_meets(db: &str, nap: u32, at_the_commit: bool) -> Arc<Harness> {
+    let limits = ordo_exec::PoolLimits {
+        write_retries: 1,
+        ..Default::default()
+    };
+    let h = one_doc(db, limits).await;
+    insert_doc(&h.pool, HERE, "doc_2", OWNER).await;
+    let (kind, when) = match at_the_commit {
+        true => ("CONSTRAINT TRIGGER", "DEFERRABLE INITIALLY DEFERRED"),
+        false => ("TRIGGER", ""),
+    };
+    // A sequence counts the tries that were rolled back too.
+    for sql in [
+        "DROP SEQUENCE IF EXISTS tries".to_string(),
+        "CREATE SEQUENCE tries".to_string(),
+        format!(
+            "CREATE OR REPLACE FUNCTION meet() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF nextval('tries') = 1 THEN RAISE EXCEPTION 'lost' USING ERRCODE = '40001'; \
+             END IF; PERFORM pg_sleep({nap}); RETURN NULL; END $$"
+        ),
+        format!(
+            "CREATE {kind} meet AFTER UPDATE ON \"docs\" {when} FOR EACH ROW \
+             WHEN (NEW.\"title\" = 'never') EXECUTE FUNCTION meet()"
+        ),
+    ] {
+        h.pool.rows(&sql).await.expect("the trigger");
+    }
+    h
+}
+
+fn asks_for_never(h: &Arc<Harness>) -> tokio::task::JoinHandle<(u16, Option<String>, Value)> {
+    let h = h.clone();
+    tokio::spawn(async move { retitle(&h, "never").await })
+}
+
+/// Nothing is there of the write that was left, and 1 other is in the log.
+async fn only_the_other_was_written(h: &Harness) {
+    let sql = format!(
+        "SELECT (SELECT count(*) = 0 FROM \"docs\" WHERE \"title\" = 'never') \
+         AND (SELECT count(*) = 1 FROM \"$commandlog\" WHERE \"space\" = '{HERE}')"
+    );
+    let rows = h.pool.rows(&sql).await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("t"));
+}
+
+/// The tenant's next write, of another document, does not wait for the slow
+/// statement of a last try whose caller has left.
+async fn the_next_write_goes_on(db: &str, at_the_commit: bool) {
+    let h = a_last_try_meets(db, 15, at_the_commit).await;
+    let left = asks_for_never(&h);
+    until(&h, SLEEPS).await;
+    until(&h, &held_alone()).await;
+    left.abort();
+    let sent = std::time::Instant::now();
+    let (status, _, body) = retitle_doc(&h, "doc_2", "beside").await;
+    let took = sent.elapsed();
+    println!("MEASURED left, at the commit {at_the_commit}: the next write took {took:?}");
+    assert_eq!(status, 200, "{body}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    only_the_other_was_written(&h).await;
+}
+
+/// A person leaves while their last try has the database for itself and its
+/// body is in a slow statement. The tenant's next write waited for all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_try_whose_caller_left_in_its_body_lets_go() {
+    the_next_write_goes_on("ordo_host_spaces_left_body", false).await;
+}
+
+/// The same when the slow statement is a check put off to the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_try_whose_caller_left_at_its_commit_lets_go() {
+    the_next_write_goes_on("ordo_host_spaces_left_commit", true).await;
+}
+
+/// `writer` is left while it waits for the tenant's log, which a prune or a
+/// checkpoint has while it verifies the chain. What it held for itself is free
+/// at once and not only when it gets the log. The next write needs the log too,
+/// so the lock itself is looked at.
+async fn left_at_the_log<T: Send + 'static>(
+    h: &Arc<Harness>,
+    writer: impl FnOnce(&Arc<Harness>) -> tokio::task::JoinHandle<T>,
+) {
+    let verify = h.pool.begin().await.unwrap();
+    verify
+        .rows(&format!(
+            "SELECT pg_advisory_xact_lock({}, {})",
+            ordo_exec::commandlog::APPEND_LOCK_NS,
+            ordo_exec::commandlog::space_lock_key(&ordo_commandlog::SpaceId(HERE.into()))
+        ))
+        .await
+        .unwrap();
+    let left = writer(h);
+    let at_the_log = format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'advisory' \
+         AND classid::bigint = {} \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        ordo_exec::commandlog::APPEND_LOCK_NS
+    );
+    until(h, &at_the_log).await;
+    until(h, &held_alone()).await;
+    left.abort();
+    let took = until(h, &format!("SELECT NOT ({})", held_alone())).await;
+    println!("MEASURED left at the log: it let go after {took:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    verify.rollback().await.unwrap();
+    let (status, _, body) = retitle_doc(h, "doc_1", "after").await;
+    assert_eq!(status, 200, "{body}");
+    only_the_other_was_written(h).await;
+}
+
+/// A person's last try, which has the database for itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_try_whose_caller_left_at_the_log_lets_go() {
+    let h = a_last_try_meets("ordo_host_spaces_left_log", 0, false).await;
+    left_at_the_log(&h, asks_for_never).await;
+}
+
+/// A run's last try, which has the tenant's gate for itself: a lost lease or a
+/// shutdown drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_dropped_at_the_log_lets_the_gate_go() {
+    let h = one_doc("ordo_host_spaces_left_run", only_try()).await;
+    let bound = h.spaces.resolve(HERE).await.expect("resolves");
+    let f = bound.view.fixture.clone();
+    left_at_the_log(&h, |_| {
+        tokio::spawn(async move {
+            let call = r#"retitle($doc: "doc_1", $title: "never")"#;
+            let exec = &bound.view.exec;
+            exec.platform_write_served(bound.log.clone(), None, None, move |db, log| {
+                f.run_write_on(db, log, call, Some(OWNER))
+            })
+            .await
+            .map(drop)
+        })
+    })
+    .await;
 }

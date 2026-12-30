@@ -148,6 +148,7 @@
       "marketing_site_app",
       "notes_app",
       "promotion",
+      "required_to_optional",
       "runtime",
       "share_renames",
       "shopfront_app",
@@ -219,6 +220,7 @@
       "blob_door",
       "cost_class",
       "deployment",
+      "each_list",
       "email_outbox",
       "functions",
       "guess_limits",
@@ -270,6 +272,7 @@
       "authz_matrix",
       "command_log_ops",
       "presence",
+      "revert_door",
       "runtime"
     ],
     "crates/ordo-host/src/grant_key_ops.rs": [

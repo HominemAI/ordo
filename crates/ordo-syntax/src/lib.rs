@@ -22,6 +22,8 @@ pub mod trigger;
 
 #[cfg(test)]
 mod function_tests;
+#[cfg(test)]
+mod list_tests;
 
 pub use ast::{BinOp, CmpOp, CondArm, Condition, Expr, Ident, TextOp};
 pub use auth::{
@@ -31,13 +33,13 @@ pub use auth::{
     UserVerification, AUTH_BUILT_IN_METHODS, AUTH_CLAUSES, AUTH_PRESETS, PROVISIONING_MODES,
 };
 pub use decl::{
-    AggDecl, DomainDecl, EditionDecl, EntityDecl, ExternalDecl, ExternalField, ExternalKeyTy,
-    FieldDecl, FieldKind, FunctionDecl, FunctionHost, FunctionLimits, GrantDecl, GrantLine,
-    GrantPattern, GuardAtom, GuardClause, GuardExpr, OpBody, OpDecl, OpFlags, ParamDecl, PeerAt,
-    PeerDecl, PeerUse, Pipeline, PrevName, Program, ProjItem, ReassignTarget, ReleaseAtom,
-    ReleaseCond, ReleaseDecl, ReleaseEffect, ReleaseMode, RoutineDecl, RoutineNotify,
-    RoutineTrigger, ScalarTy, SecretDecl, SortKey, Source, SourceArg, Step, TakeCount, WriteStmt,
-    DIVISION_SCALE,
+    declared_param, element_param, AggDecl, DomainDecl, EachOf, EditionDecl, EntityDecl,
+    ExternalDecl, ExternalField, ExternalKeyTy, FieldDecl, FieldKind, FunctionDecl, FunctionHost,
+    FunctionLimits, GrantDecl, GrantLine, GrantPattern, GuardAtom, GuardClause, GuardExpr, ListTy,
+    OpBody, OpDecl, OpFlags, ParamDecl, PeerAt, PeerDecl, PeerUse, Pipeline, PrevName, Program,
+    ProjItem, ReassignTarget, ReleaseAtom, ReleaseCond, ReleaseDecl, ReleaseEffect, ReleaseMode,
+    RoutineDecl, RoutineNotify, RoutineTrigger, ScalarTy, SecretDecl, SortKey, Source, SourceArg,
+    Step, TakeCount, WriteStmt, DIVISION_SCALE, LIST_MAX_ELEMENTS_CAP,
 };
 pub use declparse::{
     bare_money_sites, is_peer_name, parse_pipeline, parse_program, parse_whole, AggShape,

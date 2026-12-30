@@ -654,7 +654,8 @@ fn door_of(
     let Some(space) = text(bound, "space").filter(|s| !s.trim().is_empty()) else {
         return Err(crate::environments::EnvironmentRefusal::Door(
             "an address needs the space that deployment answers its deploy ops in: \
-             `--space <its ORDO_SPACE>`"
+             `ordo environments door <name> <address> <its ORDO_SPACE> \
+             --reason \"...\"`"
                 .to_string(),
         ));
     };
@@ -782,6 +783,51 @@ async fn refuse_pin_apart_from_kept(
         )),
         None => Ok(()),
     }
+}
+
+/// **A tenant does not go back over rows its older version could not have
+/// written** (B6; owner, 2026-12-29): a field a later version made optional,
+/// required in `version`, with a row of this tenant that holds none.
+async fn refuse_pin_over_rows_with_no_value(
+    ops: &DeploymentOps,
+    tenant: &str,
+    version: &str,
+) -> Result<(), ExecError> {
+    const WHAT: &str = "the tenant was not moved";
+    let v = crate::versions::Versions::on(&ops.pool);
+    let Ok(version) = v.resolve(version).await else {
+        return Ok(()); // the pin names the refusal
+    };
+    let space = ordo_crypto::SpaceId(tenant.to_string());
+    let Ok(pool) = ops.pools.resolve(&space).await else {
+        return Ok(()); // the node asks again before it serves the tenant
+    };
+    let Some(schema) = v
+        .get(&version)
+        .await
+        .map_err(|e| e.to_exec_error(WHAT))?
+        .and_then(|a| crate::Fixture::from_source(&a.source, "").ok())
+        .map(|f| f.schema)
+    else {
+        return Ok(());
+    };
+    let rows = crate::schema_apply::no_value_in(&pool, &version, &schema, Some(tenant))
+        .await
+        .map_err(|e| {
+            ExecError::of_fault(
+                e.class(),
+                ordo_api::ErrorCode::SpaceUnavailable,
+                format!("{WHAT}: its database could not be read: {e}"),
+            )
+        })?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+    Err(ExecError::new(
+        ordo_api::ErrorCode::ApplyRefused,
+        format!("{WHAT}: rows_without_a_value: {}", rows.join("; ")),
+    ))
 }
 
 /// The tenants waiting to move off a revoked or too-old version, and how
@@ -1261,7 +1307,9 @@ async fn pin(
     let version = text(bound, "version").unwrap_or_default();
     let v = crate::versions::Versions::on(&ops.pool);
     refuse_pin_apart_from_kept(ops, tenant, version).await?;
+    refuse_pin_over_rows_with_no_value(ops, tenant, version).await?;
     let moved = v
+        .reaching(ops.pools.as_ref())
         .pin(tenant, version, caller, ordo_exec::clock::now_secs())
         .await
         .map_err(|e| e.to_exec_error("the tenant was not moved"))?;
@@ -1327,6 +1375,7 @@ async fn move_off_revoked(
 ) -> Result<serde_json::Value, ExecError> {
     let tenant = text(bound, "tenant").unwrap_or_default();
     let moved = crate::versions::Versions::on(&ops.pool)
+        .reaching(ops.pools.as_ref())
         .move_off_revoked(
             tenant,
             caller,

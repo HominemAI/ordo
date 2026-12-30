@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, entity, every, f, fx, g, lit, minus, newid, not, now, nul, op, or, path, rel, release, routine, src, star, synth, t, today } from '../../src/index.js';
+import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, each, entity, every, f, fx, g, list, lit, minus, newid, not, now, nul, op, or, path, rel, release, routine, src, star, synth, t, today } from '../../src/index.js';
 
 const members = entity('members', {
   name: t.text(),
@@ -144,6 +144,18 @@ const moved = op('moved', { today: t.date(), now: t.datetime() }, (b, p) =>
     .source(src('samples').args(and(f.day.le(p.today.add(durationLit(1, 'mo'))), f.taken.gt(p.now.sub(durationLit(90, 'm'))), p.today.sub(f.day).le(durationLit(2, 'w')))).pick(as_('a', f.day.add(durationLit(1, 'y'))), as_('b', durationLit(1, 'w').add(f.day)), as_('c', f.day.sub(f.wait)), as_('d', f.day.add(lit(2).mul(durationLit(1, 'mo')))), as_('e', f.taken.add(durationLit(500, 'ms'))), as_('f', f.taken.sub(durationLit(30, 's'))), as_('g', f.taken.add(durationLit(12, 'h'))), as_('h', f.taken.add(durationLit(7, 'd').neg())))))
   .unbounded();
 
+const takeStock = op('takeStock', { team: t.id(), seen: list({ label: t.text(40), count: t.int().max(lit(100)).default(lit(1)), eq: t.bool().default(lit(true)), cost: t.money(), day: t.date().max(dateLit('2030-01-01')), wait: t.duration('ms') }, { max: 200 }), gone: list({ id: t.id() }) }, (b, p) =>
+  [
+    b.set('samples', { label: lit('stock'), team: p.team }).let_('head'),
+    each(p.seen, (e) => [
+      b.set('samples', { label: e.label, count: f.count.add(e.count), flag: e.eq, cost: e.cost, day: e.day, wait: e.wait, team: f.head.team }).let_('one'),
+      b.set('samples', { flag: lit(false) }).where(f.note.eq(f.one.label)),
+    ]),
+    each(p.gone, (e) => [
+      b.del('samples', f.id.eq(e.id)),
+    ]),
+  ]);
+
 const tidy = routine('tidy', { trigger: every('1d') }, (b) => [
     b.del('samples', f.flag.eq(lit(true))),
   ])
@@ -174,6 +186,7 @@ export const ordo: string = synth(
   negated,
   everyType,
   moved,
+  takeStock,
   tidy,
   release.member.open([rel.remove('teamMembers.member'), rel.reassign('samples.owner', rel.owner)]),
 );

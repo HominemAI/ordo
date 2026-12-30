@@ -13,6 +13,7 @@ pub mod bucket;
 pub mod cadence;
 pub mod chain_agreement;
 pub mod commandlog;
+pub mod creators;
 pub mod creds;
 pub mod erase;
 pub mod export;
@@ -120,6 +121,12 @@ pub enum ExecFail {
     /// whose correlation names its work ([`triggers::Run::correlation`])
     /// reads it as "already done".
     AlreadyLogged(ordo_commandlog::AppendError),
+    /// Raised by the statements of one element of a list parameter
+    /// (`ordo_fault::Fail::At`). `fail` says what.
+    At {
+        element: ordo_fault::Element,
+        fail: Box<ExecFail>,
+    },
 }
 
 impl ExecFail {
@@ -127,6 +134,7 @@ impl ExecFail {
     pub fn pool_error(&self) -> Option<&PoolError> {
         match self {
             ExecFail::Pool(e) => Some(e),
+            ExecFail::At { fail, .. } => fail.pool_error(),
             ExecFail::Compile(_)
             | ExecFail::Venue(_)
             | ExecFail::Peer { .. }
@@ -141,6 +149,10 @@ impl ExecFail {
         match e {
             ordo_write::write::WriteFail::Store(f) => ExecFail::Pool(pool_of(f)),
             ordo_write::write::WriteFail::Refused(m) => ExecFail::Compile(m.clone()),
+            ordo_write::write::WriteFail::At { element, fail } => ExecFail::At {
+                element: element.clone(),
+                fail: Box::new(ExecFail::of_write(fail)),
+            },
         }
     }
 
@@ -205,6 +217,7 @@ impl std::fmt::Display for ExecFail {
             ExecFail::Peer { code, message } => write!(f, "{code}: {message}"),
             ExecFail::Pool(e) => write!(f, "{e}"),
             ExecFail::AlreadyLogged(e) => write!(f, "log_append_failed: {e}"),
+            ExecFail::At { element, fail } => f.write_str(&element.leads(&fail.to_string())),
         }
     }
 }
@@ -622,7 +635,8 @@ struct Body<T: Send + 'static> {
     /// `None` once it has ended.
     running: Option<Running<T>>,
     /// Whether it holds up its tenant's other writes. If so it is made to
-    /// give way when the write is dropped, by a lost lease or a shutdown.
+    /// give way when the write is dropped: a caller that left, a lost lease,
+    /// a shutdown.
     alone: bool,
 }
 
@@ -702,6 +716,60 @@ impl<T: Send + 'static> Drop for Body<T> {
             on.spawn(async move {
                 running.give_way().await;
                 GIVING_WAY.fetch_sub(1, SeqCst);
+            });
+        }
+    }
+}
+
+/// A write's transaction once its body has ended: the overlays, the lease,
+/// the log and the commit. Dropped before the commit it gives way as a
+/// [`Body`] does, or the statement it is in, such as the wait for the
+/// tenant's log, would go on in the database.
+struct Closing {
+    /// `None` once it is being committed or rolled back.
+    tx: Option<TxConn>,
+    /// As [`Body::alone`].
+    alone: bool,
+}
+
+impl Closing {
+    async fn commit(mut self) -> Result<(), PoolError> {
+        if self.alone {
+            // The checks put off to the commit can wait for a row too. Made
+            // here, a drop still ends them.
+            self.rows("SET CONSTRAINTS ALL IMMEDIATE").await?;
+        }
+        self.tx.take().expect("live until consumed").commit().await
+    }
+
+    async fn rollback(mut self) -> Result<(), PoolError> {
+        let tx = self.tx.take().expect("live until consumed");
+        tx.rollback().await
+    }
+}
+
+impl std::ops::Deref for Closing {
+    type Target = TxConn;
+    fn deref(&self) -> &TxConn {
+        self.tx.as_ref().expect("live until consumed")
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let (Some(tx), true) = (self.tx.take(), self.alone) else {
+            return;
+        };
+        if let Ok(on) = tokio::runtime::Handle::try_current() {
+            // The rollback comes after the statement in flight, so it ends
+            // when that has. Dropping the body cancels until then.
+            drop(Body {
+                running: Some(Running {
+                    stop: None,
+                    cancel: tx.canceller(),
+                    task: on.spawn(async move { tx.rows("ROLLBACK").await.map(drop) }),
+                }),
+                alone: true,
             });
         }
     }
@@ -1396,6 +1464,10 @@ impl Executor {
         };
         let (result, tx, mut scratch, mut capture) =
             ended.map_err(|e| ExecFail::Compile(format!("write task: {e}")))?;
+        let tx = Closing {
+            tx: Some(tx),
+            alone: gate.is_some(),
+        };
         // A refusal that was really a serialization failure is re-typed
         // here, before it reaches the caller as a compile-shaped message.
         // Recovering the class at this seam rather than at the door is the

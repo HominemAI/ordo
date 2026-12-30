@@ -111,6 +111,7 @@ how a closed set stops being closed.
 | `filled_type` | a parameter marked `filled` whose type is not `date` or `datetime`. The generated client fills a filled parameter from the caller's clock and can produce no other value on its own. `definition-language.md` §2 Parameters ("`filled`"), ruled 2026-10-05. Drop `filled` and let the caller pass the value |
 | `default_word_in_op` | an op uses `today`, `now` or `newid` in a condition, a projection or a `set`, and the row has no field of that name. The message names the parameter to declare (`$today: date filled`) |
 | `default_word_on_param` | `today`, `now` or `newid` as a parameter's default. They are defaults of a field (`definition-language.md` §3). Declare it there, or mark the parameter `filled` |
+| `invalid_each` | `list of { … }` or `$list each ->` where it may not be: a list on a read op, a routine, a function or a public op; a list no block runs over; an element's field outside its block, or one the element does not have; `$x.f` where `$x` is not a list; or a statement in a block that may write many rows. `definition-language.md` §3 ("`each` over a list parameter") |
 | `reserved_param` | a declared parameter named `caller`: `$caller` is a session slot the door fills, never something a call site may supply (`guards-conformance.md` R-G13) |
 
 ### Internal vocabulary: never a conformance case's answer

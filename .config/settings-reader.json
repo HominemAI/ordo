@@ -8,7 +8,6 @@
     "crates/ordo-cli/src/deploy_wait.rs": 1,
     "crates/ordo-cli/src/deployment/apply.rs": 2,
     "crates/ordo-cli/src/deployment/checkpoint_keys.rs": 4,
-    "crates/ordo-cli/src/deployment/fleet.rs": 1,
     "crates/ordo-cli/src/dev.rs": 3,
     "crates/ordo-cli/src/dev_db.rs": 2,
     "crates/ordo-cli/src/direct.rs": 2,

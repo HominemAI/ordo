@@ -8,6 +8,7 @@ use ordo_fault::FaultClass;
 
 use super::settings::command_of;
 use super::*;
+use crate::tree_places::PlacesRefusal;
 
 /// What a caller can do about a [`VersionRefusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,8 +162,23 @@ pub enum VersionRefusal {
         build: String,
         version: String,
     },
+    /// The pin would take a space onto a tree whose rows could not be
+    /// placed with its writes held (`crate::tree_places`): a broken tree,
+    /// a hold past its bound, a database not reached. No pin moved.
+    Places(Box<PlacesRefusal>),
     /// The database. Its class says whether a retry can help.
     Store(PoolError),
+}
+
+/// A database fault on the way stays the client's own.
+impl From<PlacesRefusal> for VersionRefusal {
+    fn from(e: PlacesRefusal) -> VersionRefusal {
+        match e {
+            PlacesRefusal::Store(e) => VersionRefusal::Store(e),
+            PlacesRefusal::Registry(e) => e.into(),
+            other => VersionRefusal::Places(Box::new(other)),
+        }
+    }
 }
 
 impl VersionRefusal {
@@ -198,6 +214,8 @@ impl VersionRefusal {
             | VersionRefusal::RolloutOpen { .. }
             | VersionRefusal::InBuild { .. } => Remedy::Refuse,
             VersionRefusal::NoMove { .. } => Remedy::FixInput,
+            VersionRefusal::Places(e) if e.transient() => Remedy::Retry,
+            VersionRefusal::Places(_) => Remedy::Refuse,
             VersionRefusal::Store(e) => match e.class() {
                 // A broken store is the deployment's to mend, and the
                 // same call may pass once it is.
@@ -212,6 +230,7 @@ impl VersionRefusal {
     pub fn class(&self) -> FaultClass {
         match self {
             VersionRefusal::Store(e) => e.class(),
+            VersionRefusal::Places(e) if e.transient() => FaultClass::Retryable,
             _ => FaultClass::Refused,
         }
     }
@@ -262,6 +281,7 @@ impl VersionRefusal {
             | VersionRefusal::NoMove { .. }
             | VersionRefusal::NoTenant { .. }
             | VersionRefusal::NotOnRevoked { .. } => ExecError::new(ErrorCode::NotFound, message),
+            VersionRefusal::Places(e) => e.to_exec_error(what),
             VersionRefusal::Store(e) => {
                 ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, message)
             }
@@ -272,6 +292,7 @@ impl VersionRefusal {
 impl std::fmt::Display for VersionRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            VersionRefusal::Places(e) => write!(f, "{e}"),
             VersionRefusal::RestoreNotStored {
                 version,
                 newer: true,
@@ -280,7 +301,7 @@ impl std::fmt::Display for VersionRefusal {
                 f,
                 "the restored database is at {version}, newer than every version this \
                  deployment stores ({}). Store {version} first (`ordo apply` its source, or \
-                 `ordo promote {version}`), then run `ordo restore --record` again",
+                 `ordo promote {version} --reason \"...\"`), then run `ordo restore --record` again",
                 stored.join(", ")
             ),
             VersionRefusal::RestoreNotStored {
@@ -288,14 +309,14 @@ impl std::fmt::Display for VersionRefusal {
             } => write!(
                 f,
                 "the restored database is at {version}, which this deployment does not store \
-                 (stored: {}). Bring it here first (`ordo promote {version}` from the \
+                 (stored: {}). Bring it here first (`ordo promote {version} --reason \"...\"` from the \
                  environment that holds it, or `ordo apply` its source), then run `ordo \
                  restore --record` again",
                 stored.join(", ")
             ),
             VersionRefusal::Guard { setting, value } => write!(
                 f,
-                "`{setting}` is {}, not `{value}`. Set it with `{}`",
+                "`{setting}` is {}, not `{value}`. Set it with `{} <value> --reason \"...\"`",
                 guard_form(setting),
                 command_of(setting)
             ),
@@ -354,8 +375,8 @@ impl std::fmt::Display for VersionRefusal {
                 if let Some(setting) = setting {
                     write!(
                         f,
-                        ". {setting} names it: `{} <version>` names one that is not \
-                         revoked, or `--clear` starts new tenants on the active version",
+                        ". {setting} names it: `{} <version> --reason \"...\"` names one that is not \
+                         revoked, or `--clear` in place of the version starts new tenants on the active version",
                         command_of(setting)
                     )?;
                 }
@@ -390,7 +411,7 @@ impl std::fmt::Display for VersionRefusal {
             VersionRefusal::NamedBySetting { named, setting } => write!(
                 f,
                 "revoke_named_by_setting: {setting} names {named}, so new tenants start on \
-                 it. Set another with `{cmd} <version>`, or `{cmd} --clear` to start them on \
+                 it. Set another with `{cmd} <version> --reason \"...\"`, or `{cmd} --clear --reason \"...\"` to start them on \
                  the active version, then revoke",
                 cmd = command_of(setting)
             ),
@@ -463,8 +484,8 @@ impl std::fmt::Display for VersionRefusal {
             } => write!(
                 f,
                 "not_served: {named} is not a version this deployment serves: \
-                 {SERVED_SETTING} is `{}`. Add it: `ordo versions set served {},{version}`, \
-                 or `ordo versions set served in-use`",
+                 {SERVED_SETTING} is `{}`. Add it: `ordo versions set served {},{version} --reason \"...\"`, \
+                 or `ordo versions set served in-use --reason \"...\"`",
                 list.join(","),
                 list.join(",")
             ),
@@ -476,7 +497,7 @@ impl std::fmt::Display for VersionRefusal {
             } => write!(
                 f,
                 "in_tenant_build: tenant {space} is in tenant build `{build}` on {version}, and \
-                 only the build moves it. `ordo tenant-builds set {build} <version>` moves the \
+                 only the build moves it. `ordo tenant-builds set {build} <version> --reason \"...\"` moves the \
                  whole build; `ordo tenant-builds leave {space}` returns it to the active \
                  version"
             ),
@@ -484,13 +505,13 @@ impl std::fmt::Display for VersionRefusal {
                 f,
                 "rollout_open: rollout {id} to {target} is open, and one deployment-wide \
                  rollout runs at a time. `ordo rollout status` shows where it stands; `ordo \
-                 rollout finish` or `ordo rollout abort` closes it. One tenant may still move \
+                 rollout finish` or `ordo rollout abort --reason \"...\"` closes it. One tenant may still move \
                  on its own: `ordo versions pin <tenant> <version>`"
             ),
             VersionRefusal::BelowMinimum { named, minimum } => write!(
                 f,
                 "below_minimum: {named} is older than {MINIMUM_SETTING}, {minimum}. Name a \
-                 version at or above it, or lower it: `ordo versions set minimum <version>` \
+                 version at or above it, or lower it: `ordo versions set minimum <version> --reason \"...\"` \
                  or `--clear`"
             ),
             VersionRefusal::Stranded {
@@ -500,7 +521,7 @@ impl std::fmt::Display for VersionRefusal {
             } => write!(
                 f,
                 "{SERVED_SETTING} `{}` leaves out {version}, which {tenants} tenant(s) are \
-                 pinned to. Add it: `ordo versions set served {},{version}`, or move them \
+                 pinned to. Add it: `ordo versions set served {},{version} --reason \"...\"`, or move them \
                  first (`ordo versions pin <tenant> <version>`)",
                 list.join(","),
                 list.join(",")
@@ -509,7 +530,7 @@ impl std::fmt::Display for VersionRefusal {
                 f,
                 "{MINIMUM_SETTING} `{minimum}` is stored after the active version {active}, \
                  so every tenant on {active} would be below it. Name {active} or older \
-                 (`ordo versions set minimum {active}`), activate {minimum} first, or \
+                 (`ordo versions set minimum {active} --reason \"...\"`), activate {minimum} first, or \
                  `--clear` it"
             ),
             VersionRefusal::Store(e) => write!(f, "{e}"),

@@ -166,6 +166,7 @@ fn ctx(keys: Option<Arc<dyn KeyProvider>>, chunk_rows: u32, budget: Option<u32>)
         keys,
         fence: None,
         fences: Vec::new(),
+        ..StepContext::default()
     }
 }
 

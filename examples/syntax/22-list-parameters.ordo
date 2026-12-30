@@ -1,0 +1,50 @@
+# 22 List parameters
+#
+# Shows a write op that takes many rows in one call.
+#   - `$lines: list of { … }` is an array of objects on the wire. Each field
+#     takes a type, a bound and a default, as a parameter does.
+#   - `<= 100` after the brace limits the number of elements. The setting
+#     `ORDO_LIST_MAX_ELEMENTS` (default 500) limits it too, and the smaller
+#     wins.
+#   - `$lines each ->` runs the statements under it once for each element.
+#     `$lines.qty` is that element's field. A bare name is a column of the
+#     row being written.
+#   - What runs once goes before the block.
+#   - The call is one command group. One bad element refuses all of it, and
+#     the refusal names the place: `lines[2].qty`.
+#   - A statement in a block writes at most 1 row for each element. A bulk
+#     `set` or `del` there is `invalid_each`.
+#
+# Reference: docs/definition-language.md section 3 "`each` over a list
+# parameter".
+
+domain shop @ 1.0.0
+
+entity customers (key: cust) {
+  name: text
+}
+
+entity products (key: prod) {
+  name:  text
+  stock: int = 0
+  check stock >= 0
+}
+
+entity orders (key: order) {
+  customer -> customers
+  placed:   date
+}
+
+entity orderLines (key: line) {
+  order   -> orders owned
+  product -> products
+  qty:     int
+}
+
+# One order, its lines, and the stock they take, all or nothing.
+op placeOrder($customer: id, $date: date,
+              $lines: list of { product: id, qty: int <= 1000 = 1 } <= 100) =
+  let order = set orders { customer: $customer, placed: $date }
+  $lines each ->
+    set orderLines { order: order.id, product: $lines.product, qty: $lines.qty }
+    set products   { id: $lines.product, stock: stock - $lines.qty }

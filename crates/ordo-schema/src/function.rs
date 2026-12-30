@@ -196,6 +196,17 @@ fn check_call(f: &FunctionDecl) -> Result<(), SchemaError> {
                 format!("`${}` is declared twice", p.name.name),
             ));
         }
+        if p.list.is_some() {
+            return Err(SchemaError {
+                code: "invalid_each",
+                message: format!(
+                    "function `{}`: `${}` is a list, and a list parameter is a write op's. Take \
+                     the elements as `${}: json`, or call an op that takes the list (`uses`)",
+                    f.name.name, p.name.name, p.name.name
+                ),
+                span: p.name.span,
+            });
+        }
         params.push(&p.name.name);
     }
     Ok(())

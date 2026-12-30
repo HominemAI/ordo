@@ -1,0 +1,28 @@
+# planned: `allocate` inside `$list each ->` is not built; it is refused today.
+op splitInvoice($invoice: id, $split: list of { workItem: id, weight: int },
+                $total: money) =
+  $split each ->
+    set invoiceLines { invoice: $invoice, workItem: $split.workItem,
+                       amount: allocate($total, $split.weight) }
+    # THIS element's part
+
+
+op splitFee($fee: id, $split: list of { party: id, weight: int },
+            $total: money) =
+  $split each ->
+    set feeLines { fee: $fee, party: $split.party,
+                   amount: allocate($total, $split.weight, last) }
+    # residual to the LAST party
+
+# allocate(total, weights [, mode]) is the blessed money split: parts sum to
+# `total` EXACTLY (floor each share, hand out the remaining minor units one
+# apiece down a queue). allocate(100.00, (1,1,1)) = 33.34/33.33/33.33, never
+# 99.99. The optional mode names WHICH party absorbs the odd minor unit
+# largestRemainder (the default) | first | last | largestShare, because that is a
+# business rule and has no mathematical answer. An unknown mode is a compile error,
+# never a silent default. `rotation` is deliberately not a mode: it would have
+# to remember what it did last time, and that is application state.
+# Legal ONLY inside `$list each ->` over a LIST PARAMETER, with
+# the weight as the element's field. Anywhere else gives `invalid_allocate`.
+# Query-derived weights are not expressible; the caller passes what it fetched.
+# (The allocation semantics are settled; the block that holds them is not built.)

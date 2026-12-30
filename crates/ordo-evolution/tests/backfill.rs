@@ -161,6 +161,7 @@ fn settings(chunk_rows: u32, budget: Option<u32>) -> StepContext {
         keys: None,
         fence: None,
         fences: Vec::new(),
+        ..StepContext::default()
     }
 }
 
@@ -528,6 +529,7 @@ async fn five_failed_chunks_mark_the_cursor_dead_and_a_run_again_finishes() {
         keys: None,
         fence: None,
         fences: Vec::new(),
+        ..StepContext::default()
     };
     let err = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &quick)
         .await
@@ -715,6 +717,7 @@ async fn a_backfill_function_runs_per_chunk_with_only_what_the_plan_declares() {
         keys: None,
         fence: None,
         fences: Vec::new(),
+        ..StepContext::default()
     };
     let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx)
         .await
@@ -960,6 +963,7 @@ fn with(functions: Arc<Script>, s: BackfillSettings) -> StepContext {
         keys: None,
         fence: None,
         fences: Vec::new(),
+        ..StepContext::default()
     }
 }
 

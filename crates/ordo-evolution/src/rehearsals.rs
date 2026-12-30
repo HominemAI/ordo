@@ -663,7 +663,7 @@ pub fn not_reproducible(receipt: &Value) -> Vec<Value> {
         .as_array()
         .map(|all| {
             all.iter()
-                .filter(|b| b["reproducible"].as_bool() == Some(false))
+                .filter(|b| b["reproducible"].as_bool() == Some(false) && b["function"].is_object())
                 .map(|b| {
                     json!({
                         "entity": b["entity"], "field": b["field"],
@@ -791,7 +791,7 @@ pub async fn rehearse(
                 clone: space.clone(),
             });
         }
-        v.pin(space, &plan.to, actor, at).await?;
+        v.reaching(pools).pin(space, &plan.to, actor, at).await?;
         ran.push((space.clone(), r.statements(), r == StepRun::Current));
     }
     drop(lock);

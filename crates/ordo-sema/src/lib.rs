@@ -609,7 +609,12 @@ impl Registry {
         let mut names: Vec<&String> = self.ops.keys().collect();
         names.sort();
         for name in names {
-            for p in &self.ops[name].params {
+            // A list's element fields carry bounds and defaults too.
+            for p in self.ops[name]
+                .params
+                .iter()
+                .flat_map(|p| std::iter::once(p).chain(p.list.iter().flat_map(|l| &l.fields)))
+            {
                 if !matches!(p.ty, ScalarTy::Money(_) | ScalarTy::Decimal(_)) {
                     continue;
                 }
@@ -6604,24 +6609,21 @@ impl<'a> Binder<'a> {
             }
             Expr::FnCall { name, args, span } => {
                 // `allocate` is the blessed money-split primitive, and its
-                // legal home is narrow: inside an `each` emission over a
-                // LIST PARAMETER, with the weight written as the element
-                // field. Everywhere else it is `invalid_allocate` (DL §3,
-                // Allocation; `glossary.md`, "`allocate`"). Expression
-                // position is everywhere else.
-                //
-                // `each` over a list parameter is itself [lean] and does
-                // not parse yet, so today every site the language can
-                // express is an illegal one — which is exactly why this
-                // arm is the whole of the primitive that is buildable
-                // without inventing the construct it lives in.
+                // legal home is narrow: inside `$list each ->`, with the
+                // weight written as the element's field. Everywhere else
+                // it is `invalid_allocate` (DL §3, Allocation;
+                // `glossary.md`, "`allocate`"). Expression position is
+                // everywhere else, and its home is not built yet (step 2
+                // of `plan-each-list-parameter.md`), so every site is
+                // refused today.
                 if name.name == "allocate" {
                     return Err(err(
                         "invalid_allocate",
                         *span,
-                        "`allocate(total, weights)` is legal only inside an `each` emission \
-                         over a list parameter, with the weight as the element field \
-                         (`allocate($total, item.weight)`) — it splits a total among \
+                        "`allocate(total, weights)` is legal only inside `$list each ->`, \
+                         with the weight as the element's field \
+                         (`allocate($total, $list.weight)`), and is not built there yet — \
+                         it splits a total among \
                          parties, and there is no vector to split among here. The \
                          optional third argument is the mode (who absorbs the odd \
                          minor unit); it does not make a site legal",

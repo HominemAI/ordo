@@ -113,6 +113,12 @@ pub async fn live_shape(pool: &Pool, schema: &str) -> Result<LiveShape, PoolErro
         out.object(&table, &name, kind == "c");
     }
     out.places = held_places_in(pool, schema).await?;
+    out.relaxed = pool
+        .relaxed_in(schema)
+        .await?
+        .into_iter()
+        .map(|r| ((r.entity, r.field), r.to))
+        .collect();
     Ok(out)
 }
 

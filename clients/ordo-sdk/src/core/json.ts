@@ -39,3 +39,12 @@ export function isJsonValue(v: unknown): v is JsonValue {
   }
   return true;
 }
+
+/**
+ * A parameter's value as a query string carries it. A list or a document is
+ * its JSON text, which the door parses by the parameter's type; everything
+ * else is its own text.
+ */
+export function queryText(v: unknown): string {
+  return typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+}

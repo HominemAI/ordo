@@ -80,6 +80,7 @@ routine reviewNew {
 - Or a read pipeline followed by `each ->` and write statements. See "Reading rows with each".
 - It runs as the routine itself, not as a person.
 - `$caller` is refused. A routine has no caller.
+- `$list each ->`, over rows a caller sends, is a write op's. A routine runs over rows it reads.
 - Every entity and field the body writes must exist.
 
 ## Reading rows with each

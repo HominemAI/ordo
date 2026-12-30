@@ -122,7 +122,7 @@ op addItem($price: money(2)) =
 - Rounding is off, and there is no setting for it yet. The engine can round half to even (29999.5 becomes 30000), but only Rust code can turn it on.
 - Why half-even: half-up pushes every tie the same way, so the totals of many converted amounts drift upward. Half-even has no such bias.
 - Two more refusals: `places_revert_overflows` (the amount does not fit a bigint) and `places_revert_unplaced` (a `$places` row has no chain position).
-- These are revert refusals printed by `ordo revert`, not wire error codes.
+- These are words in the refusal `ordo revert` prints. The door's error code is `tenant_refused`.
 - There is no setting yet. The engine type `ordo_exec::undo::RevertPolicy` holds it (per field over program-wide over the default `Refuse`), and only Rust code reaches it.
 - Neither the program nor a variable nor an `ordo revert` flag spells it. `ordo revert` uses the default, so it refuses.
 - Until it has one, write the amount you want with an ordinary command.
@@ -161,7 +161,7 @@ allocate(100.00, (1, 1, 1))  # → 33.34 / 33.33 / 33.33, sums to 100.00
 100.00 / 3 * 3               # → 99.99 (three rounding errors)
 ```
 
-`allocate` is the blessed money-split primitive, and it is legal only inside an `each` emission over a list parameter. It distributes the total by largest-remainder, ties by weight order, and is deterministic across venues.
+`allocate` is the blessed money-split primitive, and it is legal only inside `$list each ->`, over a list parameter. That is not built yet, so it is refused today and the caller sends the amounts. It distributes the total by largest-remainder, ties by weight order, and is deterministic across venues.
 
 **Reference:** `definition-language.md` §2, "Numeric semantics [settled]" and "Splitting money is `allocate`, not `/`".
 

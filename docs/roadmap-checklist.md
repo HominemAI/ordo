@@ -13020,7 +13020,7 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       a stored plan. Ruled 2026-10-01: a plan with errors is refused, and
       `ordo plan` writes a committable receipt beside the sources.
       `plan-evolution-plans.md` §3.1 to §3.3. Board: `evolution-plans`.
-      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Built:** one-way backfill function fills (`schema_apply.rs`, `functions.rs`). **Built:** a tenant move with a backfill function, its reverse, and the switch hold (PRs 133, 134, 136; `backfill.rs`, `backfill_moves.rs`, notes e2e `fill-fn`). **Stays refused by ruling** (2026-12-06, PR 190; closed 2026-12-10): a function filling a blind-indexed field, refused at the plan as `sealed_backfill_not_built` with 2 proven ways round (board `a-backfill-function-cannot-fill-a`). Three other refusals await the owner: board `evolution-3-refusals-still-in-place`. **Built 2026-12-15 (ask 1, branch `evolve-acl-rename`):** the rename of an entity with `acl`, which was refused as `rename_entity_acl`. Its link `<entity>Access` is renamed in the same step through the same entity rename, its back-ref column with it, every access row kept with its id, member and level; a rename that changes the `acl` is refused (`rename_entity_acl`, do it in 2 versions), as is one whose link name is taken (`reserved_derived_name`). Tests in `prev_rename.rs`. **Built 2026-12-15 (ask 2, PR 210):** a move that uses a backend function works per tenant on the deployment's own database; `function_move_shared` is gone. **Built 2026-12-22 (asks 3 and 4, PR 213):** `ordo rollback` runs reverse functions through the rollout worker, resumable and paced by `backfill.concurrency`; the deployment's own space takes a function move at the rollout's own-space step with no soak. Tests in `backfill_moves.rs` and `rollouts.rs`. All 3 refusals are closed. **Built since** (corrected 2026-12-10): fill and convert expressions as `--fill` and `--reverse` (B2, B3, B5; `ordo-cli/src/evolve.rs`).
+      **Built:** stored plans, `ordo evolve` and its door op, receipts, `--remove-landed-prev` (under `plan-versions.md` §4 rows 8, 15; PRs 40 to 109). **Built:** one-way backfill function fills (`schema_apply.rs`, `functions.rs`). **Built:** a tenant move with a backfill function, its reverse, and the switch hold (PRs 133, 134, 136; `backfill.rs`, `backfill_moves.rs`, notes e2e `fill-fn`). **Stays refused by ruling** (2026-12-06, PR 190; closed 2026-12-10): a function filling a blind-indexed field, refused at the plan as `sealed_backfill_not_built` with 2 proven ways round (board `a-backfill-function-cannot-fill-a`). 3 other refusals were ruled and built (corrected 2026-12-29), listed next: board `evolution-3-refusals-still-in-place`. **Built 2026-12-15 (ask 1, branch `evolve-acl-rename`):** the rename of an entity with `acl`, which was refused as `rename_entity_acl`. Its link `<entity>Access` is renamed in the same step through the same entity rename, its back-ref column with it, every access row kept with its id, member and level; a rename that changes the `acl` is refused (`rename_entity_acl`, do it in 2 versions), as is one whose link name is taken (`reserved_derived_name`). Tests in `prev_rename.rs`. **Built 2026-12-15 (ask 2, PR 210):** a move that uses a backend function works per tenant on the deployment's own database; `function_move_shared` is gone. **Built 2026-12-22 (asks 3 and 4, PR 213):** `ordo rollback` runs reverse functions through the rollout worker, resumable and paced by `backfill.concurrency`; the deployment's own space takes a function move at the rollout's own-space step with no soak. Tests in `backfill_moves.rs` and `rollouts.rs`. All 3 refusals are closed. **Built since** (corrected 2026-12-10): fill and convert expressions as `--fill` and `--reverse` (B2, B3, B5; `ordo-cli/src/evolve.rs`).
 - [x] **27b · Keep every artifact and plan; the app developer may prune.**
       Ruled 2026-10-01. A pruning setting, off by default, and step-by-step
       replay for a lagging tenant. §3.4. Board: `evolution-plans`.
@@ -13318,7 +13318,7 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       base for splits, merges and field splits (asks 8, 18). Where it lives
       (source or plan) is decided with the syntax design (ask 23, deferred
       2026-10-03; receipts matter for reversibility). Board: `forward-gaps`.
-      **Built:** `prev` renames, field splits and merges, casts, entity splits and merges, moves, dates, named rules (under `plan-versions.md` §4 rows 15, 15b to 15e; PRs 40 to 109). **Built 2026-11-29 (PR 121):** a split whose whole is renamed, a moved link field, a merge through a link that is not unique (one way), a split off an entity with `acl`. **Not built:** a pick or condition on a split or unique link, a backfill function as a mapping (with the backfill plan), and `acl` on the entity fields move out of, refused by name. A split's part with its own `acl` copies the whole's grants, built PR 122 (owner, 2026-11-29, ask 6).
+      **Built:** `prev` renames, field splits and merges, casts, entity splits and merges, moves, dates, named rules (under `plan-versions.md` §4 rows 15, 15b to 15e; PRs 40 to 109). **Built 2026-11-29 (PR 121):** a split whose whole is renamed, a moved link field, a merge through a link that is not unique (one way), a split off an entity with `acl`. A backfill function as a split's part, and as a reverse, is built (2026-12-01, PR 134; corrected 2026-12-29). **Not built:** a pick or condition on a split or unique link, and `acl` on the entity fields move out of, refused by name. A split's part with its own `acl` copies the whole's grants, built PR 122 (owner, 2026-11-29, ask 6).
 - [x] **27y · Orphan instead of drop.** A field or entity the program stops
       declaring is marked orphaned, reported with a warning, and kept for
       reverts; pruning is an explicit step, for exposure risk or a customer
@@ -13327,6 +13327,9 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
 - [ ] **27z · Audit: an `acl` added to existing rows grants the creator
       from the command log.** Ruled 2026-10-01 (ask 4), with the owner's
       flag that it needs a security audit. Board: `forward-gaps`.
+      **Built 2026-12-29 (PR 289):** the grant itself, its pre-check, receipt
+      and revert (`evolution-the-4-schema-changes-still` ask 1). The security
+      audit is still open.
 - [ ] **27aa · Turn off the extra security layers (v2).** The owner,
       2026-10-03: on the future roadmap. A deployment setting, default on,
       that switches off the security stream, signed checkpoints and
@@ -13396,9 +13399,8 @@ answers of the same day. Three specs: `plan-evolution-plans.md`,
       (`syntax-additions`). Built: `public` / `public*` and public ops, and
       `external` entities (PR 14, 17f02c3c, 2026-11-15; tests
       `crates/ordo-syntax/tests/external.rs`, `crates/ordo-schema/tests/external.rs`).
-      Owed, no go to build: `deployment` entities, `$tenant` and caller-side
-      guard atoms, `apikey` profiles, `prev`, orphans with `ordo plan --prune`
-      under a second confirmation, the `settings { }` block.
+      Built since (corrected 2026-12-29): `prev` (PRs 40 to 109) and pruning of orphans, as `ordo evolve --prune` under a second confirmation. Owed, no go to build: `deployment` entities, `$tenant` and caller-side
+      guard atoms, `apikey` profiles, the `settings { }` block.
       New reserved words in `crates/ordo-syntax/src/token.rs`, then
       `crates/ordo-gen/src/spell.rs` and the CDK vocabulary.
       `plan-syntax-additions.md`. Board: `syntax-additions`.

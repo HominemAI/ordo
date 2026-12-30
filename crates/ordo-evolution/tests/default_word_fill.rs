@@ -59,7 +59,6 @@ fn note(version: &str, fields: &str) -> String {
 const STAMPED: &str = "  due: date = today\n  seen: datetime = now\n  code: id = newid unique\n";
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the `fill_required` refusal and the `today`, `now`, `newid` fills of PR 286"]
 async fn a_new_field_with_a_default_word_waits_for_the_developers_fill() {
     let (_r, registry) = empty("ordo_word_fill_reg").await;
     let (tpg, tenant) = empty("ordo_word_fill_tenant").await;
@@ -103,6 +102,7 @@ async fn a_new_field_with_a_default_word_waits_for_the_developers_fill() {
         keys: None,
         fence: None,
         fences: Vec::new(),
+        creators: Default::default(),
     };
     let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, owner, &ctx)
         .await

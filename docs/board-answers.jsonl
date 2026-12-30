@@ -2304,3 +2304,6 @@
 {"seq": 2307, "item": "evolution-the-4-schema-changes-still", "ask": 0, "at": "2026-12-29T23:56:15Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2308, "item": "evolution-the-4-schema-changes-still", "ask": 1, "at": "2026-12-29", "status": "decided", "text": "Agreed", "source": "record", "read": true}
 {"seq": 2309, "item": "evolution-the-4-schema-changes-still", "ask": 2, "at": "2026-12-29", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2310, "item": "last-try-write-blocks-every-tenant", "ask": 0, "at": "2026-12-29", "status": "decided", "text": "Go ahead and merge.", "source": "record", "read": true}
+{"seq": 2311, "item": "dl-spec-gaps", "ask": 7, "at": "2026-12-30T01:56:41Z", "status": "open", "text": "save it for roadmap", "source": "page", "read": true}
+{"seq": 2312, "item": "the-cli-s-db-mode-goes", "ask": 5, "at": "2026-12-29", "status": "decided", "text": "Okay do the fix now. And merge", "source": "record", "read": true}

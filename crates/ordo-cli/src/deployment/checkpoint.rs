@@ -88,7 +88,13 @@ pub(super) async fn checkpoint(flags: Flags) -> Outcome {
 /// countersigning a shortened history is the one thing a deployment owner could do
 /// here that a verifier could not later undo.
 async fn security_checkpoint(flags: Flags) -> Outcome {
-    if let Err(e) = flags.only(&["--space", "--db", "--security", "--deployment"]) {
+    if let Err(e) = flags.only(&[
+        "--space",
+        "--db",
+        "--control-db",
+        "--security",
+        "--deployment",
+    ]) {
         return Outcome::usage(e);
     }
     // The scope, on `verify --deployment`'s rules and with its wording: the

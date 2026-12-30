@@ -1384,6 +1384,7 @@ impl ApiError {
         e.status = paused_status(code, err.status);
         e.retry_after = err.retry_after;
         e.words = err.words;
+        e.param = err.param;
         e
     }
 

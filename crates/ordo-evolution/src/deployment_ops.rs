@@ -119,6 +119,7 @@ impl DeploymentOps {
             keys: self.backfill_keys.get().cloned(),
             fence: None,
             fences: Vec::new(),
+            creators: Default::default(),
         })
     }
 

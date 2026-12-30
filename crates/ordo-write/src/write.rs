@@ -34,7 +34,7 @@
 //!   range (G11), never an error, exactly like rows a guard hides from a
 //!   read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ordo_commandlog::store::Store;
 use ordo_commandlog::{
@@ -54,6 +54,7 @@ use ordo_syntax::{
 };
 use serde_json::{json, Value};
 
+use crate::creator_access::{members_sql, CreatorAccess};
 use crate::refuse;
 pub use crate::write_fail::WriteFail;
 use crate::Fixture;
@@ -411,6 +412,25 @@ enum Minting {
     },
 }
 
+/// The part of [`minted_id_sql`] that follows the entity's key.
+const MINTED_SQL: &str = "lpad(to_hex((extract(epoch FROM clock_timestamp()) * 1000)::bigint), \
+                          12, '0') || left(gen_random_uuid()::text, 8) \
+                          || left(gen_random_uuid()::text, 8) || '_000000000001'";
+
+/// **A fresh id of `key`'s kind as SQL**, another for each row: what a
+/// serving log's `mint` gives a create, for a statement that
+/// fills many rows at once (a migration's `newid`). The time in
+/// milliseconds, then 64 random bits where a log has its prefix, then the
+/// count: each row reads as the first id of a log of its own.
+pub fn minted_id_sql(key: &str) -> String {
+    format!("'{}_w' || {MINTED_SQL}", key.replace('\'', "''"))
+}
+
+/// Whether `sql` is [`minted_id_sql`] of some key.
+pub fn is_minted_id_sql(sql: &str) -> bool {
+    sql.ends_with(MINTED_SQL)
+}
+
 impl WriteLog {
     pub fn new() -> WriteLog {
         WriteLog {
@@ -615,7 +635,8 @@ impl WriteLog {
     /// minted in one log sort in the order they were minted, and an id
     /// minted a millisecond later in any log sorts after. Two logs in the
     /// same millisecond order by prefix, as two UUIDv7s in one millisecond
-    /// order by their random bits.
+    /// order by their random bits. [`minted_id_sql`] gives the same shape in
+    /// SQL: change the two together.
     pub(crate) fn mint(&mut self) -> String {
         let n = self.next();
         match &self.minting {
@@ -1112,139 +1133,26 @@ impl Fixture {
         }
 
         // ── plan every statement's mutations, then run them as one batch ─
-        let mut summaries = Vec::new();
-        let mut mutation_sql: Vec<String> = Vec::new();
-        let mut commands: Vec<PendingCommand> = Vec::new();
-        let mut post: Vec<PostRow> = Vec::new();
-        // `let x = set E { … }` — the row descriptors bound by the
-        // statements planned so far (DL §3, "Naming a freshly created row
-        // in the same op"). Statements are planned in order, so a name
-        // reaches only the statements after the one that bound it, which
-        // is exactly the scope rule; the registration gate
-        // (`ordo_plan::writes`) has already proved that every reference
-        // here resolves and that every bound statement is a create.
-        let mut bound: Vec<(String, Vec<(String, Expr)>)> = Vec::new();
-        // `(entity, id)` for every row this group has already created —
-        // see `plan_insert`'s `group` parameter for why the parent check
-        // needs it and why admitting them is not a hole in G12.
-        let mut group_rows: Vec<(String, String)> = Vec::new();
-        for stmt in stmts {
-            // Substituted BEFORE planning, so the whole write protocol —
-            // guards, refs, images, the command log — sees a statement
-            // whose right-hand sides are the ordinary closed set. A
-            // descriptor member is not a new kind of value; it is the
-            // expression the create already wrote, plus the id the mint
-            // just produced.
-            let stmt = &substitute_bound(stmt, &bound)?;
-            // Then the row-free half of every computed right-hand side, for
-            // the same reason and by the same means: after this, a value the
-            // platform can hold IS one, and only the values that genuinely
-            // need the row are still expressions.
-            // Money literals in major units become the minor units the
-            // column holds, once, here (27ak). After this a money field's
-            // literal is in stored units and nothing converts it again.
-            let stmt = &self.fit_scaled_literals(stmt, &params)?;
-            let stmt = &self.fold_computed_rhs(db, stmt, &params, caller)?;
-            let s = self.plan_write_stmt(db, log, stmt, &params, caller, &group_rows)?;
-            if let (Some(entity), Some(id)) = (
-                s.summary.get("entity").and_then(|v| v.as_str()),
-                s.summary.get("created").and_then(|v| v.as_str()),
-            ) {
-                group_rows.push((entity.to_string(), id.to_string()));
-            }
-            if let WriteStmt::Set {
-                binding: Some(name),
-                fields,
-                ..
-            } = stmt
-            {
-                let Some(id) = s.summary.get("created").and_then(|v| v.as_str()) else {
-                    // Unreachable through a registered op: `unbindable_write`
-                    // refuses every non-creating binding at registration.
-                    // Kept because "the descriptor is empty" would otherwise
-                    // surface as a null id in somebody's foreign key.
-                    return Err(refuse!(
-                        "internal: `let {}` bound a statement that created no row",
-                        name.name
-                    ));
-                };
-                bound.push((name.name.clone(), descriptor(id, fields)));
-            }
-            summaries.push(s.summary);
-            mutation_sql.extend(s.sql);
-            commands.extend(s.commands);
-            post.extend(s.post);
-        }
-        for stmt in &mutation_sql {
-            db.rows(stmt)?;
-        }
-        // The post-image obligation: the write guard must still hold for
-        // every row as it now IS. A caller who moved a row into a parent
-        // they do not control fails here, and (on the transactional path)
-        // the whole group rolls back — so the escalation never lands.
-        for row in &post {
-            let (entity, id) = match row {
-                PostRow::Id { entity, id } => (entity.clone(), id.clone()),
-                PostRow::Key {
-                    entity,
-                    columns,
-                    literals,
-                    expect,
-                } => {
-                    let found = self.row_by_key(db, entity, columns, literals, false)?;
-                    match (found, expect) {
-                        (None, _) => {
-                            return Err(refuse!(
-                                "internal: the keyed write on `{entity}` left no row holding \
-                                 its own addressing key"
-                            ))
-                        }
-                        // The create branch's race, answered as the
-                        // caller's belief demands: a create-once statement
-                        // that finds another row holding its key did not
-                        // create, and must not report that it did.
-                        (Some(other), Some(want)) if &other != want => {
-                            return Err(refuse!(
-                                "expected_absent: `{entity}` row `{other}` already holds this \
-                                 write's key — it was created while this create-once statement \
-                                 ran, and nothing here was applied to it"
-                            ))
-                        }
-                        (Some(found), _) => (entity.clone(), found),
-                    }
-                }
-            };
-            if !self.row_visible(db, &entity, &id, caller, true)? {
-                return Err(refuse!(
-                    "access_guard: the change would move `{id}` ({entity}) outside your write view"
-                ));
+        //
+        // One pass for an ordinary op. A `$list each ->` block adds one
+        // pass per element. A pass is planned, run, checked and imaged
+        // before the next is planned, so an element's guard only ever
+        // reads rows an approved write left: the list writes what one
+        // call per element, in order, would. All passes are one group in
+        // one transaction, so a refusal at any of them undoes them all.
+        let passes = crate::each_list::passes(&op, stmts, params)?;
+        let mut batch = Batch::default();
+        for pass in &passes {
+            // A name an element binds is that element's own.
+            let outer = batch.bound.len();
+            self.run_pass(db, log, pass, caller, &mut batch)
+                .map_err(|e| pass.placed(e))?;
+            if pass.element.is_some() {
+                batch.bound.truncate(outer);
             }
         }
-
-        // ── after-images for converges, then the group append ───────────
-        let mut group_cmds = Vec::new();
-        for c in commands {
-            let after = match c.kind {
-                CommandKind::Create => c.after,
-                CommandKind::Delete => None,
-                CommandKind::Converge => Some(
-                    self.row_image(db, log, &c.entity_name, &c.row_id)?
-                        .ok_or_else(|| {
-                            format!("converged row `{}` vanished mid-batch", c.row_id)
-                        })?,
-                ),
-            };
-            group_cmds.push(Command {
-                id: CommandId(format!("cmd_{}", log.mint())),
-                space: SpaceId(self.space().0.clone()),
-                entity: c.entity_name,
-                row_id: c.row_id,
-                kind: c.kind,
-                before: c.before,
-                after,
-                at: Timestamp(log.stamp()),
-            });
-        }
+        let group_cmds = batch.landed;
+        let summaries = batch.summaries;
         if !group_cmds.is_empty() {
             let group = CommandGroup {
                 // The batch's correlation when a bulk import has one open,
@@ -1299,6 +1207,182 @@ impl Fixture {
             log.stage_group(group)?;
         }
         Ok(Value::Array(summaries))
+    }
+
+    /// Plan one pass's statements in order, run what they planned, then
+    /// check and image the rows.
+    ///
+    /// Every guard is evaluated before any of the pass's SQL runs, so no
+    /// statement of an op can use authority another one's write gave it.
+    fn run_pass(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        pass: &crate::each_list::Pass<'_>,
+        caller: &str,
+        batch: &mut Batch,
+    ) -> Result<(), WriteFail> {
+        let params = &pass.params;
+        let first = batch.landed.len();
+        let mut planned: Vec<PlannedStmt> = Vec::new();
+        for stmt in &pass.stmts {
+            // Substituted BEFORE planning, so the whole write protocol —
+            // guards, refs, images, the command log — sees a statement
+            // whose right-hand sides are the ordinary closed set. A
+            // descriptor member is not a new kind of value; it is the
+            // expression the create already wrote, plus the id the mint
+            // just produced.
+            let stmt = &substitute_bound(stmt, &batch.bound)?;
+            // Then the row-free half of every computed right-hand side, for
+            // the same reason and by the same means: after this, a value the
+            // platform can hold IS one, and only the values that genuinely
+            // need the row are still expressions.
+            // Money literals in major units become the minor units the
+            // column holds, once, here (27ak). After this a money field's
+            // literal is in stored units and nothing converts it again.
+            let stmt = &self.fit_scaled_literals(stmt, params)?;
+            let stmt = &self.fold_computed_rhs(db, stmt, params, caller)?;
+            let s = self.plan_write_stmt(db, log, stmt, params, caller, &batch.group_rows)?;
+            if let (Some(entity), Some(id)) = (
+                s.summary.get("entity").and_then(|v| v.as_str()),
+                s.summary.get("created").and_then(|v| v.as_str()),
+            ) {
+                batch.group_rows.push((entity.to_string(), id.to_string()));
+            }
+            if let WriteStmt::Set {
+                binding: Some(name),
+                fields,
+                ..
+            } = stmt
+            {
+                let Some(id) = s.summary.get("created").and_then(|v| v.as_str()) else {
+                    // Unreachable through a registered op: `unbindable_write`
+                    // refuses every non-creating binding at registration.
+                    // Kept because "the descriptor is empty" would otherwise
+                    // surface as a null id in somebody's foreign key.
+                    return Err(refuse!(
+                        "internal: `let {}` bound a statement that created no row",
+                        name.name
+                    ));
+                };
+                batch
+                    .bound
+                    .push((name.name.clone(), descriptor(id, fields)));
+            }
+            planned.push(s);
+        }
+        for mut s in planned {
+            // A row this pass already wrote: that write is checked and
+            // imaged before this one changes the row again.
+            let written: HashSet<_> = batch.commands.iter().map(PendingCommand::row).collect();
+            if s.commands.iter().any(|c| written.contains(&c.row())) {
+                self.settle(db, log, caller, batch)?;
+            }
+            follow(&batch.landed[first..], &mut s.commands)?;
+            for sql in &s.sql {
+                db.rows(sql)?;
+            }
+            batch.summaries.push(s.summary);
+            batch.commands.extend(s.commands);
+            batch.post.extend(s.post);
+        }
+        self.settle(db, log, caller, batch)
+    }
+
+    /// Check and image every write that has run and is still owed both.
+    ///
+    /// The post-image obligation: the write guard must still hold for
+    /// every row as it now IS. A caller who moved a row into a parent they
+    /// do not control fails here, and (on the transactional path) the whole
+    /// group rolls back, so the escalation never lands.
+    fn settle(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        caller: &str,
+        batch: &mut Batch,
+    ) -> Result<(), WriteFail> {
+        for row in std::mem::take(&mut batch.post) {
+            self.check_post(db, &row, caller)?;
+        }
+        let commands = std::mem::take(&mut batch.commands);
+        batch.landed.extend(self.landed(db, log, commands)?);
+        Ok(())
+    }
+
+    /// The write guard, for one row as it now is.
+    fn check_post(&self, db: &dyn WriteDb, row: &PostRow, caller: &str) -> Result<(), WriteFail> {
+        let (entity, id) = match row {
+            PostRow::Id { entity, id } => (entity.clone(), id.clone()),
+            PostRow::Key {
+                entity,
+                columns,
+                literals,
+                expect,
+            } => {
+                let found = self.row_by_key(db, entity, columns, literals, false)?;
+                match (found, expect) {
+                    (None, _) => {
+                        return Err(refuse!(
+                            "internal: the keyed write on `{entity}` left no row holding \
+                             its own addressing key"
+                        ))
+                    }
+                    // The create branch's race, answered as the
+                    // caller's belief demands: a create-once statement
+                    // that finds another row holding its key did not
+                    // create, and must not report that it did.
+                    (Some(other), Some(want)) if &other != want => {
+                        return Err(refuse!(
+                            "expected_absent: `{entity}` row `{other}` already holds this \
+                             write's key — it was created while this create-once statement \
+                             ran, and nothing here was applied to it"
+                        ))
+                    }
+                    (Some(found), _) => (entity.clone(), found),
+                }
+            }
+        };
+        if !self.row_visible(db, &entity, &id, caller, true)? {
+            return Err(refuse!(
+                "access_guard: the change would move `{id}` ({entity}) outside your write view"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The commands of statements that have run, each converge with the row
+    /// as it now is.
+    fn landed(
+        &self,
+        db: &dyn WriteDb,
+        log: &mut WriteLog,
+        commands: Vec<PendingCommand>,
+    ) -> Result<Vec<Command>, WriteFail> {
+        let mut out = Vec::new();
+        for c in commands {
+            let after = match c.kind {
+                CommandKind::Create => c.after,
+                CommandKind::Delete => None,
+                CommandKind::Converge => Some(
+                    self.row_image(db, log, &c.entity_name, &c.row_id)?
+                        .ok_or_else(|| {
+                            format!("converged row `{}` vanished mid-batch", c.row_id)
+                        })?,
+                ),
+            };
+            out.push(Command {
+                id: CommandId(format!("cmd_{}", log.mint())),
+                space: SpaceId(self.space().0.clone()),
+                entity: c.entity_name,
+                row_id: c.row_id,
+                kind: c.kind,
+                before: c.before,
+                after,
+                at: Timestamp(log.stamp()),
+            });
+        }
+        Ok(out)
     }
 
     /// The platform's own converge: one blob upload, run as the write the
@@ -2638,42 +2722,20 @@ impl Fixture {
             None => false,
             Some(_) => self.caller_is_space_member(db, caller)?,
         };
-        if let Some(levels) = acl_root.filter(|_| grants) {
-            let top = levels.last().expect("acl has levels").clone();
-            let access = format!("{entity}Access");
-            let back = entity.strip_suffix('s').unwrap_or(entity).to_string();
-            let ae = self
-                .schema
-                .entity(&access)
-                .ok_or_else(|| format!("derived `{access}` missing"))?;
-            let aid = log.fresh_id(&ae.key);
+        if grants {
+            let access = CreatorAccess::of(&self.schema, entity)
+                .ok_or_else(|| format!("derived access entity of `{entity}` missing"))?;
+            let aid = log.fresh_id(&access.key);
             sql.push(format!(
-                "INSERT INTO {} ({}, {}, {}, {}, {}, {}) VALUES ({}, {}, {}, {}, {}, 1);",
-                q_ident(&access),
-                q_ident(ordo_schema::SPACE_COLUMN),
-                q_ident("id"),
-                q_ident(&back),
-                q_ident("member"),
-                q_ident("level"),
-                q_ident("rev"),
-                self.space_lit(),
-                sql_str(&aid),
-                sql_str(&id),
-                sql_str(caller),
-                sql_str(&top),
+                "{};",
+                access.insert_sql(&self.space().0, &[(&aid, &id, caller)])
             ));
-            let mut aimg: Image = BTreeMap::new();
-            aimg.insert("id".into(), LogValue::Id(aid.clone()));
-            aimg.insert("rev".into(), LogValue::Int(1));
-            aimg.insert(back, LogValue::Id(id.clone()));
-            aimg.insert("member".into(), LogValue::Id(caller.to_string()));
-            aimg.insert("level".into(), LogValue::Text(top));
             commands.push(PendingCommand {
-                entity_name: access,
-                row_id: aid,
+                row_id: aid.clone(),
+                entity_name: access.link.clone(),
                 kind: CommandKind::Create,
                 before: None,
-                after: Some(aimg),
+                after: Some(access.image(&aid, &id, caller)),
             });
         }
 
@@ -4069,14 +4131,7 @@ impl Fixture {
         if caller.is_empty() {
             return Ok(false);
         }
-        let rows = db.rows(&format!(
-            "SELECT {r} FROM {} WHERE {sp} AND {} = {} AND {r} IS NOT NULL",
-            q_ident("members"),
-            q_ident("id"),
-            sql_str(caller),
-            r = q_ident("role"),
-            sp = self.space_pred(),
-        ))?;
+        let rows = db.rows(&members_sql(&self.space().0, &[caller]))?;
         Ok(!rows.is_empty())
     }
 
@@ -4561,6 +4616,7 @@ impl Fixture {
             entity,
             cond,
             fields,
+            each,
             span,
         } = stmt
         else {
@@ -4609,6 +4665,7 @@ impl Fixture {
             }
         }
         Ok(WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: cond.clone(),
@@ -4699,6 +4756,7 @@ impl Fixture {
             entity,
             cond,
             fields,
+            each,
             span,
         } = stmt
         else {
@@ -4754,6 +4812,7 @@ impl Fixture {
             fields[*i].1 = folded_literal(row.get(k).cloned().flatten(), &e.name, f, sp)?;
         }
         Ok(WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: cond.clone(),
@@ -5177,12 +5236,72 @@ impl Upsert {
     }
 }
 
+/// What the passes of one call have planned and run so far.
+#[derive(Default)]
+struct Batch {
+    summaries: Vec<Value>,
+    /// Commands that have run and whose after-images are not read yet.
+    commands: Vec<PendingCommand>,
+    /// Commands whose rows are checked and imaged.
+    landed: Vec<Command>,
+    post: Vec<PostRow>,
+    /// `let x = set E { … }`: the row descriptors bound by the statements
+    /// planned so far (DL §3, "Naming a freshly created row in the same
+    /// op"). Statements are planned in order, so a name reaches only the
+    /// statements after the one that bound it, which is exactly the scope
+    /// rule; the registration gate (`ordo_plan::writes`) has already proved
+    /// that every reference here resolves and that every bound statement
+    /// is a create.
+    bound: Vec<(String, Vec<(String, Expr)>)>,
+    /// `(entity, id)` for every row this group has already created. See
+    /// `plan_insert`'s `group` parameter for why the parent check needs it
+    /// and why admitting them is not a hole in G12.
+    group_rows: Vec<(String, String)>,
+}
+
 struct PendingCommand {
     entity_name: String,
     row_id: String,
     kind: CommandKind,
     before: Option<Image>,
     after: Option<Image>,
+}
+
+impl PendingCommand {
+    fn row(&self) -> (&str, &str) {
+        (&self.entity_name, &self.row_id)
+    }
+}
+
+/// Make a statement's commands follow the ones its pass already landed.
+///
+/// Before-images are read while planning, ahead of any SQL. Where an
+/// earlier statement of the pass wrote the row since, that write's
+/// after-image is the row this command changes, and a revert steps back
+/// through the two in turn.
+fn follow(landed: &[Command], commands: &mut Vec<PendingCommand>) -> Result<(), WriteFail> {
+    if landed.is_empty() {
+        return Ok(());
+    }
+    // The last image of each row: a later command replaces an earlier one's.
+    let rows: HashMap<(&str, &str), &Option<Image>> = landed
+        .iter()
+        .map(|l| ((l.entity.as_str(), l.row_id.as_str()), &l.after))
+        .collect();
+    let mut kept = Vec::with_capacity(commands.len());
+    for mut c in std::mem::take(commands) {
+        match (rows.get(&c.row()).copied(), c.kind) {
+            (None, _) => {}
+            // Deleted already: a second delete changes nothing and is not
+            // recorded; a converge has no row to land on.
+            (Some(None), CommandKind::Delete) => continue,
+            (Some(None), _) => return Err(NOT_FOUND.into()),
+            (Some(Some(image)), _) => c.before = Some(image.clone()),
+        }
+        kept.push(c);
+    }
+    *commands = kept;
+    Ok(())
 }
 
 /// A condition that is nothing but `field == <literal or param>`
@@ -5418,8 +5537,10 @@ fn substitute_bound(
             entity,
             cond: c,
             fields,
+            each,
             span,
         } => WriteStmt::Set {
+            each: each.clone(),
             binding: binding.clone(),
             entity: entity.clone(),
             cond: c.as_ref().map(|c| cond(c, bound)).transpose()?,
@@ -5433,8 +5554,10 @@ fn substitute_bound(
             entity,
             cond: c,
             subtree,
+            each,
             span,
         } => WriteStmt::Del {
+            each: each.clone(),
             entity: entity.clone(),
             cond: cond(c, bound)?,
             subtree: *subtree,

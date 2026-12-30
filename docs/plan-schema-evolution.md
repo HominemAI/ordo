@@ -16,7 +16,11 @@ Grief Remediation tab asked for them. This document's classes stay.
 
 Status: build plan. **Increments 1 and 2 have landed**: see §8.1 and
 §8.2 for what is built, what moved in the taxonomy, and the corrections
-this document owes. Increments 3–5 are unbuilt. Every claim about the
+this document owes. Increments 3–5 were unbuilt when this was written.
+They are built (corrected 2026-12-29): 3 as `plan-versions.md` increments
+10b, 11a and 11b (`backfill.rs`, `dual_writes.rs`, `every_tenant.rs`), 4 as
+increment 13 (`sealed_backfill.rs` tests) and 5 as increment 14
+(`ordo evolve --prune`, `orphan_ops::prune`). Every claim about the
 current code was checked against the code and carries its file.
 
 ---
@@ -422,7 +426,7 @@ or refused.
 | A3 | New field with a **constant literal** default | `ADD COLUMN … NOT NULL DEFAULT <lit>` | §9 calls this *constant backfill — additive, bulk write*. **[proposed] correction:** Postgres ≥11 stores the missing value in `pg_attribute.atthasmissing`, so this is metadata, not a bulk write, and needs no job, no barrier, and no chunk cursor. Class A, not B. |
 | A4 | New `index (a, b)` | `CREATE INDEX CONCURRENTLY` | `ddl.rs:396` states it constrains nothing. Non-transactional: the `implementation.md` invalid-index failure window applies. |
 | A5 | New op, changed op body, changed guard | none | Artifact-only. Grant-killing. |
-| A6 | New `acl (…)` on an entity | `CREATE TABLE` for the derived link entity + its composite unique | A1 in disguise. |
+| A6 | New `acl (…)` on an entity | `CREATE TABLE` for the derived link entity + its composite unique, then a backfill of the rows already there | With no rows, A1 in disguise. **Built 2026-12-29** (`forward-gaps` ask 4; `evolution-the-4-schema-changes-still` ask 1): over rows it needs a stored plan. Each row's creator, read from the tenant's command log, gets the top level, as at a create. A row the log names no person for, or a person who is not a member, gets no access row and is listed. `ordo apply` refuses it (`acl_needs_stored_plan`). |
 
 **A-note — the grant consequence, which is not a data question.** A2 and
 A5 move an op's manifest (`scope` is field-grain,
@@ -437,15 +441,15 @@ re-consent campaign.
 
 | # | Change | Shape | Notes |
 |---|---|---|---|
-| B1 | New required field with an **execution-time** default (`= today`, `= newid`) | add nullable → backfill resolved values → `SET NOT NULL` | §9: *"each existing row's resolved value is computed and recorded"* — "recorded" is the audit-spine problem of §7.1. |
+| B1 | New required field with an **execution-time** default (`= today`, `= newid`) | add nullable → backfill resolved values → `SET NOT NULL` | §9: *"each existing row's resolved value is computed and recorded"* — "recorded" is the audit-spine problem of §7.1. **Built 2026-12-29** (`forward-gaps` ask 3): the developer states the value in the stored plan, `--fill <entity>.<field>=today`, `=now`, `=newid` or an expression; with none, `fill_required` names both options. The language still refuses such a default (`unsupported_default`), so today a file reaches this change only with a sealed field's default, and `today`, `now` and `newid` fill B2 and B5 fields. |
 | B2 | New required field, no default | mapping required | Refuse the plan if no mapping is declared. |
 | B3 | Type change | new column → transform → swap → drop | Never `ALTER COLUMN … TYPE USING`: it rewrites in place, breaking the old artifact instantly and giving no rollback. |
 | B4 | Rename | new column → copy → swap → drop | Deliberately **not** `ALTER … RENAME`, for the same reason: a rename is atomic and leaves the serving artifact drifted the instant it lands. |
 | B5 | `optional → required` | backfill nulls → `SET NOT NULL` | Probe first: a null count with no mapping is a refusal. |
-| B6 | `required → optional` | `DROP NOT NULL` | Data-free, but **breaks rollback** — see §4.3. Sequenced artifact-first. |
+| B6 | `required → optional` | `DROP NOT NULL` | Data-free, and going back needs every row to hold a value again. **Built 2026-12-29** (`evolution-the-4-schema-changes-still` ask 2): `schema_apply/relax.rs`, by `ordo apply` or a stored plan. The column's lost rule is a `$held` row, so the version before still loads and the host holds its writes to it. Going back is refused while a row holds no value, asked of each tenant for its own rows. A later version that requires the field again is B5. |
 | B7 | Plaintext → `sealed` | new `bytea` column → worker seals every row → swap → drop | §9: *"never SQL."* Per-space key lease; see §6. |
 | B8 | `sealed` → `sealed indexed` | new `<f>$bidx bytea NOT NULL` computed from plaintext for **every row in every space** | The hardest change in the system. §7.3. |
-| B9 | Entity becomes a `tree` | `ADD COLUMN "$path" text NOT NULL`, computed by walking the ref | Also makes every prior group on that entity unrevertable: `undo.rs` refuses `unrevertable_tree` outright. Disclose. |
+| B9 | Entity becomes a `tree` | `ADD COLUMN "$path" text NOT NULL`, computed by walking the ref | Also makes every prior group on that entity unrevertable: `undo.rs` refuses `unrevertable_tree` outright. Disclose. **Built 2026-12-29** (`forward-gaps` ask 5): `schema_apply/tree.rs`. The parent ref must be there in the version before (`tree_parent_required`). `$path` and `depth` arrive open to nulls, the backfill worker works both out by climbing the ref, then `NOT NULL` lands. The pre-check lists each row in a cycle, under a missing parent or past 64 levels. In a move it uses the catch-ups and the switch hold of a backend function fill. After a direct run, every pin that takes a space onto the tree takes that same hold and walk first (`tree_places.rs`), so a row the version before moved is placed. The receipt gives the reverse and the disclosure. |
 | B10 | Add `normalize(lower)` to an indexed sealed field | recompute every `$bidx` | B8's cost with a collision risk on top (C4). |
 | B11 | A stored `money(p)` or `decimal(p)` field changes places (25aa) | refused until stated with `--places <entity>.<field>=rescale\|keep`. Money rescale multiplies or divides by 10^n; a decimal's column is altered to the new scale. The change and a `$places` row commit together | Every `money(p)` is `bigint`, so the column type cannot show it. Found from the version the data was written under, or `$places`. A division or narrowing that would cut digits is refused, naming the rows. A sealed field cannot be rescaled in SQL. Since 2026-10-06 (25ad) `$places` also records `from_places`, `money` and the chain heads, and a revert past a money rescale converts the amount (see `howto-values.md`). |
 
@@ -950,8 +954,10 @@ deployment owner decides what to do with a refused tenant, for example by
 changing the program.
 
 **A dropped field.** On the deployment's own database the apply tolerates a
-drop: `schema_state` reports `Matches { pending }`, the column stays,
-increment 5's contract phase is not built, and the artifact activates. A
+drop: `schema_state` reports `Matches { pending }`, the column stays and
+is orphaned, and the artifact activates. It is removed only by
+`ordo evolve --prune` (increment 5, built as `plan-versions.md` increment 14,
+2026-11-23; corrected 2026-12-29). A
 tenant is treated the same way. `bring_forward` plans without a registry (a
 tenant database holds none), so a field the program stopped declaring is not
 in its plan, no DDL runs for it and no column is deleted. What is new is that
@@ -961,8 +967,8 @@ saying it was at the old version. It is recorded now as a `version` row
 (`migrate::kind::VERSION`), written only after `schema_state` shows the live
 schema holds everything the new version declares. The deployment's own
 database gets the same row (`record_version_if_behind`), for the spaces routed
-to it. Nothing here deletes data, and nothing settles what increment 5 will do
-with the left-over column.
+to it. Nothing here deletes data. The left-over column is recorded in
+`$orphans` (`schema_apply::record_orphans`) until it is pruned.
 
 **A failed row no longer counts as a version.** `recorded_version` read the
 last `$migrations` row whatever its phase, so a failed apply (`phase =

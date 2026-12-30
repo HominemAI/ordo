@@ -1,0 +1,13 @@
+op openWorkOrder($location: id, $opened: date, $descr: text,
+                 $items: list of { descr: text, cost: money = null } <= 200) =
+  let job = set workOrders { location: $location, opened: $opened,
+                             descr: $descr }
+  $items each ->
+    set workItems { workOrder: job.id, descr: $items.descr,
+                    cost: $items.cost }
+  # one op, many statements → ONE atomic command group; triggers fire on commit
+  # `let x = set …` [settled] binds a CREATE-mode write and yields a row
+  # descriptor (id, rev, the fields written) usable in LATER statements of the
+  # same op. Only creates bind: `let` on a converge, a CAS write or a bulk
+  # write is a compile error (`unbindable_write`).
+  # `$items each ->` runs its block per element; `$items.descr` is its field

@@ -26,7 +26,7 @@ import { isJsonValue } from './json.js';
  * JSON value, so a renderer offers a structured or JSON-text editor rather
  * than a one-line input, and parses before setting the value.
  */
-export type FieldKind = 'scalar' | 'reference' | 'enum' | 'rev' | 'json';
+export type FieldKind = 'scalar' | 'reference' | 'enum' | 'rev' | 'json' | 'list';
 
 /** Where a picker gets its candidates. Op *names*; the hook runs them. */
 export interface CandidateSource {
@@ -136,14 +136,17 @@ function deriveField(iface: OrdoInterface, op: OpDescriptor, p: ParamDescriptor)
     };
   }
 
-  if (p.type === 'json') {
+  // A list is an array of objects, one per row the op writes. Its fields are
+  // on the parameter's own descriptor (`fields`); this model has no field for
+  // one, so a page draws it itself and hands over the array.
+  if (p.type === 'json' || p.type === 'list') {
     return {
       name: p.name,
       type: p.type,
       required: p.required,
       max: p.max,
       min: p.min,
-      kind: 'json',
+      kind: p.type,
       candidates: null,
       options: null,
       hidden: false,
@@ -368,6 +371,16 @@ function checkValue(f: FormField, v: ParamValue, iface: OrdoInterface): FormIssu
       return isJsonValue(v)
         ? null
         : bad('invalid_param', `${f.name} is \`json\`: a JSON value (plain objects, arrays, finite numbers)`);
+    case 'list':
+      // The shape is a structural fact; what each element holds is the
+      // door's to check, and its refusal names the element and the field.
+      if (!Array.isArray(v)) {
+        return bad('invalid_param', `${f.name} is a list: an array of objects`);
+      }
+      if (f.max !== null && v.length > Number(f.max)) {
+        return bad('bound_violation', `${f.name} takes at most ${f.max} elements`);
+      }
+      return null;
     case 'blob':
       // Unreachable through a well-formed descriptor: `blob` is refused as
       // a parameter type by the compiler (class `blob_parameter`), so no

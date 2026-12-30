@@ -2063,6 +2063,12 @@ pub static REGISTRY: &[Setting] = &[
     ),
     s("ORDO_JSON_MAX_DEPTH", "CORS and the door", r#"64"#, r#""#),
     s(
+        "ORDO_LIST_MAX_ELEMENTS",
+        "CORS and the door",
+        r#"500"#,
+        r#""#,
+    ),
+    s(
         "ORDO_FN_BODY_BYTES",
         "CORS and the door",
         r#"1048576 (1 MiB)"#,

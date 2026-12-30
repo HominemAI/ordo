@@ -533,8 +533,12 @@ pub fn revert_group(
 /// disagree with the log. And a revert of a revert is `rev-rev-…`, which
 /// is a redo and is allowed, because it is a different id.
 pub fn revert_correlation(original: &CorrelationId) -> CorrelationId {
-    CorrelationId(format!("rev-{}", original.0))
+    CorrelationId(format!("{REVERT_PREFIX}{}", original.0))
 }
+
+/// What [`revert_correlation`] puts before the id of the group it inverts.
+/// Nothing else writes a correlation of this shape.
+pub const REVERT_PREFIX: &str = "rev-";
 
 /// The inversion itself, over a group already in hand — the half of
 /// [`revert_group`] that has no opinion about storage.

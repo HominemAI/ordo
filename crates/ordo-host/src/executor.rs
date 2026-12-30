@@ -261,7 +261,8 @@ impl FixtureExecutor {
                 // (28b). Compact JSON escapes every control character
                 // itself, so only `"` and `\` need escaping here; the
                 // quote-stripping arm below would change the document.
-                (ParamTy::Json, v) => json_source_literal(v),
+                // So does a list, its elements checked by the door.
+                (ParamTy::Json | ParamTy::List { .. }, v) => json_source_literal(v),
                 (ParamTy::Date, serde_json::Value::String(s)) => s.clone(),
                 // Text, an id, a datetime and an address ride in a string
                 // literal escaped for the language's closed set, as the
@@ -356,10 +357,20 @@ fn declares_alike(other: Option<&OpSpec>, checked: &OpSpec) -> bool {
 /// `server_busy`. A peer's refusal by its code. What remains is the write
 /// protocol's `class: message` refusal, read by [`classify`].
 pub fn exec_failure(e: ordo_exec::ExecFail) -> ExecError {
-    if let Some(p) = e.pool_error() {
+    if let ordo_exec::ExecFail::Pool(p) = &e {
         return ordo_exec::pool_refusal(p);
     }
     match e {
+        // The same refusal, of the caller's own element.
+        ordo_exec::ExecFail::At { element, fail } => {
+            let mut e = exec_failure(*fail);
+            // A server fault stays as it is: the element did not cause it.
+            if e.code.status().is_client_error() {
+                e.message = element.leads(&e.message);
+                e.param = Some(element.param());
+            }
+            e
+        }
         ordo_exec::ExecFail::Peer { code, message } => {
             match ordo_api::ErrorCode::from_class(code).filter(|c| c.executor_raisable()) {
                 Some(c) => ExecError::new(c, message.trim()).with_words(Words::Own),

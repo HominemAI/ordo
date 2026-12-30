@@ -144,7 +144,9 @@ pub enum PeerDecision {
 
 /// Does an op that asks for a reauth (security level High, or named in
 /// `ORDO_STEP_UP_REQUIRED_OPS`) answer a grantee's call a tenant let in?
-/// No, pending the owner's answer: the call carries no person to reauth.
+/// No, as ruled (2026-12-15, board
+/// `federation-service-calls-past-own-space`, ask 4): a grantee's call is
+/// answered except on an op that asks for a reauth. It carries no person.
 /// The one place this is decided (`IdentityAccess::peer_decision`).
 pub const LET_IN_PASSES_REAUTH: bool = false;
 

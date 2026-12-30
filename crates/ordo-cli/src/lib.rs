@@ -3,8 +3,8 @@
 //!   ordo check      <dir|file.ordo>       every entity and op inspected
 //!   ordo plan       <dir|file.ordo> [op]  the artifact JSON, all ops or one
 //!   ordo verify     --space <spc>         recompute a space's hash chain
-//!   ordo checkpoint --space <spc>         sign a marker at the current head
-//!   ordo revert     <dir|file.ordo> …     undo a command group, as new history
+//!   ordo checkpoint --direct --space <s>  sign a marker at the current head
+//!   ordo revert     --group <id> …        undo a command group, as new history
 //!
 //! `check` is the deploy-time story in one screen, for a human: per entity
 //! its typed-id key, fields, and sealed disclosures; per op its cost class,
@@ -26,10 +26,9 @@
 //! wrote.
 //!
 //! The last three commands are the **deployment** half of the tool: they act
-//! on a running deployment's database rather than on source text, and they
-//! are the callers `verify_chain`, `checkpoint` and `revert_group` did not
-//! have (8i). See [`deployment`] for their exit codes, for what `revert`
-//! checks — and, more importantly, for what it does not.
+//! on a running deployment rather than on source text: `revert` through its
+//! door, `verify` and `checkpoint` on its database. See [`deployment`] for
+//! their exit codes.
 
 use ordo_plan::artifact::{program_artifact, to_bytes};
 use ordo_schema::function::FnCeilings;

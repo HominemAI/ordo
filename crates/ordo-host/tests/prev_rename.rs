@@ -1267,7 +1267,7 @@ async fn a_tenant_with_its_own_database_moves_through_an_entity_rename_and_rolls
     v.activate("1.1.0", OWNER, ordo_commandlog::Timestamp(30))
         .await
         .expect("1.1.0 is active");
-    let dry = every_tenant::rollback_tenants(&control, "1.0.0")
+    let dry = every_tenant::rollback_tenants(&control, None, "1.0.0")
         .await
         .expect("a dry run");
     let solo_line = dry

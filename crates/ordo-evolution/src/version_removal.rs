@@ -154,7 +154,7 @@ impl std::fmt::Display for RemoveRefusal {
             RemoveRefusal::Active { named } => write!(
                 f,
                 "{class}: {named} is the active version, and the active version is not removed. \
-                 Activate another first (`ordo apply <dir>` or `ordo rollback <version>`), then \
+                 Activate another first (`ordo apply <dir>` or `ordo rollback --version <version>`), then \
                  remove it"
             ),
             RemoveRefusal::InBuild { named, build } => write!(
@@ -312,7 +312,11 @@ pub async fn remove(
             .await
             .map_err(|e| cannot_move(&named, &to_named, &tenants, e))?;
         for space in &tenants {
-            match v.pin_as(space, &target, actor, at, PinCause::Remove).await {
+            match v
+                .reaching(ops.pools.as_ref())
+                .pin_as(space, &target, actor, at, PinCause::Remove)
+                .await
+            {
                 Ok(_) => moved.push(space.clone()),
                 // Reaped meanwhile: nothing to move.
                 Err(VersionRefusal::NoTenant { .. }) => {}
@@ -507,7 +511,7 @@ async fn in_motion(ops: &DeploymentOps, version: &str, named: &str) -> Result<()
         if r.target == version {
             return Err(refuse(
                 format!("rollout {} is moving tenants to", r.id),
-                "Let it finish, or abort it (`ordo rollout status`, `ordo rollout abort`)",
+                "Let it finish, or abort it (`ordo rollout status`, `ordo rollout abort --reason \"...\"`)",
             ));
         }
     }

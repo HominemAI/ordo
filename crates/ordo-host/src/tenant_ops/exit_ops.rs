@@ -434,7 +434,8 @@ async fn refuse_unless_fits(restore: &Restore<'_>) -> Result<(), ExecError> {
         .await
         .map_err(|e| store_fault("the space's database", e.class(), &e))?;
     let changes = ordo_schema::diff(&shape, None, schema);
-    if let Some(first) = changes.first() {
+    // A field a later version made optional (B6) takes the bundle's rows.
+    if let Some(first) = changes.iter().find(|c| !shape.gave_up(c)) {
         return Err(import_refused(format!(
             "version_unfit: the bundle was exported from {wanted}, and this space's \
                  database is not that version's shape ({first}). Restore it as a database \

@@ -267,6 +267,21 @@ export interface ParamNode {
   readonly default: ExprNode | null;
 }
 
+/** `$shares: list of { member: id, weight: int <= 1000 = 1 } <= 100`. */
+export interface ListParamNode {
+  readonly name: string;
+  /** The element's fields, each spelled as a parameter is. */
+  readonly fields: readonly ParamNode[];
+  /** `<= 100`: the op's own limit on the number of elements. */
+  readonly max: number | null;
+}
+
+/** `$shares each ->`, and the writes that run once for each element. */
+export interface ListEachNode {
+  readonly list: string;
+  readonly statements: readonly WriteStmtNode[];
+}
+
 export interface OpFlagsNode {
   readonly unbounded: boolean;
   readonly unguarded: boolean;
@@ -281,12 +296,17 @@ export interface OpFlagsNode {
 
 export type OpBodyNode =
   | { readonly k: 'read'; readonly pipeline: PipelineNode }
-  | { readonly k: 'write'; readonly statements: readonly WriteStmtNode[] };
+  | {
+      readonly k: 'write';
+      /** The writes that run once, before any block. */
+      readonly statements: readonly WriteStmtNode[];
+      readonly each?: readonly ListEachNode[];
+    };
 
 export interface OpNode {
   readonly kind: 'op';
   readonly name: string;
-  readonly params: readonly ParamNode[];
+  readonly params: readonly (ParamNode | ListParamNode)[];
   readonly flags: OpFlagsNode;
   readonly body: OpBodyNode;
 }

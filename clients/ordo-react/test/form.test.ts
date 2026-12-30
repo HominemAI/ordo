@@ -21,6 +21,24 @@ describe('field derivation, per param type', () => {
     ]);
   });
 
+  it('a list is a field of its own kind, checked for its shape only', () => {
+    const doc = JSON.parse(JSON.stringify(GOLDEN)) as {
+      ops: { op: string; params: Record<string, unknown>[] }[];
+    };
+    const op = doc.ops.find((o) => o.op === 'std.customers.create')!;
+    op.params.push({ ...op.params[0], name: 'lines', type: 'list', max: '2', fields: [], field_ref: null });
+    const model = deriveForm(parseInterface(doc), 'std.customers.create');
+    const lines = model.fields.find((f) => f.name === 'lines')!;
+    expect(lines.kind).toBe('list');
+    const issue = (v: unknown) =>
+      validateForm(model, { name: 'n', lines: v } as never, parseInterface(doc)).find(
+        (x) => x.param === 'lines',
+      );
+    expect(issue([{ qty: 1 }])).toBeUndefined();
+    expect(issue('no')).toMatchObject({ class: 'invalid_param' });
+    expect(issue([{}, {}, {}])).toMatchObject({ class: 'bound_violation' });
+  });
+
   it('scalars keep their declared type — money is money, not a number', () => {
     expect(field('std.products.create', 'price').type).toBe('money');
     expect(field('std.products.create', 'price').kind).toBe('scalar');

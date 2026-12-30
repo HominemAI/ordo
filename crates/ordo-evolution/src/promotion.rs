@@ -228,7 +228,7 @@ impl std::fmt::Display for PromotionRefusal {
             } => write!(
                 f,
                 "`{env}` has not activated {version}. Activate it there first (`ordo apply` \
-                 or `ordo rollback` on `{env}`), then promote it{}",
+                 or `ordo rollback --version <version>` on `{env}`), then promote it{}",
                 skip_line(*skip_hint)
             ),
             PromotionRefusal::Edited { file, why } => write!(

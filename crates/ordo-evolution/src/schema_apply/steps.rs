@@ -1,5 +1,6 @@
 use super::choices::{Fill, FillMapping};
 use super::map::{mapping_fits, money_places, stored_sql};
+use super::migration_value::{is_migration_value, migration_value};
 use super::statement::{Phase, Refused, Step};
 use ordo_exec::Pool;
 use ordo_schema::diff::Change;
@@ -371,8 +372,9 @@ pub fn after_step(sql: &str) -> Step {
 /// §2). Everything in it is in the receipt, so in the plan digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillStep {
-    /// `B2` (a new required field) or `B5` (an optional field made
-    /// required).
+    /// `A6` (the creators of an entity that gains `acl`), `B2` (a new
+    /// required field), `B1` (one whose default is worked out
+    /// at the write) or `B5` (an optional field made required).
     pub code: &'static str,
     pub entity: String,
     pub field: String,
@@ -432,6 +434,14 @@ impl BackfillStep {
         if let FillMapping::Copy(from) = &self.mapping {
             j["copyFrom"] = serde_json::json!(from);
         }
+        // Present only on an entity that becomes a tree.
+        if let FillMapping::Tree { parent } = &self.mapping {
+            j["treeOf"] = serde_json::json!(parent);
+        }
+        // Present only on an entity that gains `acl`.
+        if let FillMapping::Creator(g) = &self.mapping {
+            j["creatorOf"] = g.to_json();
+        }
         // Present only on an entity split's copy.
         if let FillMapping::Part {
             whole,
@@ -488,6 +498,31 @@ impl BackfillStep {
         self.mapping.pick()
     }
 
+    /// An entity that becomes a tree: where each row sits, by its parent.
+    pub fn tree(&self) -> Option<super::TreePlaces<'_>> {
+        match &self.mapping {
+            FillMapping::Tree { parent } => Some(super::TreePlaces {
+                entity: &self.entity,
+                parent,
+            }),
+            _ => None,
+        }
+    }
+
+    /// An entity that gains `acl`: who each row goes to.
+    pub fn creator(&self) -> Option<&crate::creator_grants::CreatorGrants> {
+        match &self.mapping {
+            FillMapping::Creator(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The fill gives a value the migration makes (`today`, `now`,
+    /// `newid`): another each time it runs.
+    pub fn is_migration_value(&self) -> bool {
+        self.sql.as_deref().is_some_and(is_migration_value)
+    }
+
     /// An entity split's copy: the whole, its link and the part's key.
     pub fn part_of(&self) -> Option<(&str, &str, &str)> {
         match &self.mapping {
@@ -518,7 +553,10 @@ impl BackfillStep {
     /// Read one back from a stored receipt ([`BackfillStep::to_json`]).
     pub fn from_json(v: &serde_json::Value) -> Option<BackfillStep> {
         let code = match v["code"].as_str()? {
+            "A6" => "A6",
+            "B1" => "B1",
             "B2" => "B2",
+            "B9" => "B9",
             "B4" => "B4",
             "B5" => "B5",
             "B12" => "B12",
@@ -542,6 +580,15 @@ impl BackfillStep {
                 FillMapping::BlindIndex
             } else if let Some(from) = v["copyFrom"].as_str() {
                 FillMapping::Copy(from.to_string())
+            } else if let Some(parent) = v["treeOf"].as_str() {
+                FillMapping::Tree {
+                    parent: parent.to_string(),
+                }
+            } else if v["creatorOf"].is_object() {
+                FillMapping::Creator(crate::creator_grants::CreatorGrants::from_json(
+                    v["entity"].as_str()?,
+                    &v["creatorOf"],
+                )?)
             } else if v["partOf"].is_object() {
                 FillMapping::Part {
                     whole: v["partOf"]["whole"].as_str()?.to_string(),
@@ -579,7 +626,7 @@ impl BackfillStep {
     }
 }
 
-/// The backfill for a B2 or B5 change the plan fills, or the refusal.
+/// The backfill for a B1, B2 or B5 change the plan fills, or the refusal.
 pub(super) fn backfill_step(
     c: &Change,
     e: &ordo_schema::Entity,
@@ -640,6 +687,9 @@ pub(super) fn backfill_step(
     }
     // An expression over the row's own fields, lowered to SQL.
     let lower = |src: &str| -> Result<String, Box<Refused>> {
+        if let Some(own) = migration_value(e, f, src) {
+            return own.map_err(|why| refuse("mapping_invalid", why));
+        }
         let expr = ordo_syntax::parse_expr(src).map_err(|err| {
             refuse(
                 "mapping_invalid",
@@ -688,6 +738,8 @@ pub(super) fn backfill_step(
         FillMapping::Seal
         | FillMapping::BlindIndex
         | FillMapping::Copy(_)
+        | FillMapping::Tree { .. }
+        | FillMapping::Creator(_)
         | FillMapping::Part { .. }
         | FillMapping::Merge { .. } => {
             return Err(refuse(

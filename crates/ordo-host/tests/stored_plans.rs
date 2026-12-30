@@ -725,14 +725,14 @@ async fn a_rollback_dry_run_names_an_external_the_version_can_no_longer_read() {
          entity ticket {\n  subject: text\n}\n\n\
          op patronNames unbounded =\n  patrons[name]\n";
     store(&pool, reads).await;
-    let ok = evolve::rollback_check(&pool, "1.0.0")
+    let ok = evolve::rollback_check(&pool, None, "1.0.0")
         .await
         .expect("checks");
     assert!(ok.refusals.is_empty(), "{:?}", ok.refusals);
 
     pg.exec("ALTER TABLE crm.customers RENAME COLUMN full_name TO display_name")
         .expect("renamed outside Ordo");
-    let found = evolve::rollback_check(&pool, "1.0.0")
+    let found = evolve::rollback_check(&pool, None, "1.0.0")
         .await
         .expect("checks");
     assert_eq!(found.refusals.len(), 1, "{:?}", found.refusals);
@@ -835,4 +835,70 @@ async fn op_changes_are_listed_and_leave_the_digest_as_it_was() {
     );
     assert_eq!(done.to_json()["ops"]["shares"][0]["shares"], 1);
     assert_eq!(done.to_json()["ops"]["shares"][0]["approvals"], 1);
+}
+
+/// **A tree run through the door, then activated** (`forward-gaps` ask 5):
+/// the run pins the deployment's own space where it is, so the activation
+/// can fence it, and a row 1.0.0 moves in between is placed with its
+/// subtree. A regression leaves the own space unfenced, or `b` and `c`
+/// under the parent they left.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_door_activates_a_tree_with_every_row_in_its_place() {
+    let (pg, registry) = empty("ordo_plans_door_tree").await;
+    let shop = |version: &str, tree: &str| {
+        format!(
+            "domain shop @ {version}\n\nentity category {{\n  name: text\n  parent -> \
+             category?{tree}\n}}\n\nop all unbounded =\n  category[id]\n"
+        )
+    };
+    let flat = Program::compile(&shop("1.0.0", "")).expect("compiles");
+    let pools = SinglePool::new(registry.clone());
+    apply_op::run_program(&registry, &pools, &flat, vec![], "dev:ada", "t", true)
+        .await
+        .expect("applies");
+    store(&registry, &shop("1.1.0", " tree")).await;
+    for (id, parent) in [("a", "NULL"), ("b", "'a'"), ("c", "'b'"), ("d", "NULL")] {
+        pg.exec(&format!(
+            "INSERT INTO category (\"$space\", id, rev, name, parent) \
+             VALUES ('home', '{id}', 1, '{id}', {parent})"
+        ))
+        .expect("a row");
+    }
+    let ops = apply_op::DeploymentOps::recording(registry.clone(), Arc::new(pools), "home", None);
+    let ran = run(
+        &ops,
+        deploy_ops::EVOLVE,
+        serde_json::json!({ "from": "1.0.0", "to": "1.1.0", "run": true }),
+    )
+    .await
+    .expect("the step runs");
+    assert!(row(&ran)["ran"]["ownSpace"].is_null(), "{:?}", row(&ran));
+    let v = Versions::on(&registry);
+    assert_eq!(
+        v.own_pin().await.expect("read"),
+        Some(("home".into(), "1.0.0".into(), 0)),
+        "the own space stays where it is, under a pin"
+    );
+    // What 1.0.0 writes: the parent, and nothing else.
+    pg.exec("UPDATE category SET parent = 'd' WHERE id = 'b'")
+        .expect("1.0.0 moves b");
+    run(
+        &ops,
+        deploy_ops::ACTIVATE,
+        serde_json::json!({ "version": "1.1.0" }),
+    )
+    .await
+    .expect("activates");
+    assert_eq!(
+        one(
+            &pg,
+            "SELECT string_agg(\"$path\" || depth, ' ' ORDER BY id) FROM category"
+        ),
+        "a/0 d/b/1 d/b/c/2 d/0"
+    );
+    assert_eq!(
+        one(&pg, "SELECT epoch FROM \"$pin_fence\" WHERE space = 'home'"),
+        "1",
+        "1.0.0 writes the own space no more"
+    );
 }

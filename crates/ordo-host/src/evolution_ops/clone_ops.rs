@@ -411,7 +411,7 @@ async fn land(
                 ))
             })?;
     } else {
-        match crate::schema_apply::schema_state(&space_pool, &program.schema)
+        match crate::schema_apply::state_of(&space_pool, pool, version, Some(&[]), &program.schema)
             .await
             .map_err(|e| CloneRefusal::Store(ordo_exec::pool_of(&e)))?
         {
@@ -420,8 +420,8 @@ async fn land(
                 return Err(CloneRefusal::Data(format!(
                     "this deployment's database does not hold the tables of {version}, the \
                      clone's version, and a clone never changes it. Apply {version} here \
-                     first: `ordo promote {version} --reason \"...\"`, or `ordo evolve --to \
-                     {version} --run`, then clone again"
+                     first: `ordo promote {version} --reason \"...\"`, or `ordo evolve --from \
+                     <version> --to {version} --run`, then clone again"
                 )))
             }
         }

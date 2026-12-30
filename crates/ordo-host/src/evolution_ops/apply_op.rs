@@ -634,7 +634,7 @@ async fn sequence(
         None
     } else {
         Some(
-            sa::schema_state(pool, &program.schema)
+            sa::state_of(pool, pool, &program.version, None, &program.schema)
                 .await
                 .map_err(|e| ApplyRefused::from_fault(e.class(), e))?,
         )
@@ -1194,7 +1194,7 @@ pub async fn activate_reverting(
                     ),
                 )
             })?;
-        let pins = crate::every_tenant::rollout_pins_back(pool, version, actor)
+        let pins = crate::every_tenant::rollout_pins_back(pool, pools, version, actor)
             .await
             .map_err(|e| {
                 ApplyRefused::from_fault(
@@ -1281,7 +1281,21 @@ async fn restore_kept_indexes(pool: &Pool, version: &str) -> Result<(), ApplyRef
 /// The load gate an activation passes ([`sa::holds`]), as this door
 /// refuses it.
 async fn gate(pool: &Pool, version: &str) -> Result<(), ApplyRefused> {
-    sa::holds(pool, pool, version).await.map_err(|e| match e {
+    let Err(e) = sa::holds(pool, pool, version).await else {
+        return Ok(());
+    };
+    // Rows with no value in a field this version requires (B6) are named
+    // with their tenants, the query that lists them and the fix.
+    if let sa::NotHeld::Behind(changes) = &e {
+        let rows = rows_with_no_value(pool, version, changes).await?;
+        if !rows.is_empty() {
+            return Err(ApplyRefused::NotActivated {
+                version: version.to_string(),
+                changes: rows,
+            });
+        }
+    }
+    Err(match e {
         sa::NotHeld::Unknown(v) => ApplyRefused::UnknownVersion(v),
         sa::NotHeld::Uncompilable(e) => ApplyRefused::Internal(format!(
             "the stored program {version} no longer compiles with this build: {e}"
@@ -1300,6 +1314,39 @@ async fn gate(pool: &Pool, version: &str) -> Result<(), ApplyRefused> {
         },
         sa::NotHeld::Unread(e) => ApplyRefused::from_fault(e.class(), e),
     })
+}
+
+/// Each tenant's rows that keep `version` from being active again, as the
+/// refusal lists a change, beside the changes that are not about them.
+async fn rows_with_no_value(
+    pool: &Pool,
+    version: &str,
+    changes: &[Change],
+) -> Result<Vec<(String, String)>, ApplyRefused> {
+    let Some(schema) = Versions::on(pool)
+        .get(version)
+        .await
+        .map_err(|e| ApplyRefused::from_fault(e.class(), e))?
+        .and_then(|a| crate::Fixture::from_source(&a.source, "").ok())
+        .map(|f| f.schema)
+    else {
+        return Ok(Vec::new());
+    };
+    let rows = sa::no_value_in(pool, version, &schema, None)
+        .await
+        .map_err(|e| ApplyRefused::from_fault(e.class(), e))?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let about = |c: &Change| {
+        matches!(c, Change::RequireField { entity, field }
+            if rows.iter().any(|r| r.entity == *entity && r.field == *field))
+    };
+    Ok(rows
+        .iter()
+        .map(|r| ("B5".to_string(), r.to_string()))
+        .chain(changes.iter().filter(|c| !about(c)).map(named))
+        .collect())
 }
 
 /// Why a revoke did not happen: the apply lock or the load gate the move
@@ -1599,7 +1646,7 @@ pub async fn preview(pool: &Pool, source: &str) -> Result<Preview, ApplyRefused>
     } else if !grants.refusals.is_empty() {
         Would::Refuse(ApplyRefused::Grant(grants.refusal_lines()))
     } else {
-        match sa::schema_state(pool, &program.schema)
+        match sa::state_of(pool, pool, &program.version, None, &program.schema)
             .await
             .map_err(|e| ApplyRefused::from_fault(e.class(), e))?
         {

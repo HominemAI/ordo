@@ -152,7 +152,9 @@ pub fn safe_changes_value(v: Option<&str>) -> Option<bool> {
 /// is kept, so nothing is lost and a revert reads it again.
 pub(super) fn is_safe_change(c: &Change, all: &[&Change]) -> bool {
     match c {
-        Change::RenameField { .. } => true,
+        // A required field that becomes optional loses nothing and refuses
+        // no row.
+        Change::RenameField { .. } | Change::RelaxField { .. } => true,
         // A value set that only grows (an `acl` gains a level): no row
         // can fall outside it.
         Change::AddEnum {
@@ -314,6 +316,9 @@ pub async fn apply_planned(
         let drift: Vec<Change> = ordo_schema::diff(&plan.live, None, prior)
             .into_iter()
             .filter(|c| !matches!(c, Change::ChangePlaces { .. }))
+            // Nor is a field a step made optional (B6): the serving version
+            // is held to it by the host.
+            .filter(|c| !plan.live.gave_up(c))
             .collect();
         if !drift.is_empty() {
             return Err(ApplyRefusal::ServingDrifted {

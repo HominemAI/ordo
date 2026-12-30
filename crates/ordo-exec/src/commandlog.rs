@@ -132,6 +132,33 @@ pub(crate) fn stored_row(row: &crate::TextRow, at: usize) -> Option<StoredRow> {
     })
 }
 
+/// [`PgStore::try_rows`] on a pooled connection, or on one a transaction
+/// holds already.
+pub(crate) async fn rows_from(
+    db: crate::chain_agreement::Db<'_>,
+    space: &SpaceId,
+    from: u64,
+    limit: usize,
+) -> Result<Vec<(u64, StoredRow)>, PoolError> {
+    let rows = db
+        .rows(&format!(
+            "SELECT \"idx\", \"prev\", \"hash\", \"body\" FROM \"$commandlog\" \
+             WHERE \"space\" = {} AND \"idx\" >= {from} ORDER BY \"idx\" LIMIT {limit}",
+            sql_lit(&space.0)
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let idx = row
+                .first()
+                .and_then(|c| c.as_deref())
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| PoolError::Db("chain row has no index".into()))?;
+            Ok((idx, stored_row(row, 1).ok_or_else(broken_row)?))
+        })
+        .collect()
+}
+
 fn broken_row() -> PoolError {
     PoolError::Db("a chain row has no readable prev, hash or body".into())
 }
@@ -588,24 +615,13 @@ impl PgStore {
         from: u64,
         limit: usize,
     ) -> Result<Vec<(u64, StoredRow)>, PoolError> {
-        let rows = self
-            .pool
-            .rows(&format!(
-                "SELECT \"idx\", \"prev\", \"hash\", \"body\" FROM \"$commandlog\" \
-                 WHERE \"space\" = {} AND \"idx\" >= {from} ORDER BY \"idx\" LIMIT {limit}",
-                sql_lit(&space.0)
-            ))
-            .await?;
-        rows.iter()
-            .map(|row| {
-                let idx = row
-                    .first()
-                    .and_then(|c| c.as_deref())
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| PoolError::Db("chain row has no index".into()))?;
-                Ok((idx, stored_row(row, 1).ok_or_else(broken_row)?))
-            })
-            .collect()
+        rows_from(
+            crate::chain_agreement::Db::Pool(&self.pool),
+            space,
+            from,
+            limit,
+        )
+        .await
     }
 
     /// Is this correlation logged in some **other** space? A boolean and

@@ -186,6 +186,20 @@ fn only_the_write_protocol_updates_entity_rows() {
              2026-09-20)",
         ),
         (
+            "ordo-write/src/creator_access.rs",
+            "the write protocol's own statement for the access row a create grants its \
+             creator, in a file of its own so the backfill worker grants with the same one. \
+             It renders SQL and sends none: `write.rs` stages the row's command in the \
+             create's group, and the worker logs a create for each row it lands",
+        ),
+        (
+            "ordo-evolution/src/creator_grants.rs",
+            "a step that adds `acl` to an entity with rows (A6): the delete of access rows \
+             that step granted and nobody wrote since, at a revert or when their maker has \
+             left. The backfill worker runs it and logs a delete with the before image for \
+             each, in the same transaction",
+        ),
+        (
             "ordo-exec/src/overlay.rs",
             "the move overlay and the rename overlays (plan-versions.md increment 11a): \
              dual writes. It runs inside the write protocol's own transaction, after the \

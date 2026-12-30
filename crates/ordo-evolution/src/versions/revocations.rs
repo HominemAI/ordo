@@ -330,7 +330,11 @@ impl<'a> Versions<'a> {
             &move_to,
             self.active_version().await?.as_deref() == Some(version.as_str()),
         ) {
-            if let Some(flat) = tree_places::written_flat(self, to).await? {
+            let mut on: std::collections::BTreeSet<String> =
+                self.all_pins().await?.0.into_iter().map(|p| p.1).collect();
+            on.insert(version.clone());
+            on.remove(to);
+            if let Some(flat) = tree_places::written_flat(self.pool, to, &on).await? {
                 return Err(VersionRefusal::MoveTo(format!(
                     "{} makes a tree of rows {} still writes flat, or gives `acl` to rows it \
                      writes without, and a revoke does not hold their writes to bring them up to it. Activate {to} first (`ordo rollback --version \

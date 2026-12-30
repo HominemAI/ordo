@@ -964,7 +964,7 @@ pub async fn precheck(
         .flatten()
         .filter_map(sa::BackfillStep::from_json)
         .collect();
-    let grants: Vec<CreatorGrants> = crate::evolve::with_origins(registry, &x, fills)
+    let grants: Vec<CreatorGrants> = crate::creator_lineage::with_origins(registry, &x, fills)
         .await?
         .iter()
         .filter_map(|b| b.creator().cloned())

@@ -10,8 +10,7 @@ use ordo_exec::{sql_lit, PoolError};
 use super::pin_lock::{active_in, pin_lock_sql, repin, repin_sql, PINNED_STATES};
 use super::revocations::{ensure_revocations, mark_in, mark_sql};
 use super::*;
-use crate::evolve::EvolveRefusal;
-use crate::tree_places::{self, Moving};
+use crate::tree_places::{Moving, PlacesRefusal};
 
 /// Where an open move stands (`$moves.phase`, §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,14 +334,14 @@ impl<'a> Versions<'a> {
         let mut moved = Vec::new();
         let mut rest = Vec::new();
         for space in spaces {
-            match tree_places::hold(self, to, Moving::Tenant(space)).await {
+            match self.hold_places(to, Moving::Tenant(space)).await {
                 Ok(None) => rest.push(space.clone()),
                 Ok(Some(held)) => {
                     moved.extend(
                         self.finish_moves_in(std::slice::from_ref(space), to, actor, at)
                             .await?,
                     );
-                    held.release(self).await?;
+                    self.release_places(held).await?;
                 }
                 Err(VersionRefusal::Places(e)) => {
                     let phase = if e.transient() {
@@ -809,7 +808,7 @@ impl<'a> Versions<'a> {
             .map(|t| t.version);
         peek.rollback().await?;
         let places = match &aimed {
-            Some(to) => tree_places::hold(self, to, Moving::Tenant(space)).await?,
+            Some(to) => self.hold_places(to, Moving::Tenant(space)).await?,
             None => None,
         };
         let tx = self.pool.begin().await?;
@@ -873,7 +872,9 @@ impl<'a> Versions<'a> {
             // Its target changed since it was read above. Asked again, the
             // move reads the new one.
             tx.rollback().await?;
-            return Err(VersionRefusal::Places(Box::new(EvolveRefusal::Busy)));
+            return Err(VersionRefusal::Places(Box::new(
+                PlacesRefusal::TargetChanged,
+            )));
         }
         if let Some(bad) = mark_in(&tx, &target.version).await? {
             tx.rollback().await?;
@@ -907,7 +908,7 @@ impl<'a> Versions<'a> {
         .await?;
         tx.commit().await?;
         if let Some(places) = places {
-            places.release(self).await?;
+            self.release_places(places).await?;
         }
         let epoch = self.pin_of(space).await?.map(|p| p.epoch).unwrap_or(0);
         Ok(MovedOff {

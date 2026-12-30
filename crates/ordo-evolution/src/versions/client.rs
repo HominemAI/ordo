@@ -51,10 +51,6 @@ impl<'a> Versions<'a> {
         }
     }
 
-    pub(crate) fn pool(&self) -> &'a Pool {
-        self.pool
-    }
-
     /// The same client, under another served policy than the stored one.
     pub fn with_policy(self, policy: &'a ServedPolicy) -> Versions<'a> {
         Versions {
@@ -295,14 +291,14 @@ impl<'a> Versions<'a> {
         for space in &plan.ready {
             let on = self.pin_of(space).await?.and_then(|p| p.version);
             let waits = match on {
-                Some(on) => tree_places::starts_a_tree(self, &on, version).await?,
+                Some(on) => tree_places::starts_a_tree(self.pool, &on, version).await?,
                 None => false,
             };
             if !waits {
                 ready.push(space.clone());
             }
         }
-        let held = tree_places::hold(self, version, Moving::Shared).await?;
+        let held = self.hold_places(version, Moving::Shared).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -378,7 +374,7 @@ impl<'a> Versions<'a> {
         repin_own_in(&tx, version, actor, cause, at.0, None, None).await?;
         tx.commit().await?;
         if let Some(held) = held {
-            held.release(self).await?;
+            self.release_places(held).await?;
         }
         Ok(Activated::Switched {
             from,
@@ -412,7 +408,7 @@ impl<'a> Versions<'a> {
         }
         self.require_arrival(version).await?;
         ensure_revocations(self.pool).await?;
-        let held = tree_places::hold(self, version, Moving::Own).await?;
+        let held = self.hold_places(version, Moving::Own).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -446,7 +442,7 @@ impl<'a> Versions<'a> {
         repin_own_in(&tx, version, actor, PinCause::Rollout, at.0, None, None).await?;
         tx.commit().await?;
         if let Some(held) = held {
-            held.release(self).await?;
+            self.release_places(held).await?;
         }
         Ok(Activated::Switched {
             from,

@@ -92,6 +92,7 @@ mod refusal;
 mod restore;
 mod revocations;
 mod settings;
+mod stored;
 
 pub use ordo_exec::registry::{Activated, Activation, Applied, Artifact, Revision, DEPLOY_CHANNEL};
 
@@ -125,4 +126,4 @@ pub use settings::{
     NEW_TENANT_ENV, NEW_TENANT_SETTING, RESTORE_WINDOW_SETTING, SERVED_ENV, SERVED_SETTING,
     WAKE_WAIT_SETTING,
 };
-pub(crate) use settings::{record_named, stored_named, SETTINGS_DDL};
+pub(crate) use stored::{record_named, stored_named, SETTINGS_DDL};

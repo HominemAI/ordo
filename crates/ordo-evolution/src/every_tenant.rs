@@ -940,7 +940,7 @@ fn renamed_fields(receipt: &str) -> Vec<(String, String)> {
         })
         .collect();
     out.extend(
-        crate::evolve::entity_renames(&r)
+        crate::creator_lineage::entity_renames(&r)
             .into_iter()
             .map(|(entity, _)| (entity, String::new())),
     );

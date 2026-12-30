@@ -8,7 +8,7 @@ use ordo_fault::FaultClass;
 
 use super::settings::command_of;
 use super::*;
-use crate::evolve::EvolveRefusal;
+use crate::tree_places::PlacesRefusal;
 
 /// What a caller can do about a [`VersionRefusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,16 +165,17 @@ pub enum VersionRefusal {
     /// The pin would take a space onto a tree whose rows could not be
     /// placed with its writes held (`crate::tree_places`): a broken tree,
     /// a hold past its bound, a database not reached. No pin moved.
-    Places(Box<EvolveRefusal>),
+    Places(Box<PlacesRefusal>),
     /// The database. Its class says whether a retry can help.
     Store(PoolError),
 }
 
 /// A database fault on the way stays the client's own.
-impl From<EvolveRefusal> for VersionRefusal {
-    fn from(e: EvolveRefusal) -> VersionRefusal {
+impl From<PlacesRefusal> for VersionRefusal {
+    fn from(e: PlacesRefusal) -> VersionRefusal {
         match e {
-            EvolveRefusal::Version(v) => v,
+            PlacesRefusal::Store(e) => VersionRefusal::Store(e),
+            PlacesRefusal::Registry(e) => e.into(),
             other => VersionRefusal::Places(Box::new(other)),
         }
     }

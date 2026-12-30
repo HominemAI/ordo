@@ -12,7 +12,7 @@
 //! the database wait, the places are worked out again, the pin moves, the
 //! fence rises, and the writes are released ([`HeldPlaces::release`]). The
 //! hold, its bound (`backfill.switch_hold_max`) and the walk are the ones a
-//! move's switch takes ([`crate::dual_writes::hold_and_catch_up`]).
+//! move's switch takes ([`crate::held_fills::hold_and_catch_up`]).
 //!
 //! **An entity that gains `acl`** (A6) is the same: a row the version before
 //! writes after the run, or after a rollback, has no access row. The same
@@ -24,16 +24,116 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ordo_exec::{sql_lit, Pool, TxConn};
+use ordo_api::{ErrorCode, ExecError};
+use ordo_exec::registry::{self, Artifact};
+use ordo_exec::route::PoolResolver;
+use ordo_exec::{sql_lit, Pool, PoolError, TxConn};
+use ordo_fault::FaultClass;
 use ordo_schema::Entity;
 
 use crate::backfill::{BackfillRefusal, SWITCH_HOLD_MAX_SETTING};
-use crate::dual_writes::{
-    hold_and_catch_up, raise_fences, reopen, shared_spaces, verify, walk, NotHeld,
+use crate::creator_lineage::{acls_new_in, with_origins};
+use crate::held_fills::{
+    catch_up, hold_and_catch_up, raise_fences, reopen, verify, CatchUp, NotHeld,
 };
-use crate::evolve::{EvolveRefusal, StepContext};
-use crate::schema_apply::{acls_new_in, trees_flat_in, BackfillStep};
-use crate::versions::{VersionRefusal, Versions};
+use crate::schema_apply::{trees_flat_in, BackfillStep, Program};
+use crate::step_context::StepContext;
+
+/// Why a space was not taken onto a tree. No pin moved.
+#[derive(Debug)]
+pub enum PlacesRefusal {
+    /// The rows could not be placed with the writes held.
+    Refused {
+        database: String,
+        from: String,
+        to: String,
+        class: &'static str,
+        why: String,
+        transient: bool,
+    },
+    /// A stored version's source does not compile under this release.
+    Uncompilable {
+        version: String,
+        why: String,
+    },
+    /// Where the tenant goes changed while the hold was taken.
+    TargetChanged,
+    /// The database, or a stored version that does not read.
+    Store(PoolError),
+    Registry(registry::RegistryRefusal),
+}
+
+impl From<PoolError> for PlacesRefusal {
+    fn from(e: PoolError) -> PlacesRefusal {
+        PlacesRefusal::Store(e)
+    }
+}
+
+impl From<registry::RegistryRefusal> for PlacesRefusal {
+    fn from(e: registry::RegistryRefusal) -> PlacesRefusal {
+        PlacesRefusal::Registry(e)
+    }
+}
+
+impl PlacesRefusal {
+    /// Asking again unchanged may succeed.
+    pub fn transient(&self) -> bool {
+        match self {
+            PlacesRefusal::Refused { transient, .. } => *transient,
+            PlacesRefusal::TargetChanged | PlacesRefusal::Store(_) => true,
+            PlacesRefusal::Uncompilable { .. } | PlacesRefusal::Registry(_) => false,
+        }
+    }
+
+    /// The door's answer.
+    pub fn to_exec_error(&self, what: &str) -> ExecError {
+        let message = format!("{what}: {self}");
+        if self.transient() {
+            ExecError::of_fault(FaultClass::Retryable, ErrorCode::SpaceUnavailable, message)
+        } else {
+            ExecError::new(ErrorCode::ApplyRefused, message)
+        }
+    }
+}
+
+impl std::fmt::Display for PlacesRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlacesRefusal::Refused {
+                database,
+                from,
+                to,
+                class,
+                why,
+                ..
+            } => write!(
+                f,
+                "{class}: database `{database}` was not taken from `{from}` to `{to}`: {why}"
+            ),
+            PlacesRefusal::Uncompilable { version, why } => write!(
+                f,
+                "version_uncompilable: version `{version}`'s stored source does not compile \
+                 under this Ordo release: {why}. Run `ordo fix` on its source"
+            ),
+            PlacesRefusal::TargetChanged => write!(
+                f,
+                "target_changed: the version the tenant goes to changed while its move began. \
+                 Ask again"
+            ),
+            PlacesRefusal::Store(e) => write!(f, "{e}"),
+            PlacesRefusal::Registry(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PlacesRefusal {}
+
+fn compiled(a: &Artifact) -> Result<Program, PlacesRefusal> {
+    Program::from_artifact(a).map_err(|why| PlacesRefusal::Uncompilable {
+        version: a.version.clone(),
+        why,
+    })
+}
 
 /// Which spaces a pin change moves.
 #[derive(Clone, Copy)]
@@ -60,53 +160,17 @@ pub(crate) struct HeldPlaces {
     space: Option<String>,
 }
 
-/// The spaces `moving` names that are not on `to` yet, `(space, version)`.
-/// The own space with no pin of its own is on the active version and has no
-/// name here.
-async fn spaces_of(
-    v: &Versions<'_>,
-    to: &str,
-    moving: Moving<'_>,
-) -> Result<Vec<(String, String)>, EvolveRefusal> {
-    let own = match v.own_pin().await? {
-        Some((space, version, _)) => Some((space, version)),
-        None => v.active_version().await?.map(|a| (String::new(), a)),
-    };
-    let mut out = match moving {
-        Moving::Own => own.into_iter().collect(),
-        Moving::Tenant(space) => match v.pin_of(space).await?.and_then(|p| p.version) {
-            Some(version) => vec![(space.to_string(), version)],
-            None => Vec::new(),
-        },
-        Moving::Shared => {
-            // A tenant in a move with dual writes keeps its pin.
-            let in_a_move: BTreeSet<String> = match v.dual_moves().await {
-                Ok(m) => m.into_iter().map(|m| m.space).collect(),
-                Err(e) if e.is_missing_table() => BTreeSet::new(),
-                Err(e) => return Err(e.into()),
-            };
-            let mut all = shared_spaces(v.pool()).await?;
-            all.retain(|(s, _)| !in_a_move.contains(s));
-            all.extend(own.filter(|(s, _)| s.is_empty()));
-            all
-        }
-    };
-    out.retain(|(_, version)| version != to);
-    Ok(out)
-}
-
 /// The trees of `to` each of `from` writes flat, and the entities with
-/// `acl` in `to` alone, by version. Empty for most
-/// versions, and read from the stored source first: one with no `tree` or
-/// `acl` in it compiles nothing.
+/// `acl` in `to` alone, by version. Empty for most versions, and read from
+/// the stored source first: one with no `tree` or `acl` in it compiles
+/// nothing.
 async fn flat_before(
-    v: &Versions<'_>,
+    control: &Pool,
     to: &str,
     from: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Vec<(BackfillStep, Entity)>>, EvolveRefusal> {
+) -> Result<BTreeMap<String, Vec<(BackfillStep, Entity)>>, PlacesRefusal> {
     let mut out = BTreeMap::new();
-    let says_tree = v
-        .pool()
+    let says_tree = control
         .rows(&format!(
             "SELECT 1 FROM \"$artifacts\" WHERE \"version\" = {} \
              AND (strpos(\"source\", 'tree') > 0 OR strpos(\"source\", 'acl') > 0)",
@@ -116,18 +180,18 @@ async fn flat_before(
     if from.is_empty() || says_tree.is_empty() {
         return Ok(out);
     }
-    let Some(y) = v.get(to).await? else {
+    let Some(y) = registry::get(control, to).await? else {
         return Ok(out);
     };
-    let y = crate::evolve::compiled(&y)?;
+    let y = compiled(&y)?;
     for version in from {
-        let Some(x) = v.get(version).await? else {
+        let Some(x) = registry::get(control, version).await? else {
             continue;
         };
-        let x = crate::evolve::compiled(&x)?;
+        let x = compiled(&x)?;
         let mut trees = trees_flat_in(&x.schema, &y.schema);
         let (acls, on): (Vec<_>, Vec<_>) = acls_new_in(&x.schema, &y.schema).into_iter().unzip();
-        let acls = crate::evolve::with_origins(v.pool(), &x, acls).await?;
+        let acls = with_origins(control, &x, acls).await?;
         trees.extend(acls.into_iter().zip(on));
         if !trees.is_empty() {
             out.insert(version.clone(), trees);
@@ -139,55 +203,51 @@ async fn flat_before(
 /// Whether a space moving from `from` to `to` starts to read a tree whose
 /// rows `from` wrote flat.
 pub(crate) async fn starts_a_tree(
-    v: &Versions<'_>,
+    control: &Pool,
     from: &str,
     to: &str,
-) -> Result<bool, VersionRefusal> {
+) -> Result<bool, PlacesRefusal> {
     if from == to {
         return Ok(false);
     }
-    Ok(!flat_before(v, to, &BTreeSet::from([from.to_string()]))
-        .await?
-        .is_empty())
+    Ok(
+        !flat_before(control, to, &BTreeSet::from([from.to_string()]))
+            .await?
+            .is_empty(),
+    )
 }
 
-/// The first version some space of the deployment is on that writes one of
-/// `to`'s trees flat.
+/// The first version of `on` that writes one of `to`'s trees flat.
 pub(crate) async fn written_flat(
-    v: &Versions<'_>,
+    control: &Pool,
     to: &str,
-) -> Result<Option<String>, VersionRefusal> {
-    let mut on: BTreeSet<String> = v.all_pins().await?.0.into_iter().map(|p| p.1).collect();
-    on.extend(v.active_version().await?);
-    on.remove(to);
-    Ok(flat_before(v, to, &on).await?.into_keys().next())
+    on: &BTreeSet<String>,
+) -> Result<Option<String>, PlacesRefusal> {
+    Ok(flat_before(control, to, on).await?.into_keys().next())
 }
 
 /// **Hold the writes and place every row**, before the pin of `moving`
 /// goes to `to`. `None` when no space there comes from a version that
 /// writes one of `to`'s trees flat, which is nearly always, and nothing is
 /// held.
+///
+/// `spaces` is what `moving` names that is not on `to` yet, each with its
+/// version (`Versions::hold_places` reads them). `pools` reaches a tenant's
+/// own database.
 pub(crate) async fn hold(
-    v: &Versions<'_>,
+    control: &Pool,
+    pools: Option<&dyn PoolResolver>,
     to: &str,
     moving: Moving<'_>,
-) -> Result<Option<HeldPlaces>, VersionRefusal> {
-    Ok(hold_in(v, to, moving).await?)
-}
-
-async fn hold_in(
-    v: &Versions<'_>,
-    to: &str,
-    moving: Moving<'_>,
-) -> Result<Option<HeldPlaces>, EvolveRefusal> {
-    let mut spaces = spaces_of(v, to, moving).await?;
+    mut spaces: Vec<(String, String)>,
+) -> Result<Option<HeldPlaces>, PlacesRefusal> {
     let from: BTreeSet<String> = spaces.iter().map(|(_, version)| version.clone()).collect();
-    let flat = flat_before(v, to, &from).await?;
+    let flat = flat_before(control, to, &from).await?;
     spaces.retain(|(_, version)| flat.contains_key(version));
     let Some((_, serving)) = spaces.first().cloned() else {
         return Ok(None);
     };
-    let refused = |database: &str, class, why, transient| EvolveRefusal::Run {
+    let refused = |database: &str, class, why, transient| PlacesRefusal::Refused {
         database: database.to_string(),
         from: serving.clone(),
         to: to.to_string(),
@@ -196,8 +256,8 @@ async fn hold_in(
         transient,
     };
     let target = match moving {
-        Moving::Tenant(space) => tenant_pool(v, space, &refused).await?,
-        Moving::Shared | Moving::Own => v.pool().clone(),
+        Moving::Tenant(space) => tenant_pool(control, pools, space, &refused).await?,
+        Moving::Shared | Moving::Own => control.clone(),
     };
     let mut fills: BTreeMap<(String, &str), (BackfillStep, Entity)> = BTreeMap::new();
     for (bf, e) in flat.into_values().flatten() {
@@ -224,7 +284,7 @@ async fn hold_in(
         Moving::Shared => ("default".to_string(), None),
     };
     let ctx = StepContext {
-        settings: crate::backfill::stored_settings(v.pool())
+        settings: crate::backfill::stored_settings(control)
             .await
             .map_err(|e| refused(&database, e.class(), e.to_string(), e.transient()))?,
         ..Default::default()
@@ -251,7 +311,8 @@ async fn hold_in(
         .filter(|(bf, _)| bf.creator().is_some())
         .cloned()
         .collect();
-    walk(&target, &step, to, &creators, &ctx, space.as_deref())
+    let first = CatchUp::Before;
+    catch_up(&target, &step, to, &creators, &ctx, first, space.as_deref())
         .await
         .map_err(fail)?;
     let (held, _) = hold_and_catch_up(&target, &step, to, &fills, &ctx, space.as_deref())
@@ -303,23 +364,24 @@ fn names(fills: &[(BackfillStep, Entity)]) -> String {
 
 /// The database `space`'s rows are in. A tenant with a database of its own
 /// is reached through the resolver the client was given
-/// ([`Versions::reaching`]); with none its writes cannot be held, so its
+/// (`Versions::reaching`); with none its writes cannot be held, so its
 /// pin does not move.
 async fn tenant_pool(
-    v: &Versions<'_>,
+    control: &Pool,
+    pools: Option<&dyn PoolResolver>,
     space: &str,
-    refused: &impl Fn(&str, &'static str, String, bool) -> EvolveRefusal,
-) -> Result<Pool, EvolveRefusal> {
+    refused: &impl Fn(&str, &'static str, String, bool) -> PlacesRefusal,
+) -> Result<Pool, PlacesRefusal> {
     let id = ordo_crypto::SpaceId(space.to_string());
-    let attached = match ordo_exec::spacedb::lookup(v.pool(), &id).await {
+    let attached = match ordo_exec::spacedb::lookup(control, &id).await {
         Ok(a) => a.is_some(),
         Err(e) if e.is_missing_table() => false,
         Err(e) => return Err(e.into()),
     };
     if !attached {
-        return Ok(v.pool().clone());
+        return Ok(control.clone());
     }
-    let Some(pools) = v.pools else {
+    let Some(pools) = pools else {
         return Err(refused(
             space,
             "tree_places_unheld",
@@ -339,7 +401,7 @@ async fn tenant_pool(
 }
 
 /// Whether the database's `table` holds `column`: the step ran there.
-async fn holds_column(target: &Pool, table: &str, column: &str) -> Result<bool, EvolveRefusal> {
+async fn holds_column(target: &Pool, table: &str, column: &str) -> Result<bool, PlacesRefusal> {
     Ok(!target
         .rows(&format!(
             "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() \
@@ -356,8 +418,11 @@ impl HeldPlaces {
     /// writes.** A write that waited under the version before is told the
     /// pin moved, and its node writes it again under the new one. The walk
     /// is then verified and closed, as after a move's switch.
-    pub(crate) async fn release(self, v: &Versions<'_>) -> Result<(), VersionRefusal> {
-        let (pins, _) = v.all_pins().await?;
+    /// `pins` is every pin as it stands now, with its epoch.
+    pub(crate) async fn release(
+        self,
+        pins: Vec<(String, String, i64)>,
+    ) -> Result<(), PlacesRefusal> {
         let fences: Vec<(String, i64)> = pins
             .into_iter()
             .filter(|(s, version, _)| *version == self.to && self.spaces.contains(s))

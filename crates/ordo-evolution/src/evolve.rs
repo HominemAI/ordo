@@ -84,8 +84,11 @@ use ordo_schema::diff::{Change, Class};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::creator_lineage::{entity_renames, with_origins};
 use crate::schema_apply::{self as sa, Choices, Program};
 pub use crate::step_context::StepContext;
+pub use crate::stored_plans::StoredPlan;
+use crate::stored_plans::{self, plan_row, PLAN_COLUMNS};
 use crate::versions::{Artifact, VersionRefusal, Versions};
 
 /// The receipt's format. A release that changes what a receipt holds moves
@@ -2086,67 +2089,9 @@ fn reader_notices(x: &Program, y: &Program, changes: &[Change]) -> Vec<ReaderNot
 
 // ── the store ───────────────────────────────────────────────────────────
 
-/// One stored plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredPlan {
-    pub seq: i64,
-    pub from: String,
-    pub to: String,
-    pub digest: String,
-    pub options: String,
-    /// The receipt, canonical JSON.
-    pub receipt: String,
-    pub actor: String,
-    pub at: u64,
-}
-
-impl StoredPlan {
-    pub fn to_json(&self) -> Value {
-        json!({
-            "seq": self.seq, "from": self.from, "to": self.to, "digest": self.digest,
-            "options": self.options, "actor": self.actor, "at": self.at,
-            "receipt": serde_json::from_str::<Value>(&self.receipt).unwrap_or(Value::Null),
-        })
-    }
-
-    pub fn from_json(v: &Value) -> Option<StoredPlan> {
-        Some(StoredPlan {
-            seq: v["seq"].as_i64()?,
-            from: v["from"].as_str()?.to_string(),
-            to: v["to"].as_str()?.to_string(),
-            digest: v["digest"].as_str()?.to_string(),
-            options: v["options"].as_str().unwrap_or_default().to_string(),
-            receipt: if v["receipt"].is_null() {
-                String::new()
-            } else {
-                ordo_plan::artifact::to_bytes(&v["receipt"])
-            },
-            actor: v["actor"].as_str().unwrap_or_default().to_string(),
-            at: v["at"].as_u64().unwrap_or(0),
-        })
-    }
-}
-
 /// `$plans`' client. The one reader and writer of the table.
 pub struct Plans<'a> {
     pool: &'a Pool,
-}
-
-const PLAN_COLUMNS: &str =
-    "\"seq\", \"from_version\", \"to_version\", \"digest\", \"options\", \"receipt\", \"actor\", \"at\"";
-
-fn plan_row(r: &[Option<String>]) -> Option<StoredPlan> {
-    let g = |i: usize| r.get(i).cloned().flatten();
-    Some(StoredPlan {
-        seq: g(0)?.parse().ok()?,
-        from: g(1)?,
-        to: g(2)?,
-        digest: g(3)?,
-        options: g(4).unwrap_or_default(),
-        receipt: g(5).unwrap_or_default(),
-        actor: g(6).unwrap_or_default(),
-        at: g(7).and_then(|s| s.parse().ok()).unwrap_or(0),
-    })
 }
 
 impl<'a> Plans<'a> {
@@ -2222,17 +2167,7 @@ impl<'a> Plans<'a> {
     /// Every stored plan, oldest first. A database with no `$plans` has
     /// none.
     pub async fn all(&self) -> Result<Vec<StoredPlan>, EvolveRefusal> {
-        match self
-            .pool
-            .rows(&format!(
-                "SELECT {PLAN_COLUMNS} FROM \"$plans\" ORDER BY \"seq\""
-            ))
-            .await
-        {
-            Ok(rows) => Ok(rows.iter().filter_map(|r| plan_row(r)).collect()),
-            Err(e) if e.is_missing_table() => Ok(Vec::new()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(stored_plans::all(self.pool).await?)
     }
 
     /// The plan an edge runs: the newest stored for it.
@@ -3569,85 +3504,6 @@ pub(crate) fn entity_moves(receipt: &Value) -> Vec<(String, String)> {
 /// receipt records it.
 pub(crate) fn entity_splits(receipt: &Value) -> Vec<(String, String)> {
     receipt["entitySplits"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            Some((
-                r["entity"].as_str()?.to_string(),
-                r["from"].as_str()?.to_string(),
-            ))
-        })
-        .collect()
-}
-
-/// **What an `acl` step's rows were before** (A6): each name the entity had
-/// and each entity it was split from, from the stored plans, newest first,
-/// so a row's creation is found on the log under the name it had then. A
-/// name `x`, the version before the step, declares again is another
-/// entity's now and is left out, unless the rows were split from it.
-/// Any other backfill is answered as it came.
-pub(crate) async fn with_origins(
-    registry: &Pool,
-    x: &Program,
-    mut backfills: Vec<sa::BackfillStep>,
-) -> Result<Vec<sa::BackfillStep>, EvolveRefusal> {
-    if !backfills.iter().any(|b| b.creator().is_some()) {
-        return Ok(backfills);
-    }
-    let receipts: Vec<Value> = Plans::on(registry)
-        .all()
-        .await?
-        .iter()
-        .rev()
-        .filter_map(|p| serde_json::from_str(&p.receipt).ok())
-        .collect();
-    for bf in &mut backfills {
-        let sa::FillMapping::Creator(g) = &mut bf.mapping else {
-            continue;
-        };
-        let mut known = vec![ordo_exec::creators::Origin::named(&g.entity)];
-        for r in &receipts {
-            let renames = entity_renames(r)
-                .into_iter()
-                .map(|(new, old)| (new, old, None));
-            let splits = r["backfills"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(sa::BackfillStep::from_json)
-                .filter_map(|b| {
-                    let (whole, _, key) = b.part_of()?;
-                    Some((b.entity.clone(), whole.to_string(), Some(key.to_string())))
-                });
-            for (new, old, key) in renames.chain(splits) {
-                let from: Vec<_> = known.iter().filter(|o| o.entity == new).cloned().collect();
-                for o in from {
-                    // A part of a part: `<key>_<key>_<id>`.
-                    let key = match (&o.key, &key) {
-                        (Some(a), Some(b)) => Some(format!("{a}_{b}")),
-                        (a, b) => a.clone().or_else(|| b.clone()),
-                    };
-                    let was = ordo_exec::creators::Origin {
-                        entity: old.clone(),
-                        key,
-                    };
-                    let reused = was.key.is_none() && x.schema.native(&old).is_some();
-                    if !reused && !known.contains(&was) {
-                        known.push(was);
-                    }
-                }
-            }
-        }
-        g.origins = known.split_off(1);
-    }
-    Ok(backfills)
-}
-
-/// Each entity a stored step renames, `(new name, old name)`, as its
-/// receipt records it.
-pub(crate) fn entity_renames(receipt: &Value) -> Vec<(String, String)> {
-    receipt["entityRenames"]
         .as_array()
         .into_iter()
         .flatten()

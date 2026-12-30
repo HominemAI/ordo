@@ -645,135 +645,215 @@ fn rotate_status_and_destroy_walk_the_epoch_lifecycle() {
     std::fs::remove_dir_all(&d).ok();
 }
 
-/// A tenant's keys are in the control database and its rows in a database of
-/// its own. `destroy` counts what is still sealed in the control database
-/// only, so for such a tenant it answered "nothing under it" over live data
+/// A tenant as production keeps one: its keys in the control database, its
+/// rows in a database of its own, 1 live value sealed under epoch 1, and the
+/// epoch rotated to 2.
+struct OwnDatabase {
+    dir: PathBuf,
+    control: String,
+    own: String,
+    master: String,
+    pass: String,
+    sealed: Vec<u8>,
+}
+
+impl OwnDatabase {
+    fn new(name: &str) -> OwnDatabase {
+        use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
+        use ordo_exec::{spacedb, Pool};
+
+        let dir = dir(name);
+        let master = dir.join("master.key").display().to_string();
+        let _ = std::fs::remove_file(&master);
+        let pass = passfile(&dir, "pass", PASS);
+        let mut t = OwnDatabase {
+            dir,
+            control: format!("ordo_rt_keys_{name}_control"),
+            own: format!("ordo_rt_keys_{name}_tenant"),
+            master,
+            pass,
+            sealed: Vec::new(),
+        };
+        let made = deployment::run(
+            "keys",
+            &args(&[
+                "seal-master",
+                "--out",
+                &t.master,
+                "--passphrase-file",
+                &t.pass,
+            ]),
+        );
+        assert_eq!(made.code, 0, "{}", made.report);
+
+        let admin = ordo_conformance::Pg {
+            db: "postgres".into(),
+            ..ordo_conformance::Pg::default()
+        };
+        for db in [&t.control, &t.own] {
+            let _ = admin.exec(&format!("CREATE DATABASE {db}"));
+            let pg = ordo_conformance::Pg {
+                db: db.clone(),
+                ..ordo_conformance::Pg::default()
+            };
+            for table in [
+                "$keycustody",
+                "$reseal",
+                "$sealedpayload",
+                "$spacedb",
+                "$artifacts",
+                "$activations",
+            ] {
+                pg.exec(&format!(r#"DROP TABLE IF EXISTS "{table}""#)).ok();
+            }
+        }
+        let init = t.keys("init", &[]);
+        assert_eq!(init.code, 0, "{}", init.report);
+
+        // As `std.space.create` leaves a tenant: the directory in the control
+        // database names the tenant's own, and its rows are there.
+        let space = SpaceId("acme".into());
+        let own = Self::cfg(&t.own);
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        t.sealed = rt.block_on(async {
+            let control = Pool::connect(Self::cfg(&t.control)).await.expect("control");
+            spacedb::ensure_table(&control).await.expect("$spacedb");
+            let to = spacedb::DbAttachment {
+                host: own.host.clone(),
+                port: own.port,
+                user: own.user.clone(),
+                db: t.own.clone(),
+                credential: "$deployment".into(),
+                custody: spacedb::DbCustody::PlatformManaged,
+                attached_at: 1,
+                attached_by: "user:ada".into(),
+            };
+            spacedb::attach(&control, &space, &to)
+                .await
+                .expect("attached");
+
+            let tenant = Pool::connect(own).await.expect("tenant");
+            tenant.ensure_platform_tables().await.expect("tables");
+            let p = t.provider();
+            let lease = p.release(&space, Purpose::Write, "seed").expect("lease");
+            let handle = p.mint_sealed_ref(&lease, 1).expect("handle");
+            let sealed = p
+                .seal_at(&lease, "orders", "memo", Anchor::Row("ord_1"), b"live")
+                .expect("sealed");
+            tenant
+                .rows(&ordo_crypto::sealed::insert_sql(
+                    &space,
+                    &handle,
+                    1,
+                    "orders",
+                    "memo",
+                    "row:ord_1",
+                    "cg_seed",
+                    &sealed,
+                ))
+                .await
+                .expect("seeded");
+            sealed
+        });
+        let rotated = t.keys("rotate", &["--reason", "exposure"]);
+        assert_eq!(rotated.code, 0, "{}", rotated.report);
+        t
+    }
+
+    fn cfg(db: &str) -> ordo_exec::PoolConfig {
+        ordo_exec::PoolConfig {
+            db: db.into(),
+            size: 2,
+            ..ordo_exec::PoolConfig::from_env()
+        }
+    }
+
+    fn provider(&self) -> ordo_crypto::LocalKeyProvider {
+        let master = ordo_crypto::master::open_sealed_master(
+            std::path::Path::new(&self.master),
+            PASS.as_bytes(),
+        )
+        .expect("opens");
+        let store = ordo_exec::keystore::PgKeyStore::open(Self::cfg(&self.control)).expect("store");
+        ordo_crypto::LocalKeyProvider::from_master(master, Box::new(store))
+    }
+
+    fn keys(&self, sub: &str, extra: &[&str]) -> deployment::Outcome {
+        let mut v = vec![sub, "--space", "acme", "--as", "user:ada"];
+        v.extend(["--db", &self.control, "--master-key-file", &self.master]);
+        v.extend(["--passphrase-file", &self.pass]);
+        v.extend_from_slice(extra);
+        deployment::run("keys", &args(&v))
+    }
+
+    /// The report names the tenant and its database, and says that the count
+    /// is not built and nothing changed.
+    fn says_why(&self, report: &str) {
+        let (own, unbuilt) = (self.own.as_str(), "is not built yet");
+        for needle in ["`acme`", own, unbuilt, "Nothing was changed"] {
+            assert!(report.contains(needle), "{needle}: {report}");
+        }
+    }
+}
+
+impl Drop for OwnDatabase {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// `destroy` counted what is still sealed in the control database only, so
+/// for a tenant with its own it answered "nothing under it" over live data
 /// and destroyed the key. It refuses instead, and the value still opens.
 #[test]
 fn destroy_refuses_a_tenant_whose_rows_are_in_its_own_database() {
     use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
-    use ordo_exec::{keystore, spacedb, Pool, PoolConfig};
+    let t = OwnDatabase::new("own_destroy");
+    let refused = t.keys("destroy", &["--epoch", "1", "--confirm", "acme:1"]);
 
-    const CONTROL: &str = "ordo_rt_keys_control";
-    const TENANT: &str = "ordo_rt_keys_tenant";
-    let d = dir("own-database");
-    let master = d.join("master.key").display().to_string();
-    let _ = std::fs::remove_file(&master);
-    let pass = passfile(&d, "pass", PASS);
-    let sealed_master = deployment::run(
-        "keys",
-        &args(&["seal-master", "--out", &master, "--passphrase-file", &pass]),
-    );
-    assert_eq!(sealed_master.code, 0, "{}", sealed_master.report);
-
-    let admin = ordo_conformance::Pg {
-        db: "postgres".into(),
-        ..ordo_conformance::Pg::default()
-    };
-    for db in [CONTROL, TENANT] {
-        let _ = admin.exec(&format!("CREATE DATABASE {db}"));
-        let pg = ordo_conformance::Pg {
-            db: db.into(),
-            ..ordo_conformance::Pg::default()
-        };
-        for t in [
-            "$keycustody",
-            "$reseal",
-            "$sealedpayload",
-            "$spacedb",
-            "$artifacts",
-            "$activations",
-        ] {
-            pg.exec(&format!(r#"DROP TABLE IF EXISTS "{t}""#)).ok();
-        }
-    }
-    let keys = |sub: &str, extra: &[&str]| {
-        let mut v = vec![sub, "--space", "acme", "--as", "user:ada", "--db", CONTROL];
-        v.extend(["--master-key-file", &master, "--passphrase-file", &pass]);
-        v.extend_from_slice(extra);
-        deployment::run("keys", &args(&v))
-    };
-    let init = keys("init", &[]);
-    assert_eq!(init.code, 0, "{}", init.report);
-
-    let cfg = |db: &str| PoolConfig {
-        db: db.into(),
-        size: 2,
-        ..PoolConfig::from_env()
-    };
-    let m = ordo_crypto::master::open_sealed_master(std::path::Path::new(&master), PASS.as_bytes())
-        .expect("opens");
-    let provider = || {
-        let store = keystore::PgKeyStore::open(cfg(CONTROL)).expect("store");
-        ordo_crypto::LocalKeyProvider::from_master(m, Box::new(store))
-    };
-    let space = SpaceId("acme".into());
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-
-    // As `std.space.create` leaves a tenant: the directory in the control
-    // database names the tenant's own, and its rows are there.
-    let own = cfg(TENANT);
-    let sealed = rt.block_on(async {
-        let control = Pool::connect(cfg(CONTROL)).await.expect("control");
-        spacedb::ensure_table(&control).await.expect("$spacedb");
-        let to = spacedb::DbAttachment {
-            host: own.host.clone(),
-            port: own.port,
-            user: own.user.clone(),
-            db: TENANT.into(),
-            credential: "$deployment".into(),
-            custody: spacedb::DbCustody::PlatformManaged,
-            attached_at: 1,
-            attached_by: "user:ada".into(),
-        };
-        spacedb::attach(&control, &space, &to)
-            .await
-            .expect("attached");
-
-        let tenant = Pool::connect(own.clone()).await.expect("tenant");
-        tenant.ensure_platform_tables().await.expect("tables");
-        let p = provider();
-        let lease = p.release(&space, Purpose::Write, "seed").expect("lease");
-        let handle = p.mint_sealed_ref(&lease, 1).expect("handle");
-        let sealed = p
-            .seal_at(&lease, "orders", "memo", Anchor::Row("ord_1"), b"live")
-            .expect("sealed");
-        tenant
-            .rows(&ordo_crypto::sealed::insert_sql(
-                &space,
-                &handle,
-                1,
-                "orders",
-                "memo",
-                "row:ord_1",
-                "cg_seed",
-                &sealed,
-            ))
-            .await
-            .expect("seeded");
-        sealed
-    });
-
-    let rotated = keys("rotate", &["--reason", "exposure"]);
-    assert_eq!(rotated.code, 0, "{}", rotated.report);
-    let refused = keys("destroy", &["--epoch", "1", "--confirm", "acme:1"]);
-
-    let p = provider();
-    let lease = p.release(&space, Purpose::Read, "check").expect("lease");
+    let p = t.provider();
+    let lease = p
+        .release(&SpaceId("acme".into()), Purpose::Read, "check")
+        .expect("lease");
     assert_eq!(
-        p.open_at(&lease, "orders", "memo", Anchor::Row("ord_1"), &sealed)
+        p.open_at(&lease, "orders", "memo", Anchor::Row("ord_1"), &t.sealed)
             .expect("the tenant's live value still opens"),
         b"live",
     );
     assert_eq!(refused.code, 1, "{}", refused.report);
-    for needle in ["`acme`", TENANT, "Nothing was destroyed"] {
+    t.says_why(&refused.report);
+}
+
+/// `reseal` answered "nothing to re-seal" for the same tenant.
+#[test]
+fn reseal_refuses_a_tenant_whose_rows_are_in_its_own_database() {
+    let t = OwnDatabase::new("own_reseal");
+    let refused = t.keys("reseal", &[]);
+    assert!(
+        !refused.report.contains("nothing to re-seal"),
+        "{}",
+        refused.report
+    );
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    t.says_why(&refused.report);
+}
+
+/// `status` called the same tenant's old epoch "destroyable". It still says
+/// which epochs there are, and that it cannot count what is under them.
+#[test]
+fn status_counts_nothing_for_a_tenant_whose_rows_are_in_its_own_database() {
+    let t = OwnDatabase::new("own_status");
+    let status = t.keys("status", &[]);
+    assert!(!status.report.contains("destroyable"), "{}", status.report);
+    assert_eq!(status.code, 0, "{}", status.report);
+    for needle in ["current  epoch 2", "epochs   1, 2"] {
         assert!(
-            refused.report.contains(needle),
+            status.report.contains(needle),
             "{needle}: {}",
-            refused.report
+            status.report
         );
     }
-    std::fs::remove_dir_all(&d).ok();
+    t.says_why(&status.report);
 }
 
 // ── seal-master --from-env ───────────────────────────────────────────────

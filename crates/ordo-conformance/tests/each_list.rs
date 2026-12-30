@@ -506,6 +506,36 @@ fn a_part_may_sit_inside_a_larger_value() {
     );
 }
 
+/// An element's money computes as money, as an op's own parameter does.
+#[test]
+fn an_elements_money_computes_as_money() {
+    let f = program(
+        "op lines($fee: money(2), $l: list of { n: int, price: money(2) }) =\n  $l each ->\n    \
+         set entries { n: $l.n, price: $l.price * $l.n + $fee }\n",
+    )
+    .expect("registers");
+    let pg = Pg::scoped("ordo_each_list_money");
+    f.reset(&pg).expect("fresh database");
+    let l = list(serde_json::json!([{"n": 2, "price": "10.50"}, {"n": 3, "price": "4"}]));
+    write(
+        &f,
+        &pg,
+        &mut WriteLog::new(),
+        &format!("lines($fee: 0.25, $l: {l})"),
+    )
+    .expect("applies");
+    assert_eq!(
+        rows(&pg, "SELECT price FROM entries ORDER BY n"),
+        ["2125", "1225"]
+    );
+    refused(
+        "op w($l: list of { a: money(2), b: money(2) }) =\n  $l each ->\n    \
+         set entries { n: 1, price: $l.a * $l.b }\n",
+        "implicit_rounding",
+        &["round(x, 2)"],
+    );
+}
+
 /// A caller that is not the door meets the same refusals.
 #[test]
 fn weights_with_nothing_to_split_among_are_refused_without_the_door() {

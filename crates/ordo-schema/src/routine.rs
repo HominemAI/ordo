@@ -625,7 +625,8 @@ pub fn visit_write(stmt: &WriteStmt, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+/// Every expression in `e`, itself first.
+pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match e {
         Expr::Neg { expr, .. } => visit_expr(expr, f),

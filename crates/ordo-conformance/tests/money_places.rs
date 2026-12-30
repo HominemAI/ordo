@@ -290,3 +290,158 @@ fn a_decimal_into_money_needs_round() {
         .expect_err("half a price may not be whole cents");
     assert!(e.to_string().contains("implicit_rounding"), "{e}");
 }
+
+// ── a money parameter in arithmetic ──────────────────────────────────────
+
+/// The op `sum` over `$a`, `$b` and `$t` (money(2)), `$y` (money(0)), `$n`
+/// (int), writing `field` from `value`.
+fn sum_op(field: &str, value: &str) -> String {
+    let field = match field {
+        "price" => format!("price: {value}"),
+        other => format!("price: 1, {other}: {value}"),
+    };
+    format!(
+        "{FIXTURE}\n{CLUSTER}\nop sum($a: money(2), $b: money(2), $y: money, $n: int) =\n  \
+         set items {{ name: \"s\", {field} }}\n"
+    )
+}
+
+/// **A money parameter is money in arithmetic, however its amount is
+/// spelled.** `$a * 2` registered, and a call with `10.50` answered
+/// `implicit_rounding`: the parameter was typed by its spelling, a decimal.
+/// A regression is an op that registers and refuses an ordinary amount.
+#[test]
+fn a_money_parameter_computes_as_money() {
+    let pg = db("ordo_money_param");
+    for (field, value, want) in [
+        ("price", "$a * 2", "2100"),
+        ("price", "2 * $a", "2100"),
+        ("price", "$a * $n", "3150"),
+        ("price", "$a + 5", "1550"),
+        ("price", "$a + $n", "1350"),
+        ("price", "$a + $b", "1275"),
+        ("price", "$a - $b", "825"),
+        ("price", "-$b + $a", "825"),
+        ("price", "$a + 0.01", "1051"),
+        ("price", "least($a, $b)", "225"),
+        ("price", "cond($n > 1 -> $a, 0)", "1050"),
+        ("price", "round($a * 0.5, 2)", "525"),
+        ("price", "round($a / $n, 2)", "350"),
+        ("price", "round($a * $b, 2)", "2363"),
+        ("rate", "$a * 2", "21.0000"),
+        // Bare money beside money(2) is whole dollars, as it always was.
+        ("price", "$y * 2", "1400"),
+        ("yen", "$y * 2", "14"),
+    ] {
+        let f = Fixture::from_source(&sum_op(field, value), SEED)
+            .unwrap_or_else(|e| panic!("`{field}: {value}` registers: {e}"));
+        f.reset(&pg).expect("seeded");
+        let mut log = WriteLog::new();
+        for call in [
+            "sum($a: 10.50, $b: 2.25, $y: 7, $n: 3)",
+            "sum($a: 10.5, $b: 2.250, $y: 7.00, $n: 3)",
+        ] {
+            let id = add(&f, &pg, &mut log, call);
+            assert_eq!(col(&pg, &id, field), want, "`{field}: {value}` by {call}");
+        }
+    }
+}
+
+/// Past 32 bits of cents, and spelled without its places.
+#[test]
+fn a_money_parameter_computes_at_any_size() {
+    let pg = db("ordo_money_param_size");
+    let src = sum_op("fee", "$a * 3");
+    let f = Fixture::from_source(&src, SEED).expect("registers");
+    f.reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    for (a, want) in [
+        ("10", "3000"),
+        ("10.00", "3000"),
+        ("-0.05", "-15"),
+        ("20000000.01", "6000000003"),
+    ] {
+        let call = format!("sum($a: {a}, $b: 0, $y: 0, $n: 1)");
+        let id = add(&f, &pg, &mut log, &call);
+        assert_eq!(col(&pg, &id, "fee"), want, "{call}");
+    }
+}
+
+/// A value no amount could land is refused when the op registers, and the
+/// refusal says what to write. Each of these registered and refused calls.
+#[test]
+fn a_money_parameter_that_can_never_land_does_not_register() {
+    for (field, value, class, says) in [
+        ("price", "$a * $b", "implicit_rounding", "round(x, 2)"),
+        (
+            "price",
+            "$a + $y",
+            "money_places_mismatch",
+            "round(x * 1.0, 2)",
+        ),
+        ("yen", "yen + $a * 2", "money_places_mismatch", "money(2)"),
+        ("yen", "$a * 2", "money_places_mismatch", "money(2)"),
+        // Refused before this, and still.
+        ("price", "$a * 1.5", "implicit_rounding", "round(x, 2)"),
+        ("price", "$a / 2", "implicit_rounding", "round(x, 2)"),
+    ] {
+        let src = if value.starts_with("yen") {
+            format!(
+                "{FIXTURE}\n{CLUSTER}\nop sum($i: id, $a: money(2)) =\n  \
+                 set items {{ id: $i, {field}: {value} }}\n"
+            )
+        } else {
+            sum_op(field, value)
+        };
+        let e = match Fixture::from_source(&src, SEED) {
+            Ok(_) => panic!("`{field}: {value}` registered"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains(class) && e.contains(says), "`{value}`: {e}");
+        assert!(e.contains("`sum`"), "names the op: {e}");
+    }
+}
+
+/// Two neighbours that already answered, held where they were. A whole
+/// `money(2)` amount adds to a money of fewer places and one with cents is
+/// refused; a condition compares in dollars and stores nothing.
+#[test]
+fn a_money_parameter_beside_other_places_and_in_a_condition() {
+    let f = Fixture::from_source(
+        &format!(
+            "{FIXTURE}\n{CLUSTER}\n{OPS}\n\
+             op addYen($i: id, $a: money(2)) =\n  set items {{ id: $i, yen: yen + $a }}\n\
+             op zero($a: money(2)) unbounded =\n  set items(price < $a * 2) {{ fee: 0 }}\n"
+        ),
+        SEED,
+    )
+    .expect("registers");
+    let pg = db("ordo_money_param_places");
+    f.reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    let i = add(&f, &pg, &mut log, r#"addItem($name: "a", $price: 20.99)"#);
+    f.run_write_as(
+        &pg,
+        &mut log,
+        &format!(r#"addYen($i: "{i}", $a: 7.00)"#),
+        ANA,
+    )
+    .expect("a whole amount");
+    assert_eq!(col(&pg, &i, "yen"), "7");
+    let e = f
+        .run_write_as(
+            &pg,
+            &mut log,
+            &format!(r#"addYen($i: "{i}", $a: 7.50)"#),
+            ANA,
+        )
+        .expect_err("half a yen");
+    assert!(e.starts_with("money_places_mismatch"), "{e}");
+
+    f.run_write_as(&pg, &mut log, "zero($a: 10.49)", ANA)
+        .expect("runs");
+    assert_eq!(col(&pg, &i, "fee"), "150", "20.99 is not under 20.98");
+    f.run_write_as(&pg, &mut log, "zero($a: 10.50)", ANA)
+        .expect("runs");
+    assert_eq!(col(&pg, &i, "fee"), "0", "20.99 is under 21.00");
+}

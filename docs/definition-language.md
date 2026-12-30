@@ -200,6 +200,13 @@ duration comparability is ruled below.)
 > `round`/`floor`/`ceil` is read in major units (`price * 0.01` at places
 > 2), so `round(price * 0.08, 2)` is a tax to the cent and lands in a
 > `money(2)` slot. `round(x, n)` lands in `money(p)` when `n <= p`.
+> In a write's values a `money(p)` parameter, or a list element's `money(p)`
+> field, follows the same rules, however its amount is spelled:
+> `price: $fee * 2` is a money. A whole amount may also meet money of other
+> places, so a bare `money` parameter adds whole dollars to a `money(2)`
+> field (`balance + $amount`). A value that can land for no amount is
+> refused at registration: `price: $a * $b` is `implicit_rounding`, and
+> `price: $dollars + $yen` is `money_places_mismatch`.
 > `allocate` splits in the minor units of the total's places: `100.00` at
 > places 2 is `33.34 / 33.33 / 33.33`, `100` at places 0 is `34 / 33 / 33`.
 > Its one home is `$list each ->` ("Expression functions", §3).

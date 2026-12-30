@@ -25,7 +25,7 @@
 //! other condition ranges.
 
 use ordo_schema::{temporal, Schema};
-use ordo_sema::{Registry, SemaError};
+use ordo_sema::{MoneyParam, Registry, SemaError};
 use ordo_syntax::decl::{OpBody, OpDecl, ScalarTy, WriteStmt};
 use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
 
@@ -772,6 +772,100 @@ fn check_time_arithmetic(
     Ok(())
 }
 
+/// **A value computed from a money parameter must be one some call can
+/// write.** `price: $a * $b` is a decimal for every amount, so it is refused
+/// here and not at each call.
+///
+/// The value goes to the binder the call goes to, with a whole amount in
+/// each money parameter, spelled at its places as the wire spells money. A
+/// whole amount is the one that lands most easily, so what it is refused
+/// for, every amount spelled so is refused for.
+///
+/// Only the refusals about types count. The binder says others of a value
+/// the call would have filled in first (`order.id` of a `let`).
+fn check_money_params(
+    schema: &Schema,
+    op: &OpDecl,
+    money: &[(String, MoneyParam)],
+    e: &ordo_schema::Entity,
+    f: &ordo_schema::Field,
+    value: &Expr,
+) -> Result<(), SemaError> {
+    let money = |name: &str| money.iter().find(|(n, _)| n == name).map(|(_, m)| *m);
+    let mut reads_money = false;
+    ordo_schema::routine::visit_expr(value, &mut |x| {
+        reads_money |= matches!(x, Expr::Param { name, .. } if money(name).is_some());
+    });
+    if !reads_money {
+        return Ok(());
+    }
+    let params: Vec<(String, Expr)> = op
+        .params
+        .iter()
+        .filter(|p| p.list.is_none())
+        .map(|p| (p.name.name.clone(), sample(p.ty, value.span())))
+        .collect();
+    let slot = f.ty.value_ty();
+    match ordo_sema::write_value_expr(schema, &e.name, value, &params, &money, Some(""), slot) {
+        Err(why)
+            if matches!(
+                why.code,
+                "implicit_rounding"
+                    | "money_places_mismatch"
+                    | "param_type_mismatch"
+                    | "argument_type_mismatch"
+            ) =>
+        {
+            Err(SemaError {
+                message: format!(
+                    "`{}` writes `{}.{}`, and no call could: {}",
+                    op.name.name, e.name, f.name, why.message
+                ),
+                ..why
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A value of `ty` as a call binds one.
+fn sample(ty: ScalarTy, span: Span) -> Expr {
+    let whole = |places: u8| match places {
+        0 => Expr::IntLit { value: 1, span },
+        p => Expr::DecimalLit {
+            digits: format!("1.{}", "0".repeat(p.into())),
+            span,
+        },
+    };
+    match ty {
+        ScalarTy::Int => whole(0),
+        ScalarTy::Money(p) | ScalarTy::Decimal(p) => whole(p),
+        ScalarTy::Bool => Expr::BoolLit { value: true, span },
+        ScalarTy::Date => Expr::DateLit {
+            y: 2000,
+            m: 1,
+            d: 1,
+            span,
+        },
+        ScalarTy::Datetime | ScalarTy::Duration(_) => {
+            let text = Expr::StrLit {
+                value: match ty {
+                    ScalarTy::Duration(unit) => format!("1{}", unit.as_str()),
+                    _ => "2000-01-01T00:00:00Z".into(),
+                },
+                span,
+            };
+            ordo_sema::param_literal(&text, ty).unwrap_or(text)
+        }
+        ScalarTy::Text | ScalarTy::Id | ScalarTy::Json | ScalarTy::Uri | ScalarTy::Blob => {
+            Expr::StrLit {
+                value: String::new(),
+                span,
+            }
+        }
+    }
+}
+
 pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaError> {
     let mut names: Vec<&String> = registry.names().collect();
     names.sort();
@@ -783,6 +877,7 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
         // its part of a total.
         let mut op = op.clone();
         let splits = crate::each_list::lift_allocates(schema, &mut op)?;
+        let money = crate::each_list::money_params(&op, &splits);
         let op = &*crate::each_list::with_element_params(&op, &splits);
         let OpBody::Write(stmts) = &op.body else {
             continue;
@@ -867,6 +962,11 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
                         ),
                         span: sp,
                     });
+                }
+            }
+            for (n, v) in fields {
+                if let Some(f) = e.field(&n.name) {
+                    check_money_params(schema, op, &money, e, f, v)?;
                 }
             }
 

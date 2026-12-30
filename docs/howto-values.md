@@ -104,6 +104,7 @@ op addItem($price: money(2)) =
 - An `int` beside a money is in dollars too: `price > 30` means $30.00.
 - A literal with more places than the field holds is refused in a parameter, a write or a default, class `implicit_rounding`: `29.999` does not fit `money(2)`. In a filter it is compared exactly instead, because a comparison stores nothing.
 - Money with different places does not mix: `money(2)` beside `money(0)` is `money_places_mismatch`.
+- A `money` parameter is money in a write's arithmetic: `price: $fee * 2` with `$fee: money(2)` stores 21.00 for `10.50`. A value no amount could write, such as `price: $fee * $fee`, is refused when the op registers.
 - Bare `money` is `money(0)`: whole units. Programs written before places existed keep their meaning, and `29.99` against one is refused.
 
 **Changing a field's places.** `ordo evolve` refuses a change of places until you state `--places <entity>.<field>=rescale|keep` (25aa).

@@ -1403,11 +1403,69 @@ pub struct WriteValue {
 /// slot is `param_type_mismatch`, in both cases without this path knowing
 /// anything about either rule.
 ///
-/// `params` are the bound values. `money` answers the places of one that is
-/// money whatever it is used with: an element's part of a total
-/// (`ordo_plan::each_list`). A caller's own money parameter is a literal
-/// here, and becomes money where it meets some.
+/// `params` are the bound values, and `money` says which of them are money
+/// ([`MoneyParam`]).
+///
+/// A caller's own money parameter is first read as the amount it was
+/// written as, which is how bare `money` meets a `money(2)` field
+/// (`balance + $amount` adds whole dollars). Where that reading is refused
+/// it is read as money of its declared places, so `$fee * 2` is money for
+/// `10.50` as it is for `10`. Both readings are exact, so where both bind
+/// they are the same amount. Where neither binds, the refusal is the
+/// second's: it names the declared type and not how the amount was spelled.
 pub fn write_value_expr(
+    schema: &Schema,
+    entity: &str,
+    value: &Expr,
+    params: &[(String, Expr)],
+    money: &dyn Fn(&str) -> Option<MoneyParam>,
+    caller: Option<&str>,
+    declared: ScalarTy,
+) -> Result<WriteValue, SemaError> {
+    let part = |name: &str| match money(name) {
+        Some(MoneyParam::Part(p)) => Some(p),
+        _ => None,
+    };
+    let every = |name: &str| match money(name) {
+        Some(MoneyParam::Part(p) | MoneyParam::Declared(p)) => Some(p),
+        None => None,
+    };
+    // A bare `money` sent as `7.00` is the amount `7`.
+    let whole: Vec<(String, Expr)> = params
+        .iter()
+        .map(|(name, v)| match (money(name), fold_neg_lit(v)) {
+            (Some(MoneyParam::Declared(0)), v @ Expr::DecimalLit { .. }) => {
+                let span = v.span();
+                let v =
+                    ordo_syntax::numeric::literal_minor_units(&v, 0).map_or(v, |n| Expr::IntLit {
+                        value: n.into(),
+                        span,
+                    });
+                (name.clone(), v)
+            }
+            (_, v) => (name.clone(), v),
+        })
+        .collect();
+    let as_written = write_value_as(schema, entity, value, &whole, &part, caller, declared);
+    if as_written.is_err() && params.iter().any(|(n, _)| part(n) != every(n)) {
+        return write_value_as(schema, entity, value, params, &every, caller, declared);
+    }
+    as_written
+}
+
+/// A parameter that is money, and its places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoneyParam {
+    /// An element's part of a total (`ordo_plan::each_list`): money whatever
+    /// it is used with.
+    Part(u8),
+    /// One an author declared `money(p)`.
+    Declared(u8),
+}
+
+/// [`write_value_expr`] under one reading: `money` answers the places of a
+/// parameter bound as money, and any other is typed by its literal.
+fn write_value_as(
     schema: &Schema,
     entity: &str,
     value: &Expr,
@@ -1456,8 +1514,8 @@ pub fn write_value_expr(
             )
         })?;
         let lit = BExpr::Lit { value: v, ty };
-        // A part is money in arithmetic, as a money field is: its spelling
-        // (`33.34`, a decimal) does not decide that.
+        // Money in arithmetic, as a money field is: its spelling (`33.34`,
+        // a decimal) does not decide that.
         let lit = match money(name) {
             Some(p) if is_numeric_lit(&lit) => money_lit(lit, p, span)?,
             _ => lit,

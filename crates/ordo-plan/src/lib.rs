@@ -2470,6 +2470,16 @@ impl Planner {
                     // SQLSTATE 22012, which `ordo-exec` types.
                     return Ok(at_scale(&format!("({l})::numeric / ({r})::numeric")));
                 }
+                // Two literals small enough for `int4` are computed in it, and
+                // `2000000001 * 3` cents would be out of range. A column is
+                // `bigint` already and widens the other side.
+                let literal = |e: &BExpr| matches!(e, BExpr::Lit { .. });
+                let whole = matches!(ty, ScalarTy::Int | ScalarTy::Money(_));
+                let l = if whole && literal(lhs) && literal(rhs) {
+                    format!("({l})::bigint")
+                } else {
+                    l
+                };
                 // `+` doubles as concatenation; the type the binder inferred
                 // is what decides which operator this actually is.
                 let sym = match (op, ty) {

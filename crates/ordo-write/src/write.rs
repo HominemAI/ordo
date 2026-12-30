@@ -4515,7 +4515,7 @@ impl Fixture {
             &e.name,
             expr,
             params,
-            &|name| params.part(name),
+            &|name| params.money(name),
             Some(caller),
             f.ty.value_ty(),
         )

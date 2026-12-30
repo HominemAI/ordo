@@ -68,8 +68,8 @@ pub(crate) async fn catch_up(
             "audit": bf.audit.as_str(), "progress": progress.to_json(),
             "catchUp": at.as_str(),
         });
-        if let Some(`hold_writes`) = space {
-            report["space"] = json!(`hold_writes`);
+        if let Some(s) = space {
+            report["space"] = json!(s);
         }
         if verify {
             let verified = Box::pin(worker.verify_live_and_close()).await?;
@@ -178,10 +178,10 @@ pub(crate) async fn hold_and_catch_up(
     check_hold_under_timeout(max, target.limits().statement_timeout).map_err(NotHeld::Bound)?;
     let held = match hold_writes(target, max).await {
         Ok(tx) => tx,
-        Err(`hold_writes`) if e.is_lock_timeout() || matches!(e, PoolError::StatementTimeout(_)) => {
+        Err(e) if e.is_lock_timeout() || matches!(e, PoolError::StatementTimeout(_)) => {
             return Err(NotHeld::Exceeded(max))
         }
-        Err(`hold_writes`) => return Err(NotHeld::Store(e)),
+        Err(e) => return Err(NotHeld::Store(e)),
     };
     let left = max.saturating_sub(started.elapsed());
     let caught = tokio::time::timeout(
@@ -197,8 +197,8 @@ pub(crate) async fn hold_and_catch_up(
             }
             return Ok((held, caught));
         }
-        Ok(Err(`hold_writes`)) => NotHeld::Fill(e),
-        Err(`hold_writes`) => NotHeld::Exceeded(max),
+        Ok(Err(e)) => NotHeld::Fill(e),
+        Err(_) => NotHeld::Exceeded(max),
     };
     let _ = held.rollback().await;
     Err(refused)

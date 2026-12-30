@@ -170,6 +170,13 @@ pub const WORKER_QUARANTINE_AFTER: Number =
     Number::new("ORDO_WORKER_QUARANTINE_AFTER", Unit::Count, 10)
         .at_least(2)
         .at_most(1000);
+/// The longest wait between two tries of a worker past
+/// [`WORKER_QUARANTINE_AFTER`]. 0 stops such a worker until the next restart.
+pub const WORKER_RETRY_MAX: Number = Number::new("ORDO_WORKER_RETRY_MAX_SECS", Unit::Secs, 900)
+    .at_least(5)
+    .at_most(DAY)
+    .or_zero()
+    .hint("0 stops a worker that keeps failing until the next restart");
 pub const WORKER_BUSY_RAISE: Number = Number::new("ORDO_WORKER_BUSY_RAISE_SECS", Unit::Secs, 60)
     .at_least(5)
     .at_most(3600);
@@ -348,6 +355,7 @@ pub static NUMBERS: &[Number] = &[
     TRIGGERS_BUSY_WAIT,
     TRIGGERS_TURN_WAIT,
     WORKER_QUARANTINE_AFTER,
+    WORKER_RETRY_MAX,
     WORKER_BUSY_RAISE,
     WORKER_SHUTDOWN_GRACE,
     SHARE_MAX,

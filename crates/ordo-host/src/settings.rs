@@ -2190,6 +2190,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"2 to 1000"#,
     ),
     s(
+        "ORDO_WORKER_RETRY_MAX_SECS",
+        "Workers and periods",
+        r#"900 s"#,
+        r#"0 or 5 to 86400"#,
+    ),
+    s(
         "ORDO_WORKER_BUSY_RAISE_SECS",
         "Workers and periods",
         r#"60 s"#,

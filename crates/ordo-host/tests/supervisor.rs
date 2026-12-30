@@ -736,7 +736,9 @@ async fn a_panicking_worker_is_restarted_and_does_not_poison_the_door() {
 ///
 /// The backoff *unit* is shrunk to 10ms so the tenth failure arrives in
 /// seconds; the sequence (`backoff_secs`) and the threshold are the
-/// production ones.
+/// production ones. `ORDO_WORKER_RETRY_MAX_SECS` is 0 here, which stops a
+/// quarantined worker for good;
+/// `a_quarantined_worker_keeps_trying_and_goes_on_by_itself` has the default.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_live() {
     use ordo_host::supervisor::{Timing, QUARANTINE_AFTER};
@@ -765,6 +767,7 @@ async fn a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_li
                 workers: vec![exploder.clone()],
                 timing: Timing {
                     backoff_unit: Duration::from_millis(10),
+                    retry_max: Duration::ZERO,
                     ..Timing::default()
                 },
                 ..Plan::default()
@@ -829,7 +832,7 @@ async fn a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_li
         "{deep}"
     );
 
-    // Quarantine is a stop: no eleventh attempt.
+    // At 0 quarantine is a stop: no eleventh attempt.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(exploder.0.load(Ordering::SeqCst), QUARANTINE_AFTER);
 
@@ -1825,6 +1828,70 @@ async fn a_database_busy_past_the_setting_is_raised_once_shown_on_health_deep_an
     assert!(deep().await["database"]["busy"].is_null());
     assert!(metrics.render_prometheus().contains(RAISED));
     server.abort();
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Fails its first `0` passes, then works.
+struct Heals(u64, AtomicU64);
+
+impl Worker for Heals {
+    fn name(&self) -> &'static str {
+        "test.heals"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(20))
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if self.1.fetch_add(1, Ordering::SeqCst) < self.0 {
+                return Err("for the test".into());
+            }
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// Owner, 2026-12-30: "Retries should be allowed for the possibility of
+/// self-heal." A worker fails more often than quarantine takes, says so with
+/// the time of its next try, and then works again with no restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quarantined_worker_keeps_trying_and_goes_on_by_itself() {
+    let past = ordo_host::supervisor::QUARANTINE_AFTER + 3;
+    let (_, _, sup) = on_one_connection(
+        "ordo_rt_sup_heals",
+        vec![Arc::new(Heals(past, AtomicU64::new(0)))],
+        Duration::from_secs(60),
+    )
+    .await;
+    let worker = || sup.health()["test.heals"].clone();
+    let mut shown = serde_json::Value::Null;
+    let quarantined = wait_for(Duration::from_secs(20), || {
+        shown = worker();
+        shown["quarantined"] == true
+    })
+    .await;
+    assert!(quarantined, "{shown}");
+    assert_eq!(shown["enabled"], true, "it is still running: {shown}");
+    assert!(shown["next_try_secs"].as_u64() > Some(0), "{shown}");
+    assert!(shown["failing_since_secs"].as_u64() > Some(0), "{shown}");
+    assert!(
+        shown["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("for the test")),
+        "{shown}"
+    );
+
+    let heals = wait_for(Duration::from_secs(20), || {
+        worker()["units"].as_u64() > Some(1)
+    })
+    .await;
+    let after = worker();
+    assert!(heals, "it never ran again: {after}");
+    assert_eq!(after["failures"], past, "{after}");
+    assert_eq!(after["quarantined"], false, "{after}");
+    for gone in ["reason", "next_try_secs", "failing_since_secs"] {
+        assert!(after[gone].is_null(), "{gone} stayed: {after}");
+    }
     sup.shutdown(Duration::from_secs(5)).await;
 }
 

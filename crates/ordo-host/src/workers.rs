@@ -1386,6 +1386,9 @@ impl Worker for AccessRefresh {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
     }
+    fn keeps_its_period(&self) -> bool {
+        true
+    }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             crate::runtime::refresh_access(
@@ -1469,6 +1472,9 @@ impl Worker for SecondStepLevelsRefresh {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
     }
+    fn keeps_its_period(&self) -> bool {
+        true
+    }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let n = self.levels.load(&ctx.pool).await?;
@@ -1508,6 +1514,9 @@ impl Worker for PauseRefresh {
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
+    }
+    fn keeps_its_period(&self) -> bool {
+        true
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
@@ -1684,6 +1693,9 @@ impl Worker for SessionsRefresh {
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.every)
+    }
+    fn keeps_its_period(&self) -> bool {
+        true
     }
     fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {

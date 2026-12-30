@@ -1307,21 +1307,30 @@ counted, and the count starts over at it. The supervisor asks at each failure:
 asked only at the last one, a database that had just come back made the whole
 outage the worker's fault (2026-12-29).
 
-**After ten consecutive failures a worker is quarantined, not restarted
-forever.** It stops, and it is reported — `quarantined` on `/health/deep`
-beside the security drain's section, and a counter. Two reasons this is the
-right end state rather than an infinite loop:
+**After ten consecutive failures a worker is quarantined: it keeps trying,
+slowly.** Until 2026-12-30 it stopped for the life of the process, and only a
+restart brought it back. Owner, that day: "Retries should be allowed for the
+possibility of self-heal" and "Restarting a whole system for 1 worker is not
+effective design."
 
-- An infinite retry against a permanently broken dependency is a log flood
-  that hides every other fault, which is how an incident gets longer.
-- Stopping is **visible in the data**, not only in a log, and it is visible
-  in the right place. A quarantined `triggers.drain` stops advancing its
-  listener cursor, and a listener cursor pins the pruning floor and is
-  non-evictable by design (`triggers.rs:44-49`, `prune::ConsumerKind`). So a
-  broken listener shows up as a log that stops shrinking — the exact signal
-  §7's floor rule is built to produce, arriving without anyone adding a
-  second alarm. At-least-once is preserved throughout: nothing is dropped,
-  delivery is merely paused.
+- Each wait is twice the one before, past the worker's own tick, up to
+  `ORDO_WORKER_RETRY_MAX_SECS` (900). Less up to a fifth at random, so the
+  replicas do not try together. 0 restores the stop.
+- One pass that works puts the worker back on its cadence. The counter then
+  resets under the rule above.
+- The 4 workers that re-read the lists the door answers from keep their own
+  period (`Worker::keeps_its_period`). They are cheap reads and their age is
+  what matters.
+- `/health/deep` has `quarantined`, `reason`, `failing_since_secs` and
+  `next_try_secs`. The log has one line for each slow wait, so a dependency
+  that stays broken does not hide every other fault.
+- Nothing is dropped. A quarantined `triggers.drain` does not advance its
+  listener cursor, and that cursor pins the pruning floor
+  (`prune::ConsumerKind`): the log stops shrinking and delivery is late.
+- A follower's leader-only workers are not quarantined. The replica that
+  leads runs them and says how they do.
+
+The design is `docs/plan-host-jobs.md`.
 
 **The metrics**, on the existing registry. The first four are the counters the
 design named; the last two arrived with leadership failover (§3.5) and the
@@ -1720,7 +1729,8 @@ throughout and serves every request unaffected.
 | write → handler, `finish_run`ed, nothing stubbed | `a_write_through_the_door_reaches_a_run_handler` |
 | no handler ⇒ the runner does not start, and the census says why | `without_a_run_handler_the_runner_does_not_start` |
 | panic caught, restarted on `backoff_secs`, counted as `reason="panic"`, and the door's metrics registry still works | `a_panicking_worker_is_restarted_and_does_not_poison_the_door` |
-| quarantine after ten, `enabled: false` with a reason, `/health/live` 200 and an op succeeding throughout, over a real socket | `a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_live` |
+| quarantine after ten, then slow tries, and back on its cadence with no restart | `a_quarantined_worker_keeps_trying_and_goes_on_by_itself` |
+| with `ORDO_WORKER_RETRY_MAX_SECS=0`: quarantine after ten, `enabled: false` with a reason, `/health/live` 200 and an op succeeding throughout, over a real socket | `a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_live` |
 | leadership fails over, and a killed lock session is noticed | `leadership_fails_over_between_two_supervisors` |
 | a named schedule fires once per period | `secevent_retain_claims_its_own_schedule_once_per_period`, `secevent_checkpoint_claims_its_own_schedule_once_per_period` |
 | orphaned listener cursors are reported and never acted on | `an_orphaned_listener_cursor_is_reported_and_left_alone` |

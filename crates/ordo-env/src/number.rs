@@ -65,6 +65,8 @@ pub struct Number {
     pub floor: u64,
     /// The most it may be; `u64::MAX` is no cap.
     pub cap: u64,
+    /// 0 is taken too, below the floor: it turns the thing off.
+    pub zero: bool,
     /// What else a refusal says: why the range, or what to set instead.
     pub hint: &'static str,
 }
@@ -78,6 +80,7 @@ impl Number {
             unset: Unset::Is(default),
             floor: 0,
             cap: u64::MAX,
+            zero: false,
             hint: "",
         }
     }
@@ -99,6 +102,11 @@ impl Number {
         Number { cap, ..self }
     }
 
+    /// 0 is taken as well as the range: it turns the thing off.
+    pub const fn or_zero(self) -> Number {
+        Number { zero: true, ..self }
+    }
+
     pub const fn hint(self, hint: &'static str) -> Number {
         Number { hint, ..self }
     }
@@ -106,11 +114,16 @@ impl Number {
     /// The values it takes, as `docs/settings.md` writes them. `None` when
     /// any whole number is taken.
     pub fn range(&self) -> Option<String> {
-        match (self.floor, self.cap) {
-            (0, u64::MAX) => None,
-            (floor, u64::MAX) => Some(format!("{floor} or more")),
-            (floor, cap) => Some(format!("{floor} to {cap}")),
-        }
+        let range = match (self.floor, self.cap) {
+            (0, u64::MAX) => return None,
+            (floor, u64::MAX) => format!("{floor} or more"),
+            (floor, cap) => format!("{floor} to {cap}"),
+        };
+        Some(if self.zero {
+            format!("0 or {range}")
+        } else {
+            range
+        })
     }
 
     /// The number `raw` gives: `None` when it is unset or empty.
@@ -119,7 +132,7 @@ impl Number {
             return Ok(None);
         };
         match raw.parse::<u64>() {
-            Ok(n) if (self.floor..=self.cap).contains(&n) => Ok(Some(n)),
+            Ok(n) if (self.floor..=self.cap).contains(&n) || (self.zero && n == 0) => Ok(Some(n)),
             _ => Err(BadSetting {
                 name: self.name,
                 detail: self.refusal(raw),
@@ -133,6 +146,7 @@ impl Number {
             (floor, u64::MAX) => format!(", {floor} or more"),
             (floor, cap) => format!(" from {floor} to {cap}"),
         };
+        let zero = if self.zero { ", or 0" } else { "" };
         let unset = match self.unset {
             Unset::Is(n) => format!("the default, {n}"),
             Unset::Means(words) => words.to_string(),
@@ -143,7 +157,7 @@ impl Number {
             format!(". {}", self.hint)
         };
         format!(
-            "`{raw}` is not a whole number{}{range}; unset it for {unset}{hint}",
+            "`{raw}` is not a whole number{}{range}{zero}; unset it for {unset}{hint}",
             self.unit.of()
         )
     }
@@ -289,6 +303,22 @@ mod tests {
             Some("1 or more")
         );
         assert_eq!(Number::new("ORDO_X", Unit::Count, 5).range(), None);
+    }
+
+    #[test]
+    fn a_setting_that_0_turns_off_takes_0_and_still_refuses_what_is_under_its_floor() {
+        let max = Number::new("ORDO_X_SECS", Unit::Secs, 900)
+            .at_least(5)
+            .at_most(86_400)
+            .or_zero();
+        assert_eq!(max.from_raw(Some("0")), Ok(0));
+        assert_eq!(max.from_raw(Some("5")), Ok(5));
+        assert_eq!(max.range().as_deref(), Some("0 or 5 to 86400"));
+        assert_eq!(
+            max.from_raw(Some("4")).unwrap_err().detail,
+            "`4` is not a whole number of seconds from 5 to 86400, or 0; unset it for the \
+             default, 900"
+        );
     }
 
     #[test]

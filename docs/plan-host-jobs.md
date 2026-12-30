@@ -1,0 +1,251 @@
+# The host's background jobs: what each can break, and a design that shrinks it
+
+Board task: `a-quarantined-worker-has-no-way`. The analysis (sections 1 to 3) was read from the code at 7282c738 on 2026-12-30, before any of it was built, and its line numbers are of that commit.
+
+## 0. What is ruled and what is built
+
+Owner, 2026-12-30:
+
+- "Retries should be allowed for the possibility of self-heal."
+- "Restarting a whole system for 1 worker is not effective design."
+- A replica whose list of revoked sessions, members or paused tenants is stale stops taking traffic: "yes, as long as others are serving correctly." So it leaves traffic only while at least 1 other replica is fresh. If every replica is stale, or there is 1 replica, it keeps serving and the state is recorded. A setting keeps it serving regardless.
+- A leader whose leader-only job keeps failing gives leadership to another replica, once per replica per job: "yes".
+- A stale security list is written to the deployment's security events: "yes". 2 entries per episode: went stale, and recovered.
+- The split-out jobs are `sessions.sweep`, `live-updates.refresh` and `quotas.refresh`: "ok".
+- The word `quarantined` stays on health and now means retrying slowly. Health says when the next try is: "ok".
+
+| Change | State |
+|---|---|
+| C1 readiness asks about freshness | session 1 |
+| C2 a failing job keeps trying | session 1 |
+| C3 one tenant fails alone | session 1 |
+| C4 what protects is split from what tidies | session 1 |
+| C5 `usage.flush` puts back what it did not write | session 1 |
+| C6 a failing leader steps down | not built |
+| C7 a failed scheduled pass is owed | not built |
+| C8 records of what was missed | not built, except the 2 security events of a stale list |
+| C9 any replica shows every replica | not built |
+
+## 1. How a job was run before this
+
+- One loop per job (`ordo-host/src/supervisor.rs:945`). A failed pass waits `min(backoff, the job's own tick)` (`:1224`).
+- 10 counted failures in a row (`ORDO_WORKER_QUARANTINE_AFTER`, floor 2, cap 1000) set `quarantined` and **end the loop** (`:1190-1202`, `:1079`). Nothing restarts it.
+- A failure while the deployment's own database does not answer is not counted (`:1177`). The check asks the deployment's database only, never a tenant's (`:1212`).
+- `/health/ready` answers 503 when **any** job is quarantined (`ordo-host/src/serve.rs:730-748`).
+- Leadership is one Postgres advisory lock for the whole supervisor (`:824-866`). Every leader-only job shares it.
+- A job on a named schedule is claimed before it runs (`:982`, `ordo-pool/src/jobs.rs:188` sets `next_due = now + period`). A pass that then fails is not tried again until the next period. Only a busy pass is owed (`:1019-1020`).
+
+## 2. The jobs
+
+"All" means every replica runs it. "Leader" means the replica holding the lock.
+
+| Job | What it does | Runs | Unit | While it is down | Worst finding |
+|---|---|---|---|---|---|
+| `triggers.drain` | reads each tenant's command log into batches | All, tick 1 s | per tenant, per listener | no routine woken by a change fires; each tenant's log stops shrinking | one tenant's error aborts the pass for every tenant after it (`ordo-host/src/routines.rs:468,475,493,500`); 10 s of that quarantines it on every replica (F1) |
+| `triggers.batch` | closes due batches into runs | All, tick 1 s | one transaction for every tenant | debounced routines never fire | one transaction for all tenants (`ordo-host/src/workers.rs:175-178`); a batch row that does not parse is skipped forever with no record (`ordo-exec/src/triggers.rs:404`) |
+| `triggers.clock` | fires due clock routines, one run per tenant | Leader, tick 1 s | per routine, all tenants in one transaction | no scheduled routine fires, for every tenant | a failed tenant-list read is hidden and the schedule is still claimed: every tenant but the first loses that tick, no record (F3) |
+| `triggers.runner` / `triggers.renew` / `triggers.adopt` | claims and executes runs; renews claims | All | per run | routines stop on that replica; other replicas take the runs | has its own dead letters and put-back. `triggers.renew` never fails by design (`ordo-host/src/trigger_runs.rs:1105`). Not attacked further |
+| `tenant.catchup` | brings each tenant database to the program's version | All, 15 s | per database | tenants behind stay closed | none: a pass never errors, each held database is named in `$nodes` and on `/health/ready`. **The pattern to copy** |
+| `provisioning.reconciler` | marks a stale `provisioning` tenant `failed` | Leader, 60 s | one statement | a stuck provision is never shown as failed | shares the leader's fate (F2) |
+| `tenants.setup.sweep` | restarts stalled setups of a person's own tenant | All, lease per tenant | per tenant | stalled setups stay stalled on this replica; others continue | one `mark_stuck` failure aborts the sweep before the not-ready map is replaced (`ordo-host/src/tenant_ops/create.rs:1059`) |
+| `tenant.erased` | drops a deleted tenant's database | Leader, 60 s | per tenant, isolated | a deleted tenant's data stays on disk | a drop that keeps failing is one log line a minute, forever, and nothing else (`ordo-evolution/src/tenant_erased.rs:178`) |
+| `sessions.refresh` | re-reads the session deny list; also sweeps renewals and session policies | All, 15 s | one global read | **this replica keeps honouring sessions that were ended** | a failed sweep of old renewals stops the deny list being re-read (F4) |
+| `access.refresh` | rebuilds the door from every tenant's members; also refreshes the live-update bus | All, 30 s | per tenant database, isolated, with a grace | **this replica keeps serving removed or suspended members** | a failed bus refresh counts as the job failing (`ordo-host/src/workers.rs:1402-1405`) (F4) |
+| `tenants.pause.refresh` | re-reads which tenants are paused | All, 30 s | one global read | **this replica serves a paused tenant, or refuses a resumed one** | no age is kept, so the door cannot tell a list 30 s old from one 3 days old (F4) |
+| `second-step.levels.refresh` | re-reads each tenant's second-step level | All, 30 s | one global read | this replica applies an old second-step level | as above |
+| `tenant-origins.refresh` | re-reads tenants' CORS origins | All, 30 s | one global read | a new origin is refused on this replica | takes the replica out of traffic today (F5) |
+| `secevent.drain` | writes security events to the database | All, not supervised | per event | bounded loss, declared as `EventsDropped` | none: never quarantined by design (`ordo-host/src/runtime/supervisor.rs:644`) |
+| `secevent.checkpoint` | signs the head of every security stream | Leader, claim per period | per stream, isolated | removal from the end of a stream is undetectable for longer | the period is claimed before the work, so a failed pass waits a whole period |
+| `secevent.retain` | cuts security streams to their floor | Leader, claim per period | per stream, isolated | storage grows | as above |
+| `commandlog.checkpoint` | signs a marker at the head of the deployment's own log | Leader, claim per period | one space | no new cut point; pruning and restore witnesses stall | claim before work. Covers the boot space only (`ordo-host/src/workers.rs:291`); tenants' logs unverified |
+| `commandlog.attest` | publishes an attestation | Leader, claim per period | one space | unattested history grows | as above |
+| `commandlog.prune` | cuts the log to its floor (off by default) | Leader, hourly schedule | one space | log grows | a failed pass waits an hour |
+| `attest.deliver` | delivers attestations to webhooks | All | per delivery, with dead letters | tenants' webhooks go quiet | none found: per-delivery retry and `$attestdeadletters` exist |
+| `keys.reseal` | moves ciphertext off a retired key epoch | Leader, chunk per tick | one chunk | a retired key stays in use | covers `ctx.space` only (`ordo-host/src/workers.rs:892`); tenants unverified |
+| `blob.gc` | deletes unreferenced objects | Leader, hourly schedule | per database, per tenant, isolated | deleted files stay in storage (cost, and a deletion promise) | none in the pass. Records each pass in the tenant's security stream. **Second pattern to copy** |
+| `usage.flush` | writes this replica's in-memory usage counts; reloads quotas | All | per tenant row | usage is not billed; quotas go stale | counts are taken out of memory before they are written, so a failed write loses them (F6) |
+| `usage.rollup` | one usage row per tenant per period | Leader, schedule | per tenant, 64 a pass | usage for the period is not rolled up | one tenant's failed read aborts every tenant after it (`ordo-host/src/workers.rs:786-823`), and the pass is not retried until the next period |
+| `auth.ceremony.sweep` | deletes expired sign-in ceremonies | All, 60 s | one statement | a table grows | takes the replica out of traffic today (F5) |
+| `auth.recovery.sweep` | removes passkeys a recovery retired, after the contest window | All, 60 s | per recovery | retired passkeys and their public keys are kept past the window | whether a kept passkey can still sign in is unverified |
+| `accounts.removal`, `registrations.sweep`, `functions.runs.sweep`, mail | removal sweeps and the mail outbox | `registrations.sweep` is Leader; the rest unverified | unverified | deleted accounts' data kept; mail not sent | not read in full: **unverified** |
+
+## 3. Findings, worst first
+
+**F1. One tenant can take every replica out of traffic.**
+- `drain_pass` returns the first tenant's error (`ordo-host/src/routines.rs:468,475,493,500`). Tenants later in the list are not visited.
+- The failing tenant stays due, so every pass fails. `triggers.drain` ticks every second, so 10 failures take about 10 s.
+- A tenant database is not the deployment's database, so the "database is away" exemption does not apply (`ordo-host/src/supervisor.rs:1212`).
+- Every replica reads the same list in the same order, so every replica quarantines `triggers.drain`.
+- Each then answers 503 on `/health/ready` (`ordo-host/src/serve.rs:735`). Whole deployment out, until every replica restarts. And they will quarantine again after the restart if the tenant is still broken.
+- Unverified: which tenant errors reach these lines in practice. An unreachable tenant is already a miss (`routines.rs:455`); a connection that dies after `pool_of` is not.
+
+**F2. A quarantined leader keeps the lock.**
+- The loop ends (`supervisor.rs:1079`). The overseer keeps the lock while its session lives (`:830-842`) and never looks at the jobs.
+- That job is now stopped for the whole deployment. No follower can take it.
+- `/health/live` stays 200, so nothing restarts the replica.
+- A new leader after a restart starts with a clean count, so the old leader's knowledge is lost too.
+
+**F3. A missed clock tick leaves no record.**
+- `Tenants::list_created` hides a failed registry read and returns the first space alone (`routines.rs:620`). `triggers.clock` then claims the schedule and enqueues for that one space (`workers.rs:235-248`). Every other tenant silently loses the tick.
+- While `triggers.clock` is down, ticks pass. On return `claim_schedule` sets `next_due = now + period` (`ordo-pool/src/jobs.rs:188`): one run, no catch-up, no count of what was missed.
+
+**F4. The security refresh jobs fail open, and are tied to housekeeping.**
+- `sessions.refresh` re-reads the deny list, then sweeps renewals and session policies in the same pass (`workers.rs:1690-1706`). 10 failed sweeps end the loop, and the deny list is never read again on that replica.
+- `access.refresh` fails when the live-update bus refresh fails (`workers.rs:1402-1405`).
+- None of the 4 lists keeps the time it was last read. The door cannot refuse on age.
+- Today the only guard is the 503 from F5, which arrives about 100 s (sessions) or 180 s (access) after the first failure, and only if a readiness probe is wired.
+
+**F5. Readiness treats every job alike.**
+- A quarantined `auth.ceremony.sweep` (a table that grows) takes a replica out of traffic exactly as a dead deny list does (`serve.rs:735`).
+- On 1 of 3 replicas: the replica leaves the load balancer, is never restarted, and no other replica's health answer mentions it. Capacity drops by a third and nobody is told.
+- On all replicas at once (shared cause): full outage for a job that protects nothing.
+
+**F6. `usage.flush` loses counts.**
+- `usage_take()` empties the ledger (`ordo-metrics/src/metrics.rs:567`), then each row is written with `?` (`workers.rs:606-626`). A failed write drops that row and every row after it. Same in `on_shutdown` (`:656`).
+- Billing data lost with one log line.
+- The quota reload sits after the write (`:648`), so a failing write also freezes quotas.
+
+**F7. A scheduled job does not retry.**
+- `blob.gc`, `usage.rollup`, `commandlog.prune`: the schedule is claimed, the pass fails, and the next claim says "not due" (`supervisor.rs:979-1010`). The backoff sleeps and then nothing happens until the next period.
+- Same shape inside `commandlog.checkpoint`, `commandlog.attest`, `secevent.checkpoint`, `secevent.retain`, which claim their own tick first (`workers.rs:286,328`; `ordo-secstream/src/secdrain.rs:839`).
+- Beside the board's `workers-4-gaps-found-2026-12-27`, first bullet (the "more to do" case).
+
+**F8. A per-tenant miss floods the log.**
+- `triggers.drain` prints every unreachable tenant every second (`workers.rs:85-87`).
+
+## 4. The design
+
+Ordered by impact removed per effort. Sizes are agent sessions (AGENTS.md "Sizing work"). Each change is one PR and 1 to 2 CI rounds.
+
+### C1. Readiness asks about freshness, not about quarantine. Size S.
+- `/health/ready` fails `workers` only when one of the 4 lists the door answers from is older than a limit: the session deny list, the member list, the pause list, the second-step levels.
+- Each list records when it was last read. Readiness compares that to the limit. No job flag is read.
+- Every other failing job sets `status: degraded` on `/health/deep` and is named there. It never causes a 503.
+- Setting: `ORDO_REFRESH_STALE_SECS`, default 300. Floor: 2 times the longest of the refresh periods in force (boot refuses lower and names the value). Cap 86400.
+- To loosen: `ORDO_REFRESH_STALE_READY=serve` keeps the replica ready and marks it degraded. Default `not_ready`. The 503 text names both settings.
+- Files: `ordo-host/src/serve.rs` (`check_workers`), `ordo-signin/src/sessions.rs`, `ordo-host/src/runtime/access.rs`, `ordo-host/src/pause.rs`, `ordo-host/src/second_factors.rs`, `ordo-host/src/settings_declared.rs`, `docs/howto-operating.md`, `docs/settings.md`.
+- Tests: a failing `auth.ceremony.sweep` leaves `/health/ready` at 200 and `/health/deep` degraded. A deny list not read for longer than the limit gives 503 naming the list and the setting. With `serve`, 200 and degraded. One good read returns it to 200.
+- Removes F5, and the outage in F1.
+
+### C2. A failing job keeps trying; it never ends. Size M.
+- The loop no longer returns. After `ORDO_WORKER_QUARANTINE_AFTER` counted failures the wait keeps doubling past the job's own tick, up to a ceiling.
+- Setting: `ORDO_WORKER_RETRY_MAX_SECS`, default 900, floor 5, cap 86400. Each wait is spread by up to 20% at random so replicas do not retry in step.
+- The 4 refresh jobs of C1 never wait longer than their own period. They are cheap reads, and their age is what readiness measures.
+- One success puts the job back on its cadence, under the reset rule already there (`supervisor.rs:1048`).
+- `quarantined` stays in the health answer and means "past the limit, retrying slowly". Beside it: `failing_since_secs`, `next_try_secs`, and the last error in `reason`.
+- Log: one line when it passes the limit, one for each slow wait, one when it recovers.
+- 0 stops a quarantined job until the next restart, as before.
+- Files: `ordo-host/src/supervisor.rs` (`worker_loop`, `fail`, `retry_wait`), `ordo-host/src/worker.rs` (`Timing`), `settings_declared.rs`, `docs/plan-runtime.md` §3.3, `docs/howto-operating.md`.
+- Tests (`ordo-host/tests/supervisor.rs`): a job that fails 12 times then succeeds is running again with no restart. The wait never passes the ceiling. A refresh job that fails for a day logs about 100 lines, not 5760.
+- Removes the restart from every finding.
+
+### C3. One tenant fails alone in the jobs that walk tenants. Size M.
+- `triggers.drain`: a tenant's error becomes a miss for that tenant, which is put on its own backoff through the pace map already there (`routines.rs:528`). The others are drained. The pass fails only when every visited tenant failed, which is `blob.gc`'s rule (`workers.rs:1224`).
+- `usage.rollup`: a tenant whose read fails gets a `$usage_gaps` row (`ordo-pool/src/usage.rs:140`, already used for an unreachable target) and the loop goes on.
+- `triggers.batch`: one transaction per tenant. A batch row that does not parse is counted and named on health.
+- `triggers.clock`: `Tenants::list` returns its error. The clock does not claim a schedule when it could not read the tenants.
+- `tenants.setup.sweep`: a failed `mark_stuck` is that tenant's miss.
+- A tenant set aside is named on `/health/deep` under the job (`not_done: [{space, since, reason}]`), logged when the set changes and not each pass (F8), and counted in a gauge, as `newer_entry_waits` is now (`ordo-host/src/worker.rs:241`).
+- Files: `ordo-host/src/routines.rs`, `ordo-host/src/workers.rs`, `ordo-exec/src/triggers.rs`, `ordo-host/src/tenant_ops/create.rs`.
+- Tests: 3 tenants, the middle one's log read fails; the other 2 drain, the job stays healthy, health names the middle one. All 3 fail; the pass fails. The registry read fails; no schedule row moves. One tenant's usage read fails; the other 2 get a row and the failed one a gap.
+- Removes F1's cause and the first half of F3.
+
+### C4. Split what protects from what tidies. Size S.
+- `sessions.refresh` re-reads the deny list and nothing else. The renewal and policy sweeps move to their own job.
+- `access.refresh` rebuilds the door. The bus refresh moves to its own job.
+- `usage.flush` writes counts. The quota reload moves to its own job, so a failing write does not freeze quotas and a failing reload does not stop billing.
+- The 3 new jobs are `sessions.sweep`, `live-updates.refresh` and `quotas.refresh`.
+- Files: `ordo-host/src/workers.rs`, `ordo-host/src/runtime/supervisor.rs`.
+- Tests: the renewal sweep fails every pass; the deny list still picks up a revocation written by another replica.
+- Removes the second half of F4.
+
+### C5. `usage.flush` puts back what it did not write. Size S.
+- Rows not written are added back into the ledger. Memory is bounded by the number of tenants, because counts add.
+- On shutdown, rows still unwritten become `$usage_gaps` rows if that write works, and a log line naming the counts if not.
+- Unverified: that `usage::add_replica` adds to an existing row. If it does, only unwritten rows may be put back, or a retry counts twice.
+- Files: `ordo-metrics/src/metrics.rs`, `ordo-host/src/workers.rs`.
+- Tests: the second of 3 writes fails; after the next good pass the 3 totals are exact, none doubled.
+- Removes F6.
+
+### C6. A leader whose leader-only job keeps failing gives leadership away. Size M.
+- When a leader-only job passes the limit on the leader, the leader releases the lock and does not contend for a hold-off.
+- Setting: `ORDO_LEADER_STEP_DOWN_SECS`, default 60, floor 2 times the leadership tick, cap 3600. 0 turns it off.
+- A replica steps down at most once for a given job until that job has succeeded on it. So a shared cause moves leadership once per replica and then stops.
+- A deployment with 1 replica takes the lock back after the hold-off.
+- Files: `ordo-host/src/supervisor.rs` (`Overseer::contend`, `fail`), `settings_declared.rs`, `docs/plan-runtime.md` §3.5.
+- Tests (`ordo-host/tests/run_claims.rs` has two-supervisor cases): 2 supervisors, the job fails on the leader only; the follower leads and the job runs. The job fails on both; leadership changes twice and no more.
+- Removes F2.
+
+### C7. A failed scheduled pass is owed. Size S, or M with the four self-claiming jobs.
+- `owed` covers any failed pass of a scheduled job, not only a busy one (`supervisor.rs:1020`). The retry follows C2's wait.
+- The 4 jobs that claim their own tick put the claim back when the work fails. Unverified how much of each pass is safe to repeat; `secevent.*` passes report per-stream notes and do not fail, so they may need nothing.
+- Fold in the first bullet of `workers-4-gaps-found-2026-12-27`.
+- Tests: a scheduled job fails once, then runs again within the backoff and not a period later.
+- Removes F7.
+
+### C8. A record of what was missed, in what exists. Size M.
+No new table. Each kind of work already has a home.
+
+| What was missed | Where it is recorded | Exists |
+|---|---|---|
+| a run that gave up | `$deadletters`, `$attestdeadletters`, on `/health/deep` | yes |
+| a run skipped for a paused tenant | `$routineskips` (has `reason` and `count`) | yes |
+| **a clock tick that passed while the clock was down** | `$routineskips`, one row per tenant and routine, a new reason, `count` = ticks missed | table yes, reason new |
+| usage not measured | `$usage_gaps` | yes; C3 and C5 add callers |
+| objects not deleted | the tenant's security stream, `CustodyAction` | yes |
+| a tenant database not brought forward | `$nodes.held`, `/health/ready` | yes |
+| **a deleted tenant's database not dropped** | the deployment's security stream, once when it starts failing and once when done | stream yes, entry new |
+| **a refresh list that went stale on a replica, from when to when** | the deployment's security stream, 2 entries per episode | stream yes, entry new |
+| **each replica's failing jobs** | a `workers` column on the replica's `$nodes` row (`ordo-pool/src/nodes.rs:51`) | table yes, column new |
+
+- The clock count is computed when the clock next claims: `(now - next_due) / period`. No history is kept while it is down.
+- Replay: trigger dead letters are read-only today ("there is no retry yet", `supervisor.rs:611`). A replay command for them is its own task. Drain work needs none: the cursor did not move, so C2 and C3 resume it.
+- Files: `ordo-exec/src/triggers.rs`, `ordo-host/src/routines.rs`, `ordo-pool/src/nodes.rs`, `ordo-metrics/src/node_status.rs`, `ordo-evolution/src/tenant_erased.rs`, `ordo-host/src/workers.rs`.
+- Tests: the clock is held for 3 periods; on return 1 run is enqueued and each tenant has a skip row with count 2. A deny list stale for 2 limits leaves exactly 2 security entries.
+- Removes the rest of F3.
+
+### C9. Any replica shows every replica. Size S for health, M with the console.
+- `/health/deep` gains `replicas`: each live `$nodes` row with its failing jobs, their `failing_since` and reason. A row past its heartbeat is named as not heard from.
+- The leader's name is in the same section.
+- The console shows it on its health page. That part is page work: the builder invokes `modern-web-guidance:modern-web-guidance` first.
+- Metric: `ordo_worker_failing{worker}` as a gauge, 1 while past the limit.
+- Tests: 2 supervisors on one database, a job failing on one; the other's `/health/deep` names it.
+- Removes "1 of 3 and nobody notices".
+
+### Order
+C1, C2, C3, C4, C5, C6, C7, C8, C9. C1 to C3 remove the deployment-wide outage. C1 and C2 touch the same loop and are best built in one session by one builder.
+
+## 5. The design attacked once
+
+| Change | New failure | Answer |
+|---|---|---|
+| C1 | A shared cause (the deny list table cannot be read on any replica) makes every replica not ready at once | Intended as the secure default: nobody knows who was signed out. The limit defaults to 300 s, so a short fault never reaches it. `ORDO_REFRESH_STALE_READY=serve` trades it away. Today the same cause takes every replica out after about 100 s with no setting. |
+| C1 | Flap: ready, not ready, ready | Age only falls on a good read and only passes the limit after `limit` seconds with none. A job that alternates never reaches it |
+| C2 | Retry storm as a database returns | Waits are spread by 20%. A job past the limit makes 1 pass per wait |
+| C2 | A job retrying forever hides that it is broken | `failing_since` on health, the gauge, `degraded`, and C9 on every replica |
+| C2 | The ceiling makes a short fault cost 15 minutes | The wait grows by doubling from the tick. 15 minutes is reached only after about 15 minutes of failing |
+| C3 | A fault in every tenant now looks like N small misses | The pass fails when every visited tenant failed, so it still counts |
+| C3 | The set-aside list grows forever | It is in memory, one entry per tenant, removed on that tenant's next good pass or when the tenant is deleted |
+| C3 | A tenant set aside for days pins its log | Only in its own database. Health shows `since`. Stated, not fixed |
+| C4 | More jobs, more rows on health | 3 more rows. Accepted |
+| C5 | Counts put back are counted twice | Only unwritten rows are put back. Depends on the unverified point in C5 |
+| C6 | Leadership moves round and round | Once per replica per job until that job succeeds there |
+| C6 | Each move stops the other leader-only jobs for a leadership tick (5 s) | Accepted. Each is safe to run late, by its own doc comment |
+| C7 | An hourly job now retries every few seconds | It follows C2's wait, which doubles to the ceiling |
+| C8 | Security stream flood from a job that fails, recovers, fails | 2 entries per episode, and an episode starts only past the limit, which takes `limit` seconds to reach |
+| C8 | `$routineskips` grows | One row per tenant and routine per outage, with a count |
+| C9 | A `$nodes` row from a dead replica shows old trouble | Rows past the heartbeat are already treated as gone (`nodes.rs` `stale_after`) |
+
+## 6. What is still asked
+
+- Clock runs missed while the clock job was down (board ask 4): recorded as skipped and not run late. The owner's confirmation is awaited, and C8 waits for it.
+
+## 7. Not verified
+
+- `accounts.removal`, `registrations.sweep`'s inner sweep, `functions.runs.sweep` and the mail job: bodies not read.
+- Which real tenant errors reach the 4 `drain_pass` lines of F1, and how a dead tenant connection is classed (busy or broken).
+- Whether `usage::add_replica` adds to an existing row.
+- Whether a passkey kept past its contest window can still be used while `auth.recovery.sweep` is down.
+- Whether `commandlog.checkpoint`, `commandlog.attest` and `keys.reseal` cover tenants' own databases through another path. The jobs read cover `ctx.space` only.
+- Who writes the `$nodes` heartbeat and how often (`ordo-metrics/src/node_status.rs:118` calls it; cadence not read).
+- Nothing here was run. Every line number is from reading.

@@ -92,6 +92,7 @@ pub(super) async fn start_supervisor(
             listeners: listeners.iter().map(|l| l.key()).collect(),
             timing: crate::supervisor::Timing {
                 quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
+                retry_max: crate::settings_declared::WORKER_RETRY_MAX.read_duration()?,
                 busy_raise_after: crate::settings_declared::WORKER_BUSY_RAISE.read_duration()?,
                 ..Default::default()
             },
@@ -641,9 +642,9 @@ fn drain_external(rt: &Runtime) -> Vec<crate::supervisor::External> {
     // - **Its final flush is fallible and reported.** `shutdown()` returns
     //   what it wrote or the fault; `on_shutdown` runs inside the
     //   supervisor's grace and its error is a log line.
-    // - **It must never be quarantined.** A supervised worker stops after
-    //   ten consecutive failures. The drain failing ten times is a database
-    //   outage, and stopping it then would turn a bounded, declared loss
+    // - **It must never be quarantined.** A supervised worker tries slowly
+    //   after ten consecutive failures. The drain failing ten times is a
+    //   database outage, and slowing it then would turn a bounded, declared loss
     //   (the outbox bound, `EventsDropped`) into an unbounded silent one.
     //   The drain already has its own answer to a failing store:
     //   `failing_since` and `degraded` on `/health/deep`.

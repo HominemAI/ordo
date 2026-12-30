@@ -166,6 +166,9 @@ pub struct Timing {
     /// Failures in a row before a worker is quarantined
     /// (`ORDO_WORKER_QUARANTINE_AFTER`).
     pub quarantine_after: u64,
+    /// The longest wait between two tries of a quarantined worker
+    /// (`ORDO_WORKER_RETRY_MAX_SECS`). Zero stops it for good.
+    pub retry_max: Duration,
     /// How long the database may turn a worker away as busy before it is
     /// raised (`ORDO_WORKER_BUSY_RAISE_SECS`).
     pub busy_raise_after: Duration,
@@ -178,6 +181,7 @@ impl Default for Timing {
             leader_tick: Duration::from_secs(5),
             census_every: Duration::from_secs(60),
             quarantine_after: crate::supervisor::QUARANTINE_AFTER,
+            retry_max: Duration::from_secs(crate::settings_declared::WORKER_RETRY_MAX.default()),
             busy_raise_after: Duration::from_secs(
                 crate::settings_declared::WORKER_BUSY_RAISE.default(),
             ),
@@ -270,6 +274,12 @@ pub trait Worker: Send + Sync + 'static {
     fn requires_leadership(&self) -> bool {
         false
     }
+    /// Whether this worker is tried again at its own period however often it
+    /// failed, and not at the slow rate of a quarantined one. For a cheap
+    /// read whose age matters: the lists the door answers from.
+    fn keeps_its_period(&self) -> bool {
+        false
+    }
     /// One unit of work. Returns what it did and whether there is more —
     /// **never loops internally**, or the cancellation token cannot reach
     /// it.
@@ -316,12 +326,14 @@ impl Cancel {
     }
     /// Sleep, unless cancelled first.
     pub async fn sleep(&self, d: Duration) {
+        // Before the flag is read: a cancel between the two is then heard.
+        let told = self.notify.notified();
         if self.is_cancelled() {
             return;
         }
         tokio::select! {
             _ = tokio::time::sleep(d) => {}
-            _ = self.notify.notified() => {}
+            _ = told => {}
         }
     }
 }

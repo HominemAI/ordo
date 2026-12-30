@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ordo_exec::chain_agreement::Db;
 use ordo_exec::creators::{Creators, LogUnread, Maker, Origin};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use ordo_schema::ddl::q;
@@ -214,6 +215,13 @@ pub fn ids(rows: &[ordo_exec::TextRow]) -> BTreeSet<String> {
         .collect()
 }
 
+/// What the pre-check says below its counts: "who made it" is all the step
+/// asks, so it undoes an app's own way of closing a row to its maker.
+pub const MAKERS_REGAIN: &str =
+    "A person who made a row gets the top level on it even when the app no longer shows it to \
+     them: a row reassigned to somebody else, or one a guard hides. Take the `acl` away from \
+     those rows after the move";
+
 /// What a step would give one space's rows. Counts only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpaceCount {
@@ -281,7 +289,7 @@ pub async fn count(
                 .collect();
             let Some(last) = page.last() else { break };
             after = last.clone();
-            match creators.read_on(pool).await {
+            match creators.read_on(Db::Pool(pool)).await {
                 Ok(()) => {}
                 Err(LogUnread::Broken(why)) => {
                     broken = Some(why);

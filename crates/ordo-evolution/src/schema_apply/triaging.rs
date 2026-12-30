@@ -1,4 +1,6 @@
-use super::acl::{acl_needs_stored_plan, acl_steps, acl_with_rename, gained_acl, opens};
+use super::acl::{
+    acl_needs_stored_plan, acl_steps, acl_with_rename, gained_acl, goes_with_its_row, opens,
+};
 use super::assessed::Assessed;
 use super::choices::{Choices, FillMapping};
 use super::conversions::{json_conversion, json_conversion_steps, places_steps, places_unstated};
@@ -332,7 +334,12 @@ pub(super) fn triage_change(
                     out.backfills.push(backfill);
                     out.after.extend(close);
                 }
-                _ => add_entity_steps(schema, c, e, out)?,
+                // No row to give out. The version before may serve again.
+                Some(g) => {
+                    add_entity_steps(schema, c, e, out)?;
+                    out.steps.extend(goes_with_its_row(c, schema, e, &g));
+                }
+                None => add_entity_steps(schema, c, e, out)?,
             }
         }
         // The same step run again after its expand: its stored receipt

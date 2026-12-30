@@ -291,7 +291,7 @@ impl<'a> Versions<'a> {
         for space in &plan.ready {
             let on = self.pin_of(space).await?.and_then(|p| p.version);
             let waits = match on {
-                Some(on) => tree_places::starts_a_tree(self.pool, &on, version).await?,
+                Some(on) => tree_places::needs_a_hold(self.pool, &on, version).await?,
                 None => false,
             };
             if !waits {

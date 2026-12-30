@@ -483,7 +483,20 @@ impl<'a> TenantBuilds<'a> {
             .await
         {
             Ok(_) | Err(VersionRefusal::NoTenant { .. }) => {}
-            Err(e) => return Err(e.into()),
+            // It still serves the build's version, so the build keeps it.
+            Err(e) => {
+                self.pool()
+                    .rows(&format!(
+                        "INSERT INTO \"$tenant_build_members\" (\"space\", \"build\", \
+                         \"actor\", \"at\") VALUES ({}, {}, {}, {at}) \
+                         ON CONFLICT (\"space\") DO NOTHING",
+                        sql_lit(space),
+                        sql_lit(&build),
+                        sql_lit(actor),
+                    ))
+                    .await?;
+                return Err(e.into());
+            }
         }
         Ok(Moved {
             build,

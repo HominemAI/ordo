@@ -794,6 +794,9 @@ async fn access_counts(
             Err(why) => broken.push(why),
         }
     }
+    if !rows.is_empty() {
+        rows.push(creator_grants::MAKERS_REGAIN.to_string());
+    }
     let preview = (!rows.is_empty()).then(|| Preview {
         database: label.to_string(),
         change: change.clone(),

@@ -617,6 +617,7 @@ async fn a_log_that_does_not_verify_stops_its_own_tenant() {
              owners only (1 made by someone who is not a member)",
             "space `beta`: 2 `note` row(s), 1 to the person who made them, 1 to the tenant's \
              owners only (1 made by someone who is not a member)",
+            ordo_evolution::creator_grants::MAKERS_REGAIN,
         ]
     );
     let said = serde_json::to_string(&asked.to_json()).expect("json");
@@ -852,4 +853,288 @@ async fn rows_written_before_an_activation_are_given_out_at_it() {
         grants(&pg, "acme"),
         "after:mem_bob:admin between:mem_ada:admin"
     );
+}
+
+// ── the security review of the step (2026-12-29) ────────────────────────
+
+/// `tenant`'s own database, attached in `registry`, holding `x`'s tables
+/// and 3 people, as a tenant's database is made in production.
+async fn own_database(registry: &Pool, stem: &str, tenant: &str, x: &str) -> (Pg, Pool) {
+    let (pg, pool) = empty(stem).await;
+    let first = Program::compile(x).expect("compiles");
+    let (_, made) = sa::apply(&pool, &first, OWNER, "test").await;
+    made.expect("the tenant's tables");
+    pool.rows(ordo_exec::commandlog::COMMANDLOG_DDL)
+        .await
+        .expect("$commandlog");
+    for (id, role) in [
+        ("mem_ada", "'owner'"),
+        ("mem_bob", "'editor'"),
+        ("mem_guest", "NULL"),
+    ] {
+        pg.exec(&format!(
+            "INSERT INTO members (\"$space\", id, rev, principal, \"displayName\", kind, \
+             \"memberCount\", role, status, joined) VALUES ('{tenant}', '{id}', 1, 'p_{id}', \
+             '{id}', 'principal', 1, {role}, 'active', '2024-03-01')"
+        ))
+        .expect("a member");
+    }
+    ordo_exec::spacedb::ensure_table(registry).await.unwrap();
+    let c = pool.config();
+    registry
+        .rows(&format!(
+            "INSERT INTO \"$spacedb\" (\"$space\", \"host\", \"port\", \"db\", \"user\", \
+             \"credential\", \"custody\", \"attached_at\", \"attached_by\") \
+             VALUES ('{tenant}', '{}', {}, '{}', 'u', 'none', 'own-perimeter', 1, 'dev:ada')",
+            c.host, c.port, c.db
+        ))
+        .await
+        .expect("attached");
+    (pg, pool)
+}
+
+fn id_of(pg: &Pg, title: &str) -> String {
+    one(pg, &format!("SELECT id FROM note WHERE title = '{title}'"))
+}
+
+/// Delete Bob's access to row `title`, logged as `actor`'s act.
+async fn taken_by(pg: &Pg, pool: &Pool, title: &str, actor: Actor) {
+    let row = id_of(pg, title);
+    let id = one(
+        pg,
+        &format!("SELECT id FROM \"noteAccess\" WHERE note = '{row}'"),
+    );
+    assert!(!id.is_empty(), "{title} has an access row");
+    let mut group = revoked("acme", &id, &row);
+    group.correlation = CorrelationId(format!("cg_taken_{title}"));
+    group.actor = actor;
+    let tx = pool.begin().await.expect("begin");
+    tx.rows(&format!("DELETE FROM \"noteAccess\" WHERE id = '{id}'"))
+        .await
+        .expect("taken away");
+    tx.append_group(&group).await.expect("logged");
+    tx.commit().await.expect("commit");
+}
+
+/// **Access anyone took away does not come back**, whoever or whatever took
+/// it: a person, a routine, a function a trigger woke, or an op that gave
+/// the access row to somebody else. A rollback and a second activation walk
+/// the rows again. A regression gives Bob the top level back.
+#[tokio::test(flavor = "multi_thread")]
+async fn access_taken_away_by_anything_stays_away() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let y =
+        format!("{y}\nop hand($id: id, $to: id) =\n  set noteAccess {{ id: $id, member: $to }}\n");
+    let (_reg, registry) = deployment("ordo_acl_taken_reg", &x, &y).await;
+    let (pg, pool) = own_database(&registry, "ordo_acl_taken", "acme", &x).await;
+    let titles = ["function", "handed", "kept", "person", "routine"];
+    let acme_x = node(&pg.db, &x, "acme").await;
+    for t in titles {
+        acme_x.add("mem_bob", t).await;
+    }
+    let plan = plan_of(&registry, "1.0.0", "1.1.0").await;
+    evolve::run_step_with(&registry, &pool, "acme", &plan, OWNER, &chunks(None))
+        .await
+        .expect("the step runs");
+    let one_pool = ordo_exec::route::SinglePool::new(pool.clone());
+    let v = Versions::on(&registry).reaching(&one_pool);
+    v.pin("acme", "1.1.0", OWNER, 20).await.expect("on 1.1.0");
+    for (title, actor) in [
+        ("person", Actor::User("mem_ada".into())),
+        ("routine", Actor::Routine("tidy".into())),
+        ("function", Actor::Function("tidy@1.1.0".into())),
+    ] {
+        taken_by(&pg, &pool, title, actor).await;
+    }
+    let handed = one(
+        &pg,
+        &format!(
+            "SELECT id FROM \"noteAccess\" WHERE note = '{}'",
+            id_of(&pg, "handed")
+        ),
+    );
+    node(&pg.db, &y, "acme")
+        .await
+        .write(
+            "mem_ada",
+            &format!(r#"hand($id: "{handed}", $to: "mem_ada")"#),
+        )
+        .await;
+    assert_eq!(
+        grants(&pg, "acme"),
+        "handed:mem_ada:admin kept:mem_bob:admin"
+    );
+    v.pin("acme", "1.0.0", OWNER, 21).await.expect("back");
+    v.pin("acme", "1.1.0", OWNER, 22).await.expect("forward");
+    assert_eq!(
+        grants(&pg, "acme"),
+        "handed:mem_ada:admin kept:mem_bob:admin"
+    );
+    assert_eq!(
+        owners_only(&pg, "acme"),
+        "function:taken_away handed:taken_away person:taken_away routine:taken_away"
+    );
+}
+
+/// **A log that does not verify stops its own tenant and no other**, as a
+/// deployment has them: each tenant in a database of its own. The version
+/// is activated, one tenant arrives, and the other's move says why it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_log_stops_neither_the_activation_nor_another_tenant() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let (_reg, registry) = deployment("ordo_acl_alone_reg", &x, &y).await;
+    let plan = plan_of(&registry, "1.0.0", "1.1.0").await;
+    Versions::on(&registry)
+        .activate("1.0.0", OWNER, Timestamp(13))
+        .await
+        .expect("1.0.0 is active");
+    let mut own = Vec::new();
+    for t in ["acme", "beta"] {
+        let (pg, pool) = own_database(&registry, &format!("ordo_acl_alone_{t}"), t, &x).await;
+        evolve::run_step_with(&registry, &pool, t, &plan, OWNER, &chunks(None))
+            .await
+            .expect("the step runs");
+        node(&pg.db, &x, t).await.add("mem_bob", "one").await;
+        own.push((t, pg, pool));
+    }
+    own[1]
+        .1
+        .exec("UPDATE \"$commandlog\" SET hash = decode(repeat('00', 32), 'hex') WHERE idx = 0")
+        .expect("an altered entry");
+    let mut ready = ordo_evolution::versions::MovePlan::default();
+    ready.ready.extend(["acme".to_string(), "beta".to_string()]);
+    let v = Versions::on(&registry);
+    v.activate_with("1.1.0", OWNER, Timestamp(20), &ready)
+        .await
+        .expect("a tenant's log does not stop the activation");
+    for (t, _, pool) in &own {
+        let reach = ordo_exec::route::SinglePool::new(pool.clone());
+        v.reaching(&reach)
+            .finish_moves(&[t.to_string()], "1.1.0", OWNER, 21)
+            .await
+            .expect("its move is tried");
+    }
+    let on = |t: &'static str| {
+        let v = Versions::on(&registry);
+        async move { v.pin_of(t).await.expect("read").and_then(|p| p.version) }
+    };
+    assert_eq!(on("acme").await.as_deref(), Some("1.1.0"));
+    assert_eq!(grants(&own[0].1, "acme"), "one:mem_bob:admin");
+    assert_eq!(on("beta").await.as_deref(), Some("1.0.0"));
+    let moves = v.moves().await.expect("read");
+    let left = moves.iter().find(|m| m.space == "beta").expect("open");
+    assert!(left.reason.contains("creator_log_unread"), "{left:?}");
+}
+
+/// **A member who is suspended keeps the role**, so the row they made is
+/// theirs, as their other access is. Their status is what stops them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_member_is_given_their_row() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let (_reg, registry) = deployment("ordo_acl_susp_reg", &x, &y).await;
+    let (pg, pool) = own_database(&registry, "ordo_acl_susp", "acme", &x).await;
+    node(&pg.db, &x, "acme").await.add("mem_bob", "one").await;
+    pg.exec("UPDATE members SET status = 'suspended' WHERE id = 'mem_bob'")
+        .expect("suspended");
+    let plan = plan_of(&registry, "1.0.0", "1.1.0").await;
+    evolve::run_step_with(&registry, &pool, "acme", &plan, OWNER, &chunks(None))
+        .await
+        .expect("the step runs");
+    assert_eq!(grants(&pg, "acme"), "one:mem_bob:admin");
+}
+
+/// **2 runs at once give each row once.** One holds the backfill's lock and
+/// the other is told the step is busy, or finds it done.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_runs_at_once_give_each_row_once() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let (_reg, registry) = deployment("ordo_acl_twice_reg", &x, &y).await;
+    let (pg, pool) = own_database(&registry, "ordo_acl_twice", "acme", &x).await;
+    let acme = node(&pg.db, &x, "acme").await;
+    for i in 0..9 {
+        acme.add("mem_bob", &format!("n{i}")).await;
+    }
+    let plan = plan_of(&registry, "1.0.0", "1.1.0").await;
+    let ctx = chunks(None);
+    let run = || evolve::run_step_with(&registry, &pool, "acme", &plan, OWNER, &ctx);
+    let (a, b) = tokio::join!(run(), run());
+    assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    run().await.expect("run again, it is whole");
+    assert_eq!(one(&pg, "SELECT count(*) FROM \"noteAccess\""), "9");
+    let log = ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let logged: usize = log
+        .try_entries(&SpaceId("acme".into()), 0, 1000)
+        .await
+        .expect("the log")
+        .iter()
+        .flat_map(|e| &e.group.commands)
+        .filter(|c| c.entity == "noteAccess")
+        .count();
+    assert_eq!(logged, 9, "each grant is logged once");
+}
+
+/// **A log whose newest entries were cut off still verifies**: nothing left
+/// in the database says they were there. A row whose creation went with
+/// them has no creator, so only the owners reach it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_made_in_a_cut_tail_has_no_creator() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let (_reg, registry) = deployment("ordo_acl_tail_reg", &x, &y).await;
+    let (pg, pool) = own_database(&registry, "ordo_acl_tail", "acme", &x).await;
+    let acme = node(&pg.db, &x, "acme").await;
+    acme.add("mem_bob", "first").await;
+    acme.add("mem_bob", "last").await;
+    pg.exec("DELETE FROM \"$commandlog\" WHERE idx = (SELECT max(idx) FROM \"$commandlog\")")
+        .expect("cut");
+    let plan = plan_of(&registry, "1.0.0", "1.1.0").await;
+    evolve::run_step_with(&registry, &pool, "acme", &plan, OWNER, &chunks(None))
+        .await
+        .expect("the step runs");
+    assert_eq!(grants(&pg, "acme"), "first:mem_bob:admin");
+    assert_eq!(owners_only(&pg, "acme"), "last:not_in_log");
+}
+
+/// **A pool of 1 connection is enough**: a chunk reads the log on the
+/// connection its transaction holds. A regression waits for a second one
+/// until the pool gives up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_of_one_connection_runs_the_step() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let (_reg, registry) = deployment("ordo_acl_pool_reg", &x, &y).await;
+    let (pg, _pool) = own_database(&registry, "ordo_acl_pool", "acme", &x).await;
+    node(&pg.db, &x, "acme").await.add("mem_bob", "one").await;
+    let single = Pool::connect(PoolConfig {
+        db: pg.db.clone(),
+        size: 1,
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("a pool");
+    let plan = plan_of(&registry, "1.0.0", "1.1.0").await;
+    evolve::run_step_with(&registry, &single, "acme", &plan, OWNER, &chunks(None))
+        .await
+        .expect("the step runs");
+    assert_eq!(grants(&pg, "acme"), "one:mem_bob:admin");
+}
+
+/// **`acl` added while the entity was empty, then rolled back**: the version
+/// before deletes a row that was given an access row since. A regression is
+/// a foreign key error on its delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_version_before_deletes_a_row_of_an_entity_that_was_empty() {
+    let (x, y) = (notes("1.0.0", "note", ""), notes("1.1.0", "note", ACL));
+    let (pg, pool) = deployment("ordo_acl_empty", &x, &y).await;
+    let next = Program::compile(&y).expect("compiles");
+    let (_, done) = sa::apply(&pool, &next, OWNER, "test").await;
+    assert!(matches!(done, Ok(sa::Applied::Additive { .. })), "{done:?}");
+    node(&pg.db, &y, "acme").await.add("mem_bob", "one").await;
+    assert_eq!(grants(&pg, "acme"), "one:mem_bob:admin");
+    node(&pg.db, &x, "acme")
+        .await
+        .write(
+            "mem_bob",
+            &format!(r#"remove($id: "{}")"#, id_of(&pg, "one")),
+        )
+        .await;
+    assert_eq!(one(&pg, "SELECT count(*) FROM \"noteAccess\""), "0");
 }

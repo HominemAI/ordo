@@ -310,13 +310,15 @@ pub async fn never_null_gone(
         .filter_map(|r| r.into_iter().next().flatten())
         .collect();
 
-    let relaxed = ordo_exec::migrate::relaxed_in(pool, pool.schema()).await?;
+    let relaxed = pool.relaxed_in(pool.schema()).await?;
 
     let mut gone = Vec::new();
     for (table, columns) in ordo_sema::not_null_columns(schema).iter() {
         for column in columns {
-            let at = (table.clone(), column.clone());
-            if nullable.contains(&at) && !relaxed.contains_key(&at) {
+            let given_up = relaxed
+                .iter()
+                .any(|r| r.entity == *table && r.column == *column);
+            if nullable.contains(&(table.clone(), column.clone())) && !given_up {
                 gone.push(format!(
                     "`{table}`.`{column}` allows nulls; the program compares it as never \
                      null. Set it NOT NULL."

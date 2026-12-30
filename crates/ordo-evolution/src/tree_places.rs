@@ -20,7 +20,14 @@
 //! first read of the command logs may be long, so it is made before the
 //! writes are held.
 //!
-//! A move with dual writes has its own switch and does not come here.
+//! **Back over a field a later version made optional** (B6) is the same
+//! hold with no walk: the version the space leaves may write a row with no
+//! value until its writes wait, so the rows are asked under the hold
+//! ([`crate::schema_apply::no_value_in`]) and the pin moves behind it.
+//!
+//! A move with dual writes has its own switch and does not come here. Both
+//! its versions are held to the rule through the soak, so a revert there
+//! finds a value in every row.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +43,9 @@ use crate::creator_lineage::{acls_new_in, with_origins};
 use crate::held_fills::{
     catch_up, hold_and_catch_up, raise_fences, reopen, verify, CatchUp, NotHeld,
 };
-use crate::schema_apply::{trees_flat_in, BackfillStep, Program};
+use crate::schema_apply::{
+    no_value_in, required_of, requires_what_is_optional, trees_flat_in, BackfillStep, Program,
+};
 use crate::step_context::StepContext;
 
 /// Why a space was not taken onto a tree. No pin moved.
@@ -161,9 +170,10 @@ pub(crate) struct HeldPlaces {
 }
 
 /// The trees of `to` each of `from` writes flat, and the entities with
-/// `acl` in `to` alone, by version. Empty for most versions, and read from
-/// the stored source first: one with no `tree` or `acl` in it compiles
-/// nothing.
+/// `acl` in `to` alone, by version. A later version that lets a field
+/// `to` requires hold no value is there too, with nothing to walk. Empty
+/// for most versions, and read from the stored source and the ordinals
+/// first: going forward to one with no `tree` or `acl` compiles nothing.
 async fn flat_before(
     control: &Pool,
     to: &str,
@@ -177,7 +187,15 @@ async fn flat_before(
             sql_lit(to)
         ))
         .await?;
-    if from.is_empty() || says_tree.is_empty() {
+    if from.is_empty() {
+        return Ok(out);
+    }
+    let ordinals = registry::ordinals(control).await?;
+    let later = |version: &String| match (ordinals.get(to), ordinals.get(version)) {
+        (Some(to), Some(on)) => to < on,
+        _ => false,
+    };
+    if says_tree.is_empty() && !from.iter().any(later) {
         return Ok(out);
     }
     let Some(y) = registry::get(control, to).await? else {
@@ -193,16 +211,18 @@ async fn flat_before(
         let (acls, on): (Vec<_>, Vec<_>) = acls_new_in(&x.schema, &y.schema).into_iter().unzip();
         let acls = with_origins(control, &x, acls).await?;
         trees.extend(acls.into_iter().zip(on));
-        if !trees.is_empty() {
+        let back = later(version) && requires_what_is_optional(&y.schema, &x.schema);
+        if back || !trees.is_empty() {
             out.insert(version.clone(), trees);
         }
     }
     Ok(out)
 }
 
-/// Whether a space moving from `from` to `to` starts to read a tree whose
-/// rows `from` wrote flat.
-pub(crate) async fn starts_a_tree(
+/// Whether a space moving from `from` to `to` has its writes held: `to`
+/// reads a tree, or an `acl`, of rows `from` wrote without, or requires a
+/// value `from` may leave out.
+pub(crate) async fn needs_a_hold(
     control: &Pool,
     from: &str,
     to: &str,
@@ -217,8 +237,9 @@ pub(crate) async fn starts_a_tree(
     )
 }
 
-/// The first version of `on` that writes one of `to`'s trees flat.
-pub(crate) async fn written_flat(
+/// The first version of `on` a space cannot leave for `to` without its
+/// writes held ([`needs_a_hold`]).
+pub(crate) async fn first_to_hold(
     control: &Pool,
     to: &str,
     on: &BTreeSet<String>,
@@ -226,10 +247,9 @@ pub(crate) async fn written_flat(
     Ok(flat_before(control, to, on).await?.into_keys().next())
 }
 
-/// **Hold the writes and place every row**, before the pin of `moving`
-/// goes to `to`. `None` when no space there comes from a version that
-/// writes one of `to`'s trees flat, which is nearly always, and nothing is
-/// held.
+/// **Hold the writes and make every row one `to` reads**, before the pin of
+/// `moving` goes to it. `None` when no space there comes from a version that
+/// needs it ([`needs_a_hold`]), which is nearly always, and nothing is held.
 ///
 /// `spaces` is what `moving` names that is not on `to` yet, each with its
 /// version (`Versions::hold_places` reads them). `pools` reaches a tenant's
@@ -272,7 +292,12 @@ pub(crate) async fn hold(
         }
     }
     let fills: Vec<(BackfillStep, Entity)> = fills.into_values().collect();
-    if fills.is_empty() {
+    let Some(y) = registry::get(control, to).await? else {
+        return Ok(None);
+    };
+    let y = compiled(&y)?;
+    let asked = !required_of(&target, &y.schema).await?.is_empty();
+    if fills.is_empty() && !asked {
         return Ok(None);
     }
     let (database, space) = match moving {
@@ -321,16 +346,7 @@ pub(crate) async fn hold(
             NotHeld::Exceeded(max) => refused(
                 &database,
                 "switch_hold_exceeded",
-                format!(
-                    "`{serving}` wrote rows of {} after the step ran, so they are brought up to \
-                     `{to}` again with every write there held. That took more than {}s, the most \
-                     `{SWITCH_HOLD_MAX_SETTING}` allows. The writes were released, no pin moved \
-                     and `{serving}` still serves. Make the same change again when the database \
-                     is less busy, or raise the bound (`ordo versions set \
-                     {SWITCH_HOLD_MAX_SETTING} 30s --reason \"...\"`)",
-                    names(&fills),
-                    max.as_secs(),
-                ),
+                exceeded(&fills, &serving, to, max),
                 true,
             ),
             NotHeld::Bound(e) => refused(&database, "invalid_param", e.to_string(), false),
@@ -342,6 +358,30 @@ pub(crate) async fn hold(
                 true,
             ),
         })?;
+    if asked {
+        // Nothing writes there now, so what this reads stays so until the
+        // pin has moved. A refusal drops `held` and the writes go on.
+        let max = ctx.settings.switch_hold_max;
+        let rows = tokio::time::timeout(max, no_value_in(&target, to, &y.schema, space.as_deref()))
+            .await
+            .map_err(|_| {
+                let why = exceeded(&fills, &serving, to, max);
+                refused(&database, "switch_hold_exceeded", why, true)
+            })?
+            .map_err(|e| refused(&database, "store_failed", e.to_string(), true))?;
+        if !rows.is_empty() {
+            let rows: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+            return Err(refused(
+                &database,
+                "rows_without_a_value",
+                format!(
+                    "{}. No pin moved and `{serving}` still serves",
+                    rows.join("; ")
+                ),
+                false,
+            ));
+        }
+    }
     Ok(Some(HeldPlaces {
         held,
         target,
@@ -352,6 +392,31 @@ pub(crate) async fn hold(
         ctx,
         space,
     }))
+}
+
+/// The hold ran out of time, in words.
+fn exceeded(
+    fills: &[(BackfillStep, Entity)],
+    serving: &str,
+    to: &str,
+    max: std::time::Duration,
+) -> String {
+    let doing = if fills.is_empty() {
+        format!("The rows are asked for a value `{to}` requires with every write there held.")
+    } else {
+        format!(
+            "`{serving}` wrote rows of {} after the step ran, so they are brought up to `{to}` \
+             again with every write there held.",
+            names(fills)
+        )
+    };
+    format!(
+        "{doing} That took more than {}s, the most `{SWITCH_HOLD_MAX_SETTING}` allows. The writes \
+         were released, no pin moved and `{serving}` still serves. Make the same change again \
+         when the database is less busy, or raise the bound (`ordo versions set \
+         {SWITCH_HOLD_MAX_SETTING} 30s --reason \"...\"`)",
+        max.as_secs(),
+    )
 }
 
 fn names(fills: &[(BackfillStep, Entity)]) -> String {
@@ -386,10 +451,11 @@ async fn tenant_pool(
             space,
             "tree_places_unheld",
             format!(
-                "the version makes a tree of rows the tenant's version still writes flat, or \
-                 gives `acl` to rows it writes without, and this command does not reach the \
-                 tenant's own database to hold its writes and bring those rows up to it. No pin moved. Move the tenant with `ordo evolve --tenant {space} \
-                 --to <version>`, which does"
+                "the version makes a tree of rows the tenant's version still writes flat, gives \
+                 `acl` to rows it writes without, or requires a value it may leave out, and this \
+                 command does not reach the tenant's own database to hold its writes and see to \
+                 those rows. No pin moved. Move the tenant with `ordo versions pin {space} \
+                 <version>` or `ordo evolve --tenant {space} --to <version>`, which do"
             ),
             false,
         ));
@@ -430,6 +496,9 @@ impl HeldPlaces {
             .collect();
         raise_fences(&self.target, &fences).await?;
         self.held.commit().await?;
+        if self.fills.is_empty() {
+            return Ok(());
+        }
         // The pins have moved. What is left is the record.
         if let Err(e) = verify(
             &self.target,

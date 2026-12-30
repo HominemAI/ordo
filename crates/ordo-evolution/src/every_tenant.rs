@@ -916,9 +916,15 @@ pub async fn rollout_pins_back(
     if back.is_empty() {
         return Ok(back);
     }
-    Ok(Versions::on(control)
-        .pin_back_from_rollout(&back, version, actor, ordo_exec::clock::now_secs())
-        .await?)
+    let v = Versions::on(control);
+    let v = match pools {
+        Some(pools) => v.reaching(pools),
+        None => v,
+    };
+    Ok(
+        v.pin_back_from_rollout(&back, version, actor, ordo_exec::clock::now_secs())
+            .await?,
+    )
 }
 
 /// Each field a stored step renamed, `(entity, field)` by its new name,

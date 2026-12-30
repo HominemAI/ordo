@@ -2142,6 +2142,9 @@ entity customers (key: cust, prev: clients) {
     that lists them, and the fix.
   - Each tenant is asked for its own rows. After an aborted rollout, one
     tenant's empty rows do not hold back another.
+  - The rows are asked again with the database's writes held, and the pin
+    moves behind that hold, so no empty row arrives in between
+    (`backfill.switch_hold_max`).
   - A later version that requires it again is a new required field over rows:
     state `--fill`.
 - **`acl` is added to an entity that has rows** (built 2026-12-29). Add the
@@ -2156,14 +2159,28 @@ entity customers (key: cust, prev: clients) {
     (a guest, or one who left or was erased).
   - The receipt counts those rows and lists each with why. The pre-check
     gives the counts per tenant. Neither names a person.
+  - Who made the row is all the step asks. A creator the app no longer shows
+    a row to, because it was reassigned or a custom guard hides it, gets the
+    top level on it again. The pre-check says so. Remove those access rows
+    after the move.
+  - A suspended member gets their rows. The suspension is what stops them.
   - Each grant is on the tenant's log, by the system and the step.
-  - A log that does not verify stops its own tenant and no other.
+  - A log that does not verify stops its own tenant and no other: each
+    tenant is moved singly, in its own database.
+  - The log is checked from its first stored entry: each entry must follow
+    the one before. No signature is read, so an altered entry is found, and
+    a tail cut off or a log written over whole is not. A row whose creation
+    was cut off goes to the owners. `ordo verify` holds the log against its
+    signed checkpoints; run it first if the database may have been touched.
   - After `ordo evolve --run`, or after a rollback, the version before
     serves. Rows it adds are given out when the pin moves to the version
     with `acl`, with the writes of the database held, as for a tree.
   - A revert in the soak takes back what the step granted. A grant a person
-    made or changed stays. Access a person took away from a creator does not
-    come back at the next move.
+    made or changed stays. Access taken away from a creator does not come
+    back at the next move, whether a person, a routine or a function took it.
+    A row split off another counts what was taken on the whole.
+  - The version before still deletes a row that has access rows. They go with
+    it.
 - **An entity becomes a tree** (built 2026-12-29). Declare the parent ref
   first, without `tree`, and set it on the rows. Then add `tree` in the next
   version:

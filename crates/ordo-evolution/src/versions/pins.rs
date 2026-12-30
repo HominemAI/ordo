@@ -522,6 +522,10 @@ impl<'a> Versions<'a> {
     /// person is left; so is every tenant while a rollout is open. The
     /// deployment's own space follows when it is among them. The tenants
     /// moved.
+    ///
+    /// One at a time, each behind its own hold when `version` requires what
+    /// the rollout's may leave out (`crate::tree_places`). One the hold
+    /// refuses stays, and the next dry run says why.
     pub async fn pin_back_from_rollout(
         &self,
         spaces: &[String],
@@ -533,6 +537,41 @@ impl<'a> Versions<'a> {
             return Ok(Vec::new());
         }
         ensure_build_tables(self.pool).await?;
+        let own = self.own_pin().await?.map(|(own, _, _)| own);
+        let mut back = Vec::new();
+        for space in spaces {
+            let moving = if own.as_deref() == Some(space) {
+                Moving::Own
+            } else {
+                Moving::Tenant(space)
+            };
+            let held = match self.hold_places(version, moving).await {
+                Ok(held) => held,
+                Err(VersionRefusal::Places(e)) => {
+                    eprintln!("rollback to {version}: `{space}` stays where it is: {e}");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            back.extend(
+                self.pin_back_held(std::slice::from_ref(space), version, actor, at)
+                    .await?,
+            );
+            if let Some(held) = held {
+                self.release_places(held).await?;
+            }
+        }
+        Ok(back)
+    }
+
+    /// The pins of [`Versions::pin_back_from_rollout`], in one transaction.
+    async fn pin_back_held(
+        &self,
+        spaces: &[String],
+        version: &str,
+        actor: &str,
+        at: u64,
+    ) -> Result<Vec<String>, VersionRefusal> {
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if open_rollout_in(&tx).await?.is_some()

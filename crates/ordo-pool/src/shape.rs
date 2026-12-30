@@ -389,6 +389,16 @@ struct Obj {
     def: String,
 }
 
+/// A required field a later version made optional (B6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relaxed {
+    pub entity: String,
+    pub field: String,
+    pub column: String,
+    /// The version that made it optional.
+    pub to: String,
+}
+
 /// Whether a live object is the one the artifact declares.
 ///
 /// The same text, or, for a reference while an entity rename runs
@@ -524,8 +534,8 @@ impl Pool {
             ] {
                 // A required field a later version made optional (B6): the
                 // host holds this version's writes to it instead.
-                let given_up =
-                    what == "nullability" && relaxed.contains(&(h.0.clone(), h.1.clone()));
+                let given_up = what == "nullability"
+                    && relaxed.iter().any(|r| r.entity == h.0 && r.column == h.1);
                 if asserted != actual && !(given_up && actual == "YES") {
                     drift.push(Drift::column(
                         &h.0,
@@ -576,17 +586,15 @@ impl Pool {
         Ok(drift)
     }
 
-    /// The columns of `schema` a step made optional (B6), `(table, column)`:
-    /// the `$held` rows whose rule is [`crate::platform_ddl::RELAXED_RULE`].
-    /// Empty with no `$held`.
-    async fn relaxed_in(
-        &self,
-        schema: &str,
-    ) -> Result<std::collections::BTreeSet<(String, String)>, PoolError> {
+    /// Each field of `schema` a step made optional (B6), with its column
+    /// and the version that did: the `$held` rows whose rule is
+    /// [`crate::platform_ddl::RELAXED_RULE`]. Empty with no `$held`.
+    pub async fn relaxed_in(&self, schema: &str) -> Result<Vec<Relaxed>, PoolError> {
         use crate::platform_ddl::{RELAXED_RULE, RELAXED_SUFFIX};
         match self
             .rows(&format!(
-                "SELECT \"entity\", \"name\" FROM \"{}\".\"$held\" WHERE \"rule\" = {}",
+                "SELECT \"entity\", \"field\", \"name\", \"to\" FROM \"{}\".\"$held\" \
+                 WHERE \"rule\" = {} ORDER BY 1, 2",
                 schema.replace('"', "\"\""),
                 crate::sql_lit(RELAXED_RULE)
             ))
@@ -596,9 +604,12 @@ impl Pool {
                 .into_iter()
                 .filter_map(|r| {
                     let mut it = r.into_iter();
-                    let table = it.next()??;
-                    let column = it.next()??.strip_suffix(RELAXED_SUFFIX)?.to_string();
-                    Some((table, column))
+                    Some(Relaxed {
+                        entity: it.next()??,
+                        field: it.next()??,
+                        column: it.next()??.strip_suffix(RELAXED_SUFFIX)?.to_string(),
+                        to: it.next()??,
+                    })
                 })
                 .collect()),
             Err(e) if e.is_missing_table() => Ok(Default::default()),

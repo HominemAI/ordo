@@ -158,6 +158,7 @@ pub use recording::{
     Record, Sent,
 };
 pub use relax::{no_value_in, still_missing, NoValue};
+pub(crate) use relax::{required_of, requires_what_is_optional};
 pub use rename::{
     is_rename_record, land_entity_rename, link_reference_name, references_into, rename_field_steps,
 };

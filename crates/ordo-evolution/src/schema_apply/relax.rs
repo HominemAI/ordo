@@ -92,6 +92,35 @@ impl std::fmt::Display for NoValue {
     }
 }
 
+/// Each field `schema` requires that a step made optional on this
+/// database. Reads the record, no row.
+pub(crate) async fn required_of(
+    pool: &Pool,
+    schema: &Schema,
+) -> Result<Vec<ordo_exec::shape::Relaxed>, ordo_exec::PoolError> {
+    let mut relaxed = pool.relaxed_in(pool.schema()).await?;
+    relaxed.retain(|r| {
+        schema
+            .native(&r.entity)
+            .and_then(|e| e.field(&r.field))
+            .is_some_and(|f| !f.optional)
+    });
+    Ok(relaxed)
+}
+
+/// Whether `schema` requires a field that `later` declares optional: what
+/// `later` writes may hold no value in it.
+pub(crate) fn requires_what_is_optional(schema: &Schema, later: &Schema) -> bool {
+    schema.entities.iter().any(|e| {
+        let Some(l) = later.native(&e.name) else {
+            return false;
+        };
+        e.declared()
+            .filter(|f| !f.optional)
+            .any(|f| l.field(&f.name).is_some_and(|f| f.optional))
+    })
+}
+
 /// **What keeps a tenant from going back to `version`**: each field a step
 /// made optional here (B6) that `schema` requires, with the rows that hold
 /// no value. `space`: one tenant's rows, or every tenant's on this
@@ -104,19 +133,13 @@ pub async fn no_value_in(
 ) -> Result<Vec<NoValue>, StoreFault> {
     let read = |e| store_fault_in("reading the rows with no value", e);
     let mut out = Vec::new();
-    for (entity, field) in migrate::relaxed_in(pool, pool.schema())
-        .await
-        .map_err(read)?
-        .into_keys()
+    for ordo_exec::shape::Relaxed {
+        entity,
+        field,
+        column,
+        ..
+    } in required_of(pool, schema).await.map_err(read)?
     {
-        let Some(f) = schema
-            .native(&entity)
-            .and_then(|e| e.field(&field))
-            .filter(|f| !f.optional)
-        else {
-            continue;
-        };
-        let column = f.column();
         let found = match migrate::nulls(pool, &entity, &column).await {
             Ok(n) => n,
             // Renamed or removed since: the version's own shape is what
@@ -143,10 +166,12 @@ pub async fn no_value_in(
 
 /// **The changes a stored version still finds missing.** A required field
 /// over a column a later version made optional (B6) is left out, while
-/// every row holds a value. For the version this deployment already
-/// serves, on its own database, the rows are not asked: they are the rows
-/// of tenants on the later version. `spaces`: only those tenants' rows are
-/// asked, or everyone's here.
+/// every row holds a value. `spaces`: only those tenants' rows are asked,
+/// or everyone's here. With none named, the rows are not asked for the
+/// version this deployment already serves, on its own database: they are
+/// the rows of its own space on the later version, which its pin back
+/// checks ([`crate::tree_places`]). A tenant's own database is always
+/// asked.
 pub async fn still_missing(
     pool: &Pool,
     registry: &Pool,
@@ -161,9 +186,7 @@ pub async fn still_missing(
         return Ok(changes);
     }
     let read = |e| store_fault_in("reading the fields made optional", e);
-    let relaxed = migrate::relaxed_in(pool, pool.schema())
-        .await
-        .map_err(read)?;
+    let relaxed = pool.relaxed_in(pool.schema()).await.map_err(read)?;
     if relaxed.is_empty() {
         return Ok(changes);
     }
@@ -182,13 +205,16 @@ pub async fn still_missing(
             out.push(c);
             continue;
         };
-        let older = relaxed
-            .get(&(entity.clone(), field.clone()))
-            .and_then(|to| Some(ordinals.get(version)? < ordinals.get(to)?))
+        let given_up = relaxed
+            .iter()
+            .find(|r| r.entity == *entity && r.field == *field);
+        let older = given_up
+            .and_then(|r| Some(ordinals.get(version)? < ordinals.get(&r.to)?))
             .unwrap_or(false);
+        let column = given_up.map_or(field.as_str(), |r| r.column.as_str());
         let kept = older
-            && (serving
-                || migrate::nulls(pool, entity, field)
+            && ((serving && spaces.is_none())
+                || migrate::nulls(pool, entity, column)
                     .await
                     .map_err(read)?
                     .iter()

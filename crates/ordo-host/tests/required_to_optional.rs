@@ -408,3 +408,115 @@ async fn a_later_version_requires_it_again_through_its_own_change() {
     assert_eq!(one(&pg, "SELECT title FROM note WHERE id = 'n1'"), "none");
     assert_eq!(one(&pg, "SELECT count(*) FROM \"$held\""), "0");
 }
+
+/// Tenant `solo` in a database of its own, attached as in production, on
+/// `1.1.0`: its rows may hold no title. `1.0.0` is active.
+async fn solo_on_the_later_version(stem: &str) -> (Pool, Pg, Pool, Arc<DeploymentOps>) {
+    let (_cpg, control) = empty(&format!("{stem}_ctl")).await;
+    let (tpg, solo) = empty(&format!("{stem}_own")).await;
+    tenants::ensure_table(&control).await.expect("$spaces");
+    assert!(
+        tenants::reserve(&control, "solo", "solo", "dev:ada", 10, None)
+            .await
+            .expect("reserved")
+    );
+    tenants::activate(&control, "solo", 11)
+        .await
+        .expect("active");
+    apply(&control, &x(), true).await;
+    let before = Program::compile(&x()).expect("1.0.0");
+    let (_, created) = sa::apply(&solo, &before, "test", "test").await;
+    created.expect("the tenant's tables");
+    ordo_exec::spacedb::ensure_table(&control).await.unwrap();
+    let c = solo.config();
+    control
+        .rows(&format!(
+            "INSERT INTO \"$spacedb\" (\"$space\", \"host\", \"port\", \"db\", \"user\", \
+             \"credential\", \"custody\", \"attached_at\", \"attached_by\") \
+             VALUES ('solo', '{}', {}, '{}', 'u', 'none', 'own-perimeter', 1, 'dev:ada')",
+            c.host, c.port, c.db
+        ))
+        .await
+        .expect("attached");
+    apply(&control, &y(), false).await;
+    evolve::evolve(
+        &control,
+        "1.0.0",
+        "1.1.0",
+        &Choices::default(),
+        None,
+        OWNER,
+        1,
+    )
+    .await
+    .expect("the step stores");
+    evolve::replay(&control, &solo, "solo", "1.1.0", OWNER)
+        .await
+        .expect("the step runs there");
+    let ops = DeploymentOps::recording(
+        control.clone(),
+        Arc::new(SinglePool::new(solo.clone())),
+        "home",
+        None,
+    );
+    let b = ordo_host::tenant_builds::TenantBuilds::on(&ops);
+    b.set("beta", "1.1.0", "beta", OWNER, NOW).await.unwrap();
+    b.join("beta", "solo", OWNER, NOW).await.expect("joins");
+    assert_eq!(on(&control, "solo").await, "1.1.0");
+    (control, tpg, solo, ops)
+}
+
+/// **Leaving a tenant build asks the tenant's own rows.** A regression pins
+/// it back to a version its database cannot serve, and the tenant is down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_leaves_a_build_only_when_its_rows_have_a_value() {
+    let (control, tpg, _solo, ops) = solo_on_the_later_version("ordo_relax_build").await;
+    note(&tpg, "solo", "s1", None);
+    let b = ordo_host::tenant_builds::TenantBuilds::on(&ops);
+    let e = b
+        .leave("solo", OWNER, NOW + 1)
+        .await
+        .expect_err("an empty title");
+    assert!(e.to_string().contains(&words("solo", 1)), "{e}");
+    assert_eq!(on(&control, "solo").await, "1.1.0");
+    tpg.exec("UPDATE note SET title = 'given'").expect("given");
+    b.leave("solo", OWNER, NOW + 2).await.expect("it leaves");
+    assert_eq!(on(&control, "solo").await, "1.0.0");
+}
+
+/// **A row written while the pin moves is seen.** The later version's write
+/// is open when the rows are first asked, and commits before the pin moves:
+/// the pin waits for it, asks again, and stays. A regression moves the pin
+/// over the row, and the tenant is down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_written_as_the_pin_moves_keeps_the_tenant() {
+    let (control, tpg, solo, ops) = solo_on_the_later_version("ordo_relax_gap").await;
+    solo.rows(ordo_exec::overlay::RENAMES_DDL).await.unwrap();
+    let write = solo.begin().await.expect("a write begins");
+    overlay::renames_in(&write).await.expect("as every write");
+    write
+        .rows(
+            "INSERT INTO note (\"$space\", id, rev, title, body) \
+             VALUES ('solo', 's1', 1, NULL, 'b')",
+        )
+        .await
+        .expect("written");
+    let b = ordo_host::tenant_builds::TenantBuilds::on(&ops);
+    let pin = b.leave("solo", OWNER, NOW + 1);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        write.commit().await.expect("committed");
+    };
+    let (moved, ()) = tokio::join!(pin, commit);
+    let e = moved.expect_err("the row holds no title").to_string();
+    assert!(e.contains("rows_without_a_value"), "{e}");
+    assert!(e.contains(&words("solo", 1)), "{e}");
+    assert_eq!(on(&control, "solo").await, "1.1.0");
+    // The writes were released.
+    tpg.exec("UPDATE note SET title = 'given'").expect("given");
+    // The build kept it, so it can leave again.
+    b.leave("solo", OWNER, NOW + 2)
+        .await
+        .expect("back on 1.0.0");
+    assert_eq!(on(&control, "solo").await, "1.0.0");
+}

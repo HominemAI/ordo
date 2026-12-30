@@ -325,7 +325,8 @@ impl<'a> Versions<'a> {
         };
         ensure_revocations(self.pool).await?;
         // A revoke moves every tenant in one transaction and holds no
-        // write, so it does not take one onto a tree (`crate::tree_places`).
+        // write, so it takes none to a version that needs a hold
+        // (`crate::tree_places`).
         if let (Some(to), true) = (
             &move_to,
             self.active_version().await?.as_deref() == Some(version.as_str()),
@@ -334,11 +335,12 @@ impl<'a> Versions<'a> {
                 self.all_pins().await?.0.into_iter().map(|p| p.1).collect();
             on.insert(version.clone());
             on.remove(to);
-            if let Some(flat) = tree_places::written_flat(self.pool, to, &on).await? {
+            if let Some(flat) = tree_places::first_to_hold(self.pool, to, &on).await? {
                 return Err(VersionRefusal::MoveTo(format!(
-                    "{} makes a tree of rows {} still writes flat, or gives `acl` to rows it \
-                     writes without, and a revoke does not hold their writes to bring them up to it. Activate {to} first (`ordo rollback --version \
-                     {to}`), then revoke {version}",
+                    "{} makes a tree of rows {} still writes flat, gives `acl` to rows it writes \
+                     without, or requires a value it may leave out, and a revoke does not hold \
+                     their writes to see to those rows. Activate {to} first (`ordo rollback \
+                     --version {to}`), then revoke {version}",
                     self.named(to).await?,
                     self.named(&flat).await?
                 )));

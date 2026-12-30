@@ -113,35 +113,13 @@ pub async fn live_shape(pool: &Pool, schema: &str) -> Result<LiveShape, PoolErro
         out.object(&table, &name, kind == "c");
     }
     out.places = held_places_in(pool, schema).await?;
-    out.relaxed = relaxed_in(pool, schema).await?;
+    out.relaxed = pool
+        .relaxed_in(schema)
+        .await?
+        .into_iter()
+        .map(|r| ((r.entity, r.field), r.to))
+        .collect();
     Ok(out)
-}
-
-/// Each field a step made optional (B6), `(entity, field)`, with the
-/// version that did: the `$held` rows of [`crate::overlay::RELAXED_RULE`].
-/// Empty with no `$held`.
-pub async fn relaxed_in(
-    pool: &Pool,
-    schema: &str,
-) -> Result<std::collections::BTreeMap<(String, String), String>, PoolError> {
-    match pool
-        .rows(&format!(
-            "SELECT \"entity\", \"field\", \"to\" FROM {}.\"$held\" WHERE \"rule\" = {}",
-            q(schema),
-            crate::sql_lit(crate::overlay::RELAXED_RULE)
-        ))
-        .await
-    {
-        Ok(rows) => Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let mut it = r.into_iter();
-                Some(((it.next()??, it.next()??), it.next()??))
-            })
-            .collect()),
-        Err(e) if e.is_missing_table() => Ok(Default::default()),
-        Err(e) => Err(e),
-    }
 }
 
 // ── a foreign table's keys and grants (external entities) ────────────────

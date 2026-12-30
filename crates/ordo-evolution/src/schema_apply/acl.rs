@@ -35,13 +35,6 @@ pub(super) fn opens(schema: &Schema, e: &Entity, field: &str) -> bool {
 }
 
 /// The backfill, what opens the level before it and what requires it after.
-///
-/// The access table's reference to its row takes the access rows with a
-/// deleted row (`ON DELETE CASCADE`): the version before deletes rows with
-/// no knowledge of their access rows. A merge's link does the same
-/// (`split_move`). It stays so after the end, since that version may serve
-/// again after a rollback. A version with the `acl` deletes and logs the
-/// access rows itself first, so there it does nothing.
 pub(super) fn acl_steps(
     c: &Change,
     schema: &Schema,
@@ -59,22 +52,42 @@ pub(super) fn acl_steps(
             ),
         )
     };
+    let mut open = vec![level("DROP")];
+    open.extend(goes_with_its_row(c, schema, e, &grants));
+    (open, creators_fill(grants), vec![level("SET")])
+}
+
+/// The access table's reference to its row, taking the access rows with a
+/// deleted row (`ON DELETE CASCADE`): the version before deletes rows with
+/// no knowledge of their access rows. A merge's link does the same
+/// (`split_move`). It stays so, since that version may serve again after a
+/// rollback, and so it is made whether or not the entity has rows now. A
+/// version with the `acl` deletes and logs the access rows itself first, so
+/// there it does nothing.
+pub(super) fn goes_with_its_row(
+    c: &Change,
+    schema: &Schema,
+    e: &Entity,
+    grants: &CreatorGrants,
+) -> Vec<Step> {
     let back = e.fields.iter().find(|f| f.column() == grants.access.back);
     let plain = back.and_then(|f| ordo_schema::ddl::foreign_key(schema, e, f));
-    let mut open = vec![level("DROP")];
-    if let (Some(f), Some(plain)) = (back, plain) {
-        let gone = format!(
-            "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {};\n",
-            q(&e.name),
-            q(&format!("{}${}$fk", e.name, f.name))
-        );
-        let cascading = format!(
-            "{} ON DELETE CASCADE;\n",
-            plain.trim_end().trim_end_matches(';')
-        );
-        open.extend([gone, cascading].map(|sql| alter_step(c, e, sql)));
-    }
-    (open, creators_fill(grants), vec![level("SET")])
+    let (Some(f), Some(plain)) = (back, plain) else {
+        return Vec::new();
+    };
+    let gone = format!(
+        "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {};\n",
+        q(&e.name),
+        q(&format!("{}${}$fk", e.name, f.name))
+    );
+    let cascading = format!(
+        "{} ON DELETE CASCADE;\n",
+        plain.trim_end().trim_end_matches(';')
+    );
+    [gone, cascading]
+        .map(|sql| alter_step(c, e, sql))
+        .into_iter()
+        .collect()
 }
 
 /// `acl` over rows by a plain `ordo apply`, which runs no backfill.

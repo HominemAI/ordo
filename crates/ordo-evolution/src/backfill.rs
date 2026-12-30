@@ -98,6 +98,7 @@ use ordo_commandlog::{
     backfill_row_hash, Actor, BackfillAudit, BackfillRecord, Command, CommandGroup, CommandId,
     CommandKind, SpaceId, Timestamp, BACKFILL_COMPONENT,
 };
+use ordo_exec::chain_agreement::Db;
 use ordo_exec::creators::{Creators, LogUnread};
 use ordo_exec::{sql_lit, OpClass, Pool, PoolError};
 use ordo_schema::ddl::q;
@@ -2254,14 +2255,17 @@ impl<'a> Backfill<'a> {
             .await?;
         let mut logs = logs.lock().await;
         for space in creator_grants::ids(&spaces) {
-            self.read_on(g, &space, &mut logs).await?;
+            self.read_on(Db::Pool(self.pool), g, &space, &mut logs)
+                .await?;
         }
         Ok(())
     }
 
-    /// `space`'s log, read on to its end now.
+    /// `space`'s log, read on to its end now. A chunk reads it on the
+    /// connection it holds: with a small pool there may be no other.
     async fn read_on<'l>(
         &self,
+        db: Db<'_>,
         g: &CreatorGrants,
         space: &str,
         logs: &'l mut BTreeMap<(String, String), Creators>,
@@ -2269,7 +2273,7 @@ impl<'a> Backfill<'a> {
         let log = logs
             .entry((g.entity.clone(), space.to_string()))
             .or_insert_with(|| g.creators(space));
-        match log.read_on(self.pool).await {
+        match log.read_on(db).await {
             Ok(()) => Ok(log),
             Err(LogUnread::Store(e)) => Err(e.into()),
             Err(LogUnread::Broken(why)) => Err(BackfillRefusal::LogUnread {
@@ -2308,7 +2312,7 @@ impl<'a> Backfill<'a> {
         let mut logs = logs.lock().await;
         let mut made = BTreeMap::new();
         for (space, ids) in &by_space {
-            let log = self.read_on(g, space, &mut logs).await?;
+            let log = self.read_on(Db::Tx(tx), g, space, &mut logs).await?;
             // Held to the commit: a person who leaves meanwhile waits.
             let members = match creator_grants::makers_sql(log, space, ids) {
                 Some(sql) => creator_grants::ids(&tx.rows(&format!("{sql} FOR SHARE")).await?),

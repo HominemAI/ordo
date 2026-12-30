@@ -1449,6 +1449,92 @@ async fn the_runner_goes_on_by_itself_after_the_database_was_away() {
     );
 }
 
+/// Reads the database on every pass. A pass that could not does not end until
+/// the test lets it, so the test says what the database does at that moment.
+struct ReadsHeld {
+    failed: AtomicUsize,
+    end: tokio::sync::Semaphore,
+}
+
+impl Worker for ReadsHeld {
+    fn name(&self) -> &'static str {
+        "test.reads_held"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(20))
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if let Err(e) = ctx.pool.rows("SELECT 1").await {
+                self.failed.fetch_add(1, Ordering::SeqCst);
+                self.end.acquire().await.unwrap().forget();
+                return Err(e.into());
+            }
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// The failure that reaches `ORDO_WORKER_QUARANTINE_AFTER` ends just after the
+/// database came back. The ones before it were the outage's, so the worker is
+/// not quarantined and goes on by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_whose_last_failure_ends_as_the_database_returns_is_not_quarantined() {
+    const DB: &str = "ordo_claims_db_returns";
+    const AFTER: usize = 3;
+    let _pool = database(DB).await;
+    let admin = Pool::connect(pg_cfg("postgres")).await.unwrap();
+    let reads = Arc::new(ReadsHeld {
+        failed: AtomicUsize::new(0),
+        end: tokio::sync::Semaphore::new(0),
+    });
+    let timing = Timing {
+        quarantine_after: AFTER as u64,
+        ..Default::default()
+    };
+    let a = Replica::start(
+        DB,
+        With {
+            others: vec![reads.clone()],
+            timing,
+            ..With::new(finishes(), LEASE)
+        },
+    )
+    .await;
+    let worker = || a.sup.health()["test.reads_held"].clone();
+    let units = || worker()["units"].as_u64().unwrap();
+    until(SOON, "it works", || async { units() > 0 }).await;
+
+    let allow = |yes: bool| format!("ALTER DATABASE {DB} WITH ALLOW_CONNECTIONS {yes}");
+    let end =
+        format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{DB}'");
+    admin.rows(&allow(false)).await.unwrap();
+    admin.rows(&end).await.unwrap();
+    for n in 1..=AFTER {
+        until(SOON, "a pass fails", || async {
+            reads.failed.load(Ordering::SeqCst) >= n
+        })
+        .await;
+        if n < AFTER {
+            reads.end.add_permits(1);
+        }
+    }
+
+    // The last failed pass is still held. It ends with the database back.
+    admin.rows(&allow(true)).await.unwrap();
+    until(SOON, "it can be reached", || async {
+        a.pool.rows("SELECT 1").await.is_ok()
+    })
+    .await;
+    let before = units();
+    reads.end.add_permits(1);
+    until(SOON, "it goes on or is quarantined", || async {
+        units() > before || worker()["quarantined"] == true
+    })
+    .await;
+    assert_eq!(worker()["quarantined"], false, "{}", worker());
+}
+
 /// A database that has no such column is no outage: waiting does not mend
 /// it. The metric and the health answer say so from the first one,
 /// and the runner is quarantined as any worker that only fails.

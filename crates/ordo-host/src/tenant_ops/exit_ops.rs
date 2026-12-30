@@ -291,7 +291,6 @@ impl ExitOps {
     async fn import_version(
         &self,
         space: &str,
-        name: &str,
         dir: &std::path::Path,
         pool: &Pool,
         caller: &str,
@@ -350,7 +349,6 @@ impl ExitOps {
             .schema;
         let restore = Restore {
             space,
-            name,
             pool,
             schema: &schema,
             wanted: &wanted,
@@ -429,8 +427,6 @@ async fn refuse_other_places(
 #[derive(Clone, Copy)]
 struct Restore<'a> {
     space: &'a str,
-    /// The import's name.
-    name: &'a str,
     pool: &'a Pool,
     schema: &'a ordo_schema::Schema,
     wanted: &'a str,
@@ -438,12 +434,10 @@ struct Restore<'a> {
 }
 
 /// Refused while the space holds a row of any of the bundle version's
-/// entities that this import did not write itself. An import a move stopped
-/// goes on, as one stopped by a crash does.
+/// entities.
 async fn refuse_unless_empty(restore: &Restore<'_>) -> Result<(), ExecError> {
     let Restore {
         space,
-        name,
         pool,
         schema,
         wanted,
@@ -457,10 +451,19 @@ async fn refuse_unless_empty(restore: &Restore<'_>) -> Result<(), ExecError> {
         {
             continue;
         }
-        let sid = SpaceId(space.to_string());
-        let n = ordo_exec::import::rows_of_others(pool, &sid, name, &e.name)
+        let rows = pool
+            .rows(&format!(
+                "SELECT count(*) FROM \"{}\" WHERE \"$space\" = {}",
+                e.name,
+                ordo_exec::sql_lit(space)
+            ))
             .await
-            .map_err(import_refusal)?;
+            .map_err(|e| store_fault("the space's database", e.class(), &e))?;
+        let n: i64 = rows
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
         if n > 0 {
             return Err(import_refused(format!(
                 "space_not_empty: the bundle was exported from {wanted} and this space is \
@@ -481,7 +484,6 @@ async fn refuse_unless_fits(restore: &Restore<'_>) -> Result<(), ExecError> {
         schema,
         wanted,
         current,
-        ..
     } = *restore;
     refuse_other_places(space, pool, schema, wanted, current, false).await?;
     let shape = ordo_exec::migrate::live_shape(pool, pool.schema())
@@ -786,9 +788,7 @@ impl ExitOps {
 
         let sid = SpaceId(space.to_string());
         let pool = self.space_pool(&sid).await?;
-        let (artifact, pinned) = self
-            .import_version(space, name, &dir, &pool, caller)
-            .await?;
+        let (artifact, pinned) = self.import_version(space, &dir, &pool, caller).await?;
         let fixture = self.fixture_of(&artifact, space)?;
         // The rows go in under the pin the version was read from. Any move
         // of the space fences this handle once a node writes under it.
@@ -1208,22 +1208,16 @@ impl ExitOps {
 
         let from = now.as_deref().filter(|n| *n != version);
         let to = from.unwrap_or("<the version it moved to>");
-        let on = match step_back(space, to, version, schema, &held, own) {
-            Some(back) => format!(
-                "When the move has ended, the deployment owner moves the space back: {back}. Then \
-                 send the same bundle under the same name"
-            ),
-            None if own => format!(
-                "When the move has ended, the deployment owner moves the deployment back \
-                 (`ordo rollback --version {version}`). Then send the same bundle under the same name"
-            ),
-            None => "When the move has ended, send the same bundle under the same name: the space \
-                     goes back to the bundle's version by itself"
-                .to_string(),
+        let back = match step_back(space, to, version, schema, &held, own) {
+            Some(back) => back,
+            None if own => format!("`ordo rollback --version {version}`"),
+            None => format!("`ordo versions pin {space} {version}`"),
         };
         Ok(format!(
             "pin_moved: space `{space}` is moving from version `{version}`{}, so the import \
-             `{name}` stopped. {} {on}, and the import goes on where it stopped",
+             `{name}` stopped. {} When the move has ended, the deployment owner moves the space \
+             back: {back}. Then send the same bundle under the same name, and the import goes on \
+             where it stopped",
             from.map(|n| format!(" to `{n}`")).unwrap_or_default(),
             match written {
                 0 => "It wrote no row.".to_string(),

@@ -1936,10 +1936,10 @@ fn exits(
 }
 
 /// **An import stopped by a move that converts nothing** says what it wrote
-/// and ends when it is sent again: the rows in the space are its own, and
-/// the space goes back to the bundle's version.
+/// and the command that moves the tenant back. Sent again before that, it is
+/// refused and moves no pin.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_import_stopped_by_an_additive_move_goes_on_when_sent_again() {
+async fn an_import_stopped_by_an_additive_move_names_the_way_back() {
     let p = a_path("ordo_plans_import_add", &with_memo()).await;
     let memo = invoice_with("1.0.1", "money(2)", "text", "  memo: text?\n");
     store(&p.registry, &memo).await;
@@ -2001,8 +2001,7 @@ async fn an_import_stopped_by_an_additive_move_goes_on_when_sent_again() {
     assert_eq!(e.code, ErrorCode::SpaceUnavailable, "{}", e.message);
     assert!(
         e.message.contains("It wrote 1000 row(s), which stay")
-            && e.message
-                .contains("send the same bundle under the same name"),
+            && e.message.contains("`ordo versions pin acme 1.0.0`"),
         "{}",
         e.message
     );
@@ -2012,21 +2011,15 @@ async fn an_import_stopped_by_an_additive_move_goes_on_when_sent_again() {
     let step = serde_json::json!({ "from": "1.0.0", "to": "1.0.1" });
     run(&p.ops, deploy_ops::EVOLVE, step).await.expect("stores");
     p.replay("1.0.1").await.expect("the move ends");
-    assert_eq!(p.pin().await.0, "1.0.1");
-
-    // Somebody else's row is still refused.
-    p.tpg
-        .exec(
-            "INSERT INTO invoice SELECT (jsonb_populate_record(NULL::invoice, \
-             to_jsonb(i) || '{\"id\": \"invo_x\"}')).* FROM (SELECT * FROM invoice LIMIT 1) i",
-        )
-        .expect("a row of another's");
-    let e = import().await.expect_err("not empty");
+    let moved = p.pin().await;
+    assert_eq!(moved.0, "1.0.1");
+    let e = import().await.expect_err("it holds rows");
     assert!(e.message.contains("space_not_empty"), "{}", e.message);
-    p.tpg
-        .exec("DELETE FROM invoice WHERE id = 'invo_x'")
-        .expect("gone");
+    assert_eq!(p.pin().await, moved, "a refused import moves no pin");
 
+    // The command the refusal named.
+    let back = serde_json::json!({ "tenant": "acme", "version": "1.0.0" });
+    run(&p.ops, deploy_ops::PIN, back).await.expect("back");
     import().await.expect("goes on");
     assert_eq!(
         one(&p.tpg, "SELECT count(DISTINCT id) FROM invoice"),

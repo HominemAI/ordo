@@ -2747,6 +2747,89 @@ async fn a_second_replica_stops_serving_an_ended_session_without_a_restart() {
     let _ = out;
 }
 
+/// **What tidies does not stop what protects.** The sweep of idle renewals
+/// fails, no expired row can be deleted, and the quotas cannot be read. The
+/// deny list still picks up a session another replica ended, and usage is
+/// still written. Each fault is on the job it belongs to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_sweep_does_not_stop_the_lists_the_door_answers_from() {
+    const DB: &str = "ordo_rt_host_split_jobs";
+    custody_only(DB).await;
+    let port = free_port();
+    let mut c = host(DB, port);
+    c.env("ORDO_AUTH_METHODS", "password")
+        .env("ORDO_USAGE_LEDGER", "on");
+    for job in ["SESSIONS_REFRESH", "SESSIONS_SWEEP", "USAGE_FLUSH"] {
+        c.env(format!("ORDO_WORKER_{job}_TICK_MS"), "200");
+    }
+    let mut child = c.spawn().expect("spawn");
+    wait_for_live(port, &mut child);
+
+    let pool = Pool::connect(cfg(DB)).await.expect("pool");
+    pool.rows(
+        "DROP TABLE IF EXISTS \"renewal_gone\", \"quotas_gone\"; \
+         ALTER TABLE \"$renewal\" RENAME TO \"renewal_gone\"; \
+         ALTER TABLE \"$quotas\" RENAME TO \"quotas_gone\"; \
+         INSERT INTO \"$sessionrevocation\" (\"session_id\", \"revoked_at\", \"until\") \
+           VALUES ('ses_long_past', 1, 2) ON CONFLICT DO NOTHING; \
+         CREATE OR REPLACE FUNCTION no_delete() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'no delete'; END $$; \
+         CREATE OR REPLACE TRIGGER no_delete BEFORE DELETE ON \"$sessionrevocation\" \
+           FOR EACH ROW EXECUTE FUNCTION no_delete()",
+    )
+    .await
+    .expect("the faults");
+
+    let id = ordo_identity::SessionId::mint();
+    let bearer = session_token_for("usr_ana", &id);
+    let auth = format!("Bearer {bearer}");
+    let refresh = || {
+        let headers = [("authorization", auth.as_str())];
+        request(port, "POST", "/auth/refresh", &headers, "").0
+    };
+    let owner = format!("Bearer {}", ISSUER.person_fresh());
+    let deep = || {
+        let headers = [("authorization", owner.as_str())];
+        json_body(&request(port, "GET", "/health/deep", &headers, "").1)
+    };
+    assert_eq!(refresh(), 200, "a live session refreshes");
+    // The other replica's words, as its store writes them.
+    pool.rows(&format!(
+        "INSERT INTO \"$sessionrevocation\" (\"session_id\", \"revoked_at\", \"until\") \
+         VALUES ('{}', 1, 99999999999)",
+        id.0
+    ))
+    .await
+    .expect("ended elsewhere");
+
+    let failures = |job: &str| deep()["workers"][job]["failures"].as_u64();
+    let mut ended = false;
+    for _ in 0..75 {
+        ended = ended || refresh() == 401;
+        if ended && failures("sessions.sweep") >= Some(2) && failures("quotas.refresh") >= Some(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let shown = deep();
+    kill(&mut child, "TERM");
+    let _ = child.wait_with_output();
+    let workers = &shown["workers"];
+    assert!(ended, "the ended session is still served: {workers}");
+    for (job, fails) in [
+        ("sessions.refresh", false),
+        ("usage.flush", false),
+        ("live-updates.refresh", false),
+        ("access.refresh", false),
+        ("sessions.sweep", true),
+        ("quotas.refresh", true),
+    ] {
+        let n = workers[job]["failures"].as_u64();
+        let n = n.unwrap_or_else(|| panic!("{job} is not on health: {workers}"));
+        assert_eq!(n > 0, fails, "{job}: {}", workers[job]);
+    }
+}
+
 // ── the presence setting ─────────────────────────────────────────────────
 
 /// A misspelt exemption is a refusal that names it and lists the ops that

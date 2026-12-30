@@ -216,7 +216,6 @@ async fn usage_flush_supervisor(
         metrics.clone(),
         replica.to_string(),
         period,
-        None,
     ));
     Supervisor::start(
         pool.clone(),
@@ -760,7 +759,6 @@ async fn a_periods_rows_reconstruct_what_the_test_issued() {
         metrics.clone(),
         "r-rollup-reconstruct".into(),
         Duration::from_secs(1),
-        None,
     ));
     let rollup = Arc::new(UsageRollup::new(spaces, Duration::from_secs(1)));
     let sup = usage_supervisor(

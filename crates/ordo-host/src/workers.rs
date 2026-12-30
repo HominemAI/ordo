@@ -4,8 +4,11 @@
 //! decisions are on the types.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use ordo_commandlog::{Ed25519Signer, SpaceId as LogSpace, Timestamp};
 use ordo_exec::reseal;
@@ -666,12 +669,8 @@ pub struct UsageFlush {
     metrics: Arc<Metrics>,
     replica: String,
     period: Duration,
-    /// 17n M2: refreshed on every tick, **after** this replica's rows are
-    /// written — so a limit this replica's own traffic just crossed is
-    /// visible on the very next request rather than one flush interval
-    /// later. `None` when quotas are off (the ledger is off), the same
-    /// posture `usage.rollup`'s registration takes.
-    quotas: Option<Arc<PgQuotas>>,
+    /// Told after this replica's rows are written ([`QuotasRefresh`]).
+    written: Arc<Notify>,
     /// The transaction whose commit failed, and the counts it held.
     unsure: Mutex<Option<(String, Counts)>>,
 }
@@ -680,19 +679,19 @@ pub struct UsageFlush {
 type Counts = BTreeMap<String, UsageCounters>;
 
 impl UsageFlush {
-    pub fn new(
-        metrics: Arc<Metrics>,
-        replica: String,
-        period: Duration,
-        quotas: Option<Arc<PgQuotas>>,
-    ) -> UsageFlush {
+    pub fn new(metrics: Arc<Metrics>, replica: String, period: Duration) -> UsageFlush {
         UsageFlush {
             metrics,
             replica,
             period,
-            quotas,
+            written: Arc::default(),
             unsure: Mutex::default(),
         }
+    }
+
+    /// What this flush tells after each pass that wrote.
+    pub fn written(&self) -> Arc<Notify> {
+        self.written.clone()
     }
 
     fn unsure(&self) -> MutexGuard<'_, Option<(String, Counts)>> {
@@ -847,16 +846,13 @@ impl Worker for UsageFlush {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let (units, period_start, _) = self.flush(ctx).await?;
+            // Before anything else can fail: the ledger no longer holds
+            // these counts, and the quotas do not have them until re-read.
+            self.written.notify_one();
             // Every period this replica has moved past closes; the one it
             // just wrote stays `'open'` until a later tick moves past it
             // too, or `on_shutdown` closes it directly.
             usage::close_replica_periods(&ctx.pool, &self.replica, period_start).await?;
-            // 17n M2: after this replica's own rows are durable, reload the
-            // quota snapshot the door reads — never before, or a limit this
-            // tick just crossed would wait a full period to take effect.
-            if let Some(quotas) = &self.quotas {
-                quotas.refresh(&ctx.pool, ctx.now()).await?;
-            }
             Ok(Progress::did(units))
         })
     }
@@ -872,6 +868,59 @@ impl Worker for UsageFlush {
             // period can still arrive.
             usage::close_replica_periods(&ctx.pool, &self.replica, period_end).await?;
             Ok(())
+        })
+    }
+}
+
+// ── quotas.refresh ───────────────────────────────────────────────────────
+
+pub const QUOTAS_REFRESH: &str = "quotas.refresh";
+
+/// Reload the quota snapshot the door reads (17n M2).
+///
+/// It runs as soon as this replica's own rows are written, so a limit its
+/// traffic just crossed holds on the next request, and at least once a period
+/// besides. Apart from [`UsageFlush`]: a write that fails does not freeze the
+/// quotas, and quotas that cannot be read do not stop usage being recorded.
+pub struct QuotasRefresh {
+    quotas: Arc<PgQuotas>,
+    period: Duration,
+    written: Arc<Notify>,
+    /// The next pass does not wait: the first, and each after a failure,
+    /// which the supervisor has already made wait.
+    at_once: AtomicBool,
+}
+
+impl QuotasRefresh {
+    /// `written` is [`UsageFlush::written`].
+    pub fn new(quotas: Arc<PgQuotas>, period: Duration, written: Arc<Notify>) -> QuotasRefresh {
+        QuotasRefresh {
+            quotas,
+            period,
+            written,
+            at_once: AtomicBool::new(true),
+        }
+    }
+}
+
+impl Worker for QuotasRefresh {
+    fn name(&self) -> &'static str {
+        QUOTAS_REFRESH
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Continuous
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            if !self.at_once.swap(true, Ordering::Relaxed) {
+                tokio::select! {
+                    () = self.written.notified() => {}
+                    () = ctx.cancel.sleep(self.period) => {}
+                }
+            }
+            self.quotas.refresh(&ctx.pool, ctx.now()).await?;
+            self.at_once.store(false, Ordering::Relaxed);
+            Ok(Progress::did(1))
         })
     }
 }
@@ -1653,11 +1702,6 @@ pub struct AccessRefresh {
     pub token_secret: [u8; 32],
     pub delegations: Arc<crate::delegation::PgDelegationRegistry>,
     pub credentials: Arc<dyn ordo_exec::route::DbCredentials>,
-    /// The invalidation bus, refreshed on the same tick so that a tenant
-    /// whose database this node learned of without a notification (a missed
-    /// one, or another node's provisioning) is listened to within one
-    /// period. Its `unheard` databases are retried here too.
-    pub bus: Option<Arc<crate::invalidation::PgInvalidationBus>>,
     /// `ORDO_ACCESS_REFRESH_SECS`, default 30.
     pub every: Duration,
 }
@@ -1699,11 +1743,6 @@ impl Worker for AccessRefresh {
             )
             .await
             .map_err(|e| e.into_fault().within("the door could not be rebuilt"))?;
-            if let Some(bus) = &self.bus {
-                bus.refresh().await.map_err(|e| {
-                    ordo_exec::store_fault_in("live updates could not be refreshed", e)
-                })?;
-            }
             Ok(Progress {
                 units: 1,
                 more: false,
@@ -1712,6 +1751,38 @@ impl Worker for AccessRefresh {
     }
     fn on_shutdown<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+// ── live-updates.refresh ─────────────────────────────────────────────────
+
+/// Refresh the invalidation bus, so that a tenant whose database this node
+/// learned of without a notification (a missed one, or another node's
+/// provisioning) is listened to within one period. Its `unheard` databases
+/// are retried here too.
+///
+/// Apart from [`AccessRefresh`], whose period it has: a live update that
+/// cannot be heard says nothing about who may reach what.
+pub struct LiveUpdatesRefresh {
+    pub bus: Arc<crate::invalidation::PgInvalidationBus>,
+    pub every: Duration,
+}
+
+impl Worker for LiveUpdatesRefresh {
+    fn name(&self) -> &'static str {
+        "live-updates.refresh"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(self.every)
+    }
+    fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            self.bus
+                .refresh()
+                .await
+                .map_err(|e| ordo_exec::store_fault_in("live updates could not be refreshed", e))?;
+            Ok(Progress::did(1))
+        })
     }
 }
 
@@ -1964,12 +2035,6 @@ impl Worker for RecoverySweep {
 /// refreshes its own.
 pub struct SessionsRefresh {
     pub store: Arc<crate::sessions::PgSessionRevocations>,
-    /// Renewals that idled out are dropped on the same tick
-    /// ([`crate::renewal`]). `None` when there are none.
-    pub renewals: Option<Arc<dyn crate::renewal::RenewalStore>>,
-    /// Which tenant each session was for, dropped past its ceiling
-    /// ([`crate::session_policy`]).
-    pub policies: Option<Arc<crate::session_policy::SessionPolicies>>,
     pub every: Duration,
 }
 
@@ -2000,6 +2065,46 @@ impl Worker for SessionsRefresh {
                 .refresh()
                 .await
                 .map_err(|e| e.0.within("the deny list could not be re-read"))?;
+            Ok(Progress {
+                units: 1,
+                more: false,
+            })
+        })
+    }
+    fn on_shutdown<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+// ── sessions.sweep ───────────────────────────────────────────────────────
+
+/// Drop what has ended: revocations past their session's own end, renewals
+/// that idled out ([`crate::renewal`]), and which tenant each ended session
+/// was for ([`crate::session_policy`]).
+///
+/// Apart from [`SessionsRefresh`], whose period it has: rows that could not
+/// be deleted must not keep a replica from learning who was signed out.
+pub struct SessionsSweep {
+    pub store: Arc<crate::sessions::PgSessionRevocations>,
+    /// `None` when there are none.
+    pub renewals: Option<Arc<dyn crate::renewal::RenewalStore>>,
+    pub policies: Option<Arc<crate::session_policy::SessionPolicies>>,
+    pub every: Duration,
+}
+
+impl Worker for SessionsSweep {
+    fn name(&self) -> &'static str {
+        "sessions.sweep"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(self.every)
+    }
+    fn run<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            self.store
+                .sweep()
+                .await
+                .map_err(|e| e.0.within("ended revocations could not be dropped"))?;
             if let Some(renewals) = self.renewals.clone() {
                 let now = crate::runtime::now_secs();
                 tokio::task::spawn_blocking(move || renewals.sweep(now))
@@ -2013,13 +2118,7 @@ impl Worker for SessionsRefresh {
                     .await
                     .map_err(|e| e.within("ended sessions could not be dropped"))?;
             }
-            Ok(Progress {
-                units: 1,
-                more: false,
-            })
+            Ok(Progress::did(1))
         })
-    }
-    fn on_shutdown<'a>(&'a self, _ctx: &'a WorkerCtx) -> BoxFut<'a, Result<(), WorkerError>> {
-        Box::pin(async { Ok(()) })
     }
 }

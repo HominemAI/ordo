@@ -614,8 +614,9 @@ over-quota space is answered `access_denied`, identically to a non-member
 of any other space.
 
 **The check is synchronous and reads a snapshot, never the database on
-the request path.** `usage.flush` refreshes the snapshot on every tick,
-after writing this replica's own `$usage_replica` rows. It builds the snapshot from `$quotas`
+the request path.** `quotas.refresh` reloads the snapshot as soon as
+`usage.flush` has written this replica's own `$usage_replica` rows, and at
+least every `ORDO_USAGE_FLUSH_SECS`. It builds the snapshot from `$quotas`
 plus `SUM`s over `$usage_replica` for each configured `(space, quantity)`'s
 own period, plus the live, not-yet-flushed counters `Metrics` is already
 holding. A limit a replica's own traffic just crossed takes effect on its

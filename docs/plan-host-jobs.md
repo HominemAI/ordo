@@ -158,12 +158,15 @@ As built. The rule is in one place, `ordo-host/src/set_aside.rs`.
 - Removes F1's cause and the first half of F3.
 
 ### C4. Split what protects from what tidies. Size S.
-- `sessions.refresh` re-reads the deny list and nothing else. The renewal and policy sweeps move to their own job.
-- `access.refresh` rebuilds the door. The bus refresh moves to its own job.
-- `usage.flush` writes counts. The quota reload moves to its own job, so a failing write does not freeze quotas and a failing reload does not stop billing.
-- The 3 new jobs are `sessions.sweep`, `live-updates.refresh` and `quotas.refresh`.
-- Files: `ordo-host/src/workers.rs`, `ordo-host/src/runtime/supervisor.rs`.
-- Tests: the renewal sweep fails every pass; the deny list still picks up a revocation written by another replica.
+As built.
+
+- `sessions.refresh` reads the deny list and writes nothing. It deleted expired rows first, which the design had not seen: one delete that was refused stopped the list being re-read, and an ended session was still served. Proven before the change.
+- `sessions.sweep` does those deletes, the idle renewals and the ended sessions' tenants. Its period is `ORDO_SESSION_REFRESH_SECS`.
+- `access.refresh` rebuilds the door. `live-updates.refresh` refreshes the bus, every `ORDO_ACCESS_REFRESH_SECS`.
+- `usage.flush` writes counts. `quotas.refresh` reloads the quotas as soon as a flush has written, and at least every `ORDO_USAGE_FLUSH_SECS`. It follows the flush because counts leave memory when they are written, and a quota that has not been re-read would miss them.
+- `quotas.refresh` takes no `ORDO_WORKER_<NAME>_TICK_MS`, as `triggers.renew` takes none. One set refuses the boot.
+- Files: `ordo-host/src/workers.rs`, `ordo-host/src/runtime/supervisor.rs`, `ordo-signin/src/sessions.rs`.
+- Test: `a_failing_sweep_does_not_stop_the_lists_the_door_answers_from` (`tests/runtime.rs`), against the binary.
 - Removes the second half of F4.
 
 ### C5. `usage.flush` puts back what it did not write. Size S.

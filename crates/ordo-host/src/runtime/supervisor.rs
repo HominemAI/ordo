@@ -77,6 +77,18 @@ pub(super) async fn start_supervisor(
         });
     }
 
+    if ticks.contains_key(crate::workers::QUOTAS_REFRESH) {
+        return Err(BootRefusal::Invalid {
+            var: "ORDO_WORKER_<NAME>_TICK_MS",
+            detail: format!(
+                "`{}` takes no tick: it runs after each `usage.flush`, every {}. Unset its tick \
+                 and set that",
+                crate::workers::QUOTAS_REFRESH,
+                crate::settings_declared::USAGE_FLUSH.name
+            ),
+        });
+    }
+
     crate::supervisor::Supervisor::start(
         rt.pool.clone(),
         rt.keys.clone(),
@@ -175,7 +187,10 @@ fn refresh_workers(rt: &Runtime, census: &mut Census) {
         token_secret: rt.token_secret,
         delegations: rt.delegations.clone(),
         credentials: rt.credentials.clone(),
-        bus: Some(rt.pg_bus.clone()),
+        every: crate::workers::AccessRefresh::period_from_env(),
+    }));
+    workers.push(Arc::new(crate::workers::LiveUpdatesRefresh {
+        bus: rt.pg_bus.clone(),
         every: crate::workers::AccessRefresh::period_from_env(),
     }));
 
@@ -190,6 +205,10 @@ fn refresh_workers(rt: &Runtime, census: &mut Census) {
         .and_then(|a| a.session_store.clone())
     {
         workers.push(Arc::new(crate::workers::SessionsRefresh {
+            store: store.clone(),
+            every: crate::workers::SessionsRefresh::period_from_env(),
+        }));
+        workers.push(Arc::new(crate::workers::SessionsSweep {
             store,
             renewals: rt
                 .platform
@@ -201,10 +220,13 @@ fn refresh_workers(rt: &Runtime, census: &mut Census) {
             every: crate::workers::SessionsRefresh::period_from_env(),
         }));
     } else {
-        disabled.push((
-            "sessions.refresh".into(),
-            "no authentication method is configured, so there is no deny list to re-read".into(),
-        ));
+        for name in ["sessions.refresh", "sessions.sweep"] {
+            disabled.push((
+                name.into(),
+                "no authentication method is configured, so there is no deny list to re-read"
+                    .into(),
+            ));
+        }
     }
 
     // A second replica learns of a level a tenant's owner set by re-reading
@@ -728,18 +750,23 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
     // `rt.spaces` can reach. Same gate as `usage.flush` above, for the same
     // reason — there is nothing for either to do with the ledger off.
     if rt.metrics.usage_enabled() {
-        workers.push(Arc::new(UsageFlush::new(
-            rt.metrics.clone(),
-            rt.replica.clone(),
-            rt.usage_flush,
-            rt.quotas.clone(),
-        )));
+        let flush = UsageFlush::new(rt.metrics.clone(), rt.replica.clone(), rt.usage_flush);
+        match rt.quotas.clone() {
+            Some(quotas) => workers.push(Arc::new(QuotasRefresh::new(
+                quotas,
+                rt.usage_flush,
+                flush.written(),
+            ))),
+            None => disabled.push(("quotas.refresh".into(), "quotas are off".into())),
+        }
+        workers.push(Arc::new(flush));
         workers.push(Arc::new(UsageRollup::new(
             rt.spaces.clone(),
             rt.usage_rollup,
         )));
     } else {
         disabled.push(("usage.flush".into(), "ORDO_USAGE_LEDGER is off".into()));
+        disabled.push(("quotas.refresh".into(), "ORDO_USAGE_LEDGER is off".into()));
         disabled.push(("usage.rollup".into(), "ORDO_USAGE_LEDGER is off".into()));
     }
 }

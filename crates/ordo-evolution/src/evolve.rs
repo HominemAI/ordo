@@ -1755,6 +1755,19 @@ fn reverse_of(c: &Change, x: &Program, y: &Program) -> (Vec<String>, Option<Stri
                 .collect(),
             Some("drops the column and what was written to it".into()),
         ),
+        // Refused by the database while a row holds none, as the rollback
+        // itself is.
+        Change::RelaxField { entity, field } => (
+            vec![format!(
+                "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL;",
+                q(entity),
+                q(field)
+            )],
+            Some(format!(
+                "going back is refused while a `{entity}` row holds no `{field}`: give each one \
+                 a value first. It is asked of each tenant for its own rows"
+            )),
+        ),
         // The parent ref is kept by both versions, so the reverse loses
         // nothing the rows said.
         Change::MakeTree { entity } => (
@@ -3640,7 +3653,14 @@ impl RollbackCheck {
 /// version pin does not cover a foreign table or a peer's columns, so the
 /// version a rollback returns to is checked against them as they are now
 /// (`plan-evolution-federation.md` §3.4, §4). Reads; changes nothing.
-pub async fn rollback_check(pool: &Pool, version: &str) -> Result<RollbackCheck, EvolveRefusal> {
+///
+/// A row on the deployment's own database with no value in a field the
+/// version requires is a refusal too, as the rollback itself refuses it.
+pub async fn rollback_check(
+    pool: &Pool,
+    pools: Option<&dyn ordo_exec::route::PoolResolver>,
+    version: &str,
+) -> Result<RollbackCheck, EvolveRefusal> {
     let v = Versions::on(pool);
     let version = v.resolve(version).await?;
     let Some(a) = v.get(&version).await? else {
@@ -3650,11 +3670,19 @@ pub async fn rollback_check(pool: &Pool, version: &str) -> Result<RollbackCheck,
     let report = crate::external_check::check(pool, &program.schema)
         .await
         .map_err(EvolveRefusal::Store)?;
-    let tenants = crate::every_tenant::rollback_tenants(pool, &version).await?;
+    let tenants = crate::every_tenant::rollback_tenants(pool, pools, &version).await?;
+    let active = v.active_version().await?;
+    let mut refusals = report.refusals();
+    if active.as_deref() != Some(version.as_str()) {
+        let rows = sa::no_value_in(pool, &version, &program.schema, None)
+            .await
+            .map_err(EvolveRefusal::Store)?;
+        refusals.extend(rows.iter().map(|r| r.to_string()));
+    }
     Ok(RollbackCheck {
         version,
-        active: v.active_version().await?,
-        refusals: report.refusals(),
+        active,
+        refusals,
         notes: report.notes,
         tenants,
     })
@@ -3820,10 +3848,14 @@ pub async fn execute(
         FAILURES => failures_op(ops, bound).await,
         REVERT_SOAK | CLOSE_SOAK => soak_op(ops, name, bound, caller).await,
         REPLAY => replay_op(ops, bound, caller).await,
-        ROLLBACK_CHECK => Ok(rollback_check(pool, text("version").unwrap_or_default())
-            .await
-            .map_err(|e| e.to_exec_error("the version could not be checked"))?
-            .to_json()),
+        ROLLBACK_CHECK => Ok(rollback_check(
+            pool,
+            Some(ops.pools.as_ref()),
+            text("version").unwrap_or_default(),
+        )
+        .await
+        .map_err(|e| e.to_exec_error("the version could not be checked"))?
+        .to_json()),
         other => Err(ExecError::internal(format!(
             "`{other}` is not an evolve op"
         ))),
@@ -4384,7 +4416,7 @@ async fn replay_pinned(
         row["pinned"] = Value::Null;
         return Ok(row);
     }
-    holds_version(&v, &target, tenant, &done, &to).await?;
+    holds_version(pool, &target, tenant, &done, &to).await?;
     let moved = v
         .pin(tenant, &to, caller, ordo_exec::clock::now_secs())
         .await
@@ -4422,7 +4454,7 @@ async fn replay_pinned(
 /// The move's own check before the pin: the tenant's database holds
 /// all of the version it is about to serve.
 async fn holds_version(
-    v: &Versions<'_>,
+    control: &Pool,
     target: &Pool,
     tenant: &str,
     done: &Replayed,
@@ -4431,11 +4463,12 @@ async fn holds_version(
     const WHAT: &str = REPLAY_WHAT;
     // The move's own check before the pin: the tenant's database
     // holds all of the version it is about to serve.
-    let program = match v.get(to).await.map_err(|e| e.to_exec_error(WHAT))? {
+    let stored = Versions::on(control).get(to).await;
+    let program = match stored.map_err(|e| e.to_exec_error(WHAT))? {
         Some(a) => compiled(&a).map_err(|e| e.to_exec_error(WHAT))?,
         None => return Err(VersionRefusal::UnknownVersion(to.to_string()).to_exec_error(WHAT)),
     };
-    match sa::schema_state(target, &program.schema).await {
+    match sa::state_of(target, control, to, None, &program.schema).await {
         Ok(sa::SchemaState::Matches { .. }) => {}
         Ok(other) => {
             return Err(EvolveRefusal::Run {

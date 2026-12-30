@@ -4,6 +4,7 @@ use super::conversions::{json_conversion, json_conversion_steps, places_steps, p
 use super::map::map_step;
 use super::migration_value::word_of;
 use super::probes::resolve_columns;
+use super::relax::relax_steps;
 use super::rename::{rename_backfill, rename_entity_steps, rename_field_steps, EntityRenameParts};
 use super::seal::{index_step, indexed_by_backfill, reindex_step, reindexes, seal_step, SealStep};
 use super::split_move::{move_steps, split_entity_steps};
@@ -358,6 +359,11 @@ pub(super) fn triage_change(
         {
             fill_change(c, e, field, choices, out)
         }
+        // A required field that becomes optional: the constraint goes, and
+        // what it held is recorded for the version before.
+        Change::RelaxField { field, .. } => out
+            .steps
+            .extend(relax_steps(e, field, version)?.into_iter().map(alter)),
         // A default worked out when a row is written says nothing about the
         // rows already there (`forward-gaps` ask 3): the developer does.
         Change::AddExecutionTimeField { field, default, .. } => {

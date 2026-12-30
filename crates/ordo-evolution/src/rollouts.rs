@@ -2011,7 +2011,7 @@ impl<'a> Rollouts<'a> {
                 from: active.clone().unwrap_or_default(),
                 why: format!("it does not compile here: {why}"),
             })?;
-        match sa::schema_state(self.pool, &program.schema).await {
+        match sa::state_of(self.pool, self.pool, target, None, &program.schema).await {
             Ok(sa::SchemaState::Matches { .. }) => {}
             // A rename the tenants there take by moves with dual writes,
             // as each tenant with a database of its own does (11b part 3).
@@ -3946,7 +3946,7 @@ async fn move_own(
         }
         Err(e) => return Ok(Outcome::Failed(format!("{}: {}", e.class, e.why))),
     }
-    match sa::schema_state(&target, &program.schema).await {
+    match sa::state_of(&target, &ops.pool, &r.target, None, &program.schema).await {
         Ok(sa::SchemaState::Matches { .. }) => {}
         Ok(other) => {
             return Ok(Outcome::Failed(format!(

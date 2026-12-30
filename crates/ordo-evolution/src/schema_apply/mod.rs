@@ -115,6 +115,7 @@ mod planning;
 mod probes;
 mod program;
 mod recording;
+mod relax;
 mod rename;
 mod seal;
 mod split_move;
@@ -154,6 +155,7 @@ pub use recording::{
     check_held, execute_recorded, land_step, record, record_step, Landing, NotLanded, NotRecorded,
     Record, Sent,
 };
+pub use relax::{no_value_in, still_missing, NoValue};
 pub use rename::{
     is_rename_record, land_entity_rename, link_reference_name, references_into, rename_field_steps,
 };
@@ -162,7 +164,7 @@ pub use seal::{
     reindex_column, reindex_end, restore_kept_indexes, seal_column, trade_kept, KeptIndex,
 };
 pub use split_move::{move_pick, unmatched};
-pub use state::{create_schema, holds, schema_state, Created, NotHeld, SchemaState};
+pub use state::{create_schema, holds, schema_state, state_of, Created, NotHeld, SchemaState};
 pub use statement::{Phase, Refused, Step};
 pub use steps::{after_step, BackfillStep, Held, HeldKind, MapStep, ReverseSet, REVERSE_FILL_CODE};
 pub use tree::TreePlaces;

@@ -627,6 +627,26 @@ pub fn render(
             }));
         }
     }
+    // A field Y makes optional and X requires (B6): X is held to its own
+    // rule, which the database no longer holds, and through the soak so is
+    // Y, so a revert finds a value in every row.
+    for e in &y.schema.entities {
+        let Some(was) = x.schema.native(&e.name) else {
+            continue;
+        };
+        for f in e.declared().filter(|f| f.optional) {
+            if !was.field(&f.name).is_some_and(|o| !o.optional) {
+                continue;
+            }
+            let holds = format!("{} IS NOT NULL", q(&f.column()));
+            slot(&mut forward, &e.name).2.push(json!({
+                "holds": holds, "field": f.name, "rule": ordo_exec::overlay::RELAXED_RULE,
+            }));
+            slot(&mut reverse, &e.name).2.push(json!({
+                "holds": holds, "field": f.name, "rule": "is required",
+            }));
+        }
+    }
     // A unique or a check Y adds is held to the close (11b part 4, §4): the
     // host holds it on every row either version writes in the move.
     for h in held {

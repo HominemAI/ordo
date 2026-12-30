@@ -188,6 +188,7 @@
     "crates/ordo-evolution/src/schema_apply/probes.rs",
     "crates/ordo-evolution/src/schema_apply/program.rs",
     "crates/ordo-evolution/src/schema_apply/recording.rs",
+    "crates/ordo-evolution/src/schema_apply/relax.rs",
     "crates/ordo-evolution/src/schema_apply/rename.rs",
     "crates/ordo-evolution/src/schema_apply/seal.rs",
     "crates/ordo-evolution/src/schema_apply/split_move.rs",

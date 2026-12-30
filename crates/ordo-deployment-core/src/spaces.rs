@@ -1194,7 +1194,17 @@ impl Spaces {
         let shape = ordo_exec::migrate::live_shape(pool, pool.schema())
             .await
             .map_err(|e| format!("its database's shape could not be read: {e}"))?;
-        let changes = ordo_schema::diff(&shape, None, &live.fixture.schema);
+        // A field a later version made optional (B6) is no difference for a
+        // version before it, while no row holds none.
+        let changes = ordo_evolution::schema_apply::still_missing(
+            pool,
+            self.witness.pool(),
+            &live.version,
+            None,
+            ordo_schema::diff(&shape, None, &live.fixture.schema),
+        )
+        .await
+        .map_err(|e| format!("its rows could not be read: {e}"))?;
         if let Some(first) = changes.first() {
             return Err(format!(
                 "its database is not the shape of version `{}`, which it is pinned to: {first}{}. \

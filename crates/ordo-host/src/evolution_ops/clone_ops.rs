@@ -411,7 +411,7 @@ async fn land(
                 ))
             })?;
     } else {
-        match crate::schema_apply::schema_state(&space_pool, &program.schema)
+        match crate::schema_apply::state_of(&space_pool, pool, version, Some(&[]), &program.schema)
             .await
             .map_err(|e| CloneRefusal::Store(ordo_exec::pool_of(&e)))?
         {

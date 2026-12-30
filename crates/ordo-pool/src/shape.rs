@@ -489,6 +489,7 @@ impl Pool {
     pub async fn live_drift(&self, shadow: &str, live: &str) -> Result<Vec<Drift>, PoolError> {
         let want = self.columns_of(shadow).await?;
         let have = self.columns_of(live).await?;
+        let relaxed = self.relaxed_in(live).await?;
         let mut drift = Vec::new();
         let live_tables: std::collections::BTreeSet<&str> =
             have.iter().map(|c| c.0.as_str()).collect();
@@ -521,7 +522,11 @@ impl Pool {
                 ("nullability", &w.4, &h.4),
                 ("collation", &w.5, &h.5),
             ] {
-                if asserted != actual {
+                // A required field a later version made optional (B6): the
+                // host holds this version's writes to it instead.
+                let given_up =
+                    what == "nullability" && relaxed.contains(&(h.0.clone(), h.1.clone()));
+                if asserted != actual && !(given_up && actual == "YES") {
                     drift.push(Drift::column(
                         &h.0,
                         &h.1,
@@ -569,6 +574,36 @@ impl Pool {
             }
         }
         Ok(drift)
+    }
+
+    /// The columns of `schema` a step made optional (B6), `(table, column)`:
+    /// the `$held` rows whose rule is [`crate::platform_ddl::RELAXED_RULE`].
+    /// Empty with no `$held`.
+    async fn relaxed_in(
+        &self,
+        schema: &str,
+    ) -> Result<std::collections::BTreeSet<(String, String)>, PoolError> {
+        use crate::platform_ddl::{RELAXED_RULE, RELAXED_SUFFIX};
+        match self
+            .rows(&format!(
+                "SELECT \"entity\", \"name\" FROM \"{}\".\"$held\" WHERE \"rule\" = {}",
+                schema.replace('"', "\"\""),
+                crate::sql_lit(RELAXED_RULE)
+            ))
+            .await
+        {
+            Ok(rows) => Ok(rows
+                .into_iter()
+                .filter_map(|r| {
+                    let mut it = r.into_iter();
+                    let table = it.next()??;
+                    let column = it.next()??.strip_suffix(RELAXED_SUFFIX)?.to_string();
+                    Some((table, column))
+                })
+                .collect()),
+            Err(e) if e.is_missing_table() => Ok(Default::default()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The entity renames `schema` is in the middle of (`$renames` rows

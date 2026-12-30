@@ -204,7 +204,8 @@ pub async fn assess_with(
             out.push(a);
             continue;
         }
-        if a.change.class() == Class::B {
+        // A field that becomes optional rewrites nothing (B6): no freeze.
+        if a.change.class() == Class::B && !matches!(a.change, Change::RelaxField { .. }) {
             a.extent = Some(entity_extent(pool, a.change.entity(), &mut extents).await);
         }
         if let Change::ChangePlaces { entity, field, .. } = &a.change {

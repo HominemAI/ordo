@@ -2133,6 +2133,17 @@ entity customers (key: cust, prev: clients) {
     tenant moves gets its value when it is written.
   - The receipt marks these 3 as not reproducible: staging gets other values.
   - A field of the row named `today`, `now` or `newid` is read as that field.
+- **A required field becomes optional** (built 2026-12-29). Add the `?` and
+  apply. No row changes, so `ordo apply` makes the change itself.
+  - While 2 versions serve, each keeps its own rule. The version before still
+    refuses a write that leaves the field empty.
+  - Going back to a version that requires the field is refused while a row
+    holds no value. The refusal names the tenant, how many rows, the query
+    that lists them, and the fix.
+  - Each tenant is asked for its own rows. After an aborted rollout, one
+    tenant's empty rows do not hold back another.
+  - A later version that requires it again is a new required field over rows:
+    state `--fill`.
 - **An entity becomes a tree** (built 2026-12-29). Declare the parent ref
   first, without `tree`, and set it on the rows. Then add `tree` in the next
   version:

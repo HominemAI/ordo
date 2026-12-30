@@ -564,7 +564,15 @@ impl<'a> TenantBuilds<'a> {
             Err(e) => return Err(e.into()),
         };
         if spaces.iter().any(|s| !own.contains(s)) {
-            match sa::schema_state(self.pool(), &program.schema).await {
+            match sa::state_of(
+                self.pool(),
+                self.pool(),
+                version,
+                Some(spaces),
+                &program.schema,
+            )
+            .await
+            {
                 Ok(sa::SchemaState::Matches { .. }) => {}
                 Ok(other) => {
                     return Err(BuildRefusal::DeploymentBehind {
@@ -604,7 +612,7 @@ impl<'a> TenantBuilds<'a> {
             sa::bring_forward_from(&target, Some(self.pool()), &program, actor, op)
                 .await
                 .map_err(|e| behind(format!("{}: {}", e.class, e.why), e.transient))?;
-            match sa::schema_state(&target, &program.schema).await {
+            match sa::state_of(&target, self.pool(), version, None, &program.schema).await {
                 Ok(sa::SchemaState::Matches { .. }) => {}
                 Ok(other) => return Err(behind(format!("still_behind: {other:?}"), false)),
                 Err(e) => return Err(behind(format!("it cannot be read ({e})"), true)),

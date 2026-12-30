@@ -725,14 +725,14 @@ async fn a_rollback_dry_run_names_an_external_the_version_can_no_longer_read() {
          entity ticket {\n  subject: text\n}\n\n\
          op patronNames unbounded =\n  patrons[name]\n";
     store(&pool, reads).await;
-    let ok = evolve::rollback_check(&pool, "1.0.0")
+    let ok = evolve::rollback_check(&pool, None, "1.0.0")
         .await
         .expect("checks");
     assert!(ok.refusals.is_empty(), "{:?}", ok.refusals);
 
     pg.exec("ALTER TABLE crm.customers RENAME COLUMN full_name TO display_name")
         .expect("renamed outside Ordo");
-    let found = evolve::rollback_check(&pool, "1.0.0")
+    let found = evolve::rollback_check(&pool, None, "1.0.0")
         .await
         .expect("checks");
     assert_eq!(found.refusals.len(), 1, "{:?}", found.refusals);

@@ -180,7 +180,15 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 ///
 /// A look and not a wait for a second reason. A `SELECT` that waited has its
 /// snapshot from before the wait, and loses to the write it waited for.
-/// `LOCK TABLE` takes no snapshot, but there is no table for each tenant.
+/// `LOCK TABLE` takes no snapshot, but there is no table for each tenant, and
+/// 2 tenants can share a database.
+///
+/// **A look has the same gap, for an instant.** Its `SELECT` has the snapshot
+/// first and tries the lock after. A write that commits between the 2 leaves
+/// the gate free to one that cannot see what it wrote. So the look then asks
+/// whether that happened ([`ENDED_SINCE`]), and if so it ends its transaction
+/// and looks again at once. One that is through began after whoever had the
+/// gate for itself had committed, and is concurrent with none of them.
 ///
 /// **Beside a slow run the gate does not come in time.** The run shares it
 /// for as long as it takes. A request that keeps losing then holds up the
@@ -288,11 +296,17 @@ pub(crate) async fn open_within(
                 }
                 Ahead::Shut => {}
             }
-        } else if let Look::Through(tx, read) = look(pool, &share, "false", rows).await? {
-            return Ok(Opened {
-                in_the_way: rows.is_some(),
-                ..Opened::beside(*tx, read)
-            });
+        } else {
+            match look(pool, &share, "false", rows).await? {
+                Look::Through(tx, read) => {
+                    return Ok(Opened {
+                        in_the_way: rows.is_some(),
+                        ..Opened::beside(*tx, read)
+                    })
+                }
+                Look::Late if Instant::now() < give_up => continue,
+                _ => {}
+            }
         }
         if Instant::now() >= give_up {
             return Err(PoolError::LockTimeout(
@@ -358,7 +372,8 @@ async fn ahead_within(
                 })));
             }
             Look::Shut => return Ok(Ahead::Shut),
-            Look::Open if left().is_zero() => return Ok(Ahead::Late),
+            Look::Open | Look::Late if left().is_zero() => return Ok(Ahead::Late),
+            Look::Late => {}
             Look::Open => {
                 if !queue(pool, requests, left().min(STAND)).await? {
                     tokio::time::sleep(left().min(STAND)).await;
@@ -434,6 +449,7 @@ async fn alone_within(
                     }
                     tokio::time::sleep(left().min(LET_IN)).await;
                 }
+                Look::Late => tokio::time::sleep(left().min(LET_IN)).await,
                 _ if left().is_zero() => return Ok(None),
                 _ => {
                     let pause = Duration::from_millis(LOOK_AGAIN_MAX_MS);
@@ -454,7 +470,11 @@ async fn alone_within(
                 }))
             }
             Look::Shut => was_shut = lets_in,
-            Look::Open => was_shut = false,
+            Look::Late if !left().is_zero() => {
+                was_shut = false;
+                continue;
+            }
+            Look::Open | Look::Late => was_shut = false,
         }
         if left().is_zero() {
             return Ok(None);
@@ -509,10 +529,37 @@ enum Look {
     Open,
     /// Someone has it alone, or stands in its queue.
     Shut,
+    /// It was free, but only since after the look's snapshot. To be looked at
+    /// again at once.
+    Late,
 }
 
-/// Begin, and `take` the gate if that can be done now. If not, `open` says
-/// whether others could share it, and nothing is held. A statement after it
+/// Whether a transaction that this one's snapshot does not see has committed
+/// by now. For a look that has just got its lock: whoever had it before let
+/// go of it after its commit was there to see, so an answer of no means the
+/// snapshot sees all they wrote.
+///
+/// Those it does not see are the ones that were in progress then, and those
+/// with an id from after it. The second are all below this transaction's own
+/// id, which is taken here, after the lock. `pg_xact_status` says how one
+/// ended as of now and not as of the snapshot. One with no id wrote nothing.
+///
+/// It is also yes for a commit that had nothing to do with the gate. Then a
+/// look is made for nothing, in the instant between 2 steps of 1 statement.
+///
+/// `OFFSET 0` keeps the ids out of the planner's reach: to guess how many rows
+/// come it would take this transaction's id before the lock.
+const ENDED_SINCE: &str = "EXISTS (SELECT 1 FROM \
+     (SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS \"next\", \
+      pg_current_xact_id()::text::bigint AS \"own\" OFFSET 0) AS \"ids\", \
+     LATERAL (SELECT pg_snapshot_xip(pg_current_snapshot()) AS \"id\" UNION ALL \
+      SELECT \"n\"::text::xid8 FROM generate_series(\"ids\".\"next\", \"ids\".\"own\" - 1) \
+      AS \"since\"(\"n\")) AS \"unseen\" \
+     WHERE pg_xact_status(\"unseen\".\"id\") = 'committed')";
+
+/// Begin, and `take` the gate if that can be done now, with a snapshot that
+/// has what those before it wrote. If not, `open` says whether others could
+/// share it, and nothing is held. A statement after it
 /// waits for a lock for `rows` at most, until the append ends that.
 async fn look(
     pool: &Pool,
@@ -522,19 +569,26 @@ async fn look(
 ) -> Result<Look, PoolError> {
     let tx = begin(pool).await?;
     let bound = rows.map_or_else(String::new, |r| format!("{}; ", lock_timeout(r)));
+    // 1 statement and in this order: `CASE` asks the next only when it must.
     let took = tx
         .rows(&format!(
-            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; {bound}SELECT {take}, {open}"
+            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; {bound}SELECT CASE \
+             WHEN {take} THEN CASE WHEN {ENDED_SINCE} THEN 'late' ELSE 'through' END \
+             WHEN {open} THEN 'open' ELSE 'shut' END"
         ))
         .await;
-    let is = |rows: &[Vec<Option<String>>], n: usize| {
-        rows.first().and_then(|r| r.get(n)?.as_deref()) == Some("t")
-    };
     match took {
-        Ok(rows) if is(&rows, 0) => Ok(Look::Through(Box::new(tx), Ok(()))),
         Ok(rows) => {
+            let found = rows.first().and_then(|r| r.first()?.as_deref());
+            if found == Some("through") {
+                return Ok(Look::Through(Box::new(tx), Ok(())));
+            }
             tx.rollback().await?;
-            Ok(if is(&rows, 1) { Look::Open } else { Look::Shut })
+            Ok(match found {
+                Some("late") => Look::Late,
+                Some("open") => Look::Open,
+                _ => Look::Shut,
+            })
         }
         Err(e) => Ok(Look::Through(Box::new(tx), Err(e))),
     }

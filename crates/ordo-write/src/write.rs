@@ -3286,9 +3286,10 @@ impl Fixture {
     }
 
     /// In a derived `create` or `put`, a field the call leaves out is a
-    /// field the statement does not give: [`RowDefaults`] fills it on a row
-    /// the statement creates, and a row already there keeps its value (owner,
-    /// 2026-12-30). A unique key stays, since its default addresses the row.
+    /// field the statement does not give. A row already there keeps its
+    /// value (owner, 2026-12-30). A row the statement creates takes the
+    /// default from [`RowDefaults`], or is empty where an optional field has
+    /// none. A unique key stays, since its default addresses the row.
     /// Answers the parameters taken out of `stmts`.
     fn leave_to_the_row(
         &self,
@@ -3318,7 +3319,7 @@ impl Fixture {
                         .iter()
                         .any(|p| &p.name.name == param && p.default.is_some())
                     && e.field(&name.name).is_some_and(|f| {
-                        f.default.is_some()
+                        (f.default.is_some() || f.optional)
                             && !f.unique
                             && !e.unique_keys.iter().any(|k| k.contains(&f.name))
                     });

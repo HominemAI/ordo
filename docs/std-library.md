@@ -119,9 +119,11 @@ Notes:
   counts as one). With two or more unique keys, identity-precedence rule 8
   makes any covering statement ambiguous, so std refuses to pick a key;
   converge-or-create over multi-key entities is an authored op that chooses.
-- **A `put` keeps what it is not given.** A field with a default, left out
-  of a `put` that finds the row, keeps the stored value. The default applies
-  only to the row the `put` creates.
+- **A `put` keeps what it is not given.** Every field left out of a `put`
+  that finds the row keeps the stored value, whether or not the field has a
+  default. On the row the `put` creates, a defaulted field takes its default
+  and an optional field with no default is empty. To empty a stored value,
+  give `null`.
 - **Write results are protocol-standard**: addressed writes return the
   written row (post-defaults, post-`rev`); deletes return affected-id
   descriptors. `duplicate` / `cas_miss` / `conflicting_identity` pass

@@ -12812,3 +12812,48 @@ Task `direct-evolve-run-leaves-old-writes-unfenced`, ask 1 ("PR 295 makes a dire
 Task `a-put-that-leaves-out-a`, ask 1 ("When a put updates an existing row and leaves out a field that has a default, should the stored value be kept?", recommendation: yes): "Yes."
 
 The lead's account, not the owner's words: after amounts are converted no row says which places it is at, so the version before must stop writing in the conversion's own transaction; a hold at activation cannot repair it. "Active" still waits for the activation. The answer covers the money rescale that was asked, and the lead reads a decimal going to fewer places as the same case because PR 295 treats them with one mechanism; fills are not covered by it. For `put`, the default is for a row being created; on an existing row an omitted field is left alone, which also stops a `today` or `newid` default from moving on every put.
+
+## 2026-12-30: a quarantined host job retries
+
+The owner, in conversation, on the board task `a-quarantined-worker-has-no-way` ("Should a quarantined worker try again by itself after a wait, with the wait as a setting?"): "Retries should be allowed for the possibility of self-heal." On the board the same day: "Restarting a whole system for 1 worker is not effective design."
+
+The owner also asked for a design, not yet a ruling on its content: "run an antagonistic agent that takes the conditions under which these jobs affect the system and designs around them where needed to further limit the scope of that impact (even splitting if needed) and making sure that there are records of lost work. [...] Also consider how this works accross replicas."
+
+The lead's account, not the owner's words: the wait, its default and whether any job may stay off are not ruled; they come back as asks from the design.
+
+## 2026-12-30: host jobs, a stale replica leaves traffic and a failing leader steps down
+
+The owner, on the board task `a-quarantined-worker-has-no-way`.
+
+Ask 2 ("A replica whose list of revoked sessions, members or paused tenants is stale: should it stop taking traffic until the list is fresh?", recommendation: yes, with a setting to keep serving): "yes, as long as others are serving correctly."
+
+Ask 3 ("A leader whose leader-only job keeps failing: should it give leadership to another replica?", recommendation: yes, once per replica per job): "yes"
+
+The lead's account, not the owner's words: the condition on ask 2 means a replica leaves traffic only while at least one other replica is fresh; when every replica is stale, or there is 1 replica, it keeps serving and the stale state is recorded. How a replica learns that another is fresh is design work, not ruled.
+
+Asks 5 to 7 of the same task, the same day. Ask 5 ("Should a stale security list on a replica be written to the deployment's security events?", recommendation: yes, 2 entries per episode): "yes". Ask 6 ("3 jobs get split from their housekeeping. Names: `sessions.sweep`, `live-updates.refresh`, `quotas.refresh`?"): "ok". Ask 7 ("Keep the word `quarantined` on the health page once it means retrying slowly and no longer stopped?", recommendation: keep it): "ok". Ask 4 (missed scheduled runs: recorded as skipped, or run late) was answered "yes" to an either/or question and is not recorded as a ruling until the owner confirms which.
+
+Ask 4 of the same task, put again as one question the same day ("Scheduled routine runs missed while the job was down: is it right to record each one as skipped and NOT run it late?"): "yes - just document it". The lead's account, not the owner's words: the guide for routines and the operating guide say that a missed run is recorded as skipped, is not run late, and how to replay one.
+
+## A `put` never overwrites a stored value it was not given (owner, 2026-12-30)
+
+Board task `a-put-that-leaves-out-a`, ask 2. The question: a `put` that leaves
+out an optional field with no default sets it to empty today; should it keep
+the stored value?
+
+The owner's words: "It should leave it as its existing value. Why would you
+leave a value that was set or maybe default before, and then suddenly overwrite
+it in another case. "one rule" would be we don't overwrite values that exist.
+That is simple to operate by. Optionally for roadmap we could have an overwrite
+mode that does empty + default values."
+
+What follows from it:
+
+- A `put` leaves every field it was not given as stored, whether the field has
+  a default or not. This joins ask 1 (fields with a default, PR 298).
+- An overwrite mode, where a `put` sets what it was not given to empty or to
+  its default, is roadmap work and is not built now.
+
+The lead's account, not the owner's words: PR 298 covers fields with a default
+only. The optional field with no default is a follow-up build on the same
+code (`leave_to_the_row` in `crates/ordo-write/src/write.rs`).

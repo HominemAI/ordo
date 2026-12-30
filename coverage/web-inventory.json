@@ -67,6 +67,7 @@
     "crates/ordo-cli/src/lib.rs",
     "crates/ordo-cli/src/main.rs",
     "crates/ordo-cli/src/migrate.rs",
+    "crates/ordo-cli/src/not_served.rs",
     "crates/ordo-cli/src/ops.rs",
     "crates/ordo-cli/src/peers.rs",
     "crates/ordo-cli/src/people.rs",

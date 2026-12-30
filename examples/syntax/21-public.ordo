@@ -18,7 +18,9 @@
 #     into a guarded entity (`public_write_guarded`) or that aims a ref at a
 #     private row (`public_write_ref`).
 #   - A file on a public row is public. A private row's file is not.
-#   - `ordo check` prints `(public: anyone may call it, with no token)`.
+#   - `ordo check` prints `(public: anyone may call it, with no token; ...)`.
+#     Such a call reaches the deployment's own space only, never a tenant's.
+#     Under a public read it prints whether the op has a condition.
 # See docs/howto-public.md.
 
 domain shopfront @ 1.0.0

@@ -249,9 +249,11 @@ through the blob door (`PUT /blob/{entity}/{field}/{id}`), never through an op.
 
 ```
 photo:     blob?
-thumbnail: blob inline?
 manual:    uri?
 ```
+
+`blob inline`, `blob private` and `blob sealed` are declarable and not usable
+yet: the blob door refuses their uploads. `ordo check` warns about each.
 
 ### 17 Members and groups
 
@@ -370,7 +372,7 @@ The reference marks these as settled, lean or illustrative. The parser reads
 | `domain finance @ 2.1.0 { shapes ... ops ... }` | DL 8 "Domain package" | `expected a declaration (...), found {` (only `domain name @ version` parses) |
 | `enum("open", "done")` | DL 2 [lean] | `` `enum` takes no parenthesis ``, naming the types that do |
 | `restock: duration = 7d` (bare `duration`) | DL 2 "Types" [settled], owed | `expected ( , duration declares its unit`; spell `duration(d)` |
-| `check assignee.org == customer.org` | DL 3 "check may walk refs" [settled], owed | `check_beyond_row`: a CHECK sees one row, the ref-walking form is owed |
+| `check assignee.org == customer.org` | DL 3 "check may walk refs" [settled], owed | `check_beyond_row`: a CHECK sees one row, the ref-walking form is owed. An op's condition cannot hold it (`invalid_binding_expr`), nor can a guard (`invalid_guard_walk`); a read can find the rows that break it (DL 3) |
 | `products[photo.mime, photo.size]` | DL 2 "Content types" [settled], owed | `not_a_ref`: `photo` is not a ref, so `.mime` has nothing to walk to |
 | `since 2h` on a `datetime` | DL 5 "since" [settled] | `unsupported`: sub-day `since` needs a datetime clock |
 | `patients(diagnosis == $d)` on a sealed field with no index | DL 3 "Sealed fields" | `sealed_unsupported`: `diagnosis` is sealed: the database holds only its ciphertext, so it cannot filter, sort, aggregate or compute on it (the message goes on to name what works). The fixture `market.ordo` op `giftOrders` shows the same line |

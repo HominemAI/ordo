@@ -96,4 +96,9 @@ fn a_walk_the_graph_cannot_resolve_is_the_walks_class() {
         schema_err("release member when not invoices(payer == $member)"),
         "invalid_guard_walk"
     );
+    // Its `==` takes `$member` or a literal, as a guard's takes `$caller`.
+    assert_eq!(
+        schema_err("release member when not invoices(owner == $member and status == owner)"),
+        "invalid_guard_walk"
+    );
 }

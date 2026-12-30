@@ -773,6 +773,55 @@ fn guard_rejects_carry_their_corpus_classes() {
         err_code("entity x { owner -> members\n access read nothing(member == $caller)\n access write owner == $caller }"),
         "invalid_guard_walk"
     );
+    // R-G3: `==` takes `$caller` or a literal, on either verb and inside a
+    // reverse step, whatever stands beside it.
+    for (read, write) in [
+        ("owner == $caller and a == b", "owner == $caller"),
+        ("owner == $caller", "owner == $caller and a == b"),
+        ("owner == $caller", "owner == $caller or a == b"),
+        ("owner == $caller", "ys(member == $caller and m == n)"),
+        ("owner == $caller", "owner == $caller and a == today"),
+    ] {
+        assert_eq!(
+            err_code(&format!(
+                "entity x {{ a: text\n b: text\n owner -> members\n access read {read}\n access write {write} }}\n\
+                 entity ys {{ m: text\n n: text\n x -> x owned\n member -> members }}"
+            )),
+            "invalid_guard_walk",
+            "{read} / {write}"
+        );
+    }
+    build(
+        &parse_program(
+            "entity x { a: text\n n: int\n live: bool\n owner -> members\n access read owner == $caller and a == \"x\"\n access write owner == $caller and live == true and n == -1 }",
+        )
+        .unwrap(),
+    )
+    .expect("a literal beside `$caller` is the walk's own grammar");
+    // `today` and `now` are defaults of a field. A guard that names one is
+    // told about the clock, unless the row has a field of that name.
+    let said = |fields: &str, rhs: &str| {
+        let e = build(
+            &parse_program(&format!(
+                "entity x {{ due: date\n at: datetime\n {fields}\n owner -> members\n access read owner == $caller and {rhs}\n access write owner == $caller }}"
+            ))
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "invalid_guard_walk", "{rhs}");
+        e.message
+    };
+    for (rhs, param) in [
+        ("due == today", "`$today: date filled`"),
+        ("at == now", "`$now: datetime filled`"),
+    ] {
+        let m = said("n: int", rhs);
+        assert!(
+            m.contains("cannot read the clock") && m.contains(param),
+            "{m}"
+        );
+    }
+    assert!(said("today: date", "due == today").contains("another field"));
     // members is platform-provided.
     assert_eq!(err_code("entity members { n: text }"), "parse_error");
     // reserved derived name.

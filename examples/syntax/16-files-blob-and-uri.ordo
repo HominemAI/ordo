@@ -7,9 +7,14 @@
 #   - A blob field must be optional (`blob?`): the row exists first and the
 #     upload follows, through the blob door (`PUT /blob/{entity}/{field}/{id}`),
 #     never through an op. A blob can never be an op parameter or a default.
-#   - `blob inline` keeps small bytes inside the row (avatars, thumbnails).
+#   - `blob inline` is meant for small bytes kept inside the row. It is
+#     declarable and not usable yet: the blob door refuses the upload, so the
+#     field stays empty. Use `blob?` for avatars and thumbnails.
 #   - `blob private` is client-sealed custody. It is declarable. The upload
-#     and read paths are not built yet and refuse by name.
+#     and read paths are not built yet and refuse by name. `blob sealed` is
+#     refused the same way.
+#   - `ordo check` warns about each: `blob_inline_not_served`,
+#     `blob_private_not_served`, `blob_sealed_not_served`.
 #   - `uri` is an address with no custody: stored, never fetched or served.
 #   - The reference says `photo.mime` and `photo.size` read like a ref's
 #     fields. Not built yet: the compiler answers `not_a_ref`, so no op below
@@ -26,13 +31,13 @@ entity products {
   name:      text
   price:     money
   photo:     blob?                     # stored in object storage
-  thumbnail: blob inline?              # small, stored in the row
+  thumbnail: blob inline?              # declarable only: uploads are refused
   manual:    uri?                      # a link to a PDF held elsewhere
 }
 
 entity patients {
   name: text
-  scan: blob private?                  # client-sealed: the platform holds no key
+  scan: blob private?                  # declarable only: not served yet
 }
 
 # Create the row first. The upload then targets this row's id.

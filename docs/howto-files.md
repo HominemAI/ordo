@@ -158,4 +158,6 @@ Nothing new to catch.
 
 - Reading a type or size inside an op. It waits on the compiler (`not_a_ref`).
 - Resumable uploads. A failed upload is sent again from the start.
-- Opening `blob private` and `blob sealed` fields. The door refuses them by name.
+- `blob private`, `blob sealed` and `blob inline` fields. They can be declared,
+  and the door refuses their uploads by name. `ordo check` warns about each.
+  Declare `blob?`.

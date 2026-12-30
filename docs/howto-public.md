@@ -34,7 +34,11 @@ Rules:
 - A file on a public row is public. A private row's file is not.
 - The CDK spells it `t.text().public()`, entity `.public()` and `.publicAll()`,
   and op `.public()`.
-- `ordo check` prints `(public: anyone may call it, with no token)` beside a public op.
+- `ordo check` prints `(public: anyone may call it, with no token; …)` beside
+  a public op. The rest of the line says that such a call reads, or reads and
+  writes, the deployment's own space only, never a tenant's.
+- Under a public read it prints `serves: any row of ...` when the op has no
+  condition, and `serves: the rows its condition admits` when it has one.
 
 ## What the compiler refuses
 

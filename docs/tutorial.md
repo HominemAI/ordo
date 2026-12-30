@@ -923,7 +923,9 @@ entity tasks {
 
 **Status:** the ref-walking `check` above is not built yet. `ordo check`
 refuses it with `check_beyond_row`, so today a `check` may test only the
-row's own fields.
+row's own fields. An op's condition cannot walk a ref either
+(`invalid_binding_expr`), and a guard compares with `$caller` or a literal only.
+Until then, a read that walks the refs can find the rows that break the rule.
 
 A `check` compiles to a constraint the database enforces **inside the write's
 transaction**. A violation is a typed rejection that aborts the whole command

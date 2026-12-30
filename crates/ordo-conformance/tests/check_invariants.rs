@@ -201,6 +201,75 @@ entity tickets2 (key: tik) {
     assert!(err.contains("check_beyond_row"), "{err}");
 }
 
+/// What the documents say of a comparison across two refs until that form is
+/// built. A read's condition may walk both refs, so it finds the rows that
+/// break the rule. A guard may not hold it, with or without a `$caller`
+/// term beside it: a guard compares with `$caller` or a literal (R-G3).
+#[test]
+fn a_comparison_of_two_refs_is_found_by_a_read_and_refused_in_a_guard() {
+    let shapes = |write: &str| {
+        format!(
+            r#"
+entity orgs2 (key: og) {{ name: text }}
+entity people2 (key: pp) {{
+  name: text
+  org -> orgs2
+}}
+entity tickets2 (key: tik) {{
+  owner -> members
+  buyer -> people2
+  assignee -> people2
+  access read   owner == $caller
+  access write  {write}
+}}
+op addOrg2($name: text) = set orgs2 {{ name: $name }}
+op addPerson2($org: id) = set people2 {{ name: "p", org: $org }}
+op addTicket2($buyer: id, $agent: id) =
+  set tickets2 {{ owner: $caller, buyer: $buyer, assignee: $agent }}
+"#
+        )
+    };
+    let compiled = |write: &str| {
+        Fixture::from_source(&format!("{FIXTURE}\n{}", shapes(write)), SEED).expect("compiles")
+    };
+    for write in [
+        "buyer.org == assignee.org",
+        "owner == $caller and buyer.org == assignee.org",
+        // Shapes a create could pass before this was refused.
+        "owner == $caller or buyer.org == assignee.org",
+    ] {
+        let e = refusal(&shapes(write));
+        assert!(
+            e.contains("invalid_guard_walk") && e.contains("`$caller` or a literal only"),
+            "{write}: {e}"
+        );
+    }
+
+    let f = compiled("owner == $caller");
+    let pg = db("ordo_chk_two_refs");
+    f.reset(&pg).expect("seeded");
+    let mut log = WriteLog::new();
+    let mut made = |call: String| {
+        let r = f
+            .run_write_as(&pg, &mut log, &call, ANA)
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+        r[0]["created"].as_str().expect("created id").to_string()
+    };
+    let here = made(r#"addOrg2($name: "here")"#.into());
+    let there = made(r#"addOrg2($name: "there")"#.into());
+    let buyer = made(format!(r#"addPerson2($org: "{here}")"#));
+    let near = made(format!(r#"addPerson2($org: "{here}")"#));
+    let far = made(format!(r#"addPerson2($org: "{there}")"#));
+    made(format!(
+        r#"addTicket2($buyer: "{buyer}", $agent: "{near}")"#
+    ));
+    let broken = made(format!(r#"addTicket2($buyer: "{buyer}", $agent: "{far}")"#));
+    let found = f
+        .run_case_as(&pg, "tickets2(buyer.org != assignee.org)[id]", &[], ANA)
+        .expect("the read walks both refs");
+    assert_eq!(found, serde_json::json!([{ "id": broken }]));
+}
+
 /// `today`/`now` cannot enter a CHECK: the expression must be immutable,
 /// and a rule that passes at write and silently becomes false later is
 /// worse than a refusal.

@@ -49,6 +49,7 @@ pub mod identity;
 pub mod introspect;
 pub mod keys;
 pub mod migrate;
+pub mod not_served;
 pub mod ops;
 pub mod peers;
 pub mod people;
@@ -260,6 +261,8 @@ pub fn plan_notes(src: &Sources) -> Vec<String> {
 /// - A guard or a sort no index serves ([`index_warnings`]).
 /// - A routine or function whose own writes wake it again (ruled
 ///   2026-12-26, [`ordo_plan::rewake`]).
+/// - A declaration the host does not act on yet, by name
+///   ([`not_served`]).
 pub fn check_warnings(src: &Sources) -> Vec<String> {
     let mut out: Vec<String> = ordo_syntax::bare_money_sites(src.text())
         .into_iter()
@@ -278,6 +281,13 @@ pub fn check_warnings(src: &Sources) -> Vec<String> {
                 .into_iter()
                 .map(|w| format!("warning: {}: {}", src.at(w.span), w.message)),
         );
+        if let Ok(program) = parse_program(src.text()) {
+            out.extend(
+                not_served::not_served(&program)
+                    .into_iter()
+                    .map(|w| format!("warning: {}: [{}] {}", src.at(w.span), w.name, w.message)),
+            );
+        }
     }
     out
 }
@@ -367,14 +377,6 @@ pub fn index_warnings(schema: &Schema, registry: &Registry) -> Vec<String> {
             walks(query, out);
         }
     }
-    fn ops(names: &[String]) -> String {
-        let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
-        match quoted.as_slice() {
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-            [] => String::new(),
-        }
-    }
 
     let mut names: Vec<&String> = registry
         .names()
@@ -438,7 +440,7 @@ pub fn index_warnings(schema: &Schema, registry: &Registry) -> Vec<String> {
             "warning: {} {} through a guard that compares {}, and no index leads with \
              any of them: each row checked scans `{entity}`. Mark `{entity}.{}` \
              `index`.",
-            ops(&names),
+            not_served::listed(&names),
             if names.len() == 1 { "reads" } else { "read" },
             listed.join(" and "),
             suggest
@@ -448,7 +450,7 @@ pub fn index_warnings(schema: &Schema, registry: &Registry) -> Vec<String> {
         out.push(format!(
             "warning: {} {} `{entity}` by `{column}`, and no index leads with it: every \
              read sorts the whole list. Mark `{entity}.{column}` `index`.",
-            ops(&names),
+            not_served::listed(&names),
             if names.len() == 1 { "sorts" } else { "sort" },
         ));
     }
@@ -495,6 +497,7 @@ pub fn check_sources(src: &Sources) -> Result<String, String> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                FieldTy::Scalar(ordo_syntax::ScalarTy::Blob) => not_served::blob_words(f),
                 // `text(64)` prints with its bound: the number is a
                 // constraint the database and the door both keep, so the
                 // shape summary states it beside the type it bounds.
@@ -519,7 +522,8 @@ pub fn check_sources(src: &Sources) -> Result<String, String> {
             if f.unique {
                 marks.push("unique");
             }
-            if f.sealed {
+            // `blob sealed` says so in its type, and no host opens it.
+            if f.sealed && f.ty != FieldTy::Scalar(ordo_syntax::ScalarTy::Blob) {
                 marks.push(if f.indexed {
                     "sealed+indexed (equality via blind index; value concealed, nullness is not)"
                 } else {
@@ -649,7 +653,7 @@ pub fn check_sources(src: &Sources) -> Result<String, String> {
             },
             // A visitor with no token may call it (`design-public-path.md`).
             if op["flags"]["public"] == true {
-                "  (public: anyone may call it, with no token)"
+                public_words(&schema, &op["entities"], &s("kind"))
             } else {
                 ""
             },
@@ -692,6 +696,11 @@ pub fn check_sources(src: &Sources) -> Result<String, String> {
                     },
                     shape.join(", ")
                 ));
+                if op["flags"]["public"] == true {
+                    if let Some(line) = public_rows_line(&schema, &registry, &name) {
+                        out.push_str(&format!("    {line}\n"));
+                    }
+                }
                 if let Some(line) = refinable_line(op, &doc) {
                     out.push_str(&format!("    {line}\n"));
                 }
@@ -732,6 +741,57 @@ pub fn check_sources(src: &Sources) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// What a call with no token reaches through a public op. It runs in the
+/// deployment's own space (`ordo_api`'s `check_access`), so an entity whose
+/// rows tenants write answers none of theirs. An op over external entities
+/// alone reads another system's table, which has no space, and is not told
+/// this.
+fn public_words(schema: &Schema, entities: &serde_json::Value, kind: &str) -> &'static str {
+    let own = entities
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str())
+        .any(|e| !schema.is_external(e));
+    match (own, kind) {
+        (false, _) => "  (public: anyone may call it, with no token)",
+        (true, "read") => {
+            "  (public: anyone may call it, with no token; such a call reads the deployment's \
+             own space only, never a tenant's)"
+        }
+        (true, _) => {
+            "  (public: anyone may call it, with no token; such a call reads and writes the \
+             deployment's own space only, never a tenant's)"
+        }
+    }
+}
+
+/// Whether a public read narrows its rows. `None` where one line would not
+/// be true of the whole op: several sources, a group, or a plan that needs
+/// keys to bind.
+fn public_rows_line(schema: &Schema, registry: &Registry, op: &str) -> Option<String> {
+    use ordo_sema::ir::From;
+    let bound = ordo_sema::bind_op_generic(schema, registry, op, ordo_sema::Clock::CORPUS).ok()?;
+    let mut q = &bound;
+    loop {
+        if q.group.is_some() || !q.source_joins.is_empty() {
+            return None;
+        }
+        if !q.filters.is_empty() {
+            return Some("serves: the rows its condition admits".to_string());
+        }
+        match &q.from {
+            From::Table { entity, .. } => {
+                return Some(format!(
+                    "serves: any row of `{entity}` (the op has no condition)"
+                ))
+            }
+            From::Sub { query, .. } => q = query,
+            _ => return None,
+        }
+    }
 }
 
 /// One read's `refinable:` line: the fields a refinement's condition may

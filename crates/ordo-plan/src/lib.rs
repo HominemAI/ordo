@@ -962,6 +962,22 @@ pub fn never_null(e: &BExpr, scope: &NullScope<'_>) -> Option<NeverNull> {
     }
 }
 
+/// Is this value chosen or computed from literals alone, so that Postgres
+/// types it by how large they are? Anything else that is a whole number is
+/// `bigint`, and widens what stands beside it.
+fn made_of_literals(e: &BExpr) -> bool {
+    match e {
+        BExpr::Lit { .. } => true,
+        BExpr::Neg { expr, .. } => made_of_literals(expr),
+        BExpr::Binary { lhs, rhs, .. } => made_of_literals(lhs) && made_of_literals(rhs),
+        BExpr::Fn { args, .. } => args.iter().all(made_of_literals),
+        BExpr::Cond { arms, else_, .. } => {
+            arms.iter().all(|(_, v)| made_of_literals(v)) && made_of_literals(else_)
+        }
+        _ => false,
+    }
+}
+
 /// Render one bound condition on its own — for `whole`, which composes a
 /// guard into a hand-built SELECT rather than going through `plan`.
 ///
@@ -2488,6 +2504,14 @@ impl Planner {
                     // SQLSTATE 22012, which `ordo-exec` types.
                     return Ok(at_scale(&format!("({l})::numeric / ({r})::numeric")));
                 }
+                // Postgres computes two small literals in `int4`, and
+                // `2000000001 * 3` cents would be out of range.
+                let whole = matches!(ty, ScalarTy::Int | ScalarTy::Money(_));
+                let l = if whole && made_of_literals(lhs) && made_of_literals(rhs) {
+                    format!("({l})::bigint")
+                } else {
+                    l
+                };
                 // `+` doubles as concatenation; the type the binder inferred
                 // is what decides which operator this actually is.
                 let sym = match (op, ty) {

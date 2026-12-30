@@ -19,7 +19,7 @@ use std::borrow::Cow;
 
 use ordo_schema::routine::{params_of_read, params_of_write, visit_write};
 use ordo_schema::Schema;
-use ordo_sema::{Registry, SemaError};
+use ordo_sema::{MoneyParam, Registry, SemaError};
 use ordo_syntax::decl::{OpBody, OpDecl, ParamDecl, ScalarTy, WriteStmt};
 use ordo_syntax::{declared_param, element_param, Expr, Ident, Span};
 
@@ -69,6 +69,33 @@ pub fn with_element_params<'a>(op: &'a OpDecl, splits: &[Split]) -> Cow<'a, OpDe
         span: s.total.span(),
     }));
     Cow::Owned(op)
+}
+
+/// Every parameter of `op` that is money: its own, each element's field, and
+/// its part of each split. The binder is told this at registration and at
+/// each call, so both type a value alike.
+pub fn money_params(op: &OpDecl, splits: &[Split]) -> Vec<(String, MoneyParam)> {
+    let own = |name: String, ty: ScalarTy| match ty {
+        ScalarTy::Money(p) => Some((name, MoneyParam::Declared(p))),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for p in &op.params {
+        match &p.list {
+            Some(l) => out.extend(
+                l.fields
+                    .iter()
+                    .filter_map(|f| own(element_param(&p.name.name, &f.name.name), f.ty)),
+            ),
+            None => out.extend(own(p.name.name.clone(), p.ty)),
+        }
+    }
+    out.extend(
+        splits
+            .iter()
+            .map(|s| (s.part.clone(), MoneyParam::Part(s.places))),
+    );
+    out
 }
 
 /// One `allocate(<total>, $list.<weight>[, <mode>])` of an op. Two calls

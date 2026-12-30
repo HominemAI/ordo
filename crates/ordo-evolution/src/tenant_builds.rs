@@ -346,7 +346,7 @@ impl<'a> TenantBuilds<'a> {
     ) -> Result<Moved, BuildRefusal> {
         let name = check_name(name)?;
         let reason = crate::versions::check_reason(reason)?;
-        let versions = Versions::on(self.pool());
+        let versions = Versions::on(self.pool()).reaching(self.ops.pools.as_ref());
         let version = versions.resolve(version).await?;
         versions.require_arrival(&version).await?;
         let existing = match self.get(&name).await {
@@ -417,7 +417,7 @@ impl<'a> TenantBuilds<'a> {
             }
             None => {}
         }
-        let versions = Versions::on(self.pool());
+        let versions = Versions::on(self.pool()).reaching(self.ops.pools.as_ref());
         // A tenant there is, serving: its pin answers.
         if versions.pin_of(space).await?.is_none() {
             return Err(VersionRefusal::NoTenant {
@@ -463,7 +463,7 @@ impl<'a> TenantBuilds<'a> {
                 space: space.to_string(),
             });
         };
-        let versions = Versions::on(self.pool());
+        let versions = Versions::on(self.pool()).reaching(self.ops.pools.as_ref());
         let Some(active) = versions.active_version().await? else {
             return Err(VersionRefusal::NotStored {
                 asked: "the active version".into(),

@@ -48,6 +48,7 @@ pub mod step_door;
 pub mod tenant_builds;
 pub mod tenant_erased;
 pub mod tenants;
+mod tree_places;
 pub mod version_removal;
 pub mod versions;
 pub mod versions_diff;

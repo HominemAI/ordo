@@ -484,7 +484,8 @@ impl CatchUp {
         failed: &HashMap<String, (bool, String)>,
         out: &mut Swept,
     ) {
-        let versions = crate::versions::Versions::on(&self.control);
+        let versions =
+            crate::versions::Versions::on(&self.control).reaching(self.spaces.pools().as_ref());
         let at = ordo_exec::clock::now_secs();
         for (label, spaces) in movers {
             if done.contains(label) {
@@ -493,6 +494,16 @@ impl CatchUp {
                         for space in &moved {
                             self.spaces.reload_pin(space).await;
                             println!("tenant catch-up: space {space} moved to {version}");
+                        }
+                        // One whose writes could not be held in time waits
+                        // on its move, and the next tick asks again.
+                        if moved.len() < spaces.len() {
+                            out.transient |= versions.moves().await.is_ok_and(|open| {
+                                open.iter().any(|m| {
+                                    m.phase == crate::versions::MovePhase::Waiting
+                                        && spaces.contains(&m.space)
+                                })
+                            });
                         }
                         out.moved.extend(moved);
                     }

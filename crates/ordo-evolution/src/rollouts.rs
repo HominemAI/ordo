@@ -2629,9 +2629,25 @@ impl<'a> Rollouts<'a> {
                 return Ok(false);
             }
         } else {
-            Versions::on(self.pool)
+            match Versions::on(self.pool)
                 .pin_own(home, &r.target, r.id, actor, at)
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                // Its rows could not be placed: said, and tried again.
+                Err(VersionRefusal::Places(e)) => {
+                    self.set_tenant(
+                        r.id,
+                        DEPLOYMENT_STEP,
+                        TenantState::Waiting,
+                        &e.to_string(),
+                        at,
+                    )
+                    .await?;
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         self.set_tenant(r.id, DEPLOYMENT_STEP, TenantState::Moved, "", at)
             .await?;
@@ -3656,7 +3672,7 @@ async fn batch(
                 ),
                 Some(_) => match Box::pin(by_stored_path(ops, r, &t.space, now)).await? {
                     Some(outcome) => outcome,
-                    None => pin(pool, r, &t.space, now).await?,
+                    None => pin(ops, r, &t.space, now).await?,
                 },
             }
         };
@@ -3895,8 +3911,14 @@ async fn back_one(
 
 /// Pin one tenant on the deployment's own database: that database holds
 /// the target (checked at the start).
-async fn pin(pool: &Pool, r: &Rollout, space: &str, now: u64) -> Result<Outcome, RolloutRefusal> {
-    match Versions::on(pool)
+async fn pin(
+    ops: &DeploymentOps,
+    r: &Rollout,
+    space: &str,
+    now: u64,
+) -> Result<Outcome, RolloutRefusal> {
+    match Versions::on(&ops.pool)
+        .reaching(ops.pools.as_ref())
         .pin_in_rollout(space, &r.target, r.id, ACTOR, now)
         .await
     {
@@ -3907,6 +3929,9 @@ async fn pin(pool: &Pool, r: &Rollout, space: &str, now: u64) -> Result<Outcome,
         Err(VersionRefusal::Store(e)) if e.class() != FaultClass::Refused => Ok(Outcome::Waiting(
             format!("the control database did not answer: {e}"),
         )),
+        Err(VersionRefusal::Places(e)) if e.transient() => {
+            Ok(Outcome::Waiting(format!("{e}; it is tried again")))
+        }
         Err(VersionRefusal::Store(e)) => Err(RolloutRefusal::Store(e)),
         Err(other) => Ok(Outcome::Failed(other.to_string())),
     }
@@ -3960,7 +3985,7 @@ async fn move_own(
             )))
         }
     }
-    pin(&ops.pool, r, space, now).await
+    pin(ops, r, space, now).await
 }
 
 /// **The tenant's stored path to the target** (increment 11b): a move
@@ -4006,7 +4031,7 @@ async fn by_stored_path(
     .await;
     Ok(Some(match forward {
         Ok(Forward::NoPath) => return Ok(None),
-        Ok(Forward::Ready) => pin(&ops.pool, r, space, now).await?,
+        Ok(Forward::Ready) => pin(ops, r, space, now).await?,
         Ok(Forward::Backfilling(why)) => Outcome::Moving(why),
         Ok(Forward::Switched(_)) => {
             Versions::on(&ops.pool).tag_rollout(space, r.id).await?;

@@ -14,6 +14,7 @@ use super::refusal::VersionRefusal;
 use super::revocations::{ensure_revocations, mark_in};
 use super::settings::ServedPolicy;
 use crate::pin_tables::ensure_build_tables;
+use crate::tree_places::{self, Moving};
 
 /// The client. Borrowed over the control database's pool: cheap to make
 /// where it is needed, and it holds nothing a second one would not.
@@ -26,6 +27,8 @@ pub struct Versions<'a> {
     /// `versions.served` and `versions.minimum` named by the caller.
     /// `None`: the stored ones ([`Versions::settings`]), read each time.
     pub(super) policy: Option<&'a ServedPolicy>,
+    /// How a tenant's own database is reached ([`Versions::reaching`]).
+    pub(crate) pools: Option<&'a dyn ordo_exec::route::PoolResolver>,
 }
 
 impl<'a> Versions<'a> {
@@ -34,7 +37,22 @@ impl<'a> Versions<'a> {
             pool,
             new_tenant: None,
             policy: None,
+            pools: None,
         }
+    }
+
+    /// The same client, reaching tenants' own databases through `pools`: a
+    /// pin that takes a tenant onto a tree holds its writes there
+    /// (`crate::tree_places`). Without it such a pin is refused by name.
+    pub fn reaching(self, pools: &'a dyn ordo_exec::route::PoolResolver) -> Versions<'a> {
+        Versions {
+            pools: Some(pools),
+            ..self
+        }
+    }
+
+    pub(crate) fn pool(&self) -> &'a Pool {
+        self.pool
     }
 
     /// The same client, under another served policy than the stored one.
@@ -241,6 +259,11 @@ impl<'a> Versions<'a> {
     ///
     /// An activation supersedes every open move: each names the version it
     /// replaces.
+    ///
+    /// A space moving onto a tree the version before wrote flat has its
+    /// rows placed first, the writes held (`crate::tree_places`). A tenant
+    /// in `plan.ready` whose own database needs that keeps its pin, and the
+    /// catch-up holds that database when it switches it.
     pub async fn activate_with(
         &self,
         version: &str,
@@ -268,6 +291,18 @@ impl<'a> Versions<'a> {
         };
         ensure_revocations(self.pool).await?;
         ensure_build_tables(self.pool).await?;
+        let mut ready: Vec<String> = Vec::new();
+        for space in &plan.ready {
+            let on = self.pin_of(space).await?.and_then(|p| p.version);
+            let waits = match on {
+                Some(on) => tree_places::starts_a_tree(self, &on, version).await?,
+                None => false,
+            };
+            if !waits {
+                ready.push(space.clone());
+            }
+        }
+        let held = tree_places::hold(self, version, Moving::Shared).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -300,7 +335,6 @@ impl<'a> Versions<'a> {
             let keep = format!("{moving} {NOT_IN_A_BUILD}");
             repin(&tx, &repin_sql(version, actor, cause, at.0, Some(&keep))).await?;
         } else {
-            let ready: Vec<String> = plan.ready.iter().cloned().collect();
             let ready_sql = if ready.is_empty() {
                 String::new()
             } else {
@@ -343,6 +377,9 @@ impl<'a> Versions<'a> {
         // The own space follows the activation, when a rollout pinned it.
         repin_own_in(&tx, version, actor, cause, at.0, None, None).await?;
         tx.commit().await?;
+        if let Some(held) = held {
+            held.release(self).await?;
+        }
         Ok(Activated::Switched {
             from,
             to: version.to_string(),
@@ -375,6 +412,7 @@ impl<'a> Versions<'a> {
         }
         self.require_arrival(version).await?;
         ensure_revocations(self.pool).await?;
+        let held = tree_places::hold(self, version, Moving::Own).await?;
         let tx = self.pool.begin().await?;
         tx.rows(&pin_lock_sql()).await?;
         if let Some(mark) = mark_in(&tx, version).await? {
@@ -407,6 +445,9 @@ impl<'a> Versions<'a> {
         .await?;
         repin_own_in(&tx, version, actor, PinCause::Rollout, at.0, None, None).await?;
         tx.commit().await?;
+        if let Some(held) = held {
+            held.release(self).await?;
+        }
         Ok(Activated::Switched {
             from,
             to: version.to_string(),

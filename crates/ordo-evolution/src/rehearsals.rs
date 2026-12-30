@@ -791,7 +791,7 @@ pub async fn rehearse(
                 clone: space.clone(),
             });
         }
-        v.pin(space, &plan.to, actor, at).await?;
+        v.reaching(pools).pin(space, &plan.to, actor, at).await?;
         ran.push((space.clone(), r.statements(), r == StepRun::Current));
     }
     drop(lock);

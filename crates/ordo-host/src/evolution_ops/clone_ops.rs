@@ -420,8 +420,8 @@ async fn land(
                 return Err(CloneRefusal::Data(format!(
                     "this deployment's database does not hold the tables of {version}, the \
                      clone's version, and a clone never changes it. Apply {version} here \
-                     first: `ordo promote {version} --reason \"...\"`, or `ordo evolve --to \
-                     {version} --run`, then clone again"
+                     first: `ordo promote {version} --reason \"...\"`, or `ordo evolve --from \
+                     <version> --to {version} --run`, then clone again"
                 )))
             }
         }

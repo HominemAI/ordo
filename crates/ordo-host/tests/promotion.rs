@@ -930,7 +930,12 @@ async fn the_owner_changes_which_environment_this_deployment_is() {
     .await
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidParam);
-    assert!(e.message.contains("--space"), "{}", e.message);
+    assert!(
+        e.message
+            .contains("ordo environments door <name> <address> <its ORDO_SPACE>"),
+        "{}",
+        e.message
+    );
     let r = run(
         &o,
         deploy_ops::SET_ENVIRONMENT_DOOR,

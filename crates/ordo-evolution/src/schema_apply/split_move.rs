@@ -193,11 +193,12 @@ pub(super) fn split_entity_steps(
             return Err(refuse(
                 "split_default_required",
                 format!(
-                    "`{whole}.{}` is required with no default. While both versions write, the \
-                     new version's inserts of `{whole}` do not name it, and the version before \
-                     would read a value nobody wrote. Give it a default, or make it optional, in \
-                     a version before this one",
-                    f.name
+                    "`{whole}.{}` is required and {}. While both versions write, the new \
+                     version's inserts of `{whole}` do not name it, and the version before \
+                     would read a value nobody wrote. Give it a literal default, or make it \
+                     optional, in a version before this one",
+                    f.name,
+                    ordo_schema::ddl::no_column_default(was)
                 ),
             ));
         }
@@ -1164,9 +1165,10 @@ pub(super) fn move_columns(
             return Err(refuse(
                 "move_default_required",
                 format!(
-                    "`{into}.{name}` is required with no default. A `{into}` row no `{from}` row \
+                    "`{into}.{name}` is required and {}. A `{into}` row no `{from}` row \
                      names, and one the version before adds, has no value for it. Give it a \
-                     default: `{name}: {} = <value> prev({from}.{name})`",
+                     literal default: `{name}: {} = <value> prev({from}.{name})`",
+                    ordo_schema::ddl::no_column_default(f),
                     ordo_schema::ddl::column_ty(f)
                 ),
             ));
@@ -1178,10 +1180,11 @@ pub(super) fn move_columns(
                 return Err(refuse(
                     "move_default_required",
                     format!(
-                        "`{from}.{name}` is required with no default, and `{from}` stays: the \
-                         new version's inserts of `{from}` do not name it, and the version \
-                         before would read a value nobody wrote. Give it a default, or make it \
-                         optional, in a version before this one"
+                        "`{from}.{name}` is required and {}, and `{from}` stays: the new \
+                         version's inserts of `{from}` do not name it, and the version before \
+                         would read a value nobody wrote. Give it a literal default, or make it \
+                         optional, in a version before this one",
+                        ordo_schema::ddl::no_column_default(was)
                     ),
                 ));
             }

@@ -140,7 +140,7 @@ fn literals_render_as_the_database_spells_them() {
     );
     assert_eq!(
         cond("at >= 2026-03-04T09:05:00Z").unwrap(),
-        "COALESCE(\"at\" >= TIMESTAMP '2026-03-04 09:05:00', false)"
+        "COALESCE(\"at\" >= TIMESTAMPTZ '2026-03-04T09:05:00Z', false)"
     );
     assert_eq!(
         cond("flag == true").unwrap(),

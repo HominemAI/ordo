@@ -156,6 +156,13 @@ const takeStock = op('takeStock', { team: t.id(), seen: list({ label: t.text(40)
     ]),
   ]);
 
+const retag = op('retag', { rows: list({ id: t.id(), rev: t.int() }) }, (b, p) =>
+  [
+    each(p.rows, (e) => [
+      b.set('samples', { id: e.id, rev: e.rev, flag: lit(true) }),
+    ]),
+  ]);
+
 const tidy = routine('tidy', { trigger: every('1d') }, (b) => [
     b.del('samples', f.flag.eq(lit(true))),
   ])
@@ -187,6 +194,7 @@ export const ordo: string = synth(
   everyType,
   moved,
   takeStock,
+  retag,
   tidy,
   release.member.open([rel.remove('teamMembers.member'), rel.reassign('samples.owner', rel.owner)]),
 );

@@ -34,7 +34,7 @@
 //!   range (G11), never an error, exactly like rows a guard hides from a
 //!   read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ordo_commandlog::store::Store;
 use ordo_commandlog::{
@@ -1180,10 +1180,8 @@ impl Fixture {
         for mut s in planned {
             // A row this pass already wrote: that write is checked and
             // imaged before this one changes the row again.
-            if s.commands
-                .iter()
-                .any(|c| batch.commands.iter().any(|w| w.is_on(c)))
-            {
+            let written: HashSet<_> = batch.commands.iter().map(PendingCommand::row).collect();
+            if s.commands.iter().any(|c| written.contains(&c.row())) {
                 self.settle(db, log, caller, batch)?;
             }
             follow(&batch.landed[first..], &mut s.commands)?;
@@ -5115,8 +5113,8 @@ struct PendingCommand {
 }
 
 impl PendingCommand {
-    fn is_on(&self, other: &PendingCommand) -> bool {
-        self.row_id == other.row_id && self.entity_name == other.entity_name
+    fn row(&self) -> (&str, &str) {
+        (&self.entity_name, &self.row_id)
     }
 }
 
@@ -5130,13 +5128,14 @@ fn follow(landed: &[Command], commands: &mut Vec<PendingCommand>) -> Result<(), 
     if landed.is_empty() {
         return Ok(());
     }
+    // The last image of each row: a later command replaces an earlier one's.
+    let rows: HashMap<(&str, &str), &Option<Image>> = landed
+        .iter()
+        .map(|l| ((l.entity.as_str(), l.row_id.as_str()), &l.after))
+        .collect();
     let mut kept = Vec::with_capacity(commands.len());
     for mut c in std::mem::take(commands) {
-        let earlier = landed
-            .iter()
-            .rev()
-            .find(|l| l.row_id == c.row_id && l.entity == c.entity_name);
-        match (earlier.map(|l| &l.after), c.kind) {
+        match (rows.get(&c.row()).copied(), c.kind) {
             (None, _) => {}
             // Deleted already: a second delete changes nothing and is not
             // recorded; a converge has no row to land on.

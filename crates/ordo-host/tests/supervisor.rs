@@ -2889,14 +2889,38 @@ async fn a_failing_job_on_one_replica_shows_on_every_other_and_takes_none_out() 
     }
 }
 
+/// Fails its first `0` passes, and then one about every second until `2` is
+/// set: too far apart to be quarantined for.
+struct Flickers(u64, AtomicU64, std::sync::atomic::AtomicBool);
+
+impl Worker for Flickers {
+    fn name(&self) -> &'static str {
+        "test.flickers"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_millis(20))
+    }
+    fn run<'a>(&'a self, _: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            let n = self.1.fetch_add(1, Ordering::SeqCst);
+            let turns = n % 50 == 0 && !self.2.load(Ordering::SeqCst);
+            match n < self.0 || turns {
+                true => Err("for the test".into()),
+                false => Ok(Progress::did(1)),
+            }
+        })
+    }
+}
+
 /// Review of PR 302. A job that works and fails by turns made health go
 /// `degraded`, `ok`, `degraded`. It counts as failing until it has settled.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_that_was_quarantined_counts_as_failing_until_it_has_settled() {
     let past = ordo_host::supervisor::QUARANTINE_AFTER + 1;
     let (pool, metrics, keys, deployment) = bare("ordo_rt_sup_settles").await;
+    let job = Arc::new(Flickers(past, AtomicU64::new(0), false.into()));
     let plan = Plan {
-        workers: vec![Arc::new(Heals(past, AtomicU64::new(0)))],
+        workers: vec![job.clone()],
         timing: ordo_host::supervisor::Timing {
             backoff_unit: Duration::from_millis(5),
             settle: Duration::from_secs(3),
@@ -2909,15 +2933,20 @@ async fn a_job_that_was_quarantined_counts_as_failing_until_it_has_settled() {
     let sup = Supervisor::start(pool, keys, deployment, metrics, space, cfg, plan)
         .await
         .expect("starts");
-    let shown = || sup.health()["test.heals"].clone();
+    let shown = || sup.health()["test.flickers"].clone();
     let works = || shown()["units"].as_u64() > Some(0);
     assert!(
         wait_for(Duration::from_secs(20), works).await,
         "{}",
         shown()
     );
+    // For twice the time it takes to settle, it never looks well.
+    for _ in 0..60 {
+        assert_eq!(sup.failing(), ["test.flickers"], "{}", shown());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(shown()["quarantined"], false, "{}", shown());
-    assert_eq!(sup.failing(), ["test.heals"], "{}", shown());
+    job.2.store(true, Ordering::SeqCst);
     let settled = wait_for(Duration::from_secs(20), || sup.failing().is_empty()).await;
     assert!(settled, "{}", shown());
     sup.shutdown(Duration::from_secs(5)).await;

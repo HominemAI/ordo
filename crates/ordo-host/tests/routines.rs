@@ -4148,6 +4148,17 @@ async fn a_fault_of_the_deployments_database_is_never_a_tenants() {
         .await
         .unwrap();
     assert_eq!(drain(103).await.expect("drains").units, 1, "at once");
+
+    // The other way round: 1 tenant's batch is past one of the database's
+    // limits. That failed the drain, and slowed it for every tenant.
+    let limit = "CREATE FUNCTION too_big() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                   RAISE EXCEPTION 'too big' USING ERRCODE = '54000'; END $$; \
+                 CREATE TRIGGER too_big BEFORE INSERT OR UPDATE ON \"$triggerbatches\" \
+                   FOR EACH ROW EXECUTE FUNCTION too_big()";
+    s.pool.rows(limit).await.expect("the trigger");
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+    drain(104).await.expect("it is the tenant's own");
+    assert_eq!(t.aside().json()[0]["space"], "fine");
 }
 
 /// The clock and the batches as the supervisor runs them. A run that cannot
@@ -4284,15 +4295,6 @@ async fn one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back() {
     assert_eq!((fired.runs.len(), fired.failed.len()), (0, 1));
     assert!(triggers::clock_due(&s.pool, &clock, 14_400).await.unwrap());
 
-    // The batches meet a statement past one of the database's limits. That was
-    // the job's fault, and slowed it for every tenant (review of PR 302).
-    let too_big = NO_RUN_FOR_SPOILED
-        .split_once("CREATE TRIGGER")
-        .expect("the function")
-        .0
-        .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION")
-        .replace("'no run for it'", "'no run for it' USING ERRCODE = '54000'");
-    s.pool.rows(&too_big).await.expect("the function");
     s.pool.rows("DELETE FROM \"$triggerruns\"").await.unwrap();
     for (i, space) in ["fine", "spoiled", SPACE].iter().enumerate() {
         let l = s.rt.triggers.listeners[0].key();

@@ -1107,18 +1107,20 @@ impl Fixture {
             }
             params.push((name.name.clone(), value));
         }
+        let mut stmts = stmts.clone();
+        let left_out = self.leave_to_the_row(&op, &mut stmts, &params);
         for p in &op.params {
-            if params.iter().any(|(n, _)| n == &p.name.name) {
+            if params.iter().any(|(n, _)| n == &p.name.name) || left_out.contains(&p.name.name) {
                 continue;
             }
             match &p.default {
                 Some(d) => {
-                    // A derived create's parameter mirrors its field's
-                    // default, a word included (`default_word_on_param`
-                    // refuses one an author writes).
+                    // A derived key parameter mirrors its field's default,
+                    // a word included (`default_word_on_param` refuses one
+                    // an author writes).
                     let v = match DefaultWord::of(d) {
                         Some(w) => {
-                            let e = self.entity_taking(stmts, &p.name.name)?;
+                            let e = self.entity_taking(&stmts, &p.name.name)?;
                             default_word(w, e, log, d.span())
                         }
                         None => param_literal(&fold_neg_lit(d), p.ty).map_err(|e| {
@@ -1144,7 +1146,7 @@ impl Fixture {
         // reads rows an approved write left: the list writes what one
         // call per element, in order, would. All passes are one group in
         // one transaction, so a refusal at any of them undoes them all.
-        let passes = crate::each_list::passes(&op, stmts, &splits, params)?;
+        let passes = crate::each_list::passes(&op, &stmts, &splits, params)?;
         let mut batch = Batch::default();
         for pass in &passes {
             // A name an element binds is that element's own.
@@ -3281,6 +3283,52 @@ impl Fixture {
             q_ident(ordo_schema::SPACE_COLUMN),
             self.space_lit()
         )
+    }
+
+    /// In a derived `create` or `put`, a field the call leaves out is a
+    /// field the statement does not give: [`RowDefaults`] fills it on a row
+    /// the statement creates, and a row already there keeps its value (owner,
+    /// 2026-12-30). A unique key stays, since its default addresses the row.
+    /// Answers the parameters taken out of `stmts`.
+    fn leave_to_the_row(
+        &self,
+        op: &ordo_syntax::decl::OpDecl,
+        stmts: &mut [WriteStmt],
+        given: &[(String, Expr)],
+    ) -> HashSet<String> {
+        let mut left_out = HashSet::new();
+        // An author's parameter default is a value the op writes.
+        if !op.name.name.starts_with("std.") {
+            return left_out;
+        }
+        for stmt in stmts {
+            let WriteStmt::Set { entity, fields, .. } = stmt else {
+                continue;
+            };
+            let Some(e) = self.schema.entity(&entity.name) else {
+                continue;
+            };
+            fields.retain(|(name, value)| {
+                let Expr::Param { name: param, .. } = value else {
+                    return true;
+                };
+                let omitted = !given.iter().any(|(n, _)| n == param)
+                    && op
+                        .params
+                        .iter()
+                        .any(|p| &p.name.name == param && p.default.is_some())
+                    && e.field(&name.name).is_some_and(|f| {
+                        f.default.is_some()
+                            && !f.unique
+                            && !e.unique_keys.iter().any(|k| k.contains(&f.name))
+                    });
+                if omitted {
+                    left_out.insert(param.clone());
+                }
+                !omitted
+            });
+        }
+        left_out
     }
 
     /// The entity whose field a statement of `stmts` gives `$param`.

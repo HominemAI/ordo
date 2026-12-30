@@ -572,3 +572,50 @@ async fn a_rotation_from_a_stale_cache_never_reuses_an_epoch() {
     from.dedup();
     assert_eq!(from, [1, 2], "both replaced epochs have a pass");
 }
+
+/// An erasure that meets a rotation under way takes the epoch it adds too.
+/// The rotation holds the SMK row; the erasure waits for it, and must then
+/// see the DEK that was written while it waited. One left behind has no SMK,
+/// and the space's id could never be given custody again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_that_waited_for_a_rotation_leaves_no_key() {
+    const DB: &str = "ordo_rt_keystore_erase_rotate";
+    let pool = prepared(DB).await;
+    let space = SpaceId("acme".into());
+    let p = provider(DB);
+    p.create_space(&space).expect("custody");
+
+    // What `add_dek` sends, held open before its commit.
+    let rotation = pool.begin().await.expect("begin");
+    rotation
+        .rows(
+            r#"INSERT INTO "$keycustody" ("space", "kind", "epoch", "wrapped")
+               SELECT "space", 'dek', 2, "wrapped" FROM "$keycustody"
+               WHERE "space" = 'acme' AND "kind" = 'smk' FOR KEY SHARE"#,
+        )
+        .await
+        .expect("epoch 2");
+    let erasing = {
+        let space = space.clone();
+        std::thread::spawn(move || {
+            p.destroy_space(&space).expect("erased");
+            p
+        })
+    };
+    let waiting = r#"SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                     AND query LIKE '%$keycustody%' AND datname = current_database()"#;
+    let started = std::time::Instant::now();
+    while pool.rows(waiting).await.expect("activity").is_empty() {
+        assert!(started.elapsed().as_secs() < 10, "the erasure never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    rotation.commit().await.expect("the rotation lands");
+    let p = erasing.join().expect("the erasure ends");
+
+    assert_eq!(
+        rows_for(&pool, "acme").await,
+        0,
+        "a key outlived the erasure"
+    );
+    p.create_space(&space).expect("the id takes custody again");
+}

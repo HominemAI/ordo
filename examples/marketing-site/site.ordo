@@ -208,17 +208,18 @@ function reviewBrief in marketing {
 }
 
 # Record approval and change state in one command group. A stale revision
-# refuses the whole group, including the approval record.
+# refuses the whole group, including the approval record. `at` is the time of
+# the write, from the server: no caller can date an approval.
 entity approvals {
   campaign -> campaigns owned
   reviewer -> members
-  at: datetime
+  at: datetime = now
   note: text
   check note != ""
 }
-op approveCampaign($id: id, $rev: int, $note: text, $at: datetime filled) =
+op approveCampaign($id: id, $rev: int, $note: text) =
   set campaigns { id: $id, rev: $rev, status: "published" }
-  set approvals { campaign: $id, reviewer: $caller, at: $at, note: $note }
+  set approvals { campaign: $id, reviewer: $caller, note: $note }
 op approvalHistory($campaign: id) unbounded =
   approvals(campaign == $campaign)[id, reviewer, at, note]
   sort -at

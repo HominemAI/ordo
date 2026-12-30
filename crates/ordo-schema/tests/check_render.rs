@@ -217,6 +217,55 @@ fn a_field_that_is_not_there_or_cannot_be_read_is_refused_by_name() {
     assert_eq!(check_code("doc == 1"), "json_opaque");
 }
 
+/// Rendered by the function reads and writes use (`ordo_schema::temporal`),
+/// so a rule and a query agree on what a month is.
+#[test]
+fn a_date_moved_by_a_duration_keeps_the_unit() {
+    let fields = schema_of(
+        "entity t {\n  due: date\n  end: date\n  at: datetime\n  gap: duration(w)\n  \
+         lag: duration(h)\n  n: int\n}",
+    )
+    .entity("t")
+    .unwrap()
+    .fields
+    .clone();
+    let render = |src: &str| {
+        render_condition("t", &fields, &parse_condition(src).expect("parses"))
+            .map_err(|e| (e.code, e.message))
+    };
+    for (src, sql) in [
+        (
+            "due <= end + 1mo",
+            "(\"end\" + 1 * interval '1 month')::date",
+        ),
+        ("due <= end - 2w", "(\"end\" - 2 * interval '7 days')::date"),
+        (
+            "due <= end + gap",
+            "(\"end\" + \"gap\" * interval '7 days')::date",
+        ),
+        (
+            "at <= 2026-01-01T00:00:00Z + 90m",
+            "((TIMESTAMPTZ '2026-01-01T00:00:00Z' AT TIME ZONE 'UTC' + 90 * interval '1 minute') \
+             AT TIME ZONE 'UTC')",
+        ),
+        ("end - due <= 7", "(\"end\" - \"due\")::bigint <= 7"),
+    ] {
+        let got = render(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        assert!(got.contains(sql), "{src}: {got}");
+    }
+    for (src, says) in [
+        ("due <= end + 12h", "not a whole number of days"),
+        ("gap <= lag", "different units"),
+        ("end - due <= gap", "different units"),
+        ("due <= gap", "does not compare with"),
+        ("due + end == due", "takes a duration"),
+    ] {
+        let (code, message) = refused(render(src));
+        assert_eq!(code, "mapping_unsupported", "{src}");
+        assert!(message.contains(says), "{src}: {message}");
+    }
+}
+
 #[test]
 fn a_check_refuses_division_durations_parameters_functions_and_cond() {
     assert_eq!(check_code("n / m > 1"), "check_unsupported");

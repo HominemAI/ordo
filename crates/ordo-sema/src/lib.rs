@@ -41,8 +41,10 @@ use ordo_syntax::decl::{
     SourceArg, Step, WriteStmt, DIVISION_SCALE,
 };
 use ordo_syntax::span::Span;
+use ordo_syntax::token::DurationUnit;
 use ordo_syntax::{BinOp, Condition, Expr, TextOp};
 
+use ordo_schema::temporal::{self, TimeOp};
 use ordo_schema::{FieldTy, Schema};
 
 pub mod ir;
@@ -661,6 +663,44 @@ impl Registry {
         Ok(())
     }
 
+    /// **`today`, `now` and `newid` are defaults of a field, never of a
+    /// parameter** (DL §2): class `default_word_on_param`. A derived create
+    /// (`std.`, `import.`; no authored name holds a dot) carries its field's
+    /// word, which the write path resolves.
+    pub fn check_param_default_words(&self) -> Result<(), SemaError> {
+        let mut names: Vec<&String> = self.ops.keys().collect();
+        names.sort();
+        for name in names.into_iter().filter(|n| !n.contains('.')) {
+            for p in &self.ops[name].params {
+                let Some((d, w)) = p
+                    .default
+                    .as_ref()
+                    .and_then(|d| Some((d, ordo_syntax::DefaultWord::of(d)?)))
+                else {
+                    continue;
+                };
+                let instead = match w {
+                    ordo_syntax::DefaultWord::NewId => "leave the field out of the `set`",
+                    _ => {
+                        "mark the parameter `filled`, which the generated client fills, or leave \
+                         the field out of the `set`"
+                    }
+                };
+                return Err(err(
+                    "default_word_on_param",
+                    d.span(),
+                    format!(
+                        "`{name}` gives `${}` the default `{word}`, and `{word}` is a default of \
+                         an entity's field only. Declare it there and {instead}",
+                        p.name.name,
+                        word = w.as_str()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// **A `blob` is never a parameter** (DL §2, Content types).
     ///
     /// Bytes are not a JSON wire value, and `api-engine-design.md` §5's
@@ -1152,6 +1192,12 @@ pub struct Binder<'a> {
     /// field-scope manifest can tell what the op's own pipeline reads from
     /// what an inlined guard reads (25bf).
     body_only: bool,
+    /// The source being bound is a write's, with stored values put where
+    /// its names were (an `each` row, a `let` descriptor). A duration
+    /// literal there may be one nobody wrote, so the rule for written ones
+    /// ([`temporal::check_written`]) is not asked again: registration asked
+    /// it of the author's source (`ordo_plan::writes`).
+    source_holds_values: bool,
 }
 
 /// The execution instant a `since` window anchors to.
@@ -1184,7 +1230,7 @@ impl Clock {
 
     /// The real execution date, UTC.
     ///
-    /// Civil arithmetic rather than a time crate: `civil_from_days` is
+    /// Civil arithmetic rather than a time crate: [`temporal::civil_from_days`] is
     /// already here for `since`'s own shifting, and the platform's one
     /// nondeterminism should not also be its one date dependency. Before the
     /// epoch is not representable and answers the epoch — a clock set to 1969
@@ -1195,73 +1241,7 @@ impl Clock {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        Clock(civil_from_days(secs.div_euclid(86_400)))
-    }
-}
-
-/// Civil-date arithmetic (Howard Hinnant's algorithms) — exact, no time
-/// library. Days since 1970-01-01.
-fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
-    let y = y as i64 - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m as i64 + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-fn civil_from_days(z: i64) -> (i32, u8, u8) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-    (if m <= 2 { y + 1 } else { y } as i32, m, d)
-}
-
-fn last_day_of_month(y: i32, m: u8) -> u8 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ => {
-            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-    }
-}
-
-/// date ± duration, exactly. Day-based units move whole days; `mo`/`y`
-/// move months with the spec's end-of-month clamp (DL ~123).
-fn shift_date(
-    (y, m, d): (i32, u8, u8),
-    n: i64,
-    unit: ordo_syntax::token::DurationUnit,
-    forward: bool,
-) -> Option<(i32, u8, u8)> {
-    use ordo_syntax::token::DurationUnit::*;
-    let sign = if forward { 1 } else { -1 };
-    match unit {
-        D | W => {
-            let days = n * if unit == W { 7 } else { 1 };
-            Some(civil_from_days(days_from_civil(y, m, d) + sign * days))
-        }
-        Mo | Y => {
-            let months = n * if unit == Y { 12 } else { 1 };
-            let total = (y as i64 * 12 + (m as i64 - 1)) + sign * months;
-            let ny = total.div_euclid(12) as i32;
-            let nm = (total.rem_euclid(12) + 1) as u8;
-            Some((ny, nm, d.min(last_day_of_month(ny, nm))))
-        }
-        // Sub-day units cannot shift a DATE exactly.
-        _ => None,
+        Clock(temporal::civil_from_days(secs.div_euclid(86_400)))
     }
 }
 
@@ -1280,6 +1260,7 @@ pub fn bind(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -1339,6 +1320,7 @@ pub fn whole_guard_cond_at(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -1442,6 +1424,7 @@ pub fn write_value_expr(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: true,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -1584,6 +1567,7 @@ pub fn guard_filter_query(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -1693,6 +1677,7 @@ pub fn release_query(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::Slot,
         // No step in a guard walk can fold a window.
@@ -1889,6 +1874,7 @@ pub fn create_write_query(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::Slot,
         // `since` is a STEP, and neither a guard atom nor a write
@@ -2408,6 +2394,7 @@ fn woken_binder<'a>(
         lets: Vec::new(),
         unguarded,
         body_only: false,
+        source_holds_values: false,
         provenance,
         // A routine binds no `$caller` — it has no members row. That is a
         // FACT about it and emphatically not the reason it is bounded; see
@@ -2431,6 +2418,31 @@ pub fn bind_as(
     caller: Option<&str>,
     clock: Clock,
 ) -> Result<Query, SemaError> {
+    bind_source(schema, registry, pl, params, caller, clock, false)
+}
+
+/// [`bind_as`] for the rows a ranged write reaches. Its condition is the
+/// write's source, which may hold stored values.
+pub fn bind_write_range(
+    schema: &Schema,
+    registry: &Registry,
+    pl: &Pipeline,
+    params: &[(String, Expr)],
+    caller: Option<&str>,
+    clock: Clock,
+) -> Result<Query, SemaError> {
+    bind_source(schema, registry, pl, params, caller, clock, true)
+}
+
+fn bind_source(
+    schema: &Schema,
+    registry: &Registry,
+    pl: &Pipeline,
+    params: &[(String, Expr)],
+    caller: Option<&str>,
+    clock: Clock,
+    source_holds_values: bool,
+) -> Result<Query, SemaError> {
     let mut env = ParamEnv::new();
     for (name, value) in params {
         // See [`fold_neg_lit`].
@@ -2452,6 +2464,7 @@ pub fn bind_as(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values,
         provenance: Provenance::Caller,
         caller: match caller {
             Some(_) => Caller::Slot,
@@ -2505,6 +2518,7 @@ pub fn bind_with_params(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -2564,6 +2578,7 @@ pub fn bind_op_generic(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -2636,6 +2651,7 @@ pub fn bind_op_body_only(
         lets: Vec::new(),
         unguarded: true,
         body_only: true,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -2692,6 +2708,7 @@ pub fn bind_op(
         lets: Vec::new(),
         unguarded: false,
         body_only: false,
+        source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
         clock: clock.0,
@@ -5411,6 +5428,17 @@ impl<'a> Binder<'a> {
                     ),
                 ));
             };
+            let bound = match bound {
+                BExpr::Lit { value, ty } => {
+                    let value = param_literal(&value, p.ty)?;
+                    let ty = match p.ty {
+                        ScalarTy::Datetime | ScalarTy::Duration(_) => lit_ty(&value).unwrap_or(ty),
+                        _ => ty,
+                    };
+                    BExpr::Lit { value, ty }
+                }
+                other => other,
+            };
             let bound = fit_slot(bound, p.ty, span)?;
             env.insert(p.name.name.clone(), bound);
         }
@@ -5500,6 +5528,15 @@ impl<'a> Binder<'a> {
                         "a money times a money is not an amount of money",
                     ));
                 }
+                if let Some(t @ TimeOp::Shift { .. }) =
+                    self.time_arith(*op, (lhs, &l), (rhs, &r), *span)?
+                {
+                    let value = fold_shift(t, *op, &l, &r, *span)?;
+                    return Ok(BExpr::Lit {
+                        value,
+                        ty: t.result(),
+                    });
+                }
                 let lv = match &l {
                     BExpr::Lit { value, .. } => value.clone(),
                     _ => return Err(err("invalid_binding_expr", *span, "not a constant")),
@@ -5509,27 +5546,6 @@ impl<'a> Binder<'a> {
                     _ => return Err(err("invalid_binding_expr", *span, "not a constant")),
                 };
                 let folded = match (&lv, op, &rv) {
-                    (
-                        Expr::DateLit { y, m, d, .. },
-                        BinOp::Add | BinOp::Sub,
-                        Expr::DurationLit { n, unit, .. },
-                    ) => {
-                        let fwd = matches!(op, BinOp::Add);
-                        let (ny, nm, nd) = shift_date((*y, *m, *d), *n as i64, *unit, fwd)
-                            .ok_or_else(|| {
-                                err(
-                                    "invalid_binding_expr",
-                                    *span,
-                                    "sub-day duration cannot shift a date exactly",
-                                )
-                            })?;
-                        Expr::DateLit {
-                            y: ny,
-                            m: nm,
-                            d: nd,
-                            span: *span,
-                        }
-                    }
                     (Expr::IntLit { value: a, .. }, _, Expr::IntLit { value: b, .. }) => {
                         let v =
                             match op {
@@ -6260,6 +6276,20 @@ impl<'a> Binder<'a> {
         span: Span,
         q: &mut Query,
     ) -> Result<SField, SemaError> {
+        self.lookup_in(scope, name, span, q)
+            .map_err(|e| match e.code {
+                "unknown_field" | "not_output_field" => default_word_in_op(name, span).unwrap_or(e),
+                _ => e,
+            })
+    }
+
+    fn lookup_in(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        span: Span,
+        q: &mut Query,
+    ) -> Result<SField, SemaError> {
         match scope {
             Scope::Entity { entity, alias } => {
                 let e = self.schema.entity(entity).expect("resolved");
@@ -6504,6 +6534,28 @@ impl<'a> Binder<'a> {
         Ok(cur.expr.clone())
     }
 
+    /// What an operator over dates and durations does, or its refusal. The
+    /// source beside each side says which durations were written there.
+    fn time_arith(
+        &self,
+        op: BinOp,
+        (lsrc, l): (&Expr, &BExpr),
+        (rsrc, r): (&Expr, &BExpr),
+        span: Span,
+    ) -> Result<Option<TimeOp>, SemaError> {
+        let t = temporal::time_op(op, l.ty(), r.ty()).map_err(|why| time_refused(why, span))?;
+        if let Some(TimeOp::Shift {
+            at, duration_first, ..
+        }) = t
+        {
+            let by = if duration_first { lsrc } else { rsrc };
+            if !self.source_holds_values {
+                temporal::check_written(at, by).map_err(|why| time_refused(why, by.span()))?;
+            }
+        }
+        Ok(t)
+    }
+
     fn expr(
         &mut self,
         e: &Expr,
@@ -6531,10 +6583,23 @@ impl<'a> Binder<'a> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let l = self.expr(lhs, scope, q, env)?;
                 let r = self.expr(rhs, scope, q, env)?;
+                let (l, r) = match (op, l.ty(), r.ty()) {
+                    (BinOp::Add, ScalarTy::Text, _) => (l, joined_instant(rhs, r)),
+                    (BinOp::Add, _, ScalarTy::Text) => (joined_instant(lhs, l), r),
+                    _ => (l, r),
+                };
                 refuse_json(&l, *span, "an arithmetic operator")?;
                 refuse_json(&r, *span, "an arithmetic operator")?;
+                let (l, r) = match op {
+                    BinOp::Add | BinOp::Sub => duration_footing(l, r, *span)?,
+                    _ => (l, r),
+                };
+                let time = self.time_arith(*op, (lhs, &l), (rhs, &r), *span)?;
                 let (l, r) = arith_footing(*op, l, r, *span)?;
-                let ty = binary_ty(*op, l.ty(), r.ty());
+                let ty = match time {
+                    Some(t) => t.result(),
+                    None => binary_ty(*op, l.ty(), r.ty()),
+                };
                 BExpr::Binary {
                     op: *op,
                     lhs: Box::new(l),
@@ -6588,10 +6653,11 @@ impl<'a> Binder<'a> {
                 // Every arm lands in one column, so a money arm brings the
                 // others to its places (27ak).
                 let (conds, vals): (Vec<BCond>, Vec<BExpr>) = bas.into_iter().unzip();
-                let mut vals = money_footing_all(
+                let vals = duration_footing_all(
                     vals.into_iter().chain(std::iter::once(e2)).collect(),
                     e.span(),
                 )?;
+                let mut vals = money_footing_all(vals, e.span())?;
                 let e2 = vals.pop().expect("the else arm");
                 let bas: Vec<(BCond, BExpr)> = conds.into_iter().zip(vals).collect();
                 let ty = bas.first().map(|(_, v)| v.ty()).unwrap_or_else(|| e2.ty());
@@ -6662,7 +6728,8 @@ impl<'a> Binder<'a> {
                 }
                 refuse_json(&l, *span, "a comparison")?;
                 refuse_json(&r, *span, "a comparison")?;
-                check_duration_units(&l, &r, *span)?;
+                let (l, r) = duration_footing(l, r, *span)?;
+                temporal::check_compare(l.ty(), r.ty()).map_err(|why| time_refused(why, *span))?;
                 // `price > 29.99` against a `money(2)` field compares with
                 // 2999 minor units (27ak; antagonist finding 6).
                 let (l, r) = unify_money(l, r, *span)?;
@@ -6689,6 +6756,11 @@ impl<'a> Binder<'a> {
                 let mut items = vec![e];
                 for i in list {
                     items.push(self.expr(i, scope, q, env)?);
+                }
+                let items = duration_footing_all(items, *span)?;
+                for i in &items[1..] {
+                    temporal::check_compare(items[0].ty(), i.ty())
+                        .map_err(|why| time_refused(why, *span))?;
                 }
                 let mut items = money_footing_all(items, *span)?;
                 let e = items.remove(0);
@@ -6771,13 +6843,16 @@ impl<'a> Binder<'a> {
                         "`since` takes a duration literal",
                     ));
                 };
-                let anchor = shift_date(self.clock, *n as i64, *unit, false).ok_or_else(|| {
-                    err(
-                        "unsupported",
-                        *span,
-                        "`since` over sub-day units needs a datetime clock (not in this slice)",
-                    )
-                })?;
+                let anchor = temporal::check_written(ScalarTy::Date, dur)
+                    .ok()
+                    .and_then(|()| temporal::shift_date(self.clock, -i128::from(*n), *unit))
+                    .ok_or_else(|| {
+                        err(
+                            "unsupported",
+                            *span,
+                            "`since` over sub-day units needs a datetime clock (not in this slice)",
+                        )
+                    })?;
                 let (ay, am, ad) = anchor;
                 BCond::Cmp {
                     op: ordo_syntax::CmpOp::Ge,
@@ -6840,25 +6915,119 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// A duration column stores its declared unit, so comparing it against a
-/// literal in another unit compares raw numbers with different meanings.
-/// Converting is the right answer and belongs to full P3's typing pass; until
-/// then this is loud rather than quietly off by a factor of 3,600,000.
-fn check_duration_units(l: &BExpr, r: &BExpr, span: Span) -> Result<(), SemaError> {
-    if let (ScalarTy::Duration(a), ScalarTy::Duration(b)) = (l.ty(), r.ty()) {
-        if a != b {
-            return Err(err(
-                "duration_unit_mismatch",
-                span,
-                format!(
-                    "comparing `duration({})` with `duration({})` — this slice does not convert between units",
-                    a.as_str(),
-                    b.as_str()
-                ),
-            ));
+fn time_refused(why: temporal::Refusal, span: Span) -> SemaError {
+    err(why.code, span, why.message)
+}
+
+/// A duration literal counted in `to`, where it has an exact count there.
+fn duration_lit(lit: &Expr, to: DurationUnit) -> Option<Expr> {
+    let (n, unit) = temporal::written(lit)?;
+    let n = ordo_schema::ddl::convert_duration(n, unit, to)?;
+    temporal::duration_lit(n, to, lit.span())
+}
+
+/// Bring the durations of a group (two operands, the arms of a `cond`, a
+/// value and its `in` list) to one unit. Each is a bare count below here,
+/// so two units side by side would compare or add numbers that mean
+/// different things. A literal takes the unit of the others where it is
+/// exact there; anything else is refused by name.
+fn duration_footing_all(vals: Vec<BExpr>, span: Span) -> Result<Vec<BExpr>, SemaError> {
+    let units: Vec<(DurationUnit, Option<i128>)> = vals
+        .iter()
+        .filter_map(|v| match (v.ty(), v) {
+            (ScalarTy::Duration(u), BExpr::Lit { value, .. }) => {
+                Some((u, temporal::written(value).map(|(n, _)| n)))
+            }
+            (ScalarTy::Duration(u), _) => Some((u, None)),
+            _ => None,
+        })
+        .collect();
+    let Some(other) = units.iter().find(|(u, _)| *u != units[0].0) else {
+        return Ok(vals);
+    };
+    let Some(to) = temporal::common_unit(&units) else {
+        let (a, b) = (ScalarTy::Duration(units[0].0), ScalarTy::Duration(other.0));
+        temporal::check_compare(a, b).map_err(|why| time_refused(why, span))?;
+        return Ok(vals);
+    };
+    Ok(vals
+        .into_iter()
+        .map(|v| match &v {
+            BExpr::Lit { value, .. } => match duration_lit(value, to) {
+                Some(value) => BExpr::Lit {
+                    value,
+                    ty: ScalarTy::Duration(to),
+                },
+                None => v,
+            },
+            _ => v,
+        })
+        .collect())
+}
+
+fn duration_footing(l: BExpr, r: BExpr, span: Span) -> Result<(BExpr, BExpr), SemaError> {
+    let mut v = duration_footing_all(vec![l, r], span)?;
+    let r = v.pop().expect("two in, two out");
+    let l = v.pop().expect("two in, two out");
+    Ok((l, r))
+}
+
+/// `$today + 7d` with both sides known: the literal Postgres would answer.
+fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<Expr, SemaError> {
+    let refuse = |why: &str| err("invalid_binding_expr", span, why.to_string());
+    let TimeOp::Shift {
+        by, duration_first, ..
+    } = t
+    else {
+        return Err(refuse("this arithmetic does not fold to a constant"));
+    };
+    let (from, by_how_much) = if duration_first { (r, l) } else { (l, r) };
+    let (BExpr::Lit { value: from, .. }, BExpr::Lit { value: n, .. }) = (from, by_how_much) else {
+        return Err(refuse("not a constant"));
+    };
+    let n = match n {
+        Expr::IntLit { value, .. } => *value,
+        other => match temporal::written(other) {
+            Some((n, _)) => n,
+            None => return Err(refuse("not a constant")),
+        },
+    };
+    let n = if matches!(op, BinOp::Sub) { -n } else { n };
+    let outside = || {
+        refuse(
+            "the result is not a value a literal can write: a date or a datetime runs from the \
+             year 1 to 9999, in whole seconds",
+        )
+    };
+    match from {
+        Expr::DateLit { y, m, d, .. } => {
+            let (y, m, d) = temporal::shift_date((*y, *m, *d), n, by).ok_or_else(outside)?;
+            Ok(Expr::DateLit { y, m, d, span })
         }
+        Expr::DatetimeLit {
+            y,
+            m,
+            d,
+            hh,
+            mm,
+            ss,
+            ..
+        } => {
+            let second = u32::from(*hh) * 3600 + u32::from(*mm) * 60 + u32::from(*ss);
+            let ((y, m, d), s) =
+                temporal::shift_datetime((*y, *m, *d), second, n, by).ok_or_else(outside)?;
+            Ok(Expr::DatetimeLit {
+                y,
+                m,
+                d,
+                hh: (s / 3600) as u8,
+                mm: (s % 3600 / 60) as u8,
+                ss: (s % 60) as u8,
+                span,
+            })
+        }
+        _ => Err(refuse("this arithmetic does not fold to a constant")),
     }
-    Ok(())
 }
 
 /// Distinct and group settle the rows; a prior sort key that is not one of
@@ -6926,6 +7095,29 @@ fn sfield_of(f: &ordo_schema::Field, alias: &str) -> SField {
         blind: None,
         implicit: f.implicit,
     }
+}
+
+/// `today`, `now` or `newid` where an op names a field, and no field there
+/// has that name: class `default_word_in_op`. The words are defaults of a
+/// field and nothing else (DL §2, Expression functions).
+pub fn default_word_in_op(name: &str, span: Span) -> Option<SemaError> {
+    use ordo_syntax::DefaultWord;
+    let word = DefaultWord::ALL.into_iter().find(|w| w.as_str() == name)?;
+    let instead = match word {
+        DefaultWord::NewId => "To set one, leave the field out of the `set` and declare it \
+                               `id = newid`"
+            .to_string(),
+        w => format!(
+            "Take it as a parameter, `${name}: {} filled`, which the generated client fills, \
+             and write `${name}` here. For the time up to now, `since 7d` needs no parameter",
+            w.fits().as_str()
+        ),
+    };
+    Some(err(
+        "default_word_in_op",
+        span,
+        format!("`{name}` is a default of an entity's field, and an op cannot read it. {instead}"),
+    ))
 }
 
 /// The field names a source's projection reads first: `memo` in
@@ -7058,6 +7250,16 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
     let got = value.ty();
     if declared == Json || got == Json {
         return fit_json(value, declared, span);
+    }
+    // `7d` in a `duration(ms)` slot is its 604,800,000 milliseconds. One with
+    // no exact count there is refused below, as a type that does not fit.
+    if let (Duration(to), BExpr::Lit { value: lit, .. }) = (declared, &value) {
+        if let Some(value) = duration_lit(lit, to) {
+            return Ok(BExpr::Lit {
+                value,
+                ty: declared,
+            });
+        }
     }
     match (declared, got) {
         (Money(p), Money(q)) if p != q => return Err(places_mismatch(declared, got, span)),
@@ -7518,7 +7720,9 @@ fn arith_footing(op: BinOp, l: BExpr, r: BExpr, span: Span) -> Result<(BExpr, BE
 ///   own rule.
 fn fn_footing(name: &str, mut args: Vec<BExpr>, span: Span) -> Result<Vec<BExpr>, SemaError> {
     match name {
-        "least" | "greatest" | "coalesce" => money_footing_all(args, span),
+        "least" | "greatest" | "coalesce" => {
+            money_footing_all(duration_footing_all(args, span)?, span)
+        }
         "mod" if args.len() == 2 => {
             let r = args.pop().expect("two");
             let l = args.pop().expect("two");
@@ -7587,9 +7791,81 @@ pub fn fold_neg_lit(e: &Expr) -> Expr {
     }
 }
 
+/// A call's value for a `datetime` or `duration` parameter, as the literal
+/// its type means. The door sends both as quoted text, and a text beside a
+/// date joins instead of adding. A duration is counted in the declared unit
+/// (`7d` for a `duration(ms)` is 604,800,000), and one with no exact count
+/// there is refused. Every other value is returned as it is.
+///
+/// The read path (`param_env_with`) and the write path
+/// (`ordo_write::write`) both bind their parameters through here.
+pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
+    let span = e.span();
+    let e = match e {
+        Expr::StrLit { value, .. }
+            if matches!(declared, ScalarTy::Datetime | ScalarTy::Duration(_)) =>
+        {
+            match ordo_syntax::parse_expr(value) {
+                Ok(v) if matches!(v, Expr::DatetimeLit { .. } | Expr::DurationLit { .. }) => v,
+                _ => e.clone(),
+            }
+        }
+        _ => e.clone(),
+    };
+    let ScalarTy::Duration(to) = declared else {
+        return Ok(e);
+    };
+    let (n, unit) = match (&e, temporal::written(&e)) {
+        (Expr::IntLit { value, .. }, _) => (*value, to),
+        (_, Some(given)) => given,
+        _ => return Ok(e),
+    };
+    ordo_schema::ddl::convert_duration(n, unit, to)
+        .and_then(|n| temporal::duration_lit(n, to, span))
+        .ok_or_else(|| {
+            err(
+                "param_type_mismatch",
+                span,
+                format!(
+                    "`{n}{}` has no exact value in `{}`",
+                    unit.as_str(),
+                    declared.spelled()
+                ),
+            )
+        })
+}
+
+/// An instant as the text a caller sends it in (`2026-01-31T09:00:00Z`).
+/// None for any other value.
+pub fn instant_text(e: &Expr) -> Option<Expr> {
+    matches!(e, Expr::DatetimeLit { .. }).then(|| Expr::StrLit {
+        value: ordo_schema::diff::render_default(e),
+        span: e.span(),
+    })
+}
+
+/// A `datetime` parameter joined to a text (`"seen " + $now`) reads as the
+/// caller sent it, not as Postgres prints a `timestamptz`.
+fn joined_instant(src: &Expr, e: BExpr) -> BExpr {
+    match (src, &e) {
+        (Expr::Param { .. }, BExpr::Lit { value, .. }) => match instant_text(value) {
+            Some(value) => BExpr::Lit {
+                value,
+                ty: ScalarTy::Text,
+            },
+            None => e,
+        },
+        _ => e,
+    }
+}
+
 fn lit_ty(e: &Expr) -> Option<ScalarTy> {
     Some(match e {
         Expr::IntLit { .. } => ScalarTy::Int,
+        // A count and its sign: a stored duration may be negative.
+        Expr::Neg { expr, .. } if matches!(**expr, Expr::DurationLit { .. }) => {
+            return lit_ty(expr)
+        }
         // A decimal literal is a number with the places it was written
         // with. It becomes money only where it meets a `money(p)` — see
         // `fit_slot` and `unify_money` — and is converted there.

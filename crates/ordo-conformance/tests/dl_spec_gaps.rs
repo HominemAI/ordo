@@ -365,3 +365,96 @@ fn a_hand_written_group_walk_binds() {
         "the paged tiebreak may follow"
     );
 }
+
+/// `today`, `now` and `newid` are defaults of a field only (DL §3). As a
+/// parameter's default each registered and failed at the first call.
+#[test]
+fn a_default_word_is_refused_on_a_parameter() {
+    for (ty, word) in [("date", "today"), ("datetime", "now"), ("id", "newid")] {
+        let e = refusal(&format!(
+            "entity visits {{\n  v: {ty}\n}}\nop visit($v: {ty} = {word}) =\n  \
+             set visits {{ v: $v }}\n"
+        ));
+        assert!(e.contains("default_word_on_param"), "{word}: {e}");
+        assert!(e.contains("$v") && e.contains(word), "{word}: {e}");
+    }
+    // On the field it registers, and the derived ops with it.
+    compiles(
+        "entity visits {\n  v: date = today\n  who: text\n}\n\
+         op visit($who: text) =\n  set visits { who: $who }\n",
+    );
+}
+
+/// `today`, `now` and `newid` in an op, where they were read as a field's
+/// name. An `unbounded` read and a ranged write used to pass `ordo check`
+/// and fail at each call.
+#[test]
+fn a_default_word_is_refused_in_an_op_and_names_the_parameter_to_use() {
+    const VISITS: &str = "entity visits {\n  v: date\n  at: datetime\n  who: id\n  n: int = 0\n}\n";
+    for (op, says) in [
+        (
+            "op q($x: int) =\n  visits(n == $x and v <= today)[id]\n  take 5\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op q unbounded =\n  visits(v <= today)[id]\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op q unbounded =\n  visits(today >= v)[id]\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op q unbounded =\n  visits(v <= today + 3d)[id]\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op q unbounded =\n  visits(at <= now)[id]\n",
+            "`$now: datetime filled`",
+        ),
+        (
+            "op q unbounded =\n  visits[id, at]\n  | at <= now\n",
+            "`$now: datetime filled`",
+        ),
+        (
+            "op q unbounded =\n  visits[id, d: today]\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op q unbounded =\n  visits(who == newid)[id]\n",
+            "leave the field out",
+        ),
+        (
+            "op w =\n  del visits(v <= today)\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op w =\n  set visits(v <= today) { n: 1 }\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op w($i: id) =\n  set visits { id: $i, v: today }\n",
+            "`$today: date filled`",
+        ),
+        (
+            "op w($i: id) =\n  set visits { id: $i, who: newid }\n",
+            "leave the field out",
+        ),
+    ] {
+        let e = refusal(&format!("{VISITS}{op}"));
+        assert!(e.contains("default_word_in_op"), "{op}: {e}");
+        assert!(e.contains(says), "{op}: {e}");
+    }
+    // What the refusal says to write.
+    compiles(&format!(
+        "{VISITS}op q($today: date filled) unbounded =\n  visits(v <= $today)[id]\n\
+         op w($now: datetime filled) =\n  del visits(at <= $now)\n\
+         op r unbounded =\n  visits(at since 7d)[id]\n"
+    ));
+    // A field of that name is a field.
+    compiles(
+        "entity days {\n  today: date\n  v: date\n}\n\
+         op q unbounded =\n  days(v <= today)[id]\n\
+         op w =\n  del days(v <= today)\n",
+    );
+}

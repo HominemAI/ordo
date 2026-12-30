@@ -668,18 +668,20 @@ fn field_mark(
     // A required column the insert does not name needs a default to be
     // taken first: the new one its own, the old one its own or the new
     // field's.
-    if to.default.is_none() && (!to.optional || (!from.optional && from.default.is_none())) {
+    // One worked out at the write (`= now`) is no column default.
+    let held = |f: &crate::Field| matches!(crate::ddl::column_default(f), Ok(Some(_)));
+    if !held(to) && (!to.optional || (!from.optional && !held(from))) {
         out.errors.push(PrevIssue {
             class: "prev_default_required",
             mark: m.clone(),
             message: format!(
-                "`{}.{f}` renames a required field and declares no default. While both \
+                "`{}.{f}` renames a required field and declares no literal default. While both \
                  versions write, an insert by one leaves the other's column to its default \
                  until the dual writes set it in the same write",
                 e.name
             ),
             fix: format!(
-                "give `{f}` a default: `{f}: {} = <value> prev({old})`",
+                "give `{f}` a literal default: `{f}: {} = <value> prev({old})`",
                 type_text(to)
             ),
         });

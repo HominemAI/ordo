@@ -170,16 +170,76 @@ fn caller_may_not_appear_in_a_shape_default() {
     );
 
     // Other parameters are not this error: a default naming `$tenant` is
-    // unresolvable for a different reason, and the DDL layer says so with
-    // `unsupported_default`. Only `$caller` is the authorization mistake
+    // outside the closed set. Only `$caller` is the authorization mistake
     // this class exists to name.
-    let s = schema_of("entity drafts { who: id = $tenant }");
-    assert!(ddl_for(&s).is_err(), "still not a lowerable default");
+    assert_eq!(
+        err_code("entity drafts { who: id = $tenant }"),
+        "unsupported_default"
+    );
 
     // `$caller` on a write's right-hand side stays legal — that is where
     // "whoever is creating this row" is sayable (R-G2), and it is the fix
     // the error message names.
     schema_of("entity m { n: text }\nentity drafts { author -> m\n body: text }");
+}
+
+// ── the default words ────────────────────────────────────────────────────
+
+/// `today`, `now` and `newid` are each the default of one type. The value is
+/// the write path's to give, so the column has no `DEFAULT`: the database's
+/// clock would answer where the log could not see it.
+#[test]
+fn a_default_word_compiles_on_its_own_type_and_never_becomes_a_column_default() {
+    let src = "entity n {\n  due: date = today\n  seen: datetime = now\n  code: id = newid\n  \
+               later: date? = today\n  hid: date sealed = today\n  kind: text = \"a\"\n}";
+    let d = ddl_of(src);
+    for want in [
+        r#""due" date NOT NULL,"#,
+        r#""seen" timestamptz NOT NULL,"#,
+        r#""code" text NOT NULL,"#,
+        r#""later" date,"#,
+        r#""hid" bytea NOT NULL,"#,
+        r#""kind" text NOT NULL DEFAULT 'a'"#,
+    ] {
+        assert!(d.contains(want), "missing {want} in:\n{d}");
+    }
+}
+
+#[test]
+fn a_default_word_on_another_type_is_refused_and_says_what_fits() {
+    for (field, says) in [
+        ("a: datetime = today", "write `= now`"),
+        ("a: date = now", "write `= today`"),
+        ("a: text = now", "for `datetime` fields"),
+        ("a: text sealed = now", "for `datetime` fields"),
+        ("a: text = newid", "for `id` fields"),
+        ("a: int = today", "for `date` fields"),
+        ("a -> n = newid", "names a row of `n`"),
+    ] {
+        let e = build(&parse_program(&format!("entity n {{ {field} }}")).expect("parses"))
+            .expect_err(field);
+        assert_eq!(e.code, "default_type_mismatch", "{field}");
+        assert!(e.message.contains(says), "{field}: {}", e.message);
+    }
+}
+
+/// The set is closed on a sealed field as on an open one: `sealed = foo`
+/// used to compile and fail on the first create.
+#[test]
+fn a_default_outside_the_closed_set_is_refused() {
+    for field in [
+        "a: date = tomorrow",
+        "a: date = today + 7d",
+        "a: text = lower(\"X\")",
+        "a: text sealed = foo",
+        "a: date = today.x",
+    ] {
+        assert_eq!(
+            err_code(&format!("entity n {{ {field} }}")),
+            "unsupported_default",
+            "{field}"
+        );
+    }
 }
 
 // ── DDL ──────────────────────────────────────────────────────────────────
@@ -467,6 +527,8 @@ fn inexact_duration_conversions_are_refused() {
 fn duration_conversion_is_exact_or_absent() {
     assert_eq!(convert_duration(7, D, Ms), Some(604_800_000));
     assert_eq!(convert_duration(8, H, H), Some(8));
+    assert_eq!(convert_duration(2, Y, Mo), Some(24));
+    assert_eq!(convert_duration(18, Mo, Y), None);
     assert_eq!(convert_duration(2, H, M), Some(120));
     assert_eq!(convert_duration(90, M, H), None, "not representable");
     assert_eq!(convert_duration(1, Mo, Ms), None, "months are not fixed");
@@ -858,4 +920,108 @@ fn acl_derives_the_link_constraints_and_the_admin_ops() {
         ),
         "reserved_derived_name"
     );
+}
+
+/// A literal default is one of the field's own type, on every type, open or
+/// sealed. A regression looks like a value nobody wrote: `int = 1.5` used
+/// to store 2, and `money(2) = "1"` one minor unit; others failed when the
+/// schema was applied or on the first create.
+#[test]
+fn a_literal_default_of_another_type_is_refused_and_says_what_was_given() {
+    for (field, says) in [
+        ("int = \"x\"", "`int` and its default is `\"x\"`"),
+        ("int = 1.5", "`int` and its default is `1.5`"),
+        ("int = true", "a whole number"),
+        ("int = 3d", "a whole number"),
+        ("int = 99999999999999999999", "too large"),
+        ("int = -9223372036854775809", "too large"),
+        ("int = null", "the field is required"),
+        ("text = null", "the field is required"),
+        ("text = 3", "`text` and its default is `3`"),
+        ("text = true", "a quoted text"),
+        ("text = 2020-01-01", "a quoted text"),
+        ("text = -\"a\"", "a quoted text"),
+        (
+            "text(8) = \"longer than eight\"",
+            "17 characters, and `text(8)` holds 8",
+        ),
+        ("bool = 3", "`true` or `false`"),
+        ("bool = \"true\"", "`true` or `false`"),
+        ("date = \"2020-01-01\"", "a date without quotes"),
+        ("date = 2020-01-01T23:00:00Z", "a date without quotes"),
+        ("datetime = 2020-01-01", "a date and time without quotes"),
+        (
+            "datetime = \"2020-01-01T00:00:00Z\"",
+            "a date and time without quotes",
+        ),
+        ("duration(h) = \"3h\"", "a duration without quotes"),
+        ("duration(h) = -2d", "a duration without quotes or a sign"),
+        ("money(2) = \"1\"", "`money(2)` and its default is `\"1\"`"),
+        ("money(2) = true", "a number"),
+        (
+            "decimal(2) = \"1\"",
+            "`decimal(2)` and its default is `\"1\"`",
+        ),
+        ("id = 3", "a quoted id"),
+        ("uri = \"nope\"", "an address with its scheme"),
+        ("uri = 3", "a quoted address"),
+        ("int sealed = \"x\"", "a whole number"),
+        ("text sealed = 3", "a quoted text"),
+        ("text(3) sealed = \"long\"", "4 characters"),
+    ] {
+        let src = format!("entity n {{\n  a: {field}\n}}");
+        let e = build(&parse_program(&src).expect("parses")).expect_err(field);
+        assert_eq!(e.code, "default_type_mismatch", "{field}: {}", e.message);
+        assert!(e.message.contains("`n.a`"), "{field}: {}", e.message);
+        assert!(e.message.contains(says), "{field}: {}", e.message);
+    }
+    // These have classes of their own.
+    for (field, code) in [
+        ("money(2) = 1.234", "implicit_rounding"),
+        ("decimal(2) = 1.234", "implicit_rounding"),
+        ("duration(h) = 30m", "duration_unit_mismatch"),
+        ("duration(mo) = 30d", "duration_unit_mismatch"),
+        ("duration(y) = 6mo", "duration_unit_mismatch"),
+        ("json = null", "json_default"),
+        ("json = \"x\"", "json_default"),
+    ] {
+        let src = format!("entity n {{\n  a: {field}\n}}");
+        let e = build(&parse_program(&src).expect("parses")).expect_err(field);
+        assert_eq!(e.code, code, "{field}: {}", e.message);
+    }
+}
+
+#[test]
+fn a_literal_default_of_the_fields_own_type_builds() {
+    for field in [
+        "int = -3",
+        "int = 9223372036854775807",
+        "int? = null",
+        "text = \"\"",
+        // The bound is in characters, not bytes.
+        "text(5) = \"\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\"",
+        "text? = null",
+        "bool = false",
+        "date = 2020-01-01",
+        "datetime = 2020-01-01T00:00:00Z",
+        "duration(h) = 2d",
+        "duration(h) = 3",
+        "duration(mo) = 1mo",
+        "duration(mo) = 1y",
+        "duration(y) = 24mo",
+        "money(2) = 1",
+        "money(2) = -1.50",
+        "decimal(2) = 1.5",
+        "id = \"abc\"",
+        "uri = \"https://a.b\"",
+        "json = {}",
+        "json = []",
+        "json? = null",
+        "text sealed = \"none\"",
+        "date sealed = 2020-01-01",
+    ] {
+        let src = format!("entity n {{\n  a: {field}\n}}");
+        build(&parse_program(&src).expect("parses"))
+            .unwrap_or_else(|e| panic!("{field}: {}", e.message));
+    }
 }

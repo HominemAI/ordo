@@ -43,7 +43,7 @@ use ordo_syntax::decl::{
     RoutineDecl, RoutineNotify, RoutineTrigger, ScalarTy, SecretDecl, Source, SourceArg, Step,
     TakeCount, WriteStmt,
 };
-use ordo_syntax::{AggShape, CondArm, Condition, Expr, Program};
+use ordo_syntax::{AggShape, CondArm, Condition, DefaultWord, Expr, Program};
 use ordo_syntax::{AGGREGATE_SHAPES, ALLOCATE_MODES};
 
 use crate::spell;
@@ -84,7 +84,9 @@ const IMPORTABLE: &[&str] = &[
     "lit",
     "minus",
     "named",
+    "newid",
     "not",
+    "now",
     "nul",
     "op",
     "or",
@@ -98,6 +100,7 @@ const IMPORTABLE: &[&str] = &[
     "star",
     "synth",
     "t",
+    "today",
     "when",
 ];
 
@@ -282,6 +285,10 @@ pub fn emit_program(program: &Program, import_from: &str) -> Result<String, Stri
             } else if *n == "edition" {
                 // Also a field name (`edition: t.int()`); its use is a call.
                 needs_edition
+            } else if DefaultWord::ALL.iter().any(|w| w.as_str() == *n) {
+                // `today` and `now` are also parameter names; the default's
+                // use is a call.
+                mentions(&code_only(&body), &format!("{n}("))
             } else if *n == "list" {
                 // An op or a field is often called `list` too.
                 needs_list
@@ -836,7 +843,11 @@ impl Emitter {
             s.push_str(&format!(".prev({})", names.join(", ")));
         }
         if let Some(d) = default {
-            s.push_str(&format!(".default({})", self.expr(d)?));
+            let v = match DefaultWord::of(d) {
+                Some(w) => format!("{}()", w.as_str()),
+                None => self.expr(d)?,
+            };
+            s.push_str(&format!(".default({v})"));
         }
         Ok(format!("{}: {s}", ts::key(&name.name)))
     }

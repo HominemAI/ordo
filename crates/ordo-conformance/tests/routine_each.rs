@@ -39,6 +39,12 @@ entity alerts (key: al) {
   status: text = "active"
 }
 
+entity marks (key: mk) {
+  made: datetime
+  at:   datetime = now
+  day:  date = today
+}
+
 op addUnit($name: text) =
   set units { name: $name }
 
@@ -76,6 +82,12 @@ routine vacate {
     leases(status == "expired")[id, unit]
     each ->
       set units { id: unit, name: "vacant" }
+}
+
+routine mark {
+  trigger every day 08:00Z
+  run($now: datetime):
+    set marks { made: $now }
 }
 "#;
 
@@ -373,4 +385,27 @@ fn an_each_emission_passes_the_write_rules() {
     )
     .expect_err("`title` is required");
     assert!(e.contains("insert_incomplete"), "{e}");
+}
+
+/// A default of `now` or `today` in a routine's write is the run's own
+/// instant, so it agrees with the run's `$now`. A regression looks like a
+/// row whose two stamps differ, or fall on two days around midnight.
+#[test]
+fn a_default_worked_out_in_a_run_is_the_runs_own_now() {
+    let (f, pg, mut log) = fresh("ordo_each_default_now");
+    run(&f, &pg, &mut log, "mark", &None, 500);
+    let rows = pg
+        .query(
+            "SELECT \"at\" = \"made\", \"day\"::text, \
+             extract(epoch FROM \"at\")::bigint::text FROM \"marks\"",
+        )
+        .expect("readback");
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("t".into()),
+            Some("2026-10-08".into()),
+            Some(NOW.to_string())
+        ]]
+    );
 }

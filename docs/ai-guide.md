@@ -427,10 +427,12 @@ Each rule below is one `ordo check` refuses, or one that compiles and means
 something other than what was meant. The examples add to the `studio`
 program in `language.md`.
 
-**`today` and `now` are not values.** Take the date as a param.
+**`today`, `now` and `newid` are defaults of a field, never values in an op.**
+For the day a row is created, declare `posted: date = today` and leave the
+field out of the `set`. In an op, take the date as a param.
 
 ```ordo-refused
-# refused: unknown_field
+# refused: default_word_in_op
 op stale = notes(posted <= today)[body]
 ```
 

@@ -9,7 +9,7 @@
 // between them is documented in the package README. An edit here is
 // lost the next time the generator runs.
 
-import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, each, entity, every, f, fx, g, list, lit, minus, not, nul, op, or, path, rel, release, routine, src, star, synth, t } from '../../src/index.js';
+import { agg, and, as_, asc, bare, cond, dateLit, datetimeLit, decLit, desc, domain, durationLit, each, entity, every, f, fx, g, list, lit, minus, newid, not, now, nul, op, or, path, rel, release, routine, src, star, synth, t, today } from '../../src/index.js';
 
 const members = entity('members', {
   name: t.text(),
@@ -45,6 +45,10 @@ const samples = entity('samples', {
   tags: t.json().default(lit('[]')),
   extra: t.json().optional().default(nul()),
   meta: t.json().default(lit('{}')),
+  due: t.date().default(today()),
+  seen: t.datetime().default(now()),
+  code: t.id().default(newid()),
+  opened: t.date().sealed().default(today()),
 })
   .accessRead(g.walk(g.any(g.all(g.bare('team')))))
   .accessWrite(g.walk(g.any(g.all(g.step('team.teamMembers', g.any(g.all(g.eq('member'))))), g.all(g.bare('owner')))));
@@ -135,6 +139,11 @@ const everyType = op('everyType', { t: t.text().default(lit('x')), i: t.int().ma
   b
     .source(src('samples').args(and(f.label.eq(p.t), f.count.lt(p.i), f.cost.lt(p.m), f.rate.lt(p.r), f.flag.eq(p.b), f.day.eq(p.d), f.taken.gt(p.at), f.wait.gt(p.w), f.id.eq(p.k), f.home.eq(p.u), f.tags.eq(p.j))).pick('id')));
 
+const moved = op('moved', { today: t.date(), now: t.datetime() }, (b, p) =>
+  b
+    .source(src('samples').args(and(f.day.le(p.today.add(durationLit(1, 'mo'))), f.taken.gt(p.now.sub(durationLit(90, 'm'))), p.today.sub(f.day).le(durationLit(2, 'w')))).pick(as_('a', f.day.add(durationLit(1, 'y'))), as_('b', durationLit(1, 'w').add(f.day)), as_('c', f.day.sub(f.wait)), as_('d', f.day.add(lit(2).mul(durationLit(1, 'mo')))), as_('e', f.taken.add(durationLit(500, 'ms'))), as_('f', f.taken.sub(durationLit(30, 's'))), as_('g', f.taken.add(durationLit(12, 'h'))), as_('h', f.taken.add(durationLit(7, 'd').neg())))))
+  .unbounded();
+
 const takeStock = op('takeStock', { team: t.id(), seen: list({ label: t.text(40), count: t.int().max(lit(100)).default(lit(1)), eq: t.bool().default(lit(true)), cost: t.money(), day: t.date().max(dateLit('2030-01-01')), wait: t.duration('ms') }, { max: 200 }), gone: list({ id: t.id() }) }, (b, p) =>
   [
     b.set('samples', { label: lit('stock'), team: p.team }).let_('head'),
@@ -176,6 +185,7 @@ export const ordo: string = synth(
   inside,
   negated,
   everyType,
+  moved,
   takeStock,
   tidy,
   release.member.open([rel.remove('teamMembers.member'), rel.reassign('samples.owner', rel.owner)]),

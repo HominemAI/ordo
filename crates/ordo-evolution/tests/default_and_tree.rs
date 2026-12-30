@@ -308,9 +308,6 @@ fn a_computed_default_waits_for_the_developers_choice() {
             "{:?}",
             filled.after
         );
-        let err = Program::compile(&note("1.1.0", &format!("  {field} = {word}\n")))
-            .expect_err("not built in the language");
-        assert!(err.to_string().contains("unsupported_default"), "{err}");
     }
 }
 

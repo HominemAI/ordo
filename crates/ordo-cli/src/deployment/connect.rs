@@ -71,7 +71,7 @@ pub(crate) async fn directory_pool(flags: &Flags) -> Result<Pool, Outcome> {
 
 /// Where `control` says `space`'s rows are, or `None` for a space on
 /// `control` itself.
-async fn attachment(
+pub(crate) async fn attachment(
     control: &Pool,
     space: &SpaceId,
 ) -> Result<Option<ordo_exec::spacedb::DbAttachment>, Outcome> {

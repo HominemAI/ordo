@@ -834,6 +834,10 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
 /// The K2 gate. Refuses the current epoch by name; refuses a non-zero
 /// population by name with the count; prints the consequence and asks
 /// for the token; destroys; records.
+///
+/// The count reads the database the keys are in. A tenant with a database of
+/// its own has no rows there, so its count is always 0 and says nothing: the
+/// command refuses it before counting.
 fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(LIFECYCLE_FLAGS) {
         return Outcome::usage(e);
@@ -847,6 +851,26 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(s) => s,
         Err(o) => return o,
     };
+    let tenant = ordo_commandlog::SpaceId(s.space.0.clone());
+    match s
+        .rt
+        .block_on(crate::deployment::attachment(&s.pool, &tenant))
+    {
+        Ok(None) => {}
+        Ok(Some(own)) => {
+            return Outcome::failed(format!(
+                "refused: the rows of `{0}` are in its own database `{1}`, and this command \
+                 counts what is still under epoch {epoch} only in `{2}`, where the keys are. \
+                 It cannot tell whether live values need this key. Nothing was destroyed\n  \
+                 there is no command yet that counts a tenant's own database, so keep the \
+                 epoch: a retired one stays readable\n",
+                s.space.0,
+                own.db,
+                s.pool.config().db,
+            ))
+        }
+        Err(o) => return o,
+    }
     let (schema, note) = match deployed_schema(&s) {
         Ok(v) => v,
         Err(o) => return o,

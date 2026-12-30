@@ -511,15 +511,24 @@ impl WrappedKeyStore for PgKeyStore {
     }
 
     fn drop_space(&self, space: &SpaceId) -> Result<(), KeyError> {
-        // **One statement**, which is one transaction, which is the whole
-        // reason the trait made this a method rather than "drop every DEK,
-        // then drop the SMK": a store that fails halfway through that loop
-        // leaves a space whose erasure is partial, and partial
-        // crypto-erasure is indistinguishable from none for the field it
-        // did not reach. The SMK and its DEKs are rows of one table, so
-        // one `DELETE` removes them together or removes nothing.
+        // **One transaction**, which is the whole reason the trait made
+        // this a method rather than "drop every DEK, then drop the SMK": a
+        // store that fails halfway through that loop leaves a space whose
+        // erasure is partial, and partial crypto-erasure is
+        // indistinguishable from none for the field it did not reach. The
+        // statements travel as one string, which Postgres runs as one
+        // implicit transaction.
+        //
+        // The SMK row is locked first, in a statement of its own. A rotation
+        // under way holds that row (`add_dek`), and a lone `DELETE` that
+        // waited for it would still delete by what it saw before the wait:
+        // the new DEK would outlive its SMK. At READ COMMITTED the `DELETE`
+        // looks again after the lock is granted.
         self.sql(&format!(
-            r#"DELETE FROM "$keycustody" WHERE "space" = {}"#,
+            r#"SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+               SELECT 1 FROM "$keycustody"
+               WHERE "space" = {0} AND "kind" = 'smk' FOR UPDATE;
+               DELETE FROM "$keycustody" WHERE "space" = {0}"#,
             sql_lit(&space.0)
         ))?;
         // Database first here too, and for the sharper version of the same

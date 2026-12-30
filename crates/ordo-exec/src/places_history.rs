@@ -89,7 +89,7 @@ pub async fn held_places(
     held_places_in(pool, pool.schema()).await
 }
 
-async fn held_places_in(
+pub(crate) async fn held_places_in(
     pool: &Pool,
     schema: &str,
 ) -> Result<std::collections::BTreeMap<(String, String), u8>, PoolError> {

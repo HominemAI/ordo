@@ -30,6 +30,8 @@ pub struct NodeStatus {
     fresh_until: Mutex<Option<Instant>>,
     /// Since when the stored row says that a list is stale.
     stale_since: Mutex<Option<Instant>>,
+    /// [`NodeStatus::took_request`].
+    takes_traffic: AtomicBool,
 }
 
 impl NodeStatus {
@@ -45,6 +47,7 @@ impl NodeStatus {
             stopping: AtomicBool::new(false),
             fresh_until: Mutex::new(None),
             stale_since: Mutex::new(None),
+            takes_traffic: AtomicBool::new(false),
         })
     }
 
@@ -119,6 +122,27 @@ impl NodeStatus {
         let changed = row.stale_lists != names;
         row.stale_lists = names;
         changed
+    }
+
+    /// What this node's background jobs do ([`Node::jobs`]). True when it
+    /// changed, so the caller writes the row now.
+    pub fn jobs(&self, jobs: serde_json::Value) -> bool {
+        let mut row = self.row.lock().expect("node row lock");
+        let jobs = Some(jobs);
+        let changed = row.jobs != jobs;
+        row.jobs = jobs;
+        changed
+    }
+
+    /// A request came that no probe sends, so traffic is routed here.
+    pub fn took_request(&self) {
+        self.takes_traffic.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether anything but a probe ever asked this process. One that runs
+    /// jobs and has no traffic routed to it has no other way to know.
+    pub fn takes_traffic(&self) -> bool {
+        self.takes_traffic.load(Ordering::Relaxed)
     }
 
     /// For how long the stored row has said that a list here is stale, so that

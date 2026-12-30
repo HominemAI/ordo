@@ -138,6 +138,8 @@ pub(super) async fn start_supervisor(
                 quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
                 retry_max: crate::settings_declared::WORKER_RETRY_MAX.read_duration()?,
                 busy_raise_after: crate::settings_declared::WORKER_BUSY_RAISE.read_duration()?,
+                step_down: crate::settings_declared::LEADER_STEP_DOWN.read_duration()?,
+                settle: crate::settings_declared::WORKER_SETTLE.read_duration()?,
                 ..Default::default()
             },
             ticks,
@@ -356,6 +358,18 @@ fn auth_workers(rt: &Runtime, census: &mut Census) {
 /// backend function runs. Each refuses the boot on a bad setting.
 fn removal_workers(rt: &Runtime, census: &mut Census) -> Result<(), BootRefusal> {
     let Census { workers, disabled } = census;
+
+    // The seats the delete request could not mark, whatever the setting
+    // below: a deleted account's seats are marked under each of them.
+    match rt.platform.auth.as_ref().and_then(|a| a.account()) {
+        Some(accounts) => workers.push(Arc::new(crate::account_removal::AccountSeats::new(
+            accounts.release.clone(),
+        ))),
+        None => disabled.push((
+            crate::account_removal::AccountSeats::NAME.into(),
+            "no authentication method is configured, so nobody deletes an account".into(),
+        )),
+    }
 
     // 2026-10-06: a deleted account's data, removed when the app developer
     // said so. The worker follows the setting in force (ask 12): under

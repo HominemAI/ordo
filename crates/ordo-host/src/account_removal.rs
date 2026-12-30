@@ -17,7 +17,8 @@
 //!
 //! The person's `left` seats in every tenant become `deleted`
 //! ([`mark_seats`]), each through the write protocol. Their name stays; the
-//! app reads the status and decides how the seat is shown.
+//! app reads the status and decides how the seat is shown. A tenant that
+//! cannot be reached then is tried again by [`AccountSeats`].
 //!
 //! # When the data is removed: the app developer's setting
 //!
@@ -53,6 +54,7 @@ use ordo_fault::StoreFault;
 use ordo_secevent::Recorder;
 
 use crate::release_ops::ReleaseOps;
+use crate::set_aside::SetAside;
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
 /// The app developer's setting.
@@ -251,14 +253,123 @@ async fn mark_seat(
     let bound = release.spaces.resolve(space).await.map_err(|_| None)?;
     let f = bound.view.fixture.clone();
     let seat = seat.to_string();
+    // Tried again when it loses a race with another write of the tenant.
     bound
         .view
         .exec
-        .platform_write(bound.log.clone(), move |db, log| {
+        .platform_write_served(bound.log.clone(), None, None, move |db, log| {
             f.run_seat_deleted_on(db, log, &seat)
         })
         .await
         .map_err(Some)
+}
+
+/// The name in `$schedules` of the seats still to mark for a person. It does
+/// not need the `$principal` row, which `ORDO_ACCOUNT_REMOVAL=now` removes in
+/// the same request.
+const OWED: &str = "account.seats:";
+
+/// [`mark_seats`], owed until every tenant is reached: written down first, so
+/// a server that stops part way leaves it to [`AccountSeats`].
+pub async fn mark_seats_owed(release: &ReleaseOps, principal: &str, now: u64) -> Seats {
+    let control = &release.members.control;
+    let name = format!("{OWED}{principal}");
+    let due = now + AccountSeats::DEFAULT_SECS;
+    let owe = async {
+        let tx = control.begin().await?;
+        tx.schedule(&name, due as i64).await?;
+        tx.commit().await
+    };
+    let owed: Result<(), ordo_exec::PoolError> = owe.await;
+    if let Err(e) = &owed {
+        eprintln!(
+            "account delete: the seats still to mark could not be written down, so they are \
+             tried once: {e}"
+        );
+    }
+    let seats = mark_seats(release, principal).await;
+    if owed.is_ok() && seats.unreached.is_empty() {
+        settled(control, &name).await;
+    }
+    seats
+}
+
+/// Every seat is marked. A row that cannot be deleted costs 1 pass that finds
+/// nothing.
+async fn settled(control: &Pool, name: &str) {
+    if let Err(e) = control.unschedule(name).await {
+        eprintln!("account delete: {name} is done and could not be forgotten: {e}");
+    }
+}
+
+/// Marks the seats of deleted accounts that the delete request could not
+/// reach: a tenant whose database was away, or whose writes failed. A tenant
+/// that is still not reached is named on `/health/deep`, under this job.
+/// **One replica**, for the reason [`AccountRemovalSweep`] gives.
+pub struct AccountSeats {
+    release: Arc<ReleaseOps>,
+    every: Duration,
+    aside: Arc<SetAside>,
+}
+
+impl AccountSeats {
+    pub const NAME: &'static str = "accounts.seats";
+    pub const DEFAULT_SECS: u64 = 60;
+
+    pub fn new(release: Arc<ReleaseOps>) -> AccountSeats {
+        let every = Duration::from_secs(AccountSeats::DEFAULT_SECS);
+        AccountSeats {
+            release,
+            every,
+            aside: Arc::new(SetAside::each_pass(AccountSeats::NAME, every)),
+        }
+    }
+
+    /// One pass over the accounts that are due at `now`. Answers how many
+    /// seats it marked.
+    pub async fn pass(&self, now: u64) -> Result<u64, ordo_exec::PoolError> {
+        let control = &self.release.members.control;
+        let due = control.due_under(OWED, now as i64, SWEEP_BATCH).await?;
+        let (mut marked, mut unreached) = (0, Vec::new());
+        for name in due {
+            let principal = name.trim_start_matches(OWED);
+            let seats = mark_seats(&self.release, principal).await;
+            marked += seats.marked as u64;
+            if seats.unreached.is_empty() {
+                settled(control, &name).await;
+                continue;
+            }
+            unreached.extend(seats.unreached);
+            let tx = control.begin().await?;
+            let next = (now + self.every.as_secs()) as i64;
+            tx.advance_schedule(&name, next, false).await?;
+            tx.commit().await?;
+        }
+        self.aside.keep(unreached.iter().map(String::as_str));
+        for tenant in &unreached {
+            let why = "the seat of a deleted account could not be marked".to_string();
+            self.aside.unreached(tenant, why, now);
+        }
+        Ok(marked)
+    }
+}
+
+impl Worker for AccountSeats {
+    fn name(&self) -> &'static str {
+        AccountSeats::NAME
+    }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(self.every)
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move { Ok(Progress::did(self.pass(ctx.now()).await?)) })
+    }
 }
 
 /// What one removal pass did.

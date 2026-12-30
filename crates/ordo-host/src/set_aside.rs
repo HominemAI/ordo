@@ -42,16 +42,29 @@ pub(crate) fn is_the_rows(e: &PoolError) -> bool {
         | PoolError::Serialization(_)
         | PoolError::RetryExhausted { .. }
         | PoolError::SpaceSaturated
+        // More work than a statement may take. Of them all, it is told by
+        // others meeting the same ([`SetAside::take`]).
+        | PoolError::StatementTimeout(_)
         | PoolError::NewerForm(_) => true,
         PoolError::Db(d) => match d.sqlstate() {
-            // A constraint, or a trigger that raised.
-            Some(code) => code.starts_with("23") || code == "P0001",
+            // A constraint, a trigger that raised, or a statement past one
+            // of the database's limits.
+            Some(code) => code.starts_with("23") || code.starts_with("54") || code == "P0001",
             // With no driver error under it, it is this platform's own word
             // on what it read.
             None => d.cause().is_none(),
         },
         _ => false,
     }
+}
+
+/// What `e` is a case of, where 2 tenants that meet it at once share a fault.
+/// `None`: it passes by itself, or waits for an upgrade.
+fn kind(e: &PoolError) -> Option<String> {
+    if e.class().may_retry() || matches!(e, PoolError::NewerForm(_)) {
+        return None;
+    }
+    Some(format!("{} {}", e.word(), e.sqlstate().unwrap_or_default()))
 }
 
 /// Why a tenant's work was not done.
@@ -74,6 +87,18 @@ struct Aside {
     why: Why,
     /// It was logged, so its return is too.
     said: bool,
+    /// The [`kind`] of refusal the deployment's own database gave, until any
+    /// tenant's work is done there.
+    kind: Option<String>,
+}
+
+/// Do 2 tenants meet one refusal in the deployment's database, with no
+/// tenant's work done there since? Then it is not about either.
+fn shared(all: &BTreeMap<String, Aside>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    all.values()
+        .filter_map(|a| a.kind.as_ref())
+        .any(|k| !seen.insert(k))
 }
 
 /// The tenants one worker set aside, in memory. An entry goes with the
@@ -111,14 +136,20 @@ impl SetAside {
         }
     }
 
+    pub fn worker(&self) -> &'static str {
+        self.worker
+    }
+
     fn all(&self) -> MutexGuard<'_, BTreeMap<String, Aside>> {
         self.all.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Is `space` set aside, and its next try not due?
     pub fn rests(&self, space: &str, now: u64) -> bool {
+        let all = self.all();
         !self.everyone.load(Ordering::Relaxed)
-            && self.all().get(space).is_some_and(|a| a.next_at > now)
+            && !shared(&all)
+            && all.get(space).is_some_and(|a| a.next_at > now)
     }
 
     /// The tenants set aside: those that [rest](SetAside::rests) at `now`,
@@ -130,8 +161,10 @@ impl SetAside {
 
     /// `space`'s work failed with `e` in the database `at`. Set it aside, or
     /// answer `e` back: `at` is the deployment's own database, and the fault
-    /// is not one tenant's ([`is_the_rows`]). An idle tenant would not have
-    /// met it, so that others were served says nothing about it.
+    /// is not one tenant's. It is not where the refusal is not about a row
+    /// ([`is_the_rows`]), or where another tenant met the same one and nobody's
+    /// work was [done](SetAside::did) since. An idle tenant would not have met
+    /// it, so that others were served says nothing about it.
     pub async fn take(
         &self,
         control: &Pool,
@@ -150,7 +183,36 @@ impl SetAside {
             _ => Why::Broken,
         };
         self.put(space, e.to_string(), why, now);
+        if !own && why != Why::Busy {
+            let mut all = self.all();
+            if let Some(a) = all.get_mut(space) {
+                a.kind = kind(&e);
+            }
+            if shared(&all) {
+                return Err(e);
+            }
+        }
         Ok(())
+    }
+
+    /// Some tenant's work was done in the deployment's database, and not
+    /// merely found to be none. So no refusal before it was of them all.
+    pub fn did(&self) {
+        for a in self.all().values_mut() {
+            a.kind = None;
+        }
+    }
+
+    /// The pass failed for a fault 2 tenants share. They may both have it by
+    /// chance, so the worker's slow tries are no slower than a tenant's: this
+    /// long at most.
+    pub(crate) fn shares_a_fault(&self) -> Option<Duration> {
+        shared(&self.all()).then(|| Duration::from_secs(self.longest))
+    }
+
+    /// Tenants whose work failed again when it was tried again.
+    pub fn failing(&self) -> usize {
+        self.all().values().filter(|a| a.tries > 1).count()
     }
 
     /// `space`'s work failed with `e`, where the same work was done for
@@ -173,6 +235,7 @@ impl SetAside {
             reason: String::new(),
             why,
             said: false,
+            kind: None,
         });
         a.why = why;
         if why == Why::Busy {
@@ -268,6 +331,27 @@ mod tests {
         assert!(!a.rests("t2", now), "another tenant is not held up");
         a.works("t1");
         assert!(a.is_empty());
+    }
+
+    /// Review of PR 302. A trigger that refuses every write of a table was
+    /// each active tenant's fault, and health said `ok`.
+    #[test]
+    fn a_refusal_2_tenants_share_is_the_workers_until_somebodys_work_is_done() {
+        let a = SetAside::new("test.walks");
+        let refused = |space: &str, kind: &str| {
+            a.put(space, "refused".into(), Why::Broken, 100);
+            a.all().get_mut(space).unwrap().kind = Some(kind.into());
+        };
+        refused("t1", "P0001");
+        assert_eq!(a.failing(), 0, "1 failure is not a failing tenant");
+        refused("t2", "23505");
+        assert!(a.shares_a_fault().is_none() && a.rests("t1", 101));
+        refused("t2", "P0001");
+        assert_eq!(a.shares_a_fault(), Some(Duration::from_secs(60)));
+        assert!(!a.rests("t1", 101), "each pass visits them all");
+        assert_eq!(a.failing(), 1);
+        a.did();
+        assert!(a.shares_a_fault().is_none() && a.rests("t1", 101));
     }
 
     #[test]

@@ -237,9 +237,16 @@ impl Worker for TenantSetupSweep {
             // One that is marked, or no longer set up, is not among them.
             self.aside
                 .keep(swept.unmarked.iter().map(|(id, _)| id.as_str()));
+            let mut fault = None;
             for (id, e) in swept.unmarked {
                 let control = &ctx.pool;
-                self.aside.take(control, control, &id, e, ctx.now()).await?;
+                let taken = self.aside.take(control, control, &id, e, ctx.now());
+                if let Err(e) = taken.await {
+                    fault.get_or_insert(e);
+                }
+            }
+            if let Some(e) = fault {
+                return Err(e.into());
             }
             Ok(if swept.started == 0 {
                 Progress::idle()

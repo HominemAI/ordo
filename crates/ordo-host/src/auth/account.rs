@@ -169,8 +169,10 @@ pub async fn delete(
     );
     // The seats first, while the person can still be named: each left seat
     // becomes `deleted`. A tenant that could not be reached is named in the
-    // answer and on the record; the account is deleted either way.
-    let seats = crate::account_removal::mark_seats(&accounts.release, &principal.0).await;
+    // answer and on the record, and the `accounts.seats` job tries it again;
+    // the account is deleted either way.
+    let seats =
+        crate::account_removal::mark_seats_owed(&accounts.release, &principal.0, now.0).await;
     if !seats.unreached.is_empty() {
         auth.record_refusal(OP, "seats-unreached", now);
     }

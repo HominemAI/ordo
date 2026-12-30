@@ -30,7 +30,7 @@
 //! LOCKED` plus a `next_due` advance in one transaction. Both are here,
 //! and they are separate on purpose.
 
-use crate::{sql_lit, PoolError, TxConn};
+use crate::{sql_lit, Pool, PoolError, TxConn};
 
 /// The queue and schedule tables.
 ///
@@ -60,6 +60,60 @@ pub struct Job {
     pub id: i64,
     pub kind: String,
     pub payload: String,
+}
+
+impl Pool {
+    /// Give back a claim of `name` whose work was not done: it is due at
+    /// `now`, for any replica. `claimed` is the `next_due` the claim set. A
+    /// schedule somebody claimed since is left alone.
+    pub async fn give_back_schedule(
+        &self,
+        name: &str,
+        claimed: i64,
+        now: i64,
+    ) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "UPDATE \"$schedules\" SET \"next_due\" = {now} \
+             WHERE \"name\" = {} AND \"next_due\" = {claimed}",
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    /// The schedules whose name starts with `prefix` and that are due at
+    /// `now`, the longest due first, `limit` at most. For work that is owed
+    /// once: it has a row under its own name until it is done
+    /// ([`Pool::unschedule`]).
+    pub async fn due_under(
+        &self,
+        prefix: &str,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<String>, PoolError> {
+        let rows = self
+            .rows(&format!(
+                "SELECT \"name\" FROM \"$schedules\" \
+                 WHERE starts_with(\"name\", {}) AND \"next_due\" <= {now} \
+                 ORDER BY \"next_due\", \"name\" LIMIT {limit}",
+                sql_lit(prefix)
+            ))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect())
+    }
+
+    /// Forget the schedule `name`: what it was for is done.
+    pub async fn unschedule(&self, name: &str) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "DELETE FROM \"$schedules\" WHERE \"name\" = {}",
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
+    }
 }
 
 impl TxConn {
@@ -195,6 +249,43 @@ impl TxConn {
             ))
             .await?;
         Ok(!rows.is_empty())
+    }
+
+    /// The moment `name` was due at, when that is not after `now`. The row
+    /// is held until this transaction ends, and [`advance_schedule`] moves
+    /// it: for a caller that has to know how late it is before it says when
+    /// the schedule is next due. `None` when it is not due, or another
+    /// replica has it.
+    ///
+    /// [`advance_schedule`]: Self::advance_schedule
+    pub async fn due_schedule(&self, name: &str, now: i64) -> Result<Option<i64>, PoolError> {
+        let rows = self
+            .rows(&format!(
+                "SELECT \"next_due\" FROM \"$schedules\" \
+                 WHERE \"name\" = {} AND \"next_due\" <= {now} FOR UPDATE SKIP LOCKED",
+                sql_lit(name)
+            ))
+            .await?;
+        let due = rows.into_iter().next().and_then(|r| r.into_iter().next());
+        Ok(due.flatten().and_then(|d| d.parse().ok()))
+    }
+
+    /// The schedule [`due_schedule`](Self::due_schedule) holds falls due next
+    /// at `next`. `fired` says whether it was carried out this time.
+    pub async fn advance_schedule(
+        &self,
+        name: &str,
+        next: i64,
+        fired: bool,
+    ) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "UPDATE \"$schedules\" SET \"next_due\" = {next}, \"fires\" = \"fires\" + {} \
+             WHERE \"name\" = {}",
+            u8::from(fired),
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
     }
 
     /// Register (or leave alone) a schedule.

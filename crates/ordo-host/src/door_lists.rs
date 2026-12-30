@@ -11,7 +11,9 @@
 //! every list fresh (owner, 2026-12-30: "yes, as long as others are serving
 //! correctly"). Each says so in its `$nodes` row, by the database's clock,
 //! and only when it watches every list and its other readiness checks pass. A
-//! process whose `ORDO_WORKERS` leaves one of the jobs out does not say so.
+//! process whose `ORDO_WORKERS` leaves one of the jobs out does not say so,
+//! and neither does one that has answered nothing but probes since it
+//! started: it may have no traffic routed to it at all.
 //! It leaves only once its own row has said for one look that it is stale. So
 //! 2 replicas that go stale together never both leave: each writes its own row
 //! before it reads the other's.
@@ -249,7 +251,8 @@ impl DoorLists {
 
     /// What this replica's row says of its lists ([`ListWatch::node`]).
     async fn row(&self, stale: &[&'static str]) -> Option<Vec<String>> {
-        if stale.is_empty() && !(self.every && self.is_ready().await) {
+        let serves = self.every && self.watch.node.takes_traffic();
+        if stale.is_empty() && !(serves && self.is_ready().await) {
             return None;
         }
         Some(stale.iter().map(|s| s.to_string()).collect())
@@ -299,6 +302,20 @@ impl DoorLists {
         if self.watch.node.stale_lists(row, fresh_until) {
             self.watch.node.write().await;
         }
+    }
+
+    /// This process's `$nodes` row.
+    pub(crate) fn node(&self) -> &NodeStatus {
+        &self.watch.node
+    }
+
+    /// Whether the rows say that no other replica runs now. Rows that cannot
+    /// be read say nothing.
+    pub(crate) async fn only_replica(&self, pool: &Pool) -> bool {
+        let me = self.watch.node.node();
+        ordo_exec::nodes::live(pool)
+            .await
+            .is_ok_and(|all| !all.is_empty() && all.iter().all(|n| n.node == me))
     }
 
     fn record(&self, act: &str, detail: String, now: u64) {

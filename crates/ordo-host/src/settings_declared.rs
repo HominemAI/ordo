@@ -200,6 +200,18 @@ pub const WORKER_TENANT_RETRY_MAX: Number =
     Number::new("ORDO_WORKER_TENANT_RETRY_MAX_SECS", Unit::Secs, 60)
         .at_least(1)
         .at_most(DAY);
+/// How long a leader leaves the lead to the other replicas once a job only
+/// the leader runs keeps failing on it (`crate::supervisor`). At least 2
+/// leadership ticks, so another replica has asked for it.
+pub const LEADER_STEP_DOWN: Number = Number::new("ORDO_LEADER_STEP_DOWN_SECS", Unit::Secs, 60)
+    .at_least(10)
+    .at_most(3600)
+    .or_zero()
+    .hint("0 keeps the lead on a replica whose job keeps failing");
+/// How long a job that was quarantined goes without a failure before health
+/// calls it well.
+pub const WORKER_SETTLE: Number =
+    Number::new("ORDO_WORKER_SETTLE_SECS", Unit::Secs, 300).at_most(DAY);
 pub const WORKER_BUSY_RAISE: Number = Number::new("ORDO_WORKER_BUSY_RAISE_SECS", Unit::Secs, 60)
     .at_least(5)
     .at_most(3600);
@@ -380,6 +392,9 @@ pub static NUMBERS: &[Number] = &[
     WORKER_QUARANTINE_AFTER,
     WORKER_RETRY_MAX,
     WORKER_TENANT_RETRY_MAX,
+    LEADER_STEP_DOWN,
+    WORKER_SETTLE,
+    ordo_exec::triggers::CLOCK_LATE,
     SESSIONS_STALE,
     MEMBERS_STALE,
     PAUSES_STALE,

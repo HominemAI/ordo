@@ -177,6 +177,12 @@ pub struct Timing {
     /// How long the database may turn a worker away as busy before it is
     /// raised (`ORDO_WORKER_BUSY_RAISE_SECS`).
     pub busy_raise_after: Duration,
+    /// How long a leader whose job keeps failing leaves the lead to the
+    /// others (`ORDO_LEADER_STEP_DOWN_SECS`). Zero: it keeps it.
+    pub step_down: Duration,
+    /// How long a job that was quarantined goes without a failure before
+    /// health calls it well (`ORDO_WORKER_SETTLE_SECS`).
+    pub settle: Duration,
 }
 
 impl Default for Timing {
@@ -190,6 +196,8 @@ impl Default for Timing {
             busy_raise_after: Duration::from_secs(
                 crate::settings_declared::WORKER_BUSY_RAISE.default(),
             ),
+            step_down: Duration::from_secs(crate::settings_declared::LEADER_STEP_DOWN.default()),
+            settle: Duration::from_secs(crate::settings_declared::WORKER_SETTLE.default()),
         }
     }
 }

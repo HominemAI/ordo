@@ -217,19 +217,23 @@ async fn deploy_with_code(db: &str, routines: &str, code: &[(&str, &str)]) -> Po
     pool
 }
 
-/// Run one op in the tenant, as a person would through the door.
+/// Run one op in the tenant, as a person would through the door: a try
+/// that loses a race with a routine's write is made again.
 async fn call(rt: &runtime::Runtime, op: &str) -> serde_json::Value {
     let bound = rt.spaces.resolve(SPACE).await.expect("the tenant resolves");
-    let f = bound.view.fixture.clone();
-    let op = op.to_string();
     bound
         .view
         .exec
-        .platform_write(bound.log.clone(), move |db, log| {
-            f.run_write_on(db, log, &op, Some("mem_1"))
-        })
+        .write_chained(
+            bound.view.fixture.clone(),
+            bound.log.clone(),
+            op.to_string(),
+            "mem_1".into(),
+            None,
+        )
         .await
         .expect("the op writes")
+        .unwrap_or_default()
 }
 
 /// Every command group in the tenant's chain whose actor is the routine.
@@ -3566,6 +3570,58 @@ async fn a_run_that_can_never_finish_is_given_up_on_after_its_rounds() {
         wait_until(Duration::from_secs(5), over).await,
         "still shown"
     );
+    drop(rt);
+    stop(Arc::new(sup)).await;
+}
+
+/// A run whose own transaction is more than Postgres holds gets 53200 on
+/// every try. It reads as busy, so no attempt is used; each time it counts a
+/// round, and at the setting it is dead-lettered with the parameter to raise.
+/// At 0 it is never given up on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_postgres_has_no_room_for_is_given_up_on_after_its_rounds() {
+    const DB: &str = "ordo_rt_no_room";
+    let pool = deploy(DB, COUNTS).await;
+    pool.rows(&slow_for(30.0).replace(
+        "PERFORM pg_sleep(30)",
+        "RAISE EXCEPTION 'out of shared memory' USING ERRCODE = '53200'",
+    ))
+    .await
+    .unwrap();
+    let with = |max_rounds| ordo_host::trigger_runs::ClaimSettings {
+        retries: ordo_exec::triggers::Retries {
+            max_rounds,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    enqueue_counts(&pool, 1).await;
+    let row = "SELECT \"rounds\" || ' ' || (\"attempts\" - \"spared\") FROM \"$triggerruns\" \
+               WHERE \"claimed_by\" IS NULL";
+    let (rt, _, sup) = runner_with(DB, 4, with(0)).await;
+    let two = || async { column(&pool, row).await == ["2 0"] };
+    assert!(
+        wait_until(Duration::from_secs(20), two).await,
+        "2 rounds, no attempt: {:?}",
+        column(&pool, row).await
+    );
+    assert_eq!(count_of(&pool, "\"$deadletters\"").await, 0, "0 never");
+    drop(rt);
+    stop(Arc::new(sup)).await;
+
+    let (rt, _, sup) = runner_with(DB, 4, with(3)).await;
+    let dead = || async { count_of(&pool, "\"$deadletters\"").await == 1 };
+    let dead = wait_until(Duration::from_secs(30), dead).await;
+    assert!(dead, "census: {}", sup.health());
+    let why = column(&pool, "SELECT \"reason\" FROM \"$deadletters\"").await;
+    for name in [
+        "53200",
+        "max_pred_locks_per_transaction",
+        "ORDO_TRIGGERS_MAX_ROUNDS",
+    ] {
+        assert!(why[0].contains(name), "{name}: {why:?}");
+    }
+    assert_eq!(queued_in(&pool, SPACE).await, 0);
     drop(rt);
     stop(Arc::new(sup)).await;
 }

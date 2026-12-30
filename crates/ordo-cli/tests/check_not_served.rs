@@ -101,7 +101,7 @@ fn a_blob_the_door_refuses_is_warned_about_and_printed_as_declared() {
 }
 
 /// A guard takes `$caller` or a literal. Anything else passes the check, and
-/// then no write under the guard can be planned.
+/// then no update or delete under the guard can be planned.
 #[test]
 fn a_guard_that_compares_two_fields_is_warned_about() {
     let guarded = |write: &str| {
@@ -118,9 +118,10 @@ fn a_guard_that_compares_two_fields_is_warned_about() {
         guarded("owner == $caller and buyer.org == assignee.org"),
         vec![
             "warning: shop.ordo:14:37: [guard_not_comparable] `access write` on `tickets` \
-             compares `buyer.org` with another field or an expression, and every op this guard \
-             covers fails when it runs. A guard compares with `$caller` or a literal only: take \
-             the comparison out"
+             compares `buyer.org` with another field or an expression, which no guard can do: \
+             every update and delete under this guard fails, and a create never counts the \
+             comparison as true. A guard compares with `$caller` or a literal only: take the \
+             comparison out"
         ]
     );
     for fine in [

@@ -19,7 +19,9 @@ pub const BLOB_SEALED_NOT_SERVED: &str = "blob_sealed_not_served";
 /// The blob door refuses the upload, so there is never a file to read.
 pub const BLOB_INLINE_NOT_SERVED: &str = "blob_inline_not_served";
 /// A guard compares a field with something that is neither `$caller` nor a
-/// literal (R-G3). The planner cannot render it, so every op under it fails.
+/// literal (R-G3). The planner cannot render it, so every read, update and
+/// delete under it fails. A warning, not a refusal, because a create can still
+/// pass: one the guard exempts (G10a), or one another `or` branch admits.
 pub const GUARD_NOT_COMPARABLE: &str = "guard_not_comparable";
 
 /// One declaration the host does not act on.
@@ -47,6 +49,12 @@ pub fn not_served(program: &Program) -> Vec<NotServed> {
             let Some(GuardClause::Walk(walk)) = clause else {
                 continue;
             };
+            let fails = if verb == "read" {
+                "every read under this guard fails"
+            } else {
+                "every update and delete under this guard fails, and a create never counts \
+                 the comparison as true"
+            };
             let mut found = Vec::new();
             not_comparable(walk, &mut found);
             for (path, span) in found {
@@ -56,9 +64,8 @@ pub fn not_served(program: &Program) -> Vec<NotServed> {
                     span,
                     message: format!(
                         "`access {verb}` on `{}` compares `{}` with another field or an \
-                         expression, and every op this guard covers fails when it runs. A \
-                         guard compares with `$caller` or a literal only: take the \
-                         comparison out",
+                         expression, which no guard can do: {fails}. A guard compares with \
+                         `$caller` or a literal only: take the comparison out",
                         e.name.name,
                         path.join(".")
                     ),

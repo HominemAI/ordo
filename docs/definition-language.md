@@ -797,8 +797,9 @@ other rows rather than about this one's neighbours.
 >   `set tickets { …, customerOrg: customer.org }`.
 > - In a guard, `customer.org == assignee.org` alone is refused
 >   (`invalid_guard_walk`). Beside a `$caller` term it passes the check, and
->   then every op under the guard fails. `ordo check` warns
->   `guard_not_comparable`. A guard compares with `$caller` or a literal.
+>   then every read, update and delete under the guard fails. A create never
+>   counts the comparison as true. `ordo check` warns `guard_not_comparable`.
+>   A guard compares with `$caller` or a literal.
 >
 > What works is finding the rows afterwards. A read may walk both refs,
 > `tickets(customer.org != assignee.org)[id]`, and a routine may run that read
@@ -4744,8 +4745,8 @@ Where the values go:
 
 Not yet: the host still reads sign-in from its settings, so nothing in the
 block is enforced, `secondFactor required` included. `ordo check` warns
-`auth_not_enforced` and names the settings to set. The descriptor's `auth` key
-repeats the block, so a page that needs what the deployment does today asks
+`auth_not_enforced` and names the settings to set. The interface
+descriptor shows the block's values, and they are not applied yet, so a page that needs what the deployment does today asks
 `GET /auth/methods`. Reading the block at
 boot and on apply, the ceilings, and the migration of the old settings are
 the next step of the plan.

@@ -204,7 +204,7 @@ entity tickets2 (key: tik) {
 /// What the documents say of a comparison across two refs until that form is
 /// built. A read's condition may walk both refs, so it finds the rows that
 /// break the rule. A guard may not hold it: with a `$caller` term beside it
-/// the program compiles, and every write under the guard then fails, which
+/// the program compiles, and writes under the guard then fail, which
 /// `ordo check` warns about (`guard_not_comparable`).
 #[test]
 fn a_comparison_of_two_refs_is_found_by_a_read_and_fails_in_a_guard() {
@@ -270,6 +270,56 @@ op addTicket2($buyer: id, $agent: id) =
         )
         .expect_err("a write that keeps the rule fails too");
     assert!(err.contains("unsupported_default"), "{err}");
+}
+
+/// Why that is a warning and not a refusal: a create can pass under such a
+/// guard. One the guard exempts is not judged by it (G10a), and one another
+/// `or` branch admits passes, because a create counts the comparison as
+/// false. Every update of the same rows fails.
+#[test]
+fn a_create_can_pass_under_a_guard_that_compares_two_fields() {
+    for (n, write) in [
+        "seats2(member == $caller) and title == label",
+        "owner == $caller or title == label",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let extra = format!(
+            r#"
+entity rooms2 (key: rm) {{
+  owner -> members
+  title: text
+  label: text
+  access read   owner == $caller
+  access write  {write}
+}}
+entity seats2 (key: st) {{
+  room -> rooms2
+  member -> members
+}}
+op addRoom2($title: text) = set rooms2 {{ owner: $caller, title: $title, label: "b" }}
+op renameRoom2($room: id, $title: text) = set rooms2 {{ id: $room, title: $title }}
+"#
+        );
+        let f = Fixture::from_source(&format!("{FIXTURE}\n{extra}"), SEED).expect("compiles");
+        let pg = db(&format!("ordo_chk_guard_create{n}"));
+        f.reset(&pg).expect("seeded");
+        let mut log = WriteLog::new();
+        let made = f
+            .run_write_as(&pg, &mut log, r#"addRoom2($title: "a")"#, ANA)
+            .unwrap_or_else(|e| panic!("{write}: the create passes: {e}"));
+        let room = made[0]["created"].as_str().expect("created id");
+        let err = f
+            .run_write_as(
+                &pg,
+                &mut log,
+                &format!(r#"renameRoom2($room: "{room}", $title: "b")"#),
+                ANA,
+            )
+            .expect_err("no update can be planned");
+        assert!(err.contains("unsupported_default"), "{write}: {err}");
+    }
 }
 
 /// `today`/`now` cannot enter a CHECK: the expression must be immutable,

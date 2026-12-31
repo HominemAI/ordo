@@ -45,6 +45,16 @@
 //!   Ordo that takes a row over under the same name moves `seen_at` alone, so
 //!   where the 2 differ `stale_lists` is what the node before it said.
 //!
+//! - `jobs`: this node's background jobs, as JSON, so any node can say what
+//!   fails on another and a leader knows whom to leave the lead to
+//!   (2026-12-30). Null for a node that does not say.
+//!   - `leader`: whether it leads, and `failing`: one entry for each job that
+//!     keeps failing here.
+//!   - `can_lead`: the leader's jobs it runs when it leads.
+//!   - `holds_off`: it gave the lead away and does not take it now.
+//!   - `gave_away`: the jobs it gave the lead away over, that have not worked
+//!     since.
+//!   - `worked`: the leader's jobs that worked here since it leads.
 //! - `keys_at`: when this node's last whole read of the wrapped keys began, in
 //!   milliseconds by the database's clock. `ordo keys destroy` waits until it
 //!   is past the rotation on every node. A time, so what an older Ordo leaves
@@ -81,6 +91,7 @@ ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"not_loaded\" text NOT NULL DEF
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"loading\" text NOT NULL DEFAULT ''; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"stale_lists\" text; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"lists_at\" bigint; \
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"jobs\" text; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"keys_at\" bigint; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"keys_max_secs\" bigint";
 
@@ -105,6 +116,8 @@ pub struct Node {
     /// The door's lists past their limit here, by name. Empty only on a node
     /// that is ready to serve, `None` when the node does not say.
     pub stale_lists: Option<Vec<String>>,
+    /// Its background jobs, as the module doc says.
+    pub jobs: Option<serde_json::Value>,
     /// This node's last read of the wrapped keys, `None` when it does not say.
     pub keys_read: Option<ordo_crypto::KeysRead>,
     pub beat_secs: u64,
@@ -113,12 +126,42 @@ pub struct Node {
 }
 
 impl Node {
+    /// The jobs that keep failing on this node.
+    pub fn failing_jobs(&self) -> &[serde_json::Value] {
+        let failing = self.jobs.as_ref().and_then(|j| j["failing"].as_array());
+        failing.map_or(&[], Vec::as_slice)
+    }
+
+    /// The names under `key` in what this node says of its jobs, or `None`
+    /// when it does not say.
+    pub fn jobs_under(&self, key: &str) -> Option<Vec<&str>> {
+        let names = self.jobs.as_ref()?[key].as_array()?;
+        Some(names.iter().filter_map(|n| n.as_str()).collect())
+    }
+
+    /// Whether what this node says of its jobs has `key` set.
+    pub fn jobs_say(&self, key: &str) -> bool {
+        self.jobs.as_ref().is_some_and(|j| j[key] == true)
+    }
+
+    /// How long after its last row this node may still seal under the keys it
+    /// has. It may have read them once more after that row, up to when the
+    /// next one was due, so their age counts from there. A node that does not
+    /// say its limit gets `unsaid`.
+    fn may_seal_for(&self, unsaid: u64) -> u64 {
+        self.beat_secs.max(1) + self.keys_read.map_or(unsaid, |k| k.max_age_secs)
+    }
+
+    /// Not one missed beat. Stricter than [`stale_after`], for what is left
+    /// to this node because its row says it can.
+    pub fn heard_now(&self) -> bool {
+        self.age_secs <= self.beat_secs.max(1) + 2
+    }
+
     /// Whether this node serves with every list of the door fresh, as far as
-    /// a row can say. Read more strictly than [`stale_after`]: one missed
-    /// beat is enough to doubt it, because traffic is left to it.
+    /// a row can say.
     pub fn serves_fresh(&self) -> bool {
-        self.stale_lists.as_ref().is_some_and(Vec::is_empty)
-            && self.age_secs <= self.beat_secs.max(1) + 2
+        self.stale_lists.as_ref().is_some_and(Vec::is_empty) && self.heard_now()
     }
 }
 
@@ -143,9 +186,9 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
     pool.rows(&format!(
         "INSERT INTO \"{NODES_TABLE}\" (\"node\", \"serving\", \"caught_up\", \"held\", \
            \"retrying\", \"sweep_ms\", \"beat_secs\", \"also_serving\", \"new_tenant\", \
-           \"not_loaded\", \"loading\", \"stale_lists\", \"keys_at\", \
+           \"not_loaded\", \"loading\", \"stale_lists\", \"jobs\", \"keys_at\", \
            \"keys_max_secs\", \"seen_at\", \"lists_at\") \
-         VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
+         VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
            extract(epoch from statement_timestamp())::bigint, \
            extract(epoch from statement_timestamp())::bigint) \
          ON CONFLICT (\"node\") DO UPDATE SET \
@@ -155,7 +198,7 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
            \"also_serving\" = EXCLUDED.\"also_serving\", \
            \"new_tenant\" = EXCLUDED.\"new_tenant\", \
            \"not_loaded\" = EXCLUDED.\"not_loaded\", \"loading\" = EXCLUDED.\"loading\", \
-           \"stale_lists\" = EXCLUDED.\"stale_lists\", \
+           \"stale_lists\" = EXCLUDED.\"stale_lists\", \"jobs\" = EXCLUDED.\"jobs\", \
            \"keys_at\" = EXCLUDED.\"keys_at\", \
            \"keys_max_secs\" = EXCLUDED.\"keys_max_secs\", \
            \"seen_at\" = EXCLUDED.\"seen_at\", \"lists_at\" = EXCLUDED.\"lists_at\"",
@@ -173,6 +216,9 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
         n.stale_lists.as_ref().map_or("NULL".into(), |l| {
             sql_lit(&serde_json::to_string(l).unwrap_or_else(|_| "[]".into()))
         }),
+        n.jobs
+            .as_ref()
+            .map_or("NULL".into(), |j| sql_lit(&j.to_string())),
         n.keys_read.map_or("NULL".into(), |k| k.at_ms.to_string()),
         n.keys_read
             .map_or("NULL".into(), |k| k.max_age_secs.to_string()),
@@ -189,6 +235,33 @@ pub async fn leave(pool: &Pool, node: &str) -> Result<(), PoolError> {
         sql_lit(node)
     ))
     .await?;
+    Ok(())
+}
+
+/// Delete the rows of nodes that stopped without saying so. [`live`] already
+/// passes over them. A node takes a new name at each start, so nothing else
+/// would ever remove one. A node that was only held up writes its row again.
+///
+/// A row stays for as long as `ordo keys destroy` waits for its node
+/// ([`keys_behind`]): without it, a server that is cut off and still seals
+/// under the old key would not be waited for. A node that does not say how
+/// old its keys may be is given the longest that can be set, because the
+/// command may run with another limit than this process.
+pub async fn forget_gone(pool: &Pool) -> Result<(), PoolError> {
+    for n in every(pool).await? {
+        let counts = 2 * stale_after(n.beat_secs);
+        if n.age_secs <= counts.max(n.may_seal_for(crate::settings::KEYS_MAX_AGE_CAP)) {
+            continue;
+        }
+        // Not one that has written its row since it was read.
+        pool.rows(&format!(
+            "DELETE FROM \"{NODES_TABLE}\" WHERE \"node\" = {} AND \"seen_at\" <= \
+               extract(epoch from clock_timestamp())::bigint - {}",
+            sql_lit(&n.node),
+            n.age_secs
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -209,6 +282,7 @@ async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                extract(epoch from clock_timestamp())::bigint - \"seen_at\", \
                \"also_serving\", \"new_tenant\", \"not_loaded\", \"loading\", \
                CASE WHEN \"lists_at\" = \"seen_at\" THEN \"stale_lists\" END, \
+               CASE WHEN \"lists_at\" = \"seen_at\" THEN \"jobs\" END, \
                \"keys_at\", \"keys_max_secs\" \
              FROM \"{NODES_TABLE}\" ORDER BY \"node\""
         ))
@@ -245,7 +319,8 @@ async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                     .map(str::to_string)
                     .collect(),
                 stale_lists: serde_json::from_str(cell(12)).ok(),
-                keys_read: match (cell(13).parse(), cell(14).parse()) {
+                jobs: serde_json::from_str(cell(13)).ok(),
+                keys_read: match (cell(14).parse(), cell(15).parse()) {
                     (Ok(at_ms), Ok(max_age_secs)) => Some(ordo_crypto::KeysRead {
                         at_ms,
                         max_age_secs,
@@ -279,16 +354,13 @@ pub async fn keys_behind(pool: &Pool, since_ms: u64) -> Result<Vec<Behind>, Pool
 
 /// A node that went silent may be running and unable to write its row. It is
 /// waited for until its keys are too old to seal under, which is when it stops
-/// by itself. It may have read them once more after its last row, up to when
-/// the next one was due, so the age counts from there and not from the read
-/// that row names. A node that does not say its limit gets `unsaid`.
+/// by itself ([`Node::may_seal_for`]).
 fn behind(nodes: &[Node], since_ms: u64, unsaid: u64) -> Vec<Behind> {
     nodes
         .iter()
         .filter_map(|n| {
             let silent = n.age_secs > stale_after(n.beat_secs);
-            let over = n.beat_secs.max(1) + n.keys_read.map_or(unsaid, |k| k.max_age_secs);
-            let ends_in = silent.then(|| (over + 1).saturating_sub(n.age_secs));
+            let ends_in = silent.then(|| (n.may_seal_for(unsaid) + 1).saturating_sub(n.age_secs));
             let why = match n.keys_read {
                 Some(k) if k.at_ms >= since_ms => return None,
                 _ if ends_in == Some(0) => return None,

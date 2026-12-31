@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS \"$usage_replica\" ( \
   \"method_version\" text NOT NULL, \
   PRIMARY KEY (\"space\", \"period_start\", \"replica\") \
 ); \
+ALTER TABLE \"$usage_replica\" ADD COLUMN IF NOT EXISTS \"flush\" text NOT NULL DEFAULT ''; \
 CREATE TABLE IF NOT EXISTS \"$usage\" ( \
   \"space\" text NOT NULL, \
   \"period_start\" bigint NOT NULL, \
@@ -133,37 +134,66 @@ pub struct Gap {
     pub recorded_at: u64,
 }
 
-/// Record (or refresh) a gap. Last writer wins, [`crate::fleet::confirm`]'s
-/// reasoning: a later pass over a still-open period is a fresher
-/// observation of the same trouble, not a second event to keep beside the
-/// first.
+/// Record a gap, or refresh the one `target` already has in this period, and
+/// answer the start it is kept under. The table holds one gap for each space
+/// and start, so where that place is another target's this one takes the next
+/// second that is free, up to the period's end: none overwrites another.
+/// `None` when there was none left.
 pub async fn record_gap(
     pool: &Pool,
     space: &str,
-    period_start: u64,
-    period_end: u64,
+    (from, to): (u64, u64),
     target: &str,
     reason: &str,
     at: u64,
+) -> Result<Option<u64>, PoolError> {
+    let (space, target, reason) = (sql_lit(space), sql_lit(target), sql_lit(reason));
+    let kept = pool
+        .rows(&format!(
+            "UPDATE \"$usage_gaps\" SET \"period_end\" = {to}, \"reason\" = {reason}, \
+               \"recorded_at\" = {at} \
+             WHERE \"space\" = {space} AND \"target\" = {target} \
+               AND \"period_start\" >= {from} AND \"period_start\" < {to} \
+             RETURNING \"period_start\""
+        ))
+        .await?;
+    let start = kept.into_iter().next().and_then(|r| r.into_iter().next());
+    if let Some(start) = start.flatten() {
+        return Ok(start.parse().ok());
+    }
+    for start in from..to {
+        let kept = pool
+            .rows(&format!(
+                "INSERT INTO \"$usage_gaps\" \
+                   (\"space\", \"period_start\", \"period_end\", \"target\", \"reason\", \
+                    \"recorded_at\") \
+                 VALUES ({space}, {start}, {to}, {target}, {reason}, {at}) \
+                 ON CONFLICT (\"space\", \"period_start\") DO NOTHING \
+                 RETURNING \"space\""
+            ))
+            .await?;
+        if !kept.is_empty() {
+            return Ok(Some(start));
+        }
+    }
+    Ok(None)
+}
+
+/// What `target`'s gap at `start` stood for was measured after all.
+pub async fn close_gap(
+    pool: &Pool,
+    space: &str,
+    start: u64,
+    target: &str,
 ) -> Result<(), PoolError> {
     pool.rows(&format!(
-        "INSERT INTO \"$usage_gaps\" \
-           (\"space\", \"period_start\", \"period_end\", \"target\", \"reason\", \"recorded_at\") \
-         VALUES ({space}, {period_start}, {period_end}, {target}, {reason}, {at}) \
-         ON CONFLICT (\"space\", \"period_start\") DO UPDATE SET \
-           \"period_end\" = EXCLUDED.\"period_end\", \
-           \"target\" = EXCLUDED.\"target\", \
-           \"reason\" = EXCLUDED.\"reason\", \
-           \"recorded_at\" = EXCLUDED.\"recorded_at\"",
-        space = sql_lit(space),
-        period_start = period_start,
-        period_end = period_end,
-        target = sql_lit(target),
-        reason = sql_lit(reason),
-        at = at,
+        "DELETE FROM \"$usage_gaps\" WHERE \"space\" = {} AND \"period_start\" = {start} \
+         AND \"target\" = {}",
+        sql_lit(space),
+        sql_lit(target)
     ))
-    .await?;
-    Ok(())
+    .await
+    .map(drop)
 }
 
 /// Every gap recorded for a space with `period_start` in `[from, to)`,
@@ -184,6 +214,20 @@ pub async fn gaps_between(
         ))
         .await?;
     Ok(rows.iter().filter_map(|r| gap_row_of(space, r)).collect())
+}
+
+/// Delete up to `limit` gaps recorded before `cutoff`, the oldest first.
+/// Answers how many went.
+pub async fn forget_gaps_before(pool: &Pool, cutoff: u64, limit: u64) -> Result<u64, PoolError> {
+    let rows = pool
+        .rows(&format!(
+            "DELETE FROM \"$usage_gaps\" WHERE (\"space\", \"period_start\") IN ( \
+               SELECT \"space\", \"period_start\" FROM \"$usage_gaps\" \
+               WHERE \"recorded_at\" < {cutoff} ORDER BY \"recorded_at\" LIMIT {limit}) \
+             RETURNING \"space\""
+        ))
+        .await?;
+    Ok(rows.len() as u64)
 }
 
 fn gap_row_of(space: &str, r: &[Option<String>]) -> Option<Gap> {
@@ -317,22 +361,47 @@ pub struct SpaceRow {
 /// from Rust, which would be a second statement and a window a concurrent
 /// flush from the same replica could race.
 pub async fn add_replica(pool: &Pool, row: &ReplicaRow) -> Result<(), PoolError> {
-    pool.rows(&add_replica_sql(row)).await.map(drop)
+    pool.rows(&add_replica_sql(row, "")).await.map(drop)
 }
 
-/// [`add_replica`] as a statement of `tx`.
-pub async fn add_replica_in(tx: &TxConn, row: &ReplicaRow) -> Result<(), PoolError> {
-    tx.rows(&add_replica_sql(row)).await.map(drop)
+/// [`add_replica`] as a statement of `tx`, marking the row with the `flush`
+/// that wrote it ([`flushed`]).
+pub async fn add_replica_in(tx: &TxConn, row: &ReplicaRow, flush: &str) -> Result<(), PoolError> {
+    tx.rows(&add_replica_sql(row, flush)).await.map(drop)
 }
 
-fn add_replica_sql(row: &ReplicaRow) -> String {
+/// The spaces whose row of this replica and period `flush` wrote last. Asked
+/// when a commit failed: the row carries the mark if and only if this
+/// database has the write, whatever a failover did to the transaction's id.
+pub async fn flushed(
+    pool: &Pool,
+    replica: &str,
+    period_start: u64,
+    flush: &str,
+) -> Result<Vec<String>, PoolError> {
+    let rows = pool
+        .rows(&format!(
+            "SELECT \"space\" FROM \"$usage_replica\" WHERE \"replica\" = {} \
+             AND \"period_start\" = {period_start} AND \"flush\" = {}",
+            sql_lit(replica),
+            sql_lit(flush)
+        ))
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect())
+}
+
+fn add_replica_sql(row: &ReplicaRow, flush: &str) -> String {
     let requests =
         serde_json::to_string(&row.requests).expect("a BTreeMap<String,u64> always serialises");
     format!(
         "INSERT INTO \"$usage_replica\" \
            (\"space\", \"period_start\", \"period_end\", \"replica\", \"requests\", \
-            \"rows_returned\", \"worker_runs\", \"state\", \"method_version\") \
-         VALUES ({space}, {ps}, {pe}, {replica}, {requests}::jsonb, {rows}, {runs}, {state}, {mv}) \
+            \"rows_returned\", \"worker_runs\", \"state\", \"method_version\", \"flush\") \
+         VALUES ({space}, {ps}, {pe}, {replica}, {requests}::jsonb, {rows}, {runs}, {state}, {mv}, \
+           {flush}) \
          ON CONFLICT (\"space\", \"period_start\", \"replica\") DO UPDATE SET \
            \"period_end\" = EXCLUDED.\"period_end\", \
            \"requests\" = COALESCE(( \
@@ -346,7 +415,9 @@ fn add_replica_sql(row: &ReplicaRow) -> String {
            \"rows_returned\" = \"$usage_replica\".\"rows_returned\" + EXCLUDED.\"rows_returned\", \
            \"worker_runs\" = \"$usage_replica\".\"worker_runs\" + EXCLUDED.\"worker_runs\", \
            \"state\" = EXCLUDED.\"state\", \
-           \"method_version\" = EXCLUDED.\"method_version\"",
+           \"method_version\" = EXCLUDED.\"method_version\", \
+           \"flush\" = EXCLUDED.\"flush\"",
+        flush = sql_lit(flush),
         space = sql_lit(&row.space.0),
         ps = row.period_start,
         pe = row.period_end,

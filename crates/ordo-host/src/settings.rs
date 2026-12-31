@@ -1947,6 +1947,12 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_USAGE_GAPS_RETENTION_DAYS",
+        "Metering and quotas",
+        r#"400"#,
+        r#"31 to 3650"#,
+    ),
+    s(
         "ORDO_REPLICA_ID",
         "Metering and quotas",
         r#"8 random hex characters"#,
@@ -2255,11 +2261,42 @@ pub static REGISTRY: &[Setting] = &[
         r#"off"#,
         r#""#,
     ),
+    s("ORDO_TAKES_TRAFFIC", "Workers and periods", r#"on"#, r#""#),
     s(
         "ORDO_WORKER_TENANT_RETRY_MAX_SECS",
         "Workers and periods",
         r#"60 s"#,
         r#"1 to 86400"#,
+    ),
+    s(
+        "ORDO_WORKER_SETTLE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"0 to 86400"#,
+    ),
+    s(
+        "ORDO_LEADER_STEP_DOWN_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"0 or 10 to 3600"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_CLOCK_LATE_SECS",
+        "Workers and periods",
+        r#"300 s"#,
+        r#"0 to 86400"#,
+    ),
+    s(
+        "ORDO_ROUTINE_SKIPS_RETENTION_DAYS",
+        "Workers and periods",
+        r#"90"#,
+        r#"1 to 3650"#,
+    ),
+    s(
+        "ORDO_LEADER_LOST_SECS",
+        "Workers and periods",
+        r#"30 s"#,
+        r#"20 to 3600"#,
     ),
     s(
         "ORDO_WORKER_BUSY_RAISE_SECS",

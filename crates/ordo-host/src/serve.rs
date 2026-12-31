@@ -977,7 +977,16 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
     // a list the door answers from that is past its age. A single failure is
     // not one: the next try is seconds away.
     let sup = state.supervisor.as_ref();
-    let failing = sup.is_some_and(|s| !s.quarantined().is_empty());
+    let failing = sup.is_some_and(|s| !s.failing().is_empty());
+    // And on any replica, so asking one of them is enough. The other's rows
+    // say it: this one knows its own better.
+    let nodes = ordo_exec::nodes::live(&state.pool).await.ok();
+    let me = sup.and_then(|s| s.node());
+    let failing = failing
+        || nodes
+            .iter()
+            .flatten()
+            .any(|n| Some(&n.node) != me.as_ref() && !n.failing_jobs().is_empty());
     let stale_lists = sup.map_or(json!([]), |s| s.stale_lists());
     let jobs_ok = !failing && stale_lists.as_array().is_none_or(|l| l.is_empty());
     let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none() && jobs_ok;
@@ -991,6 +1000,7 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
             // fact from "every worker is stopped", which is what an empty
             // object would say.
             "workers": state.supervisor.as_ref().map(|s| s.health()),
+            "replicas": nodes.map(|all| replicas(&all)),
             // The lists the door answers from that are past their age.
             "stale_lists": stale_lists,
             // Leadership and the orphaned listener cursors (§3.5, §3.7),
@@ -1079,6 +1089,14 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
         })),
     )
         .into_response()
+}
+
+/// `/health/deep`'s `replicas`: every replica heard from, whether it leads,
+/// and the jobs that keep failing on it. `jobs` is null for one that does not
+/// say. One that stopped being heard from is left out: its row stays for ever.
+fn replicas(all: &[ordo_exec::nodes::Node]) -> Value {
+    let one = |n: &ordo_exec::nodes::Node| json!({ "node": n.node, "seen_secs_ago": n.age_secs, "jobs": n.jobs });
+    all.iter().map(one).collect()
 }
 
 /// The security-event drain, as `/health/deep` reports it.

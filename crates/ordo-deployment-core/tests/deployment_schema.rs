@@ -258,12 +258,20 @@ async fn notifications_and_leadership_stay_with_their_deployment() {
     assert_eq!(first.channel, ch, "handed on under the plain name");
 
     // Each deployment elects its own leader for the same realm.
-    let la = ordo_exec::jobs::Leadership::acquire(&a_cfg, "supervisor")
-        .await
-        .expect("dials");
-    let lb = ordo_exec::jobs::Leadership::acquire(&b_cfg, "supervisor")
-        .await
-        .expect("dials");
+    let la = ordo_exec::jobs::Leadership::acquire(
+        &a_cfg,
+        "supervisor",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("dials");
+    let lb = ordo_exec::jobs::Leadership::acquire(
+        &b_cfg,
+        "supervisor",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("dials");
     assert!(la.is_some() && lb.is_some(), "two deployments, two leaders");
 }
 

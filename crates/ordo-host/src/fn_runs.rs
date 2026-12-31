@@ -96,11 +96,14 @@ pub async fn sweep(
     Ok(rows.len() as u64)
 }
 
-/// The supervised worker that keeps runs [`RETENTION_ENV`] days. **One
+/// The supervised worker that keeps runs [`RETENTION_ENV`] days, and the
+/// record of routine runs that were skipped
+/// `ORDO_ROUTINE_SKIPS_RETENTION_DAYS` days. **One
 /// replica**, as the other sweeps: two would delete the same rows, which is
 /// harmless and wasted.
 pub struct FnRunSweep {
     pub keep_days: u64,
+    pub keep_skips_days: u64,
     pub every: Duration,
 }
 
@@ -125,9 +128,11 @@ impl Worker for FnRunSweep {
             let n = sweep(&ctx.pool, self.keep_days, ctx.now())
                 .await
                 .map_err(WorkerError::from)?;
+            let cutoff = ctx.now().saturating_sub(self.keep_skips_days * DAY_SECS);
+            let skips = ordo_exec::skips::forget_before(&ctx.pool, cutoff, SWEEP_BATCH).await?;
             Ok(Progress {
-                units: n,
-                more: n == SWEEP_BATCH,
+                units: n + skips,
+                more: n == SWEEP_BATCH || skips == SWEEP_BATCH,
             })
         })
     }

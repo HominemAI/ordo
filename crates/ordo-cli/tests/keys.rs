@@ -703,10 +703,32 @@ fn destroy_waits_for_the_servers_and_for_what_is_being_written() {
          \"seen_at\" = extract(epoch from clock_timestamp())::bigint - 100",
     ))
     .expect("it says nothing now");
+    // The replicas delete the rows of servers that are gone. Not this one: it
+    // may be cut off, and seal under the old key for another 205 s.
+    let forgotten = |silent_secs: u64| {
+        rt.block_on(async {
+            pool.rows(&format!(
+                "UPDATE \"$nodes\" SET \"seen_at\" = \
+                   extract(epoch from clock_timestamp())::bigint - {silent_secs}"
+            ))
+            .await
+            .expect("aged");
+            nodes::forget_gone(&pool).await.expect("asked");
+            pool.rows("SELECT 1 FROM \"$nodes\"")
+                .await
+                .unwrap()
+                .is_empty()
+        })
+    };
+    assert!(!forgotten(100), "destroy still waits for it");
     refused_by(&[
         "replica-a: has said nothing for",
         "a server that was killed",
     ]);
+    assert!(forgotten(400), "its keys are too old to seal under");
+    // One that does not say may have the longest limit there is.
+    says(None);
+    assert!(!forgotten(50_000), "it may still seal");
 
     // Every server has read them. A transaction that was open before is not
     // over yet.

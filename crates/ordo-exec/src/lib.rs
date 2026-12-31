@@ -32,6 +32,7 @@ pub mod reseal;
 pub mod route;
 pub mod sealed;
 pub mod secevent;
+pub mod skips;
 pub mod spacedb;
 pub mod triggers;
 pub mod turn;

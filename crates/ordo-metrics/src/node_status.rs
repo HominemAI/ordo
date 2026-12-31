@@ -131,6 +131,16 @@ impl NodeStatus {
         changed
     }
 
+    /// What this node's background jobs do ([`Node::jobs`]). True when it
+    /// changed, so the caller writes the row now.
+    pub fn jobs(&self, jobs: serde_json::Value) -> bool {
+        let mut row = self.row.lock().expect("node row lock");
+        let jobs = Some(jobs);
+        let changed = row.jobs != jobs;
+        row.jobs = jobs;
+        changed
+    }
+
     /// For how long the stored row has said that a list here is stale, so that
     /// the other nodes could read it. `None` when it is not known to say so.
     pub fn said_stale_for(&self) -> Option<Duration> {
@@ -175,10 +185,24 @@ impl NodeStatus {
         if !stale {
             *since() = None;
         }
-        let mut out = nodes::beat(&self.pool, &row).await;
-        if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
-            out = nodes::beat(&self.pool, &row).await;
-        }
+        // By then the row is too old to count ([`Node::heard_now`]). A write on
+        // a connection that is cut off would hold up every later one.
+        let bound = Duration::from_secs(row.beat_secs.max(1) + 2);
+        let write = async {
+            let out = nodes::beat(&self.pool, &row).await;
+            if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
+                return nodes::beat(&self.pool, &row).await;
+            }
+            out
+        };
+        let Ok(out) = tokio::time::timeout(bound, write).await else {
+            eprintln!(
+                "node {}: its row in `$nodes` was not written in {} s",
+                row.node,
+                bound.as_secs()
+            );
+            return;
+        };
         if out.is_ok() && stale {
             since().get_or_insert_with(Instant::now);
         }

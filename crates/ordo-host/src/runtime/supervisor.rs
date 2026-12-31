@@ -104,12 +104,11 @@ pub(super) async fn start_supervisor(
             })?;
         limits.insert(list.job, limit);
     }
-    let serve = ordo_env::switch(crate::door_lists::SERVE_WHEN_STALE, false).map_err(|detail| {
-        BootRefusal::Invalid {
-            var: crate::door_lists::SERVE_WHEN_STALE,
-            detail,
-        }
-    })?;
+    let switch = |var, unset| {
+        ordo_env::switch(var, unset).map_err(|detail| BootRefusal::Invalid { var, detail })
+    };
+    let serve = switch(crate::door_lists::SERVE_WHEN_STALE, false)?;
+    let takes_traffic = switch(crate::door_lists::TAKES_TRAFFIC, true)?;
 
     crate::supervisor::Supervisor::start(
         rt.pool.clone(),
@@ -127,6 +126,7 @@ pub(super) async fn start_supervisor(
             lists: Some(crate::door_lists::ListWatch {
                 limits,
                 serve,
+                takes_traffic,
                 unread: (!rt.second_levels.were_read())
                     .then_some(crate::door_lists::SECOND_STEP_JOB)
                     .into_iter()
@@ -138,6 +138,9 @@ pub(super) async fn start_supervisor(
                 quarantine_after: crate::settings_declared::WORKER_QUARANTINE_AFTER.read()?,
                 retry_max: crate::settings_declared::WORKER_RETRY_MAX.read_duration()?,
                 busy_raise_after: crate::settings_declared::WORKER_BUSY_RAISE.read_duration()?,
+                step_down: crate::settings_declared::LEADER_STEP_DOWN.read_duration()?,
+                lost: crate::settings_declared::LEADER_LOST.read_duration()?,
+                settle: crate::settings_declared::WORKER_SETTLE.read_duration()?,
                 ..Default::default()
             },
             ticks,
@@ -177,15 +180,16 @@ fn tenant_workers(rt: &Runtime, census: &mut Census) {
     // Owner, 2026-11-30: a deleted tenant's own database is dropped once
     // its erasure is done. `std.space.delete` tries at once; this finds
     // the ones whose drop failed and tries again, by name in the log.
-    workers.push(Arc::new(crate::tenant_erased::DeletedFinisher {
-        finisher: Arc::new(crate::tenant_erased::Finisher::new(
+    workers.push(Arc::new(crate::tenant_erased::DeletedFinisher::new(
+        Arc::new(crate::tenant_erased::Finisher::new(
             rt.pool.clone(),
             rt.credentials.clone(),
             ordo_exec::PoolConfig::from_env(),
             crate::tenant_erased::Finisher::grace_from_env(),
         )),
-        every: crate::tenant_erased::DeletedFinisher::period_from_env(),
-    }));
+        crate::tenant_erased::DeletedFinisher::period_from_env(),
+        rt.access.recorder.clone(),
+    )));
 
     // Owner, 2026-10-21: every running server sweeps for stalled setups of
     // a person's own tenant and keeps trying them, under a lease so two
@@ -357,6 +361,19 @@ fn auth_workers(rt: &Runtime, census: &mut Census) {
 fn removal_workers(rt: &Runtime, census: &mut Census) -> Result<(), BootRefusal> {
     let Census { workers, disabled } = census;
 
+    // The seats the delete request could not mark, whatever the setting
+    // below: a deleted account's seats are marked under each of them.
+    match rt.platform.auth.as_ref().and_then(|a| a.account()) {
+        Some(accounts) => workers.push(Arc::new(crate::account_removal::AccountSeats::new(
+            accounts.release.clone(),
+            rt.access.recorder.clone(),
+        ))),
+        None => disabled.push((
+            crate::account_removal::AccountSeats::NAME.into(),
+            "no authentication method is configured, so nobody deletes an account".into(),
+        )),
+    }
+
     // 2026-10-06: a deleted account's data, removed when the app developer
     // said so. The worker follows the setting in force (ask 12): under
     // `<n>d` it removes accounts past `deleted_at + n days`; under `now` its
@@ -440,6 +457,7 @@ fn removal_workers(rt: &Runtime, census: &mut Census) -> Result<(), BootRefusal>
     match crate::fn_runs::retention_from_env() {
         Ok(keep_days) => workers.push(Arc::new(crate::fn_runs::FnRunSweep {
             keep_days,
+            keep_skips_days: ordo_exec::skips::SKIPS_RETENTION.checked(),
             every: Duration::from_secs(crate::fn_runs::FnRunSweep::DEFAULT_SECS),
         })),
         Err(detail) => {
@@ -557,7 +575,9 @@ async fn trigger_workers(
         ));
     } else {
         if !clock.is_empty() {
-            ordo_exec::triggers::register_clock(&rt.pool, clock, now_secs())
+            let now = rt.pool.now_secs().await;
+            let now = now.map_err(|e| BootRefusal::Database(e.to_string()))?;
+            ordo_exec::triggers::register_clock(&rt.pool, clock, now)
                 .await
                 .map_err(|e| BootRefusal::Database(e.to_string()))?;
         }

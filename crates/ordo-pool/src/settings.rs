@@ -92,7 +92,9 @@ pub const KEYS_REFRESH: Number = Number::new("ORDO_KEYS_REFRESH_SECS", Unit::Sec
 /// seal under one that was replaced, and `ordo keys destroy` waits for it.
 pub const KEYS_MAX_AGE: Number = Number::new("ORDO_KEYS_MAX_AGE_SECS", Unit::Secs, 300)
     .at_least(10)
-    .at_most(86_400);
+    .at_most(KEYS_MAX_AGE_CAP);
+/// The most [`KEYS_MAX_AGE`] can be on any server.
+pub const KEYS_MAX_AGE_CAP: u64 = 86_400;
 /// How often the notice connection is checked while nothing arrives, and the
 /// first wait before a lost one is opened again
 /// ([`crate::jobs::keep_listening`]). Floor 1: each try is a dial. Cap 5

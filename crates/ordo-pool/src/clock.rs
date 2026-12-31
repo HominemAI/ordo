@@ -16,6 +16,17 @@ pub fn now_secs() -> u64 {
 /// this and never with [`now_secs`], so no replica's own clock matters.
 pub const DB_NOW: &str = "floor(extract(epoch from clock_timestamp()))::bigint";
 
+impl crate::Pool {
+    /// The database's clock now ([`DB_NOW`]).
+    pub async fn now_secs(&self) -> Result<u64, crate::PoolError> {
+        let rows = self.rows(&format!("SELECT {DB_NOW}")).await?;
+        let now = rows.into_iter().next().and_then(|r| r.into_iter().next());
+        now.flatten()
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| crate::PoolError::db("the database did not answer with its time"))
+    }
+}
+
 /// Parse a duration like `30d` into seconds. Units: ms s m h d w mo y.
 pub fn duration_secs(s: &str) -> Option<u64> {
     let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();

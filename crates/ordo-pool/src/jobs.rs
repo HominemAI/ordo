@@ -30,7 +30,7 @@
 //! LOCKED` plus a `next_due` advance in one transaction. Both are here,
 //! and they are separate on purpose.
 
-use crate::{sql_lit, PoolError, TxConn};
+use crate::{sql_lit, Pool, PoolError, TxConn};
 
 /// The queue and schedule tables.
 ///
@@ -60,6 +60,60 @@ pub struct Job {
     pub id: i64,
     pub kind: String,
     pub payload: String,
+}
+
+impl Pool {
+    /// Give back a claim of `name` whose work was not done: it is due at
+    /// `now`, for any replica. `claimed` is the `next_due` the claim set. A
+    /// schedule somebody claimed since is left alone.
+    pub async fn give_back_schedule(
+        &self,
+        name: &str,
+        claimed: i64,
+        now: i64,
+    ) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "UPDATE \"$schedules\" SET \"next_due\" = {now} \
+             WHERE \"name\" = {} AND \"next_due\" = {claimed}",
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    /// The schedules whose name starts with `prefix` and that are due at
+    /// `now`, the longest due first, `limit` at most. For work that is owed
+    /// once: it has a row under its own name until it is done
+    /// ([`Pool::unschedule`]). Each with how often it was fired.
+    pub async fn due_under(
+        &self,
+        prefix: &str,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, u64)>, PoolError> {
+        let rows = self
+            .rows(&format!(
+                "SELECT \"name\", \"fires\" FROM \"$schedules\" \
+                 WHERE starts_with(\"name\", {}) AND \"next_due\" <= {now} \
+                 ORDER BY \"next_due\", \"name\" LIMIT {limit}",
+                sql_lit(prefix)
+            ))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| Some((r.first()?.clone()?, r.get(1)?.clone()?.parse().ok()?)))
+            .collect())
+    }
+
+    /// Forget the schedule `name`: what it was for is done.
+    pub async fn unschedule(&self, name: &str) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "DELETE FROM \"$schedules\" WHERE \"name\" = {}",
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
+    }
 }
 
 impl TxConn {
@@ -183,18 +237,48 @@ impl TxConn {
         now: i64,
         period: i64,
     ) -> Result<bool, PoolError> {
+        if self.due_schedule(name, now).await?.is_none() {
+            return Ok(false);
+        }
+        self.advance_schedule(name, now + period, true).await?;
+        Ok(true)
+    }
+
+    /// The moment `name` was due at, when that is not after `now`. The row
+    /// is held until this transaction ends, and [`advance_schedule`] moves
+    /// it: for a caller that has to know how late it is before it says when
+    /// the schedule is next due. `None` when it is not due, or another
+    /// replica has it.
+    ///
+    /// [`advance_schedule`]: Self::advance_schedule
+    pub async fn due_schedule(&self, name: &str, now: i64) -> Result<Option<i64>, PoolError> {
         let rows = self
             .rows(&format!(
-                "UPDATE \"$schedules\" SET \"next_due\" = {now} + {period}, \
-                 \"fires\" = \"fires\" + 1 WHERE \"name\" IN ( \
-                   SELECT \"name\" FROM \"$schedules\" \
-                   WHERE \"name\" = {} AND \"next_due\" <= {now} \
-                   FOR UPDATE SKIP LOCKED \
-                 ) RETURNING \"name\"",
+                "SELECT \"next_due\" FROM \"$schedules\" \
+                 WHERE \"name\" = {} AND \"next_due\" <= {now} FOR UPDATE SKIP LOCKED",
                 sql_lit(name)
             ))
             .await?;
-        Ok(!rows.is_empty())
+        let due = rows.into_iter().next().and_then(|r| r.into_iter().next());
+        Ok(due.flatten().and_then(|d| d.parse().ok()))
+    }
+
+    /// The schedule [`due_schedule`](Self::due_schedule) holds falls due next
+    /// at `next`. `fired` says whether it was carried out this time.
+    pub async fn advance_schedule(
+        &self,
+        name: &str,
+        next: i64,
+        fired: bool,
+    ) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "UPDATE \"$schedules\" SET \"next_due\" = {next}, \"fires\" = \"fires\" + {} \
+             WHERE \"name\" = {}",
+            u8::from(fired),
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
     }
 
     /// Register (or leave alone) a schedule.
@@ -528,9 +612,12 @@ const LEAD_NS: i32 = 0x005D_0555;
 
 impl Leadership {
     /// Try to become leader for `realm`. `None` is "somebody else is".
+    /// `lost` is how long the server keeps the lead for a machine that went
+    /// away without closing the connection.
     pub async fn acquire(
         cfg: &crate::PoolConfig,
         realm: &str,
+        lost: std::time::Duration,
     ) -> Result<Option<Leadership>, String> {
         // Per deployment: advisory locks are per database, and two
         // deployments sharing one (`ORDO_PG_SCHEMA`) must each have a
@@ -544,6 +631,11 @@ impl Leadership {
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        // Before the lock: a session that has it must have this too.
+        client
+            .batch_execute(&notices_a_lost_client(lost))
+            .await
+            .map_err(|e| e.to_string())?;
         let got: bool = client
             .query_one(
                 &format!("SELECT pg_try_advisory_lock({LEAD_NS}, {key})"),
@@ -553,6 +645,11 @@ impl Leadership {
             .map_err(|e| e.to_string())?
             .get(0);
         Ok(got.then_some(Leadership { client }))
+    }
+
+    /// The session that holds the lock.
+    pub fn session(&self) -> &tokio_postgres::Client {
+        &self.client
     }
 
     /// Whether the session that holds the lock is still there.
@@ -571,6 +668,22 @@ impl Leadership {
     }
 }
 
+/// Make the server ask whether the client is still there, and end the session
+/// `lost` after it last answered. A process that is killed closes its
+/// connection. A machine that is lost does not, and the server's own default
+/// is over 2 hours, in which no replica could lead. It does not ask while an
+/// answer it sent is not acknowledged, so that has the same limit.
+fn notices_a_lost_client(lost: std::time::Duration) -> String {
+    let secs = lost.as_secs().max(10);
+    let millis = secs * 1_000;
+    let every = secs / 10;
+    let idle = secs - 5 * every;
+    format!(
+        "SET tcp_keepalives_idle = {idle}; SET tcp_keepalives_interval = {every}; \
+         SET tcp_keepalives_count = 5; SET tcp_user_timeout = {millis}"
+    )
+}
+
 /// The realm's advisory key, derived from the space the way
 /// `space_lock_key` and `scope_lock_key` already derive theirs.
 fn realm_key(realm: &str) -> i32 {
@@ -580,7 +693,7 @@ fn realm_key(realm: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::reopen_after;
+    use super::{notices_a_lost_client, reopen_after};
     use std::time::Duration;
 
     #[test]
@@ -596,5 +709,19 @@ mod tests {
         }
         // A limit below the first wait does not make it shorter.
         assert_eq!(reopen_after(9, s(5), s(1), 0), Duration::from_millis(2_500));
+    }
+
+    #[test]
+    fn a_lost_leaders_session_ends_in_the_time_given() {
+        for secs in [10, 30, 45, 3_600] {
+            let sql = notices_a_lost_client(Duration::from_secs(secs));
+            let ns: Vec<u64> = sql
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            assert_eq!(ns[0] + ns[1] * ns[2], secs, "{sql}");
+            assert_eq!(ns[3], secs * 1_000, "{sql}");
+            assert!(ns.iter().all(|n| *n > 0), "{sql}");
+        }
     }
 }

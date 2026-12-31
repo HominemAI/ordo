@@ -17,7 +17,8 @@
 //!
 //! The person's `left` seats in every tenant become `deleted`
 //! ([`mark_seats`]), each through the write protocol. Their name stays; the
-//! app reads the status and decides how the seat is shown.
+//! app reads the status and decides how the seat is shown. A tenant that
+//! cannot be reached then is tried again by [`AccountSeats`].
 //!
 //! # When the data is removed: the app developer's setting
 //!
@@ -45,7 +46,8 @@
 //! deletes the `$principal` row, so a pass that runs twice finds nothing the
 //! second time.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ordo_exec::{sql_lit, store_fault, Pool};
@@ -53,6 +55,8 @@ use ordo_fault::StoreFault;
 use ordo_secevent::Recorder;
 
 use crate::release_ops::ReleaseOps;
+use crate::set_aside::SetAside;
+use crate::settings_declared as declared;
 use crate::supervisor::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
 
 /// The app developer's setting.
@@ -251,14 +255,202 @@ async fn mark_seat(
     let bound = release.spaces.resolve(space).await.map_err(|_| None)?;
     let f = bound.view.fixture.clone();
     let seat = seat.to_string();
+    // Tried again when it loses a race with another write of the tenant.
     bound
         .view
         .exec
-        .platform_write(bound.log.clone(), move |db, log| {
+        .platform_write_served(bound.log.clone(), None, None, move |db, log| {
             f.run_seat_deleted_on(db, log, &seat)
         })
         .await
         .map_err(Some)
+}
+
+/// The name in `$schedules` of the seats still to mark for a person. It does
+/// not need the `$principal` row, which `ORDO_ACCOUNT_REMOVAL=now` removes in
+/// the same request.
+const OWED: &str = "account.seats:";
+
+/// [`mark_seats`], owed until every tenant is reached: written down first, so
+/// a server that stops part way leaves it to [`AccountSeats`].
+pub async fn mark_seats_owed(release: &ReleaseOps, principal: &str, now: u64) -> Seats {
+    let control = &release.members.control;
+    let name = format!("{OWED}{principal}");
+    let due = now + AccountSeats::DEFAULT_SECS;
+    let owe = async {
+        let tx = control.begin().await?;
+        tx.schedule(&name, due as i64).await?;
+        tx.commit().await
+    };
+    let owed: Result<(), ordo_exec::PoolError> = owe.await;
+    if let Err(e) = &owed {
+        eprintln!(
+            "account delete: the seats still to mark could not be written down, so they are \
+             tried once: {e}"
+        );
+    }
+    let seats = mark_seats(release, principal).await;
+    if owed.is_ok() && seats.unreached.is_empty() {
+        settled(control, &name).await;
+    }
+    seats
+}
+
+/// Every seat is marked. A row that cannot be deleted costs 1 pass that finds
+/// nothing.
+async fn settled(control: &Pool, name: &str) {
+    if let Err(e) = control.unschedule(name).await {
+        eprintln!("account delete: {name} is done and could not be forgotten: {e}");
+    }
+}
+
+/// Marks the seats of deleted accounts that the delete request could not
+/// reach: a tenant whose database was away, or whose writes failed. A tenant
+/// that is still not reached is named on `/health/deep`, under this job.
+/// Each account is tried after 1 minute, then 2, 4 and on, up to
+/// `ORDO_WORKER_RETRY_MAX_SECS`. After `ORDO_WORKER_QUARANTINE_AFTER` tries it
+/// is written down once in the deployment's security events, and health is no
+/// longer `degraded` for it. The slow tries go on.
+/// **One replica**, for the reason [`AccountRemovalSweep`] gives.
+pub struct AccountSeats {
+    release: Arc<ReleaseOps>,
+    stream: Arc<Recorder>,
+    every: Duration,
+    /// By the name each is owed under. How often it was tried is in its
+    /// `$schedules` row, so a change of leader does not begin again.
+    waiting: Mutex<BTreeMap<String, Waits>>,
+    aside: Arc<SetAside>,
+}
+
+/// What an account still waits for.
+struct Waits {
+    tenants: Vec<String>,
+    next_at: u64,
+    given_up: bool,
+}
+
+impl AccountSeats {
+    pub const NAME: &'static str = "accounts.seats";
+    pub const DEFAULT_SECS: u64 = 60;
+
+    pub fn new(release: Arc<ReleaseOps>, stream: Arc<Recorder>) -> AccountSeats {
+        let every = Duration::from_secs(AccountSeats::DEFAULT_SECS);
+        AccountSeats {
+            release,
+            stream,
+            every,
+            waiting: Mutex::default(),
+            aside: Arc::new(SetAside::each_pass(AccountSeats::NAME, every)),
+        }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, BTreeMap<String, Waits>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The wait after try number `tries`.
+    fn wait(&self, tries: u64) -> u64 {
+        // 0 there stops a job for good, and this one's work is owed.
+        let longest = match declared::WORKER_RETRY_MAX.checked() {
+            0 => declared::WORKER_RETRY_MAX.default(),
+            longest => longest,
+        };
+        let every = self.every.as_secs();
+        let tries = i32::try_from(tries.saturating_sub(1)).unwrap_or(i32::MAX);
+        every
+            .saturating_mul(ordo_exec::triggers::backoff_secs(tries, longest))
+            .min(longest.max(every))
+    }
+
+    /// One pass over the accounts that are due at `now`. Answers how many
+    /// seats it marked.
+    pub async fn pass(&self, now: u64) -> Result<u64, ordo_exec::PoolError> {
+        let control = &self.release.members.control;
+        let due = control.due_under(OWED, now as i64, SWEEP_BATCH).await?;
+        let limit = declared::WORKER_QUARANTINE_AFTER.checked();
+        let mut marked = 0;
+        for (name, tried) in due {
+            let principal = name.trim_start_matches(OWED);
+            let seats = mark_seats(&self.release, principal).await;
+            marked += seats.marked as u64;
+            if seats.unreached.is_empty() {
+                settled(control, &name).await;
+                self.waiting().remove(&name);
+                continue;
+            }
+            let tries = tried + 1;
+            let next_at = now + self.wait(tries);
+            let tx = control.begin().await?;
+            tx.advance_schedule(&name, next_at as i64, true).await?;
+            tx.commit().await?;
+            if tries == limit {
+                let action = format!(
+                    "deleted-account-seats-not-marked account={principal} tries={tries} \
+                     tenants={}",
+                    seats.unreached.join(",")
+                );
+                eprintln!(
+                    "worker {}: {action}. It is tried slowly from here",
+                    Self::NAME
+                );
+                crate::worker::record_act(&self.stream, Self::NAME, action, now);
+            }
+            for tenant in &seats.unreached {
+                let why = "the seat of a deleted account could not be marked".to_string();
+                self.aside.unreached(tenant, why, now);
+            }
+            let waits = Waits {
+                tenants: seats.unreached,
+                next_at,
+                given_up: tries >= limit,
+            };
+            self.waiting().insert(name, waits);
+        }
+        // Another replica that led meanwhile may have finished some.
+        if !self.waiting().is_empty() {
+            let owed = control.due_under(OWED, i64::MAX, i64::MAX).await?;
+            self.waiting()
+                .retain(|name, _| owed.iter().any(|(o, _)| o == name));
+        }
+        self.show();
+        Ok(marked)
+    }
+
+    /// Name each tenant that some account waits for: given up on when every
+    /// one of them is, and tried next when the first is.
+    fn show(&self) {
+        let waiting = self.waiting();
+        let mut tenants: BTreeMap<&str, (u64, bool)> = BTreeMap::new();
+        for w in waiting.values() {
+            for t in &w.tenants {
+                let (next_at, given_up) = tenants.entry(t).or_insert((w.next_at, true));
+                *next_at = w.next_at.min(*next_at);
+                *given_up &= w.given_up;
+            }
+        }
+        self.aside.keep(tenants.keys().copied());
+        for (tenant, (next_at, given_up)) in tenants {
+            self.aside.paced(tenant, next_at, given_up);
+        }
+    }
+}
+
+impl Worker for AccountSeats {
+    fn name(&self) -> &'static str {
+        AccountSeats::NAME
+    }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(self.every)
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move { Ok(Progress::did(self.pass(ctx.now()).await?)) })
+    }
 }
 
 /// What one removal pass did.

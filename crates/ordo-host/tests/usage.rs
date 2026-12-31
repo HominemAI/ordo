@@ -518,6 +518,18 @@ async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
     .await;
     assert!(closed.is_some(), "no period closes");
     assert_eq!(shown()["failures"], 0, "{}", shown());
+    // It is on record while the server still runs: one that is killed now
+    // loses the counts, and said nothing of it.
+    let gaps = || async {
+        usage::gaps_between(&pool, "spc_b", 0, u64::MAX)
+            .await
+            .unwrap()
+    };
+    let open = gaps().await;
+    assert_eq!(open.len(), 1, "one, however many passes: {open:?}");
+    let of = &open[0].target;
+    assert!(of.starts_with("replica r-one, process "), "{of}");
+    assert!(open[0].reason.contains("1 requests"), "{open:?}");
 
     pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
         .await
@@ -528,7 +540,162 @@ async fn one_refused_usage_row_keeps_nothing_from_the_other_tenants() {
     })
     .await;
     assert!(done.is_some(), "{}", shown());
+    let closed = poll(WAIT, || async { gaps().await.is_empty().then_some(()) }).await;
+    assert!(closed.is_some(), "a gap for counts that were written");
     sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// The table has room for one gap at each start, and the second target there
+/// overwrote the first: a replica's lost counts by the rollup's own gap too.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_gaps_for_one_space_and_period_are_both_kept() {
+    let pool = refusing_usage("ordo_usage_two_gaps", "nobody", false).await;
+    let kept = |target: &'static str, why: &'static str| {
+        usage::record_gap(&pool, "spc", (60, 120), target, why, 61)
+    };
+    assert_eq!(kept("r1", "a").await.unwrap(), Some(60));
+    assert_eq!(kept("r2", "b").await.unwrap(), Some(61));
+    assert_eq!(kept("r1", "again").await.unwrap(), Some(60));
+    let all = || async {
+        let all = usage::gaps_between(&pool, "spc", 0, u64::MAX)
+            .await
+            .unwrap();
+        all.into_iter().map(|g| g.reason).collect::<Vec<_>>()
+    };
+    assert_eq!(all().await, ["again", "b"]);
+    usage::close_gap(&pool, "spc", 60, "r1").await.unwrap();
+    assert_eq!(kept("r2", "still").await.unwrap(), Some(61), "its own");
+    assert_eq!(all().await, ["still"]);
+}
+
+/// Each process writes gaps under its own name, so they add up with every
+/// restart, and nothing deleted them.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_gaps_are_deleted_the_oldest_first() {
+    let pool = refusing_usage("ordo_usage_old_gaps", "nobody", false).await;
+    for at in [100, 200, 300] {
+        usage::record_gap(&pool, "spc", (at, at + 60), "r1", "a", at)
+            .await
+            .unwrap();
+    }
+    let left = || async {
+        let all = usage::gaps_between(&pool, "spc", 0, u64::MAX).await;
+        let all = all.unwrap().into_iter();
+        all.map(|g| g.recorded_at).collect::<Vec<_>>()
+    };
+    let forget = |before, limit| usage::forget_gaps_before(&pool, before, limit);
+    assert_eq!(forget(300, 1).await.unwrap(), 1);
+    assert_eq!(left().await, [200, 300]);
+    assert_eq!(forget(300, 10).await.unwrap(), 1);
+    assert_eq!(left().await, [300]);
+}
+
+/// Review of PR 306. A replica is killed while counts wait, and another
+/// process starts under its fixed `ORDO_REPLICA_ID`. It wrote its own gap over
+/// the first one's, and removed it once its own counts were written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_takes_a_killed_ones_name_keeps_the_record_of_its_counts() {
+    const DB: &str = "ordo_usage_same_name";
+    let pool = refusing_usage(DB, "spc_b", false).await;
+    let gaps = || async {
+        let all = usage::gaps_between(&pool, "spc_b", 0, u64::MAX).await;
+        all.unwrap()
+            .into_iter()
+            .map(|g| g.reason)
+            .collect::<Vec<_>>()
+    };
+    let starts = |requests: u64| async move {
+        let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+        for _ in 0..requests {
+            metrics.usage_request("spc_b", ordo_api::CostClass::Sql, Some(1));
+        }
+        // 1 pass as it starts, and none after it.
+        usage_flush_supervisor(DB, metrics, "r-one", Duration::from_secs(86_400)).await
+    };
+    let _killed = starts(7).await;
+    let first = poll(WAIT, || async { (gaps().await.len() == 1).then_some(()) }).await;
+    assert!(first.is_some(), "{:?}", gaps().await);
+    let after = starts(2).await;
+    let both = poll(WAIT, || async { (gaps().await.len() == 2).then_some(()) }).await;
+    assert!(both.is_some(), "{:?}", gaps().await);
+    pool.rows("DROP TRIGGER refuse ON \"$usage_replica\"")
+        .await
+        .unwrap();
+    after.shutdown(Duration::from_secs(5)).await;
+    let left = gaps().await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("7 requests"), "{left:?}");
+}
+
+/// Review of PR 302, finding 10, through the flush itself. Its commit is lost,
+/// and the database says of the transaction's id that it committed, as the new
+/// server after a failover does when it gave the id to another transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_of_a_commit_that_a_failover_lost_are_written_again() {
+    const DB: &str = "ordo_usage_lost_commit";
+    let pool = refusing_usage(DB, "spc_b", true).await;
+    pool.rows(&format!(
+        "CREATE OR REPLACE FUNCTION public.pg_xact_status(xid8) RETURNS text LANGUAGE sql \
+           AS $$ SELECT 'committed'::text $$; \
+         ALTER DATABASE {DB} SET search_path = public, pg_catalog"
+    ))
+    .await
+    .expect("the database says so");
+    let metrics = Arc::new(Metrics::new().with_usage_ledger(true));
+    for _ in 0..3 {
+        metrics.usage_request("spc_b", ordo_api::CostClass::Sql, Some(1));
+    }
+    let tick = Duration::from_secs(1);
+    let sup = usage_flush_supervisor(DB, metrics, "r-lost", tick).await;
+    let failed = || async { (sup.health()["usage.flush"]["failures"] != 0).then_some(()) };
+    let failed = poll(WAIT, failed).await;
+    pool.rows(&format!(
+        "DROP TRIGGER refuse ON \"$usage_replica\"; \
+         ALTER DATABASE {DB} RESET search_path; DROP FUNCTION public.pg_xact_status(xid8)"
+    ))
+    .await
+    .unwrap();
+    assert!(failed.is_some(), "{}", sup.health());
+    let spaces = ["spc_b", "none", "none"];
+    let all = || async { (requests_written(&pool, spaces).await[0] == 3).then_some(()) };
+    let written = poll(WAIT, all).await;
+    let now = requests_written(&pool, spaces).await;
+    assert!(written.is_some(), "3 were counted, and written: {now:?}");
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Review of PR 302, finding 10. After a failover the id of a transaction the
+/// new server never got can be another's, so asking about the id is not enough.
+/// The row says which flush wrote it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_usage_row_says_which_flush_wrote_it() {
+    let pool = refusing_usage("ordo_usage_flush_mark", "nobody", false).await;
+    let row = |space: &str| ReplicaRow {
+        space: ChainSpace(space.into()),
+        period_start: 60,
+        period_end: 120,
+        replica: "r1".into(),
+        requests: [("sql".to_string(), 1)].into_iter().collect(),
+        rows_returned: 1,
+        worker_runs: 0,
+        state: ReplicaState::Open,
+        method_version: usage::METHOD_VERSION.to_string(),
+    };
+    for (space, flush, commits) in [("a", "f1", true), ("b", "f1", true), ("a", "f2", false)] {
+        let tx = pool.begin().await.unwrap();
+        usage::add_replica_in(&tx, &row(space), flush)
+            .await
+            .unwrap();
+        match commits {
+            true => tx.commit().await.unwrap(),
+            false => tx.rollback().await.unwrap(),
+        }
+    }
+    let there = |flush: &'static str| usage::flushed(&pool, "r1", 60, flush);
+    let mut first = there("f1").await.unwrap();
+    first.sort();
+    assert_eq!(first, ["a", "b"]);
+    assert!(there("f2").await.unwrap().is_empty(), "its commit is lost");
 }
 
 /// A replica that stops with counts it cannot write says which spaces they
@@ -549,7 +716,8 @@ async fn counts_still_unwritten_at_shutdown_are_a_gap() {
         .await
         .unwrap();
     assert_eq!(gaps.len(), 1, "{gaps:?}");
-    assert_eq!(gaps[0].target, "replica r-gap");
+    let of = &gaps[0].target;
+    assert!(of.starts_with("replica r-gap, process "), "{of}");
     assert!(gaps[0].reason.contains("4 rows"), "{gaps:?}");
     let none = usage::gaps_between(&pool, "spc_a", 0, u64::MAX).await;
     assert!(none.unwrap().is_empty());
@@ -856,6 +1024,8 @@ async fn a_periods_rows_reconstruct_what_the_test_issued() {
 /// A short, shared period on both the schedule claim and the period
 /// bucket (`usage::period_of`) is what lets the two passes land in
 /// different periods without the test forcing the clock.
+///
+/// Its pass also deletes the gaps past `ORDO_USAGE_GAPS_RETENTION_DAYS`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
     const DB: &str = "ordo_usage_rollup_continues";
@@ -868,6 +1038,13 @@ async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
         ))
         .await
         .unwrap();
+    }
+
+    let now = pool.now_secs().await.unwrap();
+    for at in [now - 401 * 86_400, now - 399 * 86_400] {
+        usage::record_gap(&pool, "spc_gaps", (at, at + 60), "r1", "a", at)
+            .await
+            .unwrap();
     }
 
     // Batch 1: 2 writes, 5 commands.
@@ -895,6 +1072,9 @@ async fn a_second_rollup_continues_from_chain_to_and_counts_nothing_twice() {
     })
     .await
     .expect("the first rollup never wrote a row");
+    let gaps = usage::gaps_between(&pool, "spc_gaps", 0, u64::MAX).await;
+    let kept: Vec<u64> = gaps.unwrap().iter().map(|g| g.recorded_at).collect();
+    assert_eq!(kept, [now - 399 * 86_400]);
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(first[0].writes, 2, "{first:?}");
     assert_eq!(first[0].rows_written, 5, "{first:?}");

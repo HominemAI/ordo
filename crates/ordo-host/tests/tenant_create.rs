@@ -2071,7 +2071,7 @@ async fn a_database_shared_with_a_live_tenant_is_not_dropped() {
         f.finish(&a, LATER).await,
         Ok(ordo_host::tenant_erased::Finished::Left { .. })
     ));
-    assert_eq!(f.sweep(LATER).await, Ok(0));
+    assert_eq!(f.sweep(LATER).await.expect("swept").dropped.len(), 0);
     assert!(
         database_exists(&h.pool, &db).await,
         "a live tenant's database was dropped"
@@ -2084,7 +2084,7 @@ async fn a_database_shared_with_a_live_tenant_is_not_dropped() {
     );
 
     delete_row(&h, "spc_sharer").await;
-    assert_eq!(f.sweep(LATER).await, Ok(1));
+    assert_eq!(f.sweep(LATER).await.expect("swept").dropped.len(), 1);
     assert!(!database_exists(&h.pool, &db).await);
     for id in [a.as_str(), "spc_sharer"] {
         assert!(
@@ -2107,7 +2107,7 @@ async fn a_failed_drop_is_retried_by_the_sweep() {
     // No credential for the label: the drop cannot be made.
     let blind = finisher(&h, Arc::new(ordo_exec::route::Installed::new()));
     assert!(blind.finish(&id, LATER).await.is_err());
-    assert_eq!(blind.sweep(LATER).await, Ok(0));
+    assert_eq!(blind.sweep(LATER).await.expect("swept").dropped.len(), 0);
     assert!(database_exists(&h.pool, &db).await);
     assert_eq!(
         tenants::lookup(&h.pool, &id).await.unwrap().unwrap().state,
@@ -2116,8 +2116,105 @@ async fn a_failed_drop_is_retried_by_the_sweep() {
     );
 
     let sweeper = finisher(&h, harness_credentials(true));
-    assert_eq!(sweeper.sweep(LATER).await, Ok(1));
+    assert_eq!(sweeper.sweep(LATER).await.expect("swept").dropped.len(), 1);
     assert!(!database_exists(&h.pool, &db).await);
+}
+
+/// Credentials that can be taken away and given back.
+struct Switched(
+    std::sync::atomic::AtomicBool,
+    Arc<dyn ordo_exec::route::DbCredentials>,
+);
+
+impl ordo_exec::route::DbCredentials for Switched {
+    fn password(&self, label: &str) -> Result<Option<String>, String> {
+        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            true => self.1.password(label),
+            false => Err(format!("no credential `{label}`")),
+        }
+    }
+}
+
+/// A deleted tenant's database that cannot be dropped was a line in one
+/// replica's log. It is on health, and 2 security events however long it lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_tenants_database_that_stays_is_2_security_events() {
+    use ordo_host::supervisor::{Plan, Supervisor};
+    const DB: &str = "ordo_tcreate_erased_events";
+    let h = harness(DB).await;
+    let (id, db) = made(&h, "Acme").await;
+    delete_row(&h, &id).await;
+    let held = Arc::new(Switched(false.into(), harness_credentials(true)));
+    let stream = Arc::new(ordo_secevent::Recorder::default());
+    let start = || async {
+        let job = ordo_host::tenant_erased::DeletedFinisher::new(
+            Arc::new(finisher(&h, held.clone())),
+            std::time::Duration::from_millis(200),
+            stream.clone(),
+        );
+        let space = ordo_crypto::SpaceId("spc_events".into());
+        let keys: Arc<dyn ordo_crypto::KeyProvider> =
+            Arc::new(ordo_crypto::TestProvider::with_space(&space.0));
+        Supervisor::start(
+            h.pool.clone(),
+            keys.clone(),
+            ordo_host::deploy::Deployment::empty(space.clone(), h.pool.clone(), keys)
+                .expect("an empty deployment"),
+            Arc::new(ordo_host::metrics::Metrics::new()),
+            space,
+            ordo_exec::PoolConfig {
+                db: DB.into(),
+                ..ordo_exec::PoolConfig::from_env()
+            },
+            Plan {
+                workers: vec![Arc::new(job)],
+                ..Plan::default()
+            },
+        )
+        .await
+        .expect("starts")
+    };
+    async fn until(sup: &Supervisor, done: fn(&Value) -> bool) -> bool {
+        for _ in 0..150 {
+            if done(&sup.health()["tenant.erased"]) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+    let sup = start().await;
+    let tried = until(&sup, |w| {
+        w["runs"].as_u64() > Some(3) && !w["not_done"].is_null()
+    });
+    assert!(tried.await, "{}", sup.health());
+    let shown = sup.health()["tenant.erased"].clone();
+    assert_eq!(shown["not_done"][0]["space"], id, "{shown}");
+    sup.shutdown(std::time::Duration::from_secs(5)).await;
+
+    // The replica that leads next drops it at its first try. It never saw it
+    // fail, and wrote nothing (review of PR 306).
+    held.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sup = start().await;
+    let done = until(&sup, |w| w["units"].as_u64() == Some(1)).await;
+    assert!(done, "{}", sup.health());
+    assert!(!database_exists(&h.pool, &db).await);
+    sup.shutdown(std::time::Duration::from_secs(5)).await;
+    let acts: Vec<String> = stream
+        .drain_all(ordo_commandlog::Timestamp(u64::MAX))
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            ordo_secevent::EventKind::CustodyAction { action } => Some(action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        acts,
+        [
+            format!("deleted-tenant-database-not-dropped {id}"),
+            format!("deleted-tenant-database-dropped {id}")
+        ]
+    );
 }
 
 /// **The drop waits for the replicas.** Until the grace has passed the
@@ -2141,9 +2238,9 @@ async fn the_drop_waits_out_its_grace() {
         f.finish(&id, 100).await,
         Ok(ordo_host::tenant_erased::Finished::Waiting { until: 120 })
     );
-    assert_eq!(f.sweep(100).await, Ok(0));
+    assert_eq!(f.sweep(100).await.expect("swept").dropped.len(), 0);
     assert!(database_exists(&h.pool, &db).await);
-    assert_eq!(f.sweep(120).await, Ok(1));
+    assert_eq!(f.sweep(120).await.expect("swept").dropped.len(), 1);
     assert!(!database_exists(&h.pool, &db).await);
 }
 

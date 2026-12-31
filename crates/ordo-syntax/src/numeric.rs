@@ -108,11 +108,35 @@ pub fn major_spelling(minor: i128, places: u8) -> String {
 /// decimal at all.
 ///
 /// This is a `decimal(p)`'s one wire spelling, which is also what Postgres
-/// prints for a `numeric` with scale `p`.
+/// prints for a `numeric` with scale `p`: no sign on a zero, no leading
+/// zero, and of any size (a `decimal` is not held in 64 bits).
 pub fn at_places(digits: &str, places: u8) -> Option<String> {
-    minor_units(digits, places)
-        .ok()
-        .map(|m| major_spelling(i128::from(m), places))
+    let (neg, body) = match digits.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, digits),
+    };
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    if int.is_empty()
+        || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+        || (body.contains('.') && frac.is_empty())
+    {
+        return None;
+    }
+    let (int, frac) = (int.trim_start_matches('0'), frac.trim_end_matches('0'));
+    let places = usize::from(places);
+    if frac.len() > places {
+        return None;
+    }
+    let sign = if neg && !(int.is_empty() && frac.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
+    let int = if int.is_empty() { "0" } else { int };
+    Some(match places {
+        0 => format!("{sign}{int}"),
+        _ => format!("{sign}{int}.{frac:0<places$}"),
+    })
 }
 
 /// How many places a decimal spelling carries once trailing zeros after
@@ -160,6 +184,23 @@ mod tests {
         assert_eq!(at_places("0.08", 4).as_deref(), Some("0.0800"));
         assert_eq!(at_places("-1", 2).as_deref(), Some("-1.00"));
         assert_eq!(at_places("0.00001", 4), None);
+        // One spelling for one value.
+        for same in ["10.5", "10.50", "10.500", "010.5"] {
+            assert_eq!(at_places(same, 2).as_deref(), Some("10.50"), "{same}");
+        }
+        for zero in ["0", "-0", "-0.0", "0.000"] {
+            assert_eq!(at_places(zero, 2).as_deref(), Some("0.00"), "{zero}");
+        }
+        assert_eq!(at_places("-0.5", 0), None);
+        assert_eq!(at_places("-7.0", 0).as_deref(), Some("-7"));
+        assert_eq!(
+            at_places("99999999999999999999.5", 2).as_deref(),
+            Some("99999999999999999999.50"),
+            "past 64 bits"
+        );
+        for not in ["", "-", ".5", "1.", "1e3", "x"] {
+            assert_eq!(at_places(not, 2), None, "{not}");
+        }
         assert_eq!(significant_places("29.90"), Some(1));
         assert_eq!(significant_places("30.00"), Some(0));
     }

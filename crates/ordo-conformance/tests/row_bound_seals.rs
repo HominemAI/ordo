@@ -341,6 +341,8 @@ fn a_key_is_found_by_the_value_it_was_stored_as() {
         ("money(2)", "2", "2", "2.00", "0.02"),
         ("money", "7", "7", "7.00", "8"),
         ("decimal(4)", "0.1", "0.1", "0.1000", "0.01"),
+        ("decimal(2)", "10.50", "10.50", "10.500", "10.51"),
+        ("decimal(2)", "0", "0", "-0.0", "0.01"),
         ("int", "-3", "-3", "-3", "3"),
         ("duration(h)", "\"2d\"", "2d", "\"48h\"", "\"2h\""),
         (
@@ -423,4 +425,69 @@ fn a_key_is_found_by_the_value_it_was_stored_as() {
             assert!(e.starts_with("not_found"), "{at}: {e}");
         }
     }
+}
+
+/// **A sealed decimal key has one spelling.** `10.50` and `10.500` are one
+/// value, so a second row of it is a duplicate, by a create and by a `set`.
+/// Sealed as they were written, both rows stayed. More places than the field
+/// holds are refused, as in an open column.
+#[test]
+fn a_sealed_decimal_key_has_no_second_spelling() {
+    let mut said = Vec::new();
+    for words in ["sealed indexed unique", "unique"] {
+        let f = Fixture::from_source(
+            &format!(
+                "domain v @ 1.0.0\n\nentity rates (key: rat) {{\n  k: decimal(2) {words}\n  \
+                 tag: text\n}}\n\n\
+                 op move($i: id, $k: decimal(2)) =\n  \
+                 set rates {{ id: $i, k: $k }}\n\n\
+                 op add($tag: text, $k: decimal(2)) =\n  set rates {{ tag: $tag, k: $k }}\n\n\
+                 op find($k: decimal(2)) unbounded =\n  rates(k == $k)[tag]\n"
+            ),
+            "",
+        )
+        .unwrap_or_else(|e| panic!("{words}: {e}"));
+        let pg = db(&format!("ordo_seals_spelling_{}", words.len()));
+        f.reset(&pg).expect("fresh");
+        let mut log = WriteLog::new();
+        let mut c = String::new();
+        for (tag, k) in [("a", "10.50"), ("zero", "0"), ("c", "3")] {
+            let call = format!("add($tag: \"{tag}\", $k: {k})");
+            let made = f
+                .run_write_as(&pg, &mut log, &call, ANA)
+                .unwrap_or_else(|e| panic!("{words}: {call}: {e}"));
+            c = made[0]["created"].as_str().expect("an id").to_string();
+        }
+        for (k, tag) in [
+            ("10.5", "a"),
+            ("10.50", "a"),
+            ("10.500", "a"),
+            ("0", "zero"),
+            ("-0.0", "zero"),
+            ("-0", "zero"),
+        ] {
+            assert_eq!(
+                f.run_case(&pg, &format!("find($k: {k})")).expect("reads"),
+                serde_json::json!([{ "tag": tag }]),
+                "{words}: {k}"
+            );
+        }
+        let mut refused = |call: &str| {
+            let e = f
+                .run_write_as(&pg, &mut log, call, ANA)
+                .err()
+                .unwrap_or_else(|| panic!("{words}: `{call}` was accepted"));
+            e.split([':', '\n']).next().unwrap_or_default().to_string()
+        };
+        said.push(
+            [
+                format!("move($i: \"{c}\", $k: 10.500)"),
+                format!("move($i: \"{c}\", $k: -0.0)"),
+                format!("move($i: \"{c}\", $k: 10.505)"),
+            ]
+            .map(|call| refused(&call)),
+        );
+    }
+    assert_eq!(said[0], said[1], "sealed and open refuse alike");
+    assert_eq!(said[0][..2], ["conflicting_identity"; 2], "a duplicate");
 }

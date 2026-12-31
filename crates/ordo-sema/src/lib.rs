@@ -1486,34 +1486,34 @@ fn read_money_by_clause<T>(
 /// What a sealed field seals: the text Postgres prints for the value in an
 /// open column, so an opened value is decoded as an open one is. Money is its
 /// minor units and a duration its count, as their columns hold them. A
-/// decimal has the field's places. `None`: null, which seals nothing.
+/// decimal has exactly the field's places, so `10.5` and `10.500` are one key,
+/// and `-0.0` is `0`. `None`: null, which seals nothing. `Err`: a decimal with
+/// more places than the field, which is refused as an open one is.
 ///
 /// A sealed key's digest is taken over this text on every path: the write that
 /// stores it, and the condition that looks for it.
-pub fn sealed_text(ty: ScalarTy, v: &CreateVal) -> Option<String> {
-    Some(match v {
-        CreateVal::Null => return None,
+pub fn sealed_text(ty: ScalarTy, v: &CreateVal) -> Result<Option<String>, String> {
+    let decimal = |digits: &str, p: u8| {
+        ordo_syntax::numeric::at_places(digits, p).ok_or_else(|| {
+            format!(
+                "`{digits}` does not fit `decimal({p})`; storing it would round, and nothing \
+                 rounds implicitly. Write `round(x, {p})`"
+            )
+        })
+    };
+    Ok(Some(match v {
+        CreateVal::Null => return Ok(None),
         CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
         CreateVal::Bool(b) => b.to_string(),
         CreateVal::Int(n) => match ty {
-            ScalarTy::Decimal(p) => at_places(&n.to_string(), p),
+            ScalarTy::Decimal(p) => decimal(&n.to_string(), p)?,
             _ => n.to_string(),
         },
         CreateVal::Decimal(d) => match ty {
-            ScalarTy::Decimal(p) => at_places(d, p),
+            ScalarTy::Decimal(p) => decimal(d, p)?,
             _ => d.clone(),
         },
-    })
-}
-
-/// A decimal's digits with zeros up to `p` places, as `numeric(_, p)` prints
-/// them. It has no more: the slot refused one that would round.
-fn at_places(digits: &str, p: u8) -> String {
-    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
-    match p {
-        0 => whole.to_string(),
-        p => format!("{whole}.{part:0<width$}", width = usize::from(p)),
-    }
+    }))
 }
 
 /// What the name of a parameter an author declared money is bound under a
@@ -6407,7 +6407,9 @@ impl<'a> Binder<'a> {
             Expr::DateLit { y, m, d, .. } => CreateVal::Text(format!("{y:04}-{m:02}-{d:02}")),
             at => CreateVal::Text(at.instant_text().ok_or_else(refused)?),
         };
-        sealed_text(ty, &held).ok_or_else(refused)
+        sealed_text(ty, &held)
+            .map_err(|why| err("implicit_rounding", span, why))?
+            .ok_or_else(refused)
     }
 
     /// The blind-index path for a sealed-indexed field under `==`. Returns

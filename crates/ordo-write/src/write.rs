@@ -2332,7 +2332,7 @@ impl Fixture {
             let Some(v) = vals.get_mut(&f.name) else {
                 continue;
             };
-            let plain = match sealed_text(f.ty.value_ty(), &v.gate) {
+            let plain = match sealed_plain(entity, f, &v.gate)? {
                 Some(t) => t,
                 // A null PAYLOAD is a null column — there is nothing to
                 // seal. Its blind INDEX is not null: it digests the
@@ -4003,7 +4003,7 @@ impl Fixture {
                 f.name
             ));
         }
-        let plain = match sealed_text(f.ty.value_ty(), &v.gate) {
+        let plain = match sealed_plain(&e.name, f, &v.gate)? {
             Some(t) => t,
             // Deliberately NOT the null sentinel, and no longer `= NULL`.
             // The sentinel makes null a comparable digest, so addressing
@@ -4906,7 +4906,7 @@ impl Fixture {
             }
             let v = fit_json(&e.name, f, eval_expr(expr, params, caller)?)?;
             if f.sealed {
-                match sealed_text(f.ty.value_ty(), &v.gate) {
+                match sealed_plain(&e.name, f, &v.gate)? {
                     None => {
                         parts.push(format!("{} = NULL", q_ident(&f.column())));
                         if f.indexed {
@@ -5056,6 +5056,16 @@ fn fit_json(entity: &str, f: &ordo_schema::Field, v: EvaledVal) -> Result<Evaled
             f.name
         )),
     }
+}
+
+/// The text a sealed field seals and digests ([`sealed_text`]).
+fn sealed_plain(
+    entity: &str,
+    f: &ordo_schema::Field,
+    v: &CreateVal,
+) -> Result<Option<String>, WriteFail> {
+    sealed_text(f.ty.value_ty(), v)
+        .map_err(|why| refuse!("implicit_rounding: `{entity}.{}`: {why}", f.name))
 }
 
 /// A literal, or a parameter bound to one, in the units `f`'s column stores

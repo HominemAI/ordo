@@ -44,53 +44,12 @@ pub fn owner_only(name: &str) -> bool {
         || name == crate::bucket_ops::ATTACH_BUCKET
         // Detaching is the same decision run back (owner, 2026-10-05).
         || name == crate::bucket_ops::DETACH_BUCKET
-        // 18l. Owner, and then narrower still: `DeploymentOps::apply` refuses
-        // unless the bound space is the platform's own, because this list
-        // decides a ROLE and the question here is also WHOSE deployment.
-        // A manager administers who may do what inside a space; replacing
-        // the program every space runs is not that.
-        || name == crate::apply_op::APPLY
         // G1 to G3: the program's history, its rollback and its preview
         // are the deployment's, on `APPLY`'s terms.
         || crate::deploy_ops::OPS.contains(&name)
-        // Between Ordo deployments (`plan-federation-grants.md` §4): the
-        // deployment's, on `APPLY`'s terms. Another deployment reaches the
-        // two it calls only through the door for other deployments
-        // (`crate::peer_door`), as itself, never through a role.
-        || crate::peer_ops::OPS.contains(&name)
-        // Staging clones (`plan-versions.md` §3.4): the deployment's, on
-        // `APPLY`'s terms. A clone discloses a tenant, masked.
-        || crate::clones::OPS.contains(&name)
-        // Dev branches (`plan-versions.md` §3.3): the deployment's, on
-        // `APPLY`'s terms. Deleting one drops its tenant's database.
-        || crate::branches::OPS.contains(&name)
-        // The signed rehearsal (§3.2, 12b): the deployment's, on `APPLY`'s
-        // terms. A `clone.readers` person may also rehearse (Q12): the
-        // door lets them, not a role.
-        || crate::rehearsals::OPS.contains(&name)
-        // Maintenance windows (owner, 2026-11-04): the app developer's
-        // contract with each tenant, set by the deployment owner on
-        // `APPLY`'s terms. A tenant has no say in them through Ordo.
-        || crate::window_ops::OPS.contains(&name)
-        // Tenant builds (versions increment 16): the deployment's, on
-        // `APPLY`'s terms.
-        || crate::tenant_builds::OPS.contains(&name)
-        // 17aa. Owner, and then narrower still for `APPLY`'s exact reason:
-        // `TenantOps::create` refuses unless the bound space is the
-        // platform's own. Creating the next tenant decides who the
-        // deployment serves and who pays for it, which is not the
-        // administration of a space that already exists.
-        || name == crate::tenant_ops::CREATE
-        || name == crate::reap_op::REAP
-        // E3. Who is in a space, and at what level, is the owner's to
-        // decide. See `crate::member_ops` for why a manager may not.
-        || crate::member_ops::OPS.contains(&name)
         // 27ar. Pausing a tenant is a deployment operation (owner,
         // 2026-10-05), and the two answer only in its own space.
         || crate::pause::deployment_scoped(name)
-        // L1 (owner, 2026-10-09). A tenant's own sign-in providers are its
-        // owner's to add, change, retire and read.
-        || crate::tenant_providers::OPS.contains(&name)
 }
 
 /// The roles that reach a platform op when nothing else names it: no access

@@ -28,10 +28,7 @@ impl PlatformOps {
         caller: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
         let name = op.name.as_str();
-        if crate::deploy_ops::OPS.contains(&name)
-            && name != crate::apply_op::APPLY
-            && !crate::branches::OPS.contains(&name)
-        {
+        if crate::deploy_ops::OPS.contains(&name) {
             return match self.apply_ops() {
                 Ok(ops) => {
                     crate::deploy_ops::execute_boxed(ops, self.peers(), name, space, bound, caller)
@@ -51,15 +48,6 @@ impl PlatformOps {
             );
         }
         Box::pin(self.execute_all(op, space, bound, caller))
-    }
-
-    /// Put the stored input caps (`limits.*`, 2026-11-25) in force before an
-    /// evolution op checks a reason or a name. A deployment with no apply
-    /// state holds the defaults.
-    async fn refresh_input_caps(&self) {
-        if let Ok(ops) = self.apply_ops() {
-            let _ = crate::input_caps::refresh(&ops.pool).await;
-        }
     }
 
     /// The platform ops no family declares ([`super::families`]), but the
@@ -93,24 +81,6 @@ impl PlatformOps {
             }
             crate::bucket_ops::ATTACH_BUCKET => self.buckets()?.attach(space, bound, caller).await,
             crate::bucket_ops::DETACH_BUCKET => self.buckets()?.detach(space, caller).await,
-            // `ordo apply --branch` (`plan-versions.md` §3.3): the apply's
-            // own op, with the tenant ops to make the branch's tenant.
-            crate::apply_op::APPLY if crate::branches::names_branch(bound) => {
-                let out = crate::branches::apply_op(
-                    self.apply_ops()?,
-                    self.peers(),
-                    self.tenant_ops()?,
-                    space,
-                    bound,
-                    caller,
-                )
-                .await;
-                self.refresh_branch_access().await;
-                out
-            }
-            crate::apply_op::APPLY => {
-                crate::apply_op::apply(self.apply_ops()?, self.peers(), space, bound, caller).await
-            }
             _ => self.execute_versions(op, space, bound, caller).await,
         }
     }
@@ -140,7 +110,7 @@ impl PlatformOps {
         Ok(out)
     }
 
-    /// [`Self::execute_all`]'s next arms: peers, branches, versions, clones, tenants and pausing.
+    /// [`Self::execute_all`]'s next arms: versions and pausing.
     async fn execute_versions(
         &self,
         op: &OpSpec,
@@ -149,25 +119,6 @@ impl PlatformOps {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         match op.name.as_str() {
-            crate::peer_ops::SET_GRANTEE => self.peer_set_grantee(space, bound, caller).await,
-            name if crate::peer_ops::OPS.contains(&name) => {
-                wired(&self.peer, "the ops between deployments", "for them")?
-                    .execute(name, space, bound, caller)
-                    .await
-            }
-            name if crate::branches::OPS.contains(&name) => {
-                let out = crate::branches::execute(
-                    self.apply_ops()?,
-                    self.reap.as_deref(),
-                    name,
-                    space,
-                    bound,
-                    caller,
-                )
-                .await;
-                self.refresh_branch_access().await;
-                out
-            }
             name if crate::deploy_ops::OPS.contains(&name) => {
                 crate::deploy_ops::execute_boxed(
                     self.apply_ops()?,
@@ -179,33 +130,6 @@ impl PlatformOps {
                 )
                 .await
             }
-            name if crate::clones::OPS.contains(&name) => {
-                self.refresh_input_caps().await;
-                wired(&self.clones, "the clone ops", "for them")?
-                    .execute(self.peers(), name, space, bound, caller)
-                    .await
-            }
-            name if crate::rehearsals::OPS.contains(&name) => {
-                self.refresh_input_caps().await;
-                let clones = wired(&self.clones, "the rehearsal ops", "for them")?;
-                crate::rehearsals::execute(
-                    &clones.apply,
-                    clones.keys.as_ref(),
-                    name,
-                    space,
-                    bound,
-                    caller,
-                )
-                .await
-            }
-            name if crate::tenant_builds::OPS.contains(&name) => {
-                self.refresh_input_caps().await;
-                crate::tenant_builds::execute(self.apply_ops()?, name, space, bound, caller).await
-            }
-            name if crate::window_ops::OPS.contains(&name) => {
-                self.refresh_input_caps().await;
-                crate::window_ops::execute(self.apply_ops()?, name, space, bound, caller).await
-            }
             // The tenant moves itself off a revoked version: bound to the
             // tenant, granted to the roles the app developer names.
             crate::revoked_moves::MOVE_SELF => {
@@ -215,8 +139,6 @@ impl PlatformOps {
             crate::revoked_moves::VERSION_SELF => {
                 crate::revoked_moves::version(self.apply_ops()?, space).await
             }
-            crate::tenant_ops::CREATE => self.tenant_ops()?.create(space, bound, caller).await,
-            crate::reap_op::REAP => self.reap_ops()?.reap(space, bound, caller).await,
             name if crate::pause::OPS.contains(&name) => {
                 self.pause_ops()?.execute(name, space, bound, caller).await
             }
@@ -224,7 +146,7 @@ impl PlatformOps {
         }
     }
 
-    /// [`Self::execute_all`]'s last arms: people, profiles, membership, providers and consent.
+    /// [`Self::execute_all`]'s last arms: leaving and consent.
     async fn execute_people(
         &self,
         op: &OpSpec,
@@ -233,22 +155,6 @@ impl PlatformOps {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         match op.name.as_str() {
-            // G5: who is in a tenant and what they may do.
-            name if crate::people_ops::OPS.contains(&name) => {
-                let state = crate::people_ops::PeopleState {
-                    members: &self.members,
-                    grants: self.grants.as_ref(),
-                    delegations: &self.delegations,
-                    now: self.now.as_ref(),
-                    engine: &|| self.engine(),
-                };
-                crate::people_ops::execute(&state, name, space, bound, caller).await
-            }
-            name if crate::profile_ops::OPS.contains(&name) => {
-                wired(&self.profiles, "the profile ops", "for them")?
-                    .execute(name, space, bound, caller)
-                    .await
-            }
             name if crate::release_ops::OPS.contains(&name) => {
                 // A tenant keeps an owner who signs in without its own
                 // providers (`plan-tenant-providers.md` §8).
@@ -263,29 +169,6 @@ impl PlatformOps {
                         .await
                     }
                     None => ops.execute(name, space, bound, caller).await,
-                }
-            }
-            name if crate::member_ops::OPS.contains(&name) => {
-                let ops = self.member_ops()?;
-                let tc = self.tenant_connections.get().filter(|t| t.enabled);
-                let change = crate::tenant_providers::TenantConnections::member_change(name, bound);
-                match (tc, change) {
-                    (Some(tc), Some(without)) => {
-                        tc.guarded(space, without, false, || {
-                            ops.execute(name, space, bound, caller)
-                        })
-                        .await
-                    }
-                    _ => ops.execute(name, space, bound, caller).await,
-                }
-            }
-            name if crate::tenant_providers::OPS.contains(&name) => {
-                match self.tenant_connections.get() {
-                    Some(tc) => tc.execute(name, space, bound, caller).await,
-                    None => Err(ExecError::new(
-                        ordo_api::ErrorCode::TenantRefused,
-                        crate::tenant_providers::off_message(),
-                    )),
                 }
             }
             name if crate::consent::OPS.contains(&name) => {
@@ -304,7 +187,7 @@ impl PlatformOps {
     /// The granter is asked once, for that person, from `space`: it checks
     /// they own the space they name there and writes its row. Nothing is
     /// written here, and the granter's refusal is the answer.
-    async fn peer_set_grantee(
+    pub(super) async fn peer_set_grantee(
         &self,
         space: &str,
         bound: &BoundParams,

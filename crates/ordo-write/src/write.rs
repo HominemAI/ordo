@@ -5059,13 +5059,14 @@ fn fit_json(entity: &str, f: &ordo_schema::Field, v: EvaledVal) -> Result<Evaled
 }
 
 /// The text a sealed field seals and digests ([`sealed_text`]).
+/// A value that does not fit was refused at registration or at the door, as
+/// in `fit_scaled_literals`, so one that reaches here is a fault: internal.
 fn sealed_plain(
     entity: &str,
     f: &ordo_schema::Field,
     v: &CreateVal,
 ) -> Result<Option<String>, WriteFail> {
-    sealed_text(f.ty.value_ty(), v)
-        .map_err(|why| refuse!("implicit_rounding: `{entity}.{}`: {why}", f.name))
+    sealed_text(f.ty.value_ty(), v).map_err(|why| refuse!("internal: `{entity}.{}`: {why}", f.name))
 }
 
 /// A literal, or a parameter bound to one, in the units `f`'s column stores

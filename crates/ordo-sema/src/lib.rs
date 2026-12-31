@@ -1470,7 +1470,7 @@ fn read_money<T>(
     };
     match bind(&every) {
         Err(why)
-            if why.code != "implicit_rounding"
+            if why.code == "money_places_mismatch"
                 && params.iter().any(|(n, _)| part(n) != every(n)) =>
         {
             bind(&part).map_err(|_| why)
@@ -7474,6 +7474,21 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
                  `avg` produce decimal at scale 12; write {places}`round(x, 0)`, \
                  `floor(x)` or `ceil(x)` to say how it converts",
                 declared.spelled()
+            ),
+        ));
+    }
+    if let (Int, Money(p)) = (declared, got) {
+        let write = match p {
+            0 => "`int(x)`",
+            _ => "`round(x, 0)`, `floor(x)` or `ceil(x)`",
+        };
+        return Err(err(
+            "param_type_mismatch",
+            span,
+            format!(
+                "a `{}` does not land in an `int` slot on its own: an amount is not a count. \
+                 Write {write} to say it is one",
+                got.spelled()
             ),
         ));
     }

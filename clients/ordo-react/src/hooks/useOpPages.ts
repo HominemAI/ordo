@@ -46,6 +46,12 @@ export interface ExhaustOptions {
   readonly publishEvery?: number;
 }
 
+/** What was asked for during a live reload, to run when it ends. */
+interface Owed {
+  readonly page?: true;
+  readonly walk?: { readonly maxPages: number | undefined; readonly options: ExhaustOptions };
+}
+
 export interface UseOpPages<R = Row> {
   readonly rows: readonly R[];
   /** Changes every time `rows` does, even when `rows` keeps its reference as `more()` appends. */
@@ -75,14 +81,23 @@ export interface UseOpPages<R = Row> {
    */
   readonly restarted: Refusal | null;
   readonly stale: boolean;
-  /** Fetch the next page. No-op once `hasMore` is false. */
+  /**
+   * Fetch the next page. No-op once `hasMore` is false, or while a page is in
+   * flight. Asked during a live reload, it is read after it, and `loading`
+   * is true until then.
+   */
   readonly more: () => void;
-  /** Drop the cursor and start again from page one. */
+  /**
+   * Drop the rows and the cursor, and start again from page one: `more()`
+   * reads it. A read in flight is let go, so no answer asked for before the
+   * restart is shown after it.
+   */
   readonly restart: () => void;
   /**
    * Page to exhaustion: stops only on a missing `next`. The rows so far show
    * every `publishEvery` pages; a signal stops the walk with what it has. A
-   * call while a page or a reload is in flight does nothing.
+   * call while a page is in flight does nothing; one during a live reload
+   * runs after it. `restart()` ends the walk.
    */
   readonly exhaust: (maxPages?: number, options?: ExhaustOptions) => void;
   readonly refinement: RefinementSurface;
@@ -121,21 +136,90 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
   const onDevice = answer.plan.use;
   const signal = useLive(op, params, enabled && !onDevice, options, refine);
 
-  const [state, setState] = useState<PageState<R>>(() => emptyPageState<R>());
+  const [state, setShown] = useState<PageState<R>>(() => emptyPageState<R>());
   const [loading, setLoading] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const [restarted, setRestarted] = useState<Refusal | null>(null);
   const [error, setError] = useState<OrdoNetworkError | null>(null);
 
   const key = useMemo(() => JSON.stringify([params ?? null, refine ?? null]), [params, refine]);
+  // The listing as last set, which a render may not have shown yet. A read
+  // that ends and starts the next one in the same turn needs this one.
   const stateRef = useRef(state);
-  stateRef.current = state;
-  const busy = useRef(false);
+  const setState = useCallback((next: PageState<R>) => {
+    stateRef.current = next;
+    setShown(next);
+  }, []);
+  /** The read in flight, or `null`. An answer to any other read is dropped. */
+  const reading = useRef<AbortController | null>(null);
+  /**
+   * Whether that read is a live reload, which does not show as `loading`. A
+   * page asked for meanwhile is `owed`, and read when the reload ends: a
+   * caller that follows `loading` would never know to ask again.
+   */
+  const reloading = useRef(false);
+  const owed = useRef<Owed>({});
 
   const call = useMemo(() => ({ params: params ?? {}, refine }), [params, refine]);
 
   const dirty = useRef(false);
   const reloadRef = useRef<() => void>(() => undefined);
+  const moreRef = useRef<() => void>(() => undefined);
+  const exhaustRef = useRef<UseOpPages['exhaust']>(() => undefined);
+
+  /** Take the slot for one read. `null` when another holds it. */
+  const begin = useCallback((live: boolean): AbortController | null => {
+    if (reading.current) return null;
+    reloading.current = live;
+    return (reading.current = new AbortController());
+  }, []);
+
+  /** Keep a page asked for during a live reload until the reload ends. */
+  const owe = useCallback((ask: Owed) => {
+    if (!reloading.current) return;
+    owed.current = { ...owed.current, ...ask };
+    setLoading(true);
+  }, []);
+
+  /**
+   * The read `mine` ended. The page the caller is owed goes first, so steady
+   * signals cannot hold up a walk; a signal that arrived meanwhile stays
+   * owed one more reload after it.
+   */
+  const finish = useCallback((mine: AbortController) => {
+    if (reading.current !== mine) return;
+    reading.current = null;
+    reloading.current = false;
+    setLoading(false);
+    const { walk, page } = owed.current;
+    owed.current = {};
+    // A walk to the end covers a single page, whichever was asked for last.
+    if (walk && !walk.options.signal?.aborted) exhaustRef.current(walk.maxPages, walk.options);
+    else if (page) moreRef.current();
+    if (dirty.current && !reading.current) {
+      dirty.current = false;
+      reloadRef.current();
+    }
+  }, []);
+
+  /**
+   * Start the listing again from nothing. A read in flight was asked before
+   * this, so its answer may be older than the write that led here, or belong
+   * to other params: it is let go, and does not hold up the next read.
+   */
+  const startAgain = useCallback(() => {
+    const dropped = reading.current;
+    reading.current = null;
+    reloading.current = false;
+    owed.current = {};
+    dropped?.abort();
+    dirty.current = false;
+    setState(emptyPageState<R>());
+    setLoading(false);
+    setRefusal(null);
+    setRestarted(null);
+    setError(null);
+  }, [setState]);
 
   /** A revoking refusal empties the listing and, on a synced op, the device. */
   const revoked = useCallback(
@@ -144,22 +228,28 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
       setState(emptyPageState<R>());
       if (deviceCopy && isSyncable(op)) void deviceCopy.revokeOp(op.op);
     },
-    [deviceCopy, op],
+    [deviceCopy, op, setState],
   );
 
-  /** A read that got no answer is the hook's `error`; anything else is a bug and stays thrown. */
-  const failed = useCallback((e: unknown) => {
+  /**
+   * A read that got no answer is the hook's `error`; anything else is a bug
+   * and stays thrown. A dropped read was aborted, and says nothing.
+   */
+  const failed = useCallback((e: unknown, mine: AbortController) => {
+    if (reading.current !== mine) return;
     if (!(e instanceof OrdoNetworkError)) throw e;
     setError(e);
   }, []);
 
   const more = useCallback(() => {
-    if (onDevice || busy.current || !stateRef.current.hasMore) return;
-    busy.current = true;
+    if (onDevice || !stateRef.current.hasMore) return;
+    const mine = begin(false);
+    if (!mine) return owe({ page: true });
     setLoading(true);
     void (async () => {
       try {
-        const step = await nextPage<R>(client, opName, stateRef.current, call);
+        const step = await nextPage<R>(client, opName, stateRef.current, { ...call, signal: mine.signal });
+        if (reading.current !== mine) return;
         setError(null);
         setState(step.state);
         if (step.status === 'restart') {
@@ -174,17 +264,13 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
           setRefusal(null);
         }
       } catch (e) {
-        failed(e);
+        failed(e, mine);
       } finally {
-        busy.current = false;
-        setLoading(false);
-        if (dirty.current) {
-          dirty.current = false;
-          reloadRef.current();
-        }
+        finish(mine);
       }
     })();
-  }, [client, opName, call, onDevice, revoked, failed]);
+  }, [client, opName, call, onDevice, revoked, failed, begin, owe, finish, setState]);
+  moreRef.current = more;
 
   /**
    * A live invalidation: read again what is already on screen. The same
@@ -194,68 +280,72 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
    */
   const reload = useCallback(() => {
     if (onDevice) return;
-    if (busy.current) {
+    // Nothing on screen and nothing on its way: nothing to read again.
+    if (!reading.current && stateRef.current.pagesFetched === 0) return;
+    const mine = begin(true);
+    if (!mine) {
       // A fetch is in flight. One more pass after it covers every signal
       // that arrived meanwhile, however many there were.
       dirty.current = true;
       return;
     }
-    if (stateRef.current.pagesFetched === 0) return;
-    busy.current = true;
     void (async () => {
       try {
         const pages = Math.max(1, stateRef.current.pagesFetched);
-        const step = await collectAll<R>(client, opName, { ...call, maxPages: pages });
+        const step = await collectAll<R>(client, opName, { ...call, maxPages: pages, signal: mine.signal });
+        if (reading.current !== mine) return;
         setError(null);
         if (step.status === 'page') {
           // The same rows keep the array on screen (L4).
-          setState((old) => (sameRows(old.rows, step.state.rows) ? { ...step.state, rows: old.rows } : step.state));
+          const old = stateRef.current.rows;
+          setState(sameRows(old, step.state.rows) ? { ...step.state, rows: old } : step.state);
           setRefusal(null);
         } else if (step.status === 'restart') {
           setState(step.state);
           setRestarted(step.refusal);
         } else {
+          // The page owed would meet the same refusal.
+          owed.current = {};
           setRefusal(step.refusal);
           revoked(step.refusal);
         }
       } catch (e) {
-        failed(e);
+        failed(e, mine);
       } finally {
-        busy.current = false;
-        if (dirty.current) {
-          dirty.current = false;
-          reloadRef.current();
-        }
+        finish(mine);
       }
     })();
-  }, [client, opName, call, onDevice, revoked, failed]);
+  }, [client, opName, call, onDevice, revoked, failed, begin, finish, setState]);
   reloadRef.current = reload;
 
-  const restart = useCallback(() => {
-    setState(emptyPageState<R>());
-    setRefusal(null);
-    setRestarted(null);
-    setError(null);
-  }, []);
+  const restart = startAgain;
 
   const exhaust = useCallback(
     (maxPages?: number, options: ExhaustOptions = {}) => {
       if (onDevice) return;
       // One walk at a time: a page or a reload in flight would interleave
       // with it and append rows twice (M4).
-      if (busy.current) return;
-      busy.current = true;
+      const mine = begin(false);
+      if (!mine) return owe({ walk: { maxPages, options } });
+      // Two ways to end the walk: the caller's signal, which keeps the rows
+      // so far, and a restart, which drops them.
+      const stop = () => mine.abort();
+      if (options.signal?.aborted) stop();
+      options.signal?.addEventListener('abort', stop, { once: true });
       setLoading(true);
       void (async () => {
         try {
           const step = await collectAll<R>(client, opName, {
             ...call,
             ...(maxPages ? { maxPages } : {}),
-            ...(options.signal ? { signal: options.signal } : {}),
+            signal: mine.signal,
             ...(options.publishEvery ? { publishEvery: options.publishEvery } : {}),
             // The rows so far show while the walk goes on.
-            onProgress: (so) => setState(so),
+            onProgress: (so) => {
+              if (reading.current === mine) setState(so);
+            },
           });
+          if (reading.current !== mine) return;
           setError(null);
           setState(step.state);
           if (step.status === 'restart') setRestarted(step.refusal);
@@ -264,24 +354,28 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
             revoked(step.refusal);
           } else setRefusal(null);
         } catch (e) {
-          failed(e);
+          failed(e, mine);
         } finally {
-          busy.current = false;
-          setLoading(false);
+          options.signal?.removeEventListener('abort', stop);
+          finish(mine);
         }
       })();
     },
-    [client, opName, call, onDevice, revoked, failed],
+    [client, opName, call, onDevice, revoked, failed, begin, owe, finish, setState],
   );
+  exhaustRef.current = exhaust;
 
   // A parameter change is a different listing, so the cursor from the old one
   // is meaningless — carrying it over would seek into another result set.
+  // Only a change: strict mode runs effects twice on mount, and starting
+  // again then would let go of the first page with nothing to ask for it.
+  const listed = useRef(`${opName}:${key}`);
   useEffect(() => {
-    setState(emptyPageState<R>());
-    setRefusal(null);
-    setRestarted(null);
-    setError(null);
-  }, [key, opName]);
+    const id = `${opName}:${key}`;
+    if (listed.current === id) return;
+    listed.current = id;
+    startAgain();
+  }, [key, opName, startAgain]);
 
   const first = useRef('');
   const beforeOpen = useRef(false);

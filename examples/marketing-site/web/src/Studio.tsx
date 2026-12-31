@@ -750,7 +750,8 @@ function CampaignDetail(ctx: Context & { row: Row; close: () => void }) {
       <p>{text(ctx.row['brief'])}</p>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
-      <button type="button" disabled={busy} onClick={() => void act(async () => {
+      {/* Off until the list is read: it inspects the files listed, and a list being read again is empty. */}
+      <button type="button" disabled={busy || files.loading || files.hasMore} onClick={() => void act(async () => {
         if (files.rows.length > 32) throw new Error('Inspect at most 32 files at a time.');
         const inspected: { name: string; type: string; size: number }[] = [];
         for (const row of files.rows) {

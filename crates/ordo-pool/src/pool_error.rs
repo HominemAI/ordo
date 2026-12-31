@@ -189,6 +189,12 @@ pub enum PoolError {
     /// told what [`PoolError::Saturated`] tells it. A queue with work of many
     /// spaces leaves this one's for a moment and goes on with the rest.
     SpaceSaturated,
+    /// **The keys this server holds are too old to seal with**
+    /// ([`crate::settings::KEYS_MAX_AGE`]), so nothing was written. Busy: the
+    /// same request can be sent again, here or to another server, and lands
+    /// once the keys have been read. The detail's cause is the provider's own
+    /// `ordo_crypto::KeyError`.
+    KeysTooOld(DbDetail),
     /// **The arithmetic, not the server.** `/ 0` is a typed runtime error
     /// uniform with `mod(a, 0)` (DL §2, Division), and `int`/`money`
     /// overflow is a typed runtime error rather than wraparound (DL §2,
@@ -375,13 +381,16 @@ impl PoolError {
     /// for [`PoolError::Db`] from the server's SQLSTATE: an integrity or
     /// data error (classes 22 and 23) is the request's, refused.
     ///
-    /// `Busy` is a full pool, or a database server that is full or starting
-    /// ([`FULL_DATABASE`], [`STARTING_DATABASE`], [`OUT_OF_MEMORY`]).
+    /// `Busy` is a full pool, a database server that is full or starting
+    /// ([`FULL_DATABASE`], [`STARTING_DATABASE`], [`OUT_OF_MEMORY`]), or keys
+    /// that have to be read again before anything is sealed.
     /// [`Self::is_busy`] reads
     /// this, so the two always agree.
     pub fn class(&self) -> FaultClass {
         match self {
-            PoolError::Saturated | PoolError::SpaceSaturated => FaultClass::Busy,
+            PoolError::Saturated | PoolError::SpaceSaturated | PoolError::KeysTooOld(_) => {
+                FaultClass::Busy
+            }
             PoolError::Serialization(_)
             | PoolError::LockTimeout(_)
             | PoolError::RetryExhausted { .. }
@@ -484,6 +493,7 @@ impl PoolError {
         match self {
             PoolError::Saturated
             | PoolError::SpaceSaturated
+            | PoolError::KeysTooOld(_)
             | PoolError::Arithmetic(_)
             | PoolError::CheckViolation(_)
             | PoolError::Serialization(_)
@@ -503,7 +513,8 @@ impl PoolError {
     /// The detail the variant carries, if it carries one.
     pub fn detail(&self) -> Option<&DbDetail> {
         match self {
-            PoolError::Arithmetic(d)
+            PoolError::KeysTooOld(d)
+            | PoolError::Arithmetic(d)
             | PoolError::CheckViolation(d)
             | PoolError::Serialization(d)
             | PoolError::StatementTimeout(d)
@@ -549,7 +560,9 @@ impl PoolError {
     /// (`ordo_exec::pool_refusal`), never by this word.
     pub fn word(&self) -> &'static str {
         match self {
-            PoolError::Saturated | PoolError::SpaceSaturated => "server_busy",
+            PoolError::Saturated | PoolError::SpaceSaturated | PoolError::KeysTooOld(_) => {
+                "server_busy"
+            }
             PoolError::Arithmetic(_) => "arithmetic_error",
             PoolError::CheckViolation(_) => "check_violation",
             PoolError::Serialization(_) | PoolError::RetryExhausted { .. } => {
@@ -573,7 +586,8 @@ impl PoolError {
                 .strip_prefix("server_busy: ")
                 .unwrap_or(SATURATED_MESSAGE)
                 .to_string(),
-            PoolError::Arithmetic(m)
+            PoolError::KeysTooOld(m)
+            | PoolError::Arithmetic(m)
             | PoolError::CheckViolation(m)
             | PoolError::Serialization(m)
             | PoolError::StatementTimeout(m)
@@ -706,6 +720,20 @@ mod tests {
         assert!(!PoolError::db(SATURATED_MESSAGE).is_busy());
         assert!(!PoolError::db(SATURATED_MESSAGE).class().is_busy());
         assert!(!PoolError::DialWaitExceeded(1).is_busy());
+    }
+
+    /// Keys too old to seal with are a busy server, say so in their own words
+    /// and keep the provider's error.
+    #[test]
+    fn keys_too_old_to_seal_are_busy_and_keep_their_cause() {
+        let why = ordo_crypto::KeyError::of_class(FaultClass::Busy, "read the keys again");
+        let e = PoolError::KeysTooOld(DbDetail::caused_by(why.to_string(), why.clone()));
+        assert!(e.is_busy() && !e.is_retryable());
+        assert_eq!(e.word(), "server_busy");
+        assert_eq!(e.words(), Words::Own);
+        assert!(e.to_string().contains("read the keys again"), "{e}");
+        let cause = std::error::Error::source(&e).expect("a cause");
+        assert_eq!(cause.downcast_ref::<ordo_crypto::KeyError>(), Some(&why));
     }
 
     #[test]

@@ -1491,6 +1491,11 @@ impl Worker for KeysReseal {
         Box::pin(async move {
             let loaded = ctx.deployment.current();
             let schema = &loaded.fixture.schema;
+            if !reseal::any_unfinished(&ctx.pool).await? {
+                let of = [("space", ctx.space.0.as_str())];
+                ctx.metrics.gauge(crate::metrics::RESEAL_STUCK, &of, 0);
+                return Ok(Progress::idle());
+            }
             // Its own first, so a pass of it that is blocked still shows.
             self.report(ctx, schema, &ctx.space).await?;
             let Some(space) = self.next(ctx).await? else {

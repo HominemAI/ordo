@@ -450,6 +450,12 @@ pub async fn unfinished(pool: &Pool, space: &SpaceId) -> Result<Vec<PassRow>, Re
     Ok(rows)
 }
 
+/// Whether any pass of any space is not done: the one read of an idle tick.
+pub async fn any_unfinished(pool: &Pool) -> Result<bool, PoolError> {
+    let sql = format!("SELECT 1 FROM \"{RESEAL_TABLE}\" WHERE \"state\" <> 'done' LIMIT 1");
+    Ok(!pool.rows(&sql).await?.is_empty())
+}
+
 /// Every space with a chunk to move, in order of name: an open pass of what
 /// Ordo keeps, or of the rows of a space that has no database of its own.
 pub async fn spaces_waiting(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {

@@ -422,7 +422,7 @@ The fix is at the pool, where the owner said limits belong:
 - Dead-lettering stays each queue's own, because the 3 dead-letter shapes differ. It runs inside the shared fenced `take`.
 - **Found duplicated, to be named in each pull request:** the `MATERIALIZED` claim pasted in 4 places (`jobs.rs:106-116`, `triggers.rs:517-525`, `webhook.rs:372-382`, `mail/lib.rs:1613-1621`); `MAX_ATTEMPTS` and `backoff_secs` shared by import (`webhook.rs:80`).
 - **Left, and why:** `claim_schedule` and the cadence claims advance a `next_due` and hold nothing. The tenant setup lease and `replay::claim_lease` are single named rows, not queues. Leadership stays a session lock.
-- **`$jobs`:** `claim_jobs` and `finish_job` have no production caller and carry the defect. Delete them and their test in pull request 5. Keep the table and `enqueue`. **Superseded 2026-12-30** (`jobs-table-fills-with-rows-nothing-reads`): `enqueue` is gone too, because nothing read what it wrote. The table stays for replicas on an older version, and `jobs.sweep` empties it.
+- **`$jobs`:** `claim_jobs` and `finish_job` have no production caller and carry the defect. Delete them and their test in pull request 5. Keep the table and `enqueue`. **Superseded 2026-12-30** (`jobs-table-fills-with-rows-nothing-reads`): `enqueue` and the table are gone too, because nothing read what it wrote.
 - **CDK (rule 13):** no syntax changes. No CDK work.
 - **Rule 7:** the defect gets a task in "Reported fixes", with tests 11 and 12 named as its guards. The board was not touched from here.
 

@@ -62,10 +62,9 @@
 //! reads like it does. [`register_sink`] sets the cursor to the latest
 //! attestation at registration and says so on the consent surface.
 //!
-//! # Why the delivery is not a `$jobs` row
+//! # Backoff and dead letters
 //!
-//! `$jobs` has no `attempts` and no `next_attempt`, so it cannot back off and
-//! cannot dead-letter. `$triggerruns` has both, and this module reuses
+//! `$triggerruns` has `attempts` and `next_attempt`, and this module reuses
 //! `triggers::backoff_secs` and `triggers::MAX_ATTEMPTS` rather than growing
 //! a second backoff — `plan-runtime.md` R3's rule is *"one shape of backoff
 //! in the platform, not two"*.
@@ -106,7 +105,7 @@ CREATE TABLE IF NOT EXISTS \"$attestsinks\" ( \
   \"cursor\" bigint NOT NULL DEFAULT 0 \
 )";
 
-/// The outbox. Shaped after `$triggerruns`, not after `$jobs`; see the module
+/// The outbox. Shaped after `$triggerruns`; see the module
 /// doc.
 pub const ATTEST_DELIVERY_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$attestdeliveries\" ( \

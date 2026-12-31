@@ -772,12 +772,6 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
         rt.stores.clone(),
     )));
 
-    // The rows older versions left in `$jobs`, in every database.
-    workers.push(Arc::new(crate::workers::JobsSweep {
-        spaces: rt.spaces.clone(),
-        period: Duration::from_secs(crate::workers::JobsSweep::DEFAULT_SECS),
-    }));
-
     // 18p U8: the storage sweep, on the one deployment-wide cadence the
     // owner ruled (D-S3, `ORDO_BLOB_GC_SECS`). It walks every database
     // `rt.spaces` can reach and resolves each space's store through the

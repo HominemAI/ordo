@@ -1202,7 +1202,7 @@ impl Pool {
         self.ensure_schema().await?;
         for ddl in [
             REPLAY_DDL,
-            crate::jobs::JOBS_DDL,
+            crate::jobs::SCHEDULES_DDL,
             platform_ddl::COMMANDLOG_DDL,
             platform_ddl::SECEVENT_DDL,
             platform_ddl::TRIGGERS_DDL,

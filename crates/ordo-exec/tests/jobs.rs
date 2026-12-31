@@ -6,7 +6,7 @@ use std::time::Duration;
 use ordo_exec::{Pool, PoolConfig};
 
 /// Each test owns its database. These suites run in parallel and every
-/// one of them starts by emptying the tables, so a shared database has one
+/// one of them starts by emptying the schedules, so a shared database has one
 /// test deleting another's committed work — which is exactly the failure
 /// that showed up the first time this was written.
 async fn fresh(db: &str, size: usize) -> Pool {
@@ -23,7 +23,6 @@ async fn fresh(db: &str, size: usize) -> Pool {
     })
     .await
     .expect("boot");
-    pool.rows("DELETE FROM \"$jobs\"").await.unwrap();
     pool.rows("DELETE FROM \"$schedules\"").await.unwrap();
     pool
 }
@@ -206,11 +205,12 @@ async fn a_write_publishes_its_invalidation_only_when_it_commits() {
     assert_eq!(next().await, "last");
 }
 
-/// Steady writes leave nothing behind in `$jobs`. Each one left a row there
-/// that nothing read or deleted, so the table grew for as long as a
-/// deployment was written to (2026-12-30).
+/// A write with no log to append to leaves no row in any table of Ordo's own.
+/// Each one queued a row in `$jobs`, which nothing read or deleted,
+/// so that table grew for as long as a deployment was written to
+/// (2026-12-30).
 #[tokio::test(flavor = "multi_thread")]
-async fn steady_writes_leave_no_row_in_the_jobs_table() {
+async fn steady_writes_queue_nothing() {
     use std::sync::{Arc, Mutex};
 
     use ordo_conformance::{Fixture, Pg, WriteLog};
@@ -229,6 +229,7 @@ async fn steady_writes_leave_no_row_in_the_jobs_table() {
     };
     let fixture = Arc::new(f);
     let log = Arc::new(Mutex::new(WriteLog::new()));
+    let before = platform_rows(&pool).await;
     for n in 0..20 {
         x.write_leased(
             fixture.clone(),
@@ -240,8 +241,33 @@ async fn steady_writes_leave_no_row_in_the_jobs_table() {
         .await
         .expect("Ana may write");
     }
-    let left = pool.rows("SELECT count(*) FROM \"$jobs\"").await.unwrap();
-    assert_eq!(left[0][0].as_deref(), Some("0"), "rows after 20 writes");
+    let after = platform_rows(&pool).await;
+    let grown: Vec<_> = after
+        .iter()
+        .map(|(t, n)| (t.as_str(), n - before.get(t).unwrap_or(&0)))
+        .filter(|(_, more)| *more != 0)
+        .collect();
+    assert_eq!(grown, [], "rows added by 20 writes");
+    // The count looked at them: this is one that every database has.
+    assert!(after.contains_key("$schedules"), "{after:?}");
+}
+
+/// How many rows each of Ordo's own tables holds.
+async fn platform_rows(pool: &Pool) -> std::collections::BTreeMap<String, i64> {
+    let tables = pool
+        .rows(
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name LIKE '$%'",
+        )
+        .await
+        .unwrap();
+    let mut held = std::collections::BTreeMap::new();
+    for t in tables {
+        let t = t[0].clone().unwrap();
+        let n = pool.rows(&format!("SELECT count(*) FROM \"{t}\"")).await;
+        held.insert(t, n.unwrap()[0][0].as_deref().unwrap().parse().unwrap());
+    }
+    held
 }
 
 /// The leader's own session has the limits, and not only the text that sets

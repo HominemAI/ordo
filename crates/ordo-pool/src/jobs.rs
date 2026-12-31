@@ -12,14 +12,10 @@
 //! Here the `NOTIFY` is sent **inside the write transaction**. Postgres
 //! delivers it at commit and discards it on rollback.
 //!
-//! # `$jobs` is not used
+//! # There is no general job queue
 //!
-//! Every write also left a row in `$jobs` until 2026-12-30, and nothing read
-//! or deleted one. Work that has to be done later has a table of its own,
-//! with attempts and a dead letter (`$triggerruns`, `$attestdeliveries`, the
-//! mail outbox). The table is still made, because a replica on an older
-//! version inserts into it during a rolling deploy and its write would fail
-//! without it. [`Pool::empty_jobs`] deletes what is there.
+//! Work that has to be done later has a table of its own, with attempts and
+//! a dead letter: `$triggerruns`, `$attestdeliveries`, the mail outbox.
 //!
 //! # Two properties that are not the same property
 //!
@@ -36,8 +32,7 @@
 
 use crate::{sql_lit, Pool, PoolError, TxConn};
 
-/// The schedule table, and `$jobs`, which only older versions write (see the
-/// module's doc).
+/// The schedule table.
 ///
 /// Applied once at startup by [`crate::Pool::ensure_platform_tables`], and
 /// deliberately NOT from inside the transactional methods: `CREATE TABLE
@@ -46,13 +41,7 @@ use crate::{sql_lit, Pool, PoolError, TxConn};
 /// runs the same guard. That is a deadlock the tests found immediately,
 /// and it is the reason schema setup belongs at the door rather than on
 /// the hot path. A deployment's migration story owns these for real.
-pub const JOBS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$jobs\" ( \
-  \"id\" bigserial PRIMARY KEY, \
-  \"kind\" text NOT NULL, \
-  \"payload\" text NOT NULL, \
-  \"claimed\" boolean NOT NULL DEFAULT false \
-); \
+pub const SCHEDULES_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$schedules\" ( \
   \"name\" text PRIMARY KEY, \
   \"next_due\" bigint NOT NULL, \
@@ -60,25 +49,6 @@ CREATE TABLE IF NOT EXISTS \"$schedules\" ( \
 )";
 
 impl Pool {
-    /// Delete up to `limit` rows of `$jobs` whose id is over `after`, the
-    /// lowest first. Answers how many went, and the id to go on from: the
-    /// next call then does not walk the entries this one left dead.
-    pub async fn empty_jobs(&self, after: i64, limit: u64) -> Result<(u64, i64), PoolError> {
-        let rows = self
-            .rows(&format!(
-                "WITH \"gone\" AS (DELETE FROM \"$jobs\" WHERE \"id\" IN ( \
-                   SELECT \"id\" FROM \"$jobs\" WHERE \"id\" > {after} \
-                   ORDER BY \"id\" LIMIT {limit}) RETURNING \"id\") \
-                 SELECT count(*), coalesce(max(\"id\"), {after}) FROM \"gone\""
-            ))
-            .await?;
-        let cell = |i: usize| rows.first()?.get(i)?.as_deref()?.parse::<i64>().ok();
-        match (cell(0), cell(1)) {
-            (Some(gone), Some(last)) => Ok((gone.unsigned_abs(), last)),
-            _ => Err(PoolError::db("`$jobs`: the delete answered no count")),
-        }
-    }
-
     /// Give back a claim of `name` whose work was not done: it is due at
     /// `now`, for any replica. `claimed` is the `next_due` the claim set. A
     /// schedule somebody claimed since is left alone.

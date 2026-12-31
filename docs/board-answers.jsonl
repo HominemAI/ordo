@@ -2341,3 +2341,4 @@
 {"seq": 2344, "item": "a-page-write-can-lose-to-a-run", "ask": 1, "at": "2026-12-31T04:13:36Z", "status": "open", "text": "Leave for Roadmap", "source": "page", "read": true}
 {"seq": 2345, "item": "a-page-write-can-lose-to-a-run", "ask": 0, "at": "2026-12-31T04:13:52Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2346, "item": "a-page-write-can-lose-to-a-run", "ask": 1, "at": "2026-12-30", "status": "decided", "text": "Leave for Roadmap", "source": "record", "read": true}
+{"seq": 2347, "item": "small-defects-confirmed-2026-12-30", "ask": 1, "at": "2026-12-31T06:51:57Z", "status": "open", "text": "shopfront being an example? The real question is why should an empty list be disallowed? What are the concerns security-wise or otherwise", "source": "page", "read": false}

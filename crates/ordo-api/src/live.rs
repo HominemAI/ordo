@@ -76,11 +76,11 @@ use axum::response::sse::Event;
 use futures::stream::{self, Stream};
 use ordo_env::{Number, Unit};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::router::{refusal_frame, Door};
-use crate::spec::{OpSpec, Subscription};
+use crate::spec::{BusClosed, OpSpec, Subscription};
 
 /// The shipped cap on reads per stream. A screen with more widgets than
 /// this opens a second stream.
@@ -131,6 +131,9 @@ pub struct LiveSettings {
     /// `/live`) asks the door again when no write has made it.
     /// `ORDO_LIVE_RECHECK_SECS`.
     pub recheck: Duration,
+    /// The window in which the open reads on a database are read again once
+    /// its lost listener is back, each at a random time. `ORDO_LIVE_SPREAD_MS`.
+    pub spread: Duration,
 }
 
 impl Default for LiveSettings {
@@ -139,6 +142,7 @@ impl Default for LiveSettings {
             max_reads_per_stream: DEFAULT_MAX_READS_PER_STREAM,
             idle_close: Duration::from_secs(DEFAULT_IDLE_CLOSE_SECS),
             recheck: Duration::from_secs(DEFAULT_RECHECK_SECS),
+            spread: Duration::from_millis(crate::spread::DEFAULT_SPREAD_MS),
         }
     }
 }
@@ -151,6 +155,7 @@ impl LiveSettings {
             max_reads_per_stream: MAX_READS.checked() as usize,
             idle_close: IDLE_CLOSE.checked_duration(),
             recheck: RECHECK.checked_duration(),
+            spread: crate::spread::SPREAD.checked_duration(),
         }
     }
 
@@ -432,8 +437,8 @@ impl LiveStreams {
             // listening for exactly as long as the read is on the stream.
             let mut sub = subscription;
             loop {
-                match sub.receiver.recv().await {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                match sub.stale().await {
+                    Ok(()) => {
                         if queued.swap(true, Ordering::SeqCst) {
                             continue;
                         }
@@ -446,7 +451,7 @@ impl LiveStreams {
                             return;
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => return,
+                    Err(BusClosed) => return,
                 }
             }
         })

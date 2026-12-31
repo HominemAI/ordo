@@ -2068,6 +2068,12 @@ pub static REGISTRY: &[Setting] = &[
     ),
     s("ORDO_LIVE_MAX_READS", "CORS and the door", r#"256"#, r#""#),
     s(
+        "ORDO_LIVE_SPREAD_MS",
+        "CORS and the door",
+        r#"1000 ms"#,
+        r#"0 to 60000"#,
+    ),
+    s(
         "ORDO_LIVE_RECHECK_SECS",
         "CORS and the door",
         r#"30 s"#,

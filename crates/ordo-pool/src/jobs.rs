@@ -443,6 +443,17 @@ fn reopen_after(
     half + std::time::Duration::from_millis(draw % millis.saturating_add(1))
 }
 
+/// The wait before try `attempt` (from 0) to open a lost listener again, under
+/// [`crate::settings::LISTEN_CHECK`] and [`crate::settings::LISTEN_RETRY_MAX`].
+pub fn reopen_wait(attempt: u32) -> std::time::Duration {
+    reopen_after(
+        attempt,
+        crate::settings::LISTEN_CHECK.checked_duration(),
+        crate::settings::LISTEN_RETRY_MAX.checked_duration(),
+        crate::random_u64(),
+    )
+}
+
 /// [`listen`] for the life of the process: a session that ends is opened
 /// again, and one that would not open is tried until it does, at growing
 /// waits up to [`crate::settings::LISTEN_RETRY_MAX`]. It ends when the receiver
@@ -459,7 +470,6 @@ pub async fn keep_listening(
     channels: &'static [&'static str],
 ) -> tokio::sync::mpsc::UnboundedReceiver<Heard> {
     let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
-    let first = crate::settings::LISTEN_CHECK.checked_duration();
     let max = crate::settings::LISTEN_RETRY_MAX.checked_duration();
     let cfg = cfg.clone();
     let mut session = listen(&cfg, channels).await;
@@ -487,7 +497,7 @@ pub async fn keep_listening(
                 }
                 Err(e) => format!("not listening ({e})"),
             };
-            let wait = reopen_after(attempt, first, max, crate::random_u64());
+            let wait = reopen_wait(attempt);
             attempt = attempt.saturating_add(1);
             eprintln!(
                 "notices: {failed}; opened again in {:.1} s",

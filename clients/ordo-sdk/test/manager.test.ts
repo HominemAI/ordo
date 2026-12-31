@@ -208,6 +208,15 @@ function start(door: LiveDoor, r: LocalReplica, declarations: { spec: OpSpec; pa
   });
 }
 
+/** Each wait is in its range: every backoff has a random part. */
+function between(waits: readonly number[], ranges: readonly (readonly [number, number])[]): void {
+  expect(waits).toHaveLength(ranges.length);
+  ranges.forEach(([least, most], i) => {
+    expect(waits[i]).toBeGreaterThanOrEqual(least);
+    expect(waits[i]).toBeLessThanOrEqual(most);
+  });
+}
+
 describe('the sync manager', () => {
   it('syncs a declared op at once and says where the device stands', async () => {
     const door = new LiveDoor();
@@ -380,7 +389,7 @@ describe('the sync manager', () => {
     await when(manager, (v) => v.complete);
 
     expect(door.urls).toHaveLength(3);
-    expect(door.waits).toEqual([250, 500]);
+    between(door.waits, [[125, 250], [250, 500]]);
     expect(manager.view.ops[0]!.stopped).toBeNull();
     await manager.stop();
   });
@@ -409,7 +418,7 @@ describe('the sync manager', () => {
 
     expect(door.urls).toHaveLength(4);
     // The door's wait is a floor under the backoff (250, 500, 1000).
-    expect(door.waits).toEqual([2000, 1000, 1000]);
+    between(door.waits, [[2000, 2400], [1000, 1200], [500, 1200]]);
     expect(view.ops[0]!.stopped).toBeNull();
     await manager.stop();
   });

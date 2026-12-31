@@ -37,13 +37,13 @@ use axum::response::sse::Event;
 use futures::stream::{self, Stream};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use crate::error::{ApiError, ErrorCode};
 use crate::page::PageCursor;
 use crate::refine::Refinement;
 use crate::router::ApiState;
-use crate::spec::{BoundParams, ExecOutcome, ExecResult, InvalidationEvent, OpSpec, Syncability};
+use crate::spec::{BoundParams, ExecOutcome, ExecResult, OpSpec, Subscription, Syncability};
 
 /// How a sync paces its reads (ruled 2026-09-15, `feed-cap`: no row cap;
 /// large loads arrive in paced pages). Both numbers are deployment settings
@@ -246,11 +246,7 @@ pub(crate) async fn start(
     let keyed = Keyed::of(op)?;
     // Subscribe BEFORE the first read, as `?live=1` does: a commit between
     // the snapshot and the subscription would otherwise never be heard.
-    let crate::spec::Subscription {
-        receiver: signals,
-        lease,
-        ..
-    } = state.bus.subscribe_in(&op.name, space).await;
+    let subscription = state.bus.subscribe_in(&op.name, space).await;
     // Asked again here, beside the subscription: the same door every pass
     // asks, before the first row is read.
     door.admit(op, space).await?;
@@ -263,10 +259,14 @@ pub(crate) async fn start(
         keyed,
     };
     let first = reader.page(None).await?;
+    // After the read: when both fail, the read's refusal says more.
+    let subscription = subscription
+        .map_err(|e| ApiError::from_exec(op, e))?
+        .spread_over(state.live_streams.settings().spread);
     // A small buffer: a slow client holds the task back rather than letting
     // frames pile up in memory.
     let (tx, rx) = mpsc::channel::<Event>(4);
-    tokio::spawn(run(reader, signals, lease, first, tx, resume, door));
+    tokio::spawn(run(reader, subscription, first, tx, resume, door));
     Ok(stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|e| (Ok(e), rx))
     }))
@@ -274,10 +274,9 @@ pub(crate) async fn start(
 
 async fn run(
     reader: Reader,
-    mut signals: broadcast::Receiver<InvalidationEvent>,
     // Held for as long as the feed runs; dropping it lets the bus stop
     // listening for this space's database.
-    _lease: Option<Box<dyn std::any::Any + Send + Sync>>,
+    mut subscription: Subscription,
     first: ExecResult,
     tx: mpsc::Sender<Event>,
     resume: Option<String>,
@@ -318,9 +317,10 @@ async fn run(
         let mut tick = door.ticker();
         loop {
             tokio::select! {
-                heard = signals.recv() => match heard {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                // Everything that queued up behind a signal is answered by
+                // the same pass.
+                stale = subscription.stale() => if stale.is_err() {
+                    return Ok(());
                 },
                 // A quiet feed asks the door too, so a logout or a withdrawn
                 // delegation ends it within one tick with no write.
@@ -330,9 +330,6 @@ async fn run(
                 }
                 _ = tx.closed() => return Err(Stop::Left),
             }
-            // Everything that queued up behind that signal is answered by the
-            // same pass.
-            while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = signals.try_recv() {}
             // The whole door is asked again on every pass: the token gate
             // (a withdrawn delegation, a revoked share) and the access check
             // (membership, a revoked session). A feed is opened once, but

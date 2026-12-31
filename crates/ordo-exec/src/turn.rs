@@ -180,7 +180,21 @@ const UNBOUNDED: Duration = Duration::from_secs(30);
 ///
 /// A look and not a wait for a second reason. A `SELECT` that waited has its
 /// snapshot from before the wait, and loses to the write it waited for.
-/// `LOCK TABLE` takes no snapshot, but there is no table for each tenant.
+/// `LOCK TABLE` takes no snapshot, but there is no table for each tenant, and
+/// 2 tenants can share a database.
+///
+/// **A look has the same gap, for an instant.** Its `SELECT` has the snapshot
+/// first and tries the lock after. A write that commits between the 2 leaves
+/// the gate free to one that cannot see what it wrote. So the look then asks
+/// whether that happened ([`ENDED_SINCE`]), and if so it takes a new snapshot
+/// and asks again. One that is through is concurrent with no one who had the
+/// gate for itself before. On a server that commits so much that the answer
+/// is yes for all of `ORDO_WRITE_LOOK_AGAIN_MS`, it goes in as it is: it can
+/// then lose, and is made again as any write that lost. At 0 it never asks.
+///
+/// A session lock taken before the transaction would need no such question.
+/// It is ruled out on a connection of the pool (2026-09-08,
+/// `docs/corpus-rulings.md`; `implementation.md`).
 ///
 /// **Beside a slow run the gate does not come in time.** The run shares it
 /// for as long as it takes. A request that keeps losing then holds up the
@@ -511,7 +525,38 @@ enum Look {
     Shut,
 }
 
-/// Begin, and `take` the gate if that can be done now. If not, `open` says
+/// Whether a transaction that this one's snapshot does not see has committed
+/// by now. For a look that has just got its lock: whoever had it before let
+/// go of it after its commit was there to see, so an answer of no means the
+/// snapshot sees all they wrote.
+///
+/// Those it does not see are the ones that were in progress then, and those
+/// with an id from after it. The second are all below this transaction's own
+/// id, which is taken here, after the lock: nothing before it in a look may
+/// take one. `pg_xact_status` says how one ended as of now and not as of the
+/// snapshot. One with no id wrote nothing.
+///
+/// **It is also yes for commits that had nothing to do with the gate**, those
+/// of every other database on the server too: Postgres gives out ids for all
+/// of them together, and does not say which database one was in. That repeats
+/// a look for nothing, for 1 round trip. How often, measured with the commits
+/// in another database (2026-12-30, Postgres 17 on a laptop): 2% of looks at
+/// 500 commits a second, 6% at 2,000, half at 20,000, nearly all at 127,000.
+/// The question itself adds 0.05 ms to every look, and each repeat uses up a
+/// transaction id.
+///
+/// `OFFSET 0` keeps the ids out of the planner's reach: to guess how many rows
+/// come it would take this transaction's id before the lock.
+const ENDED_SINCE: &str = "EXISTS (SELECT 1 FROM \
+     (SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS \"next\", \
+      pg_current_xact_id()::text::bigint AS \"own\" OFFSET 0) AS \"ids\", \
+     LATERAL (SELECT pg_snapshot_xip(pg_current_snapshot()) AS \"id\" UNION ALL \
+      SELECT \"n\"::text::xid8 FROM generate_series(\"ids\".\"next\", \"ids\".\"own\" - 1) \
+      AS \"since\"(\"n\")) AS \"unseen\" \
+     WHERE pg_xact_status(\"unseen\".\"id\") = 'committed')";
+
+/// Begin, and `take` the gate if that can be done now, with a snapshot that
+/// has what those before it wrote ([`ENDED_SINCE`]). If not, `open` says
 /// whether others could share it, and nothing is held. A statement after it
 /// waits for a lock for `rows` at most, until the append ends that.
 async fn look(
@@ -522,21 +567,46 @@ async fn look(
 ) -> Result<Look, PoolError> {
     let tx = begin(pool).await?;
     let bound = rows.map_or_else(String::new, |r| format!("{}; ", lock_timeout(r)));
-    let took = tx
-        .rows(&format!(
-            "LOCK TABLE \"$renames\" IN ROW SHARE MODE; {bound}SELECT {take}, {open}"
-        ))
-        .await;
-    let is = |rows: &[Vec<Option<String>>], n: usize| {
-        rows.first().and_then(|r| r.get(n)?.as_deref()) == Some("t")
+    let ask_for = pool.limits().write_look_again;
+    let ended_since = if ask_for.is_zero() {
+        "false"
+    } else {
+        ENDED_SINCE
     };
-    match took {
-        Ok(rows) if is(&rows, 0) => Ok(Look::Through(Box::new(tx), Ok(()))),
-        Ok(rows) => {
-            tx.rollback().await?;
-            Ok(if is(&rows, 1) { Look::Open } else { Look::Shut })
+    // 1 statement and in this order: `CASE` asks the next only when it must.
+    let look = format!(
+        "LOCK TABLE \"$renames\" IN ROW SHARE MODE; {bound}SELECT CASE \
+         WHEN {take} THEN CASE WHEN {ended_since} THEN 'late' ELSE 'through' END \
+         WHEN {open} THEN 'open' ELSE 'shut' END"
+    );
+    let mut took = tx.rows(&look).await;
+    let found = |took: &Result<Vec<Vec<Option<String>>>, PoolError>| match took {
+        Ok(rows) => rows.first().and_then(|r| r.first()?.clone()),
+        Err(_) => None,
+    };
+    if found(&took).as_deref() == Some("late") {
+        // A new transaction like this one, on the connection it has. The time
+        // counts from here, so there is always 1 more look.
+        let again = format!("ROLLBACK AND CHAIN; {look}");
+        let enough = Instant::now() + ask_for;
+        loop {
+            took = tx.rows(&again).await;
+            if found(&took).as_deref() != Some("late") || Instant::now() >= enough {
+                break;
+            }
         }
-        Err(e) => Ok(Look::Through(Box::new(tx), Err(e))),
+    }
+    let found = found(&took);
+    match (took, found.as_deref()) {
+        (Err(e), _) => Ok(Look::Through(Box::new(tx), Err(e))),
+        (Ok(_), Some("through" | "late")) => Ok(Look::Through(Box::new(tx), Ok(()))),
+        (Ok(_), found) => {
+            tx.rollback().await?;
+            Ok(match found {
+                Some("open") => Look::Open,
+                _ => Look::Shut,
+            })
+        }
     }
 }
 

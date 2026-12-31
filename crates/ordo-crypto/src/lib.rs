@@ -171,6 +171,10 @@ fn seal_aad(key: &[u8; 32], epoch: u8, aad: &[u8], plaintext: &[u8]) -> Vec<u8> 
     out
 }
 
+/// The bytes of the shortest envelope there is, that of an empty value: the
+/// epoch, the nonce and the tag. Nothing shorter is sealed.
+pub const MIN_ENVELOPE: usize = 1 + 24 + 16;
+
 /// The epoch an envelope names, without opening it. A reader needs this
 /// to ask custody for the right key.
 pub fn envelope_epoch(sealed: &[u8]) -> Option<u8> {

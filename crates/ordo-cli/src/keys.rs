@@ -89,9 +89,11 @@ pub fn run(sub: &str, flags: Flags, cfg: PoolConfig) -> Outcome {
         "rotate" => rotate(flags, cfg),
         "reseal" => reseal_cmd(flags, cfg),
         "destroy" => destroy(flags, cfg),
+        "clear-fence" => clear_fence(flags, cfg),
         other => Outcome::usage(format!(
             "unknown `ordo keys` command `{other}` \
-             (seal-master | init | rewrap-master | status | rotate | reseal | destroy)"
+             (seal-master | init | rewrap-master | status | rotate | reseal | destroy | \
+             clear-fence)"
         )),
     }
 }
@@ -310,6 +312,7 @@ pub const OP_KEYS_INIT: &str = "ordo.keys.init";
 pub const OP_KEYS_ROTATE: &str = "ordo.keys.rotate";
 pub const OP_KEYS_RESEAL: &str = "ordo.keys.reseal";
 pub const OP_KEYS_DESTROY: &str = "ordo.keys.destroy";
+pub const OP_KEYS_CLEAR_FENCE: &str = "ordo.keys.clear-fence";
 
 /// Append one `custody-action` to the space's security-event stream. The
 /// shape every command in this module records through.
@@ -593,7 +596,8 @@ fn iso_date(secs: u64) -> String {
 struct Under {
     epoch: ordo_crypto::Epoch,
     /// The space's rows, and beside them those in a column their version does
-    /// not declare sealed. `None`: they are in a database that was not read.
+    /// not declare sealed. `None`: they are in a database that was not read, and
+    /// neither were the sign-in connections beside them.
     rows: Option<(reseal::Remaining, Vec<reseal::Undeclared>)>,
     /// What Ordo keeps sealed for itself, by table.
     own: Vec<reseal::OwnLeft>,
@@ -611,15 +615,17 @@ impl Under {
     fn movable(&self) -> bool {
         self.own.iter().any(|o| o.kept > 0)
             || matches!(&self.rows, Some((left, other))
-                if left.total() > left.own || !other.is_empty())
+                if left.total() > left.connections + left.own || !other.is_empty())
     }
 
     /// The counts by population. "?" is one that cannot be made.
-    fn cells(&self) -> [String; 5] {
+    fn cells(&self) -> [String; 6] {
+        use reseal::Population::{Connections, Own};
         reseal::Population::ALL.map(|p| match (&self.rows, p) {
-            (_, reseal::Population::Own) => self
+            (Some(_), Connections) | (_, Own) => self
                 .own
                 .iter()
+                .filter(|o| o.population == p)
                 .map(|o| o.kept + o.unreadable.len())
                 .sum::<usize>()
                 .to_string(),
@@ -792,7 +798,7 @@ fn under(s: &Session, rows: &Rows, epoch: ordo_crypto::Epoch) -> Result<Under, O
             }
             Err(_) => None,
         };
-        let own = reseal::own_left(&s.pool, &s.provider, &s.space, epoch).await?;
+        let own = reseal::own_left(rows.at(s), &s.provider, &s.space, epoch).await?;
         Ok::<_, reseal::ResealError>(Under {
             epoch,
             rows: counts,
@@ -894,7 +900,13 @@ fn status(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Some(n) = &rows.note {
         out.push_str(&format!("note     {n}\n"));
     }
-    out.push_str("\nEPOCHS\n  epoch  payloads  columns  blobrefs  objects  own    standing\n");
+    match s.rt.block_on(fence_line(&s, &rows, &epochs)) {
+        Ok(line) => out.push_str(&line),
+        Err(e) => return Outcome::failed(format!("the fence of `{}`: {e}\n", s.space.0)),
+    }
+    out.push_str(
+        "\nEPOCHS\n  epoch  payloads  columns  blobrefs  objects  connections  own    standing\n",
+    );
     let mut kinds = String::new();
     for e in &epochs {
         let left = match under(&s, &rows, *e) {
@@ -939,10 +951,10 @@ fn status(flags: Flags, cfg: PoolConfig) -> Outcome {
                 (Some(_), None) => "retired, and no pass moves what is left: see below".to_string(),
             }
         };
-        let [payloads, columns, blobrefs, objects, own] = left.cells();
+        let [payloads, columns, blobrefs, objects, connections, own] = left.cells();
         out.push_str(&format!(
-            "  {e:<5}  {payloads:<8}  {columns:<7}  {blobrefs:<8}  {objects:<7}  {own:<5}  \
-             {standing}\n"
+            "  {e:<5}  {payloads:<8}  {columns:<7}  {blobrefs:<8}  {objects:<7}  \
+             {connections:<11}  {own:<5}  {standing}\n"
         ));
         for kind in left.kinds() {
             kinds.push_str(&format!("  {e:<5}  {kind}\n"));
@@ -953,11 +965,11 @@ fn status(flags: Flags, cfg: PoolConfig) -> Outcome {
     }
     if !passes.is_empty() {
         out.push_str(
-            "\nPASSES\n  from  to  population  state    done  skipped  attempts  cursor\n",
+            "\nPASSES\n  from  to  population   state    done  skipped  attempts  cursor\n",
         );
         for r in &passes {
             out.push_str(&format!(
-                "  {:<4}  {:<2}  {:<10}  {:<7}  {:<4}  {:<7}  {:<8}  {}\n",
+                "  {:<4}  {:<2}  {:<11}  {:<7}  {:<4}  {:<7}  {:<8}  {}\n",
                 r.from_epoch,
                 r.to_epoch,
                 r.population,
@@ -1136,7 +1148,8 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
 /// for the token; destroys; records.
 ///
 /// A tenant whose rows are in a database of its own is refused until that
-/// database was read and everything in it counted. No flag goes past it.
+/// database was read and everything in it counted. No flag goes past it. One
+/// that ends without destroying lowers the fence it raised there.
 ///
 /// Before the key goes it waits until nothing can still be written under it
 /// ([`nothing_seals_under`]), so that a script may run this right after the
@@ -1189,7 +1202,8 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
     };
     let date = resealed_at.map(iso_date);
     let consequence = format!(
-        "epoch     {epoch} in space {}\nunder it  payloads 0, columns 0, blobrefs 0, objects 0, own 0\n\
+        "epoch     {epoch} in space {}\nunder it  payloads 0, columns 0, blobrefs 0, objects 0, connections 0, \
+         own 0\n\
          re-sealed {}\n\
          consequence: backups and archived log bundles taken before {} hold this epoch's \
          ciphertext and will not open for sealed fields in this space once it is destroyed. \
@@ -1214,25 +1228,34 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         }
         Some(_) => {}
     }
-    let waited = match s
-        .rt
-        .block_on(nothing_seals_under(&s, rows.tenant.as_ref(), epoch, limit))
-    {
-        Ok(line) => line,
-        Err(why) => return Outcome::failed(why),
+    let mut raised = None;
+    let done = s.rt.block_on(async {
+        let tenant = rows.tenant.as_ref();
+        let waited = nothing_seals_under(&s, tenant, epoch, limit, &mut raised).await?;
+        // Counted again, now that the count cannot grow.
+        let at = rows.at(&s);
+        match reseal::destroy(at, &schema, &s.provider, &s.space, epoch, raised).await {
+            Ok(reseal::Gate::Clear { .. }) => Ok(waited),
+            Ok(held) => Err(refusal(&held)),
+            Err(e) => Err(format!("{e}\n")),
+        }
+    });
+    let waited = match (done, raised.and(rows.tenant.as_ref())) {
+        (Ok(waited), _) => waited,
+        (Err(why), None) => return Outcome::failed(why),
+        (Err(why), Some(tenant)) => {
+            let lowered =
+                s.rt.block_on(keystore::clear_fence(&s.pool, tenant, &s.space));
+            return Outcome::failed(match lowered {
+                Ok(_) => why,
+                Err(e) => format!(
+                    "{why}  the fence in the tenant's database was not lowered: {e}\n  until it is, \
+                     that database refuses some sealed values. Run `{}`\n",
+                    clear_fence_command(&s)
+                ),
+            });
+        }
     };
-    // Counted again, now that the count cannot grow.
-    match s.rt.block_on(reseal::destroy(
-        rows.at(&s),
-        &schema,
-        &s.provider,
-        &s.space,
-        epoch,
-    )) {
-        Ok(reseal::Gate::Clear { .. }) => {}
-        Ok(held) => return Outcome::failed(refusal(&held)),
-        Err(e) => return Outcome::failed(format!("{e}\n")),
-    }
     let recorded = s.rt.block_on(record_custody(
         &s.pool,
         &s.space,
@@ -1243,6 +1266,105 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
     Outcome::ok(format!(
         "{consequence}{waited}destroyed epoch {epoch}\nas        {}\naudit     {recorded}\n",
         s.actor
+    ))
+}
+
+fn clear_fence_command(s: &Session) -> String {
+    let space = &s.space.0;
+    format!(
+        "ordo keys clear-fence --space {space} --as {} --confirm {space}",
+        s.actor
+    )
+}
+
+/// The line of `status` on the fence in the tenant's own database, when there
+/// is one. A fence over an epoch whose key is there was left behind.
+async fn fence_line(
+    s: &Session,
+    rows: &Rows,
+    epochs: &[ordo_crypto::Epoch],
+) -> Result<String, ordo_exec::PoolError> {
+    let Some(tenant) = &rows.tenant else {
+        return Ok(String::new());
+    };
+    let Some(fence) = keystore::fence_of(tenant, &s.space).await? else {
+        return Ok(String::new());
+    };
+    let line = format!(
+        "fence    the tenant's database refuses epochs below {}\n",
+        fence.lowest
+    );
+    let over = keystore::lowest_whole(epochs).filter(|lowest| fence.refuses(*lowest));
+    Ok(match over {
+        None => line,
+        Some(epoch) => format!(
+            "{line}note     epoch {epoch} is refused there and its key was not destroyed. Uploads, \
+             backfills and sign-in connections sealed under it are turned away. An `ordo keys \
+             destroy` is running, or one was stopped, or the control database was restored to \
+             before one. If none is running: `{}`\n",
+            clear_fence_command(s)
+        ),
+    })
+}
+
+/// `ordo keys clear-fence --space <s> --as <who> --confirm <s>`
+///
+/// Lower a fence that a destruction left behind ([`keystore::clear_fence`]).
+/// It takes what `destroy` takes: the master key, a name for the record and the
+/// confirmation. It never lets through an epoch whose key is gone, and a
+/// destruction that is running finds its fence cleared and destroys nothing.
+fn clear_fence(flags: Flags, cfg: PoolConfig) -> Outcome {
+    if let Err(e) = flags.only(LIFECYCLE_FLAGS) {
+        return Outcome::usage(e);
+    }
+    let s = match open_session(&flags, cfg) {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let of = ordo_commandlog::SpaceId(s.space.0.clone());
+    let space = &s.space.0;
+    // Its version is not needed: nothing is counted.
+    let tenant = match s.rt.block_on(tenant_pool(&flags, &s.pool, &of)) {
+        Ok(Some((pool, _))) => pool,
+        Ok(None) => {
+            return Outcome::ok(format!(
+                "space    {space}\nfence    none: its rows are in the control database\n"
+            ))
+        }
+        Err(o) => return o,
+    };
+    if flags.named.get("--confirm") != Some(space) {
+        return Outcome::failed(format!(
+            "The fence in the database of `{space}` is lowered to the oldest epoch that still has \
+             its key, and values sealed under it are stored there again. An `ordo keys destroy` \
+             that is running for this space ends without destroying anything.\n\
+             After a restore of the control database to before a rotation: values sealed since \
+             that rotation have no key there and do not open. This does not bring them back.\n\
+             to proceed: add `--confirm {space}`\n"
+        ));
+    }
+    let cleared =
+        s.rt.block_on(keystore::clear_fence(&s.pool, &tenant, &s.space));
+    let (before, after) = match cleared {
+        Ok(Some(both)) => both,
+        Ok(None) => {
+            return Outcome::ok(format!(
+                "space    {space}\nfence    not above any key there is: nothing to clear\n"
+            ))
+        }
+        Err(e) => return Outcome::failed(format!("the fence was not cleared: {e}\n")),
+    };
+    let recorded = s.rt.block_on(record_custody(
+        &s.pool,
+        &s.space,
+        &s.actor,
+        OP_KEYS_CLEAR_FENCE,
+        &format!("fence_cleared {}->{}", before.lowest, after.lowest),
+    ));
+    Outcome::ok(format!(
+        "space    {space}\nfence    refuses epochs below {}, and not below {} as before\n\
+         as       {}\naudit    {recorded}\n",
+        after.lowest, before.lowest, s.actor
     ))
 }
 
@@ -1292,13 +1414,14 @@ fn gate_refusal(
 /// Wait until nothing can still be written under `epoch`: every server has
 /// read the keys since the rotation, and every transaction that was open when
 /// the last one had is over ([`reseal::destroy`] says why in that order). In
-/// `tenant`, the space's own database, the fence is raised between the 2. The
-/// answer is the line to print; `Err` is the refusal.
+/// `tenant`, the space's own database, the fence is raised between the 2, and
+/// `raised` says so. The answer is the line to print; `Err` is the refusal.
 async fn nothing_seals_under(
     s: &Session,
     tenant: Option<&Pool>,
     epoch: ordo_crypto::Epoch,
     limit: Duration,
+    raised: &mut Option<keystore::Fence>,
 ) -> Result<String, String> {
     let started = Instant::now();
     let refused = |held: Vec<String>, why: &str, fix: &str| {
@@ -1316,7 +1439,7 @@ async fn nothing_seals_under(
         .await
         .map_err(|e| format!("{e}\n"))?;
     let look = || async {
-        ordo_exec::nodes::keys_behind(&s.pool, since)
+        ordo_exec::nodes::keys_behind(&s.pool, since, tenant.is_some())
             .await
             .map_err(|e| format!("the servers could not be read: {e}"))
     };
@@ -1350,9 +1473,10 @@ async fn nothing_seals_under(
         ));
     }
     if let Some(tenant) = tenant {
-        keystore::raise_fence(tenant, &s.space, epoch)
-            .await
-            .map_err(|e| format!("refused: nothing was destroyed. The tenant's database: {e}\n"))?;
+        let fence = keystore::raise_fence(tenant, &s.space, epoch).await;
+        *raised = Some(fence.map_err(|e| {
+            format!("refused: nothing was destroyed. The tenant's database: {e}\n")
+        })?);
     }
     let open = || async {
         let mut all = std::collections::BTreeSet::new();

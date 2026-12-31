@@ -31,6 +31,7 @@ use ordo_crypto::{
     Anchor, BlindValue, Epoch, KeyError, KeyLease, KeyProvider, NonceBase, Purpose, SealedHandle,
     SpaceId as CryptoSpace,
 };
+use ordo_exec::keystore::{self, Fence};
 use ordo_exec::reseal::{self, Gate, PassState, Population, Reseal, ResealError, Step};
 use ordo_exec::sealed::{self, Reader, Resolved};
 use ordo_exec::{undo, Executor, LoggedExecutor, Pool, PoolConfig};
@@ -512,7 +513,7 @@ async fn a_pass_moves_every_population_and_no_digest() {
 
     // The pass rows say so.
     let rows = reseal::passes(&e.pool, &space()).await.unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     for r in &rows {
         assert_eq!(r.state, PassState::Done, "{r:?}");
         assert!(r.finished_at.is_some());
@@ -1336,6 +1337,7 @@ async fn a_value_no_key_opens_blocks_the_pass_and_not_the_others() {
             .await
             .unwrap(),
         [reseal::OwnLeft {
+            population: Population::Own,
             table,
             kept: 0,
             unreadable: vec!["a".into()]
@@ -1395,7 +1397,7 @@ async fn a_tenant_whose_database_is_away_has_only_ordos_values_moved() {
         .await
         .unwrap();
     let queued: Vec<_> = reseal::passes(&e.pool, &space()).await.unwrap();
-    assert_eq!(queued.len(), 5, "{queued:?}");
+    assert_eq!(queued.len(), 6, "{queued:?}");
     let waiting = reseal::OpenSpace {
         space: space(),
         waiting: true,
@@ -1447,9 +1449,10 @@ async fn sealed_columns_of_other_versions_are_moved() {
         ),
         format!(
             "UPDATE \"orders\" SET \"note$seal\" = '\\x{}'::bytea, \"gone\" = '\\x{}'::bytea, \
-             \"plain\" = '\\x{old:02x}c0ffee'::bytea WHERE \"id\" = 'ord_1'",
+             \"plain\" = '\\x{old:02x}{}'::bytea WHERE \"id\" = 'ord_1'",
             sealed("note", b"new"),
             sealed("gone", b"kept"),
+            "ab".repeat(ordo_crypto::MIN_ENVELOPE),
         ),
     ] {
         e.pool.rows(&sql).await.expect("the change under way");
@@ -1759,9 +1762,36 @@ impl TenantEnv {
             .expect("counted")
     }
 
-    async fn destroy(&self, epoch: Epoch) -> Result<Gate, ResealError> {
+    async fn destroy(&self, epoch: Epoch, raised: Option<Fence>) -> Result<Gate, ResealError> {
         let e = &self.own;
-        reseal::destroy(self.at(), &e.schema, e.keys(), &space(), epoch).await
+        reseal::destroy(self.at(), &e.schema, e.keys(), &space(), epoch, raised).await
+    }
+
+    async fn raise(&self, epoch: Epoch) -> Fence {
+        keystore::raise_fence(&self.own.pool, &space(), epoch)
+            .await
+            .expect("the fence")
+    }
+
+    async fn clear(&self) -> Option<(Fence, Fence)> {
+        keystore::clear_fence(&self.control, &self.own.pool, &space())
+            .await
+            .expect("asked")
+    }
+
+    /// Whether the tenant's database takes a value sealed under `epoch`.
+    async fn takes(&self, epoch: Epoch) -> bool {
+        let tx = self.own.pool.begin().await.unwrap();
+        let stands = keystore::key_stands(&tx, &space(), epoch).await;
+        tx.rollback().await.unwrap();
+        match stands {
+            Ok(()) => true,
+            Err(ordo_exec::PoolError::Serialization(why)) => {
+                assert!(why.contains("ordo keys clear-fence"), "{why}");
+                false
+            }
+            Err(e) => panic!("{e}"),
+        }
     }
 
     async fn pass(&self, population: Population) -> reseal::PassRow {
@@ -1886,26 +1916,221 @@ async fn a_tenants_values_move_and_resume_and_the_old_epoch_goes() {
     assert_eq!(e.one(email).await, None, "and it is the same row");
 
     assert!(matches!(
-        t.destroy(old).await,
+        t.destroy(old, None).await,
         Err(ResealError::NotFenced { .. })
     ));
-    ordo_exec::keystore::raise_fence(&e.pool, &space(), old)
-        .await
-        .expect("the fence");
-    let gone = t.destroy(old).await.expect("an answer");
+    let raised = t.raise(old).await;
+    let gone = t.destroy(old, Some(raised)).await.expect("an answer");
     assert!(matches!(gone, Gate::Clear { .. }), "{gone:?}");
-    let tx = e.pool.begin().await.unwrap();
-    let late = ordo_exec::keystore::key_stands(&tx, &space(), old).await;
-    assert!(
-        matches!(late, Err(ordo_exec::PoolError::Serialization(_))),
-        "{late:?}"
-    );
-    ordo_exec::keystore::key_stands(&tx, &space(), new)
-        .await
-        .expect("the current epoch is written");
-    tx.rollback().await.unwrap();
+    assert!(!t.takes(old).await && t.takes(new).await);
+    has_keys(&t.control, &[new]).await;
+    assert_eq!(t.clear().await, None, "its key is gone, so it stays");
     e.write(r#"setMemo($order: "ord_1", $memo: "after")"#).await;
     assert_eq!(e.memo_of("ord_1").await.as_deref(), Some("after"));
+}
+
+/// A destruction that did not happen, or a control database restored to before
+/// it, leaves a fence over a key that is there: it is lowered to that key and no
+/// further. A destruction that raised its fence before that destroys nothing,
+/// also when another raised it again: a write that began between was not waited
+/// for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fence_is_lowered_to_the_keys_there_are_and_stops_a_destruction() {
+    let t = tenant_env("fence").await;
+    let keys = t.own.keys();
+    has_keys(&t.control, &[1]).await;
+    assert_eq!(t.clear().await, None, "no fence was ever raised");
+    let old = keys.current_epoch(&space()).unwrap();
+    assert_eq!(old, 1);
+    // The control database is as it was before the rotation.
+    let first = t.raise(old).await;
+    assert!(!t.takes(old).await);
+    let (before, after) = t.clear().await.expect("lowered");
+    assert_eq!((before, after.lowest), (first, 1));
+    assert!(t.takes(old).await);
+
+    let new = t.rotate().await;
+    t.drain(keys, 8).await;
+    has_keys(&t.control, &[old, new]).await;
+    t.raise(old).await;
+    for raised in [None, Some(first)] {
+        let stopped = t.destroy(old, raised).await;
+        assert!(
+            matches!(stopped, Err(ResealError::NotFenced { .. })),
+            "{raised:?}: {stopped:?}"
+        );
+    }
+    assert_eq!(keys_of(&t.control).await, [old, new]);
+
+    // Epoch 2 was destroyed and 1 was not: what is under 2 may still come.
+    has_keys(&t.control, &[1, 3]).await;
+    t.raise(3).await;
+    let (_, after) = t.clear().await.expect("lowered");
+    assert_eq!(after.lowest, 3);
+}
+
+/// An ordinary write seals inside its transaction and does not ask the fence.
+/// What holds the key for it is the wait: a write that was under way when the
+/// fence was raised is an open transaction of the tenant's database, and what it
+/// stored is in the count made once it is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_under_way_is_waited_for_and_counted() {
+    let t = tenant_env("under_way").await;
+    let e = &t.own;
+    let old = e.keys().current_epoch(&space()).unwrap();
+    for sql in [
+        "CREATE OR REPLACE FUNCTION stalls() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock(322); RETURN NEW; END $$",
+        "DROP TRIGGER IF EXISTS stalls ON \"orders\"",
+        "CREATE TRIGGER stalls AFTER UPDATE ON \"orders\" FOR EACH ROW EXECUTE FUNCTION stalls()",
+    ] {
+        e.pool.rows(sql).await.expect("the trigger");
+    }
+    let holder = e.pool.begin().await.unwrap();
+    holder
+        .rows("SELECT pg_advisory_xact_lock(322)")
+        .await
+        .unwrap();
+    let ours = reseal::open_transactions(&e.pool).await.unwrap();
+    let write = e.write(r#"setMemo($order: "ord_1", $memo: "late")"#);
+    let destroys = async {
+        let mut open = ours.clone();
+        while open == ours {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            open = reseal::open_transactions(&e.pool).await.unwrap();
+        }
+        // It sealed under the old epoch by now, or will.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        t.rotate().await;
+        t.raise(old).await;
+        let before = reseal::open_transactions(&e.pool).await.unwrap();
+        let writer: Vec<_> = before.difference(&ours).cloned().collect();
+        assert!(!writer.is_empty(), "the write is under way");
+        holder.rollback().await.unwrap();
+        for _ in 0..500 {
+            let now = reseal::open_transactions(&e.pool).await.unwrap();
+            if writer.iter().all(|w| !now.contains(w)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the write is not over");
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(write, destroys)
+    })
+    .await
+    .expect("both end");
+    let row = e.memo_envelope("ord_1").await;
+    assert_eq!(ordo_crypto::envelope_epoch(&row), Some(old));
+    let gate = t.destroy(old, Some(t.raise(old).await)).await;
+    assert!(matches!(gate, Ok(Gate::Refused { .. })), "{gate:?}");
+}
+
+/// A role that may not read the fence stores nothing, and is told what to grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_that_may_not_read_the_fence_is_told_why() {
+    let t = tenant_env("fence_role").await;
+    t.raise(1).await;
+    let tx = t.own.pool.begin().await.unwrap();
+    // A role every cluster has. It reaches the schema and has no right to the
+    // table.
+    for sql in [
+        "GRANT USAGE ON SCHEMA public TO pg_read_all_stats",
+        "SET LOCAL ROLE pg_read_all_stats",
+    ] {
+        tx.rows(sql).await.unwrap();
+    }
+    let refused = keystore::key_stands(&tx, &space(), 2).await;
+    tx.rollback().await.unwrap();
+    let why = refused.expect_err("nothing is stored").to_string();
+    for needle in ["`$keyfence`", "another role", "Grant"] {
+        assert!(why.contains(needle), "{needle}: {why}");
+    }
+}
+
+/// The version a database is at is recorded after its change, so a sealed value
+/// may be in a column that version calls plain bytes. It is counted, keeps the
+/// epoch and is moved. The 16 random bytes that belong in such a column are
+/// not, whatever they begin with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_value_in_a_column_called_plain_is_counted_and_moved() {
+    use ordo_schema::FieldTy;
+    use ordo_syntax::ScalarTy;
+    let t = tenant_env("plain").await;
+    let e = &t.own;
+    let old = e.keys().current_epoch(&space()).unwrap();
+    e.pool.rows("DELETE FROM \"$sealedpayload\"").await.unwrap();
+    let mut before = ordo_schema::build(
+        &ordo_syntax::parse_program(include_str!("../../ordo-conformance/fixtures/market.ordo"))
+            .expect("parses"),
+    )
+    .expect("builds");
+    let orders = before.entities.iter_mut().find(|e| e.name == "orders");
+    let memo = orders.unwrap().fields.iter_mut().find(|f| f.name == "memo");
+    let memo = memo.unwrap();
+    (memo.sealed, memo.inline, memo.ty) = (false, true, FieldTy::Scalar(ScalarTy::Blob));
+    assert_eq!(ordo_schema::ddl::column_ty(memo), "bytea");
+    let handle = format!("{old:02x}{}", "ab".repeat(15));
+    for sql in [
+        "UPDATE \"orders\" SET \"memo\" = ''::bytea".to_string(),
+        format!("UPDATE \"orders\" SET \"memo\" = '\\x{handle}'::bytea WHERE \"id\" = 'ord_2'"),
+    ] {
+        e.pool.rows(&sql).await.expect("a handle");
+    }
+    let of_memo = || async {
+        let all = reseal::undeclared(t.at(), &before, &space(), old).await;
+        let mut all = all.expect("counted");
+        all.retain(|u| u.column == "memo");
+        all.iter().map(|u| u.count).sum::<i64>()
+    };
+    assert_eq!(of_memo().await, 0);
+    let sealed = e
+        .keys()
+        .seal_at(&e.lease(), "orders", "memo", Anchor::Row("ord_1"), b"")
+        .unwrap();
+    assert_eq!(sealed.len(), ordo_crypto::MIN_ENVELOPE);
+    let hex = ordo_crypto::hex(&sealed);
+    let sql = format!("UPDATE \"orders\" SET \"memo\" = '\\x{hex}'::bytea WHERE \"id\" = 'ord_1'");
+    e.pool.rows(&sql).await.expect("sealed meanwhile");
+    assert_eq!(of_memo().await, 1);
+
+    t.rotate().await;
+    let gate = reseal::destroy_gate(t.at(), &before, e.keys(), &space(), old).await;
+    assert!(!matches!(gate, Ok(Gate::Clear { .. })), "{gate:?}");
+    let mut steps = Vec::new();
+    while steps.last() != Some(&Step::Idle) {
+        assert!(steps.len() < 100, "{steps:?}");
+        let engine = Reseal {
+            schema: &before,
+            ..t.engine(e.keys(), 8)
+        };
+        steps.push(engine.step(now()).await.expect("a step"));
+    }
+    assert_eq!(of_memo().await, 0);
+    assert_eq!(e.memo_of("ord_1").await.as_deref(), Some(""));
+}
+
+/// Put a row in `$keycustody` for each of `epochs` and for no other. The
+/// provider of these tests keeps its own.
+async fn has_keys(control: &Pool, epochs: &[Epoch]) {
+    let rows = epochs.iter().map(|e| format!("('dek', {e})"));
+    let rows: Vec<String> = rows.chain(["('smk', 0)".to_string()]).collect();
+    for sql in [
+        "DELETE FROM \"$keycustody\"".to_string(),
+        format!(
+            "INSERT INTO \"$keycustody\" (\"space\", \"kind\", \"epoch\", \"wrapped\") \
+             SELECT 'conformance', k, e, ''::bytea FROM (VALUES {}) v (k, e)",
+            rows.join(", ")
+        ),
+    ] {
+        control.rows(&sql).await.expect("keys");
+    }
+}
+
+/// The epochs `$keycustody` has of the space.
+async fn keys_of(control: &Pool) -> Vec<Epoch> {
+    keystore::epochs(control, &space()).await.expect("epochs")
 }
 
 /// A value set in the tenant's database while the pass holds the old one stays
@@ -2006,9 +2231,14 @@ async fn a_tenants_database_with_no_known_version_is_not_counted() {
 #[test]
 fn every_place_that_seals_is_counted_before_a_key_is_destroyed() {
     enum By {
-        /// One of the populations of the space's own rows.
+        /// One of the populations of the space's own rows, in the database
+        /// they are in.
         Pass,
-        Kept(&'static str),
+        /// A table of Ordo's own, and the population that says its database:
+        /// `Connections` is the one with the space's rows, `Own` the control
+        /// database. Read from the pool the writer is given, not from what a
+        /// comment says.
+        Kept(&'static str, Population),
         Nothing(#[allow(dead_code)] &'static str),
     }
     use By::*;
@@ -2020,23 +2250,42 @@ fn every_place_that_seals_is_counted_before_a_key_is_destroyed() {
         ("ordo-exec/src/reseal.rs", 2, Pass),
         ("ordo-exec/src/undo.rs", 1, Pass),
         ("ordo-write/src/write.rs", 2, Pass),
-        ("ordo-evolution/src/clones.rs", 1, Kept("$clone_key")),
+        // The clone ops' `ApplyOps::pool`, which the door wires with the boot's
+        // pool, that of the control database.
+        (
+            "ordo-evolution/src/clones.rs",
+            1,
+            Kept("$clone_key", Population::Own),
+        ),
+        // `rehearse` hands it the pool of the stored plans, the same one.
         (
             "ordo-evolution/src/rehearsals.rs",
             1,
-            Kept("$rehearsal_key"),
+            Kept("$rehearsal_key", Population::Own),
         ),
-        ("ordo-host/src/secrets.rs", 1, Kept("$secrets")),
-        ("ordo-host/src/security_key.rs", 1, Kept("$securitykey")),
+        // `SecretStore::pg`, over the boot's pool.
+        (
+            "ordo-host/src/secrets.rs",
+            1,
+            Kept("$secrets", Population::Own),
+        ),
+        // `SecurityKeyStore::pg`, over the boot's pool.
+        (
+            "ordo-host/src/security_key.rs",
+            1,
+            Kept("$securitykey", Population::Own),
+        ),
+        // `PgSecondFactorStore::open_on`, over the boot's sign-in pool.
         (
             "ordo-signin/src/second_factors.rs",
             1,
-            Kept("$secondfactor"),
+            Kept("$secondfactor", Population::Own),
         ),
+        // `TenantConnections::pool`: the tenant's own (`MemberOps::pool_of`).
         (
             "ordo-signin/src/tenant_providers.rs",
             1,
-            Kept("$tenantconnection"),
+            Kept("$tenantconnection", Population::Connections),
         ),
         (
             "ordo-exec/src/replay_cache.rs",
@@ -2090,10 +2339,10 @@ fn every_place_that_seals_is_counted_before_a_key_is_destroyed() {
         "a place that seals is new or gone. Say here what counts its values before their key \
          is destroyed, and add the table to `KEPT` in reseal.rs if it is one of Ordo's own"
     );
-    let mut listed: Vec<&str> = known
+    let mut listed: Vec<(&str, Population)> = known
         .iter()
         .filter_map(|k| match k.2 {
-            Kept(table) => Some(table),
+            Kept(table, population) => Some((table, population)),
             _ => None,
         })
         .collect();

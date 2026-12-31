@@ -60,6 +60,10 @@
 //!   is past the rotation on every node. A time, so what an older Ordo leaves
 //!   in it is only ever too old. Null for a node that does not say.
 //! - `keys_max_secs`: how old that read may be before the node stops sealing.
+//! - `fences_at`: the `seen_at` of the last beat by an Ordo that asks a
+//!   tenant's own database for its fence before it stores what it sealed
+//!   (`keystore::FENCE_DDL`, 2026-12-31). As with `lists_at`, an older Ordo
+//!   that takes the row over leaves it behind `seen_at`.
 //!
 //! `seen_at` is the database's clock, both when written and when read, so
 //! two machines with different clocks still agree on which rows are live.
@@ -93,7 +97,8 @@ ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"stale_lists\" text; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"lists_at\" bigint; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"jobs\" text; \
 ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"keys_at\" bigint; \
-ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"keys_max_secs\" bigint";
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"keys_max_secs\" bigint; \
+ALTER TABLE \"$nodes\" ADD COLUMN IF NOT EXISTS \"fences_at\" bigint";
 
 /// What one node last said about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -120,6 +125,8 @@ pub struct Node {
     pub jobs: Option<serde_json::Value>,
     /// This node's last read of the wrapped keys, `None` when it does not say.
     pub keys_read: Option<ordo_crypto::KeysRead>,
+    /// It asks a tenant's fence. Read only: [`beat`] always says so.
+    pub fences: bool,
     pub beat_secs: u64,
     /// Seconds since this node last wrote its row, by the database's clock.
     pub age_secs: u64,
@@ -187,8 +194,9 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
         "INSERT INTO \"{NODES_TABLE}\" (\"node\", \"serving\", \"caught_up\", \"held\", \
            \"retrying\", \"sweep_ms\", \"beat_secs\", \"also_serving\", \"new_tenant\", \
            \"not_loaded\", \"loading\", \"stale_lists\", \"jobs\", \"keys_at\", \
-           \"keys_max_secs\", \"seen_at\", \"lists_at\") \
+           \"keys_max_secs\", \"seen_at\", \"lists_at\", \"fences_at\") \
          VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, \
+           extract(epoch from statement_timestamp())::bigint, \
            extract(epoch from statement_timestamp())::bigint, \
            extract(epoch from statement_timestamp())::bigint) \
          ON CONFLICT (\"node\") DO UPDATE SET \
@@ -201,7 +209,8 @@ pub async fn beat(pool: &Pool, n: &Node) -> Result<(), PoolError> {
            \"stale_lists\" = EXCLUDED.\"stale_lists\", \"jobs\" = EXCLUDED.\"jobs\", \
            \"keys_at\" = EXCLUDED.\"keys_at\", \
            \"keys_max_secs\" = EXCLUDED.\"keys_max_secs\", \
-           \"seen_at\" = EXCLUDED.\"seen_at\", \"lists_at\" = EXCLUDED.\"lists_at\"",
+           \"seen_at\" = EXCLUDED.\"seen_at\", \"lists_at\" = EXCLUDED.\"lists_at\", \
+           \"fences_at\" = EXCLUDED.\"fences_at\"",
         sql_lit(&n.node),
         sql_lit(&n.serving),
         sql_lit(&n.caught_up),
@@ -283,7 +292,8 @@ async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                \"also_serving\", \"new_tenant\", \"not_loaded\", \"loading\", \
                CASE WHEN \"lists_at\" = \"seen_at\" THEN \"stale_lists\" END, \
                CASE WHEN \"lists_at\" = \"seen_at\" THEN \"jobs\" END, \
-               \"keys_at\", \"keys_max_secs\" \
+               \"keys_at\", \"keys_max_secs\", \
+               coalesce(\"fences_at\" = \"seen_at\", false)::text \
              FROM \"{NODES_TABLE}\" ORDER BY \"node\""
         ))
         .await
@@ -327,6 +337,7 @@ async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                     }),
                     _ => None,
                 },
+                fences: matches!(cell(16), "true" | "t"),
             }
         })
         .collect())
@@ -344,25 +355,31 @@ pub struct Behind {
 }
 
 /// The nodes that may still seal under a key replaced before `since`
-/// ([`crate::keystore::ask_to_read_again`] gives it). Asked again and again, so
+/// ([`crate::keystore::ask_to_read_again`] gives it). `in_its_own`: the space
+/// has a database of its own, so a node that does not ask that one's fence is
+/// behind too: it may store what it sealed long before. Asked again and again, so
 /// it changes nothing: the caller runs [`ensure_table`] once before the first,
 /// or a table an older Ordo made reads as no nodes.
-pub async fn keys_behind(pool: &Pool, since_ms: u64) -> Result<Vec<Behind>, PoolError> {
+pub async fn keys_behind(
+    pool: &Pool,
+    since_ms: u64,
+    in_its_own: bool,
+) -> Result<Vec<Behind>, PoolError> {
     let unsaid = crate::settings::KEYS_MAX_AGE.checked_duration().as_secs();
-    Ok(behind(&every(pool).await?, since_ms, unsaid))
+    Ok(behind(&every(pool).await?, since_ms, unsaid, in_its_own))
 }
 
 /// A node that went silent may be running and unable to write its row. It is
 /// waited for until its keys are too old to seal under, which is when it stops
 /// by itself ([`Node::may_seal_for`]).
-fn behind(nodes: &[Node], since_ms: u64, unsaid: u64) -> Vec<Behind> {
+fn behind(nodes: &[Node], since_ms: u64, unsaid: u64, in_its_own: bool) -> Vec<Behind> {
     nodes
         .iter()
         .filter_map(|n| {
             let silent = n.age_secs > stale_after(n.beat_secs);
             let ends_in = silent.then(|| (n.may_seal_for(unsaid) + 1).saturating_sub(n.age_secs));
             let why = match n.keys_read {
-                Some(k) if k.at_ms >= since_ms => return None,
+                Some(k) if k.at_ms >= since_ms && (n.fences || !in_its_own) => return None,
                 _ if ends_in == Some(0) => return None,
                 _ if silent => format!(
                     "has said nothing for {} s. It was killed, or it cannot reach the database \
@@ -370,6 +387,9 @@ fn behind(nodes: &[Node], since_ms: u64, unsaid: u64) -> Vec<Behind> {
                     n.age_secs,
                     ends_in.unwrap_or_default()
                 ),
+                Some(k) if k.at_ms >= since_ms => "runs an Ordo that does not ask a tenant's own \
+                         database whether a key still stands: upgrade it or stop it"
+                    .to_string(),
                 Some(k) => format!(
                     "last read the keys {} s before this command asked it to",
                     (since_ms - k.at_ms).div_ceil(1000)
@@ -512,7 +532,7 @@ mod tests {
             with("older and silent", None, 60),
             with("older and dead", None, 606),
         ];
-        let named: Vec<_> = behind(&nodes, 10_000, 600)
+        let named: Vec<_> = behind(&nodes, 10_000, 600, false)
             .into_iter()
             .map(|b| (b.node, b.ends_in))
             .collect();
@@ -523,6 +543,16 @@ mod tests {
             ("older and silent", Some(546)),
         ];
         assert_eq!(named, want.map(|(n, s)| (n.to_string(), s)));
+
+        // Over a tenant's own database a node has to ask its fence as well.
+        let read = |fences: bool| Node {
+            fences,
+            ..with("read", Some(10_000), 1)
+        };
+        let behind = |n: Node| behind(&[n], 10_000, 600, true);
+        assert!(behind(read(true)).is_empty());
+        let old = behind(read(false));
+        assert!(old[0].why.contains("upgrade it or stop it"), "{old:?}");
     }
 
     #[test]

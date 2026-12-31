@@ -9,7 +9,7 @@
 //! # What a pass moves, and what it never touches
 //!
 //! Four populations of the space's own rows, in this order
-//! (`plan-production-ops.md` §1.3, §1.6), and a fifth that is Ordo's:
+//! (`plan-production-ops.md` §1.3, §1.6), and 2 that are Ordo's:
 //!
 //! 1. **`$sealedpayload` rows** — the command images' payloads. Re-sealed
 //!    **in place**: the chain hashes the sixteen-byte handle and never the
@@ -33,12 +33,17 @@
 //!    move now (unreferenced old pairs, or no store wired) reports
 //!    [`PassState::Blocked`] rather than re-opening; the gate still
 //!    refuses by name until the count is zero.
-//! 5. **What Ordo keeps sealed for itself** ([`KEPT`]): stored secrets,
-//!    authenticator secrets, tenants' sign-in connections, the signing,
-//!    rehearsal and clone keys. They are in the database the keys are in, so
-//!    this population is the one a pass can move for a tenant whose own
-//!    database is away. Each value is stored through
-//!    [`crate::keystore::write_sealed_in`], as its writers store it.
+//! 5. **A tenant's sign-in connections** ([`KEPT`]). Their client secrets are
+//!    beside the tenant's rows, because their writer
+//!    (`tenant_providers::TenantProviderStore`) is handed the tenant's own
+//!    pool.
+//! 6. **What Ordo keeps sealed for itself** ([`KEPT`]): stored secrets,
+//!    authenticator secrets, the signing, rehearsal and clone keys. Their
+//!    writers have the control database's pool, so this population is the one
+//!    a pass can move for a tenant whose own database is away.
+//!
+//! Each value of the last 2 is stored through
+//! [`crate::keystore::write_sealed_in`], as its writers store it.
 //!
 //! # A tenant with a database of its own
 //!
@@ -151,16 +156,21 @@ pub enum Population {
     BlobRefs,
     /// Stored objects, by `$blobref."epoch"`.
     Objects,
-    /// What Ordo keeps sealed for itself, over every table of [`KEPT`].
+    /// A tenant's sign-in connections: the tables of [`KEPT`] that are beside
+    /// the space's rows.
+    Connections,
+    /// What Ordo keeps sealed for itself in the control database: the other
+    /// tables of [`KEPT`].
     Own,
 }
 
 impl Population {
-    pub const ALL: [Population; 5] = [
+    pub const ALL: [Population; 6] = [
         Population::Payloads,
         Population::Columns,
         Population::BlobRefs,
         Population::Objects,
+        Population::Connections,
         Population::Own,
     ];
 
@@ -170,6 +180,7 @@ impl Population {
             Population::Columns => "columns",
             Population::BlobRefs => "blobrefs",
             Population::Objects => "objects",
+            Population::Connections => "connections",
             Population::Own => "own",
         }
     }
@@ -358,7 +369,9 @@ impl std::fmt::Display for ResealError {
             ),
             ResealError::NotFenced { space, epoch } => write!(
                 f,
-                "re-seal: the database of `{space}` still takes values under epoch {epoch}"
+                "refused: nothing was destroyed. The database of `{space}` still takes values \
+                 under epoch {epoch}, or its fence was cleared meanwhile. Run `ordo keys destroy` \
+                 again"
             ),
             ResealError::Malformed { at } => {
                 write!(f, "re-seal: `{at}` does not decode as stored")
@@ -413,8 +426,8 @@ impl From<KeyError> for ResealError {
 /// The databases a space's sealed values are in.
 #[derive(Clone, Copy)]
 pub struct Databases<'a> {
-    /// The deployment's: the keys, what Ordo keeps, and the rows of a space
-    /// with no database of its own.
+    /// The deployment's: the keys, what Ordo keeps for itself, and the rows of a
+    /// space with no database of its own.
     pub control: &'a Pool,
     /// The space's own, when it has one and it could be reached.
     pub tenant: Option<&'a Pool>,
@@ -706,13 +719,15 @@ pub struct Remaining {
     pub columns: i64,
     pub blobrefs: i64,
     pub objects: i64,
+    /// A tenant's sign-in connections. [`own_left`] has them by table.
+    pub connections: i64,
     /// What Ordo keeps sealed for itself. [`own_left`] has it by table.
     pub own: i64,
 }
 
 impl Remaining {
     pub fn total(&self) -> i64 {
-        self.payloads + self.columns + self.blobrefs + self.objects + self.own
+        Population::ALL.into_iter().map(|p| self.of(p)).sum()
     }
 
     pub fn of(&self, p: Population) -> i64 {
@@ -721,6 +736,7 @@ impl Remaining {
             Population::Columns => self.columns,
             Population::BlobRefs => self.blobrefs,
             Population::Objects => self.objects,
+            Population::Connections => self.connections,
             Population::Own => self.own,
         }
     }
@@ -797,22 +813,25 @@ pub async fn remaining<'a>(
         columns,
         blobrefs,
         objects,
-        own: own_count(at.control, keys, space, epoch).await?,
+        connections: kept_count(at, Population::Connections, keys, space, epoch).await?,
+        own: kept_count(at, Population::Own, keys, space, epoch).await?,
     })
 }
 
-/// [`Remaining::own`] alone: the part that can be counted for every space.
-pub async fn own_count(
-    pool: &Pool,
+/// How many values of the tables of `population` are under `epoch`, in the
+/// database that has them.
+async fn kept_count(
+    at: Databases<'_>,
+    population: Population,
     keys: &dyn KeyProvider,
     space: &SpaceId,
     epoch: Epoch,
 ) -> Result<i64, ResealError> {
-    let mut own = 0;
-    for kept in &KEPT {
-        own += kept.count(pool, keys, space, epoch).await?;
+    let mut n = 0;
+    for kept in KEPT.iter().filter(|k| k.population == population) {
+        n += kept.count(at.of(population), keys, space, epoch).await?;
     }
-    Ok(own)
+    Ok(n)
 }
 
 /// How much is left for the open pass off `epoch`, by population: all of them,
@@ -826,7 +845,7 @@ pub async fn left_to_move<'a>(
 ) -> Result<Vec<(Population, i64)>, ResealError> {
     let at = at.into();
     if !rows_are_reached(at, space).await? {
-        let own = own_count(at.control, keys, space, epoch).await?;
+        let own = kept_count(at, Population::Own, keys, space, epoch).await?;
         return Ok(vec![(Population::Own, own)]);
     }
     let mut left = remaining(at, schema, keys, space, epoch).await?;
@@ -838,6 +857,7 @@ pub async fn left_to_move<'a>(
 /// Values under an epoch in one of the tables Ordo keeps for itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnLeft {
+    pub population: Population,
     pub table: &'static str,
     /// They open under the epoch, so a pass moves them.
     pub kept: usize,
@@ -847,16 +867,25 @@ pub struct OwnLeft {
 }
 
 /// What of Ordo's own is under `epoch` of `space`, by table, each value
-/// opened. A table that holds none is not in the answer.
-pub async fn own_left(
-    pool: &Pool,
+/// opened. A table that holds none is not in the answer. For a space whose rows
+/// are not reached, neither are the tables beside them: the caller says that
+/// they were not counted, as it does of the rows.
+pub async fn own_left<'a>(
+    at: impl Into<Databases<'a>>,
     keys: &dyn KeyProvider,
     space: &SpaceId,
     epoch: Epoch,
 ) -> Result<Vec<OwnLeft>, ResealError> {
+    let at = at.into();
+    let reached = rows_are_reached(at, space).await?;
     let mut out = Vec::new();
-    for kept in &KEPT {
-        let left = kept.left(pool, keys, space, epoch).await?;
+    for kept in KEPT.iter() {
+        if kept.population != Population::Own && !reached {
+            continue;
+        }
+        let left = kept
+            .left(at.of(kept.population), keys, space, epoch)
+            .await?;
         if left.kept + left.unreadable.len() > 0 {
             out.push(left);
         }
@@ -881,7 +910,7 @@ struct Column {
     /// The field its values are sealed at.
     field: String,
     /// The schema says it is sealed. One that it does not say so of may hold
-    /// values that open under no key.
+    /// values that open under no key, or that are not sealed.
     declared: bool,
 }
 
@@ -892,8 +921,23 @@ impl Column {
             q(&self.entity),
             q(ordo_schema::SPACE_COLUMN),
             sql_lit(&space.0),
-            under(&q(&self.column), epoch)
+            self.holds(epoch)
         )
+    }
+
+    /// Its value may be sealed under `epoch`. In a column that is not declared
+    /// sealed, only one as long as the shortest envelope: a blob's handle is 16
+    /// random bytes, and may begin with any number.
+    fn holds(&self, epoch: Epoch) -> String {
+        let column = q(&self.column);
+        match self.declared {
+            true => under(&column, epoch),
+            false => format!(
+                "({} AND length({column}) >= {})",
+                under(&column, epoch),
+                ordo_crypto::MIN_ENVELOPE
+            ),
+        }
     }
 }
 
@@ -909,9 +953,11 @@ const COLUMNS_SQL: &str = "SELECT c.relname, a.attname FROM pg_class c \
          AND s.attname = '$space' AND NOT s.attisdropped) \
      ORDER BY 1, 2";
 
-/// What the answer to [`COLUMNS_SQL`] is by `schema`. A field it stores as
-/// plain bytes is left out: a blob's handle. A column that a version let go is
-/// in it, as nothing here says that it was never sealed.
+/// What the answer to [`COLUMNS_SQL`] is by `schema`. Every column is in it,
+/// also one that `schema` stores as plain bytes or that a version let go. The
+/// version a database is at is recorded after its change, in another
+/// transaction (`schema_apply::recording`), so what is written between the 2
+/// may be sealed in a column that `schema` says is not.
 ///
 /// A change fills `<field>$seal` until it takes the field's name
 /// (`schema_apply::seal`), and what it holds is sealed at the field.
@@ -926,11 +972,7 @@ fn columns_of(schema: &Schema, rows: Vec<TextRow>) -> Vec<Column> {
         .filter_map(|row| {
             let mut cells = row.into_iter().flatten();
             let at = (cells.next()?, cells.next()?);
-            let field = known.get(&at);
-            if field.is_some_and(|f| !f.sealed && ordo_schema::ddl::column_ty(f) == "bytea") {
-                return None;
-            }
-            let declared = field.filter(|f| f.sealed && !f.is_content());
+            let declared = known.get(&at).filter(|f| f.sealed && !f.is_content());
             let (entity, column) = at;
             Some(Column {
                 entity,
@@ -1029,7 +1071,7 @@ pub enum Gate {
     /// are at does not declare ([`undeclared`]).
     Undeclared(Undeclared),
     /// Values Ordo itself keeps are under it, in the table named. A pass moves
-    /// them ([`Population::Own`]).
+    /// them ([`Population::Own`], [`Population::Connections`]).
     Kept { table: &'static str, count: usize },
     /// Values of such a table name the epoch and open under no key there is.
     /// Whose they are cannot be said, so they may be this space's. `rows` names
@@ -1042,9 +1084,11 @@ pub enum Gate {
     Current,
 }
 
-/// A table of Ordo's own that holds sealed values: [`Population::Own`]. `row`
-/// is what each value is sealed at, and the table's name is its entity.
+/// A table of Ordo's own that holds sealed values. `row` is what each value is
+/// sealed at, and the table's name is its entity.
 struct Kept {
+    /// Which says the database it is in: that of the pool its writer has.
+    population: Population,
     table: &'static str,
     row: &'static str,
     value: &'static str,
@@ -1069,7 +1113,7 @@ enum Whose {
 /// Every one of them. `$idempotency` is left out: a stored answer that no
 /// longer opens is a request made again, by its design. The test
 /// `every_place_that_seals_is_counted_before_a_key_is_destroyed` holds the
-/// source to this list.
+/// source to this list, and to the database each is in.
 const KEPT: [Kept; 6] = [
     Kept::new("$secrets", "name", "value", false, "value", Whose::Home),
     Kept::new("$rehearsal_key", "id", "sealed", false, "seed", Whose::Home),
@@ -1102,9 +1146,10 @@ const KEPT: [Kept; 6] = [
     ),
 ];
 
-/// The tables of [`KEPT`], for the test that walks every place that seals.
-pub fn kept_tables() -> Vec<&'static str> {
-    KEPT.iter().map(|k| k.table).collect()
+/// The tables of [`KEPT`] and the population each is of, for the test that
+/// walks every place that seals.
+pub fn kept_tables() -> Vec<(&'static str, Population)> {
+    KEPT.iter().map(|k| (k.table, k.population)).collect()
 }
 
 impl Kept {
@@ -1117,6 +1162,11 @@ impl Kept {
         whose: Whose,
     ) -> Kept {
         Kept {
+            // What names its space is one space's own, and is beside its rows.
+            population: match whose {
+                Whose::Column(_) => Population::Connections,
+                Whose::System { .. } | Whose::Home => Population::Own,
+            },
             table,
             row,
             value,
@@ -1225,6 +1275,7 @@ impl Kept {
         epoch: Epoch,
     ) -> Result<OwnLeft, ResealError> {
         let mut left = OwnLeft {
+            population: self.population,
             table: self.table,
             kept: 0,
             unreadable: Vec::new(),
@@ -1322,7 +1373,7 @@ pub async fn destroy_gate<'a>(
     let left = remaining(at, schema, keys, space, epoch).await?;
     match left.first_nonzero() {
         // Said by table below.
-        None | Some((Population::Own, _)) => {}
+        None | Some((Population::Connections | Population::Own, _)) => {}
         Some((population, count)) => return Ok(Gate::Refused { population, count }),
     }
     if let Some(found) = undeclared(at, schema, space, epoch)
@@ -1332,7 +1383,7 @@ pub async fn destroy_gate<'a>(
     {
         return Ok(Gate::Undeclared(found));
     }
-    let own = own_left(at.control, keys, space, epoch).await?;
+    let own = own_left(at, keys, space, epoch).await?;
     if let Some(own) = own.into_iter().next() {
         let table = own.table;
         return Ok(match own.kept {
@@ -1374,32 +1425,39 @@ pub async fn destroy_gate<'a>(
 ///
 /// A writer in a tenant's own database has no key's row to hold. There the
 /// caller raises the fence ([`crate::keystore::raise_fence`]) between 1 and 2,
-/// and 2 is of both databases. Without the fence nothing is destroyed.
+/// and 2 is of both databases. `raised` is what that answered. Nothing is
+/// destroyed unless that fence stands and was not lowered since, asked while the
+/// key's row is locked ([`crate::keystore::clear_fence`] locks it too).
+///
+/// When this does not end in [`Gate::Clear`] the caller lowers the fence again.
 pub async fn destroy<'a>(
     at: impl Into<Databases<'a>>,
     schema: &Schema,
     keys: &dyn KeyProvider,
     space: &SpaceId,
     epoch: Epoch,
+    raised: Option<crate::keystore::Fence>,
 ) -> Result<Gate, ResealError> {
     let at = at.into();
-    if let Some(tenant) = at.tenant {
-        if keys.current_epoch(space)? != epoch
-            && !crate::keystore::is_fenced(tenant, space, epoch).await?
-        {
-            return Err(ResealError::NotFenced {
-                space: space.0.clone(),
-                epoch,
+    let ask = async {
+        let gate = destroy_gate(at, schema, keys, space, epoch).await?;
+        if let (Some(tenant), Gate::Clear { .. }) = (at.tenant, &gate) {
+            let now = crate::keystore::fence_of(tenant, space).await?;
+            let stands = now.zip(raised).is_some_and(|(now, raised)| {
+                now.refuses(epoch) && raised.refuses(epoch) && now.cleared == raised.cleared
             });
+            if !stands {
+                return Err(ResealError::NotFenced {
+                    space: space.0.clone(),
+                    epoch,
+                });
+            }
         }
-    }
-    let gate = crate::keystore::destroy_epoch_when(
-        at.control,
-        space,
-        epoch,
-        destroy_gate(at, schema, keys, space, epoch),
-        |gate| matches!(gate, Gate::Clear { .. }),
-    )
+        Ok(gate)
+    };
+    let gate = crate::keystore::destroy_epoch_when(at.control, space, epoch, ask, |gate| {
+        matches!(gate, Gate::Clear { .. })
+    })
     .await?;
     // This process holds the key too.
     keys.forget(space);
@@ -1639,7 +1697,7 @@ impl Reseal<'_> {
             Err(e) => return Err(e.into()),
         }
         let moved = match row.population {
-            Population::Own => self.own_chunk(&row, now).await,
+            Population::Connections | Population::Own => self.own_chunk(&row, now).await,
             _ => self.chunk_of(&row, now).await,
         };
         match moved {
@@ -1822,7 +1880,7 @@ impl Reseal<'_> {
                         .await?
                 }
             },
-            Population::Own => return self.own_chunk(row, now).await,
+            Population::Connections | Population::Own => return self.own_chunk(row, now).await,
         };
 
         self.stored(tx, row, chunk, now).await
@@ -1874,8 +1932,9 @@ impl Reseal<'_> {
 
     // ── what Ordo keeps ──
 
-    /// One chunk of [`Population::Own`], from the first table at or after the
-    /// cursor that has any.
+    /// One chunk of [`Population::Connections`] or [`Population::Own`], from the
+    /// first table at or after the cursor that has any, in the database those
+    /// tables are in.
     ///
     /// Each value is stored as its writers store it
     /// ([`crate::keystore::write_sealed_in`]): while the new key is held, and
@@ -1886,6 +1945,7 @@ impl Reseal<'_> {
     /// not hold up the rest. [`Reseal::close`] says what it means.
     async fn own_chunk(&self, row: &PassRow, now: u64) -> Result<Step, ResealError> {
         let from = row.from_epoch;
+        let pool = self.at().of(row.population);
         let mut chunk = Chunk {
             done: 0,
             skipped: 0,
@@ -1899,13 +1959,14 @@ impl Reseal<'_> {
             },
             None => (0, String::new()),
         };
-        for kept in &KEPT[first..] {
+        let here = |k: &&Kept| k.population == row.population;
+        for kept in KEPT[first..].iter().filter(here) {
             let after = std::mem::take(&mut after);
-            let Some(mine) = kept.whose(self.pool, self.space).await? else {
+            let Some(mine) = kept.whose(pool, self.space).await? else {
                 continue;
             };
             let page = Some((after.as_str(), self.chunk));
-            let values = kept.values(self.pool, &mine, from, page).await?;
+            let values = kept.values(pool, &mine, from, page).await?;
             if values.is_empty() {
                 continue;
             }
@@ -1917,7 +1978,7 @@ impl Reseal<'_> {
                 let place = format!("{}#{at}", kept.table);
                 let new = match self.reseal_one(
                     &lease,
-                    Population::Own,
+                    row.population,
                     &place,
                     kept.table,
                     kept.field,
@@ -1932,7 +1993,7 @@ impl Reseal<'_> {
                 };
                 sealed.push((at, old, new));
             }
-            let tx = self.pool.begin().await?;
+            let tx = pool.begin().await?;
             let mut hasher = Sha256::new();
             for (at, old, new) in sealed {
                 let stored = match kept.hex {
@@ -2067,10 +2128,12 @@ impl Reseal<'_> {
             let stays = match population {
                 _ if count == 0 => false,
                 Population::Objects => true,
-                Population::Own => own_left(self.pool, self.keys, self.space, from)
-                    .await?
-                    .iter()
-                    .all(|own| own.kept == 0),
+                Population::Connections | Population::Own => {
+                    own_left(self.at(), self.keys, self.space, from)
+                        .await?
+                        .iter()
+                        .all(|own| own.population != population || own.kept == 0)
+                }
                 Population::Columns => !self.any_column_opens(from).await?,
                 _ => false,
             };
@@ -2227,7 +2290,7 @@ impl Reseal<'_> {
             f = q(&column.column),
             sp = q(ordo_schema::SPACE_COLUMN),
             s = sql_lit(&self.space.0),
-            pred = under(&q(&column.column), from),
+            pred = column.holds(from),
             after = sql_lit(after),
             n = self.chunk.max(1)
         )

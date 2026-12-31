@@ -1618,6 +1618,35 @@ async fn a_function_fills_a_sealed_field_and_the_fill_seals_it() {
     }
 }
 
+/// A chunk whose values are sealed under an epoch that is being destroyed is not
+/// stored. The process that runs it may be one no server knows of, so in the
+/// tenant's own database the fence is what stops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_epoch_takes_no_chunk() {
+    use ordo_crypto::KeyProvider;
+    let choices = fills("note.heading=fn headline", "");
+    let (_rpg, registry, tpg, tenant, plan) =
+        setup("ordo_backfill_fenced", &sealed_out_v2(), &choices).await;
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::TestProvider::new());
+    let script = Script::new(|c, _| {
+        Ok(json!({ "values": titles(c).iter().map(|t| t.to_uppercase()).collect::<Vec<_>>() }))
+    });
+    let mut ctx = with(script, quick(100));
+    ctx.keys = Some(keys);
+    let acme = ordo_crypto::SpaceId("acme".into());
+    ordo_exec::keystore::raise_fence(&tenant, &acme, 1)
+        .await
+        .expect("the fence");
+    let ran = evolve::run_step_with(&registry, &tenant, "db", &plan, OWNER, &ctx).await;
+    assert!(!matches!(ran, Ok(StepRun::Ran { .. })), "{ran:?}");
+    // The step may not have got as far as adding the column.
+    let columns = "SELECT count(*) FROM information_schema.columns \
+                   WHERE table_name = 'note' AND column_name = 'heading'";
+    assert_eq!(one(&tpg, columns), "1", "{ran:?}");
+    let sealed = "SELECT count(*) FROM note WHERE \"$space\" = 'acme' AND heading IS NOT NULL";
+    assert_eq!(one(&tpg, sealed), "0", "{ran:?}");
+}
+
 // ── a function fills a blind-indexed field ──────────────────────────────
 
 /// v1 with `heading` sealed and blind-indexed, filled by a function.

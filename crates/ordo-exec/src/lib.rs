@@ -206,7 +206,11 @@ fn key_stands(
     let here = db.rows(keystore::STANDING_SQL)?;
     let mut held = Vec::new();
     for ask in keystore::standing_questions(&here, space, epoch) {
-        held.extend(db.rows(&ask)?);
+        let rows = db.rows(&ask);
+        held.extend(rows.map_err(|f| match f {
+            ordo_fault::Fail::Store(f) => store_fault(keystore::unread(pool_of(&f))).into(),
+            other => other,
+        })?);
     }
     keystore::stands(&held).map_err(|e| store_fault(e).into())
 }

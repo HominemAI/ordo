@@ -91,7 +91,7 @@ use std::time::{Duration, Instant};
 use ordo_crypto::{Epoch, KeyError, KeysRead, SpaceId, WrappedKeyStore};
 use ordo_fault::FaultClass;
 
-use crate::{sql_lit, Pool, PoolConfig, PoolError, TextRow, TxConn};
+use crate::{sql_lit, DbDetail, Pool, PoolConfig, PoolError, TextRow, TxConn};
 
 /// The wrapped-key table. `epoch` is `0` for an SMK row — SMKs have no
 /// epoch, and a sentinel in a `NOT NULL` column keeps the primary key one
@@ -939,38 +939,135 @@ pub fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
 /// destruction the fence is raised first ([`raise_fence`]).
 ///
 /// Its column is `$space`, so an erasure takes the row with the tenant's: a
-/// space made again under the same name begins at epoch 1.
+/// space made again under the same name begins at epoch 1. `cleared` counts how
+/// often the fence was lowered ([`Fence::cleared`]).
 pub const FENCE_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$keyfence" (
-  "$space" text NOT NULL,
-  "lowest" int  NOT NULL,
+  "$space"  text   NOT NULL,
+  "lowest"  int    NOT NULL,
+  "cleared" bigint NOT NULL DEFAULT 0,
   PRIMARY KEY ("$space")
 )"#;
 
+/// What [`FENCE_DDL`] says of one space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fence {
+    /// Every epoch below it is refused.
+    pub lowest: u16,
+    /// How often it was lowered. A destruction goes on only while this is what
+    /// it was when it raised the fence: with a clearing between, a write may
+    /// have begun that nothing waited for, and a fence raised again since would
+    /// not show it.
+    pub cleared: i64,
+}
+
+impl Fence {
+    pub fn refuses(&self, epoch: Epoch) -> bool {
+        u16::from(epoch) < self.lowest
+    }
+
+    fn of(rows: &[TextRow]) -> Result<Option<Fence>, PoolError> {
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let cell = |i: usize| row.get(i).and_then(|c| c.as_deref());
+        let lowest = cell(0).and_then(|n| n.parse().ok());
+        let cleared = cell(1).and_then(|n| n.parse().ok());
+        match (lowest, cleared) {
+            (Some(lowest), Some(cleared)) => Ok(Some(Fence { lowest, cleared })),
+            _ => Err(PoolError::db("$keyfence: a row that does not read")),
+        }
+    }
+}
+
 /// Refuse every epoch up to `epoch` of `space` in `rows`, the tenant's own
-/// database. Never lowers it.
+/// database. Never lowers it ([`clear_fence`] does).
 ///
 /// A transaction that was open when this commits may have asked before it. The
 /// caller waits for those to end and counts after, so what one of them stored
 /// is in the count. The writers therefore take no lock on the row, and this
 /// waits for none of them.
-pub async fn raise_fence(rows: &Pool, space: &SpaceId, epoch: Epoch) -> Result<(), PoolError> {
+pub async fn raise_fence(rows: &Pool, space: &SpaceId, epoch: Epoch) -> Result<Fence, PoolError> {
     rows.ensure_ddl(FENCE_DDL).await?;
     let sql = format!(
         r#"INSERT INTO "$keyfence" ("$space", "lowest") VALUES ({}, {})
            ON CONFLICT ("$space") DO UPDATE
-           SET "lowest" = greatest("$keyfence"."lowest", EXCLUDED."lowest")"#,
+           SET "lowest" = greatest("$keyfence"."lowest", EXCLUDED."lowest")
+           RETURNING "lowest", "cleared""#,
         sql_lit(&space.0),
         u16::from(epoch) + 1
     );
-    rows.rows(&sql).await.map(|_| ())
+    let raised = Fence::of(&rows.rows(&sql).await?)?;
+    raised.ok_or_else(|| PoolError::db("$keyfence: the row that was written did not come back"))
 }
 
-/// Whether `rows` refuses `epoch` of `space` ([`raise_fence`]).
-pub async fn is_fenced(rows: &Pool, space: &SpaceId, epoch: Epoch) -> Result<bool, PoolError> {
+/// The fence of `space` in `rows`, or `None` when none was ever raised there.
+pub async fn fence_of(rows: &Pool, space: &SpaceId) -> Result<Option<Fence>, PoolError> {
     if !rows.table_exists("$keyfence").await? {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(!rows.rows(&fenced_sql(space, epoch)).await?.is_empty())
+    let sql = format!(
+        r#"SELECT "lowest", "cleared" FROM "$keyfence" WHERE "$space" = {}"#,
+        sql_lit(&space.0)
+    );
+    Fence::of(&rows.rows(&sql).await?)
+}
+
+/// The lowest epoch that a fence may let through: from it up to the current
+/// one, every key is there. Below it one was destroyed, and a write that was
+/// sealed under that one may still come. `None`: the space has no key.
+pub fn lowest_whole(epochs: &[Epoch]) -> Option<Epoch> {
+    let mut lowest = *epochs.iter().max()?;
+    while lowest > 1 && epochs.contains(&(lowest - 1)) {
+        lowest -= 1;
+    }
+    Some(lowest)
+}
+
+/// Lower the fence of `space` in `rows` to where the keys in `control` let it
+/// be ([`lowest_whole`]): after a destruction that did not happen, or a control
+/// database restored to before one that did. The fence before and after, or
+/// `None` when it was not above that.
+///
+/// The keys' rows are locked until the fence is lowered. A destruction locks
+/// the row of its epoch and then asks for the fence it raised
+/// ([`Fence::cleared`]), so it comes first and its key counts as gone here, or
+/// comes after and finds its fence cleared.
+pub async fn clear_fence(
+    control: &Pool,
+    rows: &Pool,
+    space: &SpaceId,
+) -> Result<Option<(Fence, Fence)>, PoolError> {
+    let Some(before) = fence_of(rows, space).await? else {
+        return Ok(None);
+    };
+    let keys = control.begin().await?;
+    let held = keys
+        .rows(&format!(
+            r#"SELECT "epoch" FROM "$keycustody" WHERE "space" = {} AND "kind" = 'dek'
+               ORDER BY "epoch" FOR NO KEY UPDATE"#,
+            sql_lit(&space.0)
+        ))
+        .await?;
+    let epochs: Vec<Epoch> = held
+        .iter()
+        .filter_map(|r| r.first()?.as_deref()?.parse().ok())
+        .collect();
+    let Some(lowest) = lowest_whole(&epochs) else {
+        keys.rollback().await?;
+        return Ok(None);
+    };
+    let tx = rows.begin().await?;
+    let sql = format!(
+        r#"UPDATE "$keyfence" SET "lowest" = {lowest}, "cleared" = "cleared" + 1
+           WHERE "$space" = {} AND "lowest" > {lowest} RETURNING "lowest", "cleared""#,
+        sql_lit(&space.0)
+    );
+    let after = Fence::of(&tx.rows(&sql).await?)?;
+    // The locks went if this connection did.
+    keys.rows("SELECT 1").await?;
+    tx.commit().await?;
+    keys.rollback().await?;
+    Ok(after.map(|after| (before, after)))
 }
 
 fn fenced_sql(space: &SpaceId, epoch: Epoch) -> String {
@@ -1003,7 +1100,17 @@ pub fn stands(held: &[TextRow]) -> Result<(), PoolError> {
         held.iter()
             .any(|r| matches!(r.first(), Some(Some(k)) if k == kind))
     };
-    if has("fenced") || (has("smk") && !has("dek")) {
+    if has("fenced") {
+        return Err(PoolError::Serialization(
+            "the key this was sealed under is being destroyed, or was, before it was stored. \
+             Nothing was written, and the same request can be made again. If it is refused each \
+             time, a destruction left its fence behind: `ordo keys status` with the space shows \
+             it, and `ordo keys clear-fence` clears it"
+                .to_string()
+                .into(),
+        ));
+    }
+    if has("smk") && !has("dek") {
         return Err(PoolError::Serialization(
             "the key this was sealed under was replaced and destroyed before it was stored. \
              Nothing was written, and the same request can be made again"
@@ -1019,12 +1126,38 @@ pub fn stands(held: &[TextRow]) -> Result<(), PoolError> {
 /// inside it**: `ordo keys destroy` then counts the value, or the write finds
 /// the key gone. Without it a write that stalled lands after the count, and
 /// nothing opens it again. In a tenant's own database the fence answers.
+///
+/// **The fence is read without a lock, and that is enough.** A transaction has
+/// its virtual id from `BEGIN`, before it has read or written anything. So one
+/// that reads the fence as it was before it was raised had begun before that
+/// committed, and is in `ordo_exec::reseal::open_transactions`, which the
+/// destruction asks for after the commit and waits for before it counts. One
+/// that begins later reads the fence as raised. There is no third case.
 pub async fn key_stands(tx: &TxConn, space: &SpaceId, epoch: Epoch) -> Result<(), PoolError> {
     let mut held = Vec::new();
     for ask in standing_questions(&tx.rows(STANDING_SQL).await?, space, epoch) {
-        held.extend(tx.rows(&ask).await?);
+        held.extend(tx.rows(&ask).await.map_err(unread)?);
     }
     stands(&held)
+}
+
+/// SQLSTATE 42501 `insufficient_privilege`.
+const NO_PRIVILEGE: &str = "42501";
+
+/// A question of [`standing_questions`] that failed. With no answer nothing is
+/// stored, and a role that may not ask is told so: the table was made by
+/// whoever ran `ordo keys destroy` first.
+pub fn unread(e: PoolError) -> PoolError {
+    if e.sqlstate() != Some(NO_PRIVILEGE) {
+        return e;
+    }
+    PoolError::Db(DbDetail::caused_by(
+        "nothing sealed is stored here, because this server's database role may not read whether \
+         the key still stands. The table `$keyfence` was made by `ordo keys destroy` under \
+         another role. Grant this server's role SELECT on it, or run `ordo keys` with the role \
+         the server uses",
+        e,
+    ))
 }
 
 /// Run `sql`, the one statement that stores `sealed`, while its key is held

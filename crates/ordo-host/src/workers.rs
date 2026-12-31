@@ -1421,6 +1421,25 @@ fn nothing_left(ctx: &WorkerCtx, space: &ordo_crypto::SpaceId) {
     ctx.metrics.gauge(crate::metrics::RESEAL_STUCK, &of, 0);
 }
 
+/// `e` of a tenant's own database, of the same class and with none of what that
+/// database said.
+fn in_a_class(e: ordo_exec::PoolError) -> ordo_exec::PoolError {
+    use ordo_exec::PoolError;
+    use ordo_fault::FaultClass;
+    let state = e.sqlstate().map(|s| format!(", SQLSTATE {s}"));
+    let what = format!(
+        "its own database could not be used ({}{}). `ordo keys status` with the space says why",
+        e.word(),
+        state.unwrap_or_default()
+    );
+    match e.class() {
+        FaultClass::Busy => PoolError::SpaceSaturated,
+        FaultClass::Retryable => PoolError::Serialization(what.into()),
+        FaultClass::Refused => PoolError::InvalidInput(what.into()),
+        _ => PoolError::db(what),
+    }
+}
+
 /// The space after `last` in `spaces`, which are in order of name.
 fn whose_turn(
     spaces: &[&ordo_crypto::SpaceId],
@@ -1486,7 +1505,8 @@ impl KeysReseal {
             }
             Ok(tenant) => tenant,
             Err(e) => {
-                self.aside.unreached(&space.0, e.to_string(), ctx.now());
+                let why = in_a_class(e).to_string();
+                self.aside.unreached(&space.0, why, ctx.now());
                 return Ok(rows);
             }
         };
@@ -1504,7 +1524,10 @@ impl KeysReseal {
     }
 
     /// `space`'s work in its own database `tenant` failed with `e`: set it
-    /// aside, or answer the fault that is not one tenant's.
+    /// aside, or answer the fault that is not one tenant's. Either way what is
+    /// kept says the class of the fault and not the database's words, which may
+    /// quote a row: this record is shown on `/health/deep`, and a worker's own
+    /// failure is stored in the control database (`$nodes`).
     async fn set_aside(
         &self,
         ctx: &WorkerCtx,
@@ -1514,6 +1537,7 @@ impl KeysReseal {
     ) -> Result<(), WorkerError> {
         match e {
             reseal::ResealError::Db(e) => {
+                let e = in_a_class(e);
                 let taken = self.aside.take(&ctx.pool, tenant, &space.0, e, ctx.now());
                 Ok(taken.await?)
             }

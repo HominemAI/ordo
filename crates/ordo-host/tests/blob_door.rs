@@ -454,6 +454,29 @@ async fn a_round_trip_through_the_real_door_returns_the_same_bytes() {
     assert_eq!(got, bytes);
 }
 
+/// An upload whose key is being destroyed is not attached: the object was sealed
+/// before the write's transaction began, and in a tenant's own database only
+/// the fence says so. The same upload lands once the fence lets it through.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_sealed_under_a_fenced_epoch_is_not_attached() {
+    let h = harness("ordo_blobdoor_fenced").await;
+    insert_doc(&h.pool, "doc_1", OWNER, "quarterly report").await;
+    let space = ordo_crypto::SpaceId(ordo_host::DEFAULT_SPACE.into());
+    ordo_exec::keystore::raise_fence(&h.pool, &space, 1)
+        .await
+        .expect("the fence");
+    let put = || put_blob(&h.app, "docs", "scan", "doc_1", OWNER, b"bytes".to_vec());
+    let (status, body) = put().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(scan_column(&h.pool, "doc_1").await, None);
+    assert_eq!(blobref_count(&h.pool).await, 0);
+
+    let sql = "DELETE FROM \"$keyfence\"";
+    h.pool.rows(sql).await.expect("no fence");
+    let (status, body) = put().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
 /// **U0 · a store error's text never reaches the caller.** `BlobError::
 /// Transport` and `BlobError::Refused` carry the provider's own words — a
 /// bucket name, a principal, a body an operator needs and a caller must

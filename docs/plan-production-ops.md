@@ -619,10 +619,12 @@ pass then completes.
 
 #### K1e: what Ordo keeps sealed for itself (built 2026-12-30)
 
-A fifth population, `own`: stored secrets, authenticator secrets, tenants'
-sign-in connections, and the signing, rehearsal and clone keys (`KEPT` in
-`reseal.rs`). The values are in the control database, so a pass moves them for
-every space, also for a tenant with its own database. Each value is stored
+A fifth population, `own`: stored secrets, authenticator secrets, and the
+signing, rehearsal and clone keys (`KEPT` in `reseal.rs`). The values are in the
+control database, so a pass moves them for every space, also for a tenant with
+its own database. A sixth, `connections` (2026-12-31): tenants' sign-in
+connections. Their writer is handed the tenant's own pool, so they are with its
+rows and are counted and moved there. Each value is stored
 through `keystore::write_sealed`, over the envelope that was read. The
 `keys.reseal` job takes the spaces with an open pass in turn, one chunk per
 tick. Before, it stepped the deployment's own space only.
@@ -637,8 +639,8 @@ does the `keys.reseal` job.
 1. **A fence in the tenant's database** (`$keyfence`, `keystore::raise_fence`).
    One row per space: the lowest epoch that may still be written. `key_stands`
    reads it, in the same function that reads the key's row where the keys are.
-2. **Two pools in the engine** (`reseal::Databases`). The pass rows of the 4 row
-   populations are in the tenant's database, because the cursor commits with
+2. **Two pools in the engine** (`reseal::Databases`). The pass rows of every
+   population but `own` are in the tenant's database, because the cursor commits with
    its chunk. The control database has a row for each: `pending` is owed,
    `running` was handed over, and the end is written back.
 3. **The schema of the tenant's version** (`reseal::Programs`): the version its
@@ -648,13 +650,37 @@ does the `keys.reseal` job.
    column a change fills and one a version let go are counted and moved. The
    binding is the table, the field and the row: a sealed field and its entity
    cannot be renamed. An envelope opens at no other place, so one that does not
-   open there is passed over and keeps the epoch.
+   open there is passed over and keeps the epoch. A column the version stores as
+   plain bytes is read too, for values as long as an envelope: the version is
+   recorded after its change, in another transaction.
 5. **Destroy, in this order.** Wait for every server to read the keys. Raise
    the fence in the tenant's database and commit. Wait for the transactions
    open in both. Count in both. Delete the key in the control database, with
-   its row locked before the count. A crash after the fence leaves the key:
-   only writes under an epoch already replaced are refused, and the command can
-   run again. `reseal::destroy` refuses where the fence is not up.
+   its row locked before the count. `reseal::destroy` refuses where the fence is
+   not up, or was lowered since this command raised it.
+6. **The fence is lowered again** (`keystore::clear_fence`) by a destroy that
+   ends without destroying, and by `ordo keys clear-fence`. Never below an epoch
+   whose key is gone. It takes the locks destroy takes, and counts each time it
+   lowers, so a destroy that waited under an older fence does not go on.
+
+**Which writers ask the fence**
+
+- Those that seal before their transaction begins: an upload, a backfill chunk
+  and a sign-in connection. They may store long after they sealed.
+- An ordinary write and an undo do not. They seal inside their transaction,
+  under the keys the server has then. The wait for the servers and then for the
+  open transactions covers them.
+- A stored answer (`$idempotency`) does not either, and is not counted. One that
+  does not open is a request made again.
+
+**A control database restored to before a rotation**
+
+- The current epoch is the old one again and the fence is above it. Uploads,
+  backfills and connections are refused until `ordo keys clear-fence`. `status`
+  names the command.
+- Values sealed since the rotation have no key in that backup and do not open.
+  A new rotation mints another key under the same number. They stay named as
+  unreadable.
 
 **What is not as this plan first said**
 
@@ -698,9 +724,11 @@ does the `keys.reseal` job.
   leaders may read the same rows. Each update is over the old envelope, so one
   of them counts a skip.
 - A pod that ends in the middle of a chunk leaves the cursor where it was.
-- An older version of Ordo in a rolling deploy does not know the fence. The
-  wait for servers names a node of any released version before this, and
-  destroy refuses while one runs.
+- An older version of Ordo in a rolling deploy does not know the fence. A node
+  that does says so in its `$nodes` row (`fences_at`), and destroy for a tenant
+  with its own database refuses while one runs that does not.
+- Ordo prepares no transaction (`PREPARE TRANSACTION`), so the wait does not look
+  for one.
 - A physical replica or a backup of the tenant's database keeps the old
   envelopes. The date destroy prints covers it, as for the control database.
 
@@ -712,12 +740,17 @@ does the `keys.reseal` job.
   `a_value_set_during_a_tenants_pass_is_not_overwritten`,
   `two_replicas_move_each_of_a_tenants_values_once`,
   `sealed_columns_of_other_versions_are_moved`,
-  `a_tenants_database_with_no_known_version_is_not_counted`.
+  `a_tenants_database_with_no_known_version_is_not_counted`,
+  `a_fence_is_lowered_to_the_keys_there_are_and_stops_a_destruction`,
+  `a_write_under_way_is_waited_for_and_counted`,
+  `a_sealed_value_in_a_column_called_plain_is_counted_and_moved`.
 - `ordo-host/tests/reseal.rs`:
-  `the_job_moves_a_tenants_own_rows_and_names_one_that_is_away`.
+  `the_job_moves_a_tenants_own_rows_and_names_one_that_is_away`,
+  `a_tenants_sign_in_connections_are_moved_in_its_own_database`.
 - `ordo-cli/tests/keys.rs`:
   `a_tenants_database_that_cannot_be_counted_keeps_every_epoch`,
-  `an_epoch_of_a_tenant_with_its_own_database_is_destroyed_once_it_is_empty`.
+  `an_epoch_of_a_tenant_with_its_own_database_is_destroyed_once_it_is_empty`,
+  `a_fence_is_shown_and_does_not_outlast_a_destroy_that_was_refused`.
 
 ---
 

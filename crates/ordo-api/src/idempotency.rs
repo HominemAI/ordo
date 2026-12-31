@@ -216,7 +216,7 @@ pub enum KeyBinding {
     /// Ordinary write or delete: the binding lives exactly as long as the
     /// stored response does.
     UntilExpiry,
-    /// A creating op: the key is bound to its payload for good. Same key,
+    /// A creating op, or one of the platform's own ([`KeyBinding::of`]): the key is bound to its payload for good. Same key,
     /// different payload is a mismatch even after the response expired, and
     /// the same payload is [`ReplayClaim::Applied`]: never a re-execution.
     Permanent,
@@ -225,12 +225,14 @@ pub enum KeyBinding {
 impl KeyBinding {
     /// How long an `Idempotency-Key` of `op` stays bound to its payload.
     ///
-    /// For good where a second run would make a second thing: an op that
-    /// [creates rows](OpSpec::creates_rows), and one whose effect is outside
-    /// the database, which is why it [requires a
-    /// key](OpSpec::requires_idempotency_key).
+    /// For good for an op of the program that [creates
+    /// rows](OpSpec::creates_rows), and for every op of the platform's own:
+    /// what those did is in no journal. A platform op is a write with no
+    /// [`mode_label`](OpSpec::mode_label), because the compiler gives every
+    /// write of a program one. A function is never asked about: its door binds
+    /// a key until expiry.
     pub fn of(op: &OpSpec) -> KeyBinding {
-        match op.creates_rows() || op.requires_idempotency_key {
+        match op.creates_rows() || op.mode_label.is_none() {
             true => KeyBinding::Permanent,
             false => KeyBinding::UntilExpiry,
         }

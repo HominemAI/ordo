@@ -598,7 +598,9 @@ and does not lapse with it. So the same key with an edited payload is
 `idempotency_mismatch` **forever**, not only inside the response TTL.
 The same payload after expiry is `idempotency_applied`.
 Otherwise a replay after expiry would silently converge a changed payload onto
-an existing row, or make a second one. Non-creating ops keep the ordinary TTL-bound binding.
+an existing row, or make a second one. A platform op's key is bound the
+same way, whatever the op does. The other ops of a program, and functions, keep
+the ordinary TTL-bound binding.
 
 **The Postgres contract** (the in-memory implementation is a test double):
 reservation is `INSERT … ON CONFLICT DO NOTHING RETURNING id`; stale takeover
@@ -638,12 +640,13 @@ it (plumbing, not data identity, per the definition language). Behavior:
   (`ORDO_IDEMPOTENCY_WINDOW_SECS`, 5 minutes to 30 days). The
   `answers.sweep` job drops older ones in every tenant's database. After the
   window:
-  - The key of a creating op stays bound (§8). `std.space.create` is one. The
-    same payload is `idempotency_applied`, another is `idempotency_mismatch`.
-  - The key of any other op is a new one, whether or not its answer opened. A
-    write of the program that committed is still `idempotency_applied`, because
-    the `$replay` journal below is kept. A function, and a platform op that
-    does not require a key, runs again.
+  - **Never again: an op that creates, and every platform op.** The key stays
+    bound (§8). The same payload is `idempotency_applied`, another is
+    `idempotency_mismatch`.
+  - **Never again: a program op that does not create.** Its key is a new one
+    here, and the `$replay` journal below still answers `idempotency_applied`
+    for a write that committed.
+  - **Runs again: a function.** Its key is a new one, and it keeps no journal.
 - **Entries are sealed at rest under the space key.** A replay cache holds
   written rows post-defaults, including sealed values, so it lives inside the
   encryption boundary like every other copy.

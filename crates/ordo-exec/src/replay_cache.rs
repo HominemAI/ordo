@@ -69,7 +69,7 @@
 //! - **Until expiry.** It is no answer: a request with its key reserves it as a
 //!   key nobody sent, whether or not the row is still there or its response
 //!   opens. [`forget_expired`] deletes it.
-//! - **Permanent**, the key of an op that creates. It is never reserved again:
+//! - **Permanent**, the key of an op that creates and of every platform op. It is never reserved again:
 //!   the same payload is `Applied`, another one is a `Mismatch`.
 //!   [`forget_expired`] drops its sealed response and keeps the row, so no pass
 //!   has anything to move for it and it keeps no epoch.
@@ -78,8 +78,7 @@
 //!
 //! The `$replay` journal is not touched: a write of the program that committed
 //! is answered `idempotency_applied` however old its key is, whatever its
-//! binding. What runs again past the window is what neither covers: a function,
-//! and a platform op that does not require a key.
+//! binding. So a function is all that runs again past the window.
 //!
 //! # What this does NOT do, stated rather than discovered later
 //!

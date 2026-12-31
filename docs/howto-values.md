@@ -138,7 +138,7 @@ op addItem($price: money(2)) =
 - Neither the program nor a variable nor an `ordo revert` flag spells it. `ordo revert` uses the default, so it refuses.
 - Until it has one, write the amount you want with an ordinary command.
 
-A money times a count is a money. A money times a rate, or divided by anything, is a `decimal` in major units, and it lands back in a money field only through an explicit rounding.
+A money times a count is a money. A money times a rate, or divided by anything, is a `decimal` in major units. It lands back in a money field as it is when its type has no more places than the field, and through an explicit rounding when it has more. `price * 0.08` has 4 places, and a division has 12.
 
 ```ordo
 op addTax($i: id) =
@@ -152,7 +152,13 @@ op setPerHead($total: money(2), $heads: int) =
 
 `round(x, n)` lands in a `money(p)` field when `n` is at most `p`. `floor` and `ceil` work in major units: `floor(price)` is whole dollars.
 
-**Rates and unit prices are `decimal(p)`.** A `decimal(4)` field stores an exact decimal with four places, as a Postgres `numeric`. It compares exactly and never becomes money on its own: `fee: round(price * rate, 2)` is the conversion, and `fee: rate` is `implicit_rounding`. A value with more places than the field holds is refused, not rounded.
+**Rates and unit prices are `decimal(p)`.** A `decimal(4)` field stores an exact decimal with four places, as a Postgres `numeric`. It compares exactly. A `decimal(2)` lands in a `money(2)` without a `round`, because no digit is lost. A `decimal(4)` does not: `fee: rate` is `implicit_rounding`, and `fee: round(price * rate, 2)` is the conversion. The type decides, not the value it holds today, so the op is refused when it registers. A value with more places than the field holds is refused, not rounded.
+
+| Step | What happens to the places |
+|---|---|
+| A product | Keeps every place |
+| A division | Is cut at 12 places, half-up |
+| A store | Accepts what fits by its type and refuses what does not |
 
 ```ordo
 entity items {

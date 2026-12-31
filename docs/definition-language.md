@@ -197,19 +197,21 @@ duration comparability is ruled below.)
 > parameters, bounds and `check`, and `money_places_mismatch` when two
 > places meet. A literal finer than a slot's places is `implicit_rounding`;
 > in a comparison it is compared exactly. A new storable `decimal(p)` field
-> holds rates and unit prices at any precision; it becomes `money` only
-> through an explicit `round`. **Built:** `decimal(p)` fields and
+> holds rates and unit prices at any precision; it lands in a `money` field
+> with as many places, and through an explicit `round` in one with fewer.
+> **Built:** `decimal(p)` fields and
 > parameters, stored as `numeric(1000, p)`, exact on the wire as a decimal
-> string; a decimal landing in a `money` or `int` slot without
-> `round`/`floor`/`ceil` is `implicit_rounding`, and a value finer than a
-> `decimal(p)` slot is too. The passage below that calls `decimal` an
+> string; a decimal with more places than the `money`, `int` or `decimal(p)`
+> slot it lands in is `implicit_rounding` without `round`/`floor`/`ceil`
+> (ruled 2026-12-31; "No implicit rounding, anywhere" below). The passage below that calls `decimal` an
 > expression type only predates the ruling.
 >
 > How money meets other numbers: an `int` or a literal beside a money is
 > in major units (`price > 30` is $30.00). A money times a count is a money.
 > A money times a money is a decimal at every places value, `money(0)`
-> included: `yen * yen` is a `decimal(0)`, and like `price * price` it needs
-> a `round` to land in a money slot (ruled 2026-10-05).
+> included (ruled 2026-10-05): `yen * yen` is a `decimal(0)`, which fits a
+> money or an `int` as it is, and `price * price` is a `decimal(4)`, which
+> needs a `round` to land in a `money(2)`.
 > A money times a decimal, divided by anything, averaged, or passed to
 > `round`/`floor`/`ceil` is read in major units (`price * 0.01` at places
 > 2), so `round(price * 0.08, 2)` is a tax to the cent and lands in a
@@ -258,8 +260,8 @@ first-class (`everyDays: duration = 7d`).
 
 **`decimal` is an expression type
 only [settled]**. It is what `/` and `avg` produce, it has no field
-declaration form, and it never lands anywhere by itself: every decimal that
-reaches a `money`/`int` field, projection, or write RHS must be converted by an
+declaration form, and a decimal with more places than the
+`money`/`int` field, projection, or write RHS it reaches must be converted by an
 explicit `round(x, n)` / `floor(x)` / `ceil(x)` (see Numeric semantics). Date
 arithmetic is blessed in
 expressions (`date ± duration`, `datetime ± duration`, `int * duration`), pure
@@ -275,9 +277,28 @@ Overflow on `int`/`money` is a typed runtime error, never wraparound.
 
 **No implicit rounding, anywhere [settled].** A `decimal` value **landing in a
 typed slot** (a projection declared `money`/`int`, a write RHS for a
-`money`/`int` field, an aggregate argument that must return one) must be
+`money`/`int`/`decimal(p)` field, an aggregate argument that must return one)
+with more places than the slot keeps must be
 converted by an explicit `round(x, n)`, `floor(x)`, or `ceil(x)`. An unconverted
 decimal in such a slot is a **compile error**, class `implicit_rounding`.
+
+**A conversion that rounds nothing is not a rounding** (ruled 2026-12-31). A
+decimal with no more places than the slot stores as it is: a `decimal(2)` lands
+in a `money(2)` or a `money(3)`, and a `decimal(0)` in an `int`. The types
+decide, not the value: a `decimal(4)` that holds 0.50 today does not land in a
+`money(2)`, because it may hold 0.0825 tomorrow.
+
+| Step | What happens to the places |
+|---|---|
+| A product | Keeps every place: `decimal(7) * decimal(7)` has up to 14 |
+| A division | Is cut at 12 places, half-up |
+| A store | Accepts what fits by its type and refuses what does not |
+
+A sum has the places of its finer side. The refusal is given when the op
+registers. A call gives it only where the types cannot decide: `round(x, $n)`
+with the places a parameter, or a caller's own value with too many places for a
+`decimal(p)` field.
+
 **Comparisons are not typed slots**: `value > total / 3` widens both sides to
 decimal and compares exactly at the pinned scale, with no conversion and no
 rounding. Nothing is being stored, so nothing needs a mode. This deletes the

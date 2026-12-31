@@ -39,6 +39,8 @@ The package root no longer re-exports the sample generated surface; import
 your app's own `generated/ops`. On a converging write the generated client
 requires each optional field's key: the current value keeps it, `null`
 clears it.
+A built-in `std.E.put` differs: leave a field out to keep the stored value,
+send `null` to empty it. `undefined` is not sent.
 
 **Changed in 0.4.0.** One request helper, one retry policy and one error
 shape: every sign-in error is an `OrdoRefusal`. See "One request helper, one

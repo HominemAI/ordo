@@ -53,7 +53,8 @@ await setLead(client, { id: p.id, lead: member }).commit(); // sets or keeps it
 - `rev` is an ordinary param of a CAS op here. Left out, the call is
   refused before the wire (`missing_param`).
 - An optional param: leave it out, or pass `null`, to send its default.
-  The door reads `null` as left out.
+  The door reads `null` as left out. A built-in `std.E.put` differs: leave a
+  param out (`undefined`) to keep the stored value, send `null` to empty it.
 - **Clearing an optional field.** On an op that converges a row (an edit),
   every field in its braces is written, so a param that fills an optional
   field is required in the types: pass the current value to keep it, or

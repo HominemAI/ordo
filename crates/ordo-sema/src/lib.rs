@@ -1186,7 +1186,7 @@ pub struct Binder<'a> {
     /// happens to compose.
     provenance: Provenance,
     /// The execution clock `since` windows anchor to — see [`Clock`].
-    clock: (i32, u8, u8),
+    clock: Clock,
     /// Compile no guard at all, in this body or any callee. Set only by
     /// [`bind_op_body_only`], whose query is never run: it exists so the
     /// field-scope manifest can tell what the op's own pipeline reads from
@@ -1204,7 +1204,7 @@ pub struct Binder<'a> {
 ///
 /// DL §5: *"`since` anchors to execution time — the same op returns
 /// different rows tomorrow."* The engine folds it at BIND time into an exact
-/// date literal, so no `NOW()` ever reaches SQL and a plan stays
+/// date or datetime literal, so no `NOW()` ever reaches SQL and a plan stays
 /// reproducible; that part was always right. What was missing is that
 /// **nothing supplied one**. All eight `Binder` construction sites hard-coded
 /// the conformance corpus's pinned date, including the one the executor calls
@@ -1216,19 +1216,36 @@ pub struct Binder<'a> {
 /// is precisely the shape of the bug: the wrong answer, available without
 /// anyone choosing it. A test that wants the pinned date now says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Clock(pub (i32, u8, u8));
+pub struct Clock {
+    /// The UTC day: the anchor of a window over a `date`.
+    pub day: (i32, u8, u8),
+    /// The second in it: with the day, the anchor over a `datetime`.
+    pub second: u32,
+}
 
 impl Clock {
     /// The date the conformance corpus pins (§2.4 stage 3). Deliberately
     /// named rather than written as a literal at each site, so a reader can
     /// tell "this test wants the fixed date" from "somebody forgot".
-    pub const CORPUS: Clock = Clock((2026, 5, 1));
+    pub const CORPUS: Clock = Clock::at(2026, 5, 1);
 
+    /// The start of a day.
     pub const fn at(y: i32, m: u8, d: u8) -> Clock {
-        Clock((y, m, d))
+        Clock {
+            day: (y, m, d),
+            second: 0,
+        }
     }
 
-    /// The real execution date, UTC.
+    /// An instant, in seconds since 1970.
+    pub fn from_unix(secs: u64) -> Clock {
+        Clock {
+            day: temporal::civil_from_days((secs / 86_400) as i64),
+            second: (secs % 86_400) as u32,
+        }
+    }
+
+    /// The real execution instant, UTC.
     ///
     /// Civil arithmetic rather than a time crate: [`temporal::civil_from_days`] is
     /// already here for `since`'s own shifting, and the platform's one
@@ -1239,9 +1256,9 @@ impl Clock {
     pub fn now() -> Clock {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
+            .map(|d| d.as_secs())
             .unwrap_or(0);
-        Clock(temporal::civil_from_days(secs.div_euclid(86_400)))
+        Clock::from_unix(secs)
     }
 }
 
@@ -1263,7 +1280,7 @@ pub fn bind(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     b.pipeline(pl, &ParamEnv::new()).map(|q| pruned(q, schema))
 }
@@ -1329,7 +1346,7 @@ pub fn whole_guard_cond_at(
         // `since` is a STEP, and neither a guard atom nor a write
         // right-hand side can contain one — so no window is folded
         // on this path and the value cannot reach a plan.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     if let Some(id) = caller {
@@ -1514,7 +1531,7 @@ fn write_value_as(
         },
         // `since` is a STEP; a write right-hand side cannot contain one, so
         // no window is folded here and no date can reach the statement.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     for (name, v) in params {
@@ -1658,7 +1675,7 @@ pub fn guard_filter_query(
         // `since` is a STEP, and neither a guard atom nor a write
         // right-hand side can contain one — so no window is folded
         // on this path and the value cannot reach a plan.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     if let Some(id) = caller {
@@ -1763,7 +1780,7 @@ pub fn release_query(
         provenance: Provenance::Caller,
         caller: Caller::Slot,
         // No step in a guard walk can fold a window.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     env.insert(
@@ -1962,7 +1979,7 @@ pub fn create_write_query(
         // `since` is a STEP, and neither a guard atom nor a write
         // right-hand side can contain one — so no window is folded
         // on this path and the value cannot reach a plan.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     env.insert(
@@ -2485,7 +2502,7 @@ fn woken_binder<'a>(
         // `Slot` rather than `Anonymous` because `Anonymous` means "every
         // guard false", and no arm of `Provenance` wants that.
         caller: Caller::Slot,
-        clock: clock.0,
+        clock,
     }
 }
 
@@ -2589,7 +2606,7 @@ fn bind_source(
             Some(_) => Caller::Slot,
             None => Caller::Anonymous,
         },
-        clock: clock.0,
+        clock,
     };
     if let Some(id) = caller {
         env.insert(
@@ -2640,7 +2657,7 @@ pub fn bind_with_params(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     b.pipeline(pl, &env).map(|q| pruned(q, schema))
 }
@@ -2700,7 +2717,7 @@ pub fn bind_op_generic(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     let mut env = ParamEnv::new();
     // The session's binding, as a slot. `Caller::Slot` is this binder's
@@ -2773,7 +2790,7 @@ pub fn bind_op_body_only(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     let mut env = ParamEnv::new();
     env.insert(
@@ -2830,7 +2847,7 @@ pub fn bind_op(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     let env = b.param_env(op, &[], op.span)?;
     b.unguarded = op.flags.unguarded;
@@ -6967,29 +6984,43 @@ impl<'a> Binder<'a> {
                         "`since` takes a duration literal",
                     ));
                 };
-                let anchor = temporal::check_written(ScalarTy::Date, dur)
-                    .ok()
-                    .and_then(|()| temporal::shift_date(self.clock, -i128::from(*n), *unit))
-                    .ok_or_else(|| {
-                        err(
-                            "unsupported",
-                            *span,
-                            "`since` over sub-day units needs a datetime clock (not in this slice)",
-                        )
-                    })?;
-                let (ay, am, ad) = anchor;
+                let ty = lhs.ty();
+                if !matches!(ty, ScalarTy::Date | ScalarTy::Datetime) {
+                    return Err(err(
+                        "argument_type_mismatch",
+                        *span,
+                        format!(
+                            "`since` takes a `date` or a `datetime`, and this is `{}`",
+                            ty.spelled()
+                        ),
+                    ));
+                }
+                temporal::check_written(ty, dur).map_err(|why| time_refused(why, *span))?;
+                let outside = || {
+                    err(
+                        "invalid_binding_expr",
+                        *span,
+                        "this window starts before the year 1: write a shorter one",
+                    )
+                };
+                let (from, n) = (self.clock.day, -i128::from(*n));
+                let value = if ty == ScalarTy::Date {
+                    let (y, m, d) = temporal::shift_date(from, n, *unit).ok_or_else(outside)?;
+                    Expr::DateLit {
+                        y,
+                        m,
+                        d,
+                        span: *span,
+                    }
+                } else {
+                    let us = u64::from(self.clock.second) * 1_000_000;
+                    let at = temporal::shift_datetime(from, us, n, *unit).ok_or_else(outside)?;
+                    instant(at, *span)
+                };
                 BCond::Cmp {
                     op: ordo_syntax::CmpOp::Ge,
                     lhs,
-                    rhs: BExpr::Lit {
-                        value: Expr::DateLit {
-                            y: ay,
-                            m: am,
-                            d: ad,
-                            span: *span,
-                        },
-                        ty: ScalarTy::Date,
-                    },
+                    rhs: BExpr::Lit { value, ty },
                 }
             }
             Condition::Under { expr, id, span } | Condition::Above { expr, id, span } => {
@@ -7096,6 +7127,21 @@ fn duration_footing(l: BExpr, r: BExpr, span: Span) -> Result<(BExpr, BExpr), Se
     Ok((l, r))
 }
 
+/// A day and the microsecond in it, as a literal.
+fn instant(((y, m, d), us): ((i32, u8, u8), u64), span: Span) -> Expr {
+    let s = us / 1_000_000;
+    Expr::DatetimeLit {
+        y,
+        m,
+        d,
+        hh: (s / 3600) as u8,
+        mm: (s % 3600 / 60) as u8,
+        ss: (s % 60) as u8,
+        us: (us % 1_000_000) as u32,
+        span,
+    }
+}
+
 /// `$today + 7d` with both sides known: the literal Postgres would answer.
 fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<Expr, SemaError> {
     let refuse = |why: &str| err("invalid_binding_expr", span, why.to_string());
@@ -7127,21 +7173,6 @@ fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<
         Expr::DateLit { y, m, d, .. } => {
             let (y, m, d) = temporal::shift_date((*y, *m, *d), n, by).ok_or_else(outside)?;
             Ok(Expr::DateLit { y, m, d, span })
-/// A day and the microsecond in it, as a literal.
-fn instant(((y, m, d), us): ((i32, u8, u8), u64), span: Span) -> Expr {
-    let s = us / 1_000_000;
-    Expr::DatetimeLit {
-        y,
-        m,
-        d,
-        hh: (s / 3600) as u8,
-        mm: (s % 3600 / 60) as u8,
-        ss: (s % 60) as u8,
-        us: (us % 1_000_000) as u32,
-        span,
-    }
-}
-
         }
         Expr::DatetimeLit {
             y,
@@ -7150,6 +7181,7 @@ fn instant(((y, m, d), us): ((i32, u8, u8), u64), span: Span) -> Expr {
             hh,
             mm,
             ss,
+            us,
             ..
         } => {
             let second = u64::from(*hh) * 3600 + u64::from(*mm) * 60 + u64::from(*ss);
@@ -7173,7 +7205,6 @@ fn check_prior_sort(q: &mut Query, step: &Step) -> Result<(), SemaError> {
         q.sort.clear();
         q.sort_inherited = false;
         return Ok(());
-            us,
     }
     for srt in &q.sort {
         if !q.outputs.iter().any(|o| o.expr == srt.expr) {
@@ -7960,6 +7991,11 @@ pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
         {
             match ordo_syntax::parse_expr(value) {
                 Ok(v) if matches!(v, Expr::DatetimeLit { .. } | Expr::DurationLit { .. }) => v,
+                // `09:00:00.250Z`: a part of a second, which source does
+                // not write and a caller's clock does.
+                _ if declared == ScalarTy::Datetime => {
+                    Expr::parse_instant(value, span).unwrap_or_else(|| e.clone())
+                }
                 _ => e.clone(),
             }
         }
@@ -7991,11 +8027,6 @@ pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
                     declared.spelled()
                 ),
             )
-                // `09:00:00.250Z`: a part of a second, which source does
-                // not write and a caller's clock does.
-                _ if declared == ScalarTy::Datetime => {
-                    Expr::parse_instant(value, span).unwrap_or_else(|| e.clone())
-                }
         })
 }
 

@@ -75,12 +75,6 @@ fn provenance(rows: &RoutineRows) -> ordo_sema::Provenance {
     }
 }
 
-/// The date a run's `since` windows anchor to.
-fn run_clock(now: u64) -> ordo_sema::Clock {
-    let (y, m, d, _, _, _) = civil(now);
-    ordo_sema::Clock::at(y as i32, m as u8, d as u8)
-}
-
 impl Fixture {
     /// Run `routine`'s body once, as `actor` (`<name>@<version>`), at
     /// `now` (unix seconds, UTC).
@@ -169,7 +163,7 @@ impl Fixture {
             &op,
             Some(args),
             provenance(rows),
-            run_clock(now),
+            ordo_sema::Clock::from_unix(now),
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         // The row's id rides each row, as on the read path of the door.
@@ -294,7 +288,7 @@ impl Fixture {
             routine,
             &params,
             provenance(rows),
-            run_clock(now),
+            ordo_sema::Clock::from_unix(now),
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         // `each -> peer <name> at <field>`: the row's field is the tenant
@@ -490,13 +484,13 @@ pub fn routine_params(r: &RoutineDecl, now: u64) -> Vec<(String, Expr)> {
 pub(crate) fn now_literal(now: u64, span: ordo_syntax::Span) -> Expr {
     let (y, m, d, hh, mm, ss) = civil(now);
     Expr::DatetimeLit {
-        us: 0,
         y: y as i32,
         m: m as u8,
         d: d as u8,
         hh: hh as u8,
         mm: mm as u8,
         ss: ss as u8,
+        us: 0,
         span,
     }
 }

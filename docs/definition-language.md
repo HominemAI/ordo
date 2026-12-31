@@ -135,8 +135,9 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   steps is a `let` first.
 - **`since` anchor precision**: `since` on a `date` field compares against the
   execution-time UTC **date**; on a `datetime` field against the
-  execution-time UTC **instant**. Not built yet for `datetime`: the anchor is
-  the date, and a unit under a day (`since 2h`) is refused.
+  execution-time UTC **instant**, to the second, so a window may be shorter than
+  a day (`since 2h`). A `date` has no time of day: a window on one that is not
+  whole days is refused (`duration_unit_mismatch`).
 - **`since <months>` clamping [settled]**: `since 1mo` means "at or after
   (execution anchor − 1mo)", and the subtraction uses the **same clamping rule
   as all month arithmetic** (see Duration semantics): the day-of-month is

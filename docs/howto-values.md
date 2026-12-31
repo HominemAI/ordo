@@ -187,7 +187,7 @@ A whole number added to or taken from a `date` counts days: `due + 7` is the sam
 
 `orders(placed since 30d)[total]` on 2026-06-01 shows orders from 2026-05-02 onward. The same op on 2026-07-01 shows orders from 2026-06-01 onward. The window moves with the clock.
 
-**The binding-time guarantee:** the window is folded to a date literal at the moment the op binds to a request. The SQL contains `DATE '2026-05-02'`, not `NOW()`. Two runs of the same op are identical given the same clock. This is what makes `since` different from a true nondeterminism. It is nondeterministic by design (the window legitimately changes day to day) and reproducible by construction (the value is bound at request time).
+**The binding-time guarantee:** the window is folded to a date or datetime literal at the moment the op binds to a request. The SQL contains `DATE '2026-05-02'`, not `NOW()`. Two runs of the same op are identical given the same clock. This is what makes `since` different from a true nondeterminism. It is nondeterministic by design (the window legitimately changes day to day) and reproducible by construction (the value is bound at request time).
 
 ```
 orders(placed since 30d)[total]
@@ -195,7 +195,7 @@ orders(placed since 30d)[total]
 # On 2026-06-01: placed >= DATE '2026-05-02'
 ```
 
-Write the window in `d`, `w`, `mo` or `y`. It is anchored to the execution date, on a `datetime` field too. A shorter unit (`since 2h`) is refused: it is not built yet. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
+On a `date` field the window is anchored to the execution date, and is whole days. On a `datetime` field it is anchored to the execution instant, to the second, so it may be shorter than a day: `visits(at since 2h)` at 10:30:15 shows visits from 08:30:15 onward. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
 
 **Why:** dashboards and routine triggers need a moving window. An export or audit trail needs the same data every time, so `since` is forbidden in an op marked `reproducible` (class `reproducible_clock`). Use explicit bounds or parameters there instead. The binding-time folding is what makes this safe: the plan is reproducible because the window is data, not a function call.
 

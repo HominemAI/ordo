@@ -86,7 +86,7 @@ use crate::Fixture;
 /// The harness's clock, not the wall clock: every other value this path
 /// writes is deterministic, and a row whose `joined` moves between runs would
 /// make the command group it is imaged into unreproducible.
-const CLOCK: (i32, u8, u8) = ordo_sema::Clock::CORPUS.0;
+const CLOCK: (i32, u8, u8) = ordo_sema::Clock::CORPUS.day;
 
 /// One membership command. Three variants, because DL names three:
 /// *"Creating a group, adding a member, removing one."*

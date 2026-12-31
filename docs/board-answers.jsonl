@@ -2338,3 +2338,5 @@
 {"seq": 2341, "item": "a-quarantined-worker-has-no-way", "ask": 0, "at": "2026-12-30T20:22:50Z", "status": "decided", "text": "While designing this, consider the fact that at some point replicas will run across k8s pods.", "source": "page", "read": true}
 {"seq": 2342, "item": "a-quarantined-worker-has-no-way", "ask": 8, "at": "2026-12-30", "status": "decided", "text": "ok", "source": "record", "read": true}
 {"seq": 2343, "item": "a-quarantined-worker-has-no-way", "ask": 9, "at": "2026-12-30", "status": "decided", "text": "yes.", "source": "record", "read": true}
+{"seq": 2344, "item": "a-page-write-can-lose-to-a-run", "ask": 1, "at": "2026-12-31T04:13:36Z", "status": "open", "text": "Leave for Roadmap", "source": "page", "read": false}
+{"seq": 2345, "item": "a-page-write-can-lose-to-a-run", "ask": 0, "at": "2026-12-31T04:13:52Z", "status": "decided", "text": "", "source": "page", "read": false}

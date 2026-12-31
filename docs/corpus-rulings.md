@@ -12888,3 +12888,16 @@ a signed request in the last 600 seconds (`ORDO_TRAFFIC_SEEN_SECS`,
 constraint for this work: a replica's name changes at each restart, replicas
 come and go during a rolling deploy, and readiness is what the platform's
 probe sees. It is not read as a go to build anything for Kubernetes.
+
+## The run gate's lock-before-snapshot idea is roadmap work (owner, 2026-12-30)
+
+Board task `a-page-write-can-lose-to-a-run`, ask 1. The question: the page
+write fix repeats about 2% of writes on a busy server; a briefly held
+connection lock would end that but bends an earlier rule; look into it?
+
+The owner's answer: "Leave for Roadmap".
+
+What follows: PR 305 stands as built (the check, bounded by
+`ORDO_WRITE_LOOK_AGAIN_MS`). The connection lock idea is filed as
+`run-gate-lock-before-the-snapshot` and is not built now. The 2026-09-08
+ruling on session-scoped Postgres state is unchanged.

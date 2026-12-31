@@ -2333,7 +2333,7 @@ async fn run_call(
     // expires (Z-018): otherwise the same key with an edited payload misses a
     // lapsed cache, executes, and silently converges onto the created row —
     // with no `rev` in a creating form, no CAS exists to catch it.
-    let binding = op.key_binding();
+    let binding = KeyBinding::of(op);
     if let Some((replay_key, fingerprint)) = &slot {
         // Honoured across one switch: the same request under the op as the
         // tenant's previous version declared it (§1.9).

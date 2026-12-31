@@ -657,19 +657,6 @@ impl OpSpec {
             .is_some_and(|mode| mode.contains("create"))
     }
 
-    /// How long an `Idempotency-Key` of this op stays bound to its payload.
-    ///
-    /// For good where a second run would make a second thing: an op that
-    /// [creates rows](Self::creates_rows), and one whose effect is outside the
-    /// database, which is why it [requires a
-    /// key](Self::requires_idempotency_key).
-    pub fn key_binding(&self) -> crate::idempotency::KeyBinding {
-        match self.creates_rows() || self.requires_idempotency_key {
-            true => crate::idempotency::KeyBinding::Permanent,
-            false => crate::idempotency::KeyBinding::UntilExpiry,
-        }
-    }
-
     /// Does this op's compiled write mode **delete** rows, in any of its
     /// statements?
     ///

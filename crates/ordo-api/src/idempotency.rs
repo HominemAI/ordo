@@ -129,7 +129,7 @@ use sha2::{Digest, Sha256};
 
 use crate::page::PageCursor;
 use crate::refine::Refinement;
-use crate::spec::BoundParams;
+use crate::spec::{BoundParams, OpSpec};
 
 /// Default entry lifetime: 24h, the window an SDK retry plausibly spans.
 pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
@@ -220,6 +220,21 @@ pub enum KeyBinding {
     /// different payload is a mismatch even after the response expired, and
     /// the same payload is [`ReplayClaim::Applied`]: never a re-execution.
     Permanent,
+}
+
+impl KeyBinding {
+    /// How long an `Idempotency-Key` of `op` stays bound to its payload.
+    ///
+    /// For good where a second run would make a second thing: an op that
+    /// [creates rows](OpSpec::creates_rows), and one whose effect is outside
+    /// the database, which is why it [requires a
+    /// key](OpSpec::requires_idempotency_key).
+    pub fn of(op: &OpSpec) -> KeyBinding {
+        match op.creates_rows() || op.requires_idempotency_key {
+            true => KeyBinding::Permanent,
+            false => KeyBinding::UntilExpiry,
+        }
+    }
 }
 
 /// A finished response worth replaying: successes and executor conflict

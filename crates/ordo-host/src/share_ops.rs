@@ -424,6 +424,11 @@ fn text<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+ordo_api::op_enum! {
+    /// The sharing ops.
+    enum ShareOp { Share => SHARE, Revoke => REVOKE_SHARE, List => SHARES }
+}
+
 /// The state `std.space.share` needs.
 pub struct ShareOps {
     pub tickets: Arc<Tickets>,
@@ -450,13 +455,12 @@ impl ShareOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = ShareOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a sharing command")))?;
         match op {
-            SHARE => self.share(engine, space, bound, caller),
-            REVOKE_SHARE => self.revoke_share(space, bound, caller).await,
-            SHARES => self.shares(space).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a sharing command"
-            ))),
+            ShareOp::Share => self.share(engine, space, bound, caller),
+            ShareOp::Revoke => self.revoke_share(space, bound, caller).await,
+            ShareOp::List => self.shares(space).await,
         }
     }
 
@@ -993,88 +997,88 @@ pub fn specs() -> Vec<OpSpec> {
     let text = |name: &str, max: u32, required: bool| {
         param(name, ParamTy::Text { max_len: Some(max) }, required)
     };
-    let revoke = OpSpec {
-        name: REVOKE_SHARE.to_string(),
-        version_hash: PLATFORM_VERSION.to_string(),
-        kind: OpKind::Write,
-        params: vec![text("seat", 256, true)],
-        output_fields: [
-            "seat",
-            "principal",
-            "grants",
-            "aclRows",
-            "suspended",
-            "outcome",
-            "door",
-        ]
-        .iter()
-        .map(|f| FieldSpec::new(*f))
-        .collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(NotSyncable::NotARead),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    vec![OpSpec {
-        name: SHARE.to_string(),
-        version_hash: PLATFORM_VERSION.to_string(),
-        kind: OpKind::Write,
-        params: vec![
-            text("ops", 4096, true),
-            text("rows", 16384, true),
-            param("expires", ParamTy::Duration, true),
-            text("to", 256, false),
-            text("label", 256, false),
-        ],
-        output_fields: ["ticket", "expiresAt", "windowEndsAt", "ops", "outcome"]
+    let of = |op: ShareOp| match op {
+        ShareOp::Share => OpSpec {
+            name: op.name().to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![
+                text("ops", 4096, true),
+                text("rows", 16384, true),
+                param("expires", ParamTy::Duration, true),
+                text("to", 256, false),
+                text("label", 256, false),
+            ],
+            output_fields: ["ticket", "expiresAt", "windowEndsAt", "ops", "outcome"]
+                .iter()
+                .map(|f| FieldSpec::new(*f))
+                .collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        ShareOp::Revoke => OpSpec {
+            name: op.name().to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![text("seat", 256, true)],
+            output_fields: [
+                "seat",
+                "principal",
+                "grants",
+                "aclRows",
+                "suspended",
+                "outcome",
+                "door",
+            ]
             .iter()
             .map(|f| FieldSpec::new(*f))
             .collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(NotSyncable::NotARead),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    }]
-    .into_iter()
-    .chain([revoke])
-    .chain([OpSpec {
-        // `std.space.shares` (owner ruling 2026-10-05). `Read`; the
-        // manager's and the owner's, as `revokeShare`, `links` and
-        // `invitations` are.
-        name: SHARES.to_string(),
-        version_hash: PLATFORM_VERSION.to_string(),
-        kind: OpKind::Read,
-        params: Vec::new(),
-        output_fields: [
-            "seat",
-            "displayName",
-            "guest",
-            "ops",
-            "grantedAt",
-            "expiresAt",
-        ]
-        .iter()
-        .map(|f| FieldSpec::new(*f))
-        .collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    }])
-    .collect()
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        ShareOp::List => OpSpec {
+            // `std.space.shares` (owner ruling 2026-10-05). `Read`; the
+            // manager's and the owner's, as `revokeShare`, `links` and
+            // `invitations` are.
+            name: op.name().to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Read,
+            params: Vec::new(),
+            output_fields: [
+                "seat",
+                "displayName",
+                "guest",
+                "ops",
+                "grantedAt",
+                "expiresAt",
+            ]
+            .iter()
+            .map(|f| FieldSpec::new(*f))
+            .collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+    };
+    ShareOp::ALL.map(of).into()
 }

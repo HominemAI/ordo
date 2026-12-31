@@ -3715,6 +3715,21 @@ pub const REVERT_SOAK: &str = "std.deployment.revertSoak";
 /// (increment 11a). The old columns are orphaned.
 pub const CLOSE_SOAK: &str = "std.deployment.closeSoak";
 
+ordo_api::op_enum! {
+    /// The stored-step ops. [`execute`] matches on it with no catch-all, so
+    /// an op with no arm does not compile. `deploy_ops::execute_boxed` asks
+    /// it which ops take the short boxed path, so a new one takes it too.
+    pub enum EvolveOp {
+        Evolve => EVOLVE,
+        Plans => PLANS,
+        Replay => REPLAY,
+        RollbackCheck => ROLLBACK_CHECK,
+        Failures => FAILURES,
+        RevertSoak => REVERT_SOAK,
+        CloseSoak => CLOSE_SOAK,
+    }
+}
+
 /// A stored step a tenant moves through with dual writes (increment 11a):
 /// one that backfills, each by a per-row mapping.
 pub(crate) fn dual_writes_step(p: &StoredPlan) -> bool {
@@ -4108,7 +4123,7 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
     ]
 }
 
-/// Run one of the three. The caller is the deployment owner on the home
+/// Run one of the [`EvolveOp`]s. The caller is the deployment owner on the home
 /// space (`deploy_ops::execute` checked).
 /// [`execute`], its future made and boxed in a frame of its own
 /// (`crate::deploy_ops::execute_boxed` says why).
@@ -4129,13 +4144,15 @@ pub async fn execute(
 ) -> Result<Value, ExecError> {
     let text = |k: &str| bound_text(bound, k);
     let pool = &ops.pool;
-    match name {
-        EVOLVE => evolve_op(ops, bound, caller).await,
-        PLANS => plans_op(ops, bound).await,
-        FAILURES => failures_op(ops, bound).await,
-        REVERT_SOAK | CLOSE_SOAK => soak_op(ops, name, bound, caller).await,
-        REPLAY => replay_op(ops, bound, caller).await,
-        ROLLBACK_CHECK => Ok(rollback_check(
+    let op = EvolveOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not an evolve op")))?;
+    match op {
+        EvolveOp::Evolve => evolve_op(ops, bound, caller).await,
+        EvolveOp::Plans => plans_op(ops, bound).await,
+        EvolveOp::Failures => failures_op(ops, bound).await,
+        EvolveOp::RevertSoak | EvolveOp::CloseSoak => soak_op(ops, name, bound, caller).await,
+        EvolveOp::Replay => replay_op(ops, bound, caller).await,
+        EvolveOp::RollbackCheck => Ok(rollback_check(
             pool,
             Some(ops.pools.as_ref()),
             text("version").unwrap_or_default(),
@@ -4143,9 +4160,6 @@ pub async fn execute(
         .await
         .map_err(|e| e.to_exec_error("the version could not be checked"))?
         .to_json()),
-        other => Err(ExecError::internal(format!(
-            "`{other}` is not an evolve op"
-        ))),
     }
 }
 

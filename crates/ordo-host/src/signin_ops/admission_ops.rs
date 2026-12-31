@@ -20,6 +20,11 @@ use crate::member_ops::MemberOps;
 use crate::tickets::{Purpose, TicketError, Tickets, Want};
 use ordo_signin::admission::*;
 
+ordo_api::op_enum! {
+    /// The admission ops.
+    enum AdmissionOp { Set => SET_ADMISSION, Get => ADMISSION }
+}
+
 pub struct Admission {
     pub members: Arc<MemberOps>,
     pub store: PolicyStore,
@@ -440,8 +445,10 @@ impl Admission {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = AdmissionOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not an admission op")))?;
         let policy = match op {
-            SET_ADMISSION => {
+            AdmissionOp::Set => {
                 let text = |n: &str| bound.0.get(n).and_then(|v| v.as_str());
                 let flag = |n: &str| bound.0.get(n).and_then(|v| v.as_bool());
                 let change = PolicyChange {
@@ -484,12 +491,7 @@ impl Admission {
                 self.set_policy(space, &change, caller, self.members.at())
                     .await?
             }
-            ADMISSION => self.store.get(space).await.map_err(ExecError::from)?,
-            other => {
-                return Err(ExecError::internal(format!(
-                    "`{other}` is not an admission op"
-                )))
-            }
+            AdmissionOp::Get => self.store.get(space).await.map_err(ExecError::from)?,
         };
         Ok(ExecResult {
             position: None,
@@ -543,9 +545,9 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        base(
-            SET_ADMISSION,
+    let spec = |op: AdmissionOp| match op {
+        AdmissionOp::Set => base(
+            op.name(),
             OpKind::Write,
             vec![
                 param("open", ParamTy::Bool),
@@ -566,6 +568,7 @@ pub fn specs() -> Vec<OpSpec> {
                 ),
             ],
         ),
-        base(ADMISSION, OpKind::Read, Vec::new()),
-    ]
+        AdmissionOp::Get => base(op.name(), OpKind::Read, Vec::new()),
+    };
+    AdmissionOp::ALL.map(spec).into()
 }

@@ -85,6 +85,14 @@ pub const SET_APP: &str = "std.deployment.setPasswordSlowdown";
 /// `std.space.setPasswordSlowdown`: a tenant's own values.
 pub const SET_TENANT: &str = "std.space.setPasswordSlowdown";
 
+ordo_api::op_enum! {
+    /// This module's ops, in the order of [`specs`].
+    enum SlowdownOp {
+        SetApp => SET_APP,
+        SetTenant => SET_TENANT,
+    }
+}
+
 /// Where the app developer's values are kept in `$deploymentsetting`.
 pub const APP_KEY: &str = "password_slowdown";
 
@@ -586,12 +594,11 @@ impl GuessLimits {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = SlowdownOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a password slowdown op")))?;
         match op {
-            SET_APP => self.set_app(space, bound, caller).await,
-            SET_TENANT => self.set_tenant(space, bound, caller).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a password slowdown op"
-            ))),
+            SlowdownOp::SetApp => self.set_app(space, bound, caller).await,
+            SlowdownOp::SetTenant => self.set_tenant(space, bound, caller).await,
         }
     }
 
@@ -776,19 +783,22 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            SET_APP,
-            FIELDS
-                .iter()
-                .flat_map(|f| [text(f.def().word, 16), text(f.def().range_word, 32)])
-                .collect(),
-        ),
-        spec(
-            SET_TENANT,
-            FIELDS.iter().map(|f| text(f.def().word, 16)).collect(),
-        ),
-    ]
+    SlowdownOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            SlowdownOp::SetApp => spec(
+                op.name(),
+                FIELDS
+                    .iter()
+                    .flat_map(|f| [text(f.def().word, 16), text(f.def().range_word, 32)])
+                    .collect(),
+            ),
+            SlowdownOp::SetTenant => spec(
+                op.name(),
+                FIELDS.iter().map(|f| text(f.def().word, 16)).collect(),
+            ),
+        })
+        .collect()
 }
 
 #[cfg(test)]

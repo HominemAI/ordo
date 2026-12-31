@@ -253,7 +253,7 @@ pub(super) fn platform_specs(
     attest: bool,
     buckets: bool,
 ) -> Vec<ordo_api::OpSpec> {
-    use crate::{apply_op, attest_ops, bucket_ops, exit_ops, platform_ops};
+    use crate::{attest_ops, bucket_ops, exit_ops, platform_ops};
     platform_ops::specs()
         .into_iter()
         .filter(|s| match s.name.as_str() {
@@ -265,54 +265,24 @@ pub(super) fn platform_specs(
             // A person's own tenants (owner, 2026-09-29): wired by nothing
             // beyond the engine, so it is served wherever platform ops are.
             platform_ops::MY_TENANTS => true,
-            apply_op::APPLY => true,
-            // G1 to G3, wired with `APPLY`'s state.
+            // G1 to G3, wired with the apply op's state.
             name if crate::deploy_ops::OPS.contains(&name) => true,
-            // Between Ordo deployments (step G4), wired beside `APPLY`.
-            name if crate::peer_ops::OPS.contains(&name) => true,
-            // Staging clones (versions increment 12), wired with
-            // `APPLY`'s state and the deployment's keys.
-            name if crate::clones::OPS.contains(&name) => true,
-            // Dev branches (versions increment 5), wired with `APPLY`'s
-            // state, the tenant ops and reap.
-            name if crate::branches::OPS.contains(&name) => true,
-            // The signed rehearsal (12b), wired with the clone ops' state.
-            name if crate::rehearsals::OPS.contains(&name) => true,
-            // Maintenance windows, wired with the same state.
-            name if crate::window_ops::OPS.contains(&name) => true,
-            // Tenant builds (16), the same state.
-            name if crate::tenant_builds::OPS.contains(&name) => true,
-            // The tenant's own move off a revoked version, the same state.
+            // The tenant's own move off a revoked version, wired with the
+            // apply op's state.
             crate::revoked_moves::MOVE_SELF => true,
             crate::revoked_moves::VERSION_SELF => true,
-            // 17aa piece 3 and 11-15: wired unconditionally in `assemble`
-            // (`with_tenants`, `with_reap`), and until 2026-09-29 missing
-            // here, so the binary answered 404 for both.
-            crate::tenant_ops::CREATE | crate::reap_op::REAP => true,
             exit_ops::EXPORT | exit_ops::DELETE => exit,
             exit_ops::IMPORT => imports,
             name if attest_ops::OPS.contains(&name) => attest,
             bucket_ops::ATTACH_BUCKET | bucket_ops::DETACH_BUCKET => buckets,
-            // E3: the membership commands are served wherever platform
-            // ops are, and are wired unconditionally in `platform_ops_for`.
-            name if crate::member_ops::OPS.contains(&name) => true,
             // 27aq: leaving a tenant, wired beside the membership commands.
             name if crate::release_ops::OPS.contains(&name) => true,
             // 27ar: pausing a tenant, wired unconditionally beside reap.
             name if crate::pause::OPS.contains(&name) => true,
-            // L1: a tenant's own sign-in providers. Always registered: off,
-            // they answer with the setting that switches them on.
-            name if crate::tenant_providers::OPS.contains(&name) => true,
             // 11-4b: the consent ceremony. Always registered: with no agent
             // named in `ORDO_DELEGATION_AGENTS` no request is accepted, so
             // there is nothing for the five ops to find.
             name if crate::consent::OPS.contains(&name) => true,
-            // 27ah: a tenant's own profile and groups, wired beside the
-            // membership commands.
-            name if crate::profile_ops::OPS.contains(&name) => true,
-            // G5: who is in a tenant and what they may do, read from the
-            // membership state wired beside the profile ops.
-            name if crate::people_ops::OPS.contains(&name) => true,
             _ => false,
         })
         .collect()

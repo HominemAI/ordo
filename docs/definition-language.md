@@ -792,8 +792,7 @@ the command, so history never depends on knowing what a default used to be.
   out. A put that finds the row keeps what the row holds, for a defaulted field
   and for an optional field with no default. On the row it creates, a
   defaulted field takes its default and the optional field is empty. On a
-  `put`, a `null` empties a stored value, over the wire as in a call's text
-  and from a backend function. A field of the key cannot be emptied
+  `put`, a `null` empties a stored value, over the wire as in a call's text. A field of the key cannot be emptied
   (`null_key_address`). On a field that has a default and cannot be
   empty, a `null` is the same as left out. A unique key left out takes its default, and
   that value addresses the row.

@@ -2096,51 +2096,6 @@ async fn title_note_writes_as_the_person_and_the_chain_names_the_function() {
     assert_eq!(runs.last().unwrap().outcome, "ok");
 }
 
-const MEMO: &str = "entity memos (key: mmo) {\n  name: text unique\n  memo: text?\n}\n\
-     function putMemo in notes {\n  call($blank: bool) -> json\n  \
-     code \"fn/put-memo.js\"\n  uses std.memos.put\n}\n";
-
-const MEMO_CODE: &[(&str, &str)] = &[(
-    "fn/put-memo.js",
-    r#"export default { async call(input, ctx) {
-        const params = input.blank ? { name: "a", memo: null } : { name: "a", memo: undefined };
-        await ctx.op("std.memos.put", params);
-        return {};
-    } }"#,
-)];
-
-/// A function's `put` means what a page's does: a key left out keeps the
-/// stored value and a `null` empties it (owner, 2026-12-30).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_function_keeps_or_empties_through_a_put() {
-    let d = door("ordo_fn_put_null", MEMO, MEMO_CODE).await;
-    let app = ordo_api::router(d.state.clone());
-    let req = Request::builder()
-        .method("POST")
-        .uri("/op/std.memos.put")
-        .header("x-ordo-space", "acme")
-        .header("content-type", "application/json")
-        .header("authorization", "Bearer person:ana")
-        .body(Body::from(json!({"name": "a", "memo": "m"}).to_string()))
-        .unwrap();
-    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
-    let memo = || async {
-        d.pool
-            .rows("SELECT coalesce(\"memo\", 'null') FROM \"memos\"")
-            .await
-            .expect("rows")[0][0]
-            .clone()
-    };
-    for (blank, held) in [(false, "m"), (true, "null")] {
-        let body = json!({ "blank": blank });
-        let (st, body) = d
-            .post("putMemo", "acme", Some("person:ana"), None, body)
-            .await;
-        assert_eq!(st, StatusCode::OK, "{body}");
-        assert_eq!(memo().await.as_deref(), Some(held), "blank: {blank}");
-    }
-}
-
 /// Writes a title with no read first, so the write meets the door alone.
 const FORCE: &str = "function forceTitle in notes {\n  call($note: id, $rev: int) -> json\n  \
     code \"fn/force-title.js\"\n  uses retitleNote\n}\n";

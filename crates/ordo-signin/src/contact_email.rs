@@ -76,7 +76,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::{json, Value};
 
@@ -968,6 +971,44 @@ impl Composer for ChangedNotice {
         );
         Message::new(job.to.clone(), CHANGED_SUBJECT, &text).map(Some)
     }
+}
+
+/// `std.deployment.setEmailPolicy` ([`crate::contact_email`]): one optional
+/// text parameter, `required`: `off`, `all`, a comma list of ops, or
+/// `default`, and `changeTouch`: `on`, `off` or `default`. Without either the
+/// op reads what is in force.
+pub fn specs() -> Vec<OpSpec> {
+    vec![OpSpec {
+        name: SET_POLICY.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params: vec![
+            ParamSpec {
+                name: "required".to_string(),
+                ty: ParamTy::Text {
+                    max_len: Some(4096),
+                },
+                required: false,
+                bounds: None,
+            },
+            ParamSpec {
+                name: "changeTouch".to_string(),
+                ty: ParamTy::Text { max_len: Some(16) },
+                required: false,
+                bounds: None,
+            },
+        ],
+        output_fields: FIELDS.iter().map(|f| FieldSpec::new(*f)).collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    }]
 }
 
 #[cfg(test)]

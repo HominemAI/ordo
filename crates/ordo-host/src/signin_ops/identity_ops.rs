@@ -88,7 +88,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_identity::directory::DirectoryStore;
 use ordo_identity::principal::PrincipalId;
 use serde_json::json;
@@ -1321,4 +1324,198 @@ fn departed_list(departed: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// `std.identity.recover`, `std.identity.recoveryTicket`,
+/// `std.identity.cancelRecovery` and `std.space.succeedOwner` (recovery R5).
+pub fn specs() -> Vec<OpSpec> {
+    let optional = |name: &str, ty: ParamTy| ParamSpec {
+        name: name.to_string(),
+        ty,
+        required: false,
+        bounds: None,
+    };
+    let text = |name: &str, max: u32, required: bool| ParamSpec {
+        name: name.to_string(),
+        ty: ParamTy::Text { max_len: Some(max) },
+        required,
+        bounds: None,
+    };
+    let spec = |name: &str, params: Vec<ParamSpec>, out: &[&str]| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params,
+        output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    vec![
+        spec(
+            RECOVER,
+            vec![
+                text("principal", 256, true),
+                text("evidence", 64, true),
+                text("reference", 128, false),
+            ],
+            &[
+                "case",
+                "principal",
+                "state",
+                "maturesAt",
+                "approvalsRequired",
+                "ticket",
+                "ticketExpiresAt",
+                "outcome",
+            ],
+        ),
+        spec(
+            APPROVE_RECOVERY,
+            vec![text("case", 256, true)],
+            &["case", "approvals", "approvalsRequired", "outcome"],
+        ),
+        spec(
+            APPROVE_MEMBER_RECOVERY,
+            vec![text("member", 256, true), text("case", 256, true)],
+            &[
+                "case",
+                "member",
+                "approvals",
+                "approvalsRequired",
+                "outcome",
+            ],
+        ),
+        spec(
+            RECOVERY_TICKET,
+            vec![text("case", 256, true)],
+            &["case", "ticket", "ticketExpiresAt", "outcome"],
+        ),
+        spec(
+            CANCEL_RECOVERY,
+            vec![text("case", 256, true), text("reason", 64, false)],
+            &["case", "outcome"],
+        ),
+        spec(
+            RECOVER_MEMBER,
+            vec![text("member", 256, true), text("case", 256, false)],
+            &[
+                "case",
+                "member",
+                "principal",
+                "state",
+                "maturesAt",
+                "approvalsRequired",
+                "ticket",
+                "ticketExpiresAt",
+                "outcome",
+            ],
+        ),
+        spec(
+            SET_RECOVERY_POLICY,
+            vec![
+                optional("hold", ParamTy::Bool),
+                optional("delaySecs", ParamTy::Int),
+                optional("approvals", ParamTy::Int),
+                optional("pathEnabled", ParamTy::Bool),
+                optional("codesEnabled", ParamTy::Bool),
+                optional("managersMayRecover", ParamTy::Bool),
+            ],
+            &[
+                "space",
+                "hold",
+                "delaySecs",
+                "approvals",
+                "pathEnabled",
+                "codesEnabled",
+                "managersMayRecover",
+                "outcome",
+            ],
+        ),
+        spec(
+            SUCCEED_OWNER,
+            vec![
+                text("tenant", 256, true),
+                text("principal", 256, false),
+                text("evidence", 64, false),
+                text("reference", 128, false),
+                text("case", 256, false),
+                optional("departed", ParamTy::Json),
+                optional("endGrants", ParamTy::Bool),
+            ],
+            &[
+                "case",
+                "tenant",
+                "principal",
+                "member",
+                "from",
+                "role",
+                "maturesAt",
+                "departed",
+                "endsGrants",
+                "grantsEnded",
+                "delegationsEnded",
+                "notEnded",
+                "outcome",
+                "door",
+            ],
+        ),
+        spec(
+            OBJECT_TO_CASE,
+            vec![text("case", 256, true)],
+            &["case", "tenant", "path", "state", "outcome"],
+        ),
+        spec(
+            RESOLVE_OBJECTION,
+            vec![
+                text("case", 256, true),
+                text("decision", 16, true),
+                text("reason", 64, true),
+            ],
+            &[
+                "case",
+                "decision",
+                "reason",
+                "objections",
+                "state",
+                "outcome",
+            ],
+        ),
+        spec(
+            CLOSE_CONTEST,
+            vec![text("case", 256, true), text("reason", 64, true)],
+            &["case", "principal", "reason", "retired", "state", "outcome"],
+        ),
+        OpSpec {
+            kind: OpKind::Read,
+            sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
+            ..spec(
+                OPEN_CASES,
+                vec![text("tenant", 256, false)],
+                &[
+                    "case",
+                    "path",
+                    "tenant",
+                    "principal",
+                    "evidence",
+                    "reference",
+                    "openedAt",
+                    "maturesAt",
+                    "state",
+                    "mature",
+                    "paused",
+                    "approvals",
+                    "approvalsRequired",
+                    "departed",
+                    "objections",
+                ],
+            )
+        },
+    ]
 }

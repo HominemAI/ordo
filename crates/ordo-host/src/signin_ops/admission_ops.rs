@@ -7,7 +7,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::sql_lit;
 use serde_json::json;
 
@@ -502,4 +505,67 @@ impl Admission {
             next_cursor: None,
         })
     }
+}
+
+/// `std.space.setAdmission` and `std.space.admission` (E4, E5). The claim
+/// code op was removed (owner, 2026-10-30).
+pub fn specs() -> Vec<OpSpec> {
+    let param = |name: &str, ty: ParamTy| ParamSpec {
+        name: name.to_string(),
+        ty,
+        required: false,
+        bounds: None,
+    };
+    let base = |name: &str, kind: OpKind, params: Vec<ParamSpec>| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind,
+        params,
+        output_fields: vec![
+            FieldSpec::new("open"),
+            FieldSpec::new("role"),
+            FieldSpec::new("providers"),
+            FieldSpec::new("firstComer"),
+            FieldSpec::new("secondFactor"),
+            FieldSpec::new("presenceFrom"),
+            FieldSpec::new("ceiling"),
+        ],
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(match kind {
+            OpKind::Read => NotSyncable::NoAnchor,
+            _ => NotSyncable::NotARead,
+        }),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    vec![
+        base(
+            SET_ADMISSION,
+            OpKind::Write,
+            vec![
+                param("open", ParamTy::Bool),
+                param("role", ParamTy::Text { max_len: Some(32) }),
+                param(
+                    "providers",
+                    ParamTy::Text {
+                        max_len: Some(2048),
+                    },
+                ),
+                param("firstComer", ParamTy::Bool),
+                param("secondFactor", ParamTy::Text { max_len: Some(32) }),
+                param(
+                    "presenceFrom",
+                    ParamTy::Text {
+                        max_len: Some(1024),
+                    },
+                ),
+            ],
+        ),
+        base(ADMISSION, OpKind::Read, Vec::new()),
+    ]
 }

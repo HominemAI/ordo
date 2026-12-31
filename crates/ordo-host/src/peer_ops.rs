@@ -49,107 +49,110 @@ pub fn specs() -> Vec<OpSpec> {
         required: true,
         bounds: None,
     };
-    vec![
-        spec(
-            GRANT,
-            OpKind::Read,
-            vec![],
-            // `consumer` is `grantee` under its name before the rename
-            // (owner, 2026-12-12), for a grantee on the release before.
-            &["grantee", "consumer", "version", "release", "grants", "ops"],
-        ),
-        spec(
-            RECORD_USE,
-            OpKind::Write,
-            // Accepted and not stored ([`RECORD_USE`]). The params a 0.5.x
-            // grantee sends, so its call still binds.
-            vec![
-                text("version", 128),
-                text("ops", 128 * 1024),
-                ParamSpec {
-                    required: false,
-                    ..text("release", 64)
-                },
-            ],
-            &[
-                "grantee",
-                "consumer",
-                "version",
-                "ops",
-                "release",
-                "granterVersion",
-                "holderVersion",
-            ],
-        ),
-        spec(
-            REGISTER_KEY,
-            OpKind::Write,
-            // A token for an admin of this deployment at the identity
-            // service. Held for the one request and never stored.
-            vec![text("token", 16 * 1024)],
-            &[
-                "handle",
-                "granteeKey",
-                "previousGranteeKey",
-                "consumerKey",
-                "previousConsumerKey",
-                "version",
-                "registered",
-            ],
-        ),
-        spec(
-            ROTATE_KEY,
-            OpKind::Write,
-            vec![
-                // How long the key it replaces stays accepted, in seconds;
-                // the identity service's setting when absent.
-                ParamSpec {
-                    name: "overlapSecs".to_string(),
-                    ty: ParamTy::Int,
-                    required: false,
-                    bounds: None,
-                },
-            ],
-            &[
-                "handle",
-                "granteeKey",
-                "previousGranteeKey",
-                "consumerKey",
-                "previousConsumerKey",
-                "version",
-                "registered",
-            ],
-        ),
-        spec(
-            SET_GRANTEE,
-            OpKind::Write,
-            vec![
-                text("peer", 63),
-                text("space", ordo_identity::principal::MAX_SPACE_LEN as u32),
-                ParamSpec {
-                    name: "on".to_string(),
-                    ty: ParamTy::Bool,
-                    required: true,
-                    bounds: None,
-                },
-            ],
-            &["grantee", "from", "on", "by", "at", "outcome"],
-        ),
-        spec(
-            KEY_STATUS,
-            OpKind::Read,
-            vec![],
-            &[
-                "handle",
-                "granteeKey",
-                "consumerKey",
-                "version",
-                "registered",
-                "registeredAt",
-                "replaces",
-            ],
-        ),
-    ]
+    PeerOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            PeerOp::Grant => spec(
+                op.name(),
+                OpKind::Read,
+                vec![],
+                // `consumer` is `grantee` under its name before the rename
+                // (owner, 2026-12-12), for a grantee on the release before.
+                &["grantee", "consumer", "version", "release", "grants", "ops"],
+            ),
+            PeerOp::RecordUse => spec(
+                op.name(),
+                OpKind::Write,
+                // Accepted and not stored ([`RECORD_USE`]). The params a 0.5.x
+                // grantee sends, so its call still binds.
+                vec![
+                    text("version", 128),
+                    text("ops", 128 * 1024),
+                    ParamSpec {
+                        required: false,
+                        ..text("release", 64)
+                    },
+                ],
+                &[
+                    "grantee",
+                    "consumer",
+                    "version",
+                    "ops",
+                    "release",
+                    "granterVersion",
+                    "holderVersion",
+                ],
+            ),
+            PeerOp::RegisterKey => spec(
+                op.name(),
+                OpKind::Write,
+                // A token for an admin of this deployment at the identity
+                // service. Held for the one request and never stored.
+                vec![text("token", 16 * 1024)],
+                &[
+                    "handle",
+                    "granteeKey",
+                    "previousGranteeKey",
+                    "consumerKey",
+                    "previousConsumerKey",
+                    "version",
+                    "registered",
+                ],
+            ),
+            PeerOp::RotateKey => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    // How long the key it replaces stays accepted, in seconds;
+                    // the identity service's setting when absent.
+                    ParamSpec {
+                        name: "overlapSecs".to_string(),
+                        ty: ParamTy::Int,
+                        required: false,
+                        bounds: None,
+                    },
+                ],
+                &[
+                    "handle",
+                    "granteeKey",
+                    "previousGranteeKey",
+                    "consumerKey",
+                    "previousConsumerKey",
+                    "version",
+                    "registered",
+                ],
+            ),
+            PeerOp::SetGrantee => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    text("peer", 63),
+                    text("space", ordo_identity::principal::MAX_SPACE_LEN as u32),
+                    ParamSpec {
+                        name: "on".to_string(),
+                        ty: ParamTy::Bool,
+                        required: true,
+                        bounds: None,
+                    },
+                ],
+                &["grantee", "from", "on", "by", "at", "outcome"],
+            ),
+            PeerOp::KeyStatus => spec(
+                op.name(),
+                OpKind::Read,
+                vec![],
+                &[
+                    "handle",
+                    "granteeKey",
+                    "consumerKey",
+                    "version",
+                    "registered",
+                    "registeredAt",
+                    "replaces",
+                ],
+            ),
+        })
+        .collect()
 }
 
 // ── the ops ───────────────────────────────────────────────────────────────
@@ -195,32 +198,18 @@ impl PeerOps {
                 format!("`{name}` answers only in this deployment's own space"),
             ));
         }
-        let row = match name {
-            REGISTER_KEY => self.register_key(bound).await?,
-            ROTATE_KEY => self.rotate_key(bound).await?,
-            KEY_STATUS => self.key_status().await?,
+        let row = match op_named(name)? {
+            PeerOp::Grant => self.grant(calling_grantee(name, caller)?).await?,
+            PeerOp::RecordUse => self.record_use(calling_grantee(name, caller)?, bound).await,
+            PeerOp::RegisterKey => self.register_key(bound).await?,
+            PeerOp::RotateKey => self.rotate_key(bound).await?,
+            PeerOp::KeyStatus => self.key_status().await?,
             // Runs in the space the person is in, so dispatch takes it
             // before this home-space check.
-            SET_GRANTEE => {
+            PeerOp::SetGrantee => {
                 return Err(ExecError::internal(
                     "`std.peer.setGrantee` runs in the space the person is in",
                 ))
-            }
-            _ => {
-                let grantee = crate::peer_door::grantee_of(caller).ok_or_else(|| {
-                    ExecError::new(
-                        ErrorCode::NotFound,
-                        format!(
-                            "`{name}` answers another Ordo deployment calling as itself, with a \
-                             token from the identity service"
-                        ),
-                    )
-                })?;
-                if name == RECORD_USE {
-                    self.record_use(grantee, bound).await
-                } else {
-                    self.grant(grantee).await?
-                }
             }
         };
         Ok(ExecResult {
@@ -394,6 +383,25 @@ impl PeerOps {
     }
 }
 
+/// The op `name` names. Any other name is refused, never run as another op.
+fn op_named(name: &str) -> Result<PeerOp, ExecError> {
+    PeerOp::named(name).ok_or_else(|| ExecError::internal(format!("`{name}` is not a peer op")))
+}
+
+/// The grantee calling as itself, which [`GRANT`] and [`RECORD_USE`] answer
+/// and nobody else.
+fn calling_grantee<'a>(name: &str, caller: &'a str) -> Result<&'a str, ExecError> {
+    crate::peer_door::grantee_of(caller).ok_or_else(|| {
+        ExecError::new(
+            ErrorCode::NotFound,
+            format!(
+                "`{name}` answers another Ordo deployment calling as itself, with a token from \
+                 the identity service"
+            ),
+        )
+    })
+}
+
 /// The identity service token a key op carries. Held for the one request
 /// and never stored.
 fn token_param(bound: &BoundParams) -> String {
@@ -404,4 +412,32 @@ fn token_param(bound: &BoundParams) -> String {
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name with no arm used to run [`GRANT`]'s code and answer the
+    /// caller its grants.
+    #[test]
+    fn an_unknown_name_is_refused_and_not_granted() {
+        for name in ["std.peer.nothing", "", "grant"] {
+            let refused = op_named(name).expect_err("an unknown name is refused");
+            assert_eq!(refused.code, ErrorCode::Internal, "{name}");
+            assert!(refused.message.contains("is not a peer op"), "{name}");
+        }
+        for name in OPS {
+            assert_eq!(op_named(name).expect("a peer op").name(), name);
+        }
+    }
+
+    #[test]
+    fn both_grantee_ops_refuse_a_caller_who_is_no_grantee() {
+        for name in GRANTEE_OPS {
+            let refused = calling_grantee(name, "ada").expect_err("a person is refused");
+            assert_eq!(refused.code, ErrorCode::NotFound, "{name}");
+            assert_eq!(calling_grantee(name, "grantee:viewer").ok(), Some("viewer"));
+        }
+    }
 }

@@ -112,7 +112,7 @@ use zeroize::Zeroizing;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::replay_cache::{anchor_of, ANCHOR_SEPARATOR, ANSWERS_FIELD, ANSWERS_TABLE};
+use crate::replay_cache::{anchor_of, ANSWERS_FIELD, ANSWERS_TABLE};
 use crate::{sql_lit, OpClass, Pool, PoolError, TextRow, TxConn};
 
 /// The pass table. One row per `(space, from_epoch, population)`: it
@@ -896,6 +896,138 @@ fn answers_sql(what: &str, space: &SpaceId, epoch: Epoch) -> String {
         sql_lit(&space.0),
         under("\"response\"", epoch)
     )
+}
+
+/// How long a stored answer is given to a request that is sent again.
+pub const ANSWERED_FOR: std::time::Duration =
+    std::time::Duration::from_secs(ordo_api::idempotency::DEFAULT_TTL_SECS);
+
+/// The columns of the table's key after the space, in its order.
+const ANSWERS_KEY: &str = "\"principal\", \"op\", \"key\"";
+
+/// Which stored answer of a space: its principal, its op and its key. Any of
+/// them may hold any character, [`anchor_of`]'s separator included, so they are
+/// never read back out of an anchor.
+#[derive(Clone)]
+struct AnswerKey([String; 3]);
+
+impl AnswerKey {
+    /// As a pass keeps its place. `None` from what is no such place, and the
+    /// pass begins again: what it moved is no longer under the epoch.
+    fn of_cursor(cursor: &str) -> Option<AnswerKey> {
+        serde_json::from_str(cursor).ok().map(AnswerKey)
+    }
+
+    fn cursor(&self) -> String {
+        serde_json::json!(self.0).to_string()
+    }
+
+    fn literals(&self) -> String {
+        self.0.each_ref().map(|part| sql_lit(part)).join(", ")
+    }
+
+    /// The label of what the answer was sealed at.
+    fn anchor(&self) -> String {
+        let [principal, op, key] = &self.0;
+        ordo_crypto::Anchor::Key(&anchor_of(principal, op, key)).label()
+    }
+}
+
+/// A stored answer under the epoch that was asked for.
+struct Answer {
+    key: AnswerKey,
+    sealed: Vec<u8>,
+    /// Stored longer ago than [`ANSWERED_FOR`].
+    expired: bool,
+}
+
+impl Answer {
+    /// Whether its key opens it. `Err` is a failure to ask.
+    fn opens(&self, keys: &dyn KeyProvider, lease: &KeyLease) -> Result<bool, KeyError> {
+        let at = self.key.anchor();
+        match open_label(keys, lease, ANSWERS_TABLE, ANSWERS_FIELD, &at, &self.sealed) {
+            Err(KeyError::Seal) => Ok(false),
+            opened => opened.map(|_| true),
+        }
+    }
+}
+
+/// Up to `chunk` answers of `space` under `epoch`, the ones after `after`, in
+/// the order of the table's key.
+async fn answers_page(
+    tx: &TxConn,
+    space: &SpaceId,
+    epoch: Epoch,
+    after: Option<&AnswerKey>,
+    chunk: usize,
+) -> Result<Vec<Answer>, ResealError> {
+    if !tx.table_exists(ANSWERS_TABLE).await? {
+        return Ok(Vec::new());
+    }
+    let after = after.map_or(String::new(), |k| {
+        format!("AND ({ANSWERS_KEY}) > ({})", k.literals())
+    });
+    let what = format!(
+        "{ANSWERS_KEY}, encode(\"response\", 'hex'), \
+         coalesce(\"stored_at\" < now() - interval '{} seconds', false)::text",
+        ANSWERED_FOR.as_secs()
+    );
+    let page = tx
+        .rows(&format!(
+            "{} {after} ORDER BY {ANSWERS_KEY} LIMIT {}",
+            answers_sql(&what, space, epoch),
+            chunk.max(1)
+        ))
+        .await?;
+    page.iter()
+        .map(|r| {
+            let cell = |i: usize| r.get(i).and_then(|c| c.as_deref()).unwrap_or("");
+            Ok(Answer {
+                key: AnswerKey([cell(0), cell(1), cell(2)].map(str::to_string)),
+                sealed: unhex(cell(3))?,
+                expired: matches!(cell(4), "true" | "t"),
+            })
+        })
+        .collect()
+}
+
+/// Stored answers that no key opens. No pass moves one, and each keeps its
+/// epoch's key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShutAnswers {
+    pub count: usize,
+    /// Those that no request is answered from any more ([`ANSWERED_FOR`]).
+    pub expired: usize,
+}
+
+/// The [`ShutAnswers`] of `space` under `epoch`. It opens every answer there,
+/// `chunk` at a time.
+pub async fn shut_answers<'a>(
+    at: impl Into<Databases<'a>>,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+    chunk: usize,
+) -> Result<ShutAnswers, ResealError> {
+    let tx = at.into().rows().begin_for(OpClass::Read).await?;
+    let mut shut = ShutAnswers::default();
+    let correlation = format!("reseal:{}:{epoch}:count", space.0);
+    let lease = keys.release(space, Purpose::Reseal, &correlation)?;
+    let mut after = None;
+    loop {
+        let page = answers_page(&tx, space, epoch, after.as_ref(), chunk).await?;
+        let Some(last) = page.last() else {
+            tx.rollback().await?;
+            return Ok(shut);
+        };
+        after = Some(last.key.clone());
+        for answer in &page {
+            if !answer.opens(keys, &lease)? {
+                shut.count += 1;
+                shut.expired += usize::from(answer.expired);
+            }
+        }
+    }
 }
 
 /// How many values of the tables of `population` are under `epoch`, in the
@@ -2021,8 +2153,8 @@ impl Reseal<'_> {
                 }
             },
             Population::Answers => {
-                let after = row.cursor.as_deref().unwrap_or_default();
-                let items = self.read_answers(&tx, from, after).await?;
+                let after = row.cursor.as_deref().and_then(AnswerKey::of_cursor);
+                let items = self.read_answers(&tx, from, after.as_ref()).await?;
                 let lease = self.lease(&correlation)?;
                 self.move_answers(&tx, &lease, items).await?
             }
@@ -2528,75 +2660,30 @@ impl Reseal<'_> {
 
     // ── stored answers ──
 
-    /// The page after `after`, which is what the last answer was sealed at. In
-    /// the order of the table's key, which begins with the space.
     async fn read_answers(
         &self,
         tx: &TxConn,
         from: Epoch,
-        after: &str,
-    ) -> Result<Vec<Item>, ResealError> {
-        if !tx.table_exists(ANSWERS_TABLE).await? {
-            return Ok(Vec::new());
-        }
-        let key = "\"principal\", \"op\", \"key\"";
-        let mut of = after.splitn(3, ANCHOR_SEPARATOR);
-        let after = match (of.next(), of.next(), of.next()) {
-            (Some(principal), Some(op), Some(k)) => format!(
-                "AND ({key}) > ({}, {}, {})",
-                sql_lit(principal),
-                sql_lit(op),
-                sql_lit(k)
-            ),
-            _ => String::new(),
-        };
-        let what = format!("{key}, encode(\"response\", 'hex')");
-        let rows = tx
-            .rows(&format!(
-                "{} {after} ORDER BY {key} LIMIT {}",
-                answers_sql(&what, self.space, from),
-                self.chunk.max(1)
-            ))
-            .await?;
-        rows.iter()
-            .map(|r| {
-                let cell = |i: usize| r.get(i).and_then(|c| c.as_deref()).unwrap_or("");
-                let at = anchor_of(cell(0), cell(1), cell(2));
-                Ok(Item {
-                    entity: ANSWERS_TABLE.into(),
-                    field: ANSWERS_FIELD.into(),
-                    anchor: ordo_crypto::Anchor::Key(&at).label(),
-                    at,
-                    envelopes: vec![Some(unhex(cell(3))?)],
-                })
-            })
-            .collect()
+        after: Option<&AnswerKey>,
+    ) -> Result<Vec<Answer>, ResealError> {
+        answers_page(tx, self.space, from, after, self.chunk).await
     }
 
     /// Whether a sweep of the answers would move any of what is left.
     async fn any_answer_opens(&self, from: Epoch) -> Result<bool, ResealError> {
         let tx = self.at().rows().begin_for(OpClass::Read).await?;
         let lease = self.lease(&format!("reseal:{}:{from}:count", self.space.0))?;
-        let mut after = String::new();
+        let mut after = None;
         loop {
-            let items = self.read_answers(&tx, from, &after).await?;
-            let Some(last) = items.last() else {
+            let page = self.read_answers(&tx, from, after.as_ref()).await?;
+            let Some(last) = page.last() else {
                 tx.rollback().await?;
                 return Ok(false);
             };
-            after = last.at.clone();
-            for item in &items {
-                let old = item.envelopes[0].as_deref().unwrap_or_default();
-                match open_label(
-                    self.keys,
-                    &lease,
-                    &item.entity,
-                    &item.field,
-                    &item.anchor,
-                    old,
-                ) {
-                    Err(KeyError::Seal) => {}
-                    opened => return Ok(opened.map(|_| true)?),
+            after = Some(last.key.clone());
+            for answer in &page {
+                if answer.opens(self.keys, &lease)? {
+                    return Ok(true);
                 }
             }
         }
@@ -2608,7 +2695,7 @@ impl Reseal<'_> {
         &self,
         tx: &TxConn,
         lease: &KeyLease,
-        items: Vec<Item>,
+        answers: Vec<Answer>,
     ) -> Result<Chunk, ResealError> {
         let mut chunk = Chunk {
             done: 0,
@@ -2617,16 +2704,17 @@ impl Reseal<'_> {
             digest: String::new(),
         };
         let mut hasher = Sha256::new();
-        for item in items {
-            chunk.last = Some(item.at.clone());
-            let old = item.envelopes[0].as_deref().unwrap_or_default();
+        for answer in answers {
+            let at = answer.key.cursor();
+            chunk.last = Some(at.clone());
+            let old = answer.sealed.as_slice();
             let new = match self.reseal_one(
                 lease,
                 Population::Answers,
-                &item.at,
-                &item.entity,
-                &item.field,
-                &item.anchor,
+                &at,
+                ANSWERS_TABLE,
+                ANSWERS_FIELD,
+                &answer.key.anchor(),
                 old,
             ) {
                 Err(ResealError::Key(KeyError::Seal)) => {
@@ -2635,20 +2723,19 @@ impl Reseal<'_> {
                 }
                 new => new?,
             };
-            let key: Vec<String> = item.at.splitn(3, ANCHOR_SEPARATOR).map(sql_lit).collect();
             let updated = tx
                 .rows(&format!(
                     "UPDATE {} SET \"response\" = {} WHERE \"$space\" = {} \
-                     AND (\"principal\", \"op\", \"key\") = ({}) AND \"response\" = {} \
+                     AND ({ANSWERS_KEY}) = ({}) AND \"response\" = {} \
                      RETURNING 1",
                     q(ANSWERS_TABLE),
                     bytea(&new),
                     sql_lit(&self.space.0),
-                    key.join(", "),
+                    answer.key.literals(),
                     bytea(old),
                 ))
                 .await?;
-            tally(&mut chunk, &mut hasher, updated.len(), &item.at, &new);
+            tally(&mut chunk, &mut hasher, updated.len(), &at, &new);
         }
         chunk.digest = ordo_crypto::hex(&hasher.finalize());
         Ok(chunk)

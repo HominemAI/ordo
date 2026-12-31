@@ -86,9 +86,9 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ordo_crypto::{Epoch, KeyError, KeysRead, SpaceId, WrappedKeyStore};
+use ordo_crypto::{Epoch, KeyError, KeysRead, Moment, SpaceId, WrappedKeyStore};
 use ordo_fault::FaultClass;
 
 use crate::{sql_lit, DbDetail, Pool, PoolConfig, PoolError, TextRow, TxConn};
@@ -205,7 +205,7 @@ struct LastRead {
     /// The database's clock as the read began.
     at_ms: u64,
     /// This process's, before it was sent.
-    begun: Instant,
+    begun: Moment,
 }
 
 /// What a store does in a process that keeps running.
@@ -261,7 +261,7 @@ pub struct PgKeyStore {
     max_age: Option<Duration>,
     /// [`KeyProvider::seal_until`](ordo_crypto::KeyProvider::seal_until), and
     /// the outer `None` for a process that has no row.
-    until: Mutex<Option<Option<Instant>>>,
+    until: Mutex<Option<Option<Moment>>>,
     /// [`crate::jobs::KEYS_CHANNEL`] as this deployment spells it.
     channel: String,
 }
@@ -394,7 +394,7 @@ impl PgKeyStore {
                                 // Before the read: one asked for from here on
                                 // may be about a change this one misses.
                                 was_asked.store(false, Ordering::SeqCst);
-                                let (sql, begun) = (select_sql(None), Instant::now());
+                                let (sql, begun) = (select_sql(None), Moment::now());
                                 let read = tokio::select! {
                                     read = pool.rows(&sql) => read,
                                     _ = &mut stopped => break,
@@ -456,7 +456,7 @@ impl PgKeyStore {
     /// Re-read every wrapped key from Postgres. One query, a handful of rows
     /// per space. A store opened with a refresh interval does it by itself.
     pub fn refresh(&self) -> Result<(), KeyError> {
-        let (last, begun) = (self.last.clone(), Instant::now());
+        let (last, begun) = (self.last.clone(), Moment::now());
         self.act(select_sql(None), move |rows, cache| {
             note_read(&last, take_all(&rows, cache)?, begun);
             Ok(())
@@ -607,7 +607,7 @@ fn take_all(rows: &[TextRow], cache: &mut Cache) -> Result<u64, KeyError> {
     Ok(at)
 }
 
-fn note_read(last: &Mutex<Option<LastRead>>, at_ms: u64, begun: Instant) {
+fn note_read(last: &Mutex<Option<LastRead>>, at_ms: u64, begun: Moment) {
     *last.lock().expect("key store") = Some(LastRead { at_ms, begun });
 }
 
@@ -855,19 +855,21 @@ impl WrappedKeyStore for PgKeyStore {
         })
     }
 
-    fn seal_until(&self, until: Option<Instant>) {
+    fn seal_until(&self, until: Option<Moment>) {
         *self.until.lock().expect("key store") = Some(until);
     }
 
     fn sealing(&self) -> Result<(), KeyError> {
         let until = *self.until.lock().expect("key store");
-        if until.is_some_and(|until| until.is_none_or(|t| Instant::now() > t)) {
+        if until.is_some_and(|until| until.is_none_or(|t| t.has_passed())) {
             return Err(KeyError::of_class(
                 FaultClass::Busy,
-                "nothing is sealed until this server writes its row in `$nodes` again: `ordo keys \
-                 destroy` waits only for the servers it finds there, so a key this one seals \
-                 under may be destroyed. The log says why the row is not written. Values are \
-                 still read",
+                "nothing was written, and the same request can be sent again. This server seals \
+                 no value until it writes its row in the control database's `$nodes` again: `ordo \
+                 keys destroy` waits only for the servers it finds there, so a key this one seals \
+                 under may be destroyed. The deployment owner finds in this server's log why the \
+                 row is not written: a right on that table that the database role lost, a full \
+                 disk, or a database that is not reached. Values are still read",
             ));
         }
         let Some(most) = self.max_age else {
@@ -881,7 +883,9 @@ impl WrappedKeyStore for PgKeyStore {
                 format!(
                     "nothing is sealed until the keys are read again: the last read that worked \
                      was {}, and {} allows {} s. A key replaced since then may be destroyed, and \
-                     what is sealed under it could never be opened. Values are still read",
+                     what is sealed under it could never be opened. The same request can be \
+                     sent again. The deployment owner finds in this server's log why the keys \
+                     are not read. Values are still read",
                     age.map_or("never".into(), |a| format!("{} s ago", a.as_secs())),
                     crate::settings::KEYS_MAX_AGE.name,
                     most.as_secs()
@@ -1034,6 +1038,24 @@ pub async fn fence_of(rows: &Pool, space: &SpaceId) -> Result<Option<Fence>, Poo
     Fence::of(&rows.rows(&sql).await?)
 }
 
+/// How many destructions hold the fence of `space` in `rows`: they raised it and
+/// did not let go of it ([`release_fence`]). One that was killed never does, so
+/// its hold stays until [`clear_fence`].
+pub async fn holds_on_fence(rows: &Pool, space: &SpaceId) -> Result<u32, PoolError> {
+    if !rows.table_exists("$keyfence").await? {
+        return Ok(0);
+    }
+    let sql = format!(
+        r#"SELECT "held" FROM "$keyfence" WHERE "$space" = {}"#,
+        sql_lit(&space.0)
+    );
+    let held = rows.rows(&sql).await?;
+    let held = held
+        .first()
+        .and_then(|r| r.first()?.as_deref()?.parse().ok());
+    Ok(held.unwrap_or(0))
+}
+
 /// The lowest epoch that a fence may let through: from it up to the current
 /// one, every key is there. Below it one was destroyed, and a write that was
 /// sealed under that one may still come. `None`: the space has no key.
@@ -1063,7 +1085,10 @@ pub async fn release_fence(
 /// Lower the fence of `space` in `rows` to where the keys in `control` let it
 /// be ([`lowest_whole`]), whoever holds it: after a destruction that was killed,
 /// or a control database restored to before one that did happen. The fence
-/// before and after, or `None` when it was not above that.
+/// before and after, or `None` when it was not above that and nobody held it.
+///
+/// A hold is let go of too. One left by a destruction that was killed would keep
+/// the fence of a later one up, after that one is refused.
 ///
 /// The keys' rows are locked until the fence is lowered. A destruction locks
 /// the row of its epoch and then asks for the fence it raised
@@ -1123,8 +1148,10 @@ async fn lower_fence(
         return Ok(None);
     }
     let sql = format!(
-        r#"UPDATE "$keyfence" SET "lowest" = {lowest}, "cleared" = "cleared" + 1, "held" = 0
-           WHERE "$space" = {of} AND "lowest" > {lowest} RETURNING "lowest", "cleared""#
+        r#"UPDATE "$keyfence"
+           SET "lowest" = least("lowest", {lowest}), "cleared" = "cleared" + 1, "held" = 0
+           WHERE "$space" = {of} AND ("lowest" > {lowest} OR "held" > 0)
+           RETURNING "lowest", "cleared""#
     );
     let after = Fence::of(&tx.rows(&sql).await?)?;
     // The locks went if this connection did.

@@ -726,10 +726,12 @@ fn destroy_waits_for_the_servers_and_for_what_is_being_written() {
         "replica-a: has said nothing for",
         "a server that was killed",
     ]);
-    assert!(forgotten(400), "its keys are too old to seal under");
+    // Whatever slack that command runs with, up to twice the time.
+    assert!(!forgotten(609), "destroy may still wait for it");
+    assert!(forgotten(620), "it stopped sealing long ago");
     // One that does not say may have the longest limit there is.
     says(None);
-    assert!(!forgotten(50_000), "it may still seal");
+    assert!(!forgotten(100_000), "destroy may still wait for it");
 
     // Every server has read them. A transaction that was open before is not
     // over yet.
@@ -1326,6 +1328,7 @@ fn a_fence_is_shown_and_does_not_outlast_a_destroy_that_was_refused() {
     let shown = t.keys("status", &[]).report;
     for needle in [
         "refuses epochs below 2",
+        "held     by 1 `ordo keys destroy`",
         "epoch 1 is refused",
         "clear-fence",
     ] {
@@ -1338,6 +1341,28 @@ fn a_fence_is_shown_and_does_not_outlast_a_destroy_that_was_refused() {
     let cleared = t.keys("clear-fence", &["--confirm", "acme"]);
     assert_eq!(cleared.code, 0, "{}", cleared.report);
     assert_eq!(lowest(), Some(1));
+    let shown = t.keys("status", &[]).report;
+    assert!(!shown.contains("held "), "{shown}");
+
+    // An answer that no key opens, given to nobody any more, keeps the epoch.
+    for sql in [
+        ordo_exec::replay_cache::IDEMPOTENCY_DDL,
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"response\", \"reserved_at\", \"stored_at\") \
+         VALUES ('acme', 'ada', 'op', 'k', 'f', 'done', \
+           decode('01' || repeat('00', 60), 'hex'), now(), now() - interval '2 days')",
+    ] {
+        rt.block_on(own.rows(sql)).expect("an answer");
+    }
+    let shown = t.keys("status", &[]).report;
+    for needle in [
+        "1 answer(s) in `$idempotency` that no key opens",
+        "1 of them past the 24 h",
+    ] {
+        assert!(shown.contains(needle), "{needle}: {shown}");
+    }
+    rt.block_on(own.rows("DELETE FROM \"$idempotency\""))
+        .expect("deleted");
 
     let gone = destroy();
     assert_eq!(gone.code, 0, "{}", gone.report);
@@ -1389,7 +1414,10 @@ fn destroy_waits_for_a_server_and_then_for_a_write_in_the_tenants_database() {
         .expect("lease");
     let beat = Duration::from_secs(1);
     let server = NodeStatus::new(control.clone(), "replica-real".into(), beat);
-    server.seals_with(keys.clone());
+    server.seals_with(
+        keys.clone(),
+        std::sync::Arc::new(ordo_host::metrics::Metrics::new()),
+    );
     rt.block_on(async {
         ordo_exec::nodes::ensure_table(&control)
             .await

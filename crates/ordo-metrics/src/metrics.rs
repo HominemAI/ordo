@@ -164,6 +164,10 @@ pub const RESEAL_REMAINING: &str = "ordo_reseal_rows_remaining";
 /// gauge, and a rotation that silently stops is a space whose gate never
 /// clears.
 pub const RESEAL_STUCK: &str = "ordo_reseal_stuck_seconds";
+/// `ordo_sealing_stopped{}` (gauge): 1 while this server refuses every write
+/// that seals a value (`server_busy`), because its row in `$nodes` or its keys
+/// are too old, and 0 otherwise. Set with every heartbeat.
+pub const SEALING_STOPPED: &str = "ordo_sealing_stopped";
 /// `ordo_blob_gc_uncollected_total{cause}` — a database or a store the
 /// storage sweep could not reach on a pass, so its objects were not
 /// collected (`plan-tenant-storage.md` §6 B-G4). `cause` is `target` (the
@@ -1571,7 +1575,7 @@ impl ordo_crypto::KeyProvider for MeteredKeys {
         self.inner.last_read()
     }
 
-    fn seal_until(&self, until: Option<std::time::Instant>) {
+    fn seal_until(&self, until: Option<ordo_crypto::Moment>) {
         self.inner.seal_until(until)
     }
 

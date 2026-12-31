@@ -671,6 +671,17 @@ does the `keys.reseal` job.
    (`KeyProvider::seal_until`). Destroy waits for a silent server for that long.
    Its last read of the keys is no bound: a server that cannot write its row may
    go on reading them, and nobody knows when it did last.
+   - Destroy waits longer by `ORDO_KEYS_STOP_SLACK_PERCENT`, for clocks that run
+     differently. It never counts more seconds than have passed.
+   - The server stops by whichever of its clocks says so first. `Instant` stands
+     still while a machine is suspended, and the wall clock does not.
+   - Not covered: a virtual machine that was frozen and whose wall clock is not
+     set right when it goes on.
+   - A server that starts seals nothing before its first row. What is sealed
+     while the process is assembled is Ordo's own, and it asks for its key in the
+     transaction that stores it.
+   - So a server whose heartbeats fail refuses sealed writes with `server_busy`,
+     though it can read the keys. `ordo_sealing_stopped` is 1 then.
 
 **Which writers ask the fence**
 
@@ -683,7 +694,8 @@ does the `keys.reseal` job.
   transaction that stores it, and counted and moved like the rows. One that does
   not open is not run again: the write was made, and the caller is told that it
   is in flight for as long as the row is there. It is given again for 24 h. No
-  job deletes the row after that, so it still counts.
+  job deletes the row after that, so it still counts. `ordo keys status` says
+  how many no key opens, and how many of those are past the 24 h.
 - No command seals without one of the 2. `ordo keys` counts and enqueues,
   `ordo verify` opens, `ordo dev` is a server with a row. `ordo apply --direct`
   is given no keys to seal with, so a sealed backfill is refused there.

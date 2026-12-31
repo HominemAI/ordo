@@ -17,7 +17,7 @@ use ordo_crypto::{Anchor, BlindValue, Epoch, KeyError, KeyLease, KeyProvider, No
 use ordo_exec::reseal;
 use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::metrics::{RESEAL_REMAINING, RESEAL_STUCK};
+use ordo_host::metrics::{RESEAL_REMAINING, RESEAL_STUCK, SEALING_STOPPED};
 use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig};
 use ordo_host::supervisor::{Plan, Supervisor, Timing};
 use ordo_host::workers::KeysReseal;
@@ -193,6 +193,18 @@ async fn call(
     op: &str,
     body: serde_json::Value,
 ) -> serde_json::Value {
+    let (st, _, answer) = answer(rt, method, op, body).await;
+    assert_eq!(st, 200, "{op}: {answer}");
+    answer
+}
+
+/// The door's answer to `op`: its status, its `Retry-After` and its body.
+async fn answer(
+    rt: &runtime::Runtime,
+    method: &str,
+    op: &str,
+    body: serde_json::Value,
+) -> (u16, Option<String>, serde_json::Value) {
     use axum::body::Body;
     use axum::http::Request;
     use tower::util::ServiceExt;
@@ -212,11 +224,13 @@ async fn call(
         .await
         .unwrap();
     let st = resp.status().as_u16();
+    let after = resp.headers().get("retry-after");
+    let after = after.map(|v| v.to_str().unwrap().to_string());
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
         .await
         .unwrap();
-    assert_eq!(st, 200, "{op}: {}", String::from_utf8_lossy(&bytes));
-    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    let body = serde_json::from_slice(&bytes);
+    (st, after, body.unwrap_or(serde_json::Value::Null))
 }
 
 async fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -264,7 +278,10 @@ async fn memo(pool: &Pool, keys: &dyn KeyProvider, id: &str) -> Option<String> {
 
 /// The value of one gauge series in a Prometheus rendering.
 fn gauge(render: &str, name: &str, labels: &str) -> Option<u64> {
-    let key = format!("{name}{{{labels}}} ");
+    let key = match labels {
+        "" => format!("{name} "),
+        of => format!("{name}{{{of}}} "),
+    };
     render
         .lines()
         .find_map(|l| l.strip_prefix(&key))
@@ -1106,44 +1123,91 @@ async fn a_server_that_cannot_write_its_row_stops_sealing() {
     };
     assert!(seals(), "a process that is no server has no such limit");
 
-    // Neither writes nor makes the table.
-    let refuses = |on: bool| {
-        let pool = pool.clone();
-        async move {
-            for sql in [
-                "CREATE OR REPLACE FUNCTION no_row() RETURNS trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN RAISE EXCEPTION 'no row'; END $$",
-                "DROP TRIGGER IF EXISTS no_row ON \"$nodes\"",
-                "CREATE TRIGGER no_row BEFORE INSERT OR UPDATE ON \"$nodes\" \
-                 FOR EACH ROW EXECUTE FUNCTION no_row()",
-            ]
-            .iter()
-            .take(if on { 3 } else { 2 })
-            {
-                pool.rows(sql).await.expect("the trigger");
-            }
-        }
-    };
+    let refuses = |on: bool| rows_refused(&pool, on);
     ordo_exec::nodes::ensure_table(&pool).await.expect("$nodes");
     refuses(true).await;
     let server = NodeStatus::new(pool.clone(), "replica".into(), Duration::from_secs(1));
-    server.seals_with(keys.clone());
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    server.seals_with(keys.clone(), metrics.clone());
+    let stopped = || gauge(&metrics.render_prometheus(), SEALING_STOPPED, "");
+    server.seal_only_with_a_row();
+    assert!(!seals(), "it did not write its row yet");
     server.write().await;
     assert!(!seals(), "it has no row");
+    assert_eq!(stopped(), Some(1));
     refuses(false).await;
     server.write().await;
     assert!(seals(), "it has one");
+    assert_eq!(stopped(), Some(0));
     refuses(true).await;
     server.write().await;
     assert!(seals(), "the one it wrote still says so");
     tokio::time::sleep(Duration::from_millis(2_300)).await;
     server.write().await;
     assert!(!seals(), "its row is too old");
+    assert_eq!(stopped(), Some(1));
     refuses(false).await;
     server.write().await;
     assert!(seals(), "it wrote it again");
     server.leave().await;
     assert!(!seals(), "it took its row away");
+}
+
+/// From now on `$nodes` takes no row, or takes them again.
+async fn rows_refused(pool: &Pool, on: bool) {
+    for sql in [
+        "CREATE OR REPLACE FUNCTION no_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no row'; END $$",
+        "DROP TRIGGER IF EXISTS no_row ON \"$nodes\"",
+        "CREATE TRIGGER no_row BEFORE INSERT OR UPDATE ON \"$nodes\" \
+         FOR EACH ROW EXECUTE FUNCTION no_row()",
+    ]
+    .iter()
+    .take(if on { 3 } else { 2 })
+    {
+        pool.rows(sql).await.expect("the trigger");
+    }
+}
+
+/// The same through the door. The server reads its keys all the time and cannot
+/// write its row: a write that seals is refused, can be sent again and says why,
+/// one that seals nothing works, and the next row that is written ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_write_waits_for_the_row_and_no_other_write_does() {
+    const DB: &str = "ordo_rt_reseal_door";
+    let pool = deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    ordo_exec::nodes::ensure_table(&pool).await.expect("$nodes");
+    let memo = || {
+        let body = serde_json::json!({ "order": "ord_1", "memo": "alpha" });
+        answer(&rt, "POST", "setMemo", body)
+    };
+    let board = || {
+        let body = serde_json::json!({ "name": "a board" });
+        answer(&rt, "POST", "addBoard", body)
+    };
+
+    rows_refused(&pool, true).await;
+    rt.node_status.seal_only_with_a_row();
+    rt.node_status.write().await;
+    rt.keys.read_now().expect("the keys are read");
+    let (status, after, body) = memo().await;
+    assert_eq!((status, after.as_deref()), (503, Some("1")), "{body}");
+    let text = body.to_string();
+    for needle in ["server_busy", "sent again", "`$nodes`", "deployment owner"] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let (status, _, body) = board().await;
+    assert_eq!(status, 200, "it seals nothing: {body}");
+    let render = rt.metrics.render_prometheus();
+    assert_eq!(gauge(&render, SEALING_STOPPED, ""), Some(1));
+
+    rows_refused(&pool, false).await;
+    rt.node_status.write().await;
+    let (status, _, body) = memo().await;
+    assert_eq!(status, 200, "{body}");
+    let render = rt.metrics.render_prometheus();
+    assert_eq!(gauge(&render, SEALING_STOPPED, ""), Some(0));
 }
 
 /// A supervisor that runs `keys.reseal` and nothing else.

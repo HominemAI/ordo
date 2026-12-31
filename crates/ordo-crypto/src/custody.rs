@@ -406,6 +406,45 @@ pub struct KeysRead {
     pub max_age_secs: u64,
 }
 
+/// A moment by both of this process's clocks. `Instant` never goes back, and on
+/// most systems stands still while the machine is suspended. The wall clock goes
+/// on, and may be set. For a limit after which something must not be done: it has
+/// passed as soon as either says so, and one that was set forward ends it early.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    steady: std::time::Instant,
+    wall: std::time::SystemTime,
+}
+
+impl Moment {
+    pub fn now() -> Moment {
+        Moment {
+            steady: std::time::Instant::now(),
+            wall: std::time::SystemTime::now(),
+        }
+    }
+
+    /// `later` after this one.
+    pub fn after(self, later: std::time::Duration) -> Moment {
+        Moment {
+            steady: self.steady + later,
+            wall: self.wall + later,
+        }
+    }
+
+    /// How long ago this was, by the clock that says more.
+    pub fn elapsed(&self) -> std::time::Duration {
+        // `Err`: the wall clock was set back.
+        self.steady
+            .elapsed()
+            .max(self.wall.elapsed().unwrap_or_default())
+    }
+
+    pub fn has_passed(&self) -> bool {
+        std::time::Instant::now() >= self.steady || std::time::SystemTime::now() >= self.wall
+    }
+}
+
 /// Key custody. Implementations hold key material and never return it.
 pub trait KeyProvider: Send + Sync {
     /// The provider's name, for the deployment's status answer. A wrapping
@@ -805,7 +844,7 @@ pub trait KeyProvider: Send + Sync {
     /// seals no longer than that: until `until`, or `None` while no row of it
     /// was ever written. A process that never calls this has no row and no
     /// such limit. Defaulted, and forwarded, as [`Self::forget`].
-    fn seal_until(&self, _until: Option<std::time::Instant>) {}
+    fn seal_until(&self, _until: Option<Moment>) {}
 
     /// Whether this process may seal now. A provider whose keys are too old
     /// refuses with a busy store fault: the epoch it would seal under may
@@ -879,7 +918,7 @@ pub trait WrappedKeyStore: Send + Sync {
         None
     }
     /// [`KeyProvider::seal_until`].
-    fn seal_until(&self, _until: Option<std::time::Instant>) {}
+    fn seal_until(&self, _until: Option<Moment>) {}
     /// [`KeyProvider::sealing`].
     fn sealing(&self) -> Result<(), KeyError> {
         Ok(())
@@ -1307,7 +1346,7 @@ impl KeyProvider for LocalKeyProvider {
         self.store.last_read()
     }
 
-    fn seal_until(&self, until: Option<std::time::Instant>) {
+    fn seal_until(&self, until: Option<Moment>) {
         self.store.seal_until(until)
     }
 
@@ -1450,5 +1489,34 @@ impl KeyProvider for TestProvider {
     }
     fn forget(&self, s: &SpaceId) {
         self.0.forget(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A machine that was suspended: `Instant` stood still, and the wall clock
+    /// did not. And one whose wall clock was set back.
+    #[test]
+    fn a_moment_passes_by_whichever_clock_says_so() {
+        let slept = Duration::from_secs(400);
+        let now = Moment::now();
+        let before = Moment {
+            wall: now.wall - slept,
+            ..now
+        };
+        assert!(before.elapsed() >= slept);
+        let limit = Duration::from_secs(300);
+        assert!(before.after(limit).has_passed());
+        assert!(!now.after(limit).has_passed());
+
+        let set_back = Moment {
+            wall: now.wall + slept,
+            steady: now.steady.checked_sub(limit).expect("up for longer"),
+        };
+        assert!(set_back.elapsed() >= limit);
+        assert!(set_back.after(limit).has_passed());
     }
 }

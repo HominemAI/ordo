@@ -201,6 +201,12 @@ pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
     Ok(())
 }
 
+/// Why a caller with no keys fills no sealed column. Every server has them, so
+/// it is a command that opened the database itself.
+const NO_CUSTODY: &str = "there is no key custody here. A command run with `--direct` opens the \
+     database itself and holds no key to seal with: run the same command through a server, with \
+     `--host <h>` in place of `--direct`";
+
 /// The advisory-lock namespace of a database's backfill lock: `"BKFL"`.
 pub const BACKFILL_LOCK_NS: i32 = 0x424B_464C;
 
@@ -2541,7 +2547,7 @@ impl<'a> Backfill<'a> {
         let Some(keys) = &self.keys else {
             return Err(BackfillRefusal::Seal {
                 space: space.to_string(),
-                why: "this node holds no key custody".into(),
+                why: NO_CUSTODY.into(),
             });
         };
         keys.release(
@@ -2656,7 +2662,7 @@ impl<'a> Backfill<'a> {
     ) -> Result<[u8; 32], BackfillRefusal> {
         let keys = self.keys.as_ref().ok_or_else(|| BackfillRefusal::Seal {
             space: space.to_string(),
-            why: "this node holds no key custody".into(),
+            why: NO_CUSTODY.into(),
         })?;
         let plain = match sealed {
             None => None,

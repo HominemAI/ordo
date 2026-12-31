@@ -988,7 +988,7 @@ async fn a_server_whose_row_is_too_old_seals_nothing_though_it_reads_the_keys() 
 
     running.seal_until(None);
     refused("it has no row");
-    running.seal_until(Some(std::time::Instant::now() + ms(1_000)));
+    running.seal_until(Some(ordo_crypto::Moment::now().after(ms(1_000))));
     write().expect("its row is new");
     let read = running.last_read().expect("read").at_ms;
     tokio::time::sleep(ms(1_200)).await;
@@ -998,6 +998,6 @@ async fn a_server_whose_row_is_too_old_seals_nothing_though_it_reads_the_keys() 
         "it reads on"
     );
     assert_eq!(open(&running, &space, &kept).expect("opens"), b"kept");
-    running.seal_until(Some(std::time::Instant::now() + ms(60_000)));
+    running.seal_until(Some(ordo_crypto::Moment::now().after(ms(60_000))));
     write().expect("it wrote its row again");
 }

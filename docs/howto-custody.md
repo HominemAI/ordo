@@ -224,7 +224,7 @@ The keys are in the control database. Such a tenant's rows and its sign-in conne
 - **Servers of an older Ordo.** `destroy` refuses while a running server does not know that check, and names it. Upgrade it or stop it.
 - **A destroy that ends without destroying** takes that refusal back, unless another destroy still waits under it. Then the last one does.
 
-**The fence.** `ordo keys status` shows it: `the tenant's database refuses epochs below 2`. It stays when a `destroy` is killed. It is also too high when the control database is restored to before a rotation. Then uploads, backfills and sign-in connections of that tenant are refused, and `status` says so. This clears it:
+**The fence.** `ordo keys status` shows it: `the tenant's database refuses epochs below 2`. It stays when a `destroy` is killed, and `status` then goes on saying that it is `held`. It is also too high when the control database is restored to before a rotation. Then uploads, backfills and sign-in connections of that tenant are refused, and `status` says so. This clears it:
 
 ```
 ordo keys clear-fence --direct --space acme --as ops:ada --confirm acme ...

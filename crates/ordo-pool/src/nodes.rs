@@ -18,7 +18,8 @@
 //!   busy). A refused change does not set it.
 //! - `beat_secs` and `seen_at`: the node writes the row every `beat_secs`.
 //!   A row older than [`stale_after`] is a node that stopped without saying
-//!   so, and nothing waits for it.
+//!   so, and an apply does not wait for it. `ordo keys destroy` does, until
+//!   the node is sure to have stopped sealing ([`keys_behind`]).
 //!
 //! - `also_serving`: the versions this node serves beside `serving`, to
 //!   tenants pinned to them, comma-separated (`plan-versions.md` §1.4,
@@ -68,11 +69,15 @@
 //! `seen_at` is the database's clock, both when written and when read, so
 //! two machines with different clocks still agree on which rows are live.
 //!
-//! Like `$fleet` this is a report and never an authority. Nothing routes or
-//! refuses on it, with one exception: a node whose lists are stale leaves
-//! traffic only while a row here says another node serves with fresh ones
-//! ([`Node::serves_fresh`]). The serving version is the registry's; a
-//! tenant's version is in its own `$migrations`.
+//! Like `$fleet` this is a report and never an authority: the serving version
+//! is the registry's, and a tenant's version is in its own `$migrations`. Two
+//! things do depend on it:
+//!
+//! - A node whose lists are stale leaves traffic only while a row here says
+//!   another node serves with fresh ones ([`Node::serves_fresh`]).
+//! - **A node seals only while its row says that it is there**
+//!   ([`Node::may_seal_for`]). One that cannot write its row goes on serving,
+//!   and after that time refuses every write that seals a value.
 
 use crate::{sql_lit, Pool, PoolError};
 
@@ -129,7 +134,10 @@ pub struct Node {
     pub fences: bool,
     pub beat_secs: u64,
     /// Seconds since this node last wrote its row, by the database's clock.
+    /// `seen_at` and this are rounded, so it may be 1 too many.
     pub age_secs: u64,
+    /// The same and never too many: at least this many seconds have passed.
+    pub silent_secs: u64,
 }
 
 impl Node {
@@ -161,6 +169,29 @@ impl Node {
     /// nothing, whatever it read ([`ordo_crypto::KeyProvider::seal_until`]).
     pub fn may_seal_for(&self, unsaid: u64) -> u64 {
         self.beat_secs.max(1) + self.keys_read.map_or(unsaid, |k| k.max_age_secs)
+    }
+
+    /// How long after its last row this node is sure to have stopped sealing,
+    /// though its clock is slower than the database's by up to `slack` percent
+    /// ([`crate::settings::KEYS_STOP_SLACK`]).
+    ///
+    /// The bound, with `T` for [`Node::may_seal_for`]:
+    ///
+    /// - The node takes the time before it sends the row, so not after the time
+    ///   in the row, and refuses once `T` has passed since by either of its
+    ///   clocks ([`ordo_crypto::Moment`]). One of them goes on while the machine
+    ///   is suspended.
+    /// - This is compared with [`Node::silent_secs`], which is never more than
+    ///   what has passed. So the whole of the slack is there for the clocks.
+    /// - A value sealed just before the end is in a transaction that is open, and
+    ///   the command waits for those after this. One that is stored later asks
+    ///   for its key first ([`crate::keystore::key_stands`]).
+    ///
+    /// Not covered: a virtual machine that was frozen and whose wall clock was
+    /// not set right when it went on. It cannot know that time has passed.
+    pub fn sure_to_have_stopped_after(&self, unsaid: u64, slack: u64) -> u64 {
+        let most = self.may_seal_for(unsaid);
+        most + (most * slack).div_ceil(100)
     }
 
     /// Not one missed beat. Stricter than [`stale_after`], for what is left
@@ -257,13 +288,14 @@ pub async fn leave(pool: &Pool, node: &str) -> Result<(), PoolError> {
 ///
 /// A row stays for as long as `ordo keys destroy` waits for its node
 /// ([`keys_behind`]): without it, a server that is cut off and still seals
-/// under the old key would not be waited for. A node that does not say how
-/// old its keys may be is given the longest that can be set, because the
-/// command may run with another limit than this process.
+/// under the old key would not be waited for. The slack, and the age of the keys
+/// of a node that does not say it, are the most that can be set, because the
+/// command may run with other settings than this process.
 pub async fn forget_gone(pool: &Pool) -> Result<(), PoolError> {
     for n in every(pool).await? {
-        let counts = 2 * stale_after(n.beat_secs);
-        if n.age_secs <= counts.max(n.may_seal_for(crate::settings::KEYS_MAX_AGE_CAP)) {
+        use crate::settings::{KEYS_MAX_AGE_CAP, KEYS_STOP_SLACK_CAP};
+        let waited_for = n.sure_to_have_stopped_after(KEYS_MAX_AGE_CAP, KEYS_STOP_SLACK_CAP);
+        if n.silent_secs <= waited_for.max(2 * stale_after(n.beat_secs)) {
             continue;
         }
         // Not one that has written its row since it was read.
@@ -297,7 +329,8 @@ async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                CASE WHEN \"lists_at\" = \"seen_at\" THEN \"stale_lists\" END, \
                CASE WHEN \"lists_at\" = \"seen_at\" THEN \"jobs\" END, \
                \"keys_at\", \"keys_max_secs\", \
-               coalesce(\"fences_at\" = \"seen_at\", false)::text \
+               coalesce(\"fences_at\" = \"seen_at\", false)::text, \
+               floor(extract(epoch from clock_timestamp()) - \"seen_at\" - 0.5)::bigint \
              FROM \"{NODES_TABLE}\" ORDER BY \"node\""
         ))
         .await
@@ -342,6 +375,8 @@ async fn every(pool: &Pool) -> Result<Vec<Node>, PoolError> {
                     _ => None,
                 },
                 fences: matches!(cell(16), "true" | "t"),
+                // `seen_at` is rounded, and up to half a second too early.
+                silent_secs: cell(17).parse::<i64>().unwrap_or(0).max(0) as u64,
             }
         })
         .collect())
@@ -369,19 +404,30 @@ pub async fn keys_behind(
     since_ms: u64,
     in_its_own: bool,
 ) -> Result<Vec<Behind>, PoolError> {
-    let unsaid = crate::settings::KEYS_MAX_AGE.checked_duration().as_secs();
-    Ok(behind(&every(pool).await?, since_ms, unsaid, in_its_own))
+    let limits = Limits {
+        unsaid: crate::settings::KEYS_MAX_AGE.checked(),
+        slack: crate::settings::KEYS_STOP_SLACK.checked(),
+    };
+    Ok(behind(&every(pool).await?, since_ms, limits, in_its_own))
+}
+
+/// What [`Node::sure_to_have_stopped_after`] takes.
+#[derive(Clone, Copy)]
+struct Limits {
+    unsaid: u64,
+    slack: u64,
 }
 
 /// A node that went silent may be running and unable to write its row. It is
-/// waited for until its keys are too old to seal under, which is when it stops
-/// by itself ([`Node::may_seal_for`]).
-fn behind(nodes: &[Node], since_ms: u64, unsaid: u64, in_its_own: bool) -> Vec<Behind> {
+/// waited for until it is sure to have stopped sealing by itself
+/// ([`Node::sure_to_have_stopped_after`]).
+fn behind(nodes: &[Node], since_ms: u64, limits: Limits, in_its_own: bool) -> Vec<Behind> {
     nodes
         .iter()
         .filter_map(|n| {
             let silent = n.age_secs > stale_after(n.beat_secs);
-            let ends_in = silent.then(|| (n.may_seal_for(unsaid) + 1).saturating_sub(n.age_secs));
+            let stopped = n.sure_to_have_stopped_after(limits.unsaid, limits.slack);
+            let ends_in = silent.then(|| stopped.saturating_sub(n.silent_secs));
             let why = match n.keys_read {
                 Some(k) if k.at_ms >= since_ms && (n.fences || !in_its_own) => return None,
                 _ if ends_in == Some(0) => return None,
@@ -524,27 +570,41 @@ mod tests {
                 max_age_secs: 300,
             }),
             age_secs,
+            silent_secs: age_secs,
             ..node(name, "v1", "v1")
+        };
+        let limits = Limits {
+            unsaid: 600,
+            slack: 2,
         };
         let nodes = [
             with("read", Some(10_000), 1),
             with("stale", Some(9_999), 1),
-            // A row is due 5 s after the last, and the keys last 300.
+            // A row is due 5 s after the last, and the keys last 300. 2 percent
+            // of that is 6.1.
             with("silent", Some(1), 305),
-            with("dead", Some(1), 306),
+            with("the last second", Some(1), 311),
+            with("dead", Some(1), 312),
+            // Rounded, its age says 1 s more than has passed.
+            Node {
+                silent_secs: 311,
+                ..with("rounded", Some(1), 312)
+            },
             with("older", None, 1),
             with("older and silent", None, 60),
-            with("older and dead", None, 606),
+            with("older and dead", None, 618),
         ];
-        let named: Vec<_> = behind(&nodes, 10_000, 600, false)
+        let named: Vec<_> = behind(&nodes, 10_000, limits, false)
             .into_iter()
             .map(|b| (b.node, b.ends_in))
             .collect();
         let want = [
             ("stale", None),
-            ("silent", Some(1)),
+            ("silent", Some(7)),
+            ("the last second", Some(1)),
+            ("rounded", Some(1)),
             ("older", None),
-            ("older and silent", Some(546)),
+            ("older and silent", Some(558)),
         ];
         assert_eq!(named, want.map(|(n, s)| (n.to_string(), s)));
 
@@ -553,10 +613,33 @@ mod tests {
             fences,
             ..with("read", Some(10_000), 1)
         };
-        let behind = |n: Node| behind(&[n], 10_000, 600, true);
+        let behind = |n: Node| behind(&[n], 10_000, limits, true);
         assert!(behind(read(true)).is_empty());
         let old = behind(read(false));
         assert!(old[0].why.contains("upgrade it or stop it"), "{old:?}");
+    }
+
+    /// Between when a node stops by its own clock and when it is no longer
+    /// waited for there is room for a clock that is slow, at every limit.
+    #[test]
+    fn a_node_has_stopped_before_it_is_no_longer_waited_for() {
+        use crate::settings::{KEYS_MAX_AGE, KEYS_MAX_AGE_CAP, KEYS_STOP_SLACK};
+        // Per million. What is allowed to a clock that works is 500.
+        let slowest = 5_000;
+        for max_age_secs in [10, KEYS_MAX_AGE.default(), KEYS_MAX_AGE_CAP] {
+            let n = Node {
+                keys_read: Some(ordo_crypto::KeysRead {
+                    at_ms: 1,
+                    max_age_secs,
+                }),
+                ..node("a", "v1", "v1")
+            };
+            for slack in [1, KEYS_STOP_SLACK.default()] {
+                let stops = n.may_seal_for(0) * (1_000_000 + slowest);
+                let waited = n.sure_to_have_stopped_after(0, slack) * 1_000_000;
+                assert!(stops < waited, "{max_age_secs} s, {slack} percent");
+            }
+        }
     }
 
     #[test]

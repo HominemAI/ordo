@@ -601,6 +601,8 @@ struct Under {
     rows: Option<(reseal::Remaining, Vec<reseal::Undeclared>)>,
     /// What Ordo keeps sealed for itself, by table.
     own: Vec<reseal::OwnLeft>,
+    /// The stored answers that no key opens, which no pass can move.
+    shut: reseal::ShutAnswers,
 }
 
 impl Under {
@@ -662,6 +664,16 @@ impl Under {
         }
         for u in self.rows.iter().flat_map(|(_, other)| other) {
             out.push(undeclared(u, self.epoch));
+        }
+        let reseal::ShutAnswers { count, expired } = self.shut;
+        if count > 0 {
+            out.push(format!(
+                "{count} answer(s) in `$idempotency` that no key opens, so no pass moves them. \
+                 {expired} of them past the {} h in which a request that is sent again is \
+                 answered from them. To fix it: delete the row once the client no longer sends \
+                 that request",
+                reseal::ANSWERED_FOR.as_secs() / 3_600
+            ));
         }
         out
     }
@@ -799,10 +811,18 @@ fn under(s: &Session, rows: &Rows, epoch: ordo_crypto::Epoch) -> Result<Under, O
             Err(_) => None,
         };
         let own = reseal::own_left(rows.at(s), &s.provider, &s.space, epoch).await?;
+        let shut = match &counts {
+            Some((left, _)) if left.answers > 0 => {
+                let chunk = ordo_host::settings_declared::RESEAL_CHUNK.checked() as usize;
+                reseal::shut_answers(rows.at(s), &s.provider, &s.space, epoch, chunk).await?
+            }
+            _ => reseal::ShutAnswers::default(),
+        };
         Ok::<_, reseal::ResealError>(Under {
             epoch,
             rows: counts,
             own,
+            shut,
         })
     });
     counted.map_err(|e| Outcome::failed(format!("counting epoch {epoch}: {e}\n")))
@@ -1302,10 +1322,18 @@ async fn fence_line(
     let Some(fence) = keystore::fence_of(tenant, &s.space).await? else {
         return Ok(String::new());
     };
-    let line = format!(
+    let mut line = format!(
         "fence    the tenant's database refuses epochs below {}\n",
         fence.lowest
     );
+    let holds = keystore::holds_on_fence(tenant, &s.space).await?;
+    if holds > 0 {
+        line.push_str(&format!(
+            "held     by {holds} `ordo keys destroy`, which lets go of it when it ends. If none is \
+             running, one was killed: `{}`\n",
+            clear_fence_command(s)
+        ));
+    }
     let note = fence_note(s, rows, epochs).await?.unwrap_or_default();
     Ok(line + &note)
 }
@@ -1375,7 +1403,8 @@ fn clear_fence(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(Some(both)) => both,
         Ok(None) => {
             return Outcome::ok(format!(
-                "space    {space}\nfence    not above any key there is: nothing to clear\n"
+                "space    {space}\nfence    not above any key there is, and nothing holds it: \
+                 nothing to clear\n"
             ))
         }
         Err(e) => return Outcome::failed(format!("the fence was not cleared: {e}\n")),
@@ -1388,9 +1417,15 @@ fn clear_fence(flags: Flags, cfg: PoolConfig) -> Outcome {
         &format!("fence_cleared {}->{}", before.lowest, after.lowest),
     ));
     Outcome::ok(format!(
-        "space    {space}\nfence    refuses epochs below {}, and not below {} as before\n\
-         as       {}\naudit    {recorded}\n",
-        after.lowest, before.lowest, s.actor
+        "space    {space}\nfence    {}. Nothing holds it\nas       {}\naudit    {recorded}\n",
+        match after.lowest == before.lowest {
+            true => format!("refuses epochs below {}, as before", after.lowest),
+            false => format!(
+                "refuses epochs below {}, and not below {} as before",
+                after.lowest, before.lowest
+            ),
+        },
+        s.actor
     ))
 }
 

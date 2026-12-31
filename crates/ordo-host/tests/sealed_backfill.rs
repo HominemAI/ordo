@@ -494,7 +494,9 @@ async fn a_node_with_no_key_custody_refuses_the_seal() {
     .await
     .expect_err("refused");
     let text = err.to_string();
-    assert!(text.contains("no key custody"), "{text}");
+    for needle in ["no key custody", "`--direct`", "`--host <h>`"] {
+        assert!(text.contains(needle), "{text}");
+    }
     assert!(matches!(err, EvolveRefusal::Run { .. }), "{err:?}");
     assert_eq!(recorded(&tpg), "1.0.0");
     assert_eq!(column_type(&tpg, "body"), "text");

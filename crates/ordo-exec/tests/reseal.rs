@@ -1931,7 +1931,14 @@ async fn a_tenants_values_move_and_resume_and_the_old_epoch_goes() {
     assert!(matches!(gone, Gate::Clear { .. }), "{gone:?}");
     assert!(!t.takes(old).await && t.takes(new).await);
     has_keys(&t.control, &[new]).await;
-    assert_eq!(t.clear().await, None, "its key is gone, so it stays");
+    // Killed before it let go of the fence: only the hold is cleared.
+    let sp = space();
+    let holds = || keystore::holds_on_fence(&e.pool, &sp);
+    assert_eq!(holds().await.unwrap(), 1);
+    let (before, after) = t.clear().await.expect("it was held");
+    assert_eq!((before.lowest, after.lowest), (2, 2), "its key is gone");
+    assert_eq!(holds().await.unwrap(), 0);
+    assert_eq!(t.clear().await, None);
     e.write(r#"setMemo($order: "ord_1", $memo: "after")"#).await;
     assert_eq!(e.memo_of("ord_1").await.as_deref(), Some("after"));
 }
@@ -2056,8 +2063,17 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
     e.pool.rows("DELETE FROM \"$idempotency\"").await.unwrap();
     let old = e.keys().current_epoch(&space()).unwrap();
     // `z` is damaged. A page of 1 has to go on after each of them.
-    for (op, key) in [("a", "1"), ("a", "2"), ("z", "1"), ("zz", "it's")] {
-        let anchor = format!("ada\u{1f}{op}\u{1f}{key}");
+    // The separator of an anchor's parts may be in any of them.
+    let answers = [
+        ("a\u{1f}da", "a", "1"),
+        ("ada", "a", "1"),
+        ("ada", "a", "2"),
+        ("ada", "o\u{1f}p", "k\u{1f}"),
+        ("ada", "z", "1"),
+        ("ada", "zz", "it's"),
+    ];
+    for (principal, op, key) in answers {
+        let anchor = format!("{principal}\u{1f}{op}\u{1f}{key}");
         let mut sealed = e
             .keys()
             .seal_at(
@@ -2076,18 +2092,27 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
             .rows(&format!(
                 "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
                    \"fingerprint\", \"state\", \"response\", \"reserved_at\") VALUES \
-                 ('conformance', 'ada', '{op}', '{key}', 'f', 'done', '\\x{}'::bytea, now())",
+                 ('conformance', '{principal}', '{op}', '{key}', 'f', 'done', '\\x{}'::bytea, now())",
                 ordo_crypto::hex(&sealed)
             ))
             .await
             .unwrap();
     }
     t.rotate().await;
-    assert_eq!(t.left(old).await.answers, 4);
+    assert_eq!(t.left(old).await.answers, 6);
+    let shut = || async {
+        let shut = reseal::shut_answers(&e.pool, e.keys(), &space(), old, 1).await;
+        let shut = shut.unwrap();
+        (shut.count, shut.expired)
+    };
+    assert_eq!(shut().await, (1, 0));
     t.drain(e.keys(), 1).await;
     assert_eq!(t.left(old).await.answers, 1, "the damaged one");
     let pass = t.pass(Population::Answers).await;
-    assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 3));
+    assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 5));
+    let ago = "UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '25 hours'";
+    e.pool.rows(ago).await.unwrap();
+    assert_eq!(shut().await, (1, 1));
     let raised = t.raise(old).await;
     let gate = t.destroy(old, Some(raised)).await;
     assert!(

@@ -22,7 +22,8 @@ impl ordo_fault::Faulty for crate::ExecFail {
 /// (AGENTS.md rule 9). What a caller can do follows from it:
 ///
 /// - busy (a full pool or database) and a moved pin: `server_busy`, send
-///   the same request again shortly;
+///   the same request again shortly. Where nothing may be sealed just now it
+///   says so, and what the deployment owner does if it goes on;
 /// - a wait for other work that did not end in time: `server_busy` too, and
 ///   it says what it waited for;
 /// - a conflict, or a retry budget spent: `serialization_conflict`, send
@@ -34,6 +35,9 @@ impl ordo_fault::Faulty for crate::ExecFail {
 /// Read from the variant and never from the words. Whose words the message
 /// carries goes with it ([`PoolError::words`]).
 pub fn pool_refusal(e: &PoolError) -> ExecError {
+    if let PoolError::KeysTooOld(_) = e {
+        return ExecError::new(ErrorCode::ServerBusy, e.sentence().trim()).with_words(e.words());
+    }
     if e.is_busy() || matches!(e, PoolError::PinMoved { .. }) {
         return ExecError::server_busy();
     }
@@ -75,6 +79,9 @@ mod tests {
         let got = pool_refusal(&PoolError::LockTimeout(waited.into()));
         assert_eq!((got.words, got.message.as_str()), (Words::Own, waited));
         assert_eq!(PoolError::SpaceSaturated.words(), Words::Own);
+        // Nothing may be sealed just now: not the words of a full pool.
+        let got = pool_refusal(&PoolError::KeysTooOld("its row is too old".into()));
+        assert_eq!(got.message, "its row is too old");
         // An app's `check` over the text `ERROR: ` names it in the constraint.
         let check = "violates check constraint \"logs$chk0$line<>'ERROR: '\"";
         let got = pool_refusal(&PoolError::CheckViolation(check.into()));

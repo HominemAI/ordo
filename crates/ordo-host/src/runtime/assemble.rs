@@ -3081,7 +3081,11 @@ fn track_node(
 ) -> Result<NodeTracking, BootRefusal> {
     let Wired { boot, replica, .. } = *wired;
     let Boot {
-        pool, spaces, keys, ..
+        pool,
+        spaces,
+        keys,
+        metrics,
+        ..
     } = boot;
     let catchup = crate::tenant_forward::CatchUp::new(spaces.clone(), pool.clone());
     if let Some(apply) = &apply_for_backfills {
@@ -3094,7 +3098,7 @@ fn track_node(
         replica.clone(),
         Duration::from_secs(beat_secs),
     );
-    node_status.seals_with((*keys).clone());
+    node_status.seals_with((*keys).clone(), (*metrics).clone());
     catchup.report_to(node_status.clone());
     Ok(NodeTracking {
         catchup,

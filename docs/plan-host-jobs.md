@@ -258,6 +258,7 @@ As built.
 
 - Owner: a missed scheduled run is recorded as skipped and not run late.
 - The clock counts the times that passed when it next claims. The last one still runs if it is at most `ORDO_TRIGGERS_CLOCK_LATE_SECS` old (300, 0 to 86400), by the database's clock. The others are 1 `$routineskips` row for each tenant and routine, reason `missed`, with the count.
+- The clock looks at each whole second of the database's clock, not 1 s after its last pass. Before, each look was later by the length of a pass, so an `every 1s` routine missed a second now and then on a healthy server. A run passed over by a look that came late, with the clock at work since the look before it, has the reason `late` and not `missed`. Test: `a_clock_whose_passes_take_time_misses_no_second_and_says_when_a_look_was_late`.
 - A tenant whose run could not be queued while others' were gets 1 row for each routine and version, and its count rises.
 - Entries are kept `ORDO_ROUTINE_SKIPS_RETENTION_DAYS` (90).
 - `$nodes` has a `jobs` column: who leads, and what fails.

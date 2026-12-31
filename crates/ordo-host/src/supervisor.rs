@@ -1466,6 +1466,7 @@ async fn worker_loop(
             if let Some(aside) = worker.set_aside() {
                 aside.keep([]);
             }
+            worker.stands_down();
             not_busy(&ctx, name);
             job.rest(ctx.timing.leader_tick).await;
             continue;
@@ -1569,7 +1570,8 @@ async fn worker_loop(
                     continue;
                 }
                 if !matches!(worker.cadence(), Cadence::Continuous) {
-                    cancel.sleep(tick).await;
+                    let rest = worker.rests(tick, std::time::Instant::now());
+                    cancel.sleep(rest).await;
                 }
                 None
             }

@@ -4264,7 +4264,7 @@ async fn one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back() {
     };
     let clock = [clock];
     triggers::register_clock(&s.pool, &clock, 0).await.unwrap();
-    let fired = triggers::fire_clock_in(&s.pool, &spaces, &clock, 7200)
+    let fired = triggers::fire_clock_in(&s.pool, &spaces, &clock, 7200, None)
         .await
         .expect("one tenant fails the tick");
     assert_eq!(fired.runs.len(), 2, "{fired:?}");
@@ -4272,7 +4272,7 @@ async fn one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back() {
     assert_eq!(queued().await, [SPACE, "fine"]);
 
     // Nobody's run can be queued: the tick stays due.
-    let fired = triggers::fire_clock_in(&s.pool, &spaces[1..2], &clock, 14_400)
+    let fired = triggers::fire_clock_in(&s.pool, &spaces[1..2], &clock, 14_400, None)
         .await
         .expect("answers");
     assert_eq!((fired.runs.len(), fired.failed.len()), (0, 1));
@@ -4350,7 +4350,7 @@ async fn a_scheduled_run_that_was_missed_is_recorded_and_never_run_late() {
         schedule: ordo_syntax::trigger::Schedule::parse("every 1h").expect("a schedule"),
     }];
     triggers::register_clock(&s.pool, &clock, 0).await.unwrap();
-    let fire = |now| triggers::fire_clock_in(&s.pool, &spaces, &clock, now);
+    let fire = |now| triggers::fire_clock_in(&s.pool, &spaces, &clock, now, None);
     let missed = |space: &'static str| {
         let pool = s.pool.clone();
         async move {
@@ -4402,6 +4402,184 @@ async fn a_scheduled_run_that_was_missed_is_recorded_and_never_run_late() {
     let old = ordo_exec::skips::forget_before(&s.pool, 7 * 3600, 100).await;
     assert_eq!(old.unwrap(), 1);
     assert_eq!(missed("fine").await.len(), 2);
+}
+
+/// The clock's worker, driven by hand on a database clock that stands still
+/// until [`ByHand::pass`] moves it.
+struct ByHand {
+    clock: ordo_host::workers::TriggersClock,
+    pool: Pool,
+    /// The second each part began at, once all is done.
+    began: std::sync::Mutex<Option<[u64; 3]>>,
+}
+
+/// How long a pass takes on that clock.
+const PASS_MS: u64 = 120;
+/// For how many seconds the first part looks.
+const ON_TIME: u64 = 30;
+
+impl ByHand {
+    /// 1 pass, and the wait after it. Answers the second it looked in.
+    async fn pass(
+        &self,
+        ctx: &ordo_host::supervisor::WorkerCtx,
+    ) -> Result<u64, ordo_host::supervisor::WorkerError> {
+        use ordo_host::supervisor::{Cadence, Worker as _};
+        let Cadence::Tick(tick) = self.clock.cadence() else {
+            panic!("the clock has a tick");
+        };
+        let looked = self.pool.now_secs().await?;
+        self.clock.run(ctx).await?;
+        let took = Duration::from_millis(PASS_MS);
+        let rest = self.clock.rests(tick, std::time::Instant::now() + took);
+        self.later(took + rest).await?;
+        Ok(looked)
+    }
+
+    async fn later(&self, by: Duration) -> Result<(), ordo_exec::PoolError> {
+        let ms = by.as_nanos().div_ceil(1_000_000);
+        let sql = format!("UPDATE public.\"stood\" SET \"ms\" = \"ms\" + {ms}");
+        self.pool.rows(&sql).await.map(drop)
+    }
+}
+
+impl ordo_host::supervisor::Worker for ByHand {
+    fn name(&self) -> &'static str {
+        "test.by_hand"
+    }
+    fn cadence(&self) -> ordo_host::supervisor::Cadence {
+        ordo_host::supervisor::Cadence::Tick(Duration::from_millis(50))
+    }
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ordo_host::supervisor::WorkerCtx,
+    ) -> ordo_host::supervisor::BoxFut<
+        'a,
+        Result<ordo_host::supervisor::Progress, ordo_host::supervisor::WorkerError>,
+    > {
+        use ordo_host::supervisor::Progress;
+        Box::pin(async move {
+            if self.began.lock().unwrap().is_some() {
+                return Ok(Progress::idle());
+            }
+            let first = self.pool.now_secs().await?;
+            while self.pass(ctx).await? < first + ON_TIME {}
+
+            // 1 look comes 3 s after the last.
+            let last = self.pool.now_secs().await?;
+            self.clock.run(ctx).await?;
+            self.later(Duration::from_secs(3)).await?;
+            self.clock.run(ctx).await?;
+
+            // Another replica leads for 3 s, and starts nothing.
+            let led = self.pool.now_secs().await?;
+            self.clock.stands_down();
+            self.later(Duration::from_secs(3)).await?;
+            self.clock.run(ctx).await?;
+            *self.began.lock().unwrap() = Some([first, last, led]);
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// The clock slept its period after each pass, so every look was later than
+/// the last by the length of a pass, and in time one second had none. An
+/// `every 1s` routine then missed a run on a server where nothing was wrong,
+/// and the record said that nothing could start it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_whose_passes_take_time_misses_no_second_and_says_when_a_look_was_late() {
+    use ordo_host::routines::{SKIP_LATE, SKIP_MISSED};
+    const DB: &str = "ordo_rt_routine_each_second";
+    const EACH_SECOND: &str = "routine sweep {
+  trigger every 1s
+  run:
+    set orders(status == \"new\") { status: \"seen\" }
+}";
+    let s = several_of(DB, EACH_SECOND, &["fine"]).await;
+    s.pool
+        .rows(&format!(
+            "CREATE TABLE public.\"stood\" (\"ms\" bigint NOT NULL); \
+             INSERT INTO public.\"stood\" VALUES (1000000000500); \
+             CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql \
+               AS $$ SELECT to_timestamp(\"ms\" / 1000.0) FROM public.\"stood\" $$; \
+             ALTER DATABASE {DB} SET search_path = public, pg_catalog"
+        ))
+        .await
+        .expect("the database's clock");
+    let pool = Pool::connect(pg_cfg(DB)).await.expect("a pool");
+    let schedules = &s.rt.routines.current().clock;
+    ordo_exec::triggers::register_clock(&pool, schedules, 1_000_000_000)
+        .await
+        .unwrap();
+    let by_hand = Arc::new(ByHand {
+        clock: ordo_host::workers::TriggersClock::new(s.rt.routines.clone()),
+        pool: pool.clone(),
+        began: Default::default(),
+    });
+    let sup = ordo_host::supervisor::Supervisor::start(
+        pool.clone(),
+        s.rt.keys.clone(),
+        s.rt.deployment.clone(),
+        s.rt.metrics.clone(),
+        s.rt.space.clone(),
+        pg_cfg(DB),
+        ordo_host::supervisor::Plan {
+            workers: vec![by_hand.clone()],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let done = || async { by_hand.began.lock().unwrap().is_some() };
+    let done = wait_until(Duration::from_secs(60), done).await;
+    let health = sup.health();
+    sup.shutdown(Duration::from_secs(5)).await;
+    let keys = "SELECT \"run_key\" FROM \"$triggerruns\" WHERE \"space\" = 'fine' ORDER BY 1";
+    let ran = column(&pool, keys).await;
+    let skips = ordo_host::routines::skips(&pool, "fine").await.unwrap();
+    pool.rows(&format!(
+        "ALTER DATABASE {DB} RESET search_path; DROP FUNCTION public.clock_timestamp()"
+    ))
+    .await
+    .unwrap();
+    assert!(done, "{health}");
+    let [first, last, led] = by_hand.began.lock().unwrap().unwrap();
+
+    let ran: Vec<u64> = ran
+        .iter()
+        .map(|k| {
+            k["clock-".len()..]
+                .split(':')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    let on_time: Vec<u64> = (first + 1..=first + ON_TIME).collect();
+    let ran_then: Vec<u64> = ran
+        .iter()
+        .copied()
+        .filter(|t| *t <= first + ON_TIME)
+        .collect();
+    assert_eq!(ran_then, on_time, "1 run each second; skipped: {skips:?}");
+    let said: Vec<_> = skips
+        .iter()
+        .map(|k| {
+            let times = k.run_key.split(':').next().unwrap();
+            (&*k.reason, times.to_string(), k.count)
+        })
+        .collect();
+    let between = |why: &str, at: u64| format!("{why}-{}-{}", at + 1, at + 2);
+    assert_eq!(
+        said,
+        [
+            (SKIP_LATE, between(SKIP_LATE, last), 2),
+            (SKIP_MISSED, between(SKIP_MISSED, led), 2),
+        ],
+        "{skips:?}"
+    );
+    assert_eq!(ran.last(), Some(&(led + 3)), "the latest runs");
 }
 
 /// Review of PR 306. The lead goes to a replica whose clock is an hour ahead.

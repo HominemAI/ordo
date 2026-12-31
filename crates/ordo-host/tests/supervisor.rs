@@ -876,6 +876,38 @@ async fn a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_li
 
 // ── leadership ───────────────────────────────────────────────────────────
 
+/// A worker whose tick is 10 minutes, and that says its next pass is sooner.
+struct Sooner(AtomicU64);
+
+impl Worker for Sooner {
+    fn name(&self) -> &'static str {
+        "test.sooner"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_secs(600))
+    }
+    fn rests(&self, tick: Duration, _ended: std::time::Instant) -> Duration {
+        tick / 60_000
+    }
+    fn run<'a>(&'a self, _c: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// The loop waits for as long as the worker says, not for its tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_says_when_its_next_pass_is_gets_it_then() {
+    const DB: &str = "ordo_rt_sup_sooner";
+    let sooner = Arc::new(Sooner(AtomicU64::new(0)));
+    let (_, _, sup) = on_one_connection(DB, vec![sooner.clone()], Duration::from_secs(60)).await;
+    let passes = || sooner.0.load(Ordering::SeqCst) >= 3;
+    assert!(wait_for(Duration::from_secs(30), passes).await);
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
 /// A leader-only worker that counts the units it ran.
 struct LeaderOnly(AtomicU64);
 

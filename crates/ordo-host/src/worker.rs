@@ -320,6 +320,16 @@ pub trait Worker: Send + Sync + 'static {
     fn requires_leadership(&self) -> bool {
         false
     }
+    /// How long to wait for the next pass after one that worked and `ended`
+    /// now. `tick` is the period in force. Each pass then starts later than
+    /// the last by its own length: a worker that must be there at a moment
+    /// says when that is.
+    fn rests(&self, tick: Duration, _ended: std::time::Instant) -> Duration {
+        tick
+    }
+    /// This replica does not lead, so the worker is not run here. What it
+    /// knows of its last pass is no longer the last one.
+    fn stands_down(&self) {}
     /// Whether this worker is tried again at its own period however often it
     /// failed, and not at the slow rate of a quarantined one. For a cheap
     /// read whose age matters: the lists the door answers from.

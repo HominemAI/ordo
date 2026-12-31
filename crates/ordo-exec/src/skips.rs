@@ -23,7 +23,8 @@ use crate::{sql_lit, Pool, PoolError, TxConn};
 ///
 /// Scheduled runs that were `missed` are one row for each tenant, routine
 /// and outage, with a `count` of the runs, keyed
-/// `missed-<first>-<last>:<routine>@<version>` by the times they were due. A
+/// `missed-<first>-<last>:<routine>@<version>` by the times they were due.
+/// Those that were `late` are the same for each late look, keyed `late-`. A
 /// tenant whose run could not be queued has one row for each routine and
 /// version, `unqueued:<routine>@<version>`, however often that happens.
 ///
@@ -61,6 +62,10 @@ pub const SKIP_DELETED: &str = "deleted";
 /// The run was due while no replica could start it. It is not run late
 /// (owner, 2026-12-30: "yes - just document it").
 pub const SKIP_MISSED: &str = "missed";
+
+/// The run was due between 2 looks of a clock that was running all along: the
+/// second look came too late for it. It is not run late either.
+pub const SKIP_LATE: &str = "late";
 
 /// One recorded skip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,26 +158,31 @@ pub async fn record_refused(
 }
 
 /// Scheduled runs of `routine` that were not started: for each tenant, how
-/// many. In the transaction that moves the schedule past them. `key` names
-/// the entry ([`missed_key`], [`unqueued_key`]).
+/// many, and why ([`SKIP_MISSED`], [`SKIP_LATE`]). In the transaction that
+/// moves the schedule past them. `key` names the entry ([`missed_key`],
+/// [`unqueued_key`]).
 pub(crate) async fn record_missed<'a>(
     tx: &TxConn,
     spaces: impl Iterator<Item = &'a SpaceId>,
     key: &str,
-    routine: &str,
+    (routine, reason): (&str, &str),
     count: u64,
     at: u64,
 ) -> Result<(), PoolError> {
     let rows = spaces.map(|s| (s.0.as_str(), count));
-    match folded(rows, key, routine, SKIP_MISSED, "", at) {
+    match folded(rows, key, routine, reason, "", at) {
         Some(sql) => tx.rows(&sql).await.map(drop),
         None => Ok(()),
     }
 }
 
-/// One outage: the first and last time that was missed.
-pub(crate) fn missed_key((routine, version): (&str, &str), (first, last): (u64, u64)) -> String {
-    format!("missed-{first}-{last}:{routine}@{version}")
+/// One outage, or one late look: the first and last time it passed over.
+pub(crate) fn missed_key(
+    reason: &str,
+    (routine, version): (&str, &str),
+    (first, last): (u64, u64),
+) -> String {
+    format!("{reason}-{first}-{last}:{routine}@{version}")
 }
 
 /// A tenant whose run could not be queued. One entry however often.

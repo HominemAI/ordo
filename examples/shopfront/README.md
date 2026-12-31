@@ -413,7 +413,9 @@ The workflow is `.github/workflows/examples-e2e.yml`, job `shopfront e2e`.
      holds is placed, and refused when staff ship it.
    - `placeOrder` accepts an empty list and writes an order with no lines. A
      list cannot say it needs at least one element yet. The shop page does not
-     send one.
+     send one. The first line cannot be a parameter of its own either: guards
+     are read before the call's first statement is written, so the guard on
+     `orderLines` would not find the new order and would refuse the line.
 3. **`space` on every sign-in.** A single-tenant deployment still sends `space`
    with every sign-in. Defaulting it is planned
    (`docs/plan-auth-federated.md` §2.3).

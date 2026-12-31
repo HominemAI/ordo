@@ -2323,14 +2323,14 @@ impl Fixture {
             let Some(v) = vals.get_mut(&f.name) else {
                 continue;
             };
-            let plain = match &v.gate {
-                CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
+            let plain = match sealed_text(f, &v.gate) {
+                Some(t) => t,
                 // A null PAYLOAD is a null column — there is nothing to
                 // seal. Its blind INDEX is not null: it digests the
                 // reserved null sentinel, or `sealed indexed unique`
                 // constrains nothing (Postgres UNIQUE admits unlimited
                 // NULLs) and equality against a null matches nothing.
-                CreateVal::Null => {
+                None => {
                     if f.indexed {
                         let digest = self
                             .keys
@@ -2347,12 +2347,6 @@ impl Fixture {
                         );
                     }
                     continue;
-                }
-                other => {
-                    return Err(refuse!(
-                        "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
-                        f.name
-                    ))
                 }
             };
             let lease = self
@@ -3998,8 +3992,8 @@ impl Fixture {
                 f.name
             ));
         }
-        let plain = match &v.gate {
-            CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
+        let plain = match sealed_text(f, &v.gate) {
+            Some(t) => t,
             // Deliberately NOT the null sentinel, and no longer `= NULL`.
             // The sentinel makes null a comparable digest, so addressing
             // by it would now *work* — and DL (uniqueness) rules that a
@@ -4007,16 +4001,10 @@ impl Fixture {
             // rejection, never a create and never a converge. The old
             // `= NULL` literal reached the same place by accident and by
             // the worse route: it matched nothing and created a duplicate.
-            CreateVal::Null => {
+            None => {
                 return Err(refuse!(
                     "null_key_address: `{}.{}` is null, which addresses no row",
                     e.name,
-                    f.name
-                ))
-            }
-            other => {
-                return Err(refuse!(
-                    "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
                     f.name
                 ))
             }
@@ -4919,18 +4907,7 @@ impl Fixture {
             }
             let v = fit_json(&e.name, f, eval_expr(expr, params, caller)?)?;
             if f.sealed {
-                let plain = match &v.gate {
-                    CreateVal::Text(t) | CreateVal::Id(t) => Some(t.clone()),
-                    CreateVal::Null => None,
-                    other => {
-                        return Err(refuse!(
-                            "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
-                            f.name
-                        ))
-                    }
-                };
-
-                match plain {
+                match sealed_text(f, &v.gate) {
                     None => {
                         parts.push(format!("{} = NULL", q_ident(&f.column())));
                         if f.indexed {
@@ -5079,6 +5056,36 @@ fn fit_json(entity: &str, f: &ordo_schema::Field, v: EvaledVal) -> Result<Evaled
             "invalid_binding_expr: `{entity}.{}` is `json` and takes a document, got {other:?}",
             f.name
         )),
+    }
+}
+
+/// What a sealed field seals: the text Postgres prints for the value in an
+/// open column, so an opened value is decoded as an open one is. Money is its
+/// minor units and a duration its count, as their columns hold them. A
+/// decimal has the field's places. `None`: null, which seals nothing.
+fn sealed_text(f: &ordo_schema::Field, v: &CreateVal) -> Option<String> {
+    Some(match v {
+        CreateVal::Null => return None,
+        CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
+        CreateVal::Bool(b) => b.to_string(),
+        CreateVal::Int(n) => match f.ty.value_ty() {
+            ScalarTy::Decimal(p) => at_places(&n.to_string(), p),
+            _ => n.to_string(),
+        },
+        CreateVal::Decimal(d) => match f.ty.value_ty() {
+            ScalarTy::Decimal(p) => at_places(d, p),
+            _ => d.clone(),
+        },
+    })
+}
+
+/// A decimal's digits with zeros up to `p` places, as `numeric(_, p)` prints
+/// them. It has no more: the slot refused one that would round.
+fn at_places(digits: &str, p: u8) -> String {
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    match p {
+        0 => whole.to_string(),
+        p => format!("{whole}.{part:0<width$}", width = usize::from(p)),
     }
 }
 

@@ -228,3 +228,97 @@ fn a_chain_payload_records_the_row_it_images() {
     let anchors: Vec<_> = anchors.iter().filter_map(|r| r[0].clone()).collect();
     assert_eq!(anchors, vec!["row:ord_3".to_string()]);
 }
+
+/// **A sealed field takes a value of its type**, from a default, a create, a
+/// converge and an update. Only a text, an id, a date and a datetime were
+/// written; `level: int sealed = 3` refused every create. The value seals as
+/// the text its column would hold, so a read answers it as an open field's.
+#[test]
+fn a_sealed_field_of_every_type_is_written_and_read() {
+    let fields = |sealed: &str| {
+        format!(
+            "  n:    int {sealed} = -3\n  live: bool {sealed} = true\n  \
+             fee:  money(2) {sealed} = 1.5\n  yen:  money {sealed} = 7\n  \
+             rate: decimal(4) {sealed} = 0.1\n  span: duration(h) {sealed} = 2d\n  \
+             day:  date {sealed} = 2026-01-31\n"
+        )
+    };
+    let src = format!(
+        "domain v @ 1.0.0\n\nentity shut (key: sht) {{\n  slug: text unique\n{}}}\n\n\
+         entity bare (key: bar) {{\n  slug: text unique\n{}}}\n",
+        fields("sealed"),
+        fields("")
+    );
+    let ops: String = ["shut", "bare"]
+        .iter()
+        .map(|e| {
+            let all =
+                "n: $n, live: $live, fee: $fee, yen: $yen, rate: $rate, span: $span, day: $day";
+            let ps = "$n: int, $live: bool, $fee: money(2), $yen: money, $rate: decimal(4), \
+                      $span: duration(h), $day: date";
+            format!(
+                "\nop {e}Def($slug: text) =\n  set {e} {{ slug: $slug }}\n\
+                 \nop {e}Put($slug: text, {ps}) =\n  set {e} {{ slug: $slug, {all} }}\n\
+                 \nop {e}Edit($slug: text, {ps}) =\n  \
+                 set {e}(slug == $slug) {{ {all} }}\n\
+                 \nop {e}All unbounded =\n  \
+                 {e}[slug, n, live, fee, yen, rate, span, day] sort slug\n"
+            )
+        })
+        .collect();
+    let f = Fixture::from_source(&format!("{src}{ops}"), "").expect("compiles");
+    let pg = db("ordo_seals_types");
+    f.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    let one = "$n: 4, $live: false, $fee: 10.5, $yen: 9, $rate: 0.25, $span: \"5h\", \
+               $day: 2026-02-28";
+    let two = "$n: -5, $live: true, $fee: 0, $yen: 0, $rate: 3, $span: \"1d\", $day: 2024-02-29";
+    let mut read = Vec::new();
+    for e in ["shut", "bare"] {
+        for call in [
+            format!("{e}Def($slug: \"a\")"),
+            format!("{e}Put($slug: \"b\", {one})"),
+            // Converges on the row the first call made.
+            format!("{e}Def($slug: \"c\")"),
+            format!("{e}Put($slug: \"c\", {two})"),
+            format!("{e}Def($slug: \"d\")"),
+            format!("{e}Edit($slug: \"d\", {one})"),
+        ] {
+            f.run_write_as(&pg, &mut log, &call, ANA)
+                .unwrap_or_else(|e| panic!("{call}: {e}"));
+        }
+        read.push(f.run_case(&pg, &format!("{e}All")).expect("reads"));
+    }
+    assert_eq!(read[0], read[1], "sealed, then open");
+    assert_eq!(read[0].as_array().map(Vec::len), Some(4));
+}
+
+/// A sealed key that is a number names its row: a second put converges.
+#[test]
+fn a_sealed_number_is_a_key() {
+    let f = Fixture::from_source(
+        "domain v @ 1.0.0\n\nentity pins (key: pin) {\n  code: int sealed indexed unique\n  \
+         label: text\n}\n\nop putPin($code: int, $label: text) =\n  \
+         set pins { code: $code, label: $label }\n",
+        "",
+    )
+    .expect("compiles");
+    let pg = db("ordo_seals_number_key");
+    f.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    for call in [
+        "putPin($code: 41, $label: \"a\")",
+        "putPin($code: 42, $label: \"b\")",
+        "putPin($code: 41, $label: \"c\")",
+    ] {
+        f.run_write_as(&pg, &mut log, call, ANA)
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
+    let rows = f
+        .run_case(&pg, "pins[label, code] sort label")
+        .expect("reads");
+    assert_eq!(
+        rows,
+        serde_json::json!([{ "label": "b", "code": 42 }, { "label": "c", "code": 41 }])
+    );
+}

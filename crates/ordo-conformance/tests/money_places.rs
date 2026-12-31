@@ -221,7 +221,7 @@ fn a_literal_finer_than_the_places_does_not_register() {
 // ── decimal(p): a storable exact decimal (27ak item 4) ───────────────────
 
 /// `rate: decimal(4)` is a `numeric` at scale 4. It is stored exactly,
-/// compared exactly, and becomes money only through an explicit `round`.
+/// compared exactly, and lands in a `money(2)` through an explicit `round`.
 #[test]
 fn a_decimal_field_stores_exactly_and_becomes_money_by_round() {
     let f = fixture();
@@ -387,8 +387,6 @@ fn a_money_parameter_that_can_never_land_does_not_register() {
         ("yen", "$a * 2", "money_places_mismatch", "money(2)"),
         // As a `money(2)` field there is.
         ("yen", "yen + $a", "money_places_mismatch", "money(2)"),
-        // Two moneys multiply to a decimal at 0 places too.
-        ("yen", "$y * $y", "implicit_rounding", "round("),
         // Refused before this, and still.
         ("price", "$a * 1.5", "implicit_rounding", "round(x, 2)"),
         ("price", "$a / 2", "implicit_rounding", "round(x, 2)"),
@@ -1006,14 +1004,6 @@ fn a_money_that_can_never_land_does_not_register() {
             "300",
         ),
         (
-            "yen",
-            "yen * yen",
-            "implicit_rounding",
-            "round(x, 0)",
-            "round(yen * yen, 0)",
-            "49",
-        ),
-        (
             "price",
             "yen",
             "money_places_mismatch",
@@ -1145,13 +1135,104 @@ fn a_refused_decimal_says_where_it_came_from() {
         assert_eq!(says("price", value), want, "{value}");
     }
     // A slot without places has only the whole number to round to.
-    let two = "a product of two amounts is a `decimal`";
-    assert_eq!(says("yen", "yen * yen"), format!("{two}{}", to("money", 0)));
     assert_eq!(says("n", "price * fee"), product(4) + &to("int", 0));
     assert_eq!(
         says("n", "round(price * fee, 2)"),
         format!("`round(x, 2)` is a `decimal(2)`{}", to("int", 0))
     );
+}
+
+/// **A decimal that fits by its places lands without a `round`, by every path
+/// a value takes** (ruled 2026-12-31): a create, a `set` by id, a write by its
+/// key, a sealed field, a sealed key, an element of a list and a part of a
+/// total.
+///
+/// A regression is one path that refuses what another stores, or a sealed key
+/// that keeps a second spelling and is not found again.
+#[test]
+fn a_decimal_that_fits_lands_by_every_path() {
+    let f = Fixture::from_source(
+        "domain m @ 1.0.0\n\nentity fees (key: fee) {\n  code: text\n  open: money(2)\n  \
+         hid: money(2) sealed = 0\n  units: int = 0\n}\n\n\
+         entity marks (key: mrk) {\n  k: money(2) sealed indexed unique\n  tag: text\n}\n\n\
+         entity rates (key: rat) {\n  k: decimal(4) sealed indexed unique\n  tag: text\n}\n\n\
+         op add($c: text, $g: decimal(2), $n: int) =\n  \
+         set fees { code: $c, open: $g * $n, hid: $g, units: floor($g) }\n\n\
+         op edit($i: id, $g: decimal(2)) =\n  \
+         set fees { id: $i, open: open + $g, hid: $g + 1 }\n\n\
+         op mark($g: decimal(2), $tag: text) =\n  set marks { k: $g, tag: $tag }\n\n\
+         op rate($g: decimal(2), $tag: text) =\n  set rates { k: $g, tag: $tag }\n\n\
+         op split($t: money(2), $l: list of { c: text, w: int, g: decimal(2) }) =\n  $l each ->\n    \
+         set fees { code: $l.c, open: allocate($t, $l.w) + $l.g, hid: $l.g }\n",
+        "",
+    )
+    .expect("registers");
+    let pg = db("ordo_money_fits_paths");
+    f.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    let row = |c: &str| {
+        f.run_case(&pg, &format!("fees(code == \"{c}\")[open, hid, units]"))
+            .expect("reads")
+    };
+    let made = add(&f, &pg, &mut log, "add($c: \"a\", $g: 1.25, $n: 3)");
+    assert_eq!(
+        row("a"),
+        serde_json::json!([{ "open": 375, "hid": 125, "units": 1 }])
+    );
+    f.run_write_as(
+        &pg,
+        &mut log,
+        &format!("edit($i: \"{made}\", $g: 0.5)"),
+        ANA,
+    )
+    .expect("edits");
+    assert_eq!(
+        row("a"),
+        serde_json::json!([{ "open": 425, "hid": 150, "units": 1 }])
+    );
+    // One key in every spelling of one value: the second write finds the first.
+    for op in ["mark", "rate"] {
+        for (g, tag) in [("1.5", "first"), ("1.50", "second"), ("2", "other")] {
+            let call = format!("{op}($g: {g}, $tag: \"{tag}\")");
+            f.run_write_as(&pg, &mut log, &call, ANA)
+                .unwrap_or_else(|e| panic!("{call}: {e}"));
+        }
+        assert_eq!(
+            f.run_case(&pg, &format!("{op}s[tag] sort tag"))
+                .expect("reads"),
+            serde_json::json!([{ "tag": "other" }, { "tag": "second" }]),
+            "{op}"
+        );
+    }
+    let l = serde_json::json!([{ "c": "x", "w": 1, "g": "0.25" }, { "c": "y", "w": 1, "g": "1" }])
+        .to_string();
+    let l = serde_json::to_string(&l).expect("a string");
+    f.run_write_as(&pg, &mut log, &format!("split($t: 3, $l: {l})"), ANA)
+        .expect("splits");
+    for (c, open, hid) in [("x", 175, 25), ("y", 250, 100)] {
+        assert_eq!(
+            row(c),
+            serde_json::json!([{ "open": open, "hid": hid, "units": 0 }]),
+            "{c}"
+        );
+    }
+}
+
+/// **Where the types decide it, the op does not register**, in a `decimal`
+/// field as in a money. A regression is an op that registers and that every
+/// call refuses. Where a caller's value decides, the call still says so.
+#[test]
+fn a_decimal_that_never_fits_does_not_register() {
+    for value in ["rate * rate", "price / 3", "rate * price"] {
+        let e = lands("rate", value)
+            .err()
+            .unwrap_or_else(|| panic!("`rate: {value}` registered"));
+        assert!(e.contains("implicit_rounding"), "`{value}`: {e}");
+        assert!(e.contains("`t`"), "names the op: {e}");
+    }
+    for value in ["round(price / 3, $n)", "price * $a", "price * fee"] {
+        lands("rate", value).unwrap_or_else(|e| panic!("`rate: {value}`: {e}"));
+    }
 }
 
 /// An op `t` that writes `value` to `field` of one item.

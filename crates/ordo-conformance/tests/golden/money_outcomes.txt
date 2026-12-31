@@ -471,3 +471,68 @@ where | least(p0, rate) < 1 | meets
 where | mod($a, 3) == price and p2 > $y | does not meet
 where | p2 > $y and p2 == $a | meets
 where | p0 > $a and q == 3 | does not meet
+where | a7 * b7 == 2.89589963907942 | meets
+where | a7 * b7 == 2.89589963907943 | does not meet
+where | a7 * b7 > 2.8958996390794 | meets
+where | $e * $f == 2.89589963907942 | meets
+where | $e * $f == 2.89589963907943 | does not meet
+where | a7 * $f == 2.89589963907942 | meets
+read | a7 | "1.2345678"
+read | a7 * b7 | "2.89589963907942"
+read | a7 * b7 * b7 | "6.792850679906210918238"
+read | a7 / b7 | "0.526315771524"
+read | (a7 / b7) * a7 | "0.6497725041556873272"
+read | round(a7 * b7, 7) | "2.895899600000"
+read | p2 * p2 | "100.0000"
+read | p2 * a7 | "12.345678000"
+read | p2 / 3 | "3.333333333333"
+argument | 3 * 4 | "12"
+argument | 1.2345678 * 2.3456789 | call invalid_binding_expr
+argument | 1.2345678 * 2 | call invalid_binding_expr
+argument | 1.5 + 1 | call invalid_binding_expr
+wide | a7 * b7 | call implicit_rounding
+wide | $e * $f | call implicit_rounding
+wide | (a7 / b7) * a7 | call implicit_rounding
+wide | a7 | 1.234567800000
+wide | a7 / b7 | 0.526315771524
+wide | round(a7 * b7, 12) | 2.895899639079
+wide | round($e * $f, 12) | 2.895899639079
+wide | round((a7 / b7) * a7, 12) | 0.649772504156
+wide | floor(a7 * b7) | 2.000000000000
+price | a7 * b7 | register implicit_rounding
+price | $e * $f | register implicit_rounding
+price | (a7 / b7) * a7 | register implicit_rounding
+price | round(a7 * b7, 2) | 290
+price | round($e * $f, 2) | 290
+price | round((a7 / b7) * a7, 2) | 65
+price | floor(a7 * b7) | 200
+price | ceil(a7 * b7) | 300
+price | round(a7 * b7, 3) | call implicit_rounding
+price | d2 | register implicit_rounding
+price | round(d2, 2) | 125
+price | p2 | 1000
+price | dec | register implicit_rounding
+price | round(dec, 2) | 50
+price | 1.25 | 125
+m3 | a7 * b7 | register implicit_rounding
+m3 | $e * $f | register implicit_rounding
+m3 | (a7 / b7) * a7 | register implicit_rounding
+m3 | round(a7 * b7, 3) | 2896
+m3 | round($e * $f, 3) | 2896
+m3 | round((a7 / b7) * a7, 3) | 650
+m3 | floor(a7 * b7) | 2000
+m3 | ceil(a7 * b7) | 3000
+m3 | round(a7 * b7, 4) | call implicit_rounding
+m3 | d2 | register implicit_rounding
+m3 | round(d2, 2) | 1250
+m3 | round(d2, 3) | 1250
+m3 | p2 | register money_places_mismatch
+m3 | dec | register implicit_rounding
+m3 | round(dec, 2) | 500
+m3 | 1.25 | 1250
+d2 | a7 * b7 | call implicit_rounding
+d2 | $e * $f | call implicit_rounding
+d2 | (a7 / b7) * a7 | call implicit_rounding
+d2 | round(a7 * b7, 2) | 2.90
+d2 | p2 | 10.00
+d2 | dec | call implicit_rounding

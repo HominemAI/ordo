@@ -138,9 +138,8 @@ pub fn specs() -> Vec<OpSpec> {
 /// reach it. A new member, a share, a bucket, an attestation destination
 /// and a leave are all something new happening, and are refused.
 pub fn answers_while_paused(name: &str) -> bool {
-    use crate::{attest_ops, exit_ops, member_ops};
-    // Who can reach the tenant from outside, and taking that away, is on
-    // the op's row.
+    use crate::{attest_ops, exit_ops};
+    // A declared family says so on the op's row (`platform_ops::families`).
     if let Some((_, op)) = crate::platform_ops::families::declared(name) {
         return op.while_paused;
     }
@@ -152,16 +151,6 @@ pub fn answers_while_paused(name: &str) -> bool {
         || name == attest_ops::ATTESTATION_DEAD_LETTERS
         || name == crate::platform_ops::CALLERS_OF
         || name == crate::platform_ops::MY_TENANTS
-        // An owner can still remove a departing employee during a pause.
-        || name == member_ops::SET_ROLE
-        || name == member_ops::SUSPEND
-        || name == member_ops::REINSTATE
-        || name == member_ops::REMOVE
-        // Who may call what, read back.
-        || name == crate::profile_ops::PROFILE
-        || name == crate::profile_ops::GROUPS
-        // Who is in the tenant and what they may do (G5).
-        || crate::people_ops::OPS.contains(&name)
 }
 
 /// Is `op` an app op the serving program marks `nopause`?

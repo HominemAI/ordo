@@ -32,7 +32,7 @@
 //!
 //! `live` alone cannot decide a **drop**. The live schema holds the
 //! platform's own tables (`$commandlog`, `$artifacts`, `$sealedpayload`,
-//! `$jobs`), tables from a half-finished expand-contract, and whatever else
+//! `$schedules`), tables from a half-finished expand-contract, and whatever else
 //! a database accumulates; `Pool::live_drift` is one-way for precisely that
 //! reason, and a diff that read "live has a table the program does not
 //! declare" as *drop this table* would propose destroying the audit log on

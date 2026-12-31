@@ -93,15 +93,22 @@ pub const RECORD_USE: &str = "std.peer.recordUse";
 /// the person is in, not the deployment's own, and is the owner's of it.
 pub const SET_GRANTEE: &str = "std.peer.setGrantee";
 
+ordo_api::op_enum! {
+    /// This module's ops, in the order of the host's `peer_ops::specs`. The
+    /// host matches on it with no catch-all, so an op with no spec or no arm
+    /// does not compile.
+    pub enum PeerOp {
+        Grant => GRANT,
+        RecordUse => RECORD_USE,
+        RegisterKey => REGISTER_KEY,
+        RotateKey => ROTATE_KEY,
+        SetGrantee => SET_GRANTEE,
+        KeyStatus => KEY_STATUS,
+    }
+}
+
 /// Every op of this module.
-pub const OPS: [&str; 6] = [
-    GRANT,
-    RECORD_USE,
-    REGISTER_KEY,
-    ROTATE_KEY,
-    KEY_STATUS,
-    SET_GRANTEE,
-];
+pub const OPS: [&str; 6] = PeerOp::NAMES;
 /// The ops another deployment calls, as itself.
 pub const GRANTEE_OPS: [&str; 2] = [GRANT, RECORD_USE];
 

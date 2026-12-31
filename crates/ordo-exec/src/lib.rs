@@ -1769,12 +1769,12 @@ impl Executor {
                 }
                 // The completion record joins the effect in this
                 // transaction. Commit publishes both or neither.
-                // Invalidation and deferred work ride the SAME transaction
-                // as the effect, which is the whole of "fires only on
-                // commit": a rollback below un-enqueues them, and a commit
-                // publishes work and effect in one instant. The signal
-                // names the entity, never the rows — subscribers refetch
-                // through their own guarded read.
+                // Invalidation rides the SAME transaction as the effect,
+                // which is the whole of "fires only on commit": a rollback
+                // below discards it, and a commit publishes signal and
+                // effect in one instant. The signal names the entity, never
+                // the rows: subscribers refetch through their own guarded
+                // read.
                 // The summary names what an op wrote. A routine's run answers
                 // a summary of its own (`{rows, more}`), so the command group
                 // the write built is read too: without it a routine's writes
@@ -1794,9 +1794,6 @@ impl Executor {
                     }
                 }
                 for entity in entities {
-                    tx.enqueue("invalidate", &entity)
-                        .await
-                        .map_err(ExecFail::Pool)?;
                     tx.notify("ordo.invalidate", &entity)
                         .await
                         .map_err(ExecFail::Pool)?;

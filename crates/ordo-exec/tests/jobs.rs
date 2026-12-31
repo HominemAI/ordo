@@ -1,5 +1,4 @@
-//! F5's remainder, executed: commit-only firing, the competing job queue,
-//! and clock leadership as two separate properties.
+//! F5's remainder, executed: commit-only firing, and clock leadership as two separate properties.
 
 use ordo_conformance::RunOnPsql;
 use std::time::Duration;
@@ -7,7 +6,7 @@ use std::time::Duration;
 use ordo_exec::{Pool, PoolConfig};
 
 /// Each test owns its database. These suites run in parallel and every
-/// one of them starts by emptying the queue, so a shared database has one
+/// one of them starts by emptying the schedules, so a shared database has one
 /// test deleting another's committed work — which is exactly the failure
 /// that showed up the first time this was written.
 async fn fresh(db: &str, size: usize) -> Pool {
@@ -24,98 +23,8 @@ async fn fresh(db: &str, size: usize) -> Pool {
     })
     .await
     .expect("boot");
-    pool.rows("DELETE FROM \"$jobs\"").await.unwrap();
     pool.rows("DELETE FROM \"$schedules\"").await.unwrap();
     pool
-}
-
-/// The property everything else rests on: work enqueued by a write that
-/// does not commit never becomes work.
-#[tokio::test(flavor = "multi_thread")]
-async fn triggers_fire_only_on_commit() {
-    let pool = fresh("ordo_jobs_commit", 4).await;
-
-    // An aborted write enqueues nothing — the insert rolls back with the
-    // effect it belonged to.
-    let tx = pool.begin().await.unwrap();
-    tx.enqueue("reindex", "task_1").await.unwrap();
-    drop(tx); // the crash-shaped ending: no commit, no rollback call
-    let after = pool.begin().await.unwrap();
-    assert!(
-        after.claim_jobs(10).await.unwrap().is_empty(),
-        "an aborted write must leave no consequences behind"
-    );
-    after.rollback().await.unwrap();
-
-    // A committed one publishes work and effect in the same instant.
-    let tx = pool.begin().await.unwrap();
-    tx.enqueue("reindex", "task_2").await.unwrap();
-    // Not visible to anyone else while the transaction is open.
-    let peek = pool.begin().await.unwrap();
-    assert!(peek.claim_jobs(10).await.unwrap().is_empty(), "not yet");
-    peek.rollback().await.unwrap();
-    tx.commit().await.unwrap();
-
-    let worker = pool.begin().await.unwrap();
-    let jobs = worker.claim_jobs(10).await.unwrap();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].kind, "reindex");
-    assert_eq!(jobs[0].payload, "task_2");
-    worker.commit().await.unwrap();
-}
-
-/// `FOR UPDATE SKIP LOCKED` is what lets replicas compete without a
-/// broker: no job is handed to two workers, and a worker that dies
-/// releases its claim instead of stranding the job.
-#[tokio::test(flavor = "multi_thread")]
-async fn workers_compete_without_double_delivery() {
-    let pool = fresh("ordo_jobs_compete", 6).await;
-    let seed = pool.begin().await.unwrap();
-    for i in 0..6 {
-        seed.enqueue("send", &format!("msg_{i}")).await.unwrap();
-    }
-    seed.commit().await.unwrap();
-
-    // Two workers claim concurrently; every job goes to exactly one.
-    let a = pool.begin().await.unwrap();
-    let b = pool.begin().await.unwrap();
-    let got_a = a.claim_jobs(3).await.unwrap();
-    let got_b = b.claim_jobs(3).await.unwrap();
-    assert_eq!(got_a.len(), 3);
-    assert_eq!(got_b.len(), 3);
-    let mut ids: Vec<i64> = got_a.iter().chain(&got_b).map(|j| j.id).collect();
-    ids.sort();
-    ids.dedup();
-    assert_eq!(ids.len(), 6, "no job was delivered twice");
-
-    // A finishes; B dies mid-job. B's work returns to the queue.
-    for j in &got_a {
-        a.finish_job(j.id).await.unwrap();
-    }
-    a.commit().await.unwrap();
-    drop(b);
-
-    // Dropping B rolls it back in the background, so its row locks are
-    // released a moment later, not at the drop. Under load (CI, 2026-10-05)
-    // a claim made at once still saw them locked and skipped all 3. Claim
-    // until they come back, bounded: the property is "released", not
-    // "released before the next statement".
-    let started = std::time::Instant::now();
-    loop {
-        let c = pool.begin().await.unwrap();
-        let recovered = c.claim_jobs(10).await.unwrap();
-        if recovered.len() == 3 || started.elapsed() > std::time::Duration::from_secs(10) {
-            assert_eq!(
-                recovered.len(),
-                3,
-                "a dead worker's claim is released, not stranded"
-            );
-            c.commit().await.unwrap();
-            break;
-        }
-        drop(c);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
 }
 
 /// Leadership and fires-once are separate properties, and the schedule
@@ -201,8 +110,8 @@ async fn a_crashed_firer_leaves_the_schedule_due() {
 }
 
 /// The property joined to a real write: an accepted write publishes its
-/// invalidation, and a REFUSED one publishes nothing — because the enqueue
-/// lives in the transaction the refusal rolls back.
+/// invalidation, and a REFUSED one publishes nothing — because the signal
+/// is sent in the transaction the refusal rolls back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_publishes_its_invalidation_only_when_it_commits() {
     use std::sync::{Arc, Mutex};
@@ -234,14 +143,18 @@ async fn a_write_publishes_its_invalidation_only_when_it_commits() {
         space: ordo_conformance::fixture_space(),
     };
 
-    let drain = |pool: Pool| async move {
-        let tx = pool.begin().await.unwrap();
-        let jobs = tx.claim_jobs(50).await.unwrap();
-        for j in &jobs {
-            tx.finish_job(j.id).await.unwrap();
-        }
-        tx.commit().await.unwrap();
-        jobs
+    let (_listener, mut heard) =
+        ordo_exec::jobs::listen(&pool.config(), &[ordo_exec::jobs::INVALIDATE_CHANNEL])
+            .await
+            .expect("listening");
+    // Postgres delivers notices in commit order, so the next one heard is the
+    // first one sent since the last.
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(10), heard.recv())
+            .await
+            .expect("in time")
+            .expect("still listening")
+            .payload
     };
 
     // Bram cannot write in proj_1: the whole group rolls back, and the
@@ -257,12 +170,8 @@ async fn a_write_publishes_its_invalidation_only_when_it_commits() {
         .await
         .expect_err("guard refuses");
     assert!(format!("{e}").contains("access_guard"), "{e}");
-    assert!(
-        drain(pool.clone()).await.is_empty(),
-        "a refused write must not publish an invalidation"
-    );
 
-    // Ana's write commits, and the signal names the entity — not the rows,
+    // Ana's write commits and is the first one heard, and the signal names the entity — not the rows,
     // which subscribers refetch under their own guards.
     x.write_leased(
         fixture.clone(),
@@ -273,10 +182,7 @@ async fn a_write_publishes_its_invalidation_only_when_it_commits() {
     )
     .await
     .expect("Ana may write");
-    let jobs = drain(pool.clone()).await;
-    assert_eq!(jobs.len(), 1, "{jobs:?}");
-    assert_eq!(jobs[0].kind, "invalidate");
-    assert_eq!(jobs[0].payload, "tasks");
+    assert_eq!(next().await, "tasks");
 
     // A multi-row group invalidates every entity it touched: the acl
     // create and its bootstrap access row are two entities, one commit.
@@ -289,49 +195,79 @@ async fn a_write_publishes_its_invalidation_only_when_it_commits() {
     )
     .await
     .expect("exempt create");
-    let mut kinds: Vec<String> = drain(pool.clone())
-        .await
-        .into_iter()
-        .map(|j| j.payload)
-        .collect();
-    kinds.sort();
-    assert_eq!(kinds, ["boards"], "the group's own entity, de-duplicated");
-}
-
-/// Reported fix `outbox-claimed-not-sent`, in the job queue: a claim of
-/// `n` takes at most `n`, even when Postgres plans it as a nested loop that
-/// runs the row choice again for each row it scans. The planner's own
-/// switches pin that plan on the one connection the claim then uses.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_claim_of_n_takes_at_most_n_whatever_the_plan() {
-    let pool = fresh("ordo_jobs_claim_n", 1).await;
+    assert_eq!(next().await, "boards");
+    // And nothing after it: the group's own entity, once.
     let tx = pool.begin().await.unwrap();
-    for i in 0..5 {
-        tx.enqueue("reindex", &format!("task_{i}")).await.unwrap();
-    }
-    tx.commit().await.unwrap();
-    pool.rows_in_session(&[
-        "SET enable_hashjoin = off",
-        "SET enable_mergejoin = off",
-        "SET enable_hashagg = off",
-        "SET enable_material = off",
-        "SET enable_sort = off",
-    ])
-    .await
-    .unwrap();
-    let tx = pool.begin().await.unwrap();
-    let claimed = tx.claim_jobs(2).await.unwrap();
-    let marked = tx
-        .rows("SELECT count(*) FROM \"$jobs\" WHERE \"claimed\"")
+    tx.notify(ordo_exec::jobs::INVALIDATE_CHANNEL, "last")
         .await
         .unwrap();
-    drop(tx);
-    assert_eq!(claimed.len(), 2, "the claim answered {}", claimed.len());
-    assert_eq!(
-        marked[0][0].as_deref(),
-        Some("2"),
-        "the claim marked more rows than it answered"
-    );
+    tx.commit().await.unwrap();
+    assert_eq!(next().await, "last");
+}
+
+/// A write with no log to append to leaves no row in any table of Ordo's own.
+/// Each one queued a row in `$jobs`, which nothing read or deleted,
+/// so that table grew for as long as a deployment was written to
+/// (2026-12-30).
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_writes_queue_nothing() {
+    use std::sync::{Arc, Mutex};
+
+    use ordo_conformance::{Fixture, Pg, WriteLog};
+    use ordo_exec::Executor;
+
+    const DB: &str = "ordo_jobs_bounded";
+    let f = Fixture::load().expect("fixture");
+    f.reset(&Pg::named(DB)).expect("seeded");
+    let pool = fresh(DB, 4).await;
+    let x = Executor {
+        pool: pool.clone(),
+        schema: f.schema.clone(),
+        registry: f.registry.clone(),
+        keys: f.keys.clone(),
+        space: ordo_conformance::fixture_space(),
+    };
+    let fixture = Arc::new(f);
+    let log = Arc::new(Mutex::new(WriteLog::new()));
+    let before = platform_rows(&pool).await;
+    for n in 0..20 {
+        x.write_leased(
+            fixture.clone(),
+            log.clone(),
+            format!(r#"renameTask($task: "task_1", $title: "title {n}")"#),
+            "mem_1".into(),
+            None,
+        )
+        .await
+        .expect("Ana may write");
+    }
+    let after = platform_rows(&pool).await;
+    let grown: Vec<_> = after
+        .iter()
+        .map(|(t, n)| (t.as_str(), n - before.get(t).unwrap_or(&0)))
+        .filter(|(_, more)| *more != 0)
+        .collect();
+    assert_eq!(grown, [], "rows added by 20 writes");
+    // The count looked at them: this is one that every database has.
+    assert!(after.contains_key("$schedules"), "{after:?}");
+}
+
+/// How many rows each of Ordo's own tables holds.
+async fn platform_rows(pool: &Pool) -> std::collections::BTreeMap<String, i64> {
+    let tables = pool
+        .rows(
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name LIKE '$%'",
+        )
+        .await
+        .unwrap();
+    let mut held = std::collections::BTreeMap::new();
+    for t in tables {
+        let t = t[0].clone().unwrap();
+        let n = pool.rows(&format!("SELECT count(*) FROM \"{t}\"")).await;
+        held.insert(t, n.unwrap()[0][0].as_deref().unwrap().parse().unwrap());
+    }
+    held
 }
 
 /// The leader's own session has the limits, and not only the text that sets

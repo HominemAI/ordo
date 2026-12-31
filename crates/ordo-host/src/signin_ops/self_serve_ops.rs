@@ -7,7 +7,10 @@
 use ordo_identity::StoreFault;
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::sql_lit;
 use ordo_signin::self_serve::{
     Counted, Given, Limit, SelfServe, SelfServeStore, Setting, MODE_ENV, MODE_KEY, PER_HOUR_ENV,
@@ -432,4 +435,35 @@ fn failed_reason(phase: crate::tenants::Phase) -> String {
         "setting up your account stopped {at}. Nothing you did caused it. Try again, and tell \
          the deployment owner if it keeps happening"
     )
+}
+
+/// `std.deployment.setSelfServe` (`plan-provisioning-on-signup.md` P2). Every
+/// parameter is optional text: a mode word, and two limits that are a number
+/// or `unlimited`.
+pub fn specs() -> Vec<OpSpec> {
+    let text = |name: &str, max: u32| ParamSpec {
+        name: name.to_string(),
+        ty: ParamTy::Text { max_len: Some(max) },
+        required: false,
+        bounds: None,
+    };
+    vec![OpSpec {
+        name: SET_SELF_SERVE.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params: vec![text("mode", 16), text("signupsPerHour", 16)],
+        output_fields: ["mode", "signupsPerHour"]
+            .iter()
+            .map(|f| FieldSpec::new(*f))
+            .collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    }]
 }

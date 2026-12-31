@@ -49,7 +49,8 @@ use crate::worker::{BoxFut, RunHandler, Start, WorkerCtx, TRIGGER_REPEATS_REFUSE
 
 // The skip record lives with the clock, which writes to it too.
 pub use ordo_exec::skips::{
-    ensure_tables, skips, Skip, SKIPS_DDL, SKIP_DELETED, SKIP_LATE, SKIP_MISSED, SKIP_PAUSED, SKIP_UNDECLARED,
+    ensure_tables, skips, Skip, SKIPS_DDL, SKIP_DELETED, SKIP_LATE, SKIP_MISSED, SKIP_PAUSED,
+    SKIP_UNDECLARED,
 };
 use ordo_exec::skips::{record_refused, record_skip};
 

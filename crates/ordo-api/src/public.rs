@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
 
-use crate::spec::{Hearing, InvalidationBus};
+use crate::spec::{BusClosed, Hearing, InvalidationBus};
 
 /// The settings of the public path (`design-public-path.md` §9). Every value
 /// is the app developer's or the deployment owner's to change; the defaults
@@ -328,11 +328,9 @@ impl PublicPath {
         tokio::spawn(async move {
             let mut sub = sub;
             loop {
-                match sub.receiver.recv().await {
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        this.drop_op(&op);
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                match sub.stale().await {
+                    Ok(()) => this.drop_op(&op),
+                    Err(BusClosed) => {
                         // The bus is gone: nothing will tell this op's
                         // entries they are stale, so none may stay.
                         this.state().subscribed.remove(&op);

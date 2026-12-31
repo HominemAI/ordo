@@ -1461,13 +1461,7 @@ pub trait InvalidationBus: Send + Sync {
     /// last feed on that database has ended, so a tenant nobody is watching
     /// holds no listening connection. The default holds nothing.
     fn subscribe_in<'a>(&'a self, op_name: &'a str, _space: &'a str) -> Subscribing<'a> {
-        Box::pin(async move {
-            Subscription {
-                receiver: self.subscribe(op_name),
-                lease: None,
-                hearing: None,
-            }
-        })
+        Box::pin(async move { Subscription::new(self.subscribe(op_name), None, None) })
     }
 }
 
@@ -1488,6 +1482,77 @@ pub struct Subscription {
     /// loss drops every entry, and nothing is stored while deaf
     /// (`design-public-path.md` §3, "A lost listener").
     pub hearing: Option<tokio::sync::watch::Receiver<Hearing>>,
+    /// [`Hearing::losses`] when the bus was last known to hear, which is what
+    /// the reader's last read is good for. `None` while it has not heard yet.
+    heard_at: Option<u64>,
+}
+
+/// The bus is gone, and will say nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusClosed;
+
+impl Subscription {
+    /// Made before the reader's first read, so that nothing is missed between
+    /// the two.
+    pub fn new(
+        receiver: broadcast::Receiver<InvalidationEvent>,
+        lease: Option<Box<dyn std::any::Any + Send + Sync>>,
+        hearing: Option<tokio::sync::watch::Receiver<Hearing>>,
+    ) -> Subscription {
+        let now = hearing.as_ref().map(|h| *h.borrow());
+        Subscription {
+            receiver,
+            lease,
+            hearing,
+            heard_at: now.filter(|h| h.heard).map(|h| h.losses),
+        }
+    }
+
+    /// Wait until what was read under this subscription may be stale: read it
+    /// again. The one wait of every reader (`?live=1`, the sync, `/live` and
+    /// the public cache).
+    ///
+    /// - **A signal arrived**, or some were dropped because the reader was
+    ///   slow. All that queued up are answered by this one return.
+    /// - **The bus hears again after it did not.** Postgres keeps no notice
+    ///   for a listener that is away, so any write in between was missed. It
+    ///   returns once the listener is back and not when it is lost: a read
+    ///   made while deaf could miss the write after it.
+    ///
+    /// Safe to drop and call again, as `tokio::select!` does.
+    pub async fn stale(&mut self) -> Result<(), BusClosed> {
+        use broadcast::error::{RecvError, TryRecvError};
+        loop {
+            let hears = async {
+                match &mut self.hearing {
+                    Some(h) => match h.changed().await {
+                        Ok(()) => Some(*h.borrow_and_update()),
+                        Err(_) => None,
+                    },
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                signal = self.receiver.recv() => {
+                    if signal == Err(RecvError::Closed) {
+                        return Err(BusClosed);
+                    }
+                    while let Ok(_) | Err(TryRecvError::Lagged(_)) = self.receiver.try_recv() {}
+                    return Ok(());
+                }
+                now = hears => match now {
+                    Some(now) if now.heard => {
+                        if self.heard_at.replace(now.losses) != Some(now.losses) {
+                            return Ok(());
+                        }
+                    }
+                    Some(_) => {}
+                    // Nobody says any more whether it hears.
+                    None => self.hearing = None,
+                },
+            }
+        }
+    }
 }
 
 /// What [`Subscription::hearing`] carries.

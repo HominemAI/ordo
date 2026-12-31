@@ -34,7 +34,6 @@ use axum::routing::{any, delete, get, post, put};
 use axum::Router;
 use futures::stream::{self, StreamExt};
 use serde_json::{Map, Value};
-use tokio::sync::broadcast;
 
 use crate::bind;
 use crate::error::{ApiError, ErrorCode};
@@ -45,9 +44,9 @@ use crate::page::{self, PageCursor, PageKey};
 use crate::refine::{self, Refinement};
 use crate::registry::RegistryHandle;
 use crate::spec::{
-    AccessChecker, AccessDecision, DoorRefusal, ExecOutcome, ExecResult, InvalidationBus,
-    OpExecutor, OpKind, OpSpec, PublicMode, QuotaDecision, QuotaGate, ReplayLease, TokenGate,
-    ANONYMOUS,
+    AccessChecker, AccessDecision, BusClosed, DoorRefusal, ExecOutcome, ExecResult,
+    InvalidationBus, OpExecutor, OpKind, OpSpec, PublicMode, QuotaDecision, QuotaGate, ReplayLease,
+    TokenGate, ANONYMOUS,
 };
 
 /// How often a live stream sends a heartbeat comment, in seconds. A client
@@ -2835,8 +2834,9 @@ async fn live_inner(
     // First frame: the ordinary envelope as a default `data:` event. Then
     // one `invalidate` event per bus signal — a staleness signal, never a
     // data push; the client refetches through the normal op under its own
-    // scope. A lagged subscriber also gets `invalidate`: a missed signal and
-    // a coalesced signal are indistinguishable by design.
+    // scope. A lagged subscriber also gets `invalidate`, and so does one whose
+    // bus did not hear the database for a while: a missed signal and a
+    // coalesced signal are indistinguishable by design.
     let first = stream::iter(vec![Ok::<Event, Infallible>(
         Event::default().data(initial.to_string()),
     )]);
@@ -2855,11 +2855,8 @@ async fn live_inner(
             let (mut sub, door, mut tick, watched) = open?;
             loop {
                 tokio::select! {
-                    heard = sub.receiver.recv() => match heard {
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) =
-                                sub.receiver.try_recv()
-                            {}
+                    stale = sub.stale() => match stale {
+                        Ok(()) => {
                             return Some(match door.admit(&watched.0, &watched.1).await {
                                 Ok(()) => (
                                     Ok(Event::default().event("invalidate").data("{}")),
@@ -2868,7 +2865,7 @@ async fn live_inner(
                                 Err(e) => (Ok(refusal_frame(&e, None)), None),
                             });
                         }
-                        Err(broadcast::error::RecvError::Closed) => return None,
+                        Err(BusClosed) => return None,
                     },
                     _ = tick.tick() => {
                         if let Err(e) = door.admit(&watched.0, &watched.1).await {

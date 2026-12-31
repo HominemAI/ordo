@@ -431,6 +431,10 @@ stream with `{key, op, params, refine}`):
 - In React, two hooks on one op with different refinements are two reads on
   the shared stream. The door checks each refinement when its read is added.
   One write refreshes both.
+- If the replica loses its listening connection to the tenant's database, it
+  opens another within `ORDO_ACCESS_REFRESH_SECS` (30). Every open read on
+  that database, a sync included, is then read again once, because a write in
+  between was not heard.
 
 **Sync** (`?live=1&sync=1`):
 

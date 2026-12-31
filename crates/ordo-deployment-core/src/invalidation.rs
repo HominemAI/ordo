@@ -463,6 +463,9 @@ impl PgInvalidationBus {
                 Ok(true)
             }
             Err(e) => {
+                // An earlier session that was released may have left it said
+                // to be heard.
+                self.listening.set_heard(key, false);
                 self.listening
                     .unheard()
                     .insert(key.to_string(), format!("{key}: {e}"));
@@ -670,11 +673,7 @@ impl InvalidationBus for PgInvalidationBus {
                     None
                 }
             };
-            Subscription {
-                receiver,
-                lease,
-                hearing,
-            }
+            Subscription::new(receiver, lease, hearing)
         })
     }
 }

@@ -198,3 +198,65 @@ async fn an_invalidation_on_an_attached_target_reaches_a_feed() {
         "a dead database does not stop the others"
     );
 }
+
+/// A write made while a tenant's listener was away reaches its open feed once
+/// the listener is back, over real Postgres. So does one made after a feed
+/// opened that could not be listened for, on a database heard before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_is_told_to_read_again_after_its_listener_was_away() {
+    const HOME: &str = "ordo_inval_away_control";
+    const TENANT: &str = "ordo_inval_away_t1";
+    let f = Fixture::load().expect("fixture");
+    let op = entity_index(&f).into_values().flatten().next();
+    let op = op.expect("some op reads something");
+    let control = fresh(HOME).await;
+    let tenant = fresh(TENANT).await;
+    spacedb::ensure_table(&control).await.expect("table");
+    control.rows("DELETE FROM \"$spacedb\"").await.unwrap();
+    spacedb::attach(&control, &SpaceId("spc_away".into()), &on(TENANT))
+        .await
+        .expect("attached");
+    let pools: Arc<dyn PoolResolver> = Arc::new(AttachedPools::new(
+        control.clone(),
+        control.clone(),
+        cfg(HOME),
+        Arc::new(Installed::new().as_configured("local")),
+    ));
+    let bus = PgInvalidationBus::connect_routed(&f, pools, None)
+        .await
+        .expect("bus")
+        .with_linger(Some(Duration::ZERO));
+    let soon = Duration::from_secs(10);
+    let briefly = Duration::from_millis(300);
+
+    let mut feed = bus.subscribe_in(&op, "spc_away").await;
+    let cut = tenant
+        .rows(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cut.len(), 1);
+    let quiet = tokio::time::timeout(briefly, feed.stale()).await;
+    assert!(quiet.is_err(), "told while nobody listens: {quiet:?}");
+    assert_eq!(bus.refresh().await.expect("refresh"), 1);
+    let told = tokio::time::timeout(soon, feed.stale()).await;
+    assert_eq!(told, Ok(Ok(())), "its listener is back");
+    let once = tokio::time::timeout(briefly, feed.stale()).await;
+    assert!(once.is_err(), "told twice: {once:?}");
+
+    // The last feed ends and the listener is released. The next one cannot be
+    // opened.
+    drop(feed);
+    let name = tenant.rows("SELECT current_database()").await.unwrap()[0][0].clone();
+    let name = name.unwrap();
+    let accept = |yes: bool| format!("ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS {yes}");
+    control.rows(&accept(false)).await.unwrap();
+    let mut feed = bus.subscribe_in(&op, "spc_away").await;
+    control.rows(&accept(true)).await.unwrap();
+    assert_eq!(bus.unheard().len(), 1, "{:?}", bus.unheard());
+    assert_eq!(bus.refresh().await.expect("refresh"), 1);
+    let told = tokio::time::timeout(soon, feed.stale()).await;
+    assert_eq!(told, Ok(Ok(())), "it was never listened for until now");
+}

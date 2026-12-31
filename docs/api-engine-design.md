@@ -589,8 +589,25 @@ in-flight / mismatch, and there is no non-reserving lookup. Without this, two
 concurrent identical requests both miss and both execute, which defeats the
 only thing an idempotency key is for. The loser waits briefly for the winner's
 answer and then replays it; past its budget it receives `idempotency_in_flight`
-rather than executing a second copy. A crashed winner's reservation ages out
-(60s) so a key can never be held forever.
+rather than executing a second copy. The
+winner refreshes its reservation while it runs, however long. One that was not
+refreshed for 60 s (`ORDO_IDEMPOTENCY_RESERVATION_SECS`) is a crashed winner's,
+and the next caller takes it. Only the caller that has a reservation completes
+or frees it.
+
+**What may still run twice.** The effect commits before the key is marked. The
+mark is never made in 3 cases:
+- the server stops in between;
+- the caller hangs up, which stops its call where it is;
+- the statement that marks the key fails.
+
+The next caller then takes the key after the timeout, and cannot know that the
+effect was made.
+- A program's write is safe: the `$replay` journal says that it was made.
+- A platform op and a function run again. `std.space.create` can then build a
+  second tenant. Both are in the list of tenants.
+- An op that answers an error frees its key at once. A retry runs it again,
+  whatever the first run had done by then.
 
 **A creating op's key binding is permanent [settled].** For ops whose mode can
 create, the key→payload fingerprint is stored *separately from the response*
@@ -605,7 +622,7 @@ the ordinary TTL-bound binding.
 **The Postgres contract** (the in-memory implementation is a test double):
 reservation is `INSERT … ON CONFLICT DO NOTHING RETURNING id`; stale takeover
 is `ON CONFLICT … DO UPDATE … WHERE state='pending' AND reserved_at < now() -
-60s`; the loser waits on `LISTEN`/`NOTIFY`; and the key's completion
+<timeout>`; the loser waits on `LISTEN`/`NOTIFY`; and the key's completion
 record commits **in the same transaction as the domain write and the chain
 append**, or the cache can promise an outcome the ledger never took.
 [Narrowed 2026-09-06: the completion record does ride that transaction (the

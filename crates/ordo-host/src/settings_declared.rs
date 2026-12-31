@@ -105,6 +105,13 @@ pub const RESEAL_PAUSE: Number =
 pub const IDEMPOTENCY_SWEEP: Number = Number::new("ORDO_IDEMPOTENCY_SWEEP_SECS", Unit::Secs, 3_600)
     .at_least(60)
     .at_most(DAY);
+/// About how many answers of one database a pass drops. The least is a
+/// statement's worth. The most is 10 million: past it one tenant's pass takes
+/// the time of all the others.
+pub const IDEMPOTENCY_SWEEP_ROWS: Number =
+    Number::new("ORDO_IDEMPOTENCY_SWEEP_ROWS", Unit::Count, 100_000)
+        .at_least(1_000)
+        .at_most(10_000_000);
 pub const BLOB_GC: Number = Number::new("ORDO_BLOB_GC_SECS", Unit::Secs, 3_600).at_least(1);
 pub const BOOTSTRAP_TIMEOUT: Number =
     Number::new("ORDO_BOOTSTRAP_TIMEOUT_SECS", Unit::Secs, 900).at_least(1);
@@ -397,7 +404,9 @@ pub static NUMBERS: &[Number] = &[
     RESEAL_CHUNK,
     RESEAL_PAUSE,
     ordo_exec::replay_cache::WINDOW,
+    ordo_exec::replay_cache::RESERVATION,
     IDEMPOTENCY_SWEEP,
+    IDEMPOTENCY_SWEEP_ROWS,
     BLOB_GC,
     BOOTSTRAP_TIMEOUT,
     ACCESS_REFRESH,
@@ -562,6 +571,12 @@ mod tests {
             ("ORDO_RESEAL_CHUNK", "0", "from 1 to 10000"),
             ("ORDO_IDEMPOTENCY_WINDOW_SECS", "299", "from 300 to 2592000"),
             ("ORDO_IDEMPOTENCY_SWEEP_SECS", "59", "from 60 to 86400"),
+            (
+                "ORDO_IDEMPOTENCY_SWEEP_ROWS",
+                "999",
+                "from 1000 to 10000000",
+            ),
+            ("ORDO_IDEMPOTENCY_RESERVATION_SECS", "301", "from 15 to 300"),
             ("ORDO_RESEAL_PAUSE_MS", "250ms", "of milliseconds"),
             ("ORDO_FN_RUN_RETENTION_DAYS", "3651", "from 1 to 3650"),
             ("ORDO_JSON_MAX_BYTES", "0", "refuses every json document"),

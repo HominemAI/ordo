@@ -1849,15 +1849,19 @@ pub struct AnswersSweep {
     pub window: Duration,
     /// `ORDO_IDEMPOTENCY_SWEEP_SECS`.
     pub period: Duration,
+    /// `ORDO_IDEMPOTENCY_SWEEP_ROWS`: about how many of one database a pass
+    /// takes, so that a busy tenant does not hold up the others.
+    pub most: u64,
 }
 
 impl AnswersSweep {
-    /// Both settings, checked at boot.
+    /// The settings, checked at boot.
     pub fn from_env(pools: Arc<dyn route::PoolResolver>) -> AnswersSweep {
         AnswersSweep {
             pools,
             window: ordo_exec::replay_cache::WINDOW.checked_duration(),
             period: settings_declared::IDEMPOTENCY_SWEEP.checked_duration(),
+            most: settings_declared::IDEMPOTENCY_SWEEP_ROWS.checked(),
         }
     }
 }
@@ -1894,16 +1898,26 @@ impl Worker for AnswersSweep {
                         continue;
                     }
                 };
+                let mut left = self.most;
                 while !ctx.cancel.is_cancelled() {
-                    let gone = ordo_exec::replay_cache::forget_expired(
-                        pool,
-                        self.window,
-                        ANSWERS_FORGET_BATCH,
-                    );
+                    let batch = left.min(ANSWERS_FORGET_BATCH);
+                    let gone = ordo_exec::replay_cache::forget_expired(pool, self.window, batch);
                     match gone.await {
                         Ok(gone) => {
                             units += gone;
-                            if gone < ANSWERS_FORGET_BATCH {
+                            left = left.saturating_sub(gone);
+                            if gone < batch {
+                                break;
+                            }
+                            if left == 0 {
+                                notes.push(format!(
+                                    "{}: about {} answers were dropped, and the rest wait for the next \
+                                     pass. If this comes back, raise {} or lower {}",
+                                    t.label,
+                                    self.most,
+                                    settings_declared::IDEMPOTENCY_SWEEP_ROWS.name,
+                                    settings_declared::IDEMPOTENCY_SWEEP.name
+                                ));
                                 break;
                             }
                         }

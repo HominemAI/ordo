@@ -1975,6 +1975,47 @@ async fn a_loser_that_outwaits_its_budget_never_executes_a_second_copy() {
     assert_eq!(h.exec.calls.load(AtomicOrdering::SeqCst), 1);
 }
 
+/// A slow op is not taken for a crashed one: its call keeps its reservation for
+/// as long as it runs. When the call is dropped, as when its caller hung up,
+/// the key is free after the timeout.
+#[tokio::test(start_paused = true)]
+async fn a_slow_call_keeps_its_key_and_a_dropped_one_frees_it() {
+    let began = tokio::time::Instant::now();
+    let replay = MemoryReplayCache::new().with_clock(move || 1_000 + began.elapsed().as_secs());
+    let gate = Arc::new(Semaphore::new(0));
+    let exec = FakeExecutor {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    };
+    let h = harness_with_replay(exec, Arc::new(replay));
+    let request = || {
+        let body = json!({"txn": "txn_01J8ZK", "body": "slow"}).to_string();
+        Request::builder()
+            .method("POST")
+            .uri("/op/addNote")
+            .header("authorization", "Bearer tok-ok")
+            .header("x-ordo-space", SPACE)
+            .header("idempotency-key", "k-slow")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let entered = || h.exec.entered.load(AtomicOrdering::SeqCst);
+    let (app, first) = (h.app.clone(), request());
+    let slow = tokio::spawn(async move { send(&app, first).await });
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let (status, _, body) = send(&h.app, request()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), "idempotency_in_flight");
+    assert_eq!(entered(), 1, "10 timeouts later it is still the first's");
+
+    slow.abort();
+    assert!(slow.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    gate.add_permits(16);
+    assert_eq!(send(&h.app, request()).await.0, StatusCode::OK);
+    assert_eq!(entered(), 2);
+}
+
 /// A replay cache whose database fails every statement, as the authz
 /// matrix's Postgres did when one of its backends crashed (reported fix
 /// `replay-down-reads-as-in-flight`).
@@ -1987,8 +2028,19 @@ impl ordo_api::idempotency::ReplayCache for DownReplayCache {
         _: &ordo_api::idempotency::ReplayKey,
         _: &ordo_api::idempotency::RequestFingerprint,
         _: ordo_api::idempotency::KeyBinding,
+        _: &ordo_api::idempotency::ReservedBy,
     ) -> ordo_api::idempotency::ReplayClaim {
         ordo_api::idempotency::ReplayClaim::Unavailable(self.0)
+    }
+    async fn keep(
+        &self,
+        _: &ordo_api::idempotency::ReplayKey,
+        _: &ordo_api::idempotency::ReservedBy,
+    ) -> Result<bool, ordo_fault::FaultClass> {
+        Err(self.0)
+    }
+    fn keep_every(&self) -> Duration {
+        Duration::from_secs(20)
     }
     async fn put(
         &self,
@@ -1996,9 +2048,15 @@ impl ordo_api::idempotency::ReplayCache for DownReplayCache {
         _: ordo_api::idempotency::RequestFingerprint,
         _: ordo_api::idempotency::StoredResponse,
         _: ordo_api::idempotency::KeyBinding,
+        _: &ordo_api::idempotency::ReservedBy,
     ) {
     }
-    async fn abandon(&self, _: &ordo_api::idempotency::ReplayKey) {}
+    async fn abandon(
+        &self,
+        _: &ordo_api::idempotency::ReplayKey,
+        _: &ordo_api::idempotency::ReservedBy,
+    ) {
+    }
 }
 
 /// **A replay cache that cannot be reached is not an identical request in

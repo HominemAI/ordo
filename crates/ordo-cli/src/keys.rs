@@ -667,12 +667,16 @@ impl Under {
         }
         let reseal::ShutAnswers { count, expired } = self.shut;
         if count > 0 {
+            // For the reader only. The window is this command's own setting, and
+            // the server drops an answer by its. Nothing is decided by it: an
+            // epoch is kept by every answer still under it, expired or not.
             let window = &ordo_exec::replay_cache::WINDOW;
             out.push(format!(
                 "{count} answer(s) in `$idempotency` that no key opens, so no pass moves them. \
                  {expired} of them past the {} in which a request that is sent again is \
-                 answered from them ({}). To fix it: wait. The server's `answers.sweep` job \
-                 deletes each of them once it is past that",
+                 answered from them ({} as this command is set; the server goes by its own). To \
+                 fix it: wait. The server's `answers.sweep` job drops each of them once it is \
+                 past that",
                 hours(window.checked()),
                 window.name
             ));

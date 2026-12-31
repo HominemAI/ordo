@@ -38,7 +38,7 @@ use serde_json::{Map, Value};
 use crate::bind;
 use crate::error::{ApiError, ErrorCode};
 use crate::idempotency::{
-    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
+    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy, StoredResponse,
 };
 use crate::page::{self, PageCursor, PageKey};
 use crate::refine::{self, Refinement};
@@ -392,6 +392,7 @@ async fn run_function(
             RequestFingerprint::compute(&space, &spec.name, &spec.version_hash, &keyed, None, None);
         (replay_key, fingerprint)
     });
+    let reserved_by = ReservedBy::unique();
     if let Some((replay_key, fingerprint)) = &slot {
         let prior = prior_hash(state, &space, spec)
             .map(|h| RequestFingerprint::compute(&space, &spec.name, &h, &keyed, None, None));
@@ -402,12 +403,16 @@ async fn run_function(
             fingerprint,
             prior,
             KeyBinding::UntilExpiry,
+            &reserved_by,
         )
         .await?
         {
             return Ok((outcome.status, outcome.body));
         }
     }
+    let _kept = slot
+        .as_ref()
+        .map(|(k, _)| kept_alive(state, k, &reserved_by));
     // `ctx.op` runs through this door, as this caller (increment 4).
     let door = bearer(headers).map(|token| {
         crate::functions::CallerDoor::new(
@@ -441,6 +446,7 @@ async fn run_function(
                             body: body.clone(),
                         },
                         KeyBinding::UntilExpiry,
+                        &reserved_by,
                     )
                     .await;
             }
@@ -449,7 +455,7 @@ async fn run_function(
         Err(e) => {
             // A failed run is decided again on a retry: the key is freed.
             if let Some((replay_key, _)) = &slot {
-                state.replay.abandon(replay_key).await;
+                state.replay.abandon(replay_key, &reserved_by).await;
             }
             Err(ApiError::from_exec(spec, e))
         }
@@ -2334,6 +2340,7 @@ async fn run_call(
     // lapsed cache, executes, and silently converges onto the created row —
     // with no `rev` in a creating form, no CAS exists to catch it.
     let binding = KeyBinding::of(op);
+    let reserved_by = ReservedBy::unique();
     if let Some((replay_key, fingerprint)) = &slot {
         // Honoured across one switch: the same request under the op as the
         // tenant's previous version declared it (§1.9).
@@ -2350,12 +2357,24 @@ async fn run_call(
         // Reserve *before* executing (Z-012). A lookup here and a put after
         // execution would let two concurrent identical requests both miss and
         // both run.
-        if let Some(outcome) =
-            reserve_or_replay(state, op, replay_key, fingerprint, prior, binding).await?
+        if let Some(outcome) = reserve_or_replay(
+            state,
+            op,
+            replay_key,
+            fingerprint,
+            prior,
+            binding,
+            &reserved_by,
+        )
+        .await?
         {
             return Ok(outcome);
         }
     }
+    // Until this call ends, by whichever way out.
+    let _kept = slot
+        .as_ref()
+        .map(|(k, _)| kept_alive(state, k, &reserved_by));
 
     // The executor receives the resolved principal as `$caller` — a
     // reserved `$`-key no declared parameter can shadow (SH2-1), taken from
@@ -2401,6 +2420,7 @@ async fn run_call(
                             body: body.clone(),
                         },
                         binding,
+                        &reserved_by,
                     )
                     .await;
             }
@@ -2436,7 +2456,7 @@ async fn run_call(
         // outside `is_exec_conflict`.
         Ok(ExecOutcome::AlreadyApplied) => {
             if let Some((replay_key, _)) = &slot {
-                state.replay.abandon(replay_key).await;
+                state.replay.abandon(replay_key, &reserved_by).await;
             }
             Err(already_applied(op))
         }
@@ -2462,10 +2482,11 @@ async fn run_call(
                             // Refused, so nothing was made that the key would
                             // have to stay bound to.
                             KeyBinding::UntilExpiry,
+                            &reserved_by,
                         )
                         .await;
                 } else {
-                    state.replay.abandon(&replay_key).await;
+                    state.replay.abandon(&replay_key, &reserved_by).await;
                 }
             }
             Err(err)
@@ -2501,12 +2522,17 @@ async fn reserve_or_replay(
     fingerprint: &RequestFingerprint,
     prior: Option<RequestFingerprint>,
     binding: KeyBinding,
+    reserved_by: &ReservedBy,
 ) -> Result<Option<CallOutcome>, ApiError> {
     let deadline = tokio::time::Instant::now() + REPLAY_WAIT_BUDGET;
     let mut fingerprint = *fingerprint;
     let mut prior = prior;
     loop {
-        match state.replay.claim(replay_key, &fingerprint, binding).await {
+        match state
+            .replay
+            .claim(replay_key, &fingerprint, binding, reserved_by)
+            .await
+        {
             ReplayClaim::Reserved => return Ok(None),
             ReplayClaim::Hit(stored) => {
                 return Ok(Some(CallOutcome {
@@ -2551,6 +2577,35 @@ async fn reserve_or_replay(
             }
         }
     }
+}
+
+/// Refresh the reservation `reserved_by` made while its op runs, so that nobody takes it
+/// for a crashed one's. It ends when what this returns is dropped: when the
+/// call is over, or when its caller hung up and the call was dropped.
+///
+/// A refresh that fails is tried again 5 times as often. One that finds the
+/// reservation gone ends: the op cannot be taken back, and its answer will not
+/// be stored over the other caller's.
+fn kept_alive(
+    state: &ApiState,
+    key: &ReplayKey,
+    reserved_by: &ReservedBy,
+) -> tokio::task::JoinSet<()> {
+    let (replay, key, reserved_by) = (state.replay.clone(), key.clone(), reserved_by.clone());
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(async move {
+        let every = replay.keep_every();
+        let mut wait = every;
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = match replay.keep(&key, &reserved_by).await {
+                Ok(true) => every,
+                Err(_) => every / 5,
+                Ok(false) => break,
+            };
+        }
+    });
+    task
 }
 
 /// The effect of this key was made, and its answer is not kept any more: the

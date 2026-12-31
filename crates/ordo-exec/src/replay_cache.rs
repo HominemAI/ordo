@@ -80,6 +80,16 @@
 //! is answered `idempotency_applied` however old its key is, whatever its
 //! binding. So a function is all that runs again past the window.
 //!
+//! # What may still run twice
+//!
+//! The call that made a reservation keeps it alive while it runs
+//! ([`ReplayCache::keep`], [`RESERVATION`]). The effect commits before the key is
+//! marked. Where the mark is never made (the server stopped in between, the
+//! caller hung up, or the statement that marks the key failed), the reservation
+//! says nothing of the effect, and after the timeout the next caller takes it. A
+//! write of the program is still answered by `$replay`. A platform op or a
+//! function runs again.
+//!
 //! # What this does NOT do, stated rather than discovered later
 //!
 //! - **`put` does not commit inside the write's transaction — by ruling,
@@ -120,7 +130,8 @@ use std::time::Duration;
 use crate::route::{PoolResolver, SinglePool};
 use crate::{FaultClass, Pool, PoolError};
 use ordo_api::idempotency::{
-    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
+    keep_every, KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy,
+    StoredResponse,
 };
 use ordo_crypto::custody::{KeyProvider, Purpose, SpaceId};
 use ordo_env::{Number, Unit};
@@ -140,16 +151,18 @@ CREATE TABLE IF NOT EXISTS "$idempotency" (
     "reserved_at" timestamptz NOT NULL,
     "stored_at"   timestamptz,
     "permanent"   boolean     NOT NULL DEFAULT false,
+    "reserved_by"      text,
     PRIMARY KEY ("$space", "principal", "op", "key")
 );
-ALTER TABLE "$idempotency" ADD COLUMN IF NOT EXISTS "permanent" boolean NOT NULL DEFAULT false"#;
+CREATE INDEX IF NOT EXISTS "$idempotency_sweep" ON "$idempotency"
+    ((coalesce("stored_at", "reserved_at")))
+    WHERE NOT "permanent" OR "state" = 'pending' OR "response" IS NOT NULL"#;
 
 /// How long a stored answer is given to a request that is sent again.
 ///
-/// The floor is 5 minutes: longer than a reservation may be held
-/// (`DEFAULT_RESERVATION_TIMEOUT_SECS`) and than a client goes on trying one
-/// call. The cap is 30 days: each answer is a sealed copy of a whole response,
-/// and every key rotation moves all of them.
+/// The floor is 5 minutes: as long as the longest [`RESERVATION`], and longer
+/// than a client goes on trying one call. The cap is 30 days: each answer is a
+/// sealed copy of a whole response, and every key rotation moves all of them.
 pub const WINDOW: Number = Number::new(
     "ORDO_IDEMPOTENCY_WINDOW_SECS",
     Unit::Secs,
@@ -157,6 +170,20 @@ pub const WINDOW: Number = Number::new(
 )
 .at_least(300)
 .at_most(30 * 86_400);
+
+/// How long a reservation stands without a refresh, before another caller may
+/// take it over. The call that made it refreshes it every third of this.
+///
+/// The floor is 15 seconds: a refresh every 5, which a busy database may delay.
+/// The cap is 5 minutes, the floor of [`WINDOW`]: the key of a server that
+/// stopped answers `idempotency_in_flight` for this long.
+pub const RESERVATION: Number = Number::new(
+    "ORDO_IDEMPOTENCY_RESERVATION_SECS",
+    Unit::Secs,
+    ordo_api::idempotency::DEFAULT_RESERVATION_TIMEOUT_SECS,
+)
+.at_least(15)
+.at_most(300);
 
 /// Whether a row is past `window`, whatever its binding: its answer by when it was stored, a
 /// reservation nobody completed by when it was made.
@@ -166,6 +193,28 @@ pub(crate) fn expired_sql(window: Duration) -> String {
          < now() - interval '{} seconds'",
         window.as_secs()
     )
+}
+
+/// The rows [`forget_expired`] takes at once, oldest first, by
+/// `$idempotency_sweep`: `which` of them, and at most `most`.
+fn page_sql(which: &str, window: Duration, most: u64) -> String {
+    format!(
+        "SELECT ctid FROM \"$idempotency\" WHERE ({which}) AND {} \
+         ORDER BY coalesce(\"stored_at\", \"reserved_at\") \
+         LIMIT {most} FOR UPDATE SKIP LOCKED",
+        expired_sql(window)
+    )
+}
+
+/// Which rows [`forget_expired`] deletes, and which it keeps without their
+/// answer. A reservation nobody kept is deleted whatever its binding.
+const DELETED: &str = "NOT \"permanent\" OR \"state\" = 'pending'";
+const STRIPPED: &str = "\"permanent\" AND \"response\" IS NOT NULL";
+
+/// The 2 selections of a sweep, for a test of the index that serves them.
+#[doc(hidden)]
+pub fn sweep_pages(window: Duration, most: u64) -> [String; 2] {
+    [DELETED, STRIPPED].map(|which| page_sql(which, window, most))
 }
 
 /// Drop the answers of `pool`'s database that are past `window`, and say how
@@ -179,21 +228,18 @@ pub async fn forget_expired(pool: &Pool, window: Duration, most: u64) -> Result<
     if !pool.table_exists(ANSWERS_TABLE).await? {
         return Ok(0);
     }
-    let expired = expired_sql(window);
     let mut gone = 0;
     for (act, which) in [
-        ("DELETE FROM \"$idempotency\"", "NOT \"permanent\""),
+        ("DELETE FROM \"$idempotency\"", DELETED),
         (
             "UPDATE \"$idempotency\" SET \"response\" = NULL, \"status\" = NULL",
-            "\"permanent\" AND \"response\" IS NOT NULL",
+            STRIPPED,
         ),
     ] {
         let rows = pool
             .rows(&format!(
-                "{act} WHERE ctid = ANY(ARRAY( \
-                   SELECT ctid FROM \"$idempotency\" WHERE {which} AND {expired} \
-                   LIMIT {most} FOR UPDATE SKIP LOCKED)) \
-                 RETURNING 1"
+                "{act} WHERE ctid = ANY(ARRAY({})) RETURNING 1",
+                page_sql(which, window, most)
             ))
             .await?;
         gone += rows.len() as u64;
@@ -242,9 +288,7 @@ impl PgReplayCache {
             ensured: std::sync::Mutex::new(Vec::new()),
             keys,
             ttl: WINDOW.checked_duration(),
-            reservation_timeout: Duration::from_secs(
-                ordo_api::idempotency::DEFAULT_RESERVATION_TIMEOUT_SECS,
-            ),
+            reservation_timeout: RESERVATION.checked_duration(),
         }
     }
 
@@ -376,6 +420,19 @@ fn correlation(key: &ReplayKey) -> String {
     format!("idempotency:{}:{}", key.op, key.key)
 }
 
+/// The row of `key` while it is the reservation `reserved_by` made.
+fn held_sql(key: &ReplayKey, reserved_by: &ReservedBy) -> String {
+    format!(
+        "\"$space\" = {} AND \"principal\" = {} AND \"op\" = {} AND \"key\" = {} \
+         AND \"state\" = 'pending' AND \"reserved_by\" = {}",
+        lit(&key.space),
+        lit(&key.principal),
+        lit(&key.op),
+        lit(&key.key),
+        lit(&reserved_by.0),
+    )
+}
+
 fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -396,7 +453,8 @@ impl ReplayCache for PgReplayCache {
         &self,
         key: &ReplayKey,
         fingerprint: &RequestFingerprint,
-        _binding: KeyBinding,
+        binding: KeyBinding,
+        reserved_by: &ReservedBy,
     ) -> ReplayClaim {
         let fp = fingerprint.hex();
         let pool = match self.pool_for(&key.space).await {
@@ -413,12 +471,14 @@ impl ReplayCache for PgReplayCache {
         // now holds the key.
         let insert = format!(
             "INSERT INTO \"$idempotency\" \
-             (\"$space\", \"principal\", \"op\", \"key\", \"fingerprint\", \"state\", \"reserved_at\") \
-             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'pending', now()) \
+             (\"$space\", \"principal\", \"op\", \"key\", \"fingerprint\", \"state\", \"reserved_at\", \
+              \"permanent\", \"reserved_by\") \
+             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'pending', now(), {pm}, {by}) \
              ON CONFLICT (\"$space\", \"principal\", \"op\", \"key\") DO UPDATE \
                SET \"reserved_at\" = now(), \"fingerprint\" = EXCLUDED.\"fingerprint\", \
                    \"state\" = 'pending', \"response\" = NULL, \"status\" = NULL, \
-                   \"stored_at\" = NULL \
+                   \"stored_at\" = NULL, \"permanent\" = EXCLUDED.\"permanent\", \
+                   \"reserved_by\" = EXCLUDED.\"reserved_by\" \
                WHERE (\"$idempotency\".\"state\" = 'pending' \
                  AND \"$idempotency\".\"reserved_at\" < now() - interval '{to} seconds') \
                  OR (NOT \"$idempotency\".\"permanent\" AND {expired}) \
@@ -428,6 +488,8 @@ impl ReplayCache for PgReplayCache {
             op = lit(&key.op),
             k = lit(&key.key),
             fp = lit(&fp),
+            pm = binding == KeyBinding::Permanent,
+            by = lit(&reserved_by.0),
             to = self.reservation_timeout.as_secs(),
             expired = expired_sql(self.ttl),
         );
@@ -509,6 +571,7 @@ impl ReplayCache for PgReplayCache {
         fingerprint: RequestFingerprint,
         response: StoredResponse,
         binding: KeyBinding,
+        reserved_by: &ReservedBy,
     ) {
         // Sealed inside the transaction that stores it: `ordo keys destroy`
         // waits for the servers to have the new key, and then for every open
@@ -519,30 +582,39 @@ impl ReplayCache for PgReplayCache {
         let Ok(tx) = pool.begin().await else {
             return;
         };
-        let Some(sealed) = self.seal_body(&key, &response.body) else {
+        let permanent = binding == KeyBinding::Permanent;
+        let sealed = self.seal_body(&key, &response.body);
+        if sealed.is_none() && !permanent {
             let _ = tx.rollback().await;
             // Nothing storable. Leaving a `pending` marker behind would park
             // the key until the timeout, so release it: the retry re-runs,
             // which is the same answer the in-memory cache gives when an
             // entry is evicted.
-            self.abandon(&key).await;
+            self.abandon(&key, reserved_by).await;
             return;
-        };
-        // An insert where the reservation is gone: a call that ran for longer
-        // than the window has had its row swept, and its answer still counts.
+        }
+        // A key that is bound for good is marked as used without its answer,
+        // as one past its window is: the effect was made.
+        //
+        // An insert where no row is: the caller that took this reservation
+        // over freed it, and this answer still counts. A row that is another
+        // call's, or that has an answer, is left alone.
         let sql = format!(
             "INSERT INTO \"$idempotency\" AS i \
                (\"$space\", \"principal\", \"op\", \"key\", \"fingerprint\", \"state\", \
-                \"status\", \"response\", \"reserved_at\", \"stored_at\", \"permanent\") \
-             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'done', {st}, {resp}, now(), now(), {pm}) \
+                \"status\", \"response\", \"reserved_at\", \"stored_at\", \"permanent\", \"reserved_by\") \
+             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'done', {st}, {resp}, now(), now(), {permanent}, {by}) \
              ON CONFLICT (\"$space\", \"principal\", \"op\", \"key\") DO UPDATE SET \
                \"state\" = 'done', \"status\" = excluded.\"status\", \
                \"response\" = excluded.\"response\", \"stored_at\" = now(), \
                \"fingerprint\" = excluded.\"fingerprint\", \
-               \"permanent\" = i.\"permanent\" OR excluded.\"permanent\"",
-            pm = binding == KeyBinding::Permanent,
-            st = response.status,
-            resp = hex_literal(&sealed),
+               \"permanent\" = excluded.\"permanent\" \
+             WHERE i.\"state\" = 'pending' AND i.\"reserved_by\" = excluded.\"reserved_by\"",
+            st = sealed
+                .as_ref()
+                .map_or("NULL".into(), |_| response.status.to_string()),
+            resp = sealed.as_deref().map_or("NULL".into(), hex_literal),
+            by = lit(&reserved_by.0),
             fp = lit(&fingerprint.hex()),
             sp = lit(&key.space),
             pr = lit(&key.principal),
@@ -554,14 +626,25 @@ impl ReplayCache for PgReplayCache {
         }
     }
 
-    async fn abandon(&self, key: &ReplayKey) {
+    async fn keep(&self, key: &ReplayKey, reserved_by: &ReservedBy) -> Result<bool, FaultClass> {
+        let pool = self.pool_for(&key.space).await?;
+        let kept = pool
+            .rows(&format!(
+                "UPDATE \"$idempotency\" SET \"reserved_at\" = now() WHERE {} RETURNING 1",
+                held_sql(key, reserved_by)
+            ))
+            .await;
+        kept.map(|r| !r.is_empty()).map_err(|e| e.class())
+    }
+
+    fn keep_every(&self) -> Duration {
+        keep_every(self.reservation_timeout)
+    }
+
+    async fn abandon(&self, key: &ReplayKey, reserved_by: &ReservedBy) {
         let sql = format!(
-            "DELETE FROM \"$idempotency\" WHERE \"$space\" = {sp} AND \"principal\" = {pr} \
-               AND \"op\" = {op} AND \"key\" = {k} AND \"state\" = 'pending'",
-            sp = lit(&key.space),
-            pr = lit(&key.principal),
-            op = lit(&key.op),
-            k = lit(&key.key),
+            "DELETE FROM \"$idempotency\" WHERE {}",
+            held_sql(key, reserved_by)
         );
         if let Ok(pool) = self.pool_for(&key.space).await {
             let _ = pool.rows(sql.as_str()).await;

@@ -28,8 +28,8 @@ fn cfg(db: &str) -> PoolConfig {
     }
 }
 
-/// An empty database with the platform's tables and 2 answers: `old`, stored 2
-/// hours ago, and `new`.
+/// An empty database with the platform's tables and 4 answers: 3 stored 2 hours
+/// ago, and `new`. The job below takes 1 of each database in a pass.
 async fn with_answers(db: &str) -> Pool {
     let pg = Pg::named(db);
     pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
@@ -42,7 +42,9 @@ async fn with_answers(db: &str) -> Pool {
         ordo_exec::replay_cache::IDEMPOTENCY_DDL,
         "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
            \"fingerprint\", \"state\", \"reserved_at\", \"stored_at\") VALUES \
-         ('acme', 'ada', 'op', 'old', 'f', 'done', now(), now() - interval '2 hours'), \
+         ('acme', 'ada', 'op', 'a', 'f', 'done', now(), now() - interval '2 hours'), \
+         ('acme', 'ada', 'op', 'b', 'f', 'done', now(), now() - interval '2 hours'), \
+         ('acme', 'ada', 'op', 'c', 'f', 'done', now(), now() - interval '2 hours'), \
          ('acme', 'ada', 'op', 'new', 'f', 'done', now(), now())",
     ] {
         pool.rows(sql).await.expect("answers");
@@ -108,6 +110,7 @@ async fn the_job_deletes_old_answers_in_every_database() {
                 pools,
                 window: HOUR,
                 period: Duration::from_secs(1),
+                most: 1,
             })],
             ..Plan::default()
         },

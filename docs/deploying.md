@@ -260,8 +260,15 @@ case the requirement exists for. If a create dies in transport you cannot tell
 those need opposite next steps. Re-send with the *same* key and the door
 replays the first answer instead of building a second tenant. After 24
 hours (`ORDO_IDEMPOTENCY_WINDOW_SECS`) the answer is gone, and the same key
-says `idempotency_applied`: the tenant was built. It never builds a second one. `ordo space
-create` mints a key per invocation, prints it if the call fails in transport,
+says `idempotency_applied`: the tenant was built.
+
+A second tenant is still possible where the tenant is built and its key is
+never marked. The server stopped in between, your call was cut off, or the
+database did not take the mark. After 60 seconds
+(`ORDO_IDEMPOTENCY_RESERVATION_SECS`) the same key builds again. So after a
+crash or a cut call, look in the list of tenants before you send it again.
+
+`ordo space create` mints a key per invocation, prints it if the call fails in transport,
 and takes `--idempotency-key` so you can pin it:
 
 ```

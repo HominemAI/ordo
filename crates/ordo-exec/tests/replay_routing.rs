@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_api::idempotency::{
-    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
+    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy, StoredResponse,
 };
 use ordo_conformance::Pg;
 use ordo_crypto::custody::TestProvider;
@@ -37,6 +37,11 @@ async fn fresh(db: &str) -> Pool {
     .expect("boot");
     let _ = pool.rows("DROP TABLE IF EXISTS \"$idempotency\"").await;
     pool
+}
+
+/// The one caller of a test with no second one.
+fn me() -> ReservedBy {
+    ReservedBy("me".into())
 }
 
 fn key(space: &str, k: &str) -> ReplayKey {
@@ -104,13 +109,13 @@ async fn an_idempotency_record_lives_in_its_spaces_database() {
     let fp = RequestFingerprint([7; 32]);
     assert_eq!(
         cache
-            .claim(&key(ALPHA, "k_alpha"), &fp, KeyBinding::UntilExpiry)
+            .claim(&key(ALPHA, "k_alpha"), &fp, KeyBinding::UntilExpiry, &me())
             .await,
         ReplayClaim::Reserved
     );
     assert_eq!(
         cache
-            .claim(&key(BETA, "k_beta"), &fp, KeyBinding::UntilExpiry)
+            .claim(&key(BETA, "k_beta"), &fp, KeyBinding::UntilExpiry, &me())
             .await,
         ReplayClaim::Reserved
     );
@@ -134,6 +139,7 @@ async fn an_idempotency_record_lives_in_its_spaces_database() {
                 body: json!({"id": "ord_1"}),
             },
             KeyBinding::UntilExpiry,
+            &me(),
         )
         .await;
     assert_eq!(

@@ -3791,7 +3791,7 @@ async fn an_upload_that_may_not_be_sealed_yet_is_busy() {
     assert_eq!(blobref_count(&h.pool).await, 0);
 }
 
-/// Wrapped keys that may be sealed with until `stopped` is set.
+/// Wrapped keys that are busy, with words about the keys, once `stopped` is set.
 struct Stops {
     keys: ordo_crypto::custody::MemoryKeyStore,
     stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -3799,6 +3799,7 @@ struct Stops {
 
 impl ordo_crypto::custody::WrappedKeyStore for Stops {
     fn smk(&self, s: &CryptoSpace) -> Result<Option<Vec<u8>>, ordo_crypto::KeyError> {
+        self.sealing()?;
         self.keys.smk(s)
     }
     fn mint(&self, s: &CryptoSpace, k: &[u8], d: &[u8]) -> Result<bool, ordo_crypto::KeyError> {
@@ -3808,6 +3809,7 @@ impl ordo_crypto::custody::WrappedKeyStore for Stops {
         &self,
         s: &CryptoSpace,
     ) -> Result<Vec<(ordo_crypto::Epoch, Vec<u8>)>, ordo_crypto::KeyError> {
+        self.sealing()?;
         self.keys.deks(s)
     }
     fn add_dek(
@@ -3833,7 +3835,7 @@ impl ordo_crypto::custody::WrappedKeyStore for Stops {
             false => Ok(()),
             true => Err(ordo_crypto::KeyError::of_class(
                 ordo_exec::FaultClass::Busy,
-                "the same request can be sent again",
+                "key epoch 7: the same request can be sent again",
             )),
         }
     }
@@ -3902,4 +3904,46 @@ async fn an_upload_that_may_not_be_sealed_to_its_end_says_why() {
         "{body}"
     );
     assert_eq!(blobref_count(&h.pool).await, 0);
+}
+
+/// A visitor with no token who reads a file while the keys are busy hears the
+/// general busy answer and nothing of the keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_while_the_keys_are_busy_says_nothing_of_the_keys() {
+    let h = harness("ordo_blobdoor_busy_read").await;
+    let public = mint_file(&h, "system", "posters", "art", "post_1").await;
+    let keys = ordo_crypto::LocalKeyProvider::from_master(
+        [7; 32],
+        Box::new(Stops {
+            keys: Default::default(),
+            stopped: Arc::new(true.into()),
+        }),
+    );
+    let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
+        spaces: h.spaces.clone(),
+        pipeline: BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(
+                FsStore::shared(&h.dir).expect("store"),
+            )),
+            Arc::new(keys),
+            BlobPolicy::DEFAULT,
+        ),
+    });
+    let app = router_with_blobs(
+        h.state.clone(),
+        BlobState {
+            port,
+            limits: BlobLimits::DEFAULT,
+        },
+    );
+    let (status, body, _) = get_anonymous(&app, &public, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(&body).expect("an error");
+    assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    let general = ordo_api::ApiError::server_busy();
+    assert_eq!(body["error"]["message"], general.message.as_str(), "{body}");
+    let text = body.to_string().to_lowercase();
+    for word in ["key", "epoch", "seal"] {
+        assert!(!text.contains(word), "{word}: {body}");
+    }
 }

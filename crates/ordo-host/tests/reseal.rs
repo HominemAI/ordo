@@ -949,7 +949,7 @@ async fn a_reseal_moves_ordos_own_values_and_the_old_epoch_goes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_each_writer_seals_keeps_its_epoch() {
     use ordo_api::idempotency::{
-        KeyBinding, ReplayCache, ReplayKey, RequestFingerprint, StoredResponse,
+        KeyBinding, ReplayCache, ReplayKey, RequestFingerprint, ReservedBy, StoredResponse,
     };
     use ordo_host::second_factor_store::{Factor, PgSecondFactorStore, SecondFactorStore};
     use ordo_host::tenant_providers::TenantProviderStore;
@@ -1036,12 +1036,22 @@ async fn what_each_writer_seals_keeps_its_epoch() {
         key: "k".into(),
     };
     let of = RequestFingerprint([1; 32]);
-    answers.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    answers
+        .claim(&key, &of, KeyBinding::UntilExpiry, &ReservedBy("me".into()))
+        .await;
     let answer = StoredResponse {
         status: 201,
         body: serde_json::json!({}),
     };
-    answers.put(key, of, answer, KeyBinding::UntilExpiry).await;
+    answers
+        .put(
+            key,
+            of,
+            answer,
+            KeyBinding::UntilExpiry,
+            &ReservedBy("me".into()),
+        )
+        .await;
     let market = include_str!("../../ordo-conformance/fixtures/market.ordo");
     let mut fixture = Fixture::from_source(market, "").expect("compiles");
     fixture.keys = keys.clone();

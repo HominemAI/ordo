@@ -1174,6 +1174,18 @@ pub static REGISTRY: &[Setting] = &[
         r#"3600 s"#,
         r#"60 to 86400"#,
     ),
+    s(
+        "ORDO_IDEMPOTENCY_SWEEP_ROWS",
+        "Workers and periods",
+        r#"100000"#,
+        r#"1000 to 10000000"#,
+    ),
+    s(
+        "ORDO_IDEMPOTENCY_RESERVATION_SECS",
+        "Workers and periods",
+        r#"60 s"#,
+        r#"15 to 300"#,
+    ),
     s("ORDO_SHARE_LINKS", "Sharing", r#"`on`"#, r#""#),
     s(
         "ORDO_SHARE_LINK_DEFAULT_SECS",

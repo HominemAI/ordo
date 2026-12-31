@@ -2145,7 +2145,8 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
     use ordo_api::idempotency::{
-        KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
+        KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy,
+        StoredResponse,
     };
     use ordo_exec::replay_cache::PgReplayCache;
     let t = tenant_env("answer_tx").await;
@@ -2161,7 +2162,9 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
         key: "k".into(),
     };
     let of = RequestFingerprint([1; 32]);
-    let reserved = cache.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    let reserved = cache
+        .claim(&key, &of, KeyBinding::UntilExpiry, &ReservedBy("me".into()))
+        .await;
     assert_eq!(reserved, ReplayClaim::Reserved);
     let ours = reseal::open_transactions(&e.pool).await.unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2179,7 +2182,13 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
         body: serde_json::json!({"id": "ord_1"}),
     };
     cache
-        .put(key.clone(), of, answer.clone(), KeyBinding::UntilExpiry)
+        .put(
+            key.clone(),
+            of,
+            answer.clone(),
+            KeyBinding::UntilExpiry,
+            &ReservedBy("me".into()),
+        )
         .await;
     let open = rx.try_recv().expect("it was sealed");
     assert_eq!(open.difference(&ours).count(), 1, "{open:?}");
@@ -2190,7 +2199,9 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
     assert_eq!(t.left(old).await.answers, 1);
     t.drain(e.keys(), 8).await;
     assert_eq!(t.left(old).await.answers, 0);
-    let again = cache.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    let again = cache
+        .claim(&key, &of, KeyBinding::UntilExpiry, &ReservedBy("me".into()))
+        .await;
     assert_eq!(again, ReplayClaim::Hit(answer));
 }
 

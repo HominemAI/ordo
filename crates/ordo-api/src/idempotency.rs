@@ -39,14 +39,24 @@
 //! or a payload mismatch. The loser of the race never executes; it waits for
 //! the winner's outcome and replays it.
 //!
-//! **A reservation expires.** A winner that crashes mid-execution — process
-//! killed, pod evicted — leaves a pending marker nobody will ever complete.
-//! Without a timeout that key is dead forever, which converts a crash into a
-//! permanent denial of service against one caller's retry. So a reservation
-//! older than [`DEFAULT_RESERVATION_TIMEOUT_SECS`] is takeable by the next
-//! caller: the promise degrades from "exactly once" to "at most twice, and
-//! only after a crash", which is the honest bound and is stated rather than
-//! hidden.
+//! **A reservation is kept alive by the call that made it.** That call names
+//! itself with a [`ReservedBy`], and only it completes, refreshes or frees the
+//! reservation. While its op runs, however long, it refreshes it
+//! ([`ReplayCache::keep`], every third of the timeout).
+//!
+//! **A reservation nobody keeps expires.** A winner that crashes mid-execution
+//! (process killed, pod evicted, its caller hung up) leaves a pending marker
+//! nobody will ever complete, and without a timeout that key is dead forever.
+//! So one that was not refreshed for [`DEFAULT_RESERVATION_TIMEOUT_SECS`] is
+//! takeable by the next caller.
+//!
+//! **What is still possible: a second run.** The effect commits before the key
+//! is marked. Where the mark is never made, the next caller takes the key after
+//! the timeout and cannot know that the effect was made. The process died in
+//! between, the caller hung up, or the statement that marks the key failed. An
+//! op that answers an error frees its key at once, whatever it had done by then.
+//! For a write of a program the `$replay` journal knows, and nothing runs twice.
+//! For a function and a platform op nothing does, and it runs again.
 //!
 //! # What the Postgres-backed implementation must do
 //!
@@ -134,14 +144,30 @@ use crate::spec::{BoundParams, OpSpec};
 /// Default entry lifetime: 24h, the window an SDK retry plausibly spans.
 pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 
-/// How long a reservation may be held before another caller may take it over.
-/// Long enough that no honest execution is ever displaced, short enough that a
-/// crashed winner does not park a key for a day.
+/// How long a reservation stands without a refresh before another caller may
+/// take it over. A crashed winner holds its key for this long.
 pub const DEFAULT_RESERVATION_TIMEOUT_SECS: u64 = 60;
 
 /// Default entry cap. Eviction is oldest-first; a dropped entry costs a
 /// re-execution, never a wrong answer.
 pub const DEFAULT_MAX_ENTRIES: usize = 10_000;
+
+/// Which call made a reservation: a token of one attempt, made before it claims.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReservedBy(pub String);
+
+impl ReservedBy {
+    /// A token no other attempt has.
+    pub fn unique() -> ReservedBy {
+        ReservedBy(ordo_identity::federation::random_secret())
+    }
+}
+
+/// How often a call refreshes its reservation that expires after `timeout`: a
+/// third of it, so 2 refreshes may fail.
+pub fn keep_every(timeout: std::time::Duration) -> std::time::Duration {
+    timeout / 3
+}
 
 /// Everything that must match before a stored response may be handed back.
 /// Space and principal are *part of the key*, not a check after the fact —
@@ -306,9 +332,25 @@ pub trait ReplayCache: Send + Sync {
         key: &ReplayKey,
         fingerprint: &RequestFingerprint,
         binding: KeyBinding,
+        reserved_by: &ReservedBy,
     ) -> ReplayClaim;
 
-    /// Complete the reservation with the outcome to replay.
+    /// Refresh the reservation `reserved_by` made. `Ok(false)`: it is gone, or another
+    /// call's.
+    async fn keep(
+        &self,
+        key: &ReplayKey,
+        reserved_by: &ReservedBy,
+    ) -> Result<bool, ordo_fault::FaultClass>;
+
+    /// How often to [`ReplayCache::keep`] ([`keep_every`]).
+    fn keep_every(&self) -> std::time::Duration;
+
+    /// Complete the reservation `reserved_by` made with the outcome to replay. A
+    /// reservation another caller took over is that one's to complete, and is
+    /// left alone. A [`KeyBinding::Permanent`] outcome that cannot be stored
+    /// still marks its key as used.
+    ///
     /// `#[must_use]` because this returns a future once the trait is async,
     /// and dropping it is silent: the reservation is never completed, so the
     /// caller's own retry sees a live reservation and answers
@@ -321,14 +363,15 @@ pub trait ReplayCache: Send + Sync {
         fingerprint: RequestFingerprint,
         response: StoredResponse,
         binding: KeyBinding,
+        reserved_by: &ReservedBy,
     );
 
-    /// Release a reservation whose outcome is **not** storable (validation
+    /// Release the reservation `reserved_by` made, whose outcome is **not** storable (validation
     /// noise, `not_found`, `access_guard`, `internal`): the retry must re-run
     /// against current state, so the key must be free immediately rather than
     /// parked until the reservation timeout.
     #[must_use = "the reservation is only released when this future is awaited"]
-    async fn abandon(&self, key: &ReplayKey);
+    async fn abandon(&self, key: &ReplayKey, reserved_by: &ReservedBy);
 }
 
 /// One key's state. A reservation and a finished response are the same slot at
@@ -340,6 +383,7 @@ enum Slot {
     Pending {
         fingerprint: RequestFingerprint,
         reserved_at: u64,
+        reserved_by: ReservedBy,
     },
     /// Finished; ages out at the TTL.
     Done {
@@ -399,9 +443,7 @@ impl MemoryReplayCache {
         }
     }
 
-    /// Narrow (or widen) how long a reservation survives without completion.
-    /// A deployment whose slowest op outlives the default must raise this, or
-    /// a second caller will take over a reservation that is still live.
+    /// Narrow (or widen) how long a reservation survives without a refresh.
     pub fn with_reservation_timeout(mut self, secs: u64) -> Self {
         self.reservation_timeout_secs = secs;
         self
@@ -444,6 +486,11 @@ impl MemoryReplayCache {
         order.retain(|k| slots.contains_key(k));
     }
 
+    /// Whether `key` is reserved, and by `reserved_by`.
+    fn holds(inner: &Inner, key: &ReplayKey, reserved_by: &ReservedBy) -> bool {
+        matches!(inner.slots.get(key), Some(Slot::Pending { reserved_by: by, .. }) if by == reserved_by)
+    }
+
     /// Evict oldest-first until one more slot fits under the cap.
     fn make_room(inner: &mut Inner, max_entries: usize) {
         while inner.slots.len() >= max_entries {
@@ -464,6 +511,7 @@ impl ReplayCache for MemoryReplayCache {
         key: &ReplayKey,
         fingerprint: &RequestFingerprint,
         _binding: KeyBinding,
+        reserved_by: &ReservedBy,
     ) -> ReplayClaim {
         let now = (self.clock)();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -514,6 +562,7 @@ impl ReplayCache for MemoryReplayCache {
                     Slot::Pending {
                         fingerprint: *fingerprint,
                         reserved_at: now,
+                        reserved_by: reserved_by.clone(),
                     },
                 );
                 inner.order.push_back(key.clone());
@@ -522,16 +571,41 @@ impl ReplayCache for MemoryReplayCache {
         }
     }
 
+    async fn keep(
+        &self,
+        key: &ReplayKey,
+        reserved_by: &ReservedBy,
+    ) -> Result<bool, ordo_fault::FaultClass> {
+        let now = (self.clock)();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let held = Self::holds(&inner, key, reserved_by);
+        if let (true, Some(Slot::Pending { reserved_at, .. })) = (held, inner.slots.get_mut(key)) {
+            *reserved_at = now;
+        }
+        Ok(held)
+    }
+
+    fn keep_every(&self) -> std::time::Duration {
+        keep_every(std::time::Duration::from_secs(
+            self.reservation_timeout_secs,
+        ))
+    }
+
     async fn put(
         &self,
         key: ReplayKey,
         fingerprint: RequestFingerprint,
         response: StoredResponse,
         binding: KeyBinding,
+        reserved_by: &ReservedBy,
     ) {
         let now = (self.clock)();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.purge_expired(&mut inner, now);
+        // Another caller's reservation, or its answer.
+        if inner.slots.contains_key(&key) && !Self::holds(&inner, &key, reserved_by) {
+            return;
+        }
         if !inner.slots.contains_key(&key) {
             Self::make_room(&mut inner, self.max_entries);
             inner.order.push_back(key.clone());
@@ -558,11 +632,11 @@ impl ReplayCache for MemoryReplayCache {
         }
     }
 
-    async fn abandon(&self, key: &ReplayKey) {
+    async fn abandon(&self, key: &ReplayKey, reserved_by: &ReservedBy) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Only a reservation is released. A finished entry is somebody's
         // answer and is never dropped by a later caller's failure.
-        if matches!(inner.slots.get(key), Some(Slot::Pending { .. })) {
+        if Self::holds(&inner, key, reserved_by) {
             inner.slots.remove(key);
             inner.order.retain(|k| k != key);
         }
@@ -584,6 +658,11 @@ mod tests {
         }
     }
 
+    /// The one caller of a test with no second one.
+    fn me() -> ReservedBy {
+        ReservedBy("me".into())
+    }
+
     fn fp(byte: u8) -> RequestFingerprint {
         RequestFingerprint([byte; 32])
     }
@@ -597,8 +676,8 @@ mod tests {
 
     /// Store a finished entry the way a winner would: reserve, then put.
     async fn store(cache: &MemoryReplayCache, k: ReplayKey, f: RequestFingerprint, b: KeyBinding) {
-        assert_eq!(cache.claim(&k, &f, b).await, ReplayClaim::Reserved);
-        cache.put(k, f, response(), b).await;
+        assert_eq!(cache.claim(&k, &f, b, &me()).await, ReplayClaim::Reserved);
+        cache.put(k, f, response(), b, &me()).await;
     }
 
     #[tokio::test]
@@ -611,7 +690,7 @@ mod tests {
         // replay that used to hand over the victim's response.
         assert_eq!(
             cache
-                .claim(&key("usr_attacker"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_attacker"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved
         );
@@ -622,14 +701,14 @@ mod tests {
         };
         assert_eq!(
             cache
-                .claim(&other_space, &fp(1), KeyBinding::UntilExpiry)
+                .claim(&other_space, &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved
         );
         // The owner replays.
         assert_eq!(
             cache
-                .claim(&key("usr_victim"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_victim"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Hit(response())
         );
@@ -641,7 +720,7 @@ mod tests {
         store(&cache, key("usr_a"), fp(1), KeyBinding::UntilExpiry).await;
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(2), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(2), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Mismatch
         );
@@ -658,7 +737,7 @@ mod tests {
         now.store(1_059, Ordering::SeqCst);
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Hit(response())
         );
@@ -667,11 +746,11 @@ mod tests {
         // — and reserving is what a first attempt does.
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved
         );
-        cache.abandon(&key("usr_a")).await;
+        cache.abandon(&key("usr_a"), &me()).await;
         assert_eq!(
             cache.len(),
             0,
@@ -691,13 +770,17 @@ mod tests {
         let mut oldest = key("usr_a");
         oldest.key = "k-0".into();
         assert_eq!(
-            cache.claim(&oldest, &fp(1), KeyBinding::UntilExpiry).await,
+            cache
+                .claim(&oldest, &fp(1), KeyBinding::UntilExpiry, &me())
+                .await,
             ReplayClaim::Reserved
         );
         let mut newest = key("usr_a");
         newest.key = "k-4".into();
         assert_eq!(
-            cache.claim(&newest, &fp(1), KeyBinding::UntilExpiry).await,
+            cache
+                .claim(&newest, &fp(1), KeyBinding::UntilExpiry, &me())
+                .await,
             ReplayClaim::Hit(response())
         );
     }
@@ -739,14 +822,14 @@ mod tests {
         let cache = MemoryReplayCache::new();
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved,
             "the winner reserves before executing"
         );
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::InFlight,
             "the loser must wait, not reserve a second execution"
@@ -779,6 +862,7 @@ mod tests {
                         &key("usr_a"),
                         &fp(1),
                         KeyBinding::UntilExpiry,
+                        &me(),
                     ));
                     match claim {
                         ReplayClaim::Reserved => reserved.fetch_add(1, Ordering::SeqCst),
@@ -802,22 +886,28 @@ mod tests {
         let cache = MemoryReplayCache::new();
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved
         );
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::InFlight
         );
         cache
-            .put(key("usr_a"), fp(1), response(), KeyBinding::UntilExpiry)
+            .put(
+                key("usr_a"),
+                fp(1),
+                response(),
+                KeyBinding::UntilExpiry,
+                &me(),
+            )
             .await;
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Hit(response()),
             "the loser gets the winner's answer, not its own execution"
@@ -829,13 +919,13 @@ mod tests {
         let cache = MemoryReplayCache::new();
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved
         );
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(2), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(2), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Mismatch,
             "waiting for a response to a different question answers the wrong one"
@@ -853,14 +943,14 @@ mod tests {
         // The winner reserves and never returns.
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved
         );
         now.store(1_029, Ordering::SeqCst);
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::InFlight,
             "inside the timeout the holder is still presumed live"
@@ -868,7 +958,7 @@ mod tests {
         now.store(1_030, Ordering::SeqCst);
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved,
             "a stale reservation is takeable — a crash must not park the key"
@@ -880,25 +970,31 @@ mod tests {
         let cache = MemoryReplayCache::new();
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved
         );
-        cache.abandon(&key("usr_a")).await;
+        cache.abandon(&key("usr_a"), &me()).await;
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved,
             "an unstorable outcome releases the key rather than parking it"
         );
         cache
-            .put(key("usr_a"), fp(1), response(), KeyBinding::UntilExpiry)
+            .put(
+                key("usr_a"),
+                fp(1),
+                response(),
+                KeyBinding::UntilExpiry,
+                &me(),
+            )
             .await;
-        cache.abandon(&key("usr_a")).await;
+        cache.abandon(&key("usr_a"), &me()).await;
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Hit(response()),
             "abandon releases reservations, never a finished answer"
@@ -920,7 +1016,7 @@ mod tests {
         // Same key, same payload: made already, and not made again.
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(1), KeyBinding::Permanent)
+                .claim(&key("usr_a"), &fp(1), KeyBinding::Permanent, &me())
                 .await,
             ReplayClaim::Applied
         );
@@ -928,7 +1024,7 @@ mod tests {
         // row. Refused, permanently, with no CAS available to catch it.
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(2), KeyBinding::Permanent)
+                .claim(&key("usr_a"), &fp(2), KeyBinding::Permanent, &me())
                 .await,
             ReplayClaim::Mismatch
         );
@@ -944,10 +1040,47 @@ mod tests {
         now.store(2_000, Ordering::SeqCst);
         assert_eq!(
             cache
-                .claim(&key("usr_a"), &fp(2), KeyBinding::UntilExpiry)
+                .claim(&key("usr_a"), &fp(2), KeyBinding::UntilExpiry, &me())
                 .await,
             ReplayClaim::Reserved,
             "no row was created, so there is nothing to converge onto"
         );
+    }
+
+    /// A reservation that is kept alive is not taken over. One that was taken
+    /// over is not the first call's any more: neither its answer nor its
+    /// failure touches the key.
+    #[tokio::test]
+    async fn only_the_call_that_reserved_completes_keeps_or_frees_it() {
+        let now = Arc::new(AtomicU64::new(1_000));
+        let clock = now.clone();
+        let cache = MemoryReplayCache::with_bounds(DEFAULT_TTL_SECS, 8)
+            .with_reservation_timeout(30)
+            .with_clock(move || clock.load(Ordering::SeqCst));
+        let (a, b) = (ReservedBy("a".into()), ReservedBy("b".into()));
+        let (k, of) = (key("usr_a"), fp(1));
+        let claim = |by: &ReservedBy| {
+            let (cache, k, by) = (&cache, &k, by.clone());
+            async move { cache.claim(k, &of, KeyBinding::Permanent, &by).await }
+        };
+        assert_eq!(claim(&a).await, ReplayClaim::Reserved);
+        now.store(1_020, Ordering::SeqCst);
+        assert_eq!(cache.keep(&k, &a).await, Ok(true));
+        assert_eq!(cache.keep(&k, &b).await, Ok(false));
+        now.store(1_045, Ordering::SeqCst);
+        assert_eq!(claim(&b).await, ReplayClaim::InFlight, "it was kept");
+        now.store(1_050, Ordering::SeqCst);
+        assert_eq!(claim(&b).await, ReplayClaim::Reserved);
+
+        cache.abandon(&k, &a).await;
+        cache
+            .put(k.clone(), of, response(), KeyBinding::Permanent, &a)
+            .await;
+        assert_eq!(cache.keep(&k, &a).await, Ok(false));
+        assert_eq!(claim(&a).await, ReplayClaim::InFlight, "it is b's");
+        cache
+            .put(k.clone(), of, response(), KeyBinding::Permanent, &b)
+            .await;
+        assert_eq!(claim(&a).await, ReplayClaim::Hit(response()));
     }
 }

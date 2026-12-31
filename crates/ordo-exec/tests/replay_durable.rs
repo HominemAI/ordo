@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ordo_api::idempotency::{
-    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
+    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy, StoredResponse,
 };
 use ordo_conformance::Pg;
 use ordo_crypto::custody::{KeyProvider, TestProvider};
@@ -78,6 +78,11 @@ fn key(k: &str) -> ReplayKey {
     }
 }
 
+/// The one caller of a test with no second one.
+fn me() -> ReservedBy {
+    ReservedBy("me".into())
+}
+
 fn fp(n: u8) -> RequestFingerprint {
     RequestFingerprint([n; 32])
 }
@@ -101,17 +106,18 @@ async fn a_stored_response_survives_the_process_that_stored_it() {
         let c = cache_with(db, custody.clone()).await;
         reset(db, "k1").await;
         assert_eq!(
-            c.claim(&key("k1"), &fp(1), KeyBinding::UntilExpiry).await,
+            c.claim(&key("k1"), &fp(1), KeyBinding::UntilExpiry, &me())
+                .await,
             ReplayClaim::Reserved
         );
-        c.put(key("k1"), fp(1), resp(), KeyBinding::UntilExpiry)
+        c.put(key("k1"), fp(1), resp(), KeyBinding::UntilExpiry, &me())
             .await;
         // Drop everything: pool, connections, in-process state.
     }
 
     let fresh = cache_with(db, custody).await;
     match fresh
-        .claim(&key("k1"), &fp(1), KeyBinding::UntilExpiry)
+        .claim(&key("k1"), &fp(1), KeyBinding::UntilExpiry, &me())
         .await
     {
         ReplayClaim::Hit(s) => {
@@ -133,9 +139,10 @@ async fn exactly_one_of_two_connections_reserves() {
     reset(db, "k2").await;
 
     let (k, f) = (key("k2"), fp(1));
+    let (by_a, by_b) = (ReservedBy::unique(), ReservedBy::unique());
     let (ra, rb) = tokio::join!(
-        a.claim(&k, &f, KeyBinding::UntilExpiry),
-        b.claim(&k, &f, KeyBinding::UntilExpiry)
+        a.claim(&k, &f, KeyBinding::UntilExpiry, &by_a),
+        b.claim(&k, &f, KeyBinding::UntilExpiry, &by_b)
     );
     let reserved = [&ra, &rb]
         .into_iter()
@@ -156,15 +163,17 @@ async fn a_changed_payload_is_a_mismatch_not_a_replay() {
     let a = cache(db).await;
     reset(db, "k3").await;
     assert_eq!(
-        a.claim(&key("k3"), &fp(1), KeyBinding::UntilExpiry).await,
+        a.claim(&key("k3"), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::Reserved
     );
-    a.put(key("k3"), fp(1), resp(), KeyBinding::UntilExpiry)
+    a.put(key("k3"), fp(1), resp(), KeyBinding::UntilExpiry, &me())
         .await;
 
     let b = cache(db).await;
     assert_eq!(
-        b.claim(&key("k3"), &fp(2), KeyBinding::UntilExpiry).await,
+        b.claim(&key("k3"), &fp(2), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::Mismatch,
         "a different payload under a used key can never be answered"
     );
@@ -179,19 +188,22 @@ async fn a_crashed_winner_does_not_park_the_key_forever() {
     let c = cache(db).await; // 1s reservation timeout
     reset(db, "k4").await;
     assert_eq!(
-        c.claim(&key("k4"), &fp(1), KeyBinding::UntilExpiry).await,
+        c.claim(&key("k4"), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::Reserved
     );
     // …and now the winner "crashes": it never puts and never abandons.
     assert_eq!(
-        c.claim(&key("k4"), &fp(1), KeyBinding::UntilExpiry).await,
+        c.claim(&key("k4"), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::InFlight,
         "while the holder is live, nobody else may execute"
     );
 
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
-        c.claim(&key("k4"), &fp(1), KeyBinding::UntilExpiry).await,
+        c.claim(&key("k4"), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::Reserved,
         "past the timeout the key is takeable — at most twice, and only \
          after a crash, which is the honest bound"
@@ -207,8 +219,9 @@ async fn the_stored_response_is_not_readable_from_the_table() {
     let db = "ordo_idem_sealed";
     let c = cache(db).await;
     reset(db, "k5").await;
-    c.claim(&key("k5"), &fp(1), KeyBinding::UntilExpiry).await;
-    c.put(key("k5"), fp(1), resp(), KeyBinding::UntilExpiry)
+    c.claim(&key("k5"), &fp(1), KeyBinding::UntilExpiry, &me())
+        .await;
+    c.put(key("k5"), fp(1), resp(), KeyBinding::UntilExpiry, &me())
         .await;
 
     let p = pool(db).await;
@@ -224,7 +237,10 @@ async fn the_stored_response_is_not_readable_from_the_table() {
 
     // …and it is genuinely the same response coming back, so the sealing is
     // not achieved by storing nothing useful.
-    match c.claim(&key("k5"), &fp(1), KeyBinding::UntilExpiry).await {
+    match c
+        .claim(&key("k5"), &fp(1), KeyBinding::UntilExpiry, &me())
+        .await
+    {
         ReplayClaim::Hit(s) => assert_eq!(s.body, resp().body),
         other => panic!("{other:?}"),
     }
@@ -238,12 +254,14 @@ async fn abandon_frees_the_key_at_once() {
     let c = cache(db).await;
     reset(db, "k6").await;
     assert_eq!(
-        c.claim(&key("k6"), &fp(1), KeyBinding::UntilExpiry).await,
+        c.claim(&key("k6"), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::Reserved
     );
-    c.abandon(&key("k6")).await;
+    c.abandon(&key("k6"), &me()).await;
     assert_eq!(
-        c.claim(&key("k6"), &fp(1), KeyBinding::UntilExpiry).await,
+        c.claim(&key("k6"), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::Reserved,
         "an abandoned key is free now, not in a minute"
     );
@@ -261,15 +279,18 @@ async fn a_response_moved_to_another_record_does_not_replay() {
     for k in ["k7a", "k7b"] {
         reset(db, k).await;
         assert_eq!(
-            c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await,
+            c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry, &me())
+                .await,
             ReplayClaim::Reserved
         );
-        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry).await;
+        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry, &me())
+            .await;
     }
     for k in ["k7a", "k7b"] {
         assert!(
             matches!(
-                c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await,
+                c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry, &me())
+                    .await,
                 ReplayClaim::Hit(_)
             ),
             "{k} replays its own response"
@@ -287,13 +308,15 @@ async fn a_response_moved_to_another_record_does_not_replay() {
 
     assert!(
         !matches!(
-            c.claim(&key("k7b"), &fp(1), KeyBinding::UntilExpiry).await,
+            c.claim(&key("k7b"), &fp(1), KeyBinding::UntilExpiry, &me())
+                .await,
             ReplayClaim::Hit(_)
         ),
         "a response sealed for one record must not replay from another"
     );
     assert!(matches!(
-        c.claim(&key("k7a"), &fp(1), KeyBinding::UntilExpiry).await,
+        c.claim(&key("k7a"), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await,
         ReplayClaim::Hit(_)
     ));
 }
@@ -312,7 +335,7 @@ async fn a_claim_on_a_database_that_is_gone_is_unavailable_not_in_flight() {
     let c = PgReplayCache::new(pool(&pg.db).await, keys());
     c.ensure_table().await.expect("platform table");
     assert_eq!(
-        c.claim(&key("k-before"), &fp(1), KeyBinding::UntilExpiry)
+        c.claim(&key("k-before"), &fp(1), KeyBinding::UntilExpiry, &me())
             .await,
         ReplayClaim::Reserved,
         "the cache works before the database goes"
@@ -327,7 +350,7 @@ async fn a_claim_on_a_database_that_is_gone_is_unavailable_not_in_flight() {
         .expect("drop the cache's database");
 
     let claim = c
-        .claim(&key("k-once"), &fp(1), KeyBinding::UntilExpiry)
+        .claim(&key("k-once"), &fp(1), KeyBinding::UntilExpiry, &me())
         .await;
     assert!(
         matches!(claim, ReplayClaim::Unavailable(_)),
@@ -365,10 +388,13 @@ async fn answers_past_the_window_are_deleted_and_the_others_still_replay() {
     let p = pool(db).await;
     p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
     for k in ["old", "crashed", "kept"] {
-        let claimed = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        let claimed = c
+            .claim(&key(k), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await;
         assert_eq!(claimed, ReplayClaim::Reserved);
         if k != "crashed" {
-            c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry).await;
+            c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry, &me())
+                .await;
         }
     }
     age(&p, "old", 3700).await;
@@ -383,9 +409,13 @@ async fn answers_past_the_window_are_deleted_and_the_others_still_replay() {
     assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 0);
     assert_eq!(stored(&p).await, ["kept"]);
 
-    let kept = c.claim(&key("kept"), &fp(1), KeyBinding::UntilExpiry).await;
+    let kept = c
+        .claim(&key("kept"), &fp(1), KeyBinding::UntilExpiry, &me())
+        .await;
     assert_eq!(kept, ReplayClaim::Hit(resp()));
-    let gone = c.claim(&key("old"), &fp(2), KeyBinding::UntilExpiry).await;
+    let gone = c
+        .claim(&key("old"), &fp(2), KeyBinding::UntilExpiry, &me())
+        .await;
     assert_eq!(gone, ReplayClaim::Reserved);
 }
 
@@ -428,8 +458,10 @@ async fn an_expired_answer_is_reserved_anew_whether_it_opens_or_not() {
     let p = pool(db).await;
     p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
     for k in ["opens", "shut"] {
-        c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
-        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry).await;
+        c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await;
+        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry, &me())
+            .await;
     }
     p.rows(
         "UPDATE \"$idempotency\" SET \"response\" = decode('01' || repeat('00', 60), 'hex') \
@@ -437,34 +469,48 @@ async fn an_expired_answer_is_reserved_anew_whether_it_opens_or_not() {
     )
     .await
     .expect("damaged");
-    let shut = c.claim(&key("shut"), &fp(1), KeyBinding::UntilExpiry).await;
+    let shut = c
+        .claim(&key("shut"), &fp(1), KeyBinding::UntilExpiry, &me())
+        .await;
     assert_eq!(shut, ReplayClaim::InFlight, "inside the window");
     for k in ["opens", "shut"] {
         age(&p, k, 3700).await;
-        let first = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        let first = c
+            .claim(&key(k), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await;
         assert_eq!(first, ReplayClaim::Reserved, "{k}");
-        let second = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        let second = c
+            .claim(&key(k), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await;
         assert_eq!(second, ReplayClaim::InFlight, "{k}: one caller has it");
-        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry).await;
-        let third = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry, &me())
+            .await;
+        let third = c
+            .claim(&key(k), &fp(1), KeyBinding::UntilExpiry, &me())
+            .await;
         assert_eq!(third, ReplayClaim::Hit(resp()), "{k}: a window of its own");
     }
 }
 
-/// A call that ran for longer than the window keeps its answer, though the
-/// sweep took its reservation.
+/// The sweep takes a reservation nobody kept, and none that is kept. The answer
+/// of a call whose reservation it took all the same is still stored.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_is_stored_though_its_reservation_was_swept() {
+async fn the_sweep_leaves_a_kept_reservation_and_takes_a_left_one() {
     let db = "ordo_idem_long_call";
     let c = cache(db).await;
     let p = pool(db).await;
     p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
-    c.claim(&key("k"), &fp(1), KeyBinding::UntilExpiry).await;
+    let (k, of, by) = (key("k"), fp(1), me());
+    c.claim(&k, &of, KeyBinding::Permanent, &by).await;
+    age(&p, "k", 3700).await;
+    assert_eq!(c.keep(&k, &by).await, Ok(true));
+    assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 0);
     age(&p, "k", 3700).await;
     assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 1);
-    c.put(key("k"), fp(1), resp(), KeyBinding::UntilExpiry)
+    assert_eq!(c.keep(&k, &by).await, Ok(false));
+    c.put(k.clone(), of, resp(), KeyBinding::Permanent, &by)
         .await;
-    let again = c.claim(&key("k"), &fp(1), KeyBinding::UntilExpiry).await;
+    let again = c.claim(&k, &of, KeyBinding::Permanent, &by).await;
     assert_eq!(again, ReplayClaim::Hit(resp()));
 }
 
@@ -479,11 +525,15 @@ async fn a_creating_key_past_the_window_is_applied_and_never_reserved() {
     p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
     let claim = |k: &'static str, of: u8| {
         let c = &c;
-        async move { c.claim(&key(k), &fp(of), KeyBinding::Permanent).await }
+        async move {
+            c.claim(&key(k), &fp(of), KeyBinding::Permanent, &me())
+                .await
+        }
     };
     for k in ["made", "shut"] {
         assert_eq!(claim(k, 1).await, ReplayClaim::Reserved);
-        c.put(key(k), fp(1), resp(), KeyBinding::Permanent).await;
+        c.put(key(k), fp(1), resp(), KeyBinding::Permanent, &me())
+            .await;
         assert_eq!(claim(k, 1).await, ReplayClaim::Hit(resp()));
     }
     p.rows(
@@ -514,7 +564,7 @@ async fn a_creating_key_past_the_window_is_applied_and_never_reserved() {
     // A longer window set later brings no answer back, and frees no key.
     let longer = PgReplayCache::new(p.clone(), keys()).with_bounds(HOUR * 24, HOUR);
     let again = longer
-        .claim(&key("made"), &fp(1), KeyBinding::Permanent)
+        .claim(&key("made"), &fp(1), KeyBinding::Permanent, &me())
         .await;
     assert_eq!(again, ReplayClaim::Applied);
 }
@@ -527,10 +577,106 @@ async fn a_creating_reservation_nobody_completed_is_taken_over() {
     let c = cache(db).await;
     let p = pool(db).await;
     p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
-    let (k, of) = (key("k"), fp(1));
-    let claim = || c.claim(&k, &of, KeyBinding::Permanent);
+    let (k, of, by) = (key("k"), fp(1), me());
+    let claim = || c.claim(&k, &of, KeyBinding::Permanent, &by);
     assert_eq!(claim().await, ReplayClaim::Reserved);
     assert_eq!(claim().await, ReplayClaim::InFlight);
     age(&p, "k", 5).await;
     assert_eq!(claim().await, ReplayClaim::Reserved);
+}
+
+/// A call that is alive keeps its reservation past the timeout. One that is
+/// not loses it, and then neither its answer, nor its refusal, nor a refresh
+/// touches the row of the caller that took it over.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_call_that_reserved_touches_its_row() {
+    let db = "ordo_idem_reserved_by";
+    let c = cache(db).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let (a, b) = (ReservedBy::unique(), ReservedBy::unique());
+    let (k, of) = (key("k"), fp(1));
+    let claim = |by: &ReservedBy| {
+        let (c, k, of, by) = (&c, &k, &of, by.clone());
+        async move { c.claim(k, of, KeyBinding::Permanent, &by).await }
+    };
+    assert_eq!(claim(&a).await, ReplayClaim::Reserved);
+    let kept = "SELECT \"permanent\" FROM \"$idempotency\"";
+    assert_eq!(p.rows(kept).await.unwrap(), [[Some("t".to_string())]]);
+    age(&p, "k", 5).await;
+    assert_eq!(c.keep(&k, &a).await, Ok(true));
+    assert_eq!(claim(&b).await, ReplayClaim::InFlight, "a is alive");
+    age(&p, "k", 5).await;
+    assert_eq!(claim(&b).await, ReplayClaim::Reserved, "a is gone");
+
+    let late = StoredResponse {
+        status: 409,
+        body: json!({"late": true}),
+    };
+    let put = |of: RequestFingerprint, answer: StoredResponse, by: &ReservedBy| {
+        let (c, k, by) = (&c, k.clone(), by.clone());
+        async move { c.put(k, of, answer, KeyBinding::Permanent, &by).await }
+    };
+    assert_eq!(c.keep(&k, &a).await, Ok(false));
+    c.abandon(&k, &a).await;
+    put(fp(2), late.clone(), &a).await;
+    assert_eq!(claim(&a).await, ReplayClaim::InFlight, "it is b's");
+    put(of, resp(), &b).await;
+    put(fp(2), late, &a).await;
+    assert_eq!(claim(&a).await, ReplayClaim::Hit(resp()));
+}
+
+/// The effect was made and its answer cannot be sealed. A creating key is
+/// marked as used, with nothing sealed. Any other is free again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_cannot_be_sealed_still_binds_a_creating_key() {
+    let db = "ordo_idem_unsealed";
+    // No space has a key here.
+    let none = ordo_crypto::LocalKeyProvider::from_master(
+        [7; 32],
+        Box::new(ordo_crypto::custody::MemoryKeyStore::default()),
+    );
+    let c = cache_with(db, Arc::new(none)).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    for (k, binding, then) in [
+        ("creates", KeyBinding::Permanent, ReplayClaim::Applied),
+        ("other", KeyBinding::UntilExpiry, ReplayClaim::Reserved),
+    ] {
+        let k = key(k);
+        assert_eq!(
+            c.claim(&k, &fp(1), binding, &me()).await,
+            ReplayClaim::Reserved
+        );
+        c.put(k.clone(), fp(1), resp(), binding, &me()).await;
+        assert_eq!(c.claim(&k, &fp(1), binding, &me()).await, then);
+        let other = c.claim(&k, &fp(2), binding, &me()).await;
+        assert_eq!(other, ReplayClaim::Mismatch);
+    }
+    let sealed = "SELECT 1 FROM \"$idempotency\" WHERE \"response\" IS NOT NULL";
+    assert!(p.rows(sealed).await.unwrap().is_empty());
+}
+
+/// The sweep reads an index of what it may take, not the keys it keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_reads_its_index() {
+    let db = "ordo_idem_index";
+    let _ = cache(db).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    p.rows(
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"reserved_at\", \"stored_at\", \"permanent\") \
+         SELECT 'conformance', 'usr_a', 'op', n::text, 'f', 'done', \
+           now() - interval '2 hours', now() - interval '2 hours', true \
+         FROM generate_series(1, 5000) n",
+    )
+    .await
+    .expect("kept keys");
+    p.rows("ANALYZE \"$idempotency\"").await.expect("analyzed");
+    for page in ordo_exec::replay_cache::sweep_pages(HOUR, 1000) {
+        let plan = p.rows(&format!("EXPLAIN {page}")).await.expect("a plan");
+        let plan = format!("{plan:?}");
+        assert!(plan.contains("$idempotency_sweep"), "{plan}");
+    }
 }

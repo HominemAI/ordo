@@ -44,6 +44,14 @@ pub const SET_GRANTEE: &str = "std.space.setGrantee";
 /// The space's list.
 pub const GRANTEES: &str = "std.space.grantees";
 
+ordo_api::op_enum! {
+    /// This module's ops, in the order of [`specs`].
+    enum GranteeListOp {
+        Set => SET_GRANTEE,
+        List => GRANTEES,
+    }
+}
+
 /// The audit act for a calling space let in.
 pub const LET_IN: &str = "grantee-let-in";
 /// The audit act for a calling space turned off.
@@ -356,8 +364,10 @@ impl SpaceGrantees {
         via: Option<Via<'_>>,
         at: u64,
     ) -> Result<(ExecResult, Outcome), ExecError> {
+        let op = GranteeListOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a grantee list op")))?;
         match op {
-            SET_GRANTEE => {
+            GranteeListOp::Set => {
                 let p = params(bound, via)?;
                 let row = Row {
                     grantee: p.grantee,
@@ -382,7 +392,7 @@ impl SpaceGrantees {
                     outcome,
                 ))
             }
-            GRANTEES => Ok((
+            GranteeListOp::List => Ok((
                 ExecResult {
                     position: None,
                     rows: self.list(space).await?.iter().map(Row::json).collect(),
@@ -390,9 +400,6 @@ impl SpaceGrantees {
                 },
                 Outcome::Unchanged,
             )),
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a grantee list op"
-            ))),
         }
     }
 }
@@ -516,29 +523,32 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        base(
-            SET_GRANTEE,
-            OpKind::Write,
-            vec![
-                param("grantee", ParamTy::Text { max_len: Some(63) }),
-                param(
-                    "from",
-                    ParamTy::Text {
-                        max_len: Some(ordo_identity::principal::MAX_SPACE_LEN as u32),
-                    },
-                ),
-                param("on", ParamTy::Bool),
-            ],
-            &["grantee", "from", "on", "by", "at", "outcome"],
-        ),
-        base(
-            GRANTEES,
-            OpKind::Read,
-            Vec::new(),
-            &["grantee", "from", "on", "by", "at"],
-        ),
-    ]
+    GranteeListOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            GranteeListOp::Set => base(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("grantee", ParamTy::Text { max_len: Some(63) }),
+                    param(
+                        "from",
+                        ParamTy::Text {
+                            max_len: Some(ordo_identity::principal::MAX_SPACE_LEN as u32),
+                        },
+                    ),
+                    param("on", ParamTy::Bool),
+                ],
+                &["grantee", "from", "on", "by", "at", "outcome"],
+            ),
+            GranteeListOp::List => base(
+                op.name(),
+                OpKind::Read,
+                Vec::new(),
+                &["grantee", "from", "on", "by", "at"],
+            ),
+        })
+        .collect()
 }
 
 #[cfg(test)]

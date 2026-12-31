@@ -74,6 +74,21 @@ pub use ordo_signin::profile_ops::{
     RESET_OP_ACCESS, SET_MEMBER_ACCESS, SET_OP_ACCESS,
 };
 
+ordo_api::op_enum! {
+    /// The ops, in the order of their specs.
+    enum ProfileOp {
+        Profile => PROFILE,
+        SetOpAccess => SET_OP_ACCESS,
+        ResetOpAccess => RESET_OP_ACCESS,
+        SetMemberAccess => SET_MEMBER_ACCESS,
+        CreateGroup => CREATE_GROUP,
+        AddToGroup => ADD_TO_GROUP,
+        RemoveFromGroup => REMOVE_FROM_GROUP,
+        DeleteGroup => DELETE_GROUP,
+        Groups => GROUPS,
+    }
+}
+
 // ── The tenants' rows, as the door reads them ─────────────────────────────
 
 /// Group links: `(space, group member id, member id)`.
@@ -282,33 +297,32 @@ impl ProfileOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = ProfileOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a profile command")))?;
         match op {
-            PROFILE => self.profile(space, bound).await,
-            SET_OP_ACCESS => self.set_op(space, bound, caller).await,
-            RESET_OP_ACCESS => self.reset_op(space, bound, caller).await,
-            SET_MEMBER_ACCESS => self.set_member(space, bound, caller).await,
-            CREATE_GROUP => {
+            ProfileOp::Profile => self.profile(space, bound).await,
+            ProfileOp::SetOpAccess => self.set_op(space, bound, caller).await,
+            ProfileOp::ResetOpAccess => self.reset_op(space, bound, caller).await,
+            ProfileOp::SetMemberAccess => self.set_member(space, bound, caller).await,
+            ProfileOp::CreateGroup => {
                 let name = required(bound, "name")?.to_string();
                 self.group(space, caller, Group::Create(name)).await
             }
-            ADD_TO_GROUP | REMOVE_FROM_GROUP => {
+            ProfileOp::AddToGroup | ProfileOp::RemoveFromGroup => {
                 let group = required(bound, "group")?.to_string();
                 let member = required(bound, "member")?.to_string();
-                let cmd = if op == ADD_TO_GROUP {
+                let cmd = if op == ProfileOp::AddToGroup {
                     Group::Add(group, member)
                 } else {
                     Group::Remove(group, member)
                 };
                 self.group(space, caller, cmd).await
             }
-            DELETE_GROUP => {
+            ProfileOp::DeleteGroup => {
                 let group = required(bound, "group")?.to_string();
                 self.group(space, caller, Group::Delete(group)).await
             }
-            GROUPS => self.groups(space).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a profile command"
-            ))),
+            ProfileOp::Groups => self.groups(space).await,
         }
     }
 
@@ -894,68 +908,71 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            PROFILE,
-            OpKind::Read,
-            vec![text("op", 256, false)],
-            &["op", "roles", "groups", "allow", "deny", "changed"],
-        ),
-        spec(
-            SET_OP_ACCESS,
-            OpKind::Write,
-            vec![
-                text("op", 256, true),
-                text("roles", 64, false),
-                text("groups", 4096, false),
-            ],
-            &["op", "roles", "groups", "outcome", "door"],
-        ),
-        spec(
-            RESET_OP_ACCESS,
-            OpKind::Write,
-            vec![text("op", 256, true)],
-            &["op", "outcome", "door"],
-        ),
-        spec(
-            SET_MEMBER_ACCESS,
-            OpKind::Write,
-            vec![
-                text("member", 256, true),
-                text("op", 256, true),
-                text("effect", 16, true),
-            ],
-            &["member", "op", "effect", "door"],
-        ),
-        spec(
-            CREATE_GROUP,
-            OpKind::Write,
-            vec![text("name", 480, true)],
-            &["group", "name", "outcome", "door"],
-        ),
-        spec(
-            ADD_TO_GROUP,
-            OpKind::Write,
-            vec![text("group", 256, true), text("member", 256, true)],
-            &["group", "member", "outcome", "door"],
-        ),
-        spec(
-            REMOVE_FROM_GROUP,
-            OpKind::Write,
-            vec![text("group", 256, true), text("member", 256, true)],
-            &["group", "member", "outcome", "door"],
-        ),
-        spec(
-            DELETE_GROUP,
-            OpKind::Write,
-            vec![text("group", 256, true)],
-            &["group", "outcome", "links", "door"],
-        ),
-        spec(
-            GROUPS,
-            OpKind::Read,
-            Vec::new(),
-            &["group", "name", "members"],
-        ),
-    ]
+    ProfileOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            ProfileOp::Profile => spec(
+                op.name(),
+                OpKind::Read,
+                vec![text("op", 256, false)],
+                &["op", "roles", "groups", "allow", "deny", "changed"],
+            ),
+            ProfileOp::SetOpAccess => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    text("op", 256, true),
+                    text("roles", 64, false),
+                    text("groups", 4096, false),
+                ],
+                &["op", "roles", "groups", "outcome", "door"],
+            ),
+            ProfileOp::ResetOpAccess => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("op", 256, true)],
+                &["op", "outcome", "door"],
+            ),
+            ProfileOp::SetMemberAccess => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    text("member", 256, true),
+                    text("op", 256, true),
+                    text("effect", 16, true),
+                ],
+                &["member", "op", "effect", "door"],
+            ),
+            ProfileOp::CreateGroup => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("name", 480, true)],
+                &["group", "name", "outcome", "door"],
+            ),
+            ProfileOp::AddToGroup => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("group", 256, true), text("member", 256, true)],
+                &["group", "member", "outcome", "door"],
+            ),
+            ProfileOp::RemoveFromGroup => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("group", 256, true), text("member", 256, true)],
+                &["group", "member", "outcome", "door"],
+            ),
+            ProfileOp::DeleteGroup => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("group", 256, true)],
+                &["group", "outcome", "links", "door"],
+            ),
+            ProfileOp::Groups => spec(
+                op.name(),
+                OpKind::Read,
+                Vec::new(),
+                &["group", "name", "members"],
+            ),
+        })
+        .collect()
 }

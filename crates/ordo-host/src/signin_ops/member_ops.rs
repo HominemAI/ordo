@@ -52,9 +52,20 @@ pub const SUSPEND: &str = "std.space.suspend";
 pub const REINSTATE: &str = "std.space.reinstate";
 pub const REMOVE: &str = "std.space.remove";
 
+ordo_api::op_enum! {
+    /// The commands, in the order of their specs.
+    enum MemberOp {
+        Admit => ADMIT,
+        SetRole => SET_ROLE,
+        Suspend => SUSPEND,
+        Reinstate => REINSTATE,
+        Remove => REMOVE,
+    }
+}
+
 /// Every command of this module, for registration and for the owner-only
 /// list.
-pub const OPS: [&str; 5] = [ADMIT, SET_ROLE, SUSPEND, REINSTATE, REMOVE];
+pub const OPS: [&str; 5] = MemberOp::NAMES;
 
 /// The roles a member can hold, defined with admission in sign-in.
 pub use ordo_signin::admission::ROLES;
@@ -397,15 +408,14 @@ impl MemberOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = MemberOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a membership command")))?;
         match op {
-            ADMIT => self.admit(space, bound, caller).await,
-            SET_ROLE => self.set_role(space, bound, caller).await,
-            SUSPEND => self.set_status(space, bound, caller, true).await,
-            REINSTATE => self.set_status(space, bound, caller, false).await,
-            REMOVE => self.remove(space, bound, caller).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a membership command"
-            ))),
+            MemberOp::Admit => self.admit(space, bound, caller).await,
+            MemberOp::SetRole => self.set_role(space, bound, caller).await,
+            MemberOp::Suspend => self.set_status(space, bound, caller, true).await,
+            MemberOp::Reinstate => self.set_status(space, bound, caller, false).await,
+            MemberOp::Remove => self.remove(space, bound, caller).await,
         }
     }
 
@@ -818,21 +828,24 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            ADMIT,
-            vec![
-                text("principal", 256, true),
-                text("role", 32, true),
-                text("display", 256, false),
-            ],
-        ),
-        spec(
-            SET_ROLE,
-            vec![text("member", 256, true), text("role", 32, true)],
-        ),
-        spec(SUSPEND, vec![text("member", 256, true)]),
-        spec(REINSTATE, vec![text("member", 256, true)]),
-        spec(REMOVE, vec![text("member", 256, true)]),
-    ]
+    MemberOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            MemberOp::Admit => spec(
+                op.name(),
+                vec![
+                    text("principal", 256, true),
+                    text("role", 32, true),
+                    text("display", 256, false),
+                ],
+            ),
+            MemberOp::SetRole => spec(
+                op.name(),
+                vec![text("member", 256, true), text("role", 32, true)],
+            ),
+            MemberOp::Suspend => spec(op.name(), vec![text("member", 256, true)]),
+            MemberOp::Reinstate => spec(op.name(), vec![text("member", 256, true)]),
+            MemberOp::Remove => spec(op.name(), vec![text("member", 256, true)]),
+        })
+        .collect()
 }

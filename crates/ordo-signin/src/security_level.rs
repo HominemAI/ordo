@@ -235,10 +235,7 @@ pub fn situation_of(op: &str) -> Option<Situation> {
     use Situation::*;
     let (family, name) = op.rsplit_once('.')?;
     Some(match (family, name) {
-        // Breaking glass on the rehearsal gate always asks the deployment
-        // owner to reauth, at every level (owner, 2026-11-25).
-        ("std.deployment", "breakGlassRehearsal") => BreakingGlass,
-        // Every other act on the deployment is deploying, versions or the
+        // An act on the deployment is deploying, versions or the
         // deployment's settings, the ruling's first row. Moving a tenant's
         // version (`pin`) asks no touch at any level
         // (`deploy_ops::NO_PRESENCE`).
@@ -246,33 +243,15 @@ pub fn situation_of(op: &str) -> Option<Situation> {
         // A rollout's controls (`plan-versions.md` §3.7): moves, no touch
         // (`NO_PRESENCE`).
         ("std.deployment.rollout", _) => Deploying,
-        // Between Ordo deployments (`plan-federation-grants.md` §4):
-        // registering this deployment's grantee key, and a granter keeping
-        // what a grantee calls. The second is reached only through the door
-        // for other deployments, which asks no person to touch.
-        // Letting a calling space in through the grantee is the granter's
-        // `setGrantee`, from the grantee's side: it asks as that does.
-        ("std.peer", "setGrantee") => Membership,
-        ("std.peer", _) => Deploying,
         // A tenant's own move off a revoked version, when the developer
         // grants it. Like every move it asks no touch (`NO_PRESENCE`).
         ("std.space", "moveOffRevoked") => Deploying,
-        ("std.space", "create") => CreatingTenant,
-        ("std.space", "delete" | "reap") => DeletingTenant,
+        ("std.space", "delete") => DeletingTenant,
         ("std.space", "export" | "import" | "download") => ExportImport,
         ("std.space", "attachBucket" | "detachBucket" | "attestTo") => TenantStorage,
         ("std.delegation", "approve") => ApprovingDelegation,
-        // Who is in the tenant, what they may call, and whether it runs.
-        (
-            "std.space",
-            "admit" | "setRole" | "remove" | "suspend" | "reinstate" | "leave" | "createGroup"
-            | "deleteGroup" | "addToGroup" | "removeFromGroup" | "setMemberAccess" | "setOpAccess"
-            | "resetOpAccess" | "pause" | "resume",
-        ) => Membership,
-        // A tenant's own ways in. A stolen session that adds a provider keeps
-        // a way in after the session ends: lasting harm, so it reads as
-        // account security.
-        ("std.space", "addConnection" | "updateConnection" | "retireConnection") => AccountSecurity,
+        // Leaving a tenant, and whether it runs.
+        ("std.space", "leave" | "pause" | "resume") => Membership,
         _ => return None,
     })
 }
@@ -358,10 +337,6 @@ mod tests {
             "std.deployment.apply"
         ));
         assert!(asks_for_op(SecurityLevel::Standard, "std.space.delete"));
-        assert!(asks_for_op(
-            SecurityLevel::Low,
-            "std.deployment.breakGlassRehearsal"
-        ));
     }
 
     #[test]

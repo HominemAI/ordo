@@ -32,6 +32,15 @@ use serde_json::json;
 
 pub const SET_ORIGINS: &str = "std.space.setOrigins";
 pub const ORIGINS: &str = "std.space.origins";
+
+ordo_api::op_enum! {
+    /// This module's ops, in the order of [`specs`].
+    enum OriginsOp {
+        Set => SET_ORIGINS,
+        List => ORIGINS,
+    }
+}
+
 pub const MAX_ENV: &str = "ORDO_CORS_TENANT_ORIGINS_MAX";
 /// The largest value `ORDO_CORS_TENANT_ORIGINS_MAX` takes.
 pub const MAX_CEILING: usize = 1000;
@@ -234,8 +243,10 @@ impl TenantOriginMap {
         caller: &str,
         at: u64,
     ) -> Result<ExecResult, ExecError> {
+        let op = OriginsOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a tenant origins op")))?;
         let list = match op {
-            SET_ORIGINS => {
+            OriginsOp::Set => {
                 let text = bound
                     .0
                     .get("origins")
@@ -243,12 +254,7 @@ impl TenantOriginMap {
                     .unwrap_or_default();
                 self.set(space, text, caller, at).await?
             }
-            ORIGINS => self.get(space),
-            other => {
-                return Err(ExecError::internal(format!(
-                    "`{other}` is not a tenant origins op"
-                )))
-            }
+            OriginsOp::List => self.get(space),
         };
         Ok(ExecResult {
             position: None,
@@ -298,18 +304,23 @@ pub fn specs() -> Vec<OpSpec> {
         cost: OpCost::default(),
     };
     let fields = ["origins", "max"];
-    let origins = ParamSpec {
-        name: "origins".to_string(),
-        ty: ParamTy::Text {
-            max_len: Some(8192),
-        },
-        required: true,
-        bounds: None,
-    };
-    vec![
-        base(SET_ORIGINS, OpKind::Write, vec![origins], &fields),
-        base(ORIGINS, OpKind::Read, Vec::new(), &fields),
-    ]
+    OriginsOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            OriginsOp::Set => {
+                let origins = ParamSpec {
+                    name: "origins".to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(8192),
+                    },
+                    required: true,
+                    bounds: None,
+                };
+                base(op.name(), OpKind::Write, vec![origins], &fields)
+            }
+            OriginsOp::List => base(op.name(), OpKind::Read, Vec::new(), &fields),
+        })
+        .collect()
 }
 
 #[cfg(test)]

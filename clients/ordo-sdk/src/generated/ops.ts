@@ -3622,8 +3622,8 @@ export type StdCategoriesPutRow = Readonly<Record<string, unknown>>;
 export type StdCategoriesPutParams = {
   /** `text` · fills `categories.name` */
   readonly name: string;
-  /** `id` · fills `categories.parent` · always written: pass the current value to keep it, or null to write the default (null clears it when the default is null) */
-  readonly parent: Ids.CategoriesId | null;
+  /** `id` · fills `categories.parent` · leave it out to keep the stored value; a new row takes its default or is empty · send null to empty it */
+  readonly parent?: Ids.CategoriesId | null;
 };
 
 /**
@@ -4134,9 +4134,9 @@ export type StdCustomersPutRow = Readonly<Record<string, unknown>>;
 export type StdCustomersPutParams = {
   /** `text` · fills `customers.name` */
   readonly name: string;
-  /** `text` · fills `customers.email` · always written: pass the current value to keep it, or null to write the default (null clears it when the default is null) */
-  readonly email: string | null;
-  /** `text` · fills `customers.tier` · has a default; omit to take it */
+  /** `text` · fills `customers.email` · part of the row's key: a put needs a value and cannot empty it */
+  readonly email: string;
+  /** `text` · fills `customers.tier` · leave it out to keep the stored value; a new row takes its default or is empty */
   readonly tier?: string;
 };
 
@@ -4744,7 +4744,7 @@ export type StdLedgerEntriesPutParams = {
   readonly owner: Ids.MembersId;
   /** `money` · fills `ledgerEntries.amount` */
   readonly amount: string;
-  /** `text` · fills `ledgerEntries.note` · has a default; omit to take it */
+  /** `text` · fills `ledgerEntries.note` · leave it out to keep the stored value; a new row takes its default or is empty */
   readonly note?: string;
 };
 

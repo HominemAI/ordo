@@ -249,6 +249,8 @@ impl FixtureExecutor {
                 continue;
             };
             let lit = match (&p.ty, v) {
+                // A derived `put`'s "given, empty" (`bind_params`).
+                (_, serde_json::Value::Null) => "null".to_string(),
                 // Money arrives as a decimal string in major units and is
                 // rendered as the literal the source would write; the
                 // binder converts it at the parameter's places (27ak).

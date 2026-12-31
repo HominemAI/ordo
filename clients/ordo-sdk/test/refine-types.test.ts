@@ -10,7 +10,7 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 
 import { MockDoor } from './harness.js';
-import { activeProducts, addAnonCustomer, memoDigest, specCount, std$categories$create, std$categories$put } from '../src/generated/index.js';
+import { activeProducts, addAnonCustomer, memoDigest, specCount, std$categories$create, std$categories$put, std$customers$put } from '../src/generated/index.js';
 import type { Page, SealedField } from '../src/index.js';
 import type { ActiveProductsRow, MemoDigestRow } from '../src/generated/index.js';
 import type * as Ids from '../src/generated/ids.js';
@@ -127,11 +127,18 @@ describe('a write has no builder', () => {
 describe('clearing an optional field (2026-10-30)', () => {
   const parent = 'cat_1' as Ids.CategoriesId;
 
-  it('a converge must say keep or clear: the current value, or null', () => {
+  it('a put takes a value, null, or nothing: left out, the stored value stays', () => {
     std$categories$put(client, { name: 'Saws', parent });
     std$categories$put(client, { name: 'Saws', parent: null });
-    // @ts-expect-error leaving `parent` out would write its default and clear it.
     std$categories$put(client, { name: 'Saws' });
+  });
+
+  it('a put cannot empty a field of its key', () => {
+    std$customers$put(client, { name: 'Ada', email: 'ada@example.com' });
+    // @ts-expect-error `email` is the key: the door refuses `null_key_address`.
+    std$customers$put(client, { name: 'Ada', email: null });
+    // @ts-expect-error and it refuses the key left out the same way.
+    std$customers$put(client, { name: 'Ada' });
   });
 
   it('a create takes null or nothing for the same field', () => {
@@ -139,9 +146,12 @@ describe('clearing an optional field (2026-10-30)', () => {
     std$categories$create(client, { name: 'Saws', parent: null });
   });
 
-  it('null travels as null, which the door reads as the default', async () => {
+  it('null is sent and undefined is dropped, so a put can empty or keep', async () => {
     const door = new MockDoor();
     await std$categories$put(door.client(), { name: 'Saws', parent: null }).commit();
     expect(door.calls[0]?.body).toEqual({ name: 'Saws', parent: null });
+    // No cast: this compiles only while a put's param may be left out.
+    await std$categories$put(door.client(), { name: 'Saws' }).commit();
+    expect(door.calls[1]?.body).toStrictEqual({ name: 'Saws' });
   });
 });

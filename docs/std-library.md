@@ -119,9 +119,16 @@ Notes:
   counts as one). With two or more unique keys, identity-precedence rule 8
   makes any covering statement ambiguous, so std refuses to pick a key;
   converge-or-create over multi-key entities is an authored op that chooses.
-- **A `put` keeps what it is not given.** A field with a default, left out
-  of a `put` that finds the row, keeps the stored value. The default applies
-  only to the row the `put` creates.
+- **A `put` keeps what it is not given.** Every field left out of a `put`
+  that finds the row keeps the stored value, whether or not the field has a
+  default. On the row the `put` creates, a defaulted field takes its default
+  and an optional field with no default is empty.
+- **`null` empties.** A `null` sent to a `put` empties an optional field, on a
+  new row too (a `date? = today` sent `null` is empty). On a field that has a
+  default and cannot be empty, `null` is the same as left out.
+- **The key is the exception.** A field that is part of the row's key cannot
+  be emptied by a `put`. If it is optional and has no default, a `put` needs a
+  value for it: left out or `null`, the call is refused `null_key_address`.
 - **Write results are protocol-standard**: addressed writes return the
   written row (post-defaults, post-`rev`); deletes return affected-id
   descriptors. `duplicate` / `cas_miss` / `conflicting_identity` pass

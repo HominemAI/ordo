@@ -2185,6 +2185,204 @@ async fn pages_get_in_while_runs_of_2_replicas_wait_behind_a_slow_write() {
     );
 }
 
+/// A new pool in which a function's name means `function`, which this makes,
+/// and not the one of Postgres: `pg_catalog` comes last in its search path.
+async fn a_pool_that_finds_first(
+    h: &Harness,
+    function: &str,
+    limits: ordo_exec::PoolLimits,
+) -> Pool {
+    let last = "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = public, \
+                pg_catalog', current_database()); END $$";
+    for sql in [function, last] {
+        h.pool.rows(sql).await.expect("the function");
+    }
+    Pool::connect_with(h.pool.config(), limits)
+        .await
+        .expect("a pool of its own")
+}
+
+/// `HERE`'s executor on `pool`, and its fixture.
+async fn through(h: &Harness, pool: &Pool) -> (ordo_exec::Executor, Arc<Fixture>) {
+    let bound = h.spaces.resolve(HERE).await.expect("resolves");
+    let exec = &bound.view.exec;
+    let exec = ordo_exec::Executor {
+        pool: pool.clone(),
+        schema: exec.schema.clone(),
+        registry: exec.registry.clone(),
+        keys: exec.keys.clone(),
+        space: exec.space.clone(),
+    };
+    (exec, bound.view.fixture.clone())
+}
+
+/// A page's write of a new title, with `n` in it.
+async fn a_page_writes(
+    exec: ordo_exec::Executor,
+    f: Arc<Fixture>,
+    n: i32,
+) -> Result<(), ordo_exec::ExecFail> {
+    let log = ordo_conformance::WriteLog::serving(format!("look{n}_"), Arc::new(|| 1));
+    let log = Arc::new(std::sync::Mutex::new(log));
+    exec.import_batch(log, None, format!("look-{n}"), move |db, log| {
+        let call = format!(r#"retitle($doc: "doc_1", $title: "the writer {n}")"#);
+        f.run_write_on(db, log, &call, Some(OWNER))
+    })
+    .await
+    .map(drop)
+}
+
+/// `writer`'s only try looks at the tenant's gate, and is stopped inside that
+/// look: its snapshot is taken and its lock is not. The other write, which has
+/// `gate` and changed the same row, commits right there. Then the look goes
+/// on, and finds the gate free. The writer must not go in with that snapshot,
+/// which lacks the other's change: it loses to it. Nothing here is a matter of
+/// time. Without the fix every case ends in `RetryExhausted`.
+///
+/// `takes` is the function the writer's look takes the gate with. In a new
+/// pool the name means a function of this test. The stop must give the writer no transaction id,
+/// as a `nextval` can: in Ordo's own look it has none before its lock.
+async fn a_commit_inside_the_look<F>(
+    db: &str,
+    takes: &str,
+    gate: &str,
+    writer: impl Fn(ordo_exec::Executor, Arc<Fixture>, i32) -> F,
+) where
+    F: std::future::Future<Output = Result<(), ordo_exec::ExecFail>> + Send + 'static,
+{
+    const STOP: u32 = 4242;
+    let limits = ordo_exec::PoolLimits {
+        // Also bounds the stop inside a page's look.
+        write_alone_wait: std::time::Duration::from_secs(10),
+        ..only_try()
+    };
+    let h = one_doc(db, limits).await;
+    let stop = format!(
+        "CREATE FUNCTION \"{takes}\"(int, int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN \
+         PERFORM pg_catalog.pg_advisory_xact_lock_shared({STOP}); \
+         RETURN pg_catalog.{takes}($1, $2); END $$"
+    );
+    let pool = a_pool_that_finds_first(&h, &stop, limits).await;
+    let stopped = format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'advisory' \
+         AND objid::bigint = {STOP} \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))"
+    );
+    let change = "UPDATE \"docs\" SET \"title\" = 'the other' WHERE \"id\" = 'doc_1'";
+    // The other write has its transaction id before the look's snapshot, and
+    // then only after it.
+    for (n, changed_before) in [(1, true), (2, false)] {
+        let stop = h.pool.begin().await.unwrap();
+        stop.rows(&format!("SELECT pg_advisory_xact_lock({STOP})"))
+            .await
+            .unwrap();
+        let other = h.pool.begin().await.unwrap();
+        other
+            .rows(&format!(
+                "SELECT {gate}({}, {})",
+                ordo_exec::turn::GATE_LOCK_NS,
+                ordo_exec::commandlog::space_lock_key(&ordo_commandlog::SpaceId(HERE.into()))
+            ))
+            .await
+            .unwrap();
+        if changed_before {
+            other.rows(change).await.unwrap();
+        }
+        let (exec, fixture) = through(&h, &pool).await;
+        let wrote = tokio::spawn(writer(exec, fixture, n));
+        until(&h, &stopped).await;
+        if !changed_before {
+            other.rows(change).await.unwrap();
+        }
+        other.commit().await.unwrap();
+        stop.rollback().await.unwrap();
+        let wrote = wrote.await.unwrap();
+        assert!(
+            wrote.is_ok(),
+            "changed before the look {changed_before}: {:?}",
+            wrote.err()
+        );
+        let title = "SELECT \"title\" FROM \"docs\" WHERE \"id\" = 'doc_1'";
+        let title = h.pool.rows(title).await.unwrap();
+        assert_eq!(title[0][0], Some(format!("the writer {n}")));
+    }
+}
+
+/// A person's only try, and a run that ends inside its look at the gate. The
+/// page waited for the run and was then refused as `serialization_conflict`,
+/// about once in 40 writes of a busy tenant (2026-12-30).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_waited_for_a_run_does_not_lose_to_it() {
+    a_commit_inside_the_look(
+        "ordo_host_spaces_look_page",
+        "pg_try_advisory_xact_lock_shared",
+        "pg_advisory_xact_lock",
+        a_page_writes,
+    )
+    .await;
+}
+
+/// A server where something has always committed inside a look: every id the
+/// look asks about reads as committed. A page's only try asks again and is
+/// then written, not kept out. With `ORDO_WRITE_LOOK_AGAIN_MS` at 0 it never
+/// asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_is_written_on_a_server_that_never_stops_committing() {
+    let h = one_doc("ordo_host_spaces_look_busy", only_try()).await;
+    // Counts the answers. A look stops at its first yes, so 1 is 1 late look.
+    h.pool.rows("CREATE SEQUENCE \"late\"").await.unwrap();
+    let ended = "CREATE FUNCTION \"pg_xact_status\"(xid8) RETURNS text LANGUAGE plpgsql \
+                 VOLATILE AS $$ BEGIN PERFORM nextval('late'); RETURN 'committed'; END $$";
+    let pool = a_pool_that_finds_first(&h, ended, only_try()).await;
+    let never = ordo_exec::PoolLimits {
+        write_look_again: std::time::Duration::ZERO,
+        ..only_try()
+    };
+    let never = Pool::connect_with(h.pool.config(), never).await.unwrap();
+    // It is in progress for all of every look.
+    let other = h.pool.begin().await.unwrap();
+    other.rows("SELECT pg_current_xact_id()").await.unwrap();
+    let late = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM \"late\"";
+    let late = || async {
+        let rows = h.pool.rows(late).await.unwrap();
+        rows[0][0].as_deref().unwrap().parse::<u64>().unwrap()
+    };
+    for (n, pool, asks) in [(1, &never, false), (2, &pool, true)] {
+        let (exec, fixture) = through(&h, pool).await;
+        let wrote = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            a_page_writes(exec, fixture, n),
+        );
+        wrote.await.expect("kept out").expect("written");
+        let late = late().await;
+        // The first late look, and the 1 more there always is.
+        assert!(if asks { late >= 2 } else { late == 0 }, "{n}: {late} late");
+    }
+    other.rollback().await.unwrap();
+}
+
+/// The other way round: a run's last try takes the gate for itself, and a
+/// page's write ends inside that look. The run must not lose on that try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_s_last_try_does_not_lose_to_the_write_it_waited_for() {
+    a_commit_inside_the_look(
+        "ordo_host_spaces_look_run",
+        "pg_try_advisory_xact_lock",
+        "pg_advisory_xact_lock_shared",
+        |exec, f, n| async move {
+            let log = ordo_conformance::WriteLog::serving(format!("look{n}_"), Arc::new(|| 1));
+            let log = Arc::new(std::sync::Mutex::new(log));
+            exec.platform_write_served(log, None, None, move |db, log| {
+                let call = format!(r#"retitle($doc: "doc_1", $title: "the writer {n}")"#);
+                f.run_write_on(db, log, &call, Some(OWNER))
+            })
+            .await
+            .map(drop)
+        },
+    )
+    .await;
+}
+
 // ── a caller who leaves while their write holds up the others ────────────
 
 /// Wait until this `SELECT` of 1 boolean says yes, and how long that took.

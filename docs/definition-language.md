@@ -800,8 +800,12 @@ the command, so history never depends on knowing what a default used to be.
   work nothing out.
 - A field that reads another (`until: due`) reads the value the row gets.
 - A derived `std` create or put that leaves a parameter out leaves the field
-  out. A put that finds the row keeps what the row holds. The default applies
-  only to the row it creates. A unique key left out takes its default, and
+  out. A put that finds the row keeps what the row holds, for a defaulted field
+  and for an optional field with no default. On the row it creates, a
+  defaulted field takes its default and the optional field is empty. On a
+  `put`, a `null` empties a stored value, over the wire as in a call's text. A field of the key cannot be emptied
+  (`null_key_address`). On a field that has a default and cannot be
+  empty, a `null` is the same as left out. A unique key left out takes its default, and
   that value addresses the row.
 - **Rows already there** when such a field is added get no default, and the
   step that adds it does not run until the stored plan says what they hold:

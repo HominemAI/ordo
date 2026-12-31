@@ -1614,6 +1614,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"10 to 10000"#,
     ),
     s(
+        "ORDO_WRITE_LOOK_AGAIN_MS",
+        "Databases and pools",
+        r#"8 ms"#,
+        r#"0 to 1000"#,
+    ),
+    s(
         "ORDO_WRITE_ALONE_MAX_SECS",
         "Databases and pools",
         r#"20 s"#,

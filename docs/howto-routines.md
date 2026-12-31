@@ -242,6 +242,7 @@ A scheduled run is missed when no server was up to start it, or when it could no
 - A row is kept 90 days after it was last written (`ORDO_ROUTINE_SKIPS_RETENTION_DAYS`).
 - The log has a line for an outage too.
 - **What counts as late: more than 300 s after its time**, by the database's clock. Up to then the run still begins, so a short restart loses nothing. `ORDO_TRIGGERS_CLOCK_LATE_SECS` changes it, from 0 to 86400.
+- **Late to begin and the reason `late` are 2 things.** That setting is how old a run may be and still begin. The reason `late` says why a run was skipped: the clock was at work and came too late to it, also by 1 s when the next run was due by then.
 - With 0 no run begins late. A run whose time comes during a restart is then missed. The clock looks at each whole second, so a run found within 2 s is on time.
 - Of several times that passed, only the last can still run, and only within that limit. The next run is at the next time on the schedule.
 - A change trigger misses nothing. The server reads the log from where it stopped.

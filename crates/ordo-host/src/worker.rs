@@ -327,7 +327,8 @@ pub trait Worker: Send + Sync + 'static {
     fn rests(&self, tick: Duration, _ended: std::time::Instant) -> Duration {
         tick
     }
-    /// This replica does not lead, so the worker is not run here. What it
+    /// This replica lost the lead since the last pass, also when it has it
+    /// back by now. Another may have led meanwhile, or none: what the worker
     /// knows of its last pass is no longer the last one.
     fn stands_down(&self) {}
     /// Whether this worker is tried again at its own period however often it

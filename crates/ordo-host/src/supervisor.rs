@@ -170,6 +170,9 @@ pub struct WorkerStatus {
     /// The same moment by the clock that only goes forward.
     last_success: std::sync::Mutex<Option<std::time::Instant>>,
     pub leader: AtomicBool,
+    /// How many times this replica lost the lead. It can lose it and have it
+    /// back within one rest of the worker, which then never sees `leader` off.
+    lost: AtomicU64,
     /// Unix seconds until which a worker that was quarantined still counts as
     /// failing, or 0. So one that works and fails by turns does not make
     /// health go back and forth.
@@ -1346,7 +1349,9 @@ impl Overseer {
     /// stopped taking new units by the time anything reports the loss.
     fn flip(&self, now: bool) {
         for s in &self.leader_only {
-            s.leader.store(now, Ordering::SeqCst);
+            if s.leader.swap(now, Ordering::SeqCst) && !now {
+                s.lost.fetch_add(1, Ordering::SeqCst);
+            }
         }
         if self.lead.leader.swap(now, Ordering::SeqCst) != now {
             let to = if now { "leader" } else { "follower" };
@@ -1452,7 +1457,14 @@ async fn worker_loop(
     // it is still owed, and the schedule would not say so for a period.
     let mut owed: Option<Claimed> = None;
 
+    let mut lost = 0;
+
     while !cancel.is_cancelled() {
+        let now_lost = status.lost.load(Ordering::SeqCst);
+        if now_lost != lost {
+            lost = now_lost;
+            worker.stands_down();
+        }
         // Leader-only workers idle rather than exit when this replica is a
         // follower: leadership can move, and a worker that exited would
         // need a restart to notice. The overseer flips the flag; this is
@@ -1466,7 +1478,6 @@ async fn worker_loop(
             if let Some(aside) = worker.set_aside() {
                 aside.keep([]);
             }
-            worker.stands_down();
             not_busy(&ctx, name);
             job.rest(ctx.timing.leader_tick).await;
             continue;

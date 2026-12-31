@@ -293,8 +293,10 @@ impl Look {
     /// How long after `ended` the next look is: at the next whole `tick` of
     /// the database's clock, or when a schedule is due if that is sooner. Not
     /// a `tick` after the pass, or each look would be later than the last by
-    /// the length of one, and in time a second would have no look.
-    fn rests(&self, tick: Duration, ended: Instant) -> Duration {
+    /// the length of one, and in time a second would have no look. At `least`
+    /// that much, or passes longer than a `tick` would follow each other with
+    /// no rest for the database.
+    fn rests(&self, tick: Duration, least: Duration, ended: Instant) -> Duration {
         let tick = (tick.as_millis() as u64).max(1);
         let boundary = self.millis - self.millis % tick + tick;
         // One that is due already could not be claimed: not again at once.
@@ -303,6 +305,7 @@ impl Look {
         let next = due.map_or(boundary, |due| due.min(boundary));
         Duration::from_millis(next - self.millis)
             .saturating_sub(ended.saturating_duration_since(self.at))
+            .max(least)
     }
 }
 
@@ -331,7 +334,8 @@ impl Worker for TriggersClock {
         Cadence::Tick(Duration::from_secs(1))
     }
     fn rests(&self, tick: Duration, ended: Instant) -> Duration {
-        self.looked().map_or(tick, |l| l.rests(tick, ended))
+        let least = settings_declared::CLOCK_REST.checked_duration();
+        self.looked().map_or(tick, |l| l.rests(tick, least, ended))
     }
     fn stands_down(&self) {
         *self.looked() = None;
@@ -361,9 +365,12 @@ impl Worker for TriggersClock {
                 return Ok(Progress::idle());
             }
             // What is due next is read once what is due now has been claimed.
+            // The runs are queued by then, so a read that fails is no failure
+            // of the pass: the next look is at the next tick.
             let clock = &wiring.clock;
             let settled = |done: Progress| async move {
-                let due = triggers::clock_next_due(&ctx.pool, clock).await?;
+                let due = triggers::clock_next_due(&ctx.pool, clock).await;
+                let due = due.unwrap_or_default();
                 *self.looked() = Some(Look { millis, at, due });
                 Ok(done)
             };
@@ -2448,11 +2455,11 @@ mod tests {
         let ms = Duration::from_millis;
         let rests = |millis, due, tick, took| {
             let look = Look { millis, at, due };
-            look.rests(ms(tick), at + ms(took)).as_millis()
+            look.rests(ms(tick), ms(20), at + ms(took)).as_millis()
         };
         assert_eq!(rests(10_300, None, 1000, 0), 700);
         assert_eq!(rests(10_300, Some(11), 1000, 120), 580, "less the pass");
-        assert_eq!(rests(10_300, Some(11), 1000, 900), 0, "a second went by");
+        assert_eq!(rests(10_300, Some(11), 1000, 900), 20, "a second went by");
         assert_eq!(rests(10_000, Some(60), 5000, 0), 5000);
         assert_eq!(rests(10_000, Some(12), 5000, 0), 2000, "due sooner");
         assert_eq!(rests(12_000, Some(12), 5000, 0), 3000, "it was not claimed");

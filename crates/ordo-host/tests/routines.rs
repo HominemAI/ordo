@@ -4404,6 +4404,47 @@ async fn a_scheduled_run_that_was_missed_is_recorded_and_never_run_late() {
     assert_eq!(missed("fine").await.len(), 2);
 }
 
+const EACH_SECOND: &str = "routine sweep {
+  trigger every 1s
+  run:
+    set orders(status == \"new\") { status: \"seen\" }
+}";
+
+/// A pool on `db` whose database clock stands still until [`later`] moves it.
+/// The first tick is due half a second on.
+async fn standing_still(s: &Several, db: &str) -> Pool {
+    s.pool
+        .rows(&format!(
+            "CREATE TABLE public.\"stood\" (\"ms\" bigint NOT NULL); \
+             INSERT INTO public.\"stood\" VALUES (1000000000500); \
+             CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql \
+               AS $$ SELECT to_timestamp(\"ms\" / 1000.0) FROM public.\"stood\" $$; \
+             ALTER DATABASE {db} SET search_path = public, pg_catalog"
+        ))
+        .await
+        .expect("the database's clock");
+    let pool = Pool::connect(pg_cfg(db)).await.expect("a pool");
+    let schedules = &s.rt.routines.current().clock;
+    ordo_exec::triggers::register_clock(&pool, schedules, 1_000_000_000)
+        .await
+        .expect("registered");
+    pool
+}
+
+async fn later(pool: &Pool, by: Duration) -> Result<(), ordo_exec::PoolError> {
+    let ms = by.as_nanos().div_ceil(1_000_000);
+    let sql = format!("UPDATE public.\"stood\" SET \"ms\" = \"ms\" + {ms}");
+    pool.rows(&sql).await.map(drop)
+}
+
+async fn goes_on(pool: &Pool, db: &str) {
+    pool.rows(&format!(
+        "ALTER DATABASE {db} RESET search_path; DROP FUNCTION public.clock_timestamp()"
+    ))
+    .await
+    .expect("the clock goes on");
+}
+
 /// The clock's worker, driven by hand on a database clock that stands still
 /// until [`ByHand::pass`] moves it.
 struct ByHand {
@@ -4432,14 +4473,8 @@ impl ByHand {
         self.clock.run(ctx).await?;
         let took = Duration::from_millis(PASS_MS);
         let rest = self.clock.rests(tick, std::time::Instant::now() + took);
-        self.later(took + rest).await?;
+        later(&self.pool, took + rest).await?;
         Ok(looked)
-    }
-
-    async fn later(&self, by: Duration) -> Result<(), ordo_exec::PoolError> {
-        let ms = by.as_nanos().div_ceil(1_000_000);
-        let sql = format!("UPDATE public.\"stood\" SET \"ms\" = \"ms\" + {ms}");
-        self.pool.rows(&sql).await.map(drop)
     }
 }
 
@@ -4468,13 +4503,13 @@ impl ordo_host::supervisor::Worker for ByHand {
             // 1 look comes 3 s after the last.
             let last = self.pool.now_secs().await?;
             self.clock.run(ctx).await?;
-            self.later(Duration::from_secs(3)).await?;
+            later(&self.pool, Duration::from_secs(3)).await?;
             self.clock.run(ctx).await?;
 
             // Another replica leads for 3 s, and starts nothing.
             let led = self.pool.now_secs().await?;
             self.clock.stands_down();
-            self.later(Duration::from_secs(3)).await?;
+            later(&self.pool, Duration::from_secs(3)).await?;
             self.clock.run(ctx).await?;
             *self.began.lock().unwrap() = Some([first, last, led]);
             Ok(Progress::did(1))
@@ -4490,27 +4525,8 @@ impl ordo_host::supervisor::Worker for ByHand {
 async fn a_clock_whose_passes_take_time_misses_no_second_and_says_when_a_look_was_late() {
     use ordo_host::routines::{SKIP_LATE, SKIP_MISSED};
     const DB: &str = "ordo_rt_routine_each_second";
-    const EACH_SECOND: &str = "routine sweep {
-  trigger every 1s
-  run:
-    set orders(status == \"new\") { status: \"seen\" }
-}";
     let s = several_of(DB, EACH_SECOND, &["fine"]).await;
-    s.pool
-        .rows(&format!(
-            "CREATE TABLE public.\"stood\" (\"ms\" bigint NOT NULL); \
-             INSERT INTO public.\"stood\" VALUES (1000000000500); \
-             CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql \
-               AS $$ SELECT to_timestamp(\"ms\" / 1000.0) FROM public.\"stood\" $$; \
-             ALTER DATABASE {DB} SET search_path = public, pg_catalog"
-        ))
-        .await
-        .expect("the database's clock");
-    let pool = Pool::connect(pg_cfg(DB)).await.expect("a pool");
-    let schedules = &s.rt.routines.current().clock;
-    ordo_exec::triggers::register_clock(&pool, schedules, 1_000_000_000)
-        .await
-        .unwrap();
+    let pool = standing_still(&s, DB).await;
     let by_hand = Arc::new(ByHand {
         clock: ordo_host::workers::TriggersClock::new(s.rt.routines.clone()),
         pool: pool.clone(),
@@ -4537,11 +4553,7 @@ async fn a_clock_whose_passes_take_time_misses_no_second_and_says_when_a_look_wa
     let keys = "SELECT \"run_key\" FROM \"$triggerruns\" WHERE \"space\" = 'fine' ORDER BY 1";
     let ran = column(&pool, keys).await;
     let skips = ordo_host::routines::skips(&pool, "fine").await.unwrap();
-    pool.rows(&format!(
-        "ALTER DATABASE {DB} RESET search_path; DROP FUNCTION public.clock_timestamp()"
-    ))
-    .await
-    .unwrap();
+    goes_on(&pool, DB).await;
     assert!(done, "{health}");
     let [first, last, led] = by_hand.began.lock().unwrap().unwrap();
 
@@ -4580,6 +4592,165 @@ async fn a_clock_whose_passes_take_time_misses_no_second_and_says_when_a_look_wa
         "{skips:?}"
     );
     assert_eq!(ran.last(), Some(&(led + 3)), "the latest runs");
+}
+
+/// The clock's worker, whose pass goes on until the test lets it end.
+struct Held {
+    clock: ordo_host::workers::TriggersClock,
+    looks: std::sync::atomic::AtomicU64,
+    end: tokio::sync::Semaphore,
+}
+
+impl ordo_host::supervisor::Worker for Held {
+    fn name(&self) -> &'static str {
+        "test.held"
+    }
+    fn cadence(&self) -> ordo_host::supervisor::Cadence {
+        ordo_host::supervisor::Cadence::Tick(Duration::from_millis(10))
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn stands_down(&self) {
+        self.clock.stands_down();
+    }
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ordo_host::supervisor::WorkerCtx,
+    ) -> ordo_host::supervisor::BoxFut<
+        'a,
+        Result<ordo_host::supervisor::Progress, ordo_host::supervisor::WorkerError>,
+    > {
+        Box::pin(async move {
+            let done = self.clock.run(ctx).await?;
+            self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.end.acquire().await.expect("open").forget();
+            Ok(done)
+        })
+    }
+}
+
+impl Held {
+    /// [`Held`] in a supervisor of its own that looks at the lead 10 times a
+    /// second.
+    async fn start(
+        s: &Several,
+        pool: &Pool,
+        db: &str,
+    ) -> (Arc<Held>, ordo_host::supervisor::Supervisor) {
+        use ordo_host::supervisor::{Plan, Supervisor, Timing};
+        let held = Arc::new(Held {
+            clock: ordo_host::workers::TriggersClock::new(s.rt.routines.clone()),
+            looks: Default::default(),
+            end: tokio::sync::Semaphore::new(0),
+        });
+        let plan = Plan {
+            workers: vec![held.clone()],
+            timing: Timing {
+                leader_tick: Duration::from_millis(100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sup = Supervisor::start(
+            pool.clone(),
+            s.rt.keys.clone(),
+            s.rt.deployment.clone(),
+            s.rt.metrics.clone(),
+            s.rt.space.clone(),
+            pg_cfg(db),
+            plan,
+        );
+        (held, sup.await.expect("starts"))
+    }
+
+    async fn looked(&self, times: u64) -> bool {
+        let seen = || async { self.looks.load(std::sync::atomic::Ordering::SeqCst) >= times };
+        wait_until(Duration::from_secs(20), seen).await
+    }
+}
+
+/// The reason and the count of each skip of the tenant `fine`.
+async fn why_skipped(pool: &Pool) -> Vec<(String, u64)> {
+    let all = ordo_host::routines::skips(pool, "fine").await.unwrap();
+    all.into_iter().map(|k| (k.reason, k.count)).collect()
+}
+
+/// Review of PR 321. The lead is lost and is back before the clock's next
+/// pass, so its loop never sees that it was gone. No replica had a clock at
+/// work all that time, and the record said that a look was late.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_due_while_the_lead_was_lost_and_regained_are_missed_and_not_late() {
+    const DB: &str = "ordo_rt_routine_lead_back";
+    let s = several_of(DB, EACH_SECOND, &["fine"]).await;
+    let pool = standing_still(&s, DB).await;
+    let (held, sup) = Held::start(&s, &pool, DB).await;
+    let looked = held.looked(1).await;
+
+    // 6096213 is `LEAD_NS` in `ordo_pool::jobs`.
+    let killed = pool
+        .rows(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks \
+             WHERE locktype = 'advisory' AND classid = 6096213 \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .await
+        .expect("asked");
+    let back = wait_until(Duration::from_secs(20), || async {
+        sup.is_leader() && sup.overview()["leadership"]["changes"].as_u64() >= Some(3)
+    })
+    .await;
+    later(&pool, Duration::from_secs(3)).await.unwrap();
+    held.end.add_permits(1);
+    let again = held.looked(2).await;
+    let (why, shown) = (why_skipped(&pool).await, sup.overview());
+    held.end.add_permits(100);
+    sup.shutdown(Duration::from_secs(5)).await;
+    goes_on(&pool, DB).await;
+    assert!(looked && back && again, "{looked} {back} {again} {shown}");
+    assert_eq!(killed.len(), 1, "the leader's session");
+    assert_eq!(why, [("missed".to_string(), 2)]);
+}
+
+/// Review of PR 321. The runs are queued, and then the read of what is due
+/// next fails. The pass counted as failed: it was put off, and what fell due
+/// meanwhile was recorded as if nothing could start it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_queued_its_runs_worked_though_the_next_due_time_cannot_be_read() {
+    const DB: &str = "ordo_rt_routine_due_unread";
+    let s = several_of(DB, EACH_SECOND, &["fine"]).await;
+    let pool = standing_still(&s, DB).await;
+    // The schedules are gone once the runs are queued.
+    pool.rows(
+        "CREATE FUNCTION public.hide() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           ALTER TABLE IF EXISTS \"$schedules\" RENAME TO \"hidden\"; RETURN NEW; END $$; \
+         CREATE TRIGGER hide BEFORE INSERT ON \"$triggerruns\" \
+           FOR EACH ROW EXECUTE FUNCTION public.hide()",
+    )
+    .await
+    .expect("the trigger");
+    later(&pool, Duration::from_secs(1)).await.unwrap();
+    let (held, sup) = Held::start(&s, &pool, DB).await;
+    let looked = held.looked(1).await;
+    let shown = sup.health()["test.held"].clone();
+    let hidden = pool.table_exists("hidden").await.expect("asked");
+    pool.rows(
+        "DROP TRIGGER hide ON \"$triggerruns\"; \
+         ALTER TABLE IF EXISTS \"hidden\" RENAME TO \"$schedules\"",
+    )
+    .await
+    .expect("they are back");
+    later(&pool, Duration::from_secs(3)).await.unwrap();
+    held.end.add_permits(1);
+    let again = held.looked(2).await;
+    let why = why_skipped(&pool).await;
+    held.end.add_permits(100);
+    sup.shutdown(Duration::from_secs(5)).await;
+    goes_on(&pool, DB).await;
+    assert!(hidden, "the read did not fail");
+    assert!(looked && again, "{looked} {again} {shown}");
+    assert_eq!(shown["failures"], 0, "{shown}");
+    assert_eq!(why, [("late".to_string(), 2)]);
 }
 
 /// Review of PR 306. The lead goes to a replica whose clock is an hour ahead.

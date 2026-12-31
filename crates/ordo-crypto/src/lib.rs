@@ -74,7 +74,7 @@ pub mod stream;
 pub use blobref::{BlobRef, BLOB_REF_DDL, BLOB_REF_TABLE, BLOB_TOMB_DDL, BLOB_TOMB_TABLE};
 pub use custody::{
     probe, Anchor, BlindValue, BlobHandle, Epoch, KeyError, KeyLease, KeyProvider, KeysRead,
-    LocalKeyProvider, MemoryKeyStore, Purpose, SealedHandle, SpaceId, TestProvider,
+    LocalKeyProvider, MemoryKeyStore, Moment, Purpose, SealedHandle, SpaceId, TestProvider,
     WrappedKeyStore, BLOB_HANDLE_DOMAIN, NULL_SENTINEL, PROBE_DOMAIN, SEALED_HANDLE_DOMAIN,
 };
 pub use inline::{Inline, InlineError};
@@ -170,6 +170,10 @@ fn seal_aad(key: &[u8; 32], epoch: u8, aad: &[u8], plaintext: &[u8]) -> Vec<u8> 
     out.extend_from_slice(&ct);
     out
 }
+
+/// The bytes of the shortest envelope there is, that of an empty value: the
+/// epoch, the nonce and the tag. Nothing shorter is sealed.
+pub const MIN_ENVELOPE: usize = 1 + 24 + 16;
 
 /// The epoch an envelope names, without opening it. A reader needs this
 /// to ask custody for the right key.

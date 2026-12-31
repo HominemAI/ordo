@@ -873,8 +873,8 @@ impl DoorClient {
     }
 
     /// Call a delete op in `space`: the door serves a delete op on
-    /// `DELETE` only, with its parameters in the query. Answers the op's
-    /// rows.
+    /// `DELETE` only. Its parameters ride in the query, and in the body when
+    /// one is a list or a document. Answers the op's rows.
     pub async fn op_delete(
         &self,
         name: &str,
@@ -882,9 +882,16 @@ impl DoorClient {
         bearer: &str,
         params: &Value,
     ) -> Result<Vec<Value>, DoorError> {
-        let r = DoorRequest::new("DELETE", op_path(name, params))
-            .bearer(bearer)
-            .space(space);
+        let structured = params
+            .as_object()
+            .is_some_and(|m| m.values().any(|v| v.is_array() || v.is_object()));
+        let mut r = if structured {
+            DoorRequest::new("DELETE", format!("/op/{name}"))
+        } else {
+            DoorRequest::new("DELETE", op_path(name, params))
+        };
+        r.body = structured.then_some(params);
+        let r = r.bearer(bearer).space(space);
         let answer = self.send(r).await?;
         op_rows(&self.url, name, &answer)
     }
@@ -1443,6 +1450,50 @@ mod tests {
             Value::Null
         );
     }
+
+    #[tokio::test]
+    async fn a_delete_with_a_list_sends_it_in_the_body() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let sent = |params: Value| async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let seen = tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                // The head and the body may come in two reads.
+                let whole = |got: &[u8]| {
+                    let text = String::from_utf8_lossy(got).to_lowercase();
+                    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        !head.contains("content-type") || body.ends_with('}')
+                    })
+                };
+                while !whole(&got) {
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    got.extend_from_slice(&buf[..n]);
+                }
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 11\r\n\r\n\
+                      {\"rows\":[]}",
+                )
+                .await
+                .unwrap();
+                String::from_utf8(got).unwrap()
+            });
+            let url = DoorUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+            DoorClient::new(url)
+                .op_delete("drop", "s1", "tok", &params)
+                .await
+                .unwrap();
+            seen.await.unwrap()
+        };
+        let one = sent(serde_json::json!({ "id": "a" })).await;
+        assert!(one.starts_with("DELETE /op/drop?id=a HTTP"), "{one}");
+        let many = sent(serde_json::json!({ "gone": [{ "id": "a" }] })).await;
+        assert!(many.starts_with("DELETE /op/drop HTTP"), "{many}");
+        assert!(many.ends_with(r#"{"gone":[{"id":"a"}]}"#), "{many}");
+    }
+
     /// A server that reads a request, waits `wait`, then answers `body`.
     async fn slow_server(wait: Duration, body: String) -> DoorUrl {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

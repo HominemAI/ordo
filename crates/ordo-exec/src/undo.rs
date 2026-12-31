@@ -4517,7 +4517,7 @@ fn imaged_fields(
                 ordo_crypto::Anchor::Row(row_id),
                 bytes,
             )
-            .map_err(|e| RevertFailure::Refused(format!("seal: {e}")))?;
+            .map_err(sealing_failed)?;
         out.push((
             f.column(),
             format!("'\\x{}'::bytea", ordo_crypto::hex(&envelope)),
@@ -4533,6 +4533,16 @@ fn imaged_fields(
         }
     }
     Ok(out)
+}
+
+/// A restored value that could not be sealed. Keys too old to seal with are
+/// read again by themselves, so that is busy and not a refusal.
+fn sealing_failed(e: ordo_crypto::KeyError) -> RevertFailure {
+    let said = format!("seal: {e}");
+    match crate::busy_keys(e) {
+        Some(busy) => RevertFailure::Store(busy),
+        None => RevertFailure::Refused(said),
+    }
 }
 
 /// The `$bidx` literal for a restored sealed value.

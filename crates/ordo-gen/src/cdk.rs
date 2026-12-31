@@ -654,7 +654,7 @@ fn types_block() -> String {
             ));
         } else if ctor == "decimal" {
             s.push_str(&format!(
-                "  /** `{ordo}(<places>)` — {} Rates and unit prices; it becomes money only through `round`. */\n  \
+                "  /** `{ordo}(<places>)` — {} Rates and unit prices; it lands in a `money` field with as many places, and through `round` in one with fewer. */\n  \
                  {ctor}: (places: number): TypeSpec =>\n    \
                  new TypeSpec({{ k: 'scalar', ty: {{ name: {}, places }} }}),\n",
                 sc.wire,

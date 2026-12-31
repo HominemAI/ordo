@@ -151,8 +151,8 @@ impl Default for RefineLimits {
 
 /// [`interface_document`] with the deployment's refinement limits and the
 /// program's `auth` section ([`crate::artifact::auth_artifact`]). `None`
-/// for a program with no `auth` block: the document has no `auth` key, as
-/// before the block existed.
+/// for a program with no `auth` block. The document has an `auth` key when
+/// the host enforces something the section says.
 pub fn interface_document_with(
     domain: &Value,
     entities: &[Value],
@@ -187,8 +187,8 @@ pub fn interface_document_with(
     m.insert("entities".into(), json!(entity_docs));
     m.insert("id_types".into(), id_types(&op_docs, entities));
     m.insert("ops".into(), json!(op_docs));
-    if let Some(a) = auth {
-        m.insert("auth".into(), auth_descriptor(a));
+    if let Some(a) = auth.and_then(|a| auth_descriptor(a, ordo_schema::auth::ENFORCED)) {
+        m.insert("auth".into(), a);
     }
 
     // The digest is over everything above, with the key absent — the
@@ -212,7 +212,11 @@ pub fn interface_document_with(
 /// and user verification. **Never the provisioning domains** (owner,
 /// 2026-11-14, ask 10): the app developer decides what a person sees.
 /// Lifetimes stay out too; they are the server's business.
-fn auth_descriptor(a: &Value) -> Value {
+///
+/// Of these it shows the `enforced` ones only. A page that read
+/// `second_factor: "required"` from a host that does not ask for one would be
+/// told of a protection that is not there. `None`: there is nothing to show.
+fn auth_descriptor(a: &Value, enforced: &[&str]) -> Option<Value> {
     let providers: Vec<Value> = a["providers"]
         .as_array()
         .map(|ps| {
@@ -228,7 +232,7 @@ fn auth_descriptor(a: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({
+    let mut shown = json!({
         "methods": a["methods"],
         "providers": providers,
         "provisioning": a["provisioning"]["mode"],
@@ -237,7 +241,10 @@ fn auth_descriptor(a: &Value) -> Value {
         "linking": a["linking"]["on"],
         "second_factor": a["second_factor"],
         "user_verification": a["user_verification"],
-    })
+    });
+    let keys = shown.as_object_mut()?;
+    keys.retain(|k, _| enforced.contains(&k.as_str()));
+    (!keys.is_empty()).then_some(shown)
 }
 
 /// The descriptor's digest: `sha256(to_bytes(doc))`, first 8 bytes, hex.
@@ -1189,4 +1196,26 @@ fn refusals(m: &Value, entities: &[Value], ops: &[Value]) -> Value {
         }
     }
     json!(out.into_iter().collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key shows once the host enforces it, and the provisioning domains
+    /// never do (owner, 2026-11-14).
+    #[test]
+    fn the_auth_key_shows_the_enforced_values_and_never_the_domains() {
+        let block = json!({
+            "methods": ["work"],
+            "providers": [{ "name": "work", "preset": null, "kind": "oidc", "label": "Work" }],
+            "provisioning": { "mode": "domains", "domains": ["example.com"] },
+            "second_factor": "required",
+        });
+        assert_eq!(auth_descriptor(&block, &[]), None);
+        assert_eq!(
+            auth_descriptor(&block, &["provisioning", "providers"]),
+            Some(json!({ "provisioning": "domains", "providers": block["providers"] }))
+        );
+    }
 }

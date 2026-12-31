@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -153,12 +153,15 @@ async fn settle_fired(
     fired: triggers::Fired,
 ) -> Result<Progress, WorkerError> {
     let units = fired.runs.len() as u64;
-    for (schedule, n) in &fired.missed {
+    for (schedule, n, why) in &fired.missed {
+        let how = match *why {
+            crate::routines::SKIP_LATE => "before the clock looked again, which was late",
+            _ => "while nothing could start it",
+        };
         eprintln!(
-            "worker {}: `{schedule}` was due {n} time(s) while nothing could start it. Those \
-             runs are skipped, not run late, and written down in $routineskips as `{}`",
+            "worker {}: `{schedule}` was due {n} time(s) {how}. Those runs are skipped, not run \
+             late, and written down in $routineskips as `{why}`",
             aside.worker(),
-            crate::routines::SKIP_MISSED
         );
     }
     if units > 0 {
@@ -271,13 +274,51 @@ pub struct TriggersClock {
     /// space alone.
     pub live: Arc<crate::routines::LiveRoutines>,
     aside: Arc<SetAside>,
+    /// The last look, while every one since worked and this replica led.
+    looked: Mutex<Option<Look>>,
+}
+
+/// One look of the clock at the schedules.
+#[derive(Clone, Copy)]
+struct Look {
+    /// When it was: by the database's clock in milliseconds, and by this
+    /// process's, which says how long ago that is.
+    millis: u64,
+    at: Instant,
+    /// When a schedule is next due.
+    due: Option<u64>,
+}
+
+impl Look {
+    /// How long after `ended` the next look is: at the next whole `tick` of
+    /// the database's clock, or when a schedule is due if that is sooner. Not
+    /// a `tick` after the pass, or each look would be later than the last by
+    /// the length of one, and in time a second would have no look. At `least`
+    /// that much, or passes longer than a `tick` would follow each other with
+    /// no rest for the database.
+    fn rests(&self, tick: Duration, least: Duration, ended: Instant) -> Duration {
+        let tick = (tick.as_millis() as u64).max(1);
+        let boundary = self.millis - self.millis % tick + tick;
+        // One that is due already could not be claimed: not again at once.
+        let due = self.due.map(|secs| secs * 1000);
+        let due = due.filter(|due| *due > self.millis);
+        let next = due.map_or(boundary, |due| due.min(boundary));
+        Duration::from_millis(next - self.millis)
+            .saturating_sub(ended.saturating_duration_since(self.at))
+            .max(least)
+    }
 }
 
 impl TriggersClock {
+    fn looked(&self) -> MutexGuard<'_, Option<Look>> {
+        self.looked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(live: Arc<crate::routines::LiveRoutines>) -> TriggersClock {
         TriggersClock {
             live,
             aside: Arc::new(SetAside::new("triggers.clock")),
+            looked: Mutex::default(),
         }
     }
 }
@@ -292,11 +333,22 @@ impl Worker for TriggersClock {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_secs(1))
     }
+    fn rests(&self, tick: Duration, ended: Instant) -> Duration {
+        let least = settings_declared::CLOCK_REST.checked_duration();
+        self.looked().map_or(tick, |l| l.rests(tick, least, ended))
+    }
+    fn stands_down(&self) {
+        *self.looked() = None;
+    }
     fn requires_leadership(&self) -> bool {
         true
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
+            // Put back only by a pass that works: after one that did not, or
+            // a break in this replica's lead, what fell due had no clock.
+            let before = self.looked().take();
+            let looked = before.map(|l| l.millis / 1000);
             // Read the schedules first and list the tenants only when one is
             // due, so an idle clock costs one query a second whatever the
             // number of tenants (audit 2026-10-08 finding 7).
@@ -305,10 +357,23 @@ impl Worker for TriggersClock {
                 return Ok(Progress::idle());
             }
             // The database's: see `triggers::register_clock`.
-            let now = ctx.pool.now_secs().await?;
-            if !triggers::clock_due(&ctx.pool, &wiring.clock, now).await? {
+            let millis = ctx.pool.now_millis().await?;
+            let (now, at) = (millis / 1000, Instant::now());
+            let due = triggers::clock_next_due(&ctx.pool, &wiring.clock).await?;
+            if due.is_none_or(|due| due > now) {
+                *self.looked() = Some(Look { millis, at, due });
                 return Ok(Progress::idle());
             }
+            // What is due next is read once what is due now has been claimed.
+            // The runs are queued by then, so a read that fails is no failure
+            // of the pass: the next look is at the next tick.
+            let clock = &wiring.clock;
+            let settled = |done: Progress| async move {
+                let due = triggers::clock_next_due(&ctx.pool, clock).await;
+                let due = due.unwrap_or_default();
+                *self.looked() = Some(Look { millis, at, due });
+                Ok(done)
+            };
             // A paused tenant is listed too. Its run is enqueued and the
             // runner's handler skips it and writes the skip down
             // (`routines.rs`, `$routineskips`, reason `paused`), so a clock
@@ -317,8 +382,9 @@ impl Worker for TriggersClock {
             // the clock and the runner (`plan-tenant-pause.md` §5).
             let Some(t) = &wiring.tenants else {
                 let spaces = vec![LogSpace(ctx.space.0.clone())];
-                let fired = triggers::fire_clock_in(&ctx.pool, &spaces, &wiring.clock, now).await?;
-                return settle_fired(ctx, &self.aside, &wiring, fired).await;
+                let fired =
+                    triggers::fire_clock_in(&ctx.pool, &spaces, &wiring.clock, now, looked).await?;
+                return settled(settle_fired(ctx, &self.aside, &wiring, fired).await?).await;
             };
             // The schedules are the union over served versions
             // (`plan-versions.md` §1.10): each one enqueues a run only for
@@ -336,13 +402,13 @@ impl Worker for TriggersClock {
                     .cloned()
                     .map(LogSpace)
                     .collect();
-                let one = triggers::fire_clock_in(&ctx.pool, &spaces, std::slice::from_ref(r), now)
-                    .await?;
+                let r = std::slice::from_ref(r);
+                let one = triggers::fire_clock_in(&ctx.pool, &spaces, r, now, looked).await?;
                 fired.runs.extend(one.runs);
                 fired.failed.extend(one.failed);
                 fired.missed.extend(one.missed);
             }
-            settle_fired(ctx, &self.aside, &wiring, fired).await
+            settled(settle_fired(ctx, &self.aside, &wiring, fired).await?).await
         })
     }
 }
@@ -1341,10 +1407,14 @@ impl Worker for UsageRollup {
 
 /// K1: move every ciphertext a space holds off a retired epoch, one chunk
 /// per run. The spaces that wait for one take turns: this deployment's own,
-/// the system space, and every tenant for what Ordo keeps sealed of it.
+/// the system space, and every tenant, whose rows are in a database of its own.
 ///
 /// The pass itself is `ordo_exec::reseal`; this is the loop that calls it,
-/// and three decisions live here rather than there:
+/// and these decisions live here rather than there:
+///
+/// - **A tenant whose own database is away is [set aside](SetAside)**, and so
+///   is one whose database is at a version this deployment cannot load. What
+///   Ordo keeps of it is moved, its pass stays open, and the others go on.
 ///
 /// - **Leader-only.** Two replicas stepping one pass would both read a
 ///   chunk and both try the CAS; the second would count every row as
@@ -1370,7 +1440,28 @@ pub struct KeysReseal {
     /// Where the space's objects are. `None` on a deployment with no blob
     /// tier: the object population is then counted, empty, and closed.
     pub stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
+    /// Which database a space's rows are in.
+    pub pools: Arc<dyn route::PoolResolver>,
     pub turns: std::sync::Mutex<ResealTurns>,
+    pub programs: reseal::Programs,
+    pub aside: Arc<SetAside>,
+}
+
+/// Where a space's rows are, and the schema of the version they are at.
+struct RowsOf {
+    tenant: Option<ordo_exec::Pool>,
+    schema: Arc<ordo_schema::Schema>,
+    /// They are in a database of the space's own that cannot be used now.
+    away: bool,
+}
+
+impl RowsOf {
+    fn at<'a>(&'a self, ctx: &'a WorkerCtx) -> reseal::Databases<'a> {
+        reseal::Databases {
+            control: &ctx.pool,
+            tenant: self.tenant.as_ref(),
+        }
+    }
 }
 
 /// Whose turn it was last at `keys.reseal`. The next space by name follows, so
@@ -1396,6 +1487,25 @@ fn nothing_left(ctx: &WorkerCtx, space: &ordo_crypto::SpaceId) {
     ctx.metrics.gauge(crate::metrics::RESEAL_STUCK, &of, 0);
 }
 
+/// `e` of a tenant's own database, of the same class and with none of what that
+/// database said.
+fn in_a_class(e: ordo_exec::PoolError) -> ordo_exec::PoolError {
+    use ordo_exec::PoolError;
+    use ordo_fault::FaultClass;
+    let state = e.sqlstate().map(|s| format!(", SQLSTATE {s}"));
+    let what = format!(
+        "its own database could not be used ({}{}). `ordo keys status` with the space says why",
+        e.word(),
+        state.unwrap_or_default()
+    );
+    match e.class() {
+        FaultClass::Busy => PoolError::SpaceSaturated,
+        FaultClass::Retryable => PoolError::Serialization(what.into()),
+        FaultClass::Refused => PoolError::InvalidInput(what.into()),
+        _ => PoolError::db(what),
+    }
+}
+
 /// The space after `last` in `spaces`, which are in order of name.
 fn whose_turn(
     spaces: &[&ordo_crypto::SpaceId],
@@ -1412,15 +1522,98 @@ impl KeysReseal {
     pub fn from_env(
         stream: Option<Arc<ordo_secevent::Recorder>>,
         stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
+        pools: Arc<dyn route::PoolResolver>,
     ) -> KeysReseal {
         let chunk = settings_declared::RESEAL_CHUNK.checked() as usize;
         let pause = settings_declared::RESEAL_PAUSE.checked_duration();
         KeysReseal {
-            chunk,
-            pause,
             stream,
             stores,
+            ..KeysReseal::new(chunk, pause, pools)
+        }
+    }
+
+    /// With no stream and no store.
+    pub fn new(chunk: usize, pause: Duration, pools: Arc<dyn route::PoolResolver>) -> KeysReseal {
+        KeysReseal {
+            chunk,
+            pause,
+            stream: None,
+            stores: None,
+            pools,
             turns: std::sync::Mutex::default(),
+            programs: reseal::Programs::default(),
+            aside: Arc::new(SetAside::new("keys.reseal")),
+        }
+    }
+
+    /// Reach the rows of `space`. A tenant's own database that does not answer,
+    /// or whose version does not load, sets the tenant aside.
+    async fn rows_of(
+        &self,
+        ctx: &WorkerCtx,
+        space: &ordo_crypto::SpaceId,
+    ) -> Result<RowsOf, WorkerError> {
+        let mut rows = RowsOf {
+            tenant: None,
+            schema: Arc::new(ctx.deployment.current().fixture.schema.clone()),
+            away: false,
+        };
+        if reseal::attached(&ctx.pool, space).await?.is_none() {
+            return Ok(rows);
+        }
+        rows.away = true;
+        let tenant = match self.pools.resolve_to_sweep(space).await {
+            Ok(tenant) if tenant.same_database(&ctx.pool) => {
+                let why = "this process reaches no tenant's own database".to_string();
+                self.aside.unreached(&space.0, why, ctx.now());
+                return Ok(rows);
+            }
+            Ok(tenant) => tenant,
+            Err(e) => {
+                let why = in_a_class(e).to_string();
+                self.aside.unreached(&space.0, why, ctx.now());
+                return Ok(rows);
+            }
+        };
+        match self.programs.of(&ctx.pool, &tenant).await {
+            Ok(schema) => {
+                rows = RowsOf {
+                    tenant: Some(tenant),
+                    schema,
+                    away: false,
+                }
+            }
+            Err(e) => self.set_aside(ctx, &tenant, space, e).await?,
+        }
+        Ok(rows)
+    }
+
+    /// `space`'s work in its own database `tenant` failed with `e`: set it
+    /// aside, or answer the fault that is not one tenant's. Either way what is
+    /// kept says the class of the fault and not the database's words, which may
+    /// quote a row: this record is shown on `/health/deep`, and a worker's own
+    /// failure is stored in the control database (`$nodes`).
+    async fn set_aside(
+        &self,
+        ctx: &WorkerCtx,
+        tenant: &ordo_exec::Pool,
+        space: &ordo_crypto::SpaceId,
+        e: reseal::ResealError,
+    ) -> Result<(), WorkerError> {
+        match e {
+            reseal::ResealError::Db(e) => {
+                let e = in_a_class(e);
+                let taken = self.aside.take(&ctx.pool, tenant, &space.0, e, ctx.now());
+                Ok(taken.await?)
+            }
+            e @ (reseal::ResealError::ProgramUnknown { .. }
+            | reseal::ResealError::RowsElsewhere { .. }) => {
+                let why = ordo_exec::PoolError::db(e.to_string());
+                self.aside.alone(&space.0, &why, ctx.now());
+                Ok(())
+            }
+            e => Err(WorkerError::of(e)),
         }
     }
 
@@ -1441,6 +1634,7 @@ impl KeysReseal {
                 }
             }
         }
+        self.aside.keep(open.iter().map(|o| o.space.0.as_str()));
         let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
         let mut over = std::mem::take(&mut turns.shown);
         // This deployment's own is on the gauges from the start.
@@ -1451,7 +1645,9 @@ impl KeysReseal {
         }
         let of = |waiting: bool| {
             let mine = open.iter().filter(move |o| o.waiting == waiting);
-            mine.map(|o| &o.space).collect::<Vec<_>>()
+            mine.map(|o| &o.space)
+                .filter(|s| !self.aside.rests(&s.0, ctx.now()))
+                .collect::<Vec<_>>()
         };
         Ok((
             whose_turn(&of(true), &mut turns.moved),
@@ -1459,24 +1655,22 @@ impl KeysReseal {
         ))
     }
 
-    /// Publish the two K3 gauges for whatever pass of `space` is open.
+    /// Publish the two K3 gauges for whatever pass of `space` is open. Rows
+    /// that cannot be counted now keep their last number, and count as stuck.
     async fn report(
         &self,
         ctx: &WorkerCtx,
-        schema: &ordo_schema::Schema,
+        rows: &RowsOf,
         space: &ordo_crypto::SpaceId,
-    ) -> Result<(), WorkerError> {
+    ) -> Result<(), reseal::ResealError> {
         let now = ctx.now();
-        let open = reseal::unfinished(&ctx.pool, space)
-            .await
-            .map_err(WorkerError::of)?;
+        let open = reseal::unfinished(rows.at(ctx), space).await?;
         let Some(from) = open.iter().map(|r| r.from_epoch).min() else {
             nothing_left(ctx, space);
             return Ok(());
         };
-        let left = reseal::left_to_move(&ctx.pool, schema, ctx.keys.as_ref(), space, from)
-            .await
-            .map_err(WorkerError::of)?;
+        let left = reseal::left_to_move(rows.at(ctx), &rows.schema, ctx.keys.as_ref(), space, from)
+            .await?;
         for (p, n) in &left {
             ctx.metrics.gauge(
                 crate::metrics::RESEAL_REMAINING,
@@ -1490,7 +1684,7 @@ impl KeysReseal {
             .map(|r| r.advanced_at)
             .max()
             .unwrap_or(now);
-        let stuck = if left.iter().any(|(_, n)| *n > 0) {
+        let stuck = if rows.away || left.iter().any(|(_, n)| *n > 0) {
             now.saturating_sub(advanced)
         } else {
             0
@@ -1504,33 +1698,63 @@ impl KeysReseal {
     async fn chunk_of(
         &self,
         ctx: &WorkerCtx,
-        schema: &ordo_schema::Schema,
+        rows: &RowsOf,
         space: &ordo_crypto::SpaceId,
-    ) -> Result<Progress, WorkerError> {
-        self.report(ctx, schema, space).await?;
+    ) -> Result<Progress, reseal::ResealError> {
+        self.report(ctx, rows, space).await?;
         let engine = reseal::Reseal {
             pool: &ctx.pool,
+            tenant: rows.tenant.as_ref(),
             keys: ctx.keys.as_ref(),
-            schema,
+            schema: &rows.schema,
             space,
             chunk: self.chunk,
             stores: self.stores.as_deref(),
         };
-        match engine.step(ctx.now()).await.map_err(WorkerError::of)? {
+        match engine.step(ctx.now()).await? {
             reseal::Step::Idle | reseal::Step::Blocked { .. } => Ok(Progress::idle()),
             reseal::Step::Moved { done, .. } => Ok(Progress::did(done)),
             reseal::Step::Reopened { .. } => Ok(Progress::idle()),
             reseal::Step::Completed { from_epoch } => {
                 self.record_completed(ctx, space, from_epoch);
                 // The gauges say zero now rather than on the next tick.
-                self.report(ctx, schema, space).await?;
+                self.report(ctx, rows, space).await?;
                 Ok(Progress::did(1))
             }
-            // Not recorded as completed: its rows were never counted.
+            // Not recorded as completed: the pass over its rows is not over.
             reseal::Step::OwnMoved { .. } => {
-                self.report(ctx, schema, space).await?;
+                self.report(ctx, rows, space).await?;
                 Ok(Progress::did(1))
             }
+        }
+    }
+
+    /// The turn of `space`: a chunk, or only its gauges. What fails in a
+    /// tenant's own database is that tenant's.
+    async fn turn_of(
+        &self,
+        ctx: &WorkerCtx,
+        space: &ordo_crypto::SpaceId,
+        moves: bool,
+    ) -> Result<Progress, WorkerError> {
+        let rows = self.rows_of(ctx, space).await?;
+        let done = match moves {
+            true => self.chunk_of(ctx, &rows, space).await,
+            false => self
+                .report(ctx, &rows, space)
+                .await
+                .map(|()| Progress::idle()),
+        };
+        match (done, &rows.tenant) {
+            (Ok(done), Some(_)) => {
+                self.aside.works(&space.0);
+                Ok(done)
+            }
+            (Err(e), Some(tenant)) => {
+                self.set_aside(ctx, tenant, space, e).await?;
+                Ok(Progress::idle())
+            }
+            (done, None) => done.map_err(WorkerError::of),
         }
     }
 
@@ -1561,6 +1785,9 @@ impl Worker for KeysReseal {
     fn name(&self) -> &'static str {
         "keys.reseal"
     }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
+    }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.pause)
     }
@@ -1569,17 +1796,15 @@ impl Worker for KeysReseal {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let loaded = ctx.deployment.current();
-            let schema = &loaded.fixture.schema;
             let (moves, blocked) = self.next(ctx).await?;
             // The chunk first: a blocked space that cannot be counted holds up
             // no other's.
             let moved = match moves {
-                Some(space) => self.chunk_of(ctx, schema, &space).await,
+                Some(space) => self.turn_of(ctx, &space, true).await,
                 None => Ok(Progress::idle()),
             };
             if let Some(blocked) = blocked {
-                self.report(ctx, schema, &blocked).await?;
+                self.turn_of(ctx, &blocked, false).await?;
             }
             moved
         })
@@ -2376,5 +2601,26 @@ impl Worker for SessionsSweep {
             }
             Ok(Progress::did(1))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_looks_at_each_whole_tick_and_sooner_when_a_schedule_is_due() {
+        let at = Instant::now();
+        let ms = Duration::from_millis;
+        let rests = |millis, due, tick, took| {
+            let look = Look { millis, at, due };
+            look.rests(ms(tick), ms(20), at + ms(took)).as_millis()
+        };
+        assert_eq!(rests(10_300, None, 1000, 0), 700);
+        assert_eq!(rests(10_300, Some(11), 1000, 120), 580, "less the pass");
+        assert_eq!(rests(10_300, Some(11), 1000, 900), 20, "a second went by");
+        assert_eq!(rests(10_000, Some(60), 5000, 0), 5000);
+        assert_eq!(rests(10_000, Some(12), 5000, 0), 2000, "due sooner");
+        assert_eq!(rests(12_000, Some(12), 5000, 0), 3000, "it was not claimed");
     }
 }

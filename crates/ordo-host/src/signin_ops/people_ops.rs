@@ -62,6 +62,16 @@ use serde_json::{json, Value};
 mod op_names;
 pub use op_names::{CALLABLE_BY, GRANTS, GROUP_MEMBERS, MEMBERS, OPS};
 
+ordo_api::op_enum! {
+    /// The reads, in the order of their specs.
+    enum PeopleOp {
+        Members => MEMBERS,
+        Grants => GRANTS,
+        GroupMembers => GROUP_MEMBERS,
+        CallableBy => CALLABLE_BY,
+    }
+}
+
 /// The part of the platform ops' state the four reads use, handed in by
 /// the dispatcher, so this module does not name the op tables.
 pub(crate) struct PeopleState<'a> {
@@ -138,14 +148,13 @@ pub(crate) async fn execute(
     bound: &BoundParams,
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
-    match name {
-        MEMBERS => members(ops, space, bound).await,
-        GROUP_MEMBERS => group_members(ops, space, bound).await,
-        GRANTS => grants(ops, space).await,
-        CALLABLE_BY => callable_by(ops, space, bound, caller).await,
-        other => Err(ExecError::internal(format!(
-            "`{other}` is not a people read"
-        ))),
+    let op = PeopleOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not a people read")))?;
+    match op {
+        PeopleOp::Members => members(ops, space, bound).await,
+        PeopleOp::Grants => grants(ops, space).await,
+        PeopleOp::GroupMembers => group_members(ops, space, bound).await,
+        PeopleOp::CallableBy => callable_by(ops, space, bound, caller).await,
     }
 }
 
@@ -403,31 +412,34 @@ pub fn specs() -> Vec<OpSpec> {
         "joined",
         "groups",
     ];
-    vec![
-        spec(MEMBERS, vec![text("after", 256, false)], &person),
-        spec(
-            GRANTS,
-            Vec::new(),
-            &[
-                "grant",
-                "kind",
-                "principal",
-                "member",
-                "client",
-                "ops",
-                "grantedAt",
-                "expires",
-            ],
-        ),
-        spec(
-            GROUP_MEMBERS,
-            vec![text("group", 256, true), text("after", 256, false)],
-            &person,
-        ),
-        spec(
-            CALLABLE_BY,
-            vec![text("member", 256, true)],
-            &["op", "via", "detail"],
-        ),
-    ]
+    PeopleOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            PeopleOp::Members => spec(op.name(), vec![text("after", 256, false)], &person),
+            PeopleOp::Grants => spec(
+                op.name(),
+                Vec::new(),
+                &[
+                    "grant",
+                    "kind",
+                    "principal",
+                    "member",
+                    "client",
+                    "ops",
+                    "grantedAt",
+                    "expires",
+                ],
+            ),
+            PeopleOp::GroupMembers => spec(
+                op.name(),
+                vec![text("group", 256, true), text("after", 256, false)],
+                &person,
+            ),
+            PeopleOp::CallableBy => spec(
+                op.name(),
+                vec![text("member", 256, true)],
+                &["op", "via", "detail"],
+            ),
+        })
+        .collect()
 }

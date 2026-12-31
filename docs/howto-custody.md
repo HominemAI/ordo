@@ -138,15 +138,17 @@ ordo keys rotate --direct --space acme --reason "laptop lost 2026-09-19" --as op
   --master-key-file /etc/ordo/master.key --passphrase-file /run/secrets/master-pass
 ```
 
-This mints the next DEK (random, wrapped under the SMK, never derived from it) and enqueues a re-seal pass for the epoch it replaces. The output prints what the pass will move, as five counts: `payloads` (the command images' sealed payloads in `$sealedpayload`), `columns` (every live sealed column), `blobrefs` (the sealed `mime`, `size` and `integrity` envelopes on blob references), `objects` (stored blobs, which move to a new handle), and `own` (what Ordo keeps sealed for itself, below). The decision is recorded as a `custody-action` in the space's security-event stream.
+This mints the next DEK (random, wrapped under the SMK, never derived from it) and enqueues a re-seal pass for the epoch it replaces. The output prints what the pass will move, as 7 counts: `payloads` (the command images' sealed payloads in `$sealedpayload`), `columns` (every live sealed column), `blobrefs` (the sealed `mime`, `size` and `integrity` envelopes on blob references), `objects` (stored blobs, which move to a new handle), `answers` (the answers kept in `$idempotency` for a request that is sent again), `connections` (a tenant's sign-in connections), and `own` (what else Ordo keeps sealed for itself, both below). The decision is recorded as a `custody-action` in the space's security-event stream.
+
+**Stored answers.** An answer is given again for 24 h. Its row stays after that, so it is still counted and moved. If no key opens one, the pass ends `blocked` and the epoch stays. The change it answers was made, so Ordo does not make it again. Delete the row once the client no longer sends that request.
 
 **What Ordo keeps sealed for itself** is counted by table, and it is under the keys of three kinds of space:
 
-| Value | Table | Whose key |
-|---|---|---|
-| Stored secrets, the rehearsal key, the clone key | `$secrets`, `$rehearsal_key`, `$clone_key` | the deployment's own space |
-| Authenticator secrets, the key that signs the security log | `$secondfactor`, `$securitykey` | the space `system` |
-| Tenants' sign-in connections | `$tenantconnection` | that tenant's |
+| Value | Table | Whose key | Counted under | Where it is |
+|---|---|---|---|---|
+| Stored secrets, the rehearsal key, the clone key | `$secrets`, `$rehearsal_key`, `$clone_key` | the deployment's own space | `own` | the control database |
+| Authenticator secrets, the key that signs the security log | `$secondfactor`, `$securitykey` | the space `system` | `own` | the control database |
+| Tenants' sign-in connections | `$tenantconnection` | that tenant's | `connections` | with that tenant's rows |
 
 To replace all of them, rotate the deployment's own space, `system`, and each tenant that has a connection.
 
@@ -164,7 +166,7 @@ A destroyed epoch reaches the servers by the same notice and the same refresh.
 
 ### Watch the pass
 
-The `keys.reseal` worker runs on every deployment, leader-only, and moves one chunk per tick (`ORDO_RESEAL_CHUNK` rows, default 256; `ORDO_RESEAL_PAUSE_MS` between chunks, default 250). The spaces with an open pass take turns, so one whose pass fails does not hold up the others. It needs no write barrier: writes always seal under the newest epoch, and every update the pass makes is a compare-and-set on the old envelope bytes, so a row written while the pass runs is skipped rather than overwritten.
+The `keys.reseal` worker runs on every deployment, leader-only, and moves one chunk per tick (`ORDO_RESEAL_CHUNK` rows, default 256, from 1 to 10000; `ORDO_RESEAL_PAUSE_MS` between chunks, default 250, from 0 to 3600000). The spaces with an open pass take turns, so one whose pass fails does not hold up the others. It needs no write barrier: writes always seal under the newest epoch, and every update the pass makes is a compare-and-set on the old envelope bytes, so a row written while the pass runs is skipped rather than overwritten.
 
 ```
 ordo keys status --direct --space acme --as ops:ada ...
@@ -184,7 +186,7 @@ A pass is complete when every count for the old epoch is zero. The rows' own val
 ordo keys reseal --direct --space acme --as ops:ada ...
 ```
 
-enqueues a pass for every retired epoch that still holds anything and has no open pass, targeted at the current epoch. Run it after `rotate` if a pass was lost, after `blobgc` has retired old object pairs to give a `blocked` pass another sweep, or on a deployment where an epoch was minted before this worker existed. It is idempotent: a second run enqueues nothing.
+enqueues a pass for every retired epoch that still holds anything, or that could not be counted, and has no open pass, targeted at the current epoch. Run it after `rotate` if a pass was lost, after `blobgc` has retired old object pairs to give a `blocked` pass another sweep, or on a deployment where an epoch was minted before this worker existed. It is idempotent: a second run enqueues nothing.
 
 ### Destroy an epoch
 
@@ -202,28 +204,49 @@ destroyed. Destroy only after a backup taken since the re-seal completed.
 to proceed: add `--confirm acme:3`
 ```
 
-With the token, `destroy` first makes sure nothing can still be written under the epoch. It asks every server to read the keys again and waits until each has. Then it waits for the transactions that were open at that moment. Only then does it lock the key and count again. You need no pause between a rotation and a destroy. If the wait runs out it refuses, destroys nothing, and names what is in the way. [Rotating Keys](howto-operating.md#rotating-keys) says what to do then.
+With the token, `destroy` first makes sure nothing can still be written under the epoch. It asks every server to read the keys again and waits until each has. Then it waits for the transactions that were open at that moment. Only then does it lock the key and count again. Each database is counted as it was at one moment, so a write that runs beside the count hides nothing. You need no pause between a rotation and a destroy. If the wait runs out it refuses, destroys nothing, and names what is in the way. [Rotating Keys](howto-operating.md#rotating-keys) says what to do then.
 
 It also refuses while a value Ordo keeps for itself is under the epoch, and names the table. Run `ordo keys reseal` and watch `status`.
 
 If no key opens such a value, it names the row and says how to replace it. In `$secrets`, `$rehearsal_key` and `$clone_key` no row says whose it is, so a damaged one there keeps the epoch of that number in every space.
 
-It refuses too while a column that the active version does not declare holds a value that begins with the epoch's number, as sealed values do, and names the column. A change that is still sealing a field makes such a column, and so does a sealed field that a version let go, until it is pruned. A let-go column of plain bytes can look the same. No pass moves these yet. Finish or cancel the change, or prune the column, and run it again.
+It refuses too while a column that the active version does not declare sealed holds a value that begins with the epoch's number and is as long as a sealed value, and names the column. A change that is still sealing a field makes such a column, and so does a sealed field that a version let go, until it is pruned. A let-go column of plain bytes can look the same. The pass moves the values that are sealed and passes over the rest, and then ends `blocked`. For what stays, finish or cancel the change, or prune the column, and run it again.
 
 The token names the space and the epoch, so a command copied from another space refuses. With the token, the wrapped DEK is deleted, and every envelope still sealed under it anywhere (a captured copy, an old backup) can never be opened again: this is the post-compromise recovery the envelope design exists for, and the same property that makes losing key material unrecoverable. The destruction is recorded in the space's security-event stream.
 
 ### A tenant with a database of its own
 
-Counting and re-sealing a tenant's own database is not built yet ([the plan](plan-production-ops.md), K4). The keys are in the control database and such a tenant's rows are not, so these commands cannot tell what is still under an old epoch. What Ordo keeps for the tenant, its sign-in connections, is in the control database, and is counted and moved. Each command says so and names the tenant's database:
+The keys are in the control database. Such a tenant's rows and its sign-in connections are in its own. The commands and the `keys.reseal` worker open both:
 
-| Command | What it does for such a tenant |
+- **Counting.** The columns are those of the tenant's own database, read by the version that database says it is at. So a tenant pinned to another version is counted by its own.
+- **Moving.** The worker takes the tenants in turn, one chunk each. The progress is stored in the tenant's database, in the transaction of the chunk.
+- **Destroying.** Before it counts, `destroy` tells the tenant's database to refuse every write under the old epoch. Then it waits for the transactions open in both databases. A write that comes later stores nothing and can be sent again.
+- **Servers of an older Ordo.** `destroy` refuses while a running server does not know that check, and names it. Upgrade it or stop it.
+- **A destroy that ends without destroying** takes that refusal back, unless another destroy still waits under it. Then the last one does.
+
+**The fence.** `ordo keys status` shows it: `the tenant's database refuses epochs below 2`. It stays when a `destroy` is killed, and `status` then goes on saying that it is `held`. It is also too high when the control database is restored to before a rotation. Then uploads, backfills and sign-in connections of that tenant are refused, and `status` says so. This clears it:
+
+```
+ordo keys clear-fence --direct --space acme --as ops:ada --confirm acme ...
+```
+
+- It needs what `destroy` needs: the master key, a name and the confirmation. It is recorded in the space's security-event stream.
+- It never lets through an epoch whose key is gone. A `destroy` that is running for that space ends without destroying anything.
+- **After a restore of the control database**, values that were sealed since the rotation have no key and do not open. Clearing the fence does not bring them back. Restore a control database that has the key.
+- **If a server says it may not read `$keyfence`**, `ordo keys` ran under another database role than the server. Grant the server's role SELECT on that table, or run `ordo keys` with the server's role.
+
+The command needs the tenant's credential where it runs. A tenant attached under a label of its own needs `ORDO_TENANT_CREDENTIALS`, and the refusal names the label.
+
+**When the tenant's database cannot be read**, or the deployment does not store the version it is at, nothing in it is counted, its sign-in connections included. That is never a 0:
+
+| Command | What it does then |
 |---|---|
-| `status` | lists the epochs, counts what Ordo keeps, prints `?` for the rows, and never says `destroyable` |
-| `reseal` | enqueues a pass for what Ordo keeps. Refuses when there is none |
-| `destroy` | refuses, and destroys nothing |
-| `rotate` | mints the next epoch, enqueues a pass for what Ordo keeps, and says it cannot count the rows |
+| `status` | prints `?` for the rows and the connections and why, and never says `destroyable` |
+| `rotate` | mints the next epoch and enqueues the pass. The worker moves the rows and the connections once the database answers |
+| `reseal` | enqueues a pass for every retired epoch |
+| `destroy` | refuses, names the database and destroys nothing. No flag goes past it |
 
-New writes seal under the epoch `rotate` minted. The pass does not move the tenant's rows. Keep every epoch: the old ones are still needed to read the rows.
+The worker sets that tenant aside, names it on `/health/deep` with the kind of failure and not the database's words, and tries it again at least every `ORDO_WORKER_TENANT_RETRY_MAX_SECS`. The other tenants go on.
 
 ### What the pass never does
 

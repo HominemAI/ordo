@@ -1075,6 +1075,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"10 to 86400"#,
     ),
     s(
+        "ORDO_KEYS_STOP_SLACK_PERCENT",
+        "Custody and keys",
+        r#"2"#,
+        r#"1 to 100"#,
+    ),
+    s(
         "ORDO_LISTEN_CHECK_SECS",
         "Workers and periods",
         r#"5 s"#,
@@ -2291,6 +2297,12 @@ pub static REGISTRY: &[Setting] = &[
         "Workers and periods",
         r#"300 s"#,
         r#"0 to 86400"#,
+    ),
+    s(
+        "ORDO_TRIGGERS_CLOCK_REST_MS",
+        "Workers and periods",
+        r#"20 ms"#,
+        r#"1 to 1000"#,
     ),
     s(
         "ORDO_ROUTINE_SKIPS_RETENTION_DAYS",

@@ -221,7 +221,7 @@ fn a_literal_finer_than_the_places_does_not_register() {
 // ── decimal(p): a storable exact decimal (27ak item 4) ───────────────────
 
 /// `rate: decimal(4)` is a `numeric` at scale 4. It is stored exactly,
-/// compared exactly, and becomes money only through an explicit `round`.
+/// compared exactly, and lands in a `money(2)` through an explicit `round`.
 #[test]
 fn a_decimal_field_stores_exactly_and_becomes_money_by_round() {
     let f = fixture();
@@ -387,8 +387,8 @@ fn a_money_parameter_that_can_never_land_does_not_register() {
         ("yen", "$a * 2", "money_places_mismatch", "money(2)"),
         // As a `money(2)` field there is.
         ("yen", "yen + $a", "money_places_mismatch", "money(2)"),
-        // Two moneys multiply to a decimal at 0 places too.
-        ("yen", "$y * $y", "implicit_rounding", "round("),
+        // Two moneys multiply to a plain number at 0 places too.
+        ("yen", "$y * $y", "implicit_rounding", "round(x, 0)"),
         // Refused before this, and still.
         ("price", "$a * 1.5", "implicit_rounding", "round(x, 2)"),
         ("price", "$a / 2", "implicit_rounding", "round(x, 2)"),
@@ -455,9 +455,13 @@ fn outcome(f: &Fixture, pg: &ordo_conformance::Pg, log: &mut WriteLog, call: &st
 /// `10`, `10.0` and `10.00`. A regression is an amount that is stored one
 /// way and refused, or stored as another number, the other way.
 ///
-/// **And a field holding the amount has the same one.** The two exceptions
-/// are the language's: a parameter meets money of other places and a bare
-/// one is a whole number, where two fields are refused.
+/// **And a field holding the amount has the same one.** A refusal is the same
+/// whether it comes when the op registers or at the call: a parameter's is
+/// known at registration, and a field's beside another parameter at the call.
+/// The one exception is the language's: a parameter meets money of other
+/// places, where two of the same kind (two fields, or two parameters) are
+/// refused.
+///
 /// One test per kind of field, so they run side by side.
 fn spelling_never_decides(field: &str) {
     let pg = db(&format!("ordo_money_param_spelling_{field}"));
@@ -476,13 +480,13 @@ fn spelling_never_decides(field: &str) {
     let mut values = Vec::new();
     for x in ["$a", "$y"] {
         for op in ["+", "-", "*", "/"] {
-            for other in ["3", "0.5", "$n", "$b", "$y", "$d", "$a"] {
+            for other in ["3", "0.5", "$n", "$b", "$y", "$d", "$a", "rate"] {
                 values.push(format!("{x} {op} {other}"));
                 values.push(format!("{other} {op} {x}"));
             }
         }
         for f in ["mod", "least", "greatest", "coalesce"] {
-            for other in ["3", "$n", "$b", "$y", "$d"] {
+            for other in ["3", "$n", "$b", "$y", "$d", "rate"] {
                 values.push(format!("{f}({x}, {other})"));
                 values.push(format!("{f}({other}, {x})"));
             }
@@ -498,6 +502,8 @@ fn spelling_never_decides(field: &str) {
             "round({x}, 1)",
             "round({x} / 3, 2)",
             "cond($n > 1 -> {x}, 0)",
+            "cond($n > 1 -> {x}, rate)",
+            "cond($n > 9 -> {x}, {x} / 3)",
             "cond({x} > 5 -> 1, 0)",
             "cond({x} == 10 -> 1, 0)",
             "\"r\" + least({x}, 3)",
@@ -534,18 +540,6 @@ fn spelling_never_decides(field: &str) {
                  $d: decimal(4)) =\n  set items {{ {} }}\n",
             fields.join(", ")
         );
-        let Ok(f) = Fixture::from_source(&src, "") else {
-            refused += 1;
-            continue;
-        };
-        let got = ["10", "10.0", "10.00"].map(|m| {
-            let call = format!("sum($a: {m}, $b: 2.25, $y: {m}, $n: 3, $d: 0.5)");
-            outcome(&f, &pg, &mut log, &call)
-        });
-        wrote += 1;
-        if got[0] != got[1] || got[1] != got[2] {
-            differ.push(format!("`{field}: {value}`: {got:?}"));
-        }
         // The same value over the row's own money.
         let of_field = value.replace("$a", "p2").replace("$y", "p0");
         let update = |value: &str| {
@@ -556,22 +550,57 @@ fn spelling_never_decides(field: &str) {
                 ),
                 "",
             )
+            .map_err(|e| e.to_string())
         };
-        let (Ok(own), Ok(field_s)) = (update(value), update(&of_field)) else {
-            differ.push(format!(
-                "`{field}: {of_field}` does not register as `{value}` does"
-            ));
-            continue;
-        };
+        let (own, field_s) = (update(value), update(&of_field));
         let call = format!("set1($i: \"{row}\", $a: 10, $b: 2.25, $y: 10, $n: 3, $d: 0.5)");
-        let mut run = |f: &Fixture| match f.run_write_as(&pg, &mut log, &call, ANA) {
-            Err(e) => e.split("DETAIL").next().unwrap().to_string(),
-            Ok(_) => col(&pg, &row, field),
+        let run = |f: &Fixture, log: &mut WriteLog| match f.run_write_as(&pg, log, &call, ANA) {
+            Err(e) => Err(e.split("DETAIL").next().unwrap().to_string()),
+            Ok(_) => Ok(col(&pg, &row, field)),
         };
-        let (own, field_s) = (run(&own), run(&field_s));
-        let excepted = field_s.starts_with("money_places_mismatch")
-            || (value.contains("$y") && field_s.starts_with("param_type_mismatch"));
-        if own != field_s && !excepted {
+        let f = match Fixture::from_source(&src, "") {
+            Ok(f) => f,
+            // A create has no row to read `p0` from.
+            Err(_) if value.contains("p0") || value.contains("rate") => continue,
+            Err(e) => {
+                refused += 1;
+                // `$y` and `$b` are two moneys of different places, refused
+                // as two fields are. Here `$b` meets a field.
+                let two = value.contains("$y") && value.contains("$b");
+                let apart = two && e.to_string().contains("money_places_mismatch");
+                let field_s = field_s.and_then(|f| run(&f, &mut log));
+                if own.is_ok() || (field_s.is_ok() && !apart) {
+                    differ.push(format!(
+                        "`{field}: {value}` is refused, and an update registers or \
+                         `{of_field}` runs: {field_s:?}"
+                    ));
+                }
+                continue;
+            }
+        };
+        let got = ["10", "10.0", "10.00"].map(|m| {
+            let call = format!("sum($a: {m}, $b: 2.25, $y: {m}, $n: 3, $d: 0.5)");
+            outcome(&f, &pg, &mut log, &call)
+        });
+        wrote += 1;
+        if got[0] != got[1] || got[1] != got[2] {
+            differ.push(format!("`{field}: {value}`: {got:?}"));
+        }
+        let (own, field_s) = match (own, field_s) {
+            (Ok(own), Ok(field_s)) => (own, field_s),
+            (Ok(_), Err(e)) if e.contains("money_places_mismatch") => continue,
+            (own, field_s) => {
+                differ.push(format!(
+                    "`{field}: {value}` registers. An update: {:?}. `{of_field}`: {:?}",
+                    own.err(),
+                    field_s.err()
+                ));
+                continue;
+            }
+        };
+        let (own, field_s) = (run(&own, &mut log), run(&field_s, &mut log));
+        let places = matches!(&field_s, Err(e) if e.contains("money_places_mismatch"));
+        if own != field_s && !(own.is_ok() && places) {
             differ.push(format!(
                 "`{field}: {value}` {own:?}, `{of_field}` {field_s:?}"
             ));
@@ -956,5 +985,350 @@ fn a_write_condition_is_checked_when_the_op_registers() {
         f.run_write_as(&pg, &mut log, "t($a: 10, $y: 9)", ANA)
             .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
         assert_eq!(col(&pg, &i, "n"), "77", "`{cond}`");
+    }
+}
+
+/// **What no call could write does not register.** Two money fields multiply
+/// to a decimal, so `price: price * fee` registered and refused every call.
+/// The refusal says what to write, and what it says registers and runs.
+#[test]
+fn a_money_that_can_never_land_does_not_register() {
+    let pg = db("ordo_money_never_lands");
+    let mut fresh = true;
+    let mut log = WriteLog::new();
+    for (field, value, class, says, instead, want) in [
+        (
+            "price",
+            "price * fee",
+            "implicit_rounding",
+            "round(x, 2)",
+            "round(price * fee, 2)",
+            "300",
+        ),
+        (
+            "yen",
+            "yen * yen",
+            "implicit_rounding",
+            "round(x, 0)",
+            "round(yen * yen, 0)",
+            "49",
+        ),
+        (
+            "price",
+            "yen",
+            "money_places_mismatch",
+            "round(x * 1.0, 2)",
+            "round(yen * 1.0, 2)",
+            "700",
+        ),
+    ] {
+        let e = match lands(field, value) {
+            Ok(_) => panic!("`{field}: {value}` registered"),
+            Err(e) => e,
+        };
+        assert!(
+            e.contains(class) && e.contains(says),
+            "`{field}: {value}`: {e}"
+        );
+        assert!(e.contains("`t`"), "names the op: {e}");
+        let f = lands(field, instead).unwrap_or_else(|e| panic!("`{instead}`: {e}"));
+        if std::mem::take(&mut fresh) {
+            f.reset(&pg).expect("fresh");
+        }
+        assert_eq!(
+            landed(&f, &pg, &mut log, field),
+            want,
+            "`{field}: {instead}`"
+        );
+    }
+    // Where a parameter decides it, the call says so and the op registers:
+    // this one lands with `$n: 0`.
+    let f = lands("yen", "round(price * fee, $n)").expect("some call can");
+    assert_eq!(landed(&f, &pg, &mut log, "yen"), "3");
+}
+
+/// **Money without places lands in an `int` as its whole units**, from a
+/// parameter and from a field alike. A regression is either one refused, or
+/// another number in the column. Money with places still says how its cents
+/// go.
+#[test]
+fn a_bare_money_lands_in_an_int() {
+    let pg = db("ordo_money_int");
+    let mut fresh = true;
+    let mut log = WriteLog::new();
+    for (value, want) in [
+        ("$y", "9"),
+        ("yen", "7"),
+        ("$y * 2", "18"),
+        ("yen * 2", "14"),
+        ("$y + yen", "16"),
+        ("yen + yen", "14"),
+        ("yen - $y", "-2"),
+        ("-yen", "-7"),
+        ("n + yen", "32"),
+        ("n + $y", "34"),
+    ] {
+        let f = lands("n", value).unwrap_or_else(|e| panic!("`n: {value}`: {e}"));
+        if std::mem::take(&mut fresh) {
+            f.reset(&pg).expect("fresh");
+        }
+        assert_eq!(landed(&f, &pg, &mut log, "n"), want, "`n: {value}`");
+    }
+    // A choice that says how its fraction goes is whole.
+    for (value, want) in [
+        ("floor(least(yen, rate))", "0"),
+        ("round(least(yen, rate), 0)", "0"),
+        ("least(yen, round(rate, 0))", "0"),
+        ("least(yen, 3)", "3"),
+    ] {
+        let f = lands("n", value).unwrap_or_else(|e| panic!("`n: {value}`: {e}"));
+        assert_eq!(landed(&f, &pg, &mut log, "n"), want, "`n: {value}`");
+    }
+    // `least(yen, 2.50)` may be 2.50, and an `int` would round it.
+    for value in [
+        "least(yen, $a)",
+        "least(yen, 2.5)",
+        "cond(n > 1 -> yen, 2.5)",
+        "least(yen, rate)",
+        "greatest(rate, yen)",
+        "coalesce(yen, rate)",
+        "cond(n > 1 -> yen, yen / 3)",
+        "cond(n > 1 -> yen, rate)",
+        "least(yen, rate) * 2",
+        "round(least(yen, rate), 2)",
+        "least(yen, round(rate, 2))",
+    ] {
+        assert!(lands("n", value).is_err(), "`n: {value}` registered");
+    }
+    for value in ["$a", "fee", "$a * 2", "fee * 2"] {
+        let e = lands("n", value)
+            .err()
+            .unwrap_or_else(|| panic!("`n: {value}` registered"));
+        assert!(e.contains("param_type_mismatch"), "`n: {value}`: {e}");
+    }
+}
+
+/// **The refusal names what made the decimal**, and the slot's own places
+/// first. A product is not a division: it said "scale 12" for both.
+#[test]
+fn a_refused_decimal_says_where_it_came_from() {
+    let says = |field: &str, value: &str| {
+        let e = lands(field, value)
+            .err()
+            .unwrap_or_else(|| panic!("`{field}: {value}` registered"));
+        let (_, text) = e.split_once("no call could: ").expect("the refusal");
+        text.split(" at ").next().unwrap_or_default().to_string()
+    };
+    let to = |slot: &str, n: u8| {
+        format!(
+            ", so it does not land in `{slot}` on its own: nothing rounds implicitly. Say how \
+             it converts: `round(x, {n})`, `floor(x)` or `ceil(x)`"
+        )
+    };
+    let split = ". If the parts must sum back to a total, that is `allocate`, not division";
+    let product = |n: u8| format!("a product keeps every place, here up to {n}");
+    let twelve = "a division is a `decimal` with up to 12 places";
+    for (value, why) in [
+        ("price * 1.5", product(3)),
+        ("price * rate", product(6)),
+        ("price * rate * rate", product(10)),
+        ("rate", "`rate` is a `decimal(4)`".into()),
+        ("price + rate", "`rate` is a `decimal(4)`".into()),
+    ] {
+        assert_eq!(says("price", value), why + &to("money(2)", 2), "{value}");
+    }
+    for value in ["price / 3", "price / 3 * rate", "fee * (price / fee)"] {
+        let want = format!("{twelve}{}{split}", to("money(2)", 2));
+        assert_eq!(says("price", value), want, "{value}");
+    }
+    // A slot without places has only the whole number to round to.
+    for (field, value, slot, n) in [
+        ("price", "price * fee", "money(2)", 2),
+        ("price", "(price + 1) * fee", "money(2)", 2),
+        ("price", "$a * $a", "money(2)", 2),
+        ("price", "$y * fee", "money(2)", 2),
+        ("yen", "yen * yen * $n", "money", 0),
+        ("n", "price * fee", "int", 0),
+    ] {
+        assert_eq!(
+            says(field, value),
+            format!(
+                "a money times a money is a plain number, so it does not land in `{slot}` on \
+                 its own, whatever its places. Write `round(x, {n})` to store it"
+            ),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        says("n", "round(price * fee, 2)"),
+        format!("`round(x, 2)` is a `decimal(2)`{}", to("int", 0))
+    );
+}
+
+/// **A decimal that fits by its places lands without a `round`, by every path
+/// a value takes** (ruled 2026-12-31): a create, a `set` by id, a write by its
+/// key, a sealed field, a sealed key, an element of a list and a part of a
+/// total.
+///
+/// A regression is one path that refuses what another stores, or a sealed key
+/// that keeps a second spelling and is not found again.
+#[test]
+fn a_decimal_that_fits_lands_by_every_path() {
+    let f = Fixture::from_source(
+        "domain m @ 1.0.0\n\nentity fees (key: fee) {\n  code: text\n  open: money(2)\n  \
+         hid: money(2) sealed = 0\n  units: int = 0\n}\n\n\
+         entity marks (key: mrk) {\n  k: money(2) sealed indexed unique\n  tag: text\n}\n\n\
+         entity rates (key: rat) {\n  k: decimal(4) sealed indexed unique\n  tag: text\n}\n\n\
+         op add($c: text, $g: decimal(2), $n: int) =\n  \
+         set fees { code: $c, open: $g * $n, hid: $g, units: floor($g) }\n\n\
+         op edit($i: id, $g: decimal(2)) =\n  \
+         set fees { id: $i, open: open + $g, hid: $g + 1 }\n\n\
+         op mark($g: decimal(2), $tag: text) =\n  set marks { k: $g, tag: $tag }\n\n\
+         op rate($g: decimal(2), $tag: text) =\n  set rates { k: $g, tag: $tag }\n\n\
+         op split($t: money(2), $l: list of { c: text, w: int, g: decimal(2) }) =\n  $l each ->\n    \
+         set fees { code: $l.c, open: allocate($t, $l.w) + $l.g, hid: $l.g }\n",
+        "",
+    )
+    .expect("registers");
+    let pg = db("ordo_money_fits_paths");
+    f.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    let row = |c: &str| {
+        f.run_case(&pg, &format!("fees(code == \"{c}\")[open, hid, units]"))
+            .expect("reads")
+    };
+    let made = add(&f, &pg, &mut log, "add($c: \"a\", $g: 1.25, $n: 3)");
+    assert_eq!(
+        row("a"),
+        serde_json::json!([{ "open": 375, "hid": 125, "units": 1 }])
+    );
+    f.run_write_as(
+        &pg,
+        &mut log,
+        &format!("edit($i: \"{made}\", $g: 0.5)"),
+        ANA,
+    )
+    .expect("edits");
+    assert_eq!(
+        row("a"),
+        serde_json::json!([{ "open": 425, "hid": 150, "units": 1 }])
+    );
+    // One key in every spelling of one value: the second write finds the first.
+    for op in ["mark", "rate"] {
+        for (g, tag) in [("1.5", "first"), ("1.50", "second"), ("2", "other")] {
+            let call = format!("{op}($g: {g}, $tag: \"{tag}\")");
+            f.run_write_as(&pg, &mut log, &call, ANA)
+                .unwrap_or_else(|e| panic!("{call}: {e}"));
+        }
+        assert_eq!(
+            f.run_case(&pg, &format!("{op}s[tag] sort tag"))
+                .expect("reads"),
+            serde_json::json!([{ "tag": "other" }, { "tag": "second" }]),
+            "{op}"
+        );
+    }
+    let l = serde_json::json!([{ "c": "x", "w": 1, "g": "0.25" }, { "c": "y", "w": 1, "g": "1" }])
+        .to_string();
+    let l = serde_json::to_string(&l).expect("a string");
+    f.run_write_as(&pg, &mut log, &format!("split($t: 3, $l: {l})"), ANA)
+        .expect("splits");
+    for (c, open, hid) in [("x", 175, 25), ("y", 250, 100)] {
+        assert_eq!(
+            row(c),
+            serde_json::json!([{ "open": open, "hid": hid, "units": 0 }]),
+            "{c}"
+        );
+    }
+}
+
+/// **Where the types decide it, the op does not register**, in a `decimal`
+/// field as in a money. A regression is an op that registers and that every
+/// call refuses. Where a caller's value decides, the call still says so.
+#[test]
+fn a_decimal_that_never_fits_does_not_register() {
+    for value in ["rate * rate", "price / 3", "rate * price"] {
+        let e = lands("rate", value)
+            .err()
+            .unwrap_or_else(|| panic!("`rate: {value}` registered"));
+        assert!(e.contains("implicit_rounding"), "`{value}`: {e}");
+        assert!(e.contains("`t`"), "names the op: {e}");
+    }
+    for value in ["round(price / 3, $n)", "price * $a", "price * fee"] {
+        lands("rate", value).unwrap_or_else(|e| panic!("`rate: {value}`: {e}"));
+    }
+}
+
+/// An op `t` that writes `value` to `field` of one item.
+fn lands(field: &str, value: &str) -> Result<Fixture, String> {
+    Fixture::from_source(
+        &format!(
+            "domain m @ 1.0.0\n{CLUSTER}\n\
+             op add =\n  set items {{ name: \"a\", price: 2, fee: 1.50, yen: 7 }}\n\
+             op t($i: id, $y: money, $a: money(2), $n: int) =\n  \
+             set items {{ id: $i, {field}: {value} }}\n"
+        ),
+        "",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// What `t` of [`lands`] leaves in `field` of a new item.
+fn landed(f: &Fixture, pg: &ordo_conformance::Pg, log: &mut WriteLog, field: &str) -> String {
+    let i = add(f, pg, log, "add");
+    let call = format!("t($i: \"{i}\", $y: 9, $a: 2.50, $n: 0)");
+    f.run_write_as(pg, log, &call, ANA)
+        .unwrap_or_else(|e| panic!("{call}: {e}"));
+    col(pg, &i, field)
+}
+
+/// **Each clause of a condition is read on its own.** `mod($a, 3) == price
+/// and p2 > $y` was refused, though each half registers alone: `$y` is whole
+/// dollars beside a `money(2)`, and that reading was taken for the whole
+/// condition. A regression is a condition that means something else once
+/// another clause stands beside it.
+#[test]
+fn a_clause_means_the_same_beside_another() {
+    let clauses = [
+        "mod($a, 3) == price",
+        "p2 > $y",
+        "p0 < $y * 2",
+        "$y == n - 16",
+        "$a * 2 > p2",
+        "\"r\" + $y == \"r9\"",
+        "fee in ($y, 1.50)",
+        "price != $y",
+    ];
+    let pg = db("ordo_money_clauses");
+    let mut fresh = true;
+    let mut log = WriteLog::new();
+    let mut program = |cond: &str| {
+        let f = Fixture::from_source(
+            &format!(
+                "domain m @ 1.0.0\n{CLUSTER}\nop add =\n  set items {{ name: \"a\", price: 1 }}\n\
+                 op t($a: money(2), $y: money) unbounded =\n  \
+                 set items({cond}) {{ cadence: 9d }}\n"
+            ),
+            "",
+        )
+        .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
+        if std::mem::take(&mut fresh) {
+            f.reset(&pg).expect("fresh");
+        }
+        f
+    };
+    let mut holds = |cond: &str| {
+        let f = program(cond);
+        let i = add(&f, &pg, &mut log, "add");
+        f.run_write_as(&pg, &mut log, "t($a: 10, $y: 9)", ANA)
+            .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
+        col(&pg, &i, "cadence") == "9"
+    };
+    let alone = clauses.map(&mut holds);
+    assert!(alone.iter().all(|h| *h), "{alone:?}");
+    // Each beside the next, and the last beside the first.
+    for (i, a) in clauses.iter().enumerate() {
+        let b = clauses[(i + 1) % clauses.len()];
+        assert!(holds(&format!("{a} and {b}")), "`{a} and {b}`");
+        assert!(!holds(&format!("{a} and not ({b})")), "`{a}`, not `{b}`");
     }
 }

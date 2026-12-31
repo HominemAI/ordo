@@ -482,8 +482,8 @@ under `+`, `-`, and `*`. Those stay exact and stay `money`. **`decimal`** is
 what **division and `avg` produce**: an exact value at a **fixed fractional
 scale of 12**, the same scale host-side and in SQL, so an expression's truth
 value never depends on which venue the stage ran in. The consequence you will
-meet first: **nothing rounds implicitly.** A `decimal` landing in a typed slot
-(a `money`/`int` projection, or a write RHS for a `money`/`int` field) is a
+meet first: **nothing rounds implicitly.** A `decimal` with more places than the
+typed slot it lands in (a projection, or the field a write sets) is a
 compile error, class `implicit_rounding`, until an explicit `round(x, n)`,
 `floor(x)` or `ceil(x)` converts it. The **mode** is pinned:
 `round` is **half-up** (away from zero), globally and unconfigurably, matching

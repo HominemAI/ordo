@@ -651,6 +651,8 @@ async fn a_pruned_payload_and_a_destroyed_epoch_refuse_differently() {
 struct FailingKeys {
     inner: Arc<dyn ordo_crypto::KeyProvider>,
     fault: ordo_crypto::KeyError,
+    /// It fails to seal and still opens.
+    opens: bool,
 }
 
 impl ordo_crypto::KeyProvider for FailingKeys {
@@ -681,13 +683,16 @@ impl ordo_crypto::KeyProvider for FailingKeys {
     }
     fn open_at(
         &self,
-        _: &ordo_crypto::KeyLease,
-        _: &str,
-        _: &str,
-        _: ordo_crypto::Anchor<'_>,
-        _: &[u8],
+        l: &ordo_crypto::KeyLease,
+        e: &str,
+        f: &str,
+        a: ordo_crypto::Anchor<'_>,
+        v: &[u8],
     ) -> Result<Vec<u8>, ordo_crypto::KeyError> {
-        Err(self.fault.clone())
+        match self.opens {
+            true => self.inner.open_at(l, e, f, a, v),
+            false => Err(self.fault.clone()),
+        }
     }
     fn blind_index(
         &self,
@@ -767,6 +772,7 @@ async fn a_busy_or_broken_key_store_is_never_a_destroyed_key() {
         let keys = FailingKeys {
             inner: e.fixture.keys.clone(),
             fault,
+            opens: false,
         };
         let (pool, lease) = (e.pool.clone(), lease.clone());
         async move {
@@ -826,6 +832,7 @@ async fn a_write_that_may_not_be_sealed_yet_is_busy() {
             ordo_fault::FaultClass::Busy,
             "the keys are too old",
         ),
+        opens: false,
     });
     let executor = LoggedExecutor::new(
         Executor {
@@ -856,6 +863,47 @@ async fn a_write_that_may_not_be_sealed_yet_is_busy() {
     assert!(refused.is_busy() && refused.to_string().contains("the keys are too old"));
     let groups = e.pool.rows("SELECT 1 FROM \"$commandlog\"").await;
     assert!(groups.expect("the log").is_empty());
+}
+
+/// The same server undoes a write: busy, so that it is sent again. It was
+/// refused for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_that_may_not_seal_yet_is_busy() {
+    let e = env("ordo_seal_undo_too_old").await;
+    for memo in ["first", "second"] {
+        let call = format!(r#"setMemo($order: "ord_1", $memo: "{memo}")"#);
+        e.write(&call, "mem_1").await;
+    }
+    let keys = FailingKeys {
+        inner: e.fixture.keys.clone(),
+        fault: ordo_crypto::KeyError::of_class(
+            ordo_fault::FaultClass::Busy,
+            "the keys are too old",
+        ),
+        opens: true,
+    };
+    let second = e.correlation(1).await;
+    let undone = undo::revert(
+        &e.pool,
+        &e.schema,
+        Some(&keys),
+        None,
+        None,
+        &space(),
+        &second,
+        "mem_1",
+        Timestamp(10),
+    )
+    .await;
+    assert!(
+        matches!(
+            undone,
+            Err(undo::RevertFailure::Store(
+                ordo_exec::PoolError::KeysTooOld(_)
+            ))
+        ),
+        "{undone:?}"
+    );
 }
 
 // ── garbage ──────────────────────────────────────────────────────────────

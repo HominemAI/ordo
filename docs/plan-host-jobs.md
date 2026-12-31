@@ -134,6 +134,7 @@ As built (`ordo-host/src/door_lists.rs`).
 - `ORDO_SERVE_WHEN_STALE` (off) keeps a stale replica in traffic regardless. The 503 text names it.
 - Any other job past the failure limit makes `/health/deep` `degraded` and is named there. It never causes a 503. Proven before the change: a failing `auth.ceremony.sweep` answered 503.
 - 2 security events for each episode, kind `door-list`: `stale` and `recovered`, in the deployment's stream. A replica that stops while stale writes no `recovered`.
+- `left-traffic` is written when a probe is first told that the replica left, or at the next look, whichever comes first. Only the look wrote it at first, so a replica that was back before the next look (5 s) had left with no record. Test: `a_replica_that_leaves_traffic_between_2_looks_says_so`.
 - "Serving correctly" is read as: ready by every other check, with all 4 lists fresh. The first build read it as alive with no stale list. A process that runs jobs only then counted as fresh, and the only door left traffic: a full outage (security review of PR 302).
 - A process whose `ORDO_WORKERS` leaves a refresh job out never counts as fresh for others. It is not watched for that list itself, so do not route traffic to it.
 - A replica that is killed still counts for up to 1 beat and 2 s.
@@ -222,7 +223,7 @@ As built.
 Owner, 2026-12-30: "at some point replicas will run across k8s pods."
 
 - **A new name at each start.** Nothing here needs a replica to keep its name. `gave_away` and the hold-off are in memory, so a new process starts without them. The replicas that let the lead go by are remembered by name, and a new name is a new one.
-- **Rows of pods that are gone.** A `$nodes` row stops counting for the lead and for traffic after 1 beat and 2 s (7 s), and for a deploy after 3 beats and 2 s (17 s). Nothing deleted it. Every replica does now, once a minute, after twice that. A row stays for as long as `ordo keys destroy` waits for its replica: until the keys it read are too old to seal under (`ORDO_KEYS_MAX_AGE_SECS`, 300), or a day for one that does not say. `$usage_gaps` rows go after `ORDO_USAGE_GAPS_RETENTION_DAYS`.
+- **Rows of pods that are gone.** A `$nodes` row stops counting for the lead and for traffic after 1 beat and 2 s (7 s), and for a deploy after 3 beats and 2 s (17 s). Nothing deleted it. Every replica does now, once a minute, after twice that. A row stays for as long as `ordo keys destroy` waits for its replica: until it is sure to have stopped sealing (a heartbeat plus `ORDO_KEYS_MAX_AGE_SECS`, 300), with the most slack `ORDO_KEYS_STOP_SLACK_PERCENT` allows, which doubles it. For one that does not say, 2 days. `$usage_gaps` rows go after `ORDO_USAGE_GAPS_RETENTION_DAYS`.
 - **A rolling deploy.** A replica that begins to stop says at once that it does not serve. Each new process may give the lead away once for a job, so a job that always fails moves the lead again after a deploy.
 - **A pod that is killed.** Its connection closes and the lead is free at the next look. When the machine is lost the connection does not close, and Postgres kept the lead for over 2 hours. It is `ORDO_LEADER_LOST_SECS` (30) now, also when an answer was still on its way. A leader that is cut off sees it within 4 looks (20 s) and stops the leader's jobs, though the write of its row hangs.
 - **Probes.** A stale replica fails `/health/ready` and never `/health/live`, so it is not restarted for being stale.
@@ -257,6 +258,7 @@ As built.
 
 - Owner: a missed scheduled run is recorded as skipped and not run late.
 - The clock counts the times that passed when it next claims. The last one still runs if it is at most `ORDO_TRIGGERS_CLOCK_LATE_SECS` old (300, 0 to 86400), by the database's clock. The others are 1 `$routineskips` row for each tenant and routine, reason `missed`, with the count.
+- The clock looks at each whole second of the database's clock, not 1 s after its last pass. Before, each look was later by the length of a pass, so an `every 1s` routine missed a second now and then on a healthy server. A run passed over by a look that came late, with the clock at work since the look before it, has the reason `late` and not `missed`. Test: `a_clock_whose_passes_take_time_misses_no_second_and_says_when_a_look_was_late`.
 - A tenant whose run could not be queued while others' were gets 1 row for each routine and version, and its count rises.
 - Entries are kept `ORDO_ROUTINE_SKIPS_RETENTION_DAYS` (90).
 - `$nodes` has a `jobs` column: who leads, and what fails.

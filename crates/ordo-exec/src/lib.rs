@@ -177,14 +177,14 @@ fn keys_too_old(
     if !refused_to_seal(e) {
         return None;
     }
-    let why = keys
-        .sealing()
-        .err()
-        .filter(ordo_crypto::KeyError::is_busy)?;
-    Some(PoolError::KeysTooOld(DbDetail::caused_by(
-        why.to_string(),
-        why,
-    )))
+    keys.sealing().err().and_then(busy_keys)
+}
+
+/// The provider's answer that the keys here are too old to seal with, as the
+/// refusal every caller already tries again. `None` for any other.
+fn busy_keys(why: ordo_crypto::KeyError) -> Option<PoolError> {
+    why.is_busy()
+        .then(|| PoolError::KeysTooOld(DbDetail::caused_by(why.to_string(), why)))
 }
 
 /// Did the write protocol stop at sealing a value (its `seal:` class).
@@ -203,10 +203,15 @@ fn key_stands(
     epoch: ordo_crypto::Epoch,
 ) -> Result<(), ordo_write::write::WriteFail> {
     use ordo_write::write::WriteDb;
-    if db.rows(keystore::CUSTODY_HERE_SQL)?.is_empty() {
-        return Ok(());
+    let here = db.rows(keystore::STANDING_SQL)?;
+    let mut held = Vec::new();
+    for ask in keystore::standing_questions(&here, space, epoch) {
+        let rows = db.rows(&ask);
+        held.extend(rows.map_err(|f| match f {
+            ordo_fault::Fail::Store(f) => store_fault(keystore::unread(pool_of(&f))).into(),
+            other => other,
+        })?);
     }
-    let held = db.rows(&keystore::stands_sql(space, epoch))?;
     keystore::stands(&held).map_err(|e| store_fault(e).into())
 }
 

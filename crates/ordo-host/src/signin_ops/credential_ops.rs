@@ -72,6 +72,15 @@ pub const CREATE_PERSON: &str = "std.space.createPerson";
 pub const RESET_CREDENTIAL: &str = "std.space.resetCredential";
 pub const SET_TEMPORARY_PASSWORD: &str = "std.space.setTemporaryPassword";
 
+ordo_api::op_enum! {
+    /// The credential ops.
+    enum CredentialOp {
+        CreatePerson => CREATE_PERSON,
+        ResetCredential => RESET_CREDENTIAL,
+        SetTemporaryPassword => SET_TEMPORARY_PASSWORD,
+    }
+}
+
 /// Who created an identity, while it is still only that tenant's to reset.
 /// A row with `released_at` set is an independent identity that used to be
 /// managed, kept because the record of when it changed is the point.
@@ -391,13 +400,12 @@ impl CredentialOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = CredentialOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a credential op")))?;
         match op {
-            CREATE_PERSON => self.create_person(space, bound, caller).await,
-            RESET_CREDENTIAL => self.reset(space, bound, caller).await,
-            SET_TEMPORARY_PASSWORD => self.temporary(space, bound, caller).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a credential op"
-            ))),
+            CredentialOp::CreatePerson => self.create_person(space, bound, caller).await,
+            CredentialOp::ResetCredential => self.reset(space, bound, caller).await,
+            CredentialOp::SetTemporaryPassword => self.temporary(space, bound, caller).await,
         }
     }
 
@@ -848,9 +856,9 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            CREATE_PERSON,
+    let of = |op: CredentialOp| match op {
+        CredentialOp::CreatePerson => spec(
+            op.name(),
             vec![
                 text("display", 256, true),
                 text("role", 32, false),
@@ -866,13 +874,13 @@ pub fn specs() -> Vec<OpSpec> {
                 "door",
             ],
         ),
-        spec(
-            RESET_CREDENTIAL,
+        CredentialOp::ResetCredential => spec(
+            op.name(),
             vec![text("member", 256, true)],
             &["principal", "member", "ticket", "expiresAt", "outcome"],
         ),
-        spec(
-            SET_TEMPORARY_PASSWORD,
+        CredentialOp::SetTemporaryPassword => spec(
+            op.name(),
             vec![
                 text("member", 256, true),
                 text("identifier", 256, true),
@@ -880,5 +888,6 @@ pub fn specs() -> Vec<OpSpec> {
             ],
             &["principal", "member", "outcome"],
         ),
-    ]
+    };
+    CredentialOp::ALL.map(of).into()
 }

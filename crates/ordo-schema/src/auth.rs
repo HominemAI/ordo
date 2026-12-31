@@ -24,6 +24,12 @@ use ordo_syntax::{
     AUTH_BUILT_IN_METHODS, AUTH_PRESETS,
 };
 
+/// The keys of the interface descriptor's `auth` that the host acts on. The
+/// descriptor shows these and no others. Empty: the host reads sign-in from
+/// its settings, and `ordo check` says so (`auth_not_enforced`). A change
+/// that makes the host act on one adds it here.
+pub const ENFORCED: &[&str] = &[];
+
 use crate::SchemaError;
 
 /// One platform range, inclusive, in seconds.

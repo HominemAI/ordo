@@ -540,6 +540,19 @@ fn text<'a>(bound: &'a BoundParams, k: &str) -> Option<&'a str> {
     bound.0.get(k).and_then(|v| v.as_str())
 }
 
+ordo_api::op_enum! {
+    /// Every clone op.
+    enum CloneOp {
+        Key => CLONE_KEY,
+        SetKey => SET_CLONE_KEY,
+        Out => CLONE_OUT,
+        In => CLONE_IN,
+        List => CLONES,
+        Sinks => SINKS,
+        SetSetting => SET_CLONE_SETTING,
+    }
+}
+
 fn param(name: &str, max: u32, required: bool) -> ParamSpec {
     ParamSpec {
         name: name.to_string(),
@@ -571,87 +584,90 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(CLONE_KEY, OpKind::Read, vec![], &["key", "env"]),
-        spec(
-            SET_CLONE_KEY,
-            OpKind::Write,
-            vec![
-                param("env", 128, true),
-                param("key", 64, true),
-                param("reason", 4096, true),
-            ],
-            &["env", "key"],
-        ),
-        spec(
-            CLONE_OUT,
-            OpKind::Write,
-            vec![param("tenant", 128, true), param("env", 128, true)],
-            &[
-                "env",
-                "tenant",
-                "version",
-                "sourceId",
-                "sealed",
-                "report",
-                "notCloned",
-                "readBy",
-                "ownDatabase",
-                "ownBucket",
-            ],
-        ),
-        spec(
-            CLONE_IN,
-            OpKind::Write,
-            vec![
-                param("tenant", 128, true),
-                param("from", 128, false),
-                // The caller's own token for the environment cloned from,
-                // from the same sign-in. Sent there once, never stored.
-                param("fromToken", 8 * 1024, true),
-                param("name", 128, false),
-                param("reason", 4096, true),
-            ],
-            &[
-                "clone",
-                "report",
-                "notCloned",
-                "arrived",
-                "storage",
-                "ownBucket",
-            ],
-        ),
-        spec(
-            CLONES,
-            OpKind::Read,
-            vec![],
-            &["clones", "mask", "readers", "sinks"],
-        ),
-        spec(
-            SINKS,
-            OpKind::Read,
-            vec![
-                param("tenant", 128, false),
-                ParamSpec {
-                    name: "limit".to_string(),
-                    ty: ParamTy::Int,
-                    required: false,
-                    bounds: None,
-                },
-            ],
-            &["entries"],
-        ),
-        spec(
-            SET_CLONE_SETTING,
-            OpKind::Write,
-            vec![
-                param("setting", 64, true),
-                param("value", 4096, true),
-                param("reason", 4096, true),
-            ],
-            &["setting", "mask", "readers", "sinks"],
-        ),
-    ]
+    CloneOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            CloneOp::Key => spec(op.name(), OpKind::Read, vec![], &["key", "env"]),
+            CloneOp::SetKey => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("env", 128, true),
+                    param("key", 64, true),
+                    param("reason", 4096, true),
+                ],
+                &["env", "key"],
+            ),
+            CloneOp::Out => spec(
+                op.name(),
+                OpKind::Write,
+                vec![param("tenant", 128, true), param("env", 128, true)],
+                &[
+                    "env",
+                    "tenant",
+                    "version",
+                    "sourceId",
+                    "sealed",
+                    "report",
+                    "notCloned",
+                    "readBy",
+                    "ownDatabase",
+                    "ownBucket",
+                ],
+            ),
+            CloneOp::In => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("tenant", 128, true),
+                    param("from", 128, false),
+                    // The caller's own token for the environment cloned from,
+                    // from the same sign-in. Sent there once, never stored.
+                    param("fromToken", 8 * 1024, true),
+                    param("name", 128, false),
+                    param("reason", 4096, true),
+                ],
+                &[
+                    "clone",
+                    "report",
+                    "notCloned",
+                    "arrived",
+                    "storage",
+                    "ownBucket",
+                ],
+            ),
+            CloneOp::List => spec(
+                op.name(),
+                OpKind::Read,
+                vec![],
+                &["clones", "mask", "readers", "sinks"],
+            ),
+            CloneOp::Sinks => spec(
+                op.name(),
+                OpKind::Read,
+                vec![
+                    param("tenant", 128, false),
+                    ParamSpec {
+                        name: "limit".to_string(),
+                        ty: ParamTy::Int,
+                        required: false,
+                        bounds: None,
+                    },
+                ],
+                &["entries"],
+            ),
+            CloneOp::SetSetting => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("setting", 64, true),
+                    param("value", 4096, true),
+                    param("reason", 4096, true),
+                ],
+                &["setting", "mask", "readers", "sinks"],
+            ),
+        })
+        .collect()
 }
 
 impl CloneOps {
@@ -667,8 +683,10 @@ impl CloneOps {
         let ops = &self.apply;
         ops.home_only(space)?;
         let now = ordo_exec::clock::now_secs();
-        let row = match name {
-            CLONE_KEY => {
+        let op = CloneOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a clone op")))?;
+        let row = match op {
+            CloneOp::Key => {
                 let key = own_key(&ops.pool, self.keys.as_ref(), &ops.home, now)
                     .await
                     .map_err(|e| e.to_exec_error("the clone key could not be read"))?;
@@ -678,7 +696,7 @@ impl CloneOps {
                     .map_err(|e| e.to_exec_error("the environment could not be read"))?;
                 json!({ "key": key.public().hex(), "env": env.name })
             }
-            SET_CLONE_KEY => {
+            CloneOp::SetKey => {
                 let env = text(bound, "env").unwrap_or_default();
                 let reason = text(bound, "reason").unwrap_or_default();
                 let key = set_recipient(
@@ -704,7 +722,7 @@ impl CloneOps {
                 );
                 json!({ "env": env.trim(), "key": key.hex() })
             }
-            CLONE_OUT => {
+            CloneOp::Out => {
                 let tenant = text(bound, "tenant").unwrap_or_default();
                 let env = text(bound, "env").unwrap_or_default();
                 let out = clone_out(
@@ -733,7 +751,7 @@ impl CloneOps {
                 );
                 out.to_json()
             }
-            CLONE_IN => {
+            CloneOp::In => {
                 let reason = text(bound, "reason").unwrap_or_default();
                 let done = clone_in(
                     &ops.pool,
@@ -779,7 +797,7 @@ impl CloneOps {
                     "storage": done.database.to_json(), "ownBucket": done.own_bucket,
                 })
             }
-            CLONES => {
+            CloneOp::List => {
                 let list = clones(&ops.pool)
                     .await
                     .map_err(|e| e.to_exec_error("the clones could not be read"))?;
@@ -794,7 +812,7 @@ impl CloneOps {
                     "maxSize": format!("{}MiB", s.max_size_mib),
                 })
             }
-            SINKS => {
+            CloneOp::Sinks => {
                 let limit = bound
                     .0
                     .get("limit")
@@ -819,7 +837,7 @@ impl CloneOps {
                     "entries": list.iter().map(crate::sinks::SinkEntry::to_json).collect::<Vec<_>>(),
                 })
             }
-            SET_CLONE_SETTING => {
+            CloneOp::SetSetting => {
                 let setting = text(bound, "setting").unwrap_or_default();
                 let value = text(bound, "value").unwrap_or_default();
                 let reason = text(bound, "reason").unwrap_or_default();
@@ -845,7 +863,6 @@ impl CloneOps {
                     "maxSize": format!("{}MiB", s.max_size_mib),
                 })
             }
-            other => return Err(ExecError::internal(format!("`{other}` is not a clone op"))),
         };
         Ok(ExecResult {
             position: None,

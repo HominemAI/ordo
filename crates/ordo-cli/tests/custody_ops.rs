@@ -15,6 +15,7 @@ fn every_custody_op_is_recorded_as_named() {
         ordo_cli::keys::OP_KEYS_ROTATE,
         ordo_cli::keys::OP_KEYS_RESEAL,
         ordo_cli::keys::OP_KEYS_DESTROY,
+        ordo_cli::keys::OP_KEYS_CLEAR_FENCE,
         ordo_host::command_log_ops::RETIRE_RECORD,
         ordo_exec::undo::OP_RESTORE_RECORD,
     ];

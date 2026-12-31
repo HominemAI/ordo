@@ -31,11 +31,22 @@ use crate::platform_ops::names::acts_on_the_deployment;
 /// The row names no version yet, so an apply does not take this node for one
 /// that serves. A read that fails is not fatal: the row says how old the keys
 /// are, and the next refresh tries again.
+///
+/// Until the row is written, nothing here seals: that is the first line, and
+/// nothing of a server runs before it. While the process was assembled there was
+/// no such limit. What seals then is Ordo's own (the deployment's keys made at
+/// the first boot), and it asks for its key in the transaction that stores it
+/// ([`ordo_exec::keystore::key_stands`]): `ordo keys destroy` either counts the
+/// value or has it refused, with no row here to wait for.
 async fn announce_keys(rt: &Runtime) {
+    rt.node_status.seal_only_with_a_row();
     rt.node_status.write().await;
     if let Err(e) = rt.keys.read_now() {
         eprintln!("keys: not read again before serving ({e}); the next refresh tries again");
     }
+    // The row says for how long this node may seal, and it had not read the
+    // keys when it was written.
+    rt.node_status.write().await;
 }
 
 /// Bind, serve, and shut down in the order the tree's own data loss

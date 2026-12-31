@@ -478,8 +478,8 @@ fixed fractional scale of 12, and **nothing rounds implicitly**:
 ```
 op setRent($lease: id, $rev: int, $annual: money) =
   set leases { id: $lease, rev: $rev, rent: round($annual / 12, 0) }
-# `rent: $annual / 12` alone is `implicit_rounding`. A decimal never lands in a
-# money slot on its own. Only round(x, 0), floor and ceil convert: money IS
+# `rent: $annual / 12` alone is `implicit_rounding`. A decimal with more
+# places than the slot never lands on its own. Only round(x, 0), floor and ceil convert: this money IS
 # minor units, so `round(x, 2)` asks for digits finer than the smallest unit
 # there is, and is the same error.
 # `round` is HALF-UP (away from zero), globally. Division uses the same tie-break

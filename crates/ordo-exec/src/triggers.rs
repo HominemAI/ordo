@@ -63,7 +63,7 @@ use ordo_write::write::WriteDb;
 use ordo_pool::clock::DB_NOW;
 use ordo_pool::lease::{Claim, KeyColumn, Lease, Leases, Queue, Settle};
 
-use crate::skips::{missed_key, record_missed, unqueued_key};
+use crate::skips::{missed_key, record_missed, unqueued_key, SKIP_LATE, SKIP_MISSED};
 use crate::{prune, sql_lit, Pool, PoolError, SecurityLogTx, TxConn};
 
 pub use ordo_pool::platform_ddl::TRIGGERS_DDL;
@@ -391,9 +391,10 @@ pub struct Fired {
     /// tenant's was queued: the schedule is one row for them all, and the
     /// tick is written down as missed.
     pub failed: Vec<(SpaceId, PoolError)>,
-    /// Each schedule found so late that runs of it were missed, with how
-    /// many. They are in `$routineskips`.
-    pub missed: Vec<(String, u64)>,
+    /// Each schedule found so late that runs of it were not started, with
+    /// how many and why ([`crate::skips::SKIP_MISSED`],
+    /// [`crate::skips::SKIP_LATE`]). They are in `$routineskips`.
+    pub missed: Vec<(String, u64, &'static str)>,
 }
 
 impl Fired {
@@ -1414,30 +1415,40 @@ pub async fn fire_clock(
     routines: &[ClockRoutine],
     now: u64,
 ) -> Result<Vec<String>, PoolError> {
-    fire_clock_in(pool, std::slice::from_ref(space), routines, now)
+    fire_clock_in(pool, std::slice::from_ref(space), routines, now, None)
         .await?
         .keys()
 }
 
-/// Is any of `routines` due at `now`? One read of `$schedules`, so the
-/// clock worker lists the tenants only when it has something to enqueue
-/// for them (audit 2026-10-08 finding 7).
+/// Is any of `routines` due at `now`?
 pub async fn clock_due(
     pool: &Pool,
     routines: &[ClockRoutine],
     now: u64,
 ) -> Result<bool, PoolError> {
+    let first = clock_next_due(pool, routines).await?;
+    Ok(first.is_some_and(|due| due <= now))
+}
+
+/// When the first of `routines` is due. One read of `$schedules`, so the
+/// clock worker lists the tenants only when it has something to enqueue
+/// for them (audit 2026-10-08 finding 7).
+pub async fn clock_next_due(
+    pool: &Pool,
+    routines: &[ClockRoutine],
+) -> Result<Option<u64>, PoolError> {
     if routines.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let names: Vec<String> = routines.iter().map(|r| sql_lit(&r.key())).collect();
     let rows = pool
         .rows(&format!(
-            "SELECT 1 FROM \"$schedules\" WHERE \"name\" IN ({}) AND \"next_due\" <= {now} LIMIT 1",
+            "SELECT min(\"next_due\") FROM \"$schedules\" WHERE \"name\" IN ({})",
             names.join(", ")
         ))
         .await?;
-    Ok(!rows.is_empty())
+    let first = rows.into_iter().next().and_then(|r| r.into_iter().next());
+    Ok(first.flatten().and_then(|due| due.parse().ok()))
 }
 
 /// [`fire_clock`] for every tenant at once (checklist 12a): one claim of the
@@ -1448,9 +1459,13 @@ pub async fn clock_due(
 ///
 /// **A run is started on time or not at all.** A schedule found past due
 /// runs for the last time it was due, when that is no more than
-/// [`CLOCK_LATE`] ago. Every time before it was missed: it is written down
-/// for each tenant ([`crate::skips::SKIP_MISSED`]) and never run late
-/// (owner, 2026-12-30).
+/// [`CLOCK_LATE`] ago. Every time before it is written down for each tenant
+/// and never run late (owner, 2026-12-30).
+///
+/// `looked` is when the caller last looked, if it has been looking without a
+/// break since. A run that fell due after that was passed over by a look that
+/// came late ([`crate::skips::SKIP_LATE`]). Any other was due while nothing
+/// could start it ([`crate::skips::SKIP_MISSED`]).
 ///
 /// A tenant whose run cannot be queued does not keep the others from theirs,
 /// and its run is written down as missed. When no tenant's can be, the
@@ -1460,6 +1475,7 @@ pub async fn fire_clock_in(
     spaces: &[SpaceId],
     routines: &[ClockRoutine],
     now: u64,
+    looked: Option<u64>,
 ) -> Result<Fired, PoolError> {
     let mut fired = Fired::default();
     for r in routines {
@@ -1475,15 +1491,20 @@ pub async fn fire_clock_in(
             CLOCK_LATE.checked(),
         );
         let name = (r.routine.as_str(), r.version.as_str());
+        let why = match looked {
+            Some(at) if due as u64 > at => SKIP_LATE,
+            _ => SKIP_MISSED,
+        };
         if let Some((times, count)) = missed.times {
-            let key = missed_key(name, times);
-            record_missed(&tx, spaces.iter(), &key, name.0, count, now).await?;
+            let key = missed_key(why, name, times);
+            record_missed(&tx, spaces.iter(), &key, (name.0, why), count, now).await?;
         }
+        let passed_over = missed.times.map(|(_, n)| (r.key(), n, why));
         tx.advance_schedule(&r.key(), missed.next as i64, missed.run.is_some())
             .await?;
         if missed.run.is_none() {
             tx.commit().await?;
-            fired.missed.extend(missed.times.map(|(_, n)| (r.key(), n)));
+            fired.missed.extend(passed_over);
             continue;
         }
         let run_key = format!("clock-{now}:{}@{}", r.routine, r.version);
@@ -1513,9 +1534,10 @@ pub async fn fire_clock_in(
             tx.rollback().await?;
         } else {
             let lost = failed.iter().map(|(s, _)| s);
-            record_missed(&tx, lost, &unqueued_key(name), name.0, 1, now).await?;
+            let key = unqueued_key(name);
+            record_missed(&tx, lost, &key, (name.0, SKIP_MISSED), 1, now).await?;
             tx.commit().await?;
-            fired.missed.extend(missed.times.map(|(_, n)| (r.key(), n)));
+            fired.missed.extend(passed_over);
             let queued = spaces
                 .iter()
                 .filter(|s| !failed.iter().any(|(f, _)| f == *s));
@@ -1533,7 +1555,7 @@ pub async fn fire_clock_in(
 pub const CLOCK_LATE: Number =
     Number::new("ORDO_TRIGGERS_CLOCK_LATE_SECS", Unit::Secs, 300).at_most(86_400);
 
-/// The clock looks once a second, so a run it finds this many seconds after
+/// The clock looks at each whole second, so a run it finds this many seconds after
 /// its time was not kept waiting.
 const ON_TIME_SECS: u64 = 2;
 

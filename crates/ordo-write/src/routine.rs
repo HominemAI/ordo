@@ -75,12 +75,6 @@ fn provenance(rows: &RoutineRows) -> ordo_sema::Provenance {
     }
 }
 
-/// The date a run's `since` windows anchor to.
-fn run_clock(now: u64) -> ordo_sema::Clock {
-    let (y, m, d, _, _, _) = civil(now);
-    ordo_sema::Clock::at(y as i32, m as u8, d as u8)
-}
-
 impl Fixture {
     /// Run `routine`'s body once, as `actor` (`<name>@<version>`), at
     /// `now` (unix seconds, UTC).
@@ -169,7 +163,7 @@ impl Fixture {
             &op,
             Some(args),
             provenance(rows),
-            run_clock(now),
+            ordo_sema::Clock::from_unix(now),
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         // The row's id rides each row, as on the read path of the door.
@@ -294,7 +288,7 @@ impl Fixture {
             routine,
             &params,
             provenance(rows),
-            run_clock(now),
+            ordo_sema::Clock::from_unix(now),
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         // `each -> peer <name> at <field>`: the row's field is the tenant
@@ -496,6 +490,7 @@ pub(crate) fn now_literal(now: u64, span: ordo_syntax::Span) -> Expr {
         hh: hh as u8,
         mm: mm as u8,
         ss: ss as u8,
+        us: 0,
         span,
     }
 }
@@ -515,9 +510,9 @@ pub(crate) fn today_literal(now: u64, span: ordo_syntax::Span) -> Expr {
 ///
 /// Money arrives in minor units and is written back in major units, which
 /// is what a money literal means (27ak), so it lands as the same number of
-/// minor units. A datetime with no fraction becomes a datetime literal; one
-/// with a fraction or an offset other than UTC is passed as the text the
-/// database wrote, which it reads back exactly.
+/// minor units. A datetime becomes a datetime literal, to the microsecond; one
+/// with an offset other than UTC is passed as the text the database wrote,
+/// which it reads back exactly.
 pub fn row_value(
     cell: Option<String>,
     ty: ScalarTy,
@@ -599,18 +594,9 @@ pub fn row_value(
                 _ => return Err(format!("`{s}` is not a date")),
             }
         }
-        ScalarTy::Datetime => match utc_datetime(&s) {
-            Some((y, m, d, hh, mm, ss)) => Expr::DatetimeLit {
-                y,
-                m,
-                d,
-                hh,
-                mm,
-                ss,
-                span,
-            },
-            None => Expr::StrLit { value: s, span },
-        },
+        ScalarTy::Datetime => {
+            Expr::parse_instant(&s, span).unwrap_or(Expr::StrLit { value: s, span })
+        }
         ScalarTy::Duration(unit) => {
             let n: i128 = s.parse().map_err(|_| format!("`{s}` is not a duration"))?;
             let lit = Expr::DurationLit {
@@ -631,29 +617,6 @@ pub fn row_value(
             ))
         }
     })
-}
-
-/// `2026-10-08 09:00:00+00` (or with `T` / `Z`) as its parts, when it is
-/// whole seconds in UTC.
-fn utc_datetime(s: &str) -> Option<(i32, u8, u8, u8, u8, u8)> {
-    let s = s
-        .strip_suffix("+00")
-        .or_else(|| s.strip_suffix("+00:00"))
-        .or_else(|| s.strip_suffix('Z'))?;
-    let (date, time) = s.split_once([' ', 'T'])?;
-    let d: Vec<&str> = date.split('-').collect();
-    let t: Vec<&str> = time.split(':').collect();
-    match (d.as_slice(), t.as_slice()) {
-        ([y, m, d], [hh, mm, ss]) if !ss.contains('.') => Some((
-            y.parse().ok()?,
-            m.parse().ok()?,
-            d.parse().ok()?,
-            hh.parse().ok()?,
-            mm.parse().ok()?,
-            ss.parse().ok()?,
-        )),
-        _ => None,
-    }
 }
 
 /// The call that runs a routine's op: its name, and the parameters the

@@ -577,6 +577,11 @@ custody nobody performed:
       server has read the keys since the rotation and every open
       transaction is over; past `--wait-secs` (or ORDO_APPLY_WAIT_SECS,
       default 300) it destroys nothing and names what is in the way.
+  ordo keys clear-fence --direct --space <spc> --as <who> [--confirm <spc>]
+                   [--db <name>] [--master-key-file <f> --passphrase-file <p>]
+      for a tenant with a database of its own: lower the fence that a
+      stopped `destroy` left there, or that is above the keys after the
+      control database was restored. `ordo keys status` shows it.
   ordo keys rewrap-master --direct --from <f> --from-passphrase-file <p>
                           --to <f> --to-passphrase-file <p> --as <who> [--dry-run]
       re-wrap every space's SMK from one master to another, in one

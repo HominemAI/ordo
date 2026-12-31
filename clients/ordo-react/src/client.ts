@@ -57,7 +57,7 @@ import {
   type FunctionCallOptions,
   type FunctionResponse,
 } from '@hominemai/ordo-sdk/core/function.js';
-import { queryText, type JsonValue } from '@hominemai/ordo-sdk/core/json.js';
+import { queryText, sentParams, type JsonValue } from '@hominemai/ordo-sdk/core/json.js';
 
 // Plain wire types, the answer's shape and the download helpers are the
 // SDK's (owner ruling, 2026-10-23: ordo-react imports ordo-sdk's code and
@@ -499,24 +499,9 @@ export class DescriptorClient {
       if (key !== undefined) headers['Idempotency-Key'] = key;
     }
 
-    let url = `${this.#baseUrl}/op/${encodeURIComponent(op.op)}`;
-    let body: string | undefined;
-
-    if (op.call.method === 'POST') {
-      headers['Content-Type'] = 'application/json';
-      body = JSON.stringify(refine ? { ...params, $refine: refine } : params);
-    } else {
-      // GET and DELETE carry params in the query string; `$refine` rides as
-      // URL-encoded JSON there (§2).
-      const q = new URLSearchParams();
-      for (const [k, v] of Object.entries(params)) {
-        if (v === null || v === undefined) continue;
-        q.set(k, queryText(v));
-      }
-      if (refine) q.set('$refine', JSON.stringify(refine));
-      const qs = q.toString();
-      if (qs) url += `?${qs}`;
-    }
+    const { query, body } = sentParams(op.call.method, params, refine ? JSON.stringify(refine) : null);
+    const url = `${this.#baseUrl}/op/${encodeURIComponent(op.op)}${query}`;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
 
     const init: RequestInit = { method: op.call.method, headers };
     if (body !== undefined) init.body = body;

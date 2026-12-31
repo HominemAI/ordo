@@ -52,6 +52,16 @@ pub const SET_APP: &str = "std.deployment.setSessionPolicy";
 pub const SET_TENANT: &str = "std.space.setSessionPolicy";
 /// `std.space.sessionPolicy`: what is in force in a tenant, and why.
 pub const READ_TENANT: &str = "std.space.sessionPolicy";
+
+ordo_api::op_enum! {
+    /// This module's ops, in the order of [`specs`].
+    enum SessionPolicyOp {
+        SetApp => SET_APP,
+        SetTenant => SET_TENANT,
+        ReadTenant => READ_TENANT,
+    }
+}
+
 /// The ops the app developer's access template may name: a tenant's setter
 /// and its read. Everything else about them is the platform's.
 /// A tenant's link password limits are governed the same way
@@ -978,13 +988,12 @@ impl SessionPolicies {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = SessionPolicyOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a session policy op")))?;
         match op {
-            SET_APP => self.set_app_op(space, bound, caller).await,
-            SET_TENANT => self.set_tenant_op(space, bound, caller).await,
-            READ_TENANT => self.read_tenant(space).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a session policy op"
-            ))),
+            SessionPolicyOp::SetApp => self.set_app_op(space, bound, caller).await,
+            SessionPolicyOp::SetTenant => self.set_tenant_op(space, bound, caller).await,
+            SessionPolicyOp::ReadTenant => self.read_tenant(space).await,
         }
     }
 
@@ -1262,21 +1271,25 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    let mut app = values();
-    app.extend([
-        text("tokenSecsRange"),
-        text("maxSecsRange"),
-        text("rememberSecsRange"),
-        text("rememberMaxSecsRange"),
-    ]);
-    vec![
-        spec(SET_APP, OpKind::Write, app, &APP_FIELDS),
-        spec(SET_TENANT, OpKind::Write, values(), &TENANT_FIELDS),
-        OpSpec {
-            sync: Syncability::NotSyncable(NotSyncable::NotARead),
-            ..spec(READ_TENANT, OpKind::Read, Vec::new(), &TENANT_FIELDS)
-        },
-    ]
+    SessionPolicyOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            SessionPolicyOp::SetApp => {
+                let mut app = values();
+                app.extend([
+                    text("tokenSecsRange"),
+                    text("maxSecsRange"),
+                    text("rememberSecsRange"),
+                    text("rememberMaxSecsRange"),
+                ]);
+                spec(op.name(), OpKind::Write, app, &APP_FIELDS)
+            }
+            SessionPolicyOp::SetTenant => spec(op.name(), OpKind::Write, values(), &TENANT_FIELDS),
+            SessionPolicyOp::ReadTenant => {
+                spec(op.name(), OpKind::Read, Vec::new(), &TENANT_FIELDS)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

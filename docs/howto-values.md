@@ -104,7 +104,8 @@ op addItem($price: money(2)) =
 - An `int` beside a money is in dollars too: `price > 30` means $30.00.
 - A literal with more places than the field holds is refused in a parameter, a write or a default, class `implicit_rounding`: `29.999` does not fit `money(2)`. In a filter it is compared exactly instead, because a comparison stores nothing.
 - Money with different places does not mix: `money(2)` beside `money(0)` is `money_places_mismatch`, for a field and for a parameter. One exception: in a write, a parameter with fewer places than the field fits it, so `balance + $amount` with a bare `money` parameter adds whole dollars to a `money(2)` field.
-- A `money` parameter is money in a write's arithmetic: `price: $fee * 2` with `$fee: money(2)` stores 21.00 for `10.50`. A value of the wrong type, such as `price: $fee * $fee`, is refused when the op registers.
+- A `money` parameter is money in a write's arithmetic: `price: $fee * 2` with `$fee: money(2)` stores 21.00 for `10.50`. A value of the wrong type, such as `price: $fee * $fee` or `price: price * fee`, is refused when the op registers. Write `round(price * fee, 2)`.
+- A money does not land in an `int` field on its own: `count: yen * 2` is refused when the op registers, for a field and for a parameter. Write `int(yen * 2)`, or `round(price, 0)` for a money with places.
 - An amount means the same however it is spelled: `10`, `10.0` and `10.00` give one result.
 - Money becomes text in its currency's places: `"r" + price` and `text(price)` give `r10.50` and `10.50`, for a field and for a parameter.
 - `int(price)` is refused (`argument_type_mismatch`), because it does not say how the cents go. Write `round(price, 0)`, `floor(price)` or `ceil(price)`.

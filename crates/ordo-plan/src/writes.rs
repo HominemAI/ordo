@@ -781,9 +781,9 @@ enum Site<'a> {
     Range(&'a Condition),
 }
 
-/// **What a write says of a money parameter must be something some call can
-/// do.** `price: $a * $b` is a decimal for every amount, so it is refused
-/// here and not at each call.
+/// **What a write says of money must be something some call can do.**
+/// `price: $a * $b`, and `price: price * fee` of two fields, are a decimal
+/// for every amount, so they are refused here and not at each call.
 ///
 /// The expression goes to the binder the call goes to, with an amount that
 /// uses all its places in each money parameter: `yen + $a` is refused for
@@ -797,7 +797,7 @@ enum Site<'a> {
 ///
 /// Only the refusals about types count. The binder says others of what the
 /// call would have filled in first (`order.id` of a `let`).
-fn check_money_params(
+fn check_money(
     schema: &Schema,
     registry: &Registry,
     op: &OpDecl,
@@ -807,9 +807,16 @@ fn check_money_params(
 ) -> Result<(), SemaError> {
     let money = |name: &str| money.iter().find(|(n, _)| n == name).map(|(_, m)| *m);
     let mut asks = false;
+    let of_money = |field: &Ident| {
+        schema
+            .entity(entity)
+            .and_then(|e| e.field(&field.name))
+            .is_some_and(|f| matches!(f.ty.value_ty(), ScalarTy::Money(_)))
+    };
     let mut visit = |x: &Expr| {
         asks |= match x {
             Expr::Param { name, .. } => money(name).is_some(),
+            Expr::Path { segments, .. } => matches!(segments.as_slice(), [f] if of_money(f)),
             // `int(price)` is refused of a field too.
             Expr::FnCall { name, .. } => name.name == "int",
             _ => false,
@@ -1085,7 +1092,7 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
                 .iter()
                 .filter_map(|(n, v)| Some(Site::Value(e.field(&n.name)?, v)));
             for site in values.chain(cond.map(Site::Range)) {
-                check_money_params(schema, registry, op, &money, &e.name, site)?;
+                check_money(schema, registry, op, &money, &e.name, site)?;
             }
         }
     }

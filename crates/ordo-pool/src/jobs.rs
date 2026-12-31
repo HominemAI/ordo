@@ -537,6 +537,11 @@ impl Leadership {
         Ok(got.then_some(Leadership { client }))
     }
 
+    /// The session that holds the lock.
+    pub fn session(&self) -> &tokio_postgres::Client {
+        &self.client
+    }
+
     /// Whether the session that holds the lock is still there.
     ///
     /// A round trip on the lock's own connection, because the lock lives
@@ -556,14 +561,16 @@ impl Leadership {
 /// Make the server ask whether the client is still there, and end the session
 /// `lost` after it last answered. A process that is killed closes its
 /// connection. A machine that is lost does not, and the server's own default
-/// is over 2 hours, in which no replica could lead.
+/// is over 2 hours, in which no replica could lead. It does not ask while an
+/// answer it sent is not acknowledged, so that has the same limit.
 fn notices_a_lost_client(lost: std::time::Duration) -> String {
     let secs = lost.as_secs().max(10);
+    let millis = secs * 1_000;
     let every = secs / 10;
     let idle = secs - 5 * every;
     format!(
         "SET tcp_keepalives_idle = {idle}; SET tcp_keepalives_interval = {every}; \
-         SET tcp_keepalives_count = 5"
+         SET tcp_keepalives_count = 5; SET tcp_user_timeout = {millis}"
     )
 }
 
@@ -587,6 +594,7 @@ mod tests {
                 .filter_map(|n| n.parse().ok())
                 .collect();
             assert_eq!(ns[0] + ns[1] * ns[2], secs, "{sql}");
+            assert_eq!(ns[3], secs * 1_000, "{sql}");
             assert!(ns.iter().all(|n| *n > 0), "{sql}");
         }
     }

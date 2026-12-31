@@ -998,6 +998,39 @@ struct Overseer {
 
 impl Overseer {
     async fn run(self) {
+        tokio::join!(self.leads(), self.watches());
+    }
+
+    /// Apart from [`Overseer::watches`], and with nothing in it unbounded: a
+    /// leader that is cut off from the database has to ask for its lock again
+    /// before `ORDO_LEADER_LOST_SECS`, when another may have it.
+    async fn leads(&self) {
+        let timing = &self.ctx.timing;
+        loop {
+            self.ctx.cancel.sleep(timing.leader_tick).await;
+            if self.ctx.cancel.is_cancelled() {
+                return;
+            }
+            self.contend().await;
+            self.within(async {
+                self.forgive().await;
+                self.report().await;
+            })
+            .await;
+        }
+    }
+
+    /// How long one act on the database may hold up the next look at the
+    /// lead.
+    fn bound(&self) -> Duration {
+        self.ctx.timing.leader_tick.max(Duration::from_secs(1))
+    }
+
+    async fn within<T>(&self, act: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::time::timeout(self.bound(), act).await.ok()
+    }
+
+    async fn watches(&self) {
         let tick = self.ctx.timing.leader_tick;
         let census_every = self.ctx.timing.census_every;
         let mut last_census = tokio::time::Instant::now();
@@ -1007,11 +1040,8 @@ impl Overseer {
                 return;
             }
             if let Some(lists) = &self.lists {
-                lists.look(self.ctx.now()).await;
+                lists.look(&self.ctx.pool, self.ctx.now()).await;
             }
-            self.contend().await;
-            self.forgive().await;
-            self.report().await;
             if last_census.elapsed() >= census_every {
                 self.census().await;
                 last_census = tokio::time::Instant::now();
@@ -1024,7 +1054,7 @@ impl Overseer {
         if !self.lead.wanted {
             return;
         }
-        let bound = self.ctx.timing.leader_tick.max(Duration::from_secs(1));
+        let bound = self.bound();
         let mut held = self.leadership.lock().await;
         if let Some(l) = held.as_ref() {
             let alive = tokio::time::timeout(bound, l.is_held())
@@ -1041,7 +1071,7 @@ impl Overseer {
         }
         if held.is_some() && self.steps_down().await {
             // The others read that it holds off before they can take it.
-            self.report().await;
+            self.within(self.report()).await;
             // Closing the session gives the lock back.
             *held = None;
             self.flip(false);
@@ -1175,9 +1205,8 @@ impl Overseer {
             return Vec::new();
         };
         let me = lists.node().node();
-        let mut all = ordo_exec::nodes::live(&self.ctx.pool)
-            .await
-            .unwrap_or_default();
+        let live = self.within(ordo_exec::nodes::live(&self.ctx.pool)).await;
+        let mut all = live.and_then(Result::ok).unwrap_or_default();
         all.retain(|n| n.node != me && n.heard_now());
         all
     }

@@ -2053,6 +2053,8 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
         if status == 503 {
             assert!(detail.contains("ORDO_SESSIONS_STALE_SECS"), "{detail}");
             assert!(detail.contains("ORDO_SERVE_WHEN_STALE"), "{detail}");
+            assert!(detail.contains("Replica another serves"), "{detail}");
+            assert!(detail.contains("ORDO_TAKES_TRAFFIC=off"), "{detail}");
         }
     }
     let (anyone, _) = http(addr, "GET", "/health/ready", None, "").await;
@@ -2093,7 +2095,8 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
         })
         .collect();
     let words: Vec<&str> = acts.iter().map(|(a, _)| a.as_str()).collect();
-    assert_eq!(words, ["stale", "recovered"], "{acts:?}");
+    assert_eq!(words, ["stale", "left-traffic", "recovered"], "{acts:?}");
+    assert_eq!(acts[1].1, format!("node={me} to=another"));
     assert!(acts[0].1.contains("list=revoked-sessions"), "{acts:?}");
     assert!(acts[0].1.contains(&format!("node={me}")), "{acts:?}");
 }
@@ -3013,6 +3016,40 @@ async fn a_lead_whose_taker_was_killed_comes_back_once_its_row_is_old() {
     assert!(back, "{}", one.sups[0].overview());
     let shown = one.sups[0].health()["test.leads"].clone();
     assert_eq!(shown["gave_lead_away"], true, "{shown}");
+    one.stop().await;
+}
+
+/// Third review of PR 306. The leader loses its lock while a write of its row
+/// hangs, as when it is cut off from the database. It waited for the write
+/// and went on as the leader meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_whose_row_cannot_be_written_still_sees_that_it_lost_the_lock() {
+    let job = Leads::new(false);
+    let all = vec![vec![job.clone()]];
+    let one = Replicas::new("ordo_rt_sup_lead_hung_write", all, Duration::from_secs(600)).await;
+    let hold = one.pool.begin().await.expect("begins");
+    hold.rows("LOCK TABLE \"$nodes\" IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("locked");
+    // What its row says of its jobs changes, so it is to be written.
+    job.broken.store(true, Ordering::SeqCst);
+    let failing = || one.sups[0].health()["test.leads"]["quarantined"] == true;
+    assert!(wait_for(Duration::from_secs(20), failing).await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = one.changes();
+    let ended = hold
+        .rows(
+            "SELECT pg_terminate_backend(l.pid) FROM pg_locks l \
+             JOIN pg_database d ON d.oid = l.database \
+             WHERE l.locktype = 'advisory' AND d.datname = current_database() \
+               AND l.classid = 6096213",
+        )
+        .await
+        .expect("asked");
+    assert_eq!(ended.len(), 1, "the leader's session");
+    let saw = wait_for(Duration::from_secs(8), || one.changes() > before).await;
+    assert!(saw, "{}", one.sups[0].overview());
+    hold.rollback().await.expect("ends");
     one.stop().await;
 }
 

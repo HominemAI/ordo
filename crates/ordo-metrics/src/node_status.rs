@@ -175,10 +175,24 @@ impl NodeStatus {
         if !stale {
             *since() = None;
         }
-        let mut out = nodes::beat(&self.pool, &row).await;
-        if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
-            out = nodes::beat(&self.pool, &row).await;
-        }
+        // By then the row is too old to count ([`Node::heard_now`]). A write on
+        // a connection that is cut off would hold up every later one.
+        let bound = Duration::from_secs(row.beat_secs.max(1) + 2);
+        let write = async {
+            let out = nodes::beat(&self.pool, &row).await;
+            if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
+                return nodes::beat(&self.pool, &row).await;
+            }
+            out
+        };
+        let Ok(out) = tokio::time::timeout(bound, write).await else {
+            eprintln!(
+                "node {}: its row in `$nodes` was not written in {} s",
+                row.node,
+                bound.as_secs()
+            );
+            return;
+        };
         if out.is_ok() && stale {
             since().get_or_insert_with(Instant::now);
         }

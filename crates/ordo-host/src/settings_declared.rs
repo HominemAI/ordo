@@ -214,10 +214,10 @@ pub const LEADER_STEP_DOWN: Number = Number::new("ORDO_LEADER_STEP_DOWN_SECS", U
     .or_zero()
     .hint("0 keeps the lead on a replica whose job keeps failing");
 /// How long Postgres keeps the lead for a replica whose machine went away
-/// without closing its connection. At least 2 leadership ticks: the leader
-/// speaks on that connection each tick.
+/// without closing its connection. At least 4 leadership ticks: by then a
+/// leader that is cut off has seen it and stopped the leader's jobs.
 pub const LEADER_LOST: Number = Number::new("ORDO_LEADER_LOST_SECS", Unit::Secs, 30)
-    .at_least(10)
+    .at_least(20)
     .at_most(3600);
 /// How long a job that was quarantined goes without a failure before health
 /// calls it well.

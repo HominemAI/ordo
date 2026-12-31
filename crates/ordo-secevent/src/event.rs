@@ -811,7 +811,8 @@ pub enum EventKind {
     },
     /// A list a replica's door answers from (ended sessions, members, paused
     /// tenants, second-step levels) passed the age it may have (`stale`), or
-    /// was read again (`recovered`). Until then that replica may have served
+    /// was read again (`recovered`). `left-traffic` is a replica that left
+    /// its traffic to another meanwhile, by name. Until then that replica may have served
     /// somebody it should have refused. `detail` is one line of `key=value`
     /// pairs naming the list, the replica and the ages (owner, 2026-12-30).
     DoorList {

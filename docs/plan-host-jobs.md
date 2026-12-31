@@ -222,9 +222,9 @@ As built.
 Owner, 2026-12-30: "at some point replicas will run across k8s pods."
 
 - **A new name at each start.** Nothing here needs a replica to keep its name. `gave_away` and the hold-off are in memory, so a new process starts without them. The replicas that let the lead go by are remembered by name, and a new name is a new one.
-- **Rows of pods that are gone.** A `$nodes` row stops counting for the lead and for traffic after 1 beat and 2 s (7 s), and for a deploy after 3 beats and 2 s (17 s). Nothing deleted it. The leader does now, after twice that. `$usage_gaps` rows go after `ORDO_USAGE_GAPS_RETENTION_DAYS`.
+- **Rows of pods that are gone.** A `$nodes` row stops counting for the lead and for traffic after 1 beat and 2 s (7 s), and for a deploy after 3 beats and 2 s (17 s). Nothing deleted it. Every replica does now, once a minute, after twice that. `$usage_gaps` rows go after `ORDO_USAGE_GAPS_RETENTION_DAYS`.
 - **A rolling deploy.** A replica that begins to stop says at once that it does not serve. Each new process may give the lead away once for a job, so a job that always fails moves the lead again after a deploy.
-- **A pod that is killed.** Its connection closes and the lead is free at the next look. When the machine is lost the connection does not close, and Postgres kept the lead for over 2 hours. It is `ORDO_LEADER_LOST_SECS` (30) now.
+- **A pod that is killed.** Its connection closes and the lead is free at the next look. When the machine is lost the connection does not close, and Postgres kept the lead for over 2 hours. It is `ORDO_LEADER_LOST_SECS` (30) now, also when an answer was still on its way. A leader that is cut off sees it within 4 looks (20 s) and stops the leader's jobs, though the write of its row hangs.
 - **Probes.** A stale replica fails `/health/ready` and never `/health/live`, so it is not restarted for being stale.
 - **What does not hold.** A pod that was killed still counts as fresh for up to 7 s, so a stale one may fail its readiness checks for that long with nobody else serving. Only the lead's connection notices a lost machine: other connections of that machine keep their locks until Postgres's own default (roadmap: the audit of connections that do not heal).
 
@@ -290,7 +290,7 @@ Found on 306f4f8c. All are built. Each bullet says what was found, then what was
   - Built: `$usage_replica` has a `flush` column, and the row says which flush wrote it. Tests: `a_usage_row_says_which_flush_wrote_it`, `counts_of_a_commit_that_a_failover_lost_are_written_again`.
 - **A process with all 4 list jobs and no traffic counts as fresh** (`ordo-host/src/door_lists.rs`, `DoorLists::row`). Nothing in the process said that no traffic is routed to it.
   - Ruled (owner, 2026-12-30): on a quiet deployment a stale replica leaves traffic when another is fresh and ready, even if no request has been seen there. The first build counted a replica only after a person's request, and that is taken out.
-  - Built: `ORDO_TAKES_TRAFFIC` (on). A process that only runs jobs sets it to `off` and never counts.
+  - Built: `ORDO_TAKES_TRAFFIC` (on). A process that only runs jobs sets it to `off` and never counts. It has to be set: such a process opens the same port and answers the same probes, so nothing in it tells. A replica that leaves traffic names the one it left to.
   - Tests: `a_replica_does_not_leave_traffic_to_a_process_that_cannot_serve`, `a_stale_replica_leaves_traffic_to_a_replica_and_never_to_a_job_process`.
 - **`degraded` flickers** when a job alternates success and failure (`ordo-host/src/supervisor.rs`, `leave_quarantine`; `ordo-host/src/serve.rs:982`).
   - Built: a job counts as failing for `ORDO_WORKER_SETTLE_SECS` (300, 0 to 86400) after it works again. Test: `a_job_that_was_quarantined_counts_as_failing_until_it_has_settled`.

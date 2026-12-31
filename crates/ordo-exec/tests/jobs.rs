@@ -333,3 +333,39 @@ async fn a_claim_of_n_takes_at_most_n_whatever_the_plan() {
         "the claim marked more rows than it answered"
     );
 }
+
+/// The leader's own session has the limits, and not only the text that sets
+/// them: without the call a lost machine kept the lead for over 2 hours.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leaders_session_notices_a_lost_machine() {
+    const DB: &str = "ordo_jobs_lost_leader";
+    let _pool = fresh(DB, 2).await;
+    let cfg = PoolConfig {
+        db: DB.into(),
+        ..PoolConfig::from_env()
+    };
+    let lost = Duration::from_secs(40);
+    let leader = ordo_exec::jobs::Leadership::acquire(&cfg, "lost", lost).await;
+    let leader = leader.expect("dials").expect("leads");
+    // `source`, because the values read 0 on a socket that is not TCP, and on
+    // a system without the option.
+    let rows = leader
+        .session()
+        .query(
+            "SELECT name FROM pg_settings WHERE source = 'session' \
+             AND name LIKE 'tcp\\_%' ORDER BY name",
+            &[],
+        )
+        .await
+        .expect("read");
+    let set: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(
+        set,
+        [
+            "tcp_keepalives_count",
+            "tcp_keepalives_idle",
+            "tcp_keepalives_interval",
+            "tcp_user_timeout"
+        ]
+    );
+}

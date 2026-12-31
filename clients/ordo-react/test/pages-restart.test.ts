@@ -5,7 +5,7 @@
  * slow network produces once in a hundred runs is the order every time.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { StrictMode, createElement } from 'react';
+import { StrictMode, createElement, useEffect } from 'react';
 import { act, create, type ReactTestRenderer, type TestRendererOptions } from 'react-test-renderer';
 import type { Params } from '../src/client.js';
 import { OrdoProvider } from '../src/hooks/context.js';
@@ -26,7 +26,10 @@ afterEach(() => {
 class HeldDoor extends LiveDoor {
   hold = false;
   readonly held: (() => void)[] = [];
+  /** The cursor of the call being answered. */
+  cursor: string | undefined;
   readonly slow: typeof globalThis.fetch = async (input, init) => {
+    this.cursor = (init?.headers as Record<string, string> | undefined)?.['X-Ordo-Page'];
     const answer = await this.fetch(input, init);
     if (this.hold && new URL(String(input)).pathname.startsWith('/op/')) {
       await new Promise<void>((go) => this.held.push(go));
@@ -79,6 +82,44 @@ describe('a listing started again while a read is in flight', () => {
     door.held[1]!();
     await until(() => !m.result.current.loading);
     expect(titles(m)).toEqual(['with file']);
+  });
+
+  it('does not show the old answer as the new listing', async () => {
+    let now = 'no file';
+    const door = new HeldDoor();
+    door.answer = () => rows(now).body;
+    const m = await shown(door);
+    door.invalidate(TASKS);
+    await until(() => door.held.length === 1, 'the live read');
+    now = 'with file';
+    m.result.current.restart();
+    await settle();
+    expect(titles(m)).toEqual([]);
+    // Answered before the write, arriving after the restart.
+    door.held[0]!();
+    await settle(5);
+    expect(titles(m)).toEqual([]);
+    expect(m.result.current.hasMore).toBe(true);
+  });
+
+  it('ends a walk to the end that was under way', async () => {
+    const door = new HeldDoor();
+    door.answer = () => rows('one').body;
+    const m = await shown(door);
+    // A listing with no end: only the restart can stop the walk.
+    door.answer = () => ({ ...rows('row').body, next: 'c' });
+    m.result.current.restart();
+    await settle();
+    m.result.current.exhaust(50);
+    await until(() => door.held.length === 1, 'the walk');
+    m.result.current.restart();
+    await settle();
+    const asked = door.calls.length;
+    door.hold = false;
+    door.held[0]!();
+    await settle(20);
+    expect(door.calls.length).toBe(asked);
+    expect(titles(m)).toEqual([]);
   });
 
   it('restart() then more() at once reads page one', async () => {
@@ -151,5 +192,63 @@ describe('a live signal during the first page', () => {
     door.hold = false;
     door.held[0]!();
     await until(() => titles(m)[0] === 'after', 'the read the signal asked for');
+  });
+});
+
+/** A door with four pages of one row each. */
+function paged(): HeldDoor {
+  const door = new HeldDoor();
+  door.hold = true;
+  door.answer = () => {
+    const at = Number(door.cursor ?? '1');
+    return { rows: [{ id: `task_${at}`, title: `p${at}` }], ...(at < 4 ? { next: String(at + 1) } : {}) };
+  };
+  return door;
+}
+
+/** What an app that wants every row writes: ask while there is more and nothing is loading. */
+function useWhole(walk: 'more' | 'exhaust'): UseOpPages {
+  const q = useOpPages(TASKS) as UseOpPages;
+  const ask = q[walk];
+  useEffect(() => {
+    if (!q.loading && q.hasMore && !q.refusal) ask();
+  }, [q.loading, q.hasMore, q.refusal, ask]);
+  return q;
+}
+
+describe('a caller that follows loading and hasMore', () => {
+  for (const walk of ['more', 'exhaust'] as const) {
+    it(`reaches the last page by ${walk}() when the stream opens during page one`, async () => {
+      const door = paged();
+      const m = await mount(() => useWhole(walk), { client: door.client({ fetch: door.slow }), live: { paceMs: 0 } });
+      mounted = m;
+      await until(() => door.live.length === 1 && door.held.length === 1, 'page one');
+      door.ready();
+      await until(() => m.result.current.live?.state === 'open');
+      // One answer at a time, so each caller's effect runs between two reads.
+      for (let i = 0; i < 40; i++) {
+        door.held.shift()?.();
+        await settle();
+      }
+      expect(titles(m)).toEqual(['p1', 'p2', 'p3', 'p4']);
+      expect(m.result.current.hasMore).toBe(false);
+      expect(m.result.current.loading).toBe(false);
+    });
+  }
+
+  it('reaches the last page when signals keep arriving', async () => {
+    const door = paged();
+    const m = await mount(() => useWhole('more'), { client: door.client({ fetch: door.slow }), live: { paceMs: 0 } });
+    mounted = m;
+    await until(() => door.live.length === 1 && door.held.length === 1, 'page one');
+    door.ready();
+    await until(() => m.result.current.live?.state === 'open');
+    for (let i = 0; i < 60; i++) {
+      door.invalidate(TASKS);
+      await settle(1);
+      door.held.shift()?.();
+      await settle();
+    }
+    expect(titles(m)).toEqual(['p1', 'p2', 'p3', 'p4']);
   });
 });

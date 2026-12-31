@@ -770,6 +770,7 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
     workers.push(Arc::new(KeysReseal::from_env(
         Some(rt.access.recorder.clone()),
         rt.stores.clone(),
+        rt.spaces.pools().clone(),
     )));
 
     // 18p U8: the storage sweep, on the one deployment-wide cadence the

@@ -15,8 +15,9 @@ use std::time::Duration;
 use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::{Anchor, BlindValue, Epoch, KeyError, KeyLease, KeyProvider, NonceBase, Purpose};
 use ordo_exec::reseal;
+use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::metrics::{RESEAL_REMAINING, RESEAL_STUCK};
+use ordo_host::metrics::{RESEAL_REMAINING, RESEAL_STUCK, SEALING_STOPPED};
 use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig};
 use ordo_host::supervisor::{Plan, Supervisor, Timing};
 use ordo_host::workers::KeysReseal;
@@ -192,6 +193,18 @@ async fn call(
     op: &str,
     body: serde_json::Value,
 ) -> serde_json::Value {
+    let (st, _, answer) = answer(rt, method, op, body).await;
+    assert_eq!(st, 200, "{op}: {answer}");
+    answer
+}
+
+/// The door's answer to `op`: its status, its `Retry-After` and its body.
+async fn answer(
+    rt: &runtime::Runtime,
+    method: &str,
+    op: &str,
+    body: serde_json::Value,
+) -> (u16, Option<String>, serde_json::Value) {
     use axum::body::Body;
     use axum::http::Request;
     use tower::util::ServiceExt;
@@ -211,11 +224,13 @@ async fn call(
         .await
         .unwrap();
     let st = resp.status().as_u16();
+    let after = resp.headers().get("retry-after");
+    let after = after.map(|v| v.to_str().unwrap().to_string());
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
         .await
         .unwrap();
-    assert_eq!(st, 200, "{op}: {}", String::from_utf8_lossy(&bytes));
-    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    let body = serde_json::from_slice(&bytes);
+    (st, after, body.unwrap_or(serde_json::Value::Null))
 }
 
 async fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -263,7 +278,10 @@ async fn memo(pool: &Pool, keys: &dyn KeyProvider, id: &str) -> Option<String> {
 
 /// The value of one gauge series in a Prometheus rendering.
 fn gauge(render: &str, name: &str, labels: &str) -> Option<u64> {
-    let key = format!("{name}{{{labels}}} ");
+    let key = match labels {
+        "" => format!("{name} "),
+        of => format!("{name}{{{of}}} "),
+    };
     render
         .lines()
         .find_map(|l| l.strip_prefix(&key))
@@ -329,7 +347,8 @@ async fn a_rotation_reseals_under_the_supervisor() {
             reseal::passes(&pool, &space())
                 .await
                 .map(|rows| {
-                    rows.len() == 5 && rows.iter().all(|r| r.state == reseal::PassState::Done)
+                    rows.len() == reseal::Population::ALL.len()
+                        && rows.iter().all(|r| r.state == reseal::PassState::Done)
                 })
                 .unwrap_or(false)
         })
@@ -553,13 +572,8 @@ async fn a_wedged_pass_raises_the_stuck_gauge() {
     let metrics = Arc::new(ordo_host::metrics::Metrics::new());
     let deployment =
         ordo_host::deploy::Deployment::empty(space(), pool.clone(), keys.clone()).expect("empty");
-    let worker = Arc::new(KeysReseal {
-        chunk: 8,
-        pause: Duration::from_secs(1),
-        stream: None,
-        stores: None,
-        turns: Default::default(),
-    });
+    let pools = Arc::new(SinglePool::new(pool.clone()));
+    let worker = Arc::new(KeysReseal::new(8, Duration::from_secs(1), pools));
     let sup = Supervisor::start(
         pool.clone(),
         keys,
@@ -753,7 +767,7 @@ async fn an_epoch_that_ordos_own_values_are_under_is_kept() {
     let gate = |space: ordo_crypto::SpaceId| {
         let (pool, keys, schema) = (&pool, keys.as_ref(), &schema);
         async move {
-            reseal::destroy(pool, schema, keys, &space, 1)
+            reseal::destroy(pool, schema, keys, &space, 1, None)
                 .await
                 .expect("an answer")
         }
@@ -874,7 +888,7 @@ async fn a_reseal_moves_ordos_own_values_and_the_old_epoch_goes() {
 
     for space in [&own.system, &own.home] {
         assert!(left(space.clone()).await.is_empty(), "{}", space.0);
-        let gate = reseal::destroy(pool, &own.schema, keys.as_ref(), space, 1).await;
+        let gate = reseal::destroy(pool, &own.schema, keys.as_ref(), space, 1, None).await;
         let gate = gate.expect("an answer");
         assert!(matches!(gate, reseal::Gate::Clear { .. }), "{gate:?}");
     }
@@ -916,6 +930,286 @@ async fn a_reseal_moves_ordos_own_values_and_the_old_epoch_goes() {
     }
 }
 
+/// **What each writer stores keeps its epoch.** One value by the code that
+/// stores it in a deployment, in the database that code is given: the gate
+/// names it, and nothing else, until it is gone. A backfill's chunks, the
+/// writes beside one and an upload are counted where those are tested
+/// (`sealed_backfill`, `blob_door`).
+#[tokio::test(flavor = "multi_thread")]
+async fn what_each_writer_seals_keeps_its_epoch() {
+    use ordo_api::idempotency::{
+        KeyBinding, ReplayCache, ReplayKey, RequestFingerprint, StoredResponse,
+    };
+    use ordo_host::second_factor_store::{Factor, PgSecondFactorStore, SecondFactorStore};
+    use ordo_host::tenant_providers::TenantProviderStore;
+    use ordo_host::{clones, rehearsals, second_factors, secrets, security_key};
+    use reseal::{Gate, Population};
+    const DB: &str = "ordo_rt_reseal_writers";
+    let control = deployment_ready(DB).await;
+    reseal::ensure_tables(&control).await.expect("passes");
+    let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+        master(),
+        Box::new(store),
+    ));
+    let space = ordo_conformance::fixture_space();
+    let system = ordo_crypto::SpaceId(ordo_host::provision::SYSTEM_SPACE.into());
+    for space in [&space, &system] {
+        keys.create_space(space).expect("custody");
+    }
+    let tenant = tenants_database(&control, &space, "ordo_rt_reseal_writers_tenant").await;
+    let name = space.0.as_str();
+
+    // In the control database.
+    let kept = secrets::SecretStore::pg(control.clone(), keys.clone(), name);
+    kept.ensure_table().await.expect("secrets");
+    kept.set("mailKey", b"v", "dev:ada", 1)
+        .await
+        .expect("a secret");
+    rehearsals::own_key(&control, keys.as_ref(), name, 1)
+        .await
+        .expect("a rehearsal key");
+    clones::own_key(&control, keys.as_ref(), name, 1)
+        .await
+        .expect("a clone key");
+    let missing = Err(ordo_commandlog::sign::SignerError::Missing(
+        ordo_secevent::SECURITY_KEY_ENV.into(),
+    ));
+    let signing = security_key::SecurityKeyStore::pg(control.clone());
+    security_key::resolve(missing, &signing, keys.as_ref(), 1)
+        .await
+        .expect("a security key");
+    ordo_host::second_factor_store::ensure_table(&control)
+        .await
+        .expect("factors");
+    let secret = second_factors::Sealer::new(keys.clone()).seal("f_1", b"totp");
+    let factor = Factor {
+        id: "f_1".into(),
+        principal: "p_ada".into(),
+        kind: "totp".into(),
+        label: "phone".into(),
+        secret: secret.expect("sealed"),
+        last_counter: 0,
+        failures: 0,
+        disabled_at: 0,
+        enrolled_at: 1,
+        last_used_at: 0,
+    };
+    PgSecondFactorStore::open_on(control.clone())
+        .expect("the store")
+        .insert(&factor)
+        .expect("a factor");
+
+    // In the tenant's.
+    let connections = TenantProviderStore::new(keys.clone());
+    connections.ensure(&tenant, name).await.expect("the table");
+    connections
+        .insert(
+            &tenant,
+            name,
+            "okta",
+            ordo_host::tenant_providers::Kind::Oidc,
+            &oidc(),
+            "theirs",
+            "dev:ada",
+            1,
+        )
+        .await
+        .expect("a connection");
+    let answers = ordo_exec::replay_cache::PgReplayCache::new(tenant.clone(), keys.clone());
+    answers.ensure_table().await.expect("answers");
+    let key = ReplayKey {
+        space: name.into(),
+        principal: "ada".into(),
+        op: "addCustomer".into(),
+        key: "k".into(),
+    };
+    let of = RequestFingerprint([1; 32]);
+    answers.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    let answer = StoredResponse {
+        status: 201,
+        body: serde_json::json!({}),
+    };
+    answers.put(key, of, answer, KeyBinding::UntilExpiry).await;
+    let market = include_str!("../../ordo-conformance/fixtures/market.ordo");
+    let mut fixture = Fixture::from_source(market, "").expect("compiles");
+    fixture.keys = keys.clone();
+    let schema = fixture.schema.clone();
+    let writes = ordo_exec::Executor {
+        pool: tenant.clone(),
+        schema: fixture.schema.clone(),
+        registry: fixture.registry.clone(),
+        keys: keys.clone(),
+        space: space.clone(),
+    };
+    let log = ordo_conformance::WriteLog::new();
+    let log = Arc::new(std::sync::Mutex::new(log));
+    let call = r#"addCustomer($name: "Zed", $email: "zed@example.com")"#;
+    writes
+        .write_as(Arc::new(fixture), log, call.into(), "mem_1".into())
+        .await
+        .expect("an ordinary write");
+
+    for space in [&space, &system] {
+        assert_eq!(keys.rotate(space, "test").expect("rotates"), 2);
+    }
+    let gate = |of: ordo_crypto::SpaceId| {
+        let at = reseal::Databases {
+            control: &control,
+            tenant: (of == space).then_some(&tenant),
+        };
+        let (keys, schema) = (keys.as_ref(), &schema);
+        async move {
+            reseal::destroy_gate(at, schema, keys, &of, 1)
+                .await
+                .expect("an answer")
+        }
+    };
+    // The write's own: the image, and the column.
+    for (population, gone) in [
+        (Population::Payloads, "DELETE FROM \"$sealedpayload\""),
+        (Population::Columns, "TRUNCATE \"customers\" CASCADE"),
+        (Population::Answers, "DELETE FROM \"$idempotency\""),
+    ] {
+        let held = gate(space.clone()).await;
+        assert!(
+            matches!(held, Gate::Refused { population: p, count } if p == population && count > 0),
+            "{population}: {held:?}"
+        );
+        tenant.rows(gone).await.expect("gone");
+    }
+    for (of, pool, table) in [
+        (&space, &control, "$secrets"),
+        (&space, &control, "$rehearsal_key"),
+        (&space, &control, "$clone_key"),
+        (&space, &tenant, "$tenantconnection"),
+        (&system, &control, "$secondfactor"),
+        (&system, &control, "$securitykey"),
+    ] {
+        assert_eq!(gate(of.clone()).await, Gate::Kept { table, count: 1 });
+        pool.rows(&format!("DELETE FROM \"{table}\""))
+            .await
+            .expect("gone");
+    }
+    for of in [&space, &system] {
+        let free = gate(of.clone()).await;
+        assert!(matches!(free, Gate::Clear { .. }), "{free:?}");
+    }
+}
+
+/// A server that cannot write its row seals until the last one it wrote says,
+/// and no longer, though it reads the keys. One that never wrote a row seals
+/// nothing, and one that writes it again goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_write_its_row_stops_sealing() {
+    use ordo_exec::keystore::{Freshness, PgKeyStore};
+    use ordo_host::node_status::NodeStatus;
+    const DB: &str = "ordo_rt_reseal_row";
+    let pool = deployment_ready(DB).await;
+    let fresh = Freshness {
+        refresh_every: Duration::from_millis(100),
+        max_age: Duration::from_secs(1),
+    };
+    let store = PgKeyStore::open_on(pool.clone(), fresh).expect("store");
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+        master(),
+        Box::new(store),
+    ));
+    let lease = keys.release(&space(), Purpose::Write, "test");
+    let lease = lease.expect("lease");
+    let seals = || {
+        keys.seal_at(&lease, "t", "f", Anchor::Row("r"), b"v")
+            .is_ok()
+    };
+    assert!(seals(), "a process that is no server has no such limit");
+
+    let refuses = |on: bool| rows_refused(&pool, on);
+    ordo_exec::nodes::ensure_table(&pool).await.expect("$nodes");
+    refuses(true).await;
+    let server = NodeStatus::new(pool.clone(), "replica".into(), Duration::from_secs(1));
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    server.seals_with(keys.clone(), metrics.clone());
+    let stopped = || gauge(&metrics.render_prometheus(), SEALING_STOPPED, "");
+    server.seal_only_with_a_row();
+    assert!(!seals(), "it did not write its row yet");
+    server.write().await;
+    assert!(!seals(), "it has no row");
+    assert_eq!(stopped(), Some(1));
+    refuses(false).await;
+    server.write().await;
+    assert!(seals(), "it has one");
+    assert_eq!(stopped(), Some(0));
+    refuses(true).await;
+    server.write().await;
+    assert!(seals(), "the one it wrote still says so");
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    server.write().await;
+    assert!(!seals(), "its row is too old");
+    assert_eq!(stopped(), Some(1));
+    refuses(false).await;
+    server.write().await;
+    assert!(seals(), "it wrote it again");
+    server.leave().await;
+    assert!(!seals(), "it took its row away");
+}
+
+/// From now on `$nodes` takes no row, or takes them again.
+async fn rows_refused(pool: &Pool, on: bool) {
+    for sql in [
+        "CREATE OR REPLACE FUNCTION no_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no row'; END $$",
+        "DROP TRIGGER IF EXISTS no_row ON \"$nodes\"",
+        "CREATE TRIGGER no_row BEFORE INSERT OR UPDATE ON \"$nodes\" \
+         FOR EACH ROW EXECUTE FUNCTION no_row()",
+    ]
+    .iter()
+    .take(if on { 3 } else { 2 })
+    {
+        pool.rows(sql).await.expect("the trigger");
+    }
+}
+
+/// The same through the door. The server reads its keys all the time and cannot
+/// write its row: a write that seals is refused, can be sent again and says why,
+/// one that seals nothing works, and the next row that is written ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_write_waits_for_the_row_and_no_other_write_does() {
+    const DB: &str = "ordo_rt_reseal_door";
+    let pool = deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    ordo_exec::nodes::ensure_table(&pool).await.expect("$nodes");
+    let memo = || {
+        let body = serde_json::json!({ "order": "ord_1", "memo": "alpha" });
+        answer(&rt, "POST", "setMemo", body)
+    };
+    let board = || {
+        let body = serde_json::json!({ "name": "a board" });
+        answer(&rt, "POST", "addBoard", body)
+    };
+
+    rows_refused(&pool, true).await;
+    rt.node_status.seal_only_with_a_row();
+    rt.node_status.write().await;
+    rt.keys.read_now().expect("the keys are read");
+    let (status, after, body) = memo().await;
+    assert_eq!((status, after.as_deref()), (503, Some("1")), "{body}");
+    let text = body.to_string();
+    for needle in ["server_busy", "sent again", "`$nodes`", "deployment owner"] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let (status, _, body) = board().await;
+    assert_eq!(status, 200, "it seals nothing: {body}");
+    let render = rt.metrics.render_prometheus();
+    assert_eq!(gauge(&render, SEALING_STOPPED, ""), Some(1));
+
+    rows_refused(&pool, false).await;
+    rt.node_status.write().await;
+    let (status, _, body) = memo().await;
+    assert_eq!(status, 200, "{body}");
+    let render = rt.metrics.render_prometheus();
+    assert_eq!(gauge(&render, SEALING_STOPPED, ""), Some(0));
+}
+
 /// A supervisor that runs `keys.reseal` and nothing else.
 async fn reseal_job(
     db: &str,
@@ -923,6 +1217,19 @@ async fn reseal_job(
     keys: Arc<dyn KeyProvider>,
     metrics: Arc<ordo_host::metrics::Metrics>,
     chunk: usize,
+) -> Supervisor {
+    let pools = Arc::new(SinglePool::new(pool.clone()));
+    reseal_job_over(db, pool, keys, metrics, chunk, pools).await
+}
+
+/// [`reseal_job`], reaching the tenants' databases through `pools`.
+async fn reseal_job_over(
+    db: &str,
+    pool: &Pool,
+    keys: Arc<dyn KeyProvider>,
+    metrics: Arc<ordo_host::metrics::Metrics>,
+    chunk: usize,
+    pools: Arc<dyn PoolResolver>,
 ) -> Supervisor {
     let deployment = ordo_host::deploy::Deployment::empty(space(), pool.clone(), keys.clone());
     Supervisor::start(
@@ -933,13 +1240,11 @@ async fn reseal_job(
         space(),
         pg_cfg(db),
         Plan {
-            workers: vec![Arc::new(KeysReseal {
+            workers: vec![Arc::new(KeysReseal::new(
                 chunk,
-                pause: Duration::from_millis(20),
-                stream: None,
-                stores: None,
-                turns: Default::default(),
-            })],
+                Duration::from_millis(20),
+                pools,
+            ))],
             timing: Timing {
                 backoff_unit: Duration::from_millis(20),
                 leader_tick: Duration::from_millis(200),
@@ -951,6 +1256,303 @@ async fn reseal_job(
     )
     .await
     .expect("the supervisor starts")
+}
+
+fn oidc() -> ordo_host::tenant_providers::Settings {
+    ordo_host::tenant_providers::Settings {
+        kind: ordo_host::tenant_providers::Kind::Oidc,
+        issuer: Some("https://id.example.com".into()),
+        authorize_url: None,
+        token_url: None,
+        jwks_url: None,
+        userinfo_url: None,
+        client_id: "ordo".into(),
+        scope: "openid".into(),
+        display_claims: Vec::new(),
+        avatar_claim: None,
+        use_email: false,
+        subject_claim: "sub".into(),
+        email_claim: None,
+        email_verified_claim: None,
+        role: "member".into(),
+    }
+}
+
+/// Say in the control database `pool` that the rows of `space` are in `db`.
+async fn attach_at(pool: &Pool, space: &ordo_crypto::SpaceId, db: &str) {
+    use ordo_exec::spacedb;
+    spacedb::ensure_table(pool).await.expect("$spacedb");
+    let to = pg_cfg(db);
+    let to = spacedb::DbAttachment {
+        host: to.host,
+        port: to.port,
+        user: to.user,
+        db: db.into(),
+        credential: "$deployment".into(),
+        custody: spacedb::DbCustody::PlatformManaged,
+        attached_at: 1,
+        attached_by: "user:ada".into(),
+    };
+    spacedb::attach(pool, space, &to).await.expect("attached");
+}
+
+/// Give `space` the database `db` of its own, at a version the deployment
+/// stores.
+async fn tenants_database(pool: &Pool, space: &ordo_crypto::SpaceId, db: &str) -> Pool {
+    use ordo_exec::{migrate, registry};
+    let tenant = deployment_ready(db).await;
+    attach_at(pool, space, db).await;
+    registry::ensure_tables(pool).await.expect("$artifacts");
+    let artifact = registry::Artifact {
+        version: "v_theirs".into(),
+        artifact: "{}".into(),
+        source: include_str!("../../ordo-conformance/fixtures/market.ordo").into(),
+        ddl: String::new(),
+        applied_at: ordo_commandlog::Timestamp(1),
+        actor: "dev:ada".into(),
+    };
+    registry::store(pool, &artifact).await.expect("stored");
+    tenant.rows(migrate::MIGRATIONS_DDL).await.expect("table");
+    tenant
+        .rows(
+            "INSERT INTO \"$migrations\" (\"kind\", \"to_version\", \"actor\", \"at\", \
+                   \"changes\", \"ddl\", \"phase\") \
+                 VALUES ('create', 'v_theirs', 'dev:ada', 1, '', '', 'applied')",
+        )
+        .await
+        .expect("a version");
+    tenant
+}
+
+/// **A tenant's sign-in connections are in the tenant's own database**, where
+/// their writer puts them, and not beside the keys. Their client secrets keep
+/// the old epoch, a pass moves them there, and a writer that stalled with one
+/// sealed under the old key is refused. The gate looked for them in the control
+/// database, found none and destroyed the key over them (review of PR 322).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_sign_in_connections_are_moved_in_its_own_database() {
+    use ordo_exec::keystore;
+    use ordo_host::tenant_providers::{Kind, TenantProviderStore};
+    const DB: &str = "ordo_rt_reseal_connections";
+    let own = own_values(DB).await;
+    let (pool, keys, space) = (&own.pool, &own.keys, &own.clean);
+    let tenant = tenants_database(pool, space, "ordo_rt_reseal_connections_clean").await;
+    let settings = oidc();
+    let store = TenantProviderStore::new(keys.clone());
+    store.ensure(&tenant, "clean").await.expect("the table");
+    let row = store
+        .insert(
+            &tenant,
+            "clean",
+            "okta",
+            Kind::Oidc,
+            &settings,
+            "theirs",
+            "dev:ada",
+            1,
+        )
+        .await
+        .expect("a connection");
+    let provider = || -> Arc<dyn KeyProvider> {
+        let store = keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
+        Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+            master(),
+            Box::new(store),
+        ))
+    };
+    let stalled = provider();
+    assert_eq!(stalled.current_epoch(space).expect("custody"), 1);
+
+    let new = reseal::enqueue_rotation(pool, keys.as_ref(), space, "test", now()).await;
+    assert_eq!(new.expect("rotates"), 2);
+    let at = reseal::Databases {
+        control: pool,
+        tenant: Some(&tenant),
+    };
+    let programs = reseal::Programs::default();
+    let schema = programs.of(pool, &tenant).await.expect("the version");
+    let left = || async {
+        let left = reseal::remaining(at, &schema, keys.as_ref(), space, 1).await;
+        left.expect("counted")
+    };
+    assert_eq!((left().await.connections, left().await.total()), (1, 1));
+    let gate = reseal::destroy_gate(at, &schema, keys.as_ref(), space, 1).await;
+    let table = "$tenantconnection";
+    assert_eq!(
+        gate.expect("an answer"),
+        reseal::Gate::Kept { table, count: 1 }
+    );
+    let away = reseal::own_left(pool, keys.as_ref(), space, 1).await;
+    assert!(away.expect("counted").is_empty(), "said by the caller");
+
+    let engine = reseal::Reseal {
+        pool,
+        tenant: Some(&tenant),
+        keys: keys.as_ref(),
+        schema: &schema,
+        space,
+        chunk: 8,
+        stores: None,
+    };
+    let mut steps = Vec::new();
+    while steps.last() != Some(&reseal::Step::Idle) {
+        assert!(steps.len() < 30, "{steps:?}");
+        steps.push(engine.step(now()).await.expect("a step"));
+    }
+    assert!(
+        steps.contains(&reseal::Step::Completed { from_epoch: 1 }),
+        "{steps:?}"
+    );
+    assert_eq!(left().await.total(), 0);
+
+    let raised = keystore::raise_fence(&tenant, space, 1).await;
+    let raised = raised.expect("the fence");
+    let late = TenantProviderStore::new(stalled.clone())
+        .insert(
+            &tenant,
+            "clean",
+            "google",
+            Kind::Oidc,
+            &settings,
+            "late",
+            "dev:ada",
+            1,
+        )
+        .await;
+    assert!(late.is_err(), "it was stored: {late:?}");
+    let rows = store.rows(&tenant, "clean", None).await.expect("the rows");
+    assert_eq!(rows.len(), 1);
+
+    let gate = reseal::destroy(at, &schema, keys.as_ref(), space, 1, Some(raised)).await;
+    let gate = gate.expect("an answer");
+    assert!(matches!(gate, reseal::Gate::Clear { .. }), "{gate:?}");
+    let fresh = provider();
+    let lease = fresh.release(space, Purpose::Read, "suite").expect("lease");
+    let stored = tenant
+        .rows("SELECT \"secret\" FROM \"$tenantconnection\"")
+        .await
+        .expect("the row");
+    let stored = stored[0][0].clone().expect("a secret");
+    let sealed = ordo_crypto::sealed::unhex(&format!("\\x{stored}")).expect("hex");
+    let anchor = Anchor::Row(&row.key);
+    let opened = fresh.open_at(&lease, table, "client_secret", anchor, &sealed);
+    assert_eq!(opened.expect("opens"), b"theirs");
+}
+
+/// What a tenant's own database says of its failure is not kept: the record is
+/// shown to whoever may read health. The class of it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_tenants_database_says_is_not_in_the_record() {
+    use ordo_exec::route;
+    const DB: &str = "ordo_rt_reseal_said";
+    const THEIRS: &str = "ordo_rt_reseal_said_clean";
+    let own = own_values(DB).await;
+    let (pool, keys) = (&own.pool, &own.keys);
+    let tenant = tenants_database(pool, &own.clean, THEIRS).await;
+    reseal::ensure_tables(&tenant).await.expect("$reseal");
+    for sql in [
+        "CREATE OR REPLACE FUNCTION tells() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'the row of mrs smith'; END $$",
+        "DROP TRIGGER IF EXISTS tells ON \"$reseal\"",
+        "CREATE TRIGGER tells BEFORE INSERT ON \"$reseal\" FOR EACH ROW \
+         EXECUTE FUNCTION tells()",
+    ] {
+        tenant.rows(sql).await.expect("the trigger");
+    }
+    let new = reseal::enqueue_rotation(pool, keys.as_ref(), &own.clean, "test", now()).await;
+    assert_eq!(new.expect("rotates"), 2);
+    let pools = route::AttachedPools::new(
+        pool.clone(),
+        pool.clone(),
+        pg_cfg(DB),
+        Arc::new(route::Installed::new().as_configured("$deployment")),
+    );
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = reseal_job_over(DB, pool, keys.clone(), metrics, 8, Arc::new(pools)).await;
+    let health = || sup.health()["keys.reseal"]["not_done"].to_string();
+    let said = wait_for(Duration::from_secs(30), || health().contains("\"clean\"")).await;
+    let health = health();
+    sup.shutdown(Duration::from_secs(5)).await;
+    assert!(said && health.contains("P0001"), "{health}");
+    assert!(!health.contains("smith"), "{health}");
+}
+
+/// The job reaches each tenant's own database. One whose database is away is
+/// set aside and named, with what Ordo keeps of it moved and its pass open. The
+/// other's rows move, and its pass ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_job_moves_a_tenants_own_rows_and_names_one_that_is_away() {
+    use ordo_exec::route;
+    const DB: &str = "ordo_rt_reseal_tenants";
+    const THEIRS: &str = "ordo_rt_reseal_tenants_clean";
+    let own = own_values(DB).await;
+    let (pool, keys) = (&own.pool, &own.keys);
+    let tenant = tenants_database(pool, &own.clean, THEIRS).await;
+    attach_at(pool, &own.home, "ordo_rt_reseal_no_such").await;
+    let lease = keys.release(&own.clean, Purpose::Write, "seed").unwrap();
+    let handle = keys.mint_sealed_ref(&lease, 1).unwrap();
+    let sealed = keys
+        .seal_at(&lease, "orders", "memo", Anchor::Row("ord_1"), b"theirs")
+        .unwrap();
+    tenant
+        .rows(&ordo_crypto::sealed::insert_sql(
+            &own.clean,
+            &handle,
+            1,
+            "orders",
+            "memo",
+            "row:ord_1",
+            "cg_seed",
+            &sealed,
+        ))
+        .await
+        .expect("seeded");
+    for space in [&own.clean, &own.home] {
+        let new = reseal::enqueue_rotation(pool, keys.as_ref(), space, "test", now()).await;
+        assert_eq!(new.expect("rotates"), 2);
+    }
+
+    let pools = route::AttachedPools::new(
+        pool.clone(),
+        pool.clone(),
+        pg_cfg(DB),
+        Arc::new(route::Installed::new().as_configured("$deployment")),
+    );
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = reseal_job_over(DB, pool, keys.clone(), metrics, 8, Arc::new(pools)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let theirs = reseal::unfinished(pool, &own.clean).await.expect("passes");
+        let kept = reseal::own_left(pool, keys.as_ref(), &own.home, 1).await;
+        if theirs.is_empty() && kept.expect("counted").is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{theirs:?}: {}",
+            sup.health()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let health = sup.health()["keys.reseal"].to_string();
+    sup.shutdown(Duration::from_secs(5)).await;
+    assert!(health.contains(&format!("\"{SPACE}\"")), "{health}");
+    assert!(!health.contains("\"clean\""), "{health}");
+
+    let row = tenant
+        .rows(&ordo_crypto::sealed::lookup_sql(&own.clean, &handle))
+        .await
+        .unwrap();
+    let stored = ordo_crypto::sealed::payload_of(&row[0]).unwrap();
+    assert_eq!(stored.epoch, 2);
+    let mut open = reseal::unfinished(pool, &own.home).await.expect("passes");
+    open.retain(|r| r.population != reseal::Population::Own);
+    assert_eq!(open.len(), reseal::Population::ALL.len() - 1, "{open:?}");
+    let refused = reseal::destroy(pool, &own.schema, keys.as_ref(), &own.home, 1, None).await;
+    assert!(
+        matches!(refused, Err(reseal::ResealError::RowsElsewhere { .. })),
+        "{refused:?}"
+    );
 }
 
 /// A blocked pass is on the gauges whichever space it is of. Only the
@@ -971,7 +1573,10 @@ async fn a_tenants_blocked_pass_is_on_the_gauges_until_it_is_erased() {
     let metrics = Arc::new(ordo_host::metrics::Metrics::new());
     let sup = reseal_job(DB, pool, keys.clone(), metrics.clone(), 8).await;
     let of = |name: &str, labels: &str| gauge(&metrics.render_prometheus(), name, labels);
-    let (stuck, left) = ("space=\"clean\"", "population=\"own\",space=\"clean\"");
+    let (stuck, left) = (
+        "space=\"clean\"",
+        "population=\"connections\",space=\"clean\"",
+    );
 
     let shown = wait_for(Duration::from_secs(30), || {
         of(RESEAL_STUCK, stuck).unwrap_or(0) >= 2

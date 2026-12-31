@@ -92,8 +92,13 @@ pub const NODE_BEAT: Number = Number::new(
 .at_least(1);
 
 // ── the workers ──
-pub const RESEAL_CHUNK: Number = Number::new("ORDO_RESEAL_CHUNK", Unit::Count, 256).at_least(1);
-pub const RESEAL_PAUSE: Number = Number::new("ORDO_RESEAL_PAUSE_MS", Unit::Millis, 250);
+/// The most: a chunk is 1 transaction, and holds its rows until it commits.
+pub const RESEAL_CHUNK: Number = Number::new("ORDO_RESEAL_CHUNK", Unit::Count, 256)
+    .at_least(1)
+    .at_most(10_000);
+/// The most is 1 hour: past it a pass looks stuck.
+pub const RESEAL_PAUSE: Number =
+    Number::new("ORDO_RESEAL_PAUSE_MS", Unit::Millis, 250).at_most(3_600_000);
 pub const BLOB_GC: Number = Number::new("ORDO_BLOB_GC_SECS", Unit::Secs, 3_600).at_least(1);
 pub const BOOTSTRAP_TIMEOUT: Number =
     Number::new("ORDO_BOOTSTRAP_TIMEOUT_SECS", Unit::Secs, 900).at_least(1);
@@ -453,6 +458,7 @@ pub static NUMBERS: &[Number] = &[
     ordo_exec::settings::REGEX_MAX_LEN,
     ordo_exec::settings::KEYS_REFRESH,
     ordo_exec::settings::KEYS_MAX_AGE,
+    ordo_exec::settings::KEYS_STOP_SLACK,
     ordo_exec::settings::LISTEN_CHECK,
     ordo_exec::settings::LISTEN_RETRY_MAX,
     ordo_exec::dial_gate::TENANT_DIAL_CONCURRENCY,
@@ -545,7 +551,7 @@ mod tests {
     fn a_bad_value_of_each_kind_is_refused_by_name() {
         for (name, raw, says) in [
             ("ORDO_BLOB_GC_SECS", "abc", "1 or more"),
-            ("ORDO_RESEAL_CHUNK", "0", "1 or more"),
+            ("ORDO_RESEAL_CHUNK", "0", "from 1 to 10000"),
             ("ORDO_RESEAL_PAUSE_MS", "250ms", "of milliseconds"),
             ("ORDO_FN_RUN_RETENTION_DAYS", "3651", "from 1 to 3650"),
             ("ORDO_JSON_MAX_BYTES", "0", "refuses every json document"),

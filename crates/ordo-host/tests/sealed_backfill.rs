@@ -202,6 +202,15 @@ fn releases(m: &ordo_host::metrics::Metrics, purpose: &str) -> Vec<(String, u64)
     out
 }
 
+/// The sealed columns of `space` that `ordo keys destroy` counts under epoch 1.
+async fn under_epoch(pool: &Pool, source: &str, keys: &Arc<dyn KeyProvider>, space: &str) -> i64 {
+    let ast = ordo_syntax::parse_program(source).expect("parses");
+    let schema = ordo_schema::build(&ast).expect("a schema");
+    let space = SpaceId(space.into());
+    let left = ordo_exec::reseal::remaining(pool, &schema, keys.as_ref(), &space, 1).await;
+    left.expect("counted").columns
+}
+
 /// Open the sealed `body` of `space/id` as a read would.
 fn open(keys: &Arc<dyn KeyProvider>, pg: &Pg, space: &str, id: &str) -> String {
     let hexed = one(
@@ -285,8 +294,10 @@ async fn a_stored_step_seals_every_row_and_drops_the_plaintext() {
         "no row holds its plaintext"
     );
 
-    // Every value opens at its row to what it was.
+    // Every value opens at its row to what it was, and keeps its epoch from
+    // being destroyed.
     for s in SPACES {
+        assert_eq!(under_epoch(&tenant, &v2(), &keys, s).await, 120);
         assert_eq!(open(&keys, &tpg, s, "n000"), format!("secret {s} 0"));
         assert_eq!(open(&keys, &tpg, s, "n119"), format!("secret {s} 119"));
     }
@@ -324,10 +335,9 @@ async fn a_stored_step_seals_every_row_and_drops_the_plaintext() {
     assert!(releases(&metrics, "reseal").is_empty());
 }
 
-/// **A chunk sealed under a destroyed key is not kept.** `ordo apply --direct`
-/// is a process no server knows of, so `ordo keys destroy` does not wait for
-/// it, and it may hold the old key. The chunk is refused and sealed again
-/// under the key there is. It was stored, and no key opened it.
+/// **A chunk sealed under a destroyed key is not kept.** It may be
+/// stored long after it was sealed, and `ordo keys destroy` may be done by
+/// then. The chunk is refused and sealed again under the key there is. It was stored, and no key opened it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chunk_sealed_under_a_destroyed_key_is_sealed_again() {
     let (_rpg, registry, tpg, tenant, plan) = setup("ordo_seal_key_gone", &v2()).await;
@@ -484,7 +494,9 @@ async fn a_node_with_no_key_custody_refuses_the_seal() {
     .await
     .expect_err("refused");
     let text = err.to_string();
-    assert!(text.contains("no key custody"), "{text}");
+    for needle in ["no key custody", "`--direct`", "`--host <h>`"] {
+        assert!(text.contains(needle), "{text}");
+    }
     assert!(matches!(err, EvolveRefusal::Run { .. }), "{err:?}");
     assert_eq!(recorded(&tpg), "1.0.0");
     assert_eq!(column_type(&tpg, "body"), "text");
@@ -801,6 +813,7 @@ async fn writes_during_the_seal_land_sealed_and_none_is_lost() {
         };
         assert_eq!(open(&keys, &tpg, &fixture, &id), want, "row {id}");
     }
+    assert_eq!(under_epoch(&tenant, &v2(), &keys, &fixture).await, 220);
 }
 
 /// **`seal.keep_plaintext` keeps the plaintext column, orphaned** (D9's

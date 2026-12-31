@@ -1075,6 +1075,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"10 to 86400"#,
     ),
     s(
+        "ORDO_KEYS_STOP_SLACK_PERCENT",
+        "Custody and keys",
+        r#"2"#,
+        r#"1 to 100"#,
+    ),
+    s(
         "ORDO_LISTEN_CHECK_SECS",
         "Workers and periods",
         r#"5 s"#,

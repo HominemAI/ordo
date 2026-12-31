@@ -534,6 +534,7 @@ fn rotate_status_and_destroy_walk_the_epoch_lifecycle() {
         .expect("an empty schema");
     let engine = ordo_exec::reseal::Reseal {
         pool: &pool,
+        tenant: None,
         keys: &p,
         schema: &schema,
         space: &space,
@@ -725,10 +726,12 @@ fn destroy_waits_for_the_servers_and_for_what_is_being_written() {
         "replica-a: has said nothing for",
         "a server that was killed",
     ]);
-    assert!(forgotten(400), "its keys are too old to seal under");
+    // Whatever slack that command runs with, up to twice the time.
+    assert!(!forgotten(609), "destroy may still wait for it");
+    assert!(forgotten(620), "it stopped sealing long ago");
     // One that does not say may have the longest limit there is.
     says(None);
-    assert!(!forgotten(50_000), "it may still seal");
+    assert!(!forgotten(100_000), "destroy may still wait for it");
 
     // Every server has read them. A transaction that was open before is not
     // over yet.
@@ -810,6 +813,8 @@ impl OwnDatabase {
                 "$artifacts",
                 "$activations",
                 "$nodes",
+                "$migrations",
+                "$keyfence",
             ] {
                 pg.exec(&format!(r#"DROP TABLE IF EXISTS "{table}""#)).ok();
             }
@@ -895,11 +900,56 @@ impl OwnDatabase {
         deployment::run("keys", &args(&v))
     }
 
-    /// The report names the tenant and its database, and says that the count
-    /// is not built and nothing changed.
+    /// Record in the tenant's database that it is at the program `source`, and
+    /// store that program in the control database.
+    fn at_version(&self, rt: &tokio::runtime::Runtime, source: &str) {
+        use ordo_exec::{migrate, registry, Pool};
+        rt.block_on(async {
+            let control = Pool::connect(Self::cfg(&self.control))
+                .await
+                .expect("control");
+            registry::ensure_tables(&control).await.expect("$artifacts");
+            let stored = registry::Artifact {
+                version: "v_theirs".into(),
+                artifact: "{}".into(),
+                source: source.into(),
+                ddl: String::new(),
+                applied_at: ordo_commandlog::Timestamp(1),
+                actor: "user:ada".into(),
+            };
+            registry::store(&control, &stored).await.expect("stored");
+            let tenant = Pool::connect(Self::cfg(&self.own)).await.expect("tenant");
+            for sql in [
+                migrate::MIGRATIONS_DDL,
+                "INSERT INTO \"$migrations\" (\"kind\", \"to_version\", \"actor\", \"at\", \
+                   \"changes\", \"ddl\", \"phase\") \
+                 VALUES ('create', 'v_theirs', 'user:ada', 1, '', '', 'applied')",
+            ] {
+                tenant.rows(sql).await.expect("a version");
+            }
+        });
+    }
+
+    /// Point the directory at a database that is not there.
+    fn is_away(&mut self, rt: &tokio::runtime::Runtime) {
+        let gone = format!("{}_gone", self.own);
+        rt.block_on(async {
+            let control = ordo_exec::Pool::connect(Self::cfg(&self.control)).await;
+            let sql = format!("UPDATE \"$spacedb\" SET \"db\" = '{gone}'");
+            control.expect("control").rows(&sql).await.expect("moved");
+        });
+        self.own = gone;
+    }
+
+    /// The report names the tenant and its database, and says that nothing in
+    /// it was counted.
     fn says_why(&self, report: &str) {
-        let (own, unbuilt) = (self.own.as_str(), "is not built yet");
-        for needle in ["`acme`", own, unbuilt, "Nothing was changed"] {
+        for needle in [
+            "`acme`",
+            &self.own,
+            "could not be counted",
+            "Keep every epoch",
+        ] {
             assert!(report.contains(needle), "{needle}: {report}");
         }
     }
@@ -911,80 +961,142 @@ impl Drop for OwnDatabase {
     }
 }
 
-/// `destroy` counted what is still sealed in the control database only, so
-/// for a tenant with its own it answered "nothing under it" over live data
-/// and destroyed the key. It refuses instead, and the value still opens.
+/// A tenant's own database that does not answer, or whose version is not
+/// known: every command names it and none counts 0 there. `status` calls no
+/// epoch destroyable, `rotate` and `reseal` enqueue the pass that is then owed,
+/// and `destroy` refuses. The value still opens.
 #[test]
-fn destroy_refuses_a_tenant_whose_rows_are_in_its_own_database() {
+fn a_tenants_database_that_cannot_be_counted_keeps_every_epoch() {
     use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
-    let t = OwnDatabase::new("own_destroy");
-    let refused = t.keys("destroy", &["--epoch", "1", "--confirm", "acme:1"]);
+    let mut t = OwnDatabase::new("own_away");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    for away in [false, true] {
+        if away {
+            t.is_away(&rt);
+        }
+        let status = t.keys("status", &[]);
+        assert_eq!(status.code, 0, "{}", status.report);
+        assert!(!status.report.contains("destroyable"), "{}", status.report);
+        for needle in ["epochs   1, 2", "?", "cannot count the tenant's rows"] {
+            assert!(status.report.contains(needle), "{}", status.report);
+        }
+        t.says_why(&status.report);
+        let refused = t.keys("destroy", &["--epoch", "1", "--confirm", "acme:1"]);
+        assert_eq!(refused.code, 1, "{}", refused.report);
+        assert!(
+            refused.report.contains("was not destroyed"),
+            "{}",
+            refused.report
+        );
+        t.says_why(&refused.report);
+    }
+    let rotated = t.keys("rotate", &["--reason", "again"]);
+    assert_eq!(rotated.code, 0, "{}", rotated.report);
+    assert!(
+        rotated.report.contains("rotated  2 -> 3"),
+        "{}",
+        rotated.report
+    );
+    assert!(!rotated.report.contains("payloads"), "{}", rotated.report);
+    t.says_why(&rotated.report);
+    let control = rt
+        .block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(&t.control)))
+        .expect("control");
+    rt.block_on(control.rows(r#"DELETE FROM "$reseal""#))
+        .expect("no pass");
+    let enqueued = t.keys("reseal", &[]);
+    assert_eq!(enqueued.code, 0, "{}", enqueued.report);
+    for needle in ["epoch 1: pass enqueued", "epoch 2: pass enqueued"] {
+        assert!(enqueued.report.contains(needle), "{}", enqueued.report);
+    }
+    t.says_why(&enqueued.report);
 
     let p = t.provider();
     let lease = p
         .release(&SpaceId("acme".into()), Purpose::Read, "check")
         .expect("lease");
-    assert_eq!(
-        p.open_at(&lease, "orders", "memo", Anchor::Row("ord_1"), &t.sealed)
-            .expect("the tenant's live value still opens"),
-        b"live",
-    );
-    assert_eq!(refused.code, 1, "{}", refused.report);
-    t.says_why(&refused.report);
+    let live = p.open_at(&lease, "orders", "memo", Anchor::Row("ord_1"), &t.sealed);
+    assert_eq!(live.expect("the tenant's live value still opens"), b"live");
 }
 
-/// `reseal` answered "nothing to re-seal" for the same tenant.
+/// Over a tenant's own database: `status` counts it, `destroy` refuses with the
+/// count, and once the pass has moved it, waits for a transaction open in that
+/// database and destroys the epoch.
 #[test]
-fn reseal_refuses_a_tenant_whose_rows_are_in_its_own_database() {
-    let t = OwnDatabase::new("own_reseal");
-    let refused = t.keys("reseal", &[]);
+fn an_epoch_of_a_tenant_with_its_own_database_is_destroyed_once_it_is_empty() {
+    use ordo_crypto::SpaceId;
+    let t = OwnDatabase::new("own_destroy");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    t.at_version(&rt, "");
+    let standing = |report: &str| {
+        let line = report.lines().find(|l| l.starts_with("  1 "));
+        line.unwrap_or_else(|| panic!("{report}")).to_string()
+    };
+    let status = t.keys("status", &[]);
+    let line = standing(&status.report);
+    assert_eq!(line.split_whitespace().nth(1), Some("1"), "{line}");
+    let destroy = |extra: &[&str]| {
+        let mut args = vec!["--epoch", "1", "--confirm", "acme:1"];
+        args.extend(extra);
+        t.keys("destroy", &args)
+    };
+    let refused = destroy(&[]);
+    assert_eq!(refused.code, 1, "{}", refused.report);
     assert!(
-        !refused.report.contains("nothing to re-seal"),
+        refused.report.contains("1 payloads still under epoch 1"),
         "{}",
         refused.report
     );
-    assert_eq!(refused.code, 1, "{}", refused.report);
-    t.says_why(&refused.report);
-}
 
-/// `status` called the same tenant's old epoch "destroyable". It still says
-/// which epochs there are, and that it cannot count what is under them.
-#[test]
-fn status_counts_nothing_for_a_tenant_whose_rows_are_in_its_own_database() {
-    let t = OwnDatabase::new("own_status");
+    let pool = |db: &str| {
+        rt.block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(db)))
+            .expect("a pool")
+    };
+    let (control, own) = (pool(&t.control), pool(&t.own));
+    let schema = ordo_schema::build(&ordo_syntax::parse_program("").expect("parses"))
+        .expect("an empty schema");
+    let (keys, space) = (t.provider(), SpaceId("acme".into()));
+    let engine = ordo_exec::reseal::Reseal {
+        pool: &control,
+        tenant: Some(&own),
+        keys: &keys,
+        schema: &schema,
+        space: &space,
+        chunk: 8,
+        stores: None,
+    };
+    let mut steps = Vec::new();
+    while steps.last() != Some(&ordo_exec::reseal::Step::Idle) {
+        assert!(steps.len() < 20, "{steps:?}");
+        steps.push(rt.block_on(engine.step(1)).expect("a step"));
+    }
     let status = t.keys("status", &[]);
-    assert!(!status.report.contains("destroyable"), "{}", status.report);
-    assert_eq!(status.code, 0, "{}", status.report);
-    for needle in ["current  epoch 2", "epochs   1, 2"] {
-        assert!(
-            status.report.contains(needle),
-            "{needle}: {}",
-            status.report
-        );
-    }
-    t.says_why(&status.report);
+    assert!(
+        standing(&status.report).contains("destroyable"),
+        "{}",
+        status.report
+    );
+
+    let open = rt.block_on(own.begin()).expect("a transaction");
+    rt.block_on(open.rows("SELECT 1")).expect("open");
+    let held = destroy(&["--no-wait"]);
+    assert_eq!(held.code, 1, "{}", held.report);
+    assert!(
+        held.report.contains(&format!("in `{}`", t.own)),
+        "{}",
+        held.report
+    );
+    rt.block_on(open.rollback()).expect("over");
+
+    let gone = destroy(&[]);
+    assert_eq!(gone.code, 0, "{}", gone.report);
+    let left = rt.block_on(ordo_exec::keystore::epochs(&control, &space));
+    assert_eq!(left.expect("epochs"), [2]);
 }
 
-/// `rotate` printed "payloads 0, columns 0" for the same tenant, over a live
-/// value. It rotates, and says that it cannot count there.
-#[test]
-fn rotate_says_it_cannot_count_a_tenant_whose_rows_are_in_its_own_database() {
-    let t = OwnDatabase::new("own_rotate");
-    let rotated = t.keys("rotate", &["--reason", "again"]);
-    assert_eq!(rotated.code, 0, "{}", rotated.report);
-    for needle in ["rotated  2 -> 3", "not counted", &t.own, "Keep every epoch"] {
-        assert!(
-            rotated.report.contains(needle),
-            "{needle}: {}",
-            rotated.report
-        );
-    }
-    assert!(!rotated.report.contains("payloads"), "{}", rotated.report);
-}
-
-/// What Ordo keeps sealed for such a tenant is in the control database. `status`
-/// counts it by kind beside the rows it cannot count, `reseal` enqueues it, and
-/// neither ever calls the old epoch destroyable.
+/// What Ordo keeps sealed in the control database moves without the tenant's own. `status`
+/// counts it by kind beside rows it cannot count, `reseal` enqueues it, and
+/// neither calls the old epoch destroyable.
 #[test]
 fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed() {
     use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
@@ -996,27 +1108,27 @@ fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed()
         .expect("control");
     let p = t.provider();
     let lease = p.release(&space, Purpose::Write, "seed").expect("lease");
-    let row = Anchor::Row("acme.okta");
+    let row = Anchor::Row("mail");
     let sealed = p
-        .seal_at(&lease, "$tenantconnection", "client_secret", row, b"secret")
+        .seal_at(&lease, "$secrets", "value", row, b"secret")
         .expect("sealed");
     assert_eq!(ordo_crypto::envelope_epoch(&sealed), Some(2));
     for sql in [
-        r#"DROP TABLE IF EXISTS "$tenantconnection""#.to_string(),
-        r#"CREATE TABLE "$tenantconnection" ("$space" text, "key" text, "secret" text)"#.into(),
+        r#"DROP TABLE IF EXISTS "$secrets""#.to_string(),
+        r#"CREATE TABLE "$secrets" ("name" text PRIMARY KEY, "value" bytea NOT NULL)"#.into(),
         format!(
-            r#"INSERT INTO "$tenantconnection" VALUES ('acme', 'acme.okta', '{}')"#,
+            r#"INSERT INTO "$secrets" VALUES ('mail', '\x{}'::bytea)"#,
             ordo_crypto::hex(&sealed)
         ),
     ] {
-        rt.block_on(control.rows(&sql)).expect("a connection");
+        rt.block_on(control.rows(&sql)).expect("a secret");
     }
     let rotated = t.keys("rotate", &["--reason", "again"]);
     assert_eq!(rotated.code, 0, "{}", rotated.report);
 
     let status = t.keys("status", &[]);
     assert_eq!(status.code, 0, "{}", status.report);
-    for needle in ["cannot count", "1 value(s) in `$tenantconnection`"] {
+    for needle in ["cannot count", "1 value(s) in `$secrets`"] {
         assert!(status.report.contains(needle), "{}", status.report);
     }
     assert!(!status.report.contains("destroyable"), "{}", status.report);
@@ -1034,6 +1146,7 @@ fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed()
     let rotated = t.provider();
     let engine = ordo_exec::reseal::Reseal {
         pool: &control,
+        tenant: None,
         keys: &rotated,
         schema: &schema,
         space: &space,
@@ -1052,7 +1165,7 @@ fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed()
     let of_kind: Vec<Vec<&str>> = after
         .report
         .lines()
-        .filter(|l| l.contains("value(s) in `$tenantconnection`"))
+        .filter(|l| l.contains("value(s) in `$secrets`"))
         .map(|l| l.split_whitespace().take(2).collect())
         .collect();
     assert_eq!(of_kind, [["3", "1"]], "{}", after.report);
@@ -1060,6 +1173,336 @@ fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed()
     assert!(!after.report.contains("destroyable"), "{}", after.report);
     let refused = t.keys("destroy", &["--epoch", "2", "--confirm", "acme:2"]);
     assert_eq!(refused.code, 1, "{}", refused.report);
+}
+
+/// A tenant's sign-in connections are in the tenant's own database. `status`
+/// counts them there, in a column of their own, and `destroy` refuses with the
+/// table. Counted beside the keys they were 0, and the key was destroyed.
+#[test]
+fn a_sign_in_connection_in_the_tenants_own_database_keeps_its_epoch() {
+    use ordo_host::tenant_providers::{Kind, Settings, TenantProviderStore};
+    let t = OwnDatabase::new("own_connection");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    t.at_version(&rt, "");
+    let own = rt
+        .block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(&t.own)))
+        .expect("the tenant's");
+    let settings = Settings {
+        kind: Kind::Oidc,
+        issuer: Some("https://id.example.com".into()),
+        authorize_url: None,
+        token_url: None,
+        jwks_url: None,
+        userinfo_url: None,
+        client_id: "ordo".into(),
+        scope: "openid".into(),
+        display_claims: Vec::new(),
+        avatar_claim: None,
+        use_email: false,
+        subject_claim: "sub".into(),
+        email_claim: None,
+        email_verified_claim: None,
+        role: "member".into(),
+    };
+    let store = TenantProviderStore::new(std::sync::Arc::new(t.provider()));
+    rt.block_on(async {
+        own.rows(r#"DROP TABLE IF EXISTS "$tenantconnection""#)
+            .await
+            .expect("none yet");
+        store.ensure(&own, "acme").await.expect("the table");
+        store
+            .insert(
+                &own,
+                "acme",
+                "okta",
+                Kind::Oidc,
+                &settings,
+                "s",
+                "user:ada",
+                1,
+            )
+            .await
+            .expect("a connection");
+    });
+    let rotated = t.keys("rotate", &["--reason", "again"]);
+    assert_eq!(rotated.code, 0, "{}", rotated.report);
+    assert!(
+        rotated.report.contains("connections 1, own 0"),
+        "{}",
+        rotated.report
+    );
+    let status = t.keys("status", &[]).report;
+    let line = status.lines().find(|l| l.starts_with("  2 "));
+    let line = line.unwrap_or_else(|| panic!("{status}"));
+    let counts: Vec<&str> = line.split_whitespace().skip(1).take(7).collect();
+    assert_eq!(counts, ["0", "0", "0", "0", "0", "1", "0"], "{status}");
+    assert!(!line.contains("destroyable"), "{status}");
+    let refused = t.keys("destroy", &["--epoch", "2", "--confirm", "acme:2"]);
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    assert!(
+        refused.report.contains("`$tenantconnection`"),
+        "{}",
+        refused.report
+    );
+}
+
+/// The fence in a tenant's own database, as the commands leave it. A destroy
+/// that a server or a transaction stops lowers what it raised. One that was
+/// killed leaves it, `status` says so with the command that clears it, and that
+/// command wants the confirmation and lets through no epoch whose key is gone.
+#[test]
+fn a_fence_is_shown_and_does_not_outlast_a_destroy_that_was_refused() {
+    use ordo_crypto::SpaceId;
+    use ordo_exec::{keystore, nodes};
+    let t = OwnDatabase::new("own_fence");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    t.at_version(&rt, "");
+    let pool = |db: &str| {
+        rt.block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(db)))
+            .expect("a pool")
+    };
+    let (control, own) = (pool(&t.control), pool(&t.own));
+    let space = SpaceId("acme".into());
+    rt.block_on(own.rows("DELETE FROM \"$sealedpayload\""))
+        .expect("nothing under it");
+    let lowest = || {
+        let fence = rt.block_on(keystore::fence_of(&own, &space));
+        fence.expect("read").map(|f| f.lowest)
+    };
+    let destroy = || {
+        t.keys(
+            "destroy",
+            &["--epoch", "1", "--confirm", "acme:1", "--no-wait"],
+        )
+    };
+
+    // A server that reads the keys and does not know the fence.
+    let node = nodes::Node {
+        node: "replica-old".into(),
+        beat_secs: 600,
+        keys_read: Some(ordo_crypto::KeysRead {
+            at_ms: u64::MAX >> 1,
+            max_age_secs: 300,
+        }),
+        ..nodes::Node::default()
+    };
+    rt.block_on(async {
+        nodes::ensure_table(&control).await.expect("$nodes");
+        nodes::beat(&control, &node).await.expect("a beat");
+        let older = "UPDATE \"$nodes\" SET \"fences_at\" = NULL";
+        control.rows(older).await.expect("an older Ordo's");
+    });
+    let refused = destroy();
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    for needle in ["replica-old: runs an Ordo", "upgrade it or stop it"] {
+        assert!(refused.report.contains(needle), "{}", refused.report);
+    }
+    assert_eq!(lowest(), None, "nothing was raised yet");
+    rt.block_on(nodes::beat(&control, &node)).expect("upgraded");
+
+    let open = rt.block_on(own.begin()).expect("a transaction");
+    rt.block_on(open.rows("SELECT 1")).expect("open");
+    let refused = destroy();
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    assert!(
+        refused.report.contains("may have sealed"),
+        "{}",
+        refused.report
+    );
+    assert_eq!(lowest(), Some(1), "it was raised and lowered again");
+    rt.block_on(open.rollback()).expect("over");
+    let shown = t.keys("status", &[]).report;
+    assert!(shown.contains("refuses epochs below 1"), "{shown}");
+    assert!(!shown.contains("clear-fence"), "{shown}");
+
+    // A destroy that was killed there. The next one that is refused cannot
+    // know that, so it leaves the fence and says so.
+    rt.block_on(keystore::raise_fence(&own, &space, 1))
+        .expect("raised");
+    let open = rt.block_on(own.begin()).expect("a transaction");
+    rt.block_on(open.rows("SELECT 1")).expect("open");
+    let refused = destroy();
+    rt.block_on(open.rollback()).expect("over");
+    assert!(refused.report.contains("clear-fence"), "{}", refused.report);
+    assert_eq!(lowest(), Some(2));
+    let shown = t.keys("status", &[]).report;
+    for needle in [
+        "refuses epochs below 2",
+        "held     by 1 `ordo keys destroy`",
+        "epoch 1 is refused",
+        "clear-fence",
+    ] {
+        assert!(shown.contains(needle), "{needle}: {shown}");
+    }
+    let asked = t.keys("clear-fence", &[]);
+    assert_eq!(asked.code, 1, "{}", asked.report);
+    assert!(asked.report.contains("--confirm acme"), "{}", asked.report);
+    assert_eq!(lowest(), Some(2));
+    let cleared = t.keys("clear-fence", &["--confirm", "acme"]);
+    assert_eq!(cleared.code, 0, "{}", cleared.report);
+    assert_eq!(lowest(), Some(1));
+    let shown = t.keys("status", &[]).report;
+    assert!(!shown.contains("held "), "{shown}");
+
+    // An answer that no key opens, given to nobody any more, keeps the epoch.
+    for sql in [
+        ordo_exec::replay_cache::IDEMPOTENCY_DDL,
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"response\", \"reserved_at\", \"stored_at\") \
+         VALUES ('acme', 'ada', 'op', 'k', 'f', 'done', \
+           decode('01' || repeat('00', 60), 'hex'), now(), now() - interval '2 days')",
+    ] {
+        rt.block_on(own.rows(sql)).expect("an answer");
+    }
+    let shown = t.keys("status", &[]).report;
+    for needle in [
+        "1 answer(s) in `$idempotency` that no key opens",
+        "1 of them past the 24 h",
+    ] {
+        assert!(shown.contains(needle), "{needle}: {shown}");
+    }
+    rt.block_on(own.rows("DELETE FROM \"$idempotency\""))
+        .expect("deleted");
+
+    let gone = destroy();
+    assert_eq!(gone.code, 0, "{}", gone.report);
+    let again = t.keys("clear-fence", &["--confirm", "acme"]);
+    assert!(
+        again.report.contains("nothing to clear"),
+        "{}",
+        again.report
+    );
+    assert_eq!(lowest(), Some(2), "its key is gone");
+}
+
+/// The 2 waits of `destroy` over a tenant's own database, against a server that
+/// writes its row as every server does and a write that sealed before the
+/// rotation. It waits for the server to have read the keys and to say so, then
+/// for the write to be over, and then counts what that write stored.
+#[test]
+fn destroy_waits_for_a_server_and_then_for_a_write_in_the_tenants_database() {
+    use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
+    use ordo_exec::keystore::{self, Freshness, PgKeyStore};
+    use ordo_host::node_status::NodeStatus;
+    use std::time::Duration;
+    let t = OwnDatabase::new("own_waits");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    t.at_version(&rt, "");
+    let pool = |db: &str| {
+        rt.block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(db)))
+            .expect("a pool")
+    };
+    let (control, own) = (pool(&t.control), pool(&t.own));
+    let space = SpaceId("acme".into());
+    rt.block_on(own.rows("DELETE FROM \"$sealedpayload\""))
+        .expect("nothing under it");
+
+    // A server. It hears no notice here, so it reads the keys at its refresh.
+    let fresh = Freshness {
+        refresh_every: Duration::from_secs(1),
+        max_age: Duration::from_secs(3600),
+    };
+    let master =
+        ordo_crypto::master::open_sealed_master(std::path::Path::new(&t.master), PASS.as_bytes())
+            .expect("opens");
+    let store = PgKeyStore::open_fresh(OwnDatabase::cfg(&t.control), fresh).expect("store");
+    let keys: std::sync::Arc<dyn KeyProvider> = std::sync::Arc::new(
+        ordo_crypto::LocalKeyProvider::from_master(master, Box::new(store)),
+    );
+    let lease = keys
+        .release(&space, Purpose::Write, "a write")
+        .expect("lease");
+    let beat = Duration::from_secs(1);
+    let server = NodeStatus::new(control.clone(), "replica-real".into(), beat);
+    server.seals_with(
+        keys.clone(),
+        std::sync::Arc::new(ordo_host::metrics::Metrics::new()),
+    );
+    rt.block_on(async {
+        ordo_exec::nodes::ensure_table(&control)
+            .await
+            .expect("$nodes");
+        server.write().await;
+    });
+
+    // Its write, under way when the epoch is replaced.
+    let writing = rt.block_on(own.begin()).expect("a transaction");
+    rt.block_on(writing.rows("SELECT 1")).expect("open");
+    let sealed = keys
+        .seal_at(&lease, "orders", "memo", Anchor::Row("ord_2"), b"late")
+        .expect("sealed");
+    assert_eq!(ordo_crypto::envelope_epoch(&sealed), Some(2));
+    let handle = keys.mint_sealed_ref(&lease, 1).expect("handle");
+    rt.block_on(writing.rows(&ordo_crypto::sealed::insert_sql(
+        &space,
+        &handle,
+        2,
+        "orders",
+        "memo",
+        "row:ord_2",
+        "cg_late",
+        &sealed,
+    )))
+    .expect("stored, and not committed");
+    let rotated = t.keys("rotate", &["--reason", "again"]);
+    assert_eq!(rotated.code, 0, "{}", rotated.report);
+
+    let destroy = |wait: &'static [&'static str]| {
+        let mut args = vec!["--epoch", "2", "--confirm", "acme:2"];
+        args.extend(wait);
+        t.keys("destroy", &args)
+    };
+    let refused = destroy(&["--no-wait"]);
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    for needle in ["replica-real: last read the keys", "nothing was destroyed"] {
+        assert!(refused.report.contains(needle), "{}", refused.report);
+    }
+    let fence = || rt.block_on(keystore::fence_of(&own, &space)).expect("read");
+    assert!(fence().is_none(), "the servers come first");
+
+    let heartbeat = {
+        let _in = rt.enter();
+        server.spawn_heartbeat()
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < 30, "never: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let held = std::thread::scope(|scope| {
+        let destroying = scope.spawn(|| destroy(&["--wait-secs", "60"]));
+        until("the fence is raised", &|| fence().is_some());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!destroying.is_finished(), "the write is not over");
+        rt.block_on(writing.commit()).expect("over");
+        destroying.join().expect("it ends")
+    });
+    assert_eq!(held.code, 1, "{}", held.report);
+    assert!(
+        held.report.contains("1 payloads still under epoch 2"),
+        "{}",
+        held.report
+    );
+    let opened = t.provider();
+    let read = opened
+        .release(&space, Purpose::Read, "check")
+        .expect("lease");
+    let late = opened.open_at(&read, "orders", "memo", Anchor::Row("ord_2"), &sealed);
+    assert_eq!(late.expect("its key is there"), b"late");
+
+    rt.block_on(own.rows("DELETE FROM \"$sealedpayload\""))
+        .expect("nothing under it");
+    let gone = destroy(&["--wait-secs", "60"]);
+    assert_eq!(gone.code, 0, "{}", gone.report);
+    heartbeat.abort();
+
+    // Gone from `$nodes`, so nothing waits for it, and it seals nothing.
+    rt.block_on(server.leave());
+    let lease = keys.release(&space, Purpose::Write, "late").expect("lease");
+    let after = keys.seal_at(&lease, "orders", "memo", Anchor::Row("ord_3"), b"x");
+    assert!(after.is_err_and(|e| e.is_busy()));
 }
 
 /// `status` and `rotate` of a space whose rows are here say how many of Ordo's
@@ -1139,7 +1582,11 @@ fn what_keeps_an_epoch_is_named_with_the_way_out() {
 
     run(r#"DELETE FROM "$secrets""#);
     run(r#"CREATE TABLE "notes" ("$space" text, "id" text, "old" bytea)"#);
-    run(r#"INSERT INTO "notes" VALUES ('acme', 'n1', '\x01c0ffee'::bytea)"#);
+    // As long as a sealed value, which plain bytes may be.
+    let bytes = "c0ffee".repeat(ordo_crypto::MIN_ENVELOPE);
+    run(&format!(
+        r#"INSERT INTO "notes" VALUES ('acme', 'n1', '\x01{bytes}'::bytea)"#
+    ));
     for report in [t.keys("status", &[]).report, destroy().report] {
         for needle in [
             "`notes`.`old` begin with the number of epoch 1",

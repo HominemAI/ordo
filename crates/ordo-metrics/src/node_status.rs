@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use ordo_exec::nodes::{self, Node};
 
+use crate::metrics::Metrics;
+
 /// The setting for how often a node writes its row.
 pub const BEAT_SETTING: &str = "ORDO_NODE_BEAT_SECS";
 pub const DEFAULT_BEAT_SECS: u64 = 5;
@@ -30,8 +32,13 @@ pub struct NodeStatus {
     fresh_until: Mutex<Option<Instant>>,
     /// Since when the stored row says that a list is stale.
     stale_since: Mutex<Option<Instant>>,
-    /// Asked on every write when it last read the wrapped keys.
-    keys: OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,
+    /// The last write of the row failed, and that was logged.
+    failing: AtomicBool,
+    /// This node may not seal, and that was logged.
+    stopped: AtomicBool,
+    /// Asked on every write when it last read the wrapped keys, and where it
+    /// counts that it may not seal.
+    keys: OnceLock<(Arc<dyn ordo_crypto::KeyProvider>, Arc<Metrics>)>,
 }
 
 impl NodeStatus {
@@ -47,14 +54,17 @@ impl NodeStatus {
             stopping: AtomicBool::new(false),
             fresh_until: Mutex::new(None),
             stale_since: Mutex::new(None),
+            failing: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             keys: OnceLock::new(),
         })
     }
 
     /// The custody this node seals with, whose last read of the keys goes
-    /// into every row ([`Node::keys_read`]).
-    pub fn seals_with(&self, keys: Arc<dyn ordo_crypto::KeyProvider>) {
-        let _ = self.keys.set(keys);
+    /// into every row ([`Node::keys_read`]), and the metrics that say while it
+    /// may not ([`crate::metrics::SEALING_STOPPED`]).
+    pub fn seals_with(&self, keys: Arc<dyn ordo_crypto::KeyProvider>, metrics: Arc<Metrics>) {
+        let _ = self.keys.set((keys, metrics));
     }
 
     pub fn node(&self) -> String {
@@ -74,7 +84,7 @@ impl NodeStatus {
         if self.stopping.load(Ordering::SeqCst) || (claims && old) {
             row.stale_lists = None;
         }
-        row.keys_read = self.keys.get().and_then(|k| k.last_read());
+        row.keys_read = self.keys.get().and_then(|(k, _)| k.last_read());
         row
     }
 
@@ -174,8 +184,21 @@ impl NodeStatus {
         self.write().await;
     }
 
-    /// Write the row. A failure is a log line: the row is a report, and a
-    /// node must not stop serving over it.
+    /// Seal nothing before the row is written. For the start of a server,
+    /// before anything of it runs.
+    pub fn seal_only_with_a_row(&self) {
+        if let Some((keys, _)) = self.keys.get() {
+            keys.seal_until(None);
+        }
+    }
+
+    /// Write the row.
+    ///
+    /// A failure does not stop the node: it goes on serving, and opens what is
+    /// sealed. But it seals no longer than its last row says
+    /// ([`Node::may_seal_for`]), because `ordo keys destroy` waits for it no
+    /// longer than that. The first failure is a log line, and so are the moment
+    /// it stops sealing and the one it seals again; none is said twice.
     pub async fn write(&self) {
         let _one = self.writing.lock().await;
         let row = self.snapshot();
@@ -188,6 +211,8 @@ impl NodeStatus {
         // By then the row is too old to count ([`Node::heard_now`]). A write on
         // a connection that is cut off would hold up every later one.
         let bound = Duration::from_secs(row.beat_secs.max(1) + 2);
+        // Before the row is sent, so not later than the row's own time.
+        let begun = ordo_crypto::Moment::now();
         let write = async {
             let out = nodes::beat(&self.pool, &row).await;
             if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
@@ -195,22 +220,57 @@ impl NodeStatus {
             }
             out
         };
-        let Ok(out) = tokio::time::timeout(bound, write).await else {
-            eprintln!(
-                "node {}: its row in `$nodes` was not written in {} s",
-                row.node,
-                bound.as_secs()
-            );
+        let failed = match tokio::time::timeout(bound, write).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some(format!("no answer in {} s", bound.as_secs())),
+        };
+        if failed.is_none() {
+            if stale {
+                since().get_or_insert_with(Instant::now);
+            }
+            if let Some((keys, _)) = self.keys.get() {
+                // One that has not read the keys yet may not seal at all.
+                let most = Duration::from_secs(row.may_seal_for(0));
+                keys.seal_until(Some(begun.after(most)));
+            }
+        }
+        self.say(&row.node, failed);
+    }
+
+    /// Log what changed: whether the row is written, and whether this node may
+    /// seal. The second is a metric too.
+    fn say(&self, node: &str, failed: Option<String>) {
+        match (
+            &failed,
+            self.failing.swap(failed.is_some(), Ordering::SeqCst),
+        ) {
+            (Some(why), false) => eprintln!(
+                "node {node}: its row in `$nodes` was not written ({why}). It is tried again every \
+                 {} s, and said again when it works",
+                self.beat().as_secs()
+            ),
+            (None, true) => eprintln!("node {node}: its row in `$nodes` is written again"),
+            _ => {}
+        }
+        let Some((keys, metrics)) = self.keys.get() else {
             return;
         };
-        if out.is_ok() && stale {
-            since().get_or_insert_with(Instant::now);
-        }
-        if let Err(e) = out {
-            eprintln!(
-                "node {}: its row in `$nodes` was not written ({e})",
-                row.node
-            );
+        let refused = keys.sealing().err();
+        metrics.gauge(
+            crate::metrics::SEALING_STOPPED,
+            &[],
+            u64::from(refused.is_some()),
+        );
+        match (
+            &refused,
+            self.stopped.swap(refused.is_some(), Ordering::SeqCst),
+        ) {
+            (Some(why), false) => eprintln!(
+                "node {node}: it refuses every write that seals a value, with `server_busy`: {why}"
+            ),
+            (None, true) => eprintln!("node {node}: it seals values again"),
+            _ => {}
         }
     }
 
@@ -227,9 +287,11 @@ impl NodeStatus {
         })
     }
 
-    /// Remove the row, at shutdown.
+    /// Remove the row, at shutdown. Work that is not over seals nothing from
+    /// here on: nothing says any more that this node is there.
     pub async fn leave(&self) {
         let _one = self.writing.lock().await;
+        self.seal_only_with_a_row();
         let _ = nodes::leave(&self.pool, &self.node()).await;
     }
 }

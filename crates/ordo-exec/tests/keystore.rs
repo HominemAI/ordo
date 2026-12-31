@@ -963,3 +963,41 @@ async fn a_store_opened_before_the_first_key_seals_at_once() {
     let sealed = seal(&running, &space, b"first");
     assert_eq!(open(&running, &space, &sealed).expect("opens"), b"first");
 }
+
+/// A server seals no longer than its row in `$nodes` says, though it goes on
+/// reading the keys: `ordo keys destroy` waits for what the row says and no
+/// longer. One with no row seals nothing. What is stored still opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_row_is_too_old_seals_nothing_though_it_reads_the_keys() {
+    const DB: &str = "ordo_rt_keystore_row_too_old";
+    let pool = prepared(DB).await;
+    let ms = std::time::Duration::from_millis;
+    let space = SpaceId("acme".into());
+    provider(DB).create_space(&space).expect("custody");
+    let running = replica_until(&pool, ms(50), ms(60_000));
+    let kept = seal(&running, &space, b"kept");
+    let lease = running
+        .release(&space, Purpose::Write, "test")
+        .expect("a lease");
+    let write = || running.seal_at(&lease, "t", "f", ordo_crypto::Anchor::Row("r"), b"late");
+    let refused = |why: &str| {
+        let e = write().expect_err(why);
+        assert!(e.is_busy(), "{e:?}");
+        assert!(e.to_string().contains("`$nodes`"), "{e}");
+    };
+
+    running.seal_until(None);
+    refused("it has no row");
+    running.seal_until(Some(ordo_crypto::Moment::now().after(ms(1_000))));
+    write().expect("its row is new");
+    let read = running.last_read().expect("read").at_ms;
+    tokio::time::sleep(ms(1_200)).await;
+    refused("its row is too old");
+    assert!(
+        running.last_read().expect("read").at_ms > read,
+        "it reads on"
+    );
+    assert_eq!(open(&running, &space, &kept).expect("opens"), b"kept");
+    running.seal_until(Some(ordo_crypto::Moment::now().after(ms(60_000))));
+    write().expect("it wrote its row again");
+}

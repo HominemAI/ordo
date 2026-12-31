@@ -50,11 +50,17 @@
 //! real field's AAD, so a stored response cannot be swapped for a column's
 //! payload or the reverse.
 //!
-//! An unopenable stored response is **not** an error the caller sees: it
-//! means the epoch was destroyed or rotated out from under a cached entry,
-//! and the honest answer is that there is nothing to replay. The entry is
-//! treated as a miss and re-reserved, which costs a re-execution and never
-//! a wrong answer.
+//! **A response keeps the epoch it is sealed under.** A re-seal pass moves it
+//! and `ordo keys destroy` counts it ([`crate::reseal::Population::Answers`]),
+//! because one that does not open cannot be given again: the write was made, so
+//! it is not run again, and the caller is told `InFlight` for as long as the
+//! row is there. [`PgReplayCache::put`] seals inside its transaction, as an
+//! ordinary write does, so a destruction waits for it.
+//!
+//! A response is given again for a day ([`DEFAULT_TTL_SECS`]). Nothing deletes
+//! its row after that.
+//!
+//! [`DEFAULT_TTL_SECS`]: ordo_api::idempotency::DEFAULT_TTL_SECS
 //!
 //! # What this does NOT do, stated rather than discovered later
 //!
@@ -119,6 +125,12 @@ CREATE TABLE IF NOT EXISTS "$idempotency" (
     "stored_at"   timestamptz,
     PRIMARY KEY ("$space", "principal", "op", "key")
 )"#;
+
+/// What a stored response is sealed at, beside [`anchor_of`].
+pub(crate) const ANSWERS_TABLE: &str = "$idempotency";
+pub(crate) const ANSWERS_FIELD: &str = "response";
+/// Between the parts of [`anchor_of`].
+pub(crate) const ANCHOR_SEPARATOR: char = '\u{1f}';
 
 /// A Postgres-backed [`ReplayCache`].
 ///
@@ -242,8 +254,8 @@ impl PgReplayCache {
         self.keys
             .seal_at(
                 &lease,
-                "$idempotency",
-                "response",
+                ANSWERS_TABLE,
+                ANSWERS_FIELD,
                 ordo_crypto::Anchor::Key(&anchor(key)),
                 body.to_string().as_bytes(),
             )
@@ -260,8 +272,8 @@ impl PgReplayCache {
             .keys
             .open_at(
                 &lease,
-                "$idempotency",
-                "response",
+                ANSWERS_TABLE,
+                ANSWERS_FIELD,
                 ordo_crypto::Anchor::Key(&anchor(key)),
                 sealed,
             )
@@ -275,7 +287,11 @@ impl PgReplayCache {
 /// open. The unit separator keeps one part from reading as another. The
 /// space is not part of it, because the space's key already is.
 fn anchor(key: &ReplayKey) -> String {
-    format!("{}\u{1f}{}\u{1f}{}", key.principal, key.op, key.key)
+    anchor_of(&key.principal, &key.op, &key.key)
+}
+
+pub(crate) fn anchor_of(principal: &str, op: &str, key: &str) -> String {
+    format!("{principal}{ANCHOR_SEPARATOR}{op}{ANCHOR_SEPARATOR}{key}")
 }
 
 /// The lease's correlation. It names the request this key belongs to and
@@ -398,9 +414,9 @@ impl ReplayCache for PgReplayCache {
             return ReplayClaim::InFlight;
         };
         match self.open_body(key, &bytes) {
-            // Unopenable means the epoch is gone, which is not the caller's
-            // problem and not a lie worth telling: there is nothing to
-            // replay, so this behaves as a miss and costs a re-execution.
+            // The write was made, so it is not run again, and its answer
+            // cannot be given. A pass keeps this from happening
+            // (`reseal::Population::Answers`).
             None => ReplayClaim::InFlight,
             Some(body) => ReplayClaim::Hit(StoredResponse {
                 status: status.parse().unwrap_or(200),
@@ -416,7 +432,17 @@ impl ReplayCache for PgReplayCache {
         response: StoredResponse,
         _binding: KeyBinding,
     ) {
+        // Sealed inside the transaction that stores it: `ordo keys destroy`
+        // waits for the servers to have the new key, and then for every open
+        // transaction (`reseal::destroy`).
+        let Ok(pool) = self.pool_for(&key.space).await else {
+            return;
+        };
+        let Ok(tx) = pool.begin().await else {
+            return;
+        };
         let Some(sealed) = self.seal_body(&key, &response.body) else {
+            let _ = tx.rollback().await;
             // Nothing storable. Leaving a `pending` marker behind would park
             // the key until the timeout, so release it: the retry re-runs,
             // which is the same answer the in-memory cache gives when an
@@ -437,8 +463,8 @@ impl ReplayCache for PgReplayCache {
             op = lit(&key.op),
             k = lit(&key.key),
         );
-        if let Ok(pool) = self.pool_for(&key.space).await {
-            let _ = pool.rows(&sql).await;
+        if tx.rows(&sql).await.is_ok() {
+            let _ = tx.commit().await;
         }
     }
 

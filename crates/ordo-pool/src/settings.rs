@@ -95,6 +95,17 @@ pub const KEYS_MAX_AGE: Number = Number::new("ORDO_KEYS_MAX_AGE_SECS", Unit::Sec
     .at_most(KEYS_MAX_AGE_CAP);
 /// The most [`KEYS_MAX_AGE`] can be on any server.
 pub const KEYS_MAX_AGE_CAP: u64 = 86_400;
+/// How much longer `ordo keys destroy` waits for a silent server than that
+/// server may seal ([`crate::nodes::Node::sure_to_have_stopped_after`]), in
+/// percent of that time. The server measures it by its own clocks and the
+/// command by the database's, so what they may differ by grows with it. Floor
+/// 1: a clock that is off by more than 0.05 percent is broken, and 1 is 20
+/// times that. Cap 100: twice the time.
+pub const KEYS_STOP_SLACK: Number = Number::new("ORDO_KEYS_STOP_SLACK_PERCENT", Unit::Count, 2)
+    .at_least(1)
+    .at_most(KEYS_STOP_SLACK_CAP);
+/// The most [`KEYS_STOP_SLACK`] can be for any command.
+pub const KEYS_STOP_SLACK_CAP: u64 = 100;
 /// How often the notice connection is checked while nothing arrives, and the
 /// first wait before a lost one is opened again
 /// ([`crate::jobs::keep_listening`]). Floor 1: each try is a dial. Cap 5

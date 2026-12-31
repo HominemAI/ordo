@@ -1,4 +1,5 @@
-//! Running a platform op: `execute`, the per-op arms, `my_tenants` and `callers_of`.
+//! Running a platform op: `execute`, and the bodies of `callersOf`, the
+//! person's own tenants and `std.peer.setGrantee`.
 
 use ordo_api::{BoundParams, ExecError, ExecResult, OpSpec};
 use ordo_identity::principal::{PrincipalId, SpaceId, Timestamp};
@@ -13,12 +14,8 @@ use super::PlatformOps;
 impl PlatformOps {
     /// Run a platform op. `caller` is the principal the door proved.
     ///
-    /// A deploy op goes straight to `crate::deploy_ops::execute_boxed`,
-    /// past [`Self::execute_all`]'s poll: an unoptimized build gives that
-    /// poll a stack slot for every arm's future, hundreds of KiB, and a
-    /// stored step's door op is deep enough without it (Reported fix,
-    /// 2026-11-25: `ordo evolve --run` overflowed a door task's 2 MiB worker
-    /// stack on CI).
+    /// The op's family runs it ([`Self::run_family`]). A name with no row is
+    /// not a platform op, and `PlatformExecutor` never sends one here.
     pub fn execute<'a>(
         &'a self,
         op: &'a OpSpec,
@@ -27,64 +24,17 @@ impl PlatformOps {
         caller: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
         let name = op.name.as_str();
-        if crate::deploy_ops::OPS.contains(&name) {
-            return match self.apply_ops() {
-                Ok(ops) => {
-                    crate::deploy_ops::execute_boxed(ops, self.peers(), name, space, bound, caller)
-                }
-                Err(e) => Box::pin(async move { Err(e) }),
-            };
-        }
-        if let Some((family, _)) = declared(name) {
-            return self.run_family(
-                family,
-                Call {
-                    name,
-                    space,
-                    bound,
-                    caller,
-                },
-            );
-        }
-        Box::pin(self.execute_all(op, space, bound, caller))
-    }
-
-    /// The platform ops no family declares ([`super::families`]), but the
-    /// deploy ops [`Self::execute`] sends on.
-    async fn execute_all(
-        &self,
-        op: &OpSpec,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        match op.name.as_str() {
-            name if crate::deploy_ops::OPS.contains(&name) => {
-                crate::deploy_ops::execute_boxed(
-                    self.apply_ops()?,
-                    self.peers(),
-                    name,
-                    space,
-                    bound,
-                    caller,
-                )
-                .await
-            }
-            // The tenant moves itself off a revoked version: bound to the
-            // tenant, granted to the roles the app developer names.
-            crate::revoked_moves::MOVE_SELF => {
-                crate::revoked_moves::execute(self.apply_ops()?, space, bound, caller).await
-            }
-            // The tenant admin reads its own version and label (§1.9).
-            crate::revoked_moves::VERSION_SELF => {
-                crate::revoked_moves::version(self.apply_ops()?, space).await
-            }
-            name if crate::pause::OPS.contains(&name) => {
-                self.pause_ops()?.execute(name, space, bound, caller).await
-            }
-            other => Err(ExecError::internal(format!(
-                "`{other}` is registered as a platform op and has no handler"
-            ))),
+        let found = declared(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a platform op")));
+        let call = Call {
+            name,
+            space,
+            bound,
+            caller,
+        };
+        match found {
+            Ok((family, _)) => self.run_family(family, call),
+            Err(e) => Box::pin(async move { Err(e) }),
         }
     }
 

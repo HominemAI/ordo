@@ -38,6 +38,9 @@ impl PlatformOps {
             Family::Leave => Box::pin(self.leave_family(call)),
             Family::OwnTenants => Box::pin(self.own_tenants_family(call)),
             Family::Consent => Box::pin(self.consent_family(call)),
+            Family::Pause => Box::pin(self.pause_family(call)),
+            Family::RevokedMoves => Box::pin(self.revoked_moves_family(call)),
+            Family::Deploy => self.deploy_family(call),
             Family::Admission => Box::pin(self.admission_family(call)),
             Family::Origins => Box::pin(self.origins_family(call)),
             Family::Grantees => Box::pin(self.space_grantees(call)),
@@ -137,6 +140,33 @@ impl PlatformOps {
                 tc.guarded(c.space, without, false, run).await
             }
             None => run().await,
+        }
+    }
+
+    async fn pause_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.pause_ops()?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    /// Bound to the tenant: its own move off a revoked version, and its own
+    /// version and label.
+    async fn revoked_moves_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let ops = self.apply_ops()?;
+        crate::revoked_moves::execute(ops, c.name, c.space, c.caller).await
+    }
+
+    /// A plain function, not an `async fn`: a stored step's door op is deep
+    /// enough without another poll frame around it
+    /// (`crate::deploy_ops::execute_boxed`; Reported fix, 2026-11-25:
+    /// `ordo evolve --run` overflowed a door task's 2 MiB worker stack).
+    fn deploy_family<'a>(&'a self, c: Call<'a>) -> BoxFuture<'a, Result<ExecResult, ExecError>> {
+        match self.apply_ops() {
+            Ok(ops) => {
+                let peers = self.peers();
+                crate::deploy_ops::execute_boxed(ops, peers, c.name, c.space, c.bound, c.caller)
+            }
+            Err(e) => Box::pin(async move { Err(e) }),
         }
     }
 
@@ -680,11 +710,12 @@ mod tests {
             .map(|(method, _)| method)
             .unwrap_or_else(|| panic!("{family:?} has an arm that calls its method"));
         let body = source
-            .split_once(&format!("async fn {method}("))
+            .split_once(&format!("fn {method}"))
             .and_then(|(_, rest)| rest.split_once("\n    }\n"))
             .map(|(body, _)| body)
             .unwrap_or_else(|| panic!("`{method}` is in this file"));
-        body.split("execute(")
+        body.replace("execute_boxed(", "execute(")
+            .split("execute(")
             .skip(1)
             .filter_map(|call| call.split_once(')'))
             .map(|(args, _)| {

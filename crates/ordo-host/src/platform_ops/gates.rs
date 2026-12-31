@@ -1,6 +1,6 @@
 //! Who may call a platform op: owner-only, default roles, manager reach, and the name test.
 
-use super::families::{any_member, declared, Who};
+use super::families::{declared, Who};
 
 /// Which platform ops are **owner-only**.
 ///
@@ -12,18 +12,9 @@ use super::families::{any_member, declared, Who};
 /// alone, because ending a space and disclosing all of it are not
 /// administration.
 ///
-/// A declared family says so on each op's row ([`super::families`]); the
-/// list below is the families not declared there.
+/// Each op's row says who may call it ([`super::families`]).
 pub fn owner_only(name: &str) -> bool {
-    if let Some((_, op)) = declared(name) {
-        return matches!(op.who, Who::Owner | Who::OwnerOrAllowedManager);
-    }
-    // G1 to G3: the program's history, its rollback and its preview are the
-    // deployment's, on `APPLY`'s terms.
-    crate::deploy_ops::OPS.contains(&name)
-        // 27ar. Pausing a tenant is a deployment operation (owner,
-        // 2026-10-05), and the two answer only in its own space.
-        || crate::pause::deployment_scoped(name)
+    declared(name).is_some_and(|(_, op)| matches!(op.who, Who::Owner | Who::OwnerOrAllowedManager))
 }
 
 /// The roles that reach a platform op when nothing else names it: no access
@@ -34,12 +25,15 @@ pub fn owner_only(name: &str) -> bool {
 /// roles the CLI prints are the roles the door grants by default.
 pub fn default_roles(name: &str) -> &'static [ordo_identity::principal::Role] {
     use ordo_identity::principal::Role;
-    if any_member(name) {
-        &[Role::Viewer, Role::Editor, Role::Manager, Role::Owner]
-    } else if owner_only(name) && !manager_reachable(name) {
-        &[Role::Owner]
-    } else {
-        &[Role::Manager, Role::Owner]
+    match declared(name).map(|(_, op)| op.who) {
+        Some(Who::AnyMember) => &[Role::Viewer, Role::Editor, Role::Manager, Role::Owner],
+        Some(Who::Owner) => &[Role::Owner],
+        // The door never asks this of a `Granted` op: its setting answers
+        // first, with nobody by default. What stands here is what
+        // `ordo ops` prints for one.
+        Some(Who::OwnerOrAllowedManager | Who::Manager | Who::Granted) | None => {
+            &[Role::Manager, Role::Owner]
+        }
     }
 }
 
@@ -50,5 +44,3 @@ pub fn default_roles(name: &str) -> &'static [ordo_identity::principal::Role] {
 pub fn manager_reachable(name: &str) -> bool {
     declared(name).is_some_and(|(_, op)| op.who == Who::OwnerOrAllowedManager)
 }
-
-pub use super::all_names::is_platform_op;

@@ -143,7 +143,6 @@
 //! deliberately **not** an empty result: an empty answer for an op that
 //! does have callers is the lie-by-omission that kept 8r closed.
 
-pub mod all_names;
 mod dispatch;
 mod executor;
 pub(crate) mod families;
@@ -156,8 +155,8 @@ mod run_family;
 mod specs;
 
 pub use executor::PlatformExecutor;
-pub use families::{any_member, never_asks, NeverAsks};
-pub use gates::{default_roles, is_platform_op, manager_reachable, owner_only};
+pub use families::{any_member, is_platform_op, never_asks, NeverAsks};
+pub use gates::{default_roles, manager_reachable, owner_only};
 pub use handles::PlatformOps;
 pub use manifest::{manifest, manifests};
 pub use specs::specs;

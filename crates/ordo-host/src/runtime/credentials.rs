@@ -253,29 +253,16 @@ pub(super) fn platform_specs(
     attest: bool,
     buckets: bool,
 ) -> Vec<ordo_api::OpSpec> {
-    use crate::platform_ops::{
-        self,
-        families::{declared, Needs},
-    };
-    platform_ops::specs()
+    use crate::platform_ops::families::{declared, Needs};
+    crate::platform_ops::specs()
         .into_iter()
-        .filter(|s| match s.name.as_str() {
-            name if declared(name).is_some() => match declared(name).map(|(_, d)| d.needs) {
-                Some(Needs::ExitBundles) => exit,
-                Some(Needs::ImportBundles) => imports,
-                Some(Needs::CheckpointSigner) => attest,
-                Some(Needs::AttachedBuckets) => buckets,
-                Some(Needs::Nothing) | None => true,
-            },
-            // G1 to G3, wired with the apply op's state.
-            name if crate::deploy_ops::OPS.contains(&name) => true,
-            // The tenant's own move off a revoked version, wired with the
-            // apply op's state.
-            crate::revoked_moves::MOVE_SELF => true,
-            crate::revoked_moves::VERSION_SELF => true,
-            // 27ar: pausing a tenant, wired unconditionally beside reap.
-            name if crate::pause::OPS.contains(&name) => true,
-            _ => false,
+        .filter(|s| match declared(&s.name).map(|(_, op)| op.needs) {
+            Some(Needs::Nothing) => true,
+            Some(Needs::ExitBundles) => exit,
+            Some(Needs::ImportBundles) => imports,
+            Some(Needs::CheckpointSigner) => attest,
+            Some(Needs::AttachedBuckets) => buckets,
+            None => false,
         })
         .collect()
 }

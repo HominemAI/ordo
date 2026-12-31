@@ -896,18 +896,14 @@ fn guard_platform_op(
     // Presence, unless the app developer said this op does not need it
     // (`ORDO_STEP_UP_EXEMPT_OPS`, owner 2026-09-29). The default is that
     // every platform op does, so an op nobody named still asks.
-    // The consent ceremony asks for presence at the approval alone:
-    // reading a request, declining it, listing and revoking take
-    // nothing from anyone but the agent (11-4b).
-    let consent_free = platform_ops::never_asks(&spec.name).is_some();
-    if policy.requires(&spec.name, spec.kind) && !consent_free {
+    // A version move and a step of the consent ceremony never ask, and the
+    // policy answers so (`platform_ops::NeverAsks`).
+    if policy.requires(&spec.name, spec.kind) {
         engine.require_step_up(&spec.name);
     }
     // A tenant's own touch, where the app developer exposed it (owner,
     // 2026-11-05): after the per-op settings, before the level.
-    if !consent_free {
-        tenant_touches::install(engine, &spec.name, spec.kind, policy, &tenant.touches);
-    }
+    tenant_touches::install(engine, &spec.name, spec.kind, policy, &tenant.touches);
     // **Signed in means authenticated** (owner, 2026-10-22): a read asks
     // for no touch unless the deployment is strict
     // (`ORDO_PRESENCE_ON_READS`). The touch was also what kept a

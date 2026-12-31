@@ -15,63 +15,8 @@ use crate::deployment_ops::PLATFORM_VERSION;
 /// registry can take, and so adding the rest of `std.space.*` is one entry
 /// here rather than a change of shape.
 pub fn specs() -> Vec<OpSpec> {
-    of_family(Family::CallersOf)
-        .into_iter()
-        .chain(of_family(Family::Exit))
-        .chain(of_family(Family::Attest))
-        .chain(of_family(Family::Bucket))
-        .chain(of_family(Family::Apply))
-        .chain(of_family(Family::Reap))
-        .chain(of_family(Family::TenantCreate))
-        .chain(of_family(Family::Members))
-        .chain(of_family(Family::Leave))
-        .chain(of_family(Family::OwnTenants))
-        .chain(crate::pause::specs())
-        .chain(of_family(Family::TenantProviders))
-        .chain(of_family(Family::Consent))
-        .chain(of_family(Family::Profiles))
-        .chain(crate::deploy_ops::specs())
-        .chain(of_family(Family::Peers))
-        .chain(of_family(Family::Clones))
-        .chain(of_family(Family::Branches))
-        .chain(of_family(Family::Rehearsals))
-        .chain(of_family(Family::Windows))
-        .chain(of_family(Family::TenantBuilds))
-        .chain(crate::revoked_moves::specs())
-        .chain(of_family(Family::People))
-        .chain(
-            Family::ALL
-                .into_iter()
-                .filter(|f| !PLACED.contains(f))
-                .flat_map(of_family),
-        )
-        .collect()
+    Family::ALL.into_iter().flat_map(of_family).collect()
 }
-
-/// The families [`specs`] lists by name, at the place their specs hold in
-/// the served order (`specs.snapshot`), between families not declared yet.
-const PLACED: [Family; 20] = [
-    Family::CallersOf,
-    Family::Exit,
-    Family::Attest,
-    Family::Bucket,
-    Family::Leave,
-    Family::OwnTenants,
-    Family::Consent,
-    Family::Apply,
-    Family::Reap,
-    Family::TenantCreate,
-    Family::Members,
-    Family::TenantProviders,
-    Family::Profiles,
-    Family::Peers,
-    Family::Clones,
-    Family::Branches,
-    Family::Rehearsals,
-    Family::Windows,
-    Family::TenantBuilds,
-    Family::People,
-];
 
 /// The specs of one declared family ([`super::families`]).
 pub(super) fn of_family(family: Family) -> Vec<OpSpec> {
@@ -83,6 +28,9 @@ pub(super) fn of_family(family: Family) -> Vec<OpSpec> {
         Family::Leave => crate::release_ops::specs(),
         Family::OwnTenants => own_tenants_specs(),
         Family::Consent => crate::consent::specs(),
+        Family::Pause => crate::pause::specs(),
+        Family::RevokedMoves => crate::revoked_moves::specs(),
+        Family::Deploy => crate::deploy_ops::specs(),
         Family::Admission => crate::admission_ops::specs(),
         Family::Origins => crate::tenant_origins::specs(),
         Family::Grantees => crate::space_grantees::specs(),

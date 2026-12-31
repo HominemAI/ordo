@@ -24,10 +24,8 @@
 //! | Identity service account page | on | on | on |
 //!
 //! The table is [`asks`]. Which platform op falls in which situation is
-//! on the op's row in the host's op families (`platform_ops/families.rs`),
-//! and in [`situation_of`] for the families not declared there. In that table
-//! every `std.deployment.*` op but breaking glass is the first row, and any
-//! other platform write it does not know asks at every level.
+//! on the op's row in the host's op families (`platform_ops/families.rs`).
+//! A platform write no row places asks at every level.
 //!
 //! **The per-action settings still override the level** (*"again the dev
 //! decides"*): `ORDO_STEP_UP_EXEMPT_OPS` takes a touch off named ops,
@@ -224,44 +222,6 @@ pub fn asks(level: SecurityLevel, situation: Situation) -> bool {
     }
 }
 
-/// The situation a platform op falls in, for the families the host does not
-/// declare yet. `None` for an op this table does not place: it asks at every
-/// level.
-///
-/// **Ask `ordo_host::security_level::situation_of`, which reads each declared
-/// op's own row first** (`ordo_host::platform_ops`, `families.rs`). A declared
-/// op is not placed here.
-pub fn situation_of(op: &str) -> Option<Situation> {
-    use Situation::*;
-    let (family, name) = op.rsplit_once('.')?;
-    Some(match (family, name) {
-        // An act on the deployment is deploying, versions or the
-        // deployment's settings, the ruling's first row. Moving a tenant's
-        // version (`pin`) asks no touch at any level
-        // (`deploy_ops::NO_PRESENCE`).
-        ("std.deployment", _) => Deploying,
-        // A rollout's controls (`plan-versions.md` §3.7): moves, no touch
-        // (`NO_PRESENCE`).
-        ("std.deployment.rollout", _) => Deploying,
-        // A tenant's own move off a revoked version, when the developer
-        // grants it. Like every move it asks no touch (`NO_PRESENCE`).
-        ("std.space", "moveOffRevoked") => Deploying,
-        ("std.space", "delete") => DeletingTenant,
-        ("std.space", "export" | "import" | "download") => ExportImport,
-        ("std.space", "attachBucket" | "detachBucket" | "attestTo") => TenantStorage,
-        ("std.delegation", "approve") => ApprovingDelegation,
-        // Leaving a tenant, and whether it runs.
-        ("std.space", "leave" | "pause" | "resume") => Membership,
-        _ => return None,
-    })
-}
-
-/// Does `level` ask a person for a touch on this platform write? An op
-/// [`situation_of`] does not place asks.
-pub fn asks_for_op(level: SecurityLevel, op: &str) -> bool {
-    situation_of(op).is_none_or(|s| asks(level, s))
-}
-
 /// The boot log's line: the level and what it asks for.
 pub fn describe(level: SecurityLevel) -> String {
     let (on, off): (Vec<Situation>, Vec<Situation>) =
@@ -321,22 +281,6 @@ mod tests {
         assert_eq!(row(AccountSecurity), [false, true, true]);
         assert_eq!(row(ContactEmail), [false, true, true]);
         assert_eq!(row(IdentityAccountPage), [true, true, true]);
-    }
-
-    #[test]
-    fn an_unplaced_op_asks_at_every_level() {
-        for level in [
-            SecurityLevel::Low,
-            SecurityLevel::Standard,
-            SecurityLevel::High,
-        ] {
-            assert!(asks_for_op(level, "std.space.somethingNew"));
-        }
-        assert!(!asks_for_op(
-            SecurityLevel::Standard,
-            "std.deployment.apply"
-        ));
-        assert!(asks_for_op(SecurityLevel::Standard, "std.space.delete"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Plan: configuration in the `.ordo` file
 
-Date: 2026-11-14. Status: step 1a built (parser, checks, compiled program section, descriptor key, CDK builder); the host does not read the block yet. Source: `docs/audit-configuration-syntax.md`.
+Date: 2026-11-14. Status: step 1a built (parser, checks, compiled program section, descriptor key, CDK builder); the host does not read the block yet, so the descriptor shows none of it (`ordo_schema::auth::ENFORCED`). Source: `docs/audit-configuration-syntax.md`.
 
 ## 1. Purpose and the rule
 
@@ -225,6 +225,8 @@ synth(domain('hal', '1.0.0'), signIn, required, ...rest);
 A method that names no provider fails to typecheck. `synth` prints canonical `auth` and `requires` text, so the round trip test holds.
 
 ### 5.2 The interface descriptor
+
+The descriptor shows a value when the host enforces it. The change that makes the host act on one adds its key to `ordo_schema::auth::ENFORCED`.
 
 `ordo.interface/2` (`crates/ordo-plan/src/interface.rs`) gains 2 additive keys. They are additions, so the version stays `/2`.
 

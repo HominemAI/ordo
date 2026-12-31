@@ -159,7 +159,7 @@ fn forward(f: &Fixture, source: &str) -> Value {
     match f.compile(source) {
         Err(e) => json!({ "error": e }),
         Ok(plan) => {
-            let (y, m, d) = CLOCK.0;
+            let (y, m, d) = CLOCK.day;
             json!({
                 "cost": bound_info.as_ref().map(|(c, _)| c.clone()),
                 "rows_bound": bound_info.as_ref().map(|(_, b)| b.clone()),

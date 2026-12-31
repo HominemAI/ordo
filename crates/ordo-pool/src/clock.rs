@@ -19,7 +19,18 @@ pub const DB_NOW: &str = "floor(extract(epoch from clock_timestamp()))::bigint";
 impl crate::Pool {
     /// The database's clock now ([`DB_NOW`]).
     pub async fn now_secs(&self) -> Result<u64, crate::PoolError> {
-        let rows = self.rows(&format!("SELECT {DB_NOW}")).await?;
+        self.its_time(DB_NOW).await
+    }
+
+    /// [`Pool::now_secs`](crate::Pool::now_secs) in milliseconds, for a caller
+    /// that waits for one of its whole seconds.
+    pub async fn now_millis(&self) -> Result<u64, crate::PoolError> {
+        self.its_time("floor(extract(epoch from clock_timestamp()) * 1000)::bigint")
+            .await
+    }
+
+    async fn its_time(&self, sql: &str) -> Result<u64, crate::PoolError> {
+        let rows = self.rows(&format!("SELECT {sql}")).await?;
         let now = rows.into_iter().next().and_then(|r| r.into_iter().next());
         now.flatten()
             .and_then(|n| n.parse().ok())

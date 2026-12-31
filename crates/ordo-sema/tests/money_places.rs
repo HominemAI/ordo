@@ -191,9 +191,10 @@ fn a_parameter_bound_must_fit_its_places() {
 }
 
 /// Two moneys multiply to a decimal at every places value, bare `money`
-/// (`money(0)`) included, and the product lands in no money slot without a
-/// conversion the author writes (ruled 2026-10-05). Before, `yen * yen`
-/// typed `money(0)` while `price * price` typed a decimal.
+/// (`money(0)`) included, and the product lands in no money or `int` slot
+/// without a conversion the author writes (ruled 2026-10-05), even where its
+/// places fit. Before, `yen * yen` typed `money(0)` while `price * price`
+/// typed a decimal.
 #[test]
 fn a_money_times_a_money_is_a_decimal_at_every_places_value() {
     let cents = q("items[t: price * price]");
@@ -202,8 +203,22 @@ fn a_money_times_a_money_is_a_decimal_at_every_places_value() {
     assert_eq!(yen.outputs[0].expr.ty(), ScalarTy::Decimal(0));
 
     let e = rhs("price * price", ScalarTy::Money(2)).expect_err("cents squared");
-    let f = rhs("yen * yen", ScalarTy::Money(0)).expect_err("yen squared");
-    assert_eq!(e.code, f.code, "one refusal for every places value");
-    // The author's conversion lands it, as it does at places 2.
+    assert_eq!(e.code, "implicit_rounding");
+    for (value, slot) in [
+        ("price * price", ScalarTy::Money(4)),
+        ("yen * yen", ScalarTy::Money(0)),
+        ("yen * yen", ScalarTy::Int),
+        ("yen * price", ScalarTy::Money(2)),
+        ("-(yen * 2) * yen", ScalarTy::Money(0)),
+        ("yen * 0.5 * yen", ScalarTy::Money(2)),
+    ] {
+        let f = rhs(value, slot).expect_err(value);
+        assert_eq!(e.code, f.code, "one refusal for every places value");
+        assert!(f.message.contains("a money times a money is"), "{f:?}");
+    }
+    // The author's conversion lands it, as it does at places 2, and a
+    // `decimal` field takes the number it is.
+    rhs("round(yen * yen)", ScalarTy::Money(0)).expect("rounded");
+    rhs("yen * yen", ScalarTy::Decimal(0)).expect("a number");
     rhs("round(yen * yen)", ScalarTy::Money(0)).expect("rounded");
 }

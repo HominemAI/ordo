@@ -25,7 +25,7 @@ import type {
   ResolvedBusyRetry,
   ResolvedConflictRetry,
 } from './busy.js';
-import { isJsonValue, queryText, type JsonValue } from './json.js';
+import { isJsonValue, queryText, sentParams, type JsonValue } from './json.js';
 import { TenantVersions, type VersionChange } from './versions.js';
 import { PEER_SPACE_HEADER, peerSpaceHeader, withPeerSpace, type PeerSpaces } from './peer-space.js';
 import { callFunction, type FunctionCallOptions, type FunctionResponse } from './function.js';
@@ -566,23 +566,9 @@ export class OrdoClient {
 
     const headers = await this.#headers(spec, options);
 
-    let url = `${this.#baseUrl}/op/${encodeURIComponent(spec.op)}`;
-    let body: string | undefined;
-    if (spec.method === 'POST') {
-      headers['Content-Type'] = 'application/json';
-      body = JSON.stringify(refine === null ? params : { ...params, $refine: JSON.parse(refine) as unknown });
-    } else {
-      const q = new URLSearchParams();
-      for (const [k, v] of Object.entries(params)) {
-        if (v === null || v === undefined) continue;
-        q.set(k, queryText(v));
-      }
-      // The router's GET form (`ordo-api/src/router.rs`): `$refine` is one
-      // query key whose value is the envelope as JSON, URL-encoded.
-      if (refine !== null) q.set('$refine', refine);
-      const qs = q.toString();
-      if (qs) url += `?${qs}`;
-    }
+    const { query, body } = sentParams(spec.method, params as Readonly<Record<string, unknown>>, refine);
+    const url = `${this.#baseUrl}/op/${encodeURIComponent(spec.op)}${query}`;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
 
     const init: RequestInit = { method: spec.method, headers };
     if (body !== undefined) init.body = body;

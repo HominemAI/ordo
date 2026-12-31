@@ -340,16 +340,16 @@ pub fn shift_date(from: (i32, u8, u8), n: i128, unit: DurationUnit) -> Option<(i
     shift(from, 0, n, unit).map(|(day, _)| day)
 }
 
-/// `datetime + n units`, on the day and the second in it. `None` also where
-/// the answer has a part of a second, which a datetime literal cannot write.
+/// `datetime + n units`, on the day and the microsecond in it. A unit is a
+/// whole number of milliseconds, so what is finer is carried across.
 pub fn shift_datetime(
     day: (i32, u8, u8),
-    second: u32,
+    us_of_day: u64,
     n: i128,
     unit: DurationUnit,
-) -> Option<((i32, u8, u8), u32)> {
-    let (day, ms) = shift(day, i128::from(second) * 1000, n, unit)?;
-    (ms % 1000 == 0).then_some((day, (ms / 1000) as u32))
+) -> Option<((i32, u8, u8), u64)> {
+    let (day, ms) = shift(day, i128::from(us_of_day / 1000), n, unit)?;
+    Some((day, u64::try_from(ms).ok()? * 1000 + us_of_day % 1000))
 }
 
 // ── over source, where nothing has been bound yet ────────────────────────
@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_datetime_moves_by_each_unit() {
-        let at = |h: u32, m: u32| h * 3600 + m * 60;
+        let at = |h: u64, m: u64| (h * 3600 + m * 60) * 1_000_000;
         for (n, unit, to) in [
             (1, Mo, ((2026, 2, 28), at(23, 30))),
             (1, Y, ((2027, 1, 31), at(23, 30))),
@@ -501,13 +501,21 @@ mod tests {
             (-1, D, ((2026, 1, 30), at(23, 30))),
             (2, H, ((2026, 2, 1), at(1, 30))),
             (45, M, ((2026, 2, 1), at(0, 15))),
-            (-90, S, ((2026, 1, 31), at(23, 28) + 30)),
-            (2000, Ms, ((2026, 1, 31), at(23, 30) + 2)),
+            (-90, S, ((2026, 1, 31), at(23, 28) + 30_000_000)),
+            (2000, Ms, ((2026, 1, 31), at(23, 30) + 2_000_000)),
         ] {
             let got = shift_datetime((2026, 1, 31), at(23, 30), n, unit);
             assert_eq!(got, Some(to), "{n}{unit:?}");
         }
-        assert_eq!(shift_datetime((2026, 1, 31), 0, 1, Ms), None);
+        // A part of a second is kept, to the microsecond.
+        assert_eq!(
+            shift_datetime((2026, 1, 31), 250_001, -1, S),
+            Some(((2026, 1, 30), at(23, 59) + 59_250_001))
+        );
+        assert_eq!(
+            shift_datetime((2026, 1, 31), 0, 1, Ms),
+            Some(((2026, 1, 31), 1000))
+        );
     }
 
     #[test]

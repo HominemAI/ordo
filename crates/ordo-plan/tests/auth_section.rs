@@ -117,35 +117,23 @@ fn a_program_without_a_block_keeps_its_document() {
     assert!(d.get("auth").is_none());
 }
 
+/// **The descriptor shows what the host enforces, and nothing else.** It
+/// showed the whole block, `second_factor` included, while the host read
+/// sign-in from its settings, so a page was told of protections that were
+/// not there.
 #[test]
-fn the_descriptor_carries_the_mode_and_never_the_domains() {
+fn the_descriptor_shows_only_what_is_enforced() {
     let (schema, art) = compiled(PROGRAM);
     let d = descriptor(&art, &schema);
-    assert_eq!(d["schema_version"], SCHEMA_VERSION, "an addition keeps /2");
-    assert_eq!(
-        d["auth"],
-        json!({
-            "methods": ["passkey", "email", "google", "work"],
-            "providers": [
-                { "name": "google", "preset": "google", "kind": "oidc", "label": null },
-                { "name": "work", "preset": null, "kind": "oidc", "label": "Work account" },
-            ],
-            "provisioning": "domains",
-            "self_serve": false,
-            "guest": true,
-            "linking": true,
-            "second_factor": "optional",
-            "user_verification": "required",
-        })
-    );
-    let text = d.to_string();
-    assert!(
-        !text.contains("example.com") && !text.contains("example.org"),
-        "the domain list stays on the server (owner, 2026-11-14): {text}"
-    );
-    assert_eq!(
-        d["digest"],
-        json!(digest(&d)),
-        "the digest covers the auth key"
-    );
+    assert_eq!(d["schema_version"], SCHEMA_VERSION);
+    let shown: Vec<&str> = d
+        .get("auth")
+        .and_then(Value::as_object)
+        .map(|a| a.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut enforced = ordo_schema::auth::ENFORCED.to_vec();
+    enforced.sort_unstable();
+    assert_eq!(shown, enforced);
+    assert_eq!(d.get("auth").is_some(), !enforced.is_empty());
+    assert_eq!(d["digest"], json!(digest(&d)));
 }

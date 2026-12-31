@@ -25,9 +25,10 @@
 //! other condition ranges.
 
 use ordo_schema::{temporal, Schema};
+use ordo_sema::rounding::{self, DecimalFrom};
 use ordo_sema::{MoneyParam, Registry, SemaError};
 use ordo_syntax::decl::{OpBody, OpDecl, ScalarTy, WriteStmt};
-use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
+use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span, DIVISION_SCALE};
 
 /// Where, if anywhere, an unconverted `decimal` is hiding in a write RHS.
 ///
@@ -50,27 +51,35 @@ use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
 ///
 /// Since 27ak a decimal has two more sources than `/`: a `decimal(p)`
 /// field or parameter, and a decimal literal multiplied in (`price *
-/// 0.08`). `is_decimal` answers for the first, from the schema and the
+/// 0.08`). `named` answers for the first, from the schema and the
 /// op's declarations; the second is structural. A decimal literal added to
 /// a money is not here: `price + 0.01` is a money, converted by the binder.
-fn unconverted_decimal(e: &Expr, is_decimal: &dyn Fn(&Expr) -> bool) -> Option<Span> {
-    if is_decimal(e) {
-        return Some(e.span());
+fn unconverted_decimal(
+    e: &Expr,
+    named: &dyn Fn(&Expr) -> Option<(String, ScalarTy)>,
+) -> Option<(Span, DecimalFrom)> {
+    if let Some((name, ScalarTy::Decimal(p))) = named(e) {
+        return Some((e.span(), DecimalFrom::Named(name, p)));
     }
+    let walk = |x: &Expr| unconverted_decimal(x, named);
     match e {
         Expr::Binary { op, lhs, rhs, span } => {
             if matches!(op, BinOp::Div) {
-                return Some(*span);
+                return Some((*span, DecimalFrom::Division));
             }
-            if matches!(op, BinOp::Mul)
-                && (matches!(**lhs, Expr::DecimalLit { .. })
-                    || matches!(**rhs, Expr::DecimalLit { .. }))
-            {
-                return Some(*span);
+            let inner = walk(lhs).or_else(|| walk(rhs));
+            let literal = |x: &Expr| matches!(x, Expr::DecimalLit { .. });
+            if matches!(op, BinOp::Mul) && (inner.is_some() || literal(lhs) || literal(rhs)) {
+                let divides = [walk(lhs), walk(rhs)]
+                    .into_iter()
+                    .flatten()
+                    .find(|(_, from)| *from == DecimalFrom::Division);
+                let product = || (*span, DecimalFrom::Product(places_of(e, named)));
+                return Some(divides.unwrap_or_else(product));
             }
-            unconverted_decimal(lhs, is_decimal).or_else(|| unconverted_decimal(rhs, is_decimal))
+            inner
         }
-        Expr::Neg { expr, .. } => unconverted_decimal(expr, is_decimal),
+        Expr::Neg { expr, .. } => walk(expr),
         // The three conversions stop the walk — that is what writing one
         // means. Their ARGUMENTS are not re-examined: `round(a / b, 2)` is
         // exactly the stated boundary the rule asks for.
@@ -78,14 +87,111 @@ fn unconverted_decimal(e: &Expr, is_decimal: &dyn Fn(&Expr) -> bool) -> Option<S
             if matches!(name.name.as_str(), "round" | "floor" | "ceil") {
                 return None;
             }
-            args.iter().find_map(|a| unconverted_decimal(a, is_decimal))
+            args.iter().find_map(walk)
         }
         Expr::Cond { arms, else_, .. } => arms
             .iter()
-            .find_map(|a| unconverted_decimal(&a.value, is_decimal))
-            .or_else(|| unconverted_decimal(else_, is_decimal)),
+            .find_map(|a| walk(&a.value))
+            .or_else(|| walk(else_)),
         _ => None,
     }
+}
+
+/// The most places a value can have, from the types of its parts. `None`
+/// where a part's type is not known here.
+fn places_of(e: &Expr, named: &dyn Fn(&Expr) -> Option<(String, ScalarTy)>) -> Option<u8> {
+    let of = |x: &Expr| places_of(x, named);
+    match e {
+        Expr::IntLit { .. } => Some(0),
+        Expr::DecimalLit { digits, .. } => {
+            u8::try_from(digits.split_once('.').map_or(0, |(_, d)| d.len())).ok()
+        }
+        Expr::Neg { expr, .. } => of(expr),
+        Expr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::Mul => of(lhs)?.checked_add(of(rhs)?),
+            BinOp::Add | BinOp::Sub => Some(of(lhs)?.max(of(rhs)?)),
+            BinOp::Div => Some(DIVISION_SCALE),
+        },
+        Expr::FnCall { name, args, .. } => match (name.name.as_str(), args.as_slice()) {
+            ("floor" | "ceil", _) | ("round", [_]) => Some(0),
+            ("round", [_, Expr::IntLit { value, .. }]) => u8::try_from(*value).ok(),
+            ("least" | "greatest" | "coalesce" | "mod" | "abs", _) => {
+                args.iter().try_fold(0, |most, a| Some(of(a)?.max(most)))
+            }
+            _ => None,
+        },
+        Expr::Cond { arms, else_, .. } => arms
+            .iter()
+            .map(|a| &a.value)
+            .chain([&**else_])
+            .try_fold(0, |most, v| Some(of(v)?.max(most))),
+        _ => match named(e)?.1 {
+            ScalarTy::Int => Some(0),
+            ty => ty.places(),
+        },
+    }
+}
+
+/// The decimal in `e` that a slot of `keeps` places cannot take as it is, or
+/// `None` when what `e` gives fits by its type (ruled 2026-12-31).
+fn too_fine(
+    e: &Expr,
+    named: &dyn Fn(&Expr) -> Option<(String, ScalarTy)>,
+    keeps: u8,
+) -> Option<(Span, DecimalFrom)> {
+    let found = unconverted_decimal(e, named)?;
+    if places_of(e, named).is_some_and(|p| p <= keeps) {
+        return None;
+    }
+    // Of the parts of a sum or a choice, the one that does not fit.
+    let part = |x: &Expr| too_fine(x, named, keeps);
+    let inner = match e {
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub,
+            lhs,
+            rhs,
+            ..
+        } => part(lhs).or_else(|| part(rhs)),
+        Expr::Neg { expr, .. } => part(expr),
+        Expr::FnCall { args, .. } => args.iter().find_map(part),
+        Expr::Cond { arms, else_, .. } => arms
+            .iter()
+            .find_map(|a| part(&a.value))
+            .or_else(|| part(else_)),
+        _ => None,
+    };
+    Some(inner.unwrap_or(found))
+}
+
+/// What a name in a write's value is called, and its type: a field of the row
+/// or a parameter.
+fn named_in<'a>(
+    e: &'a ordo_schema::Entity,
+    op: &'a OpDecl,
+) -> impl Fn(&Expr) -> Option<(String, ScalarTy)> + 'a {
+    |x| match x {
+        Expr::Path { segments, .. } if segments.len() == 1 => {
+            let name = &segments[0].name;
+            e.field(name).map(|f| (name.clone(), f.ty.value_ty()))
+        }
+        Expr::Param { name, .. } => op
+            .params
+            .iter()
+            .find(|d| d.name.name == *name)
+            .map(|d| (format!("${name}"), d.ty)),
+        _ => None,
+    }
+}
+
+/// Whether a parameter says how many places a `round` keeps: then the types
+/// do not decide what lands.
+fn rounds_by_call(e: &Expr) -> bool {
+    let mut found = false;
+    ordo_schema::routine::visit_expr(e, &mut |x| {
+        found |= matches!(x, Expr::FnCall { name, args, .. } if name.name == "round"
+            && args.get(1).is_some_and(|n| !matches!(n, Expr::IntLit { .. })));
+    });
+    found
 }
 
 /// Every **one-segment** path in a write's right-hand side, in source
@@ -781,9 +887,9 @@ enum Site<'a> {
     Range(&'a Condition),
 }
 
-/// **What a write says of a money parameter must be something some call can
-/// do.** `price: $a * $b` is a decimal for every amount, so it is refused
-/// here and not at each call.
+/// **What a write says of money must be something some call can do.**
+/// `price: $a * $b`, and `price: price * fee` of two fields, are a decimal
+/// for every amount, so they are refused here and not at each call.
 ///
 /// The expression goes to the binder the call goes to, with an amount that
 /// uses all its places in each money parameter: `yen + $a` is refused for
@@ -797,7 +903,7 @@ enum Site<'a> {
 ///
 /// Only the refusals about types count. The binder says others of what the
 /// call would have filled in first (`order.id` of a `let`).
-fn check_money_params(
+fn check_money(
     schema: &Schema,
     registry: &Registry,
     op: &OpDecl,
@@ -807,9 +913,24 @@ fn check_money_params(
 ) -> Result<(), SemaError> {
     let money = |name: &str| money.iter().find(|(n, _)| n == name).map(|(_, m)| *m);
     let mut asks = false;
+    // Money of the row's own, and whether a call decides anything here.
+    let (mut row_money, mut by_call) = (false, false);
+    let of_money = |field: &Ident| {
+        schema
+            .entity(entity)
+            .and_then(|e| e.field(&field.name))
+            .is_some_and(|f| matches!(f.ty.value_ty(), ScalarTy::Money(_)))
+    };
     let mut visit = |x: &Expr| {
         asks |= match x {
-            Expr::Param { name, .. } => money(name).is_some(),
+            Expr::Param { name, .. } => {
+                by_call |= name != "caller";
+                money(name).is_some()
+            }
+            Expr::Path { segments, .. } => {
+                row_money |= matches!(segments.as_slice(), [f] if of_money(f));
+                false
+            }
             // `int(price)` is refused of a field too.
             Expr::FnCall { name, .. } => name.name == "int",
             _ => false,
@@ -819,7 +940,25 @@ fn check_money_params(
         Site::Value(_, value) => ordo_schema::routine::visit_expr(value, &mut visit),
         Site::Range(cond) => ordo_schema::routine::visit_cond(cond, &mut visit),
     }
-    if !asks {
+    // A decimal that fits a money or an `int` by its places meets the rest of
+    // the binder's rules here (money of other places in the same choice), and
+    // so does a money times a money.
+    if let (Site::Value(f, value), Some(e)) = (site, schema.entity(entity)) {
+        asks |= matches!(f.ty.value_ty(), ScalarTy::Money(_) | ScalarTy::Int)
+            && (unconverted_decimal(value, &named_in(e, op)).is_some()
+                || rounding::money_degree(value, &|x| {
+                    matches!(named_in(e, op)(x), Some((_, ScalarTy::Money(_))))
+                }) >= 2);
+    }
+    // Without a money parameter only what every call refuses is refused here:
+    // a value that reads a parameter may land for one call and not another
+    // (`round(price, $n)`), and the sample would speak for one of them.
+    let types_decide = asks || row_money && !by_call;
+    // A `decimal` field refuses too many places at registration as a money
+    // does (ruled 2026-12-31): the sample has as few as any call.
+    let places_decide = matches!(site, Site::Value(f, value)
+        if matches!(f.ty.value_ty(), ScalarTy::Decimal(_)) && !rounds_by_call(value));
+    if !types_decide && !places_decide {
         return Ok(());
     }
     let bind = |whole_decimals: bool| {
@@ -849,16 +988,21 @@ fn check_money_params(
             .map(|_| ()),
         }
     };
-    let types = [
-        "argument_type_mismatch",
-        "implicit_rounding",
-        "money_places_mismatch",
-        "param_type_mismatch",
-    ];
+    let types: &[&str] = if types_decide {
+        &[
+            "argument_type_mismatch",
+            "implicit_rounding",
+            "money_places_mismatch",
+            "param_type_mismatch",
+        ]
+    } else {
+        &["implicit_rounding"]
+    };
+    // What the second sample may refuse: a function that takes no decimal.
+    let arguments = &["argument_type_mismatch"][..usize::from(types_decide)];
     let refused =
         |r: Result<(), SemaError>, codes: &[&str]| r.err().filter(|why| codes.contains(&why.code));
-    let Some(why) = refused(bind(true), &types).or_else(|| refused(bind(false), &types[..1]))
-    else {
+    let Some(why) = refused(bind(true), types).or_else(|| refused(bind(false), arguments)) else {
         return Ok(());
     };
     let does = match site {
@@ -981,31 +1125,21 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
                 ) {
                     continue;
                 }
-                let is_decimal = |x: &Expr| match x {
-                    Expr::Path { segments, .. } if segments.len() == 1 => e
-                        .field(&segments[0].name)
-                        .is_some_and(|f| matches!(f.ty.value_ty(), ScalarTy::Decimal(_))),
-                    Expr::Param { name: p, .. } => op
-                        .params
-                        .iter()
-                        .any(|d| d.name.name == *p && matches!(d.ty, ScalarTy::Decimal(_))),
-                    _ => false,
+                // A `duration` is a count in a unit: no decimal is one.
+                let found = match f.ty.value_ty() {
+                    ScalarTy::Duration(_) => unconverted_decimal(v, &named_in(e, op)),
+                    slot => too_fine(v, &named_in(e, op), slot.places().unwrap_or(0)),
                 };
-                if let Some(sp) = unconverted_decimal(v, &is_decimal) {
+                if let Some((span, from)) = found {
                     return Err(SemaError {
                         code: "implicit_rounding",
                         message: format!(
-                            "`{name}` writes a decimal into `{}.{}`, which is `{}` — `/`, `avg`, a \
-                             `decimal` field and a decimal rate all produce `decimal`, and nothing \
-                             rounds implicitly (DL §2). Say how it converts: `round(x, {})`, \
-                             `floor(x)` or `ceil(x)`. If the parts must sum back to a total, that is \
-                             `allocate`, not division.",
+                            "`{name}` writes `{}.{}`, and no call could: {}",
                             entity.name,
                             f.name,
-                            f.ty.value_ty().spelled(),
-                            f.ty.value_ty().places().unwrap_or(0),
+                            rounding::message(&from, f.ty.value_ty()),
                         ),
-                        span: sp,
+                        span,
                     });
                 }
             }
@@ -1085,7 +1219,7 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
                 .iter()
                 .filter_map(|(n, v)| Some(Site::Value(e.field(&n.name)?, v)));
             for site in values.chain(cond.map(Site::Range)) {
-                check_money_params(schema, registry, op, &money, &e.name, site)?;
+                check_money(schema, registry, op, &money, &e.name, site)?;
             }
         }
     }

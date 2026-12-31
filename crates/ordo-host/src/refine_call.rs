@@ -463,6 +463,7 @@ fn datetime(s: &str) -> Option<Expr> {
         hh: s[11..13].parse().ok()?,
         mm: s[14..16].parse().ok()?,
         ss: s[17..19].parse().ok()?,
+        us: 0,
         span: span(),
     })
 }

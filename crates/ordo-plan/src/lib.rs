@@ -240,11 +240,13 @@ pub enum AllocateMode {
     /// the default is not a taste question.
     #[default]
     LargestRemainder,
-    /// The odd units to the **earliest** parties, in positional order. The
+    /// The odd units to the **earliest** parties with a share, in positional
+    /// order. The
     /// shape of a contract that names a residual party first ("the lead
     /// bears rounding differences").
     First,
-    /// The odd units to the **latest** parties, in reverse positional order.
+    /// The odd units to the **latest** parties with a share, in reverse
+    /// positional order.
     /// The ledger habit — the difference is plugged into the final line — and
     /// the mirror of [`First`](AllocateMode::First) so that a caller whose
     /// residual party is at the other end does not have to reverse its list,
@@ -463,14 +465,17 @@ pub fn allocate_with(total: i64, weights: &[i64], mode: AllocateMode) -> Result<
         fracs.push((num - q * sum) * sign);
     }
     // Each floor is within one unit below its exact share and the exact
-    // shares sum to `total`, so this is in `[0, weights.len())` — it can
-    // always be handed out, one unit per element, and never twice to one.
+    // shares sum to `total`, so this is in `[0, n)` for the n weights that
+    // are not 0 — it can always be handed out, one unit per element, and never twice to one.
     let extra = total - parts.iter().sum::<i128>();
     // The queue. Every mode is a total order over positions, and every one
     // of them ends in the position itself, so no mode has a tie to break by
     // anything but the weights' own order — which is the tie-break DL §3
     // already states, generalised rather than replaced.
-    let mut order: Vec<usize> = (0..weights.len()).collect();
+    //
+    // A party whose weight is 0 has no share, so it is in no queue. The rest
+    // still outnumber the units: a share of 0 is exact and leaves none over.
+    let mut order: Vec<usize> = (0..weights.len()).filter(|i| weights[*i] != 0).collect();
     match mode {
         // `sort_by` is stable and `order` starts ascending, so equal keys
         // keep positional order without a second comparison. Written as an

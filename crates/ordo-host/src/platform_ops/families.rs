@@ -34,11 +34,28 @@ use crate::secrets::op_names as secrets;
 use crate::tenant_touches::op_names as tenant_touches;
 use crate::{
     admission, command_log_ops, contact_email, credential_ops, fleet, grant_keys, guess_limits,
-    invite_ops, observed_cost, quotas, security_record, self_serve, session_policy, settings,
-    share_links, share_ops, space_grantees, tenant_origins,
+    invite_ops, member_ops, observed_cost, people_ops, quotas, reap_op, security_record,
+    self_serve, session_policy, settings, share_links, share_ops, space_grantees, tenant_origins,
 };
+use ordo_evolution::{clones, rehearsals, tenant_builds, window_ops};
+use ordo_peer::peer_uses as peers;
 use ordo_signin::recovery_ops as identity_ops;
 use ordo_signin::security_level::{SecurityLevel, Situation};
+use ordo_signin::{profile_ops, tenant_providers};
+
+/// The apply and branch ops' names, written out: their files sit on a path
+/// back to this table through `pause`, so naming their constants would close
+/// a cycle (`scripts/dep-graph/check.sh`). `each_familys_rows_are_its_specs`
+/// holds these equal to the specs, which are built from the constants. An
+/// `op_names` leaf beside each file replaces this.
+mod apply_op {
+    pub const APPLY: &str = "std.deployment.apply";
+}
+mod branch_ops {
+    pub const BRANCHES: &str = "std.deployment.branches";
+    pub const DELETE_BRANCH: &str = "std.deployment.deleteBranch";
+    pub const SET_SETTING: &str = "std.deployment.setBranchSetting";
+}
 
 /// Who reaches an op by default, before an access template says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,12 +155,25 @@ pub enum Family {
     Settings,
     Quotas,
     SecurityRecord,
+    Apply,
+    Clones,
+    Branches,
+    Reap,
+    TenantCreate,
+    Members,
+    TenantProviders,
+    Profiles,
+    People,
+    Peers,
+    Rehearsals,
+    Windows,
+    TenantBuilds,
 }
 
 impl Family {
     /// Every family. One left out is never constructed, which the compiler
     /// reports.
-    pub const ALL: [Family; 23] = [
+    pub const ALL: [Family; 36] = [
         Family::Admission,
         Family::Origins,
         Family::Grantees,
@@ -167,12 +197,26 @@ impl Family {
         Family::Settings,
         Family::Quotas,
         Family::SecurityRecord,
+        Family::Apply,
+        Family::Clones,
+        Family::Branches,
+        Family::Reap,
+        Family::TenantCreate,
+        Family::Members,
+        Family::TenantProviders,
+        Family::Profiles,
+        Family::People,
+        Family::Peers,
+        Family::Rehearsals,
+        Family::Windows,
+        Family::TenantBuilds,
     ];
 
     /// The family's ops.
     pub fn ops(self) -> &'static [OpDecl] {
         use Situation::{
-            AccountSecurity, ApiKeys, DeletingTenant, Deploying, Membership, Recovery,
+            AccountSecurity, ApiKeys, BreakingGlass, CreatingTenant, DeletingTenant, Deploying,
+            Membership, Recovery,
         };
         use Who::{Manager, Owner, OwnerOrAllowedManager};
         match self {
@@ -413,6 +457,157 @@ impl Family {
                 const OPS: &[OpDecl] = &[read(security_record::EVENTS, Owner)];
                 OPS
             }
+            // 18l. Owner, and then narrower still: `DeploymentOps::apply`
+            // refuses unless the bound space is the platform's own, because
+            // the question is also whose deployment. A manager administers
+            // who may do what inside a space; replacing the program every
+            // space runs is not that.
+            Family::Apply => {
+                const OPS: &[OpDecl] = &[write(apply_op::APPLY, Owner, Deploying)];
+                OPS
+            }
+            // Staging clones (`plan-versions.md` §3.4): the deployment's, on
+            // `APPLY`'s terms. A clone discloses a tenant, masked.
+            Family::Clones => {
+                const OPS: &[OpDecl] = &[
+                    read(clones::CLONE_KEY, Owner),
+                    write(clones::SET_CLONE_KEY, Owner, Deploying),
+                    write(clones::CLONE_OUT, Owner, Deploying),
+                    write(clones::CLONE_IN, Owner, Deploying),
+                    read(clones::CLONES, Owner),
+                    read(clones::SINKS, Owner),
+                    write(clones::SET_CLONE_SETTING, Owner, Deploying),
+                ];
+                OPS
+            }
+            // Dev branches (`plan-versions.md` §3.3): the deployment's, on
+            // `APPLY`'s terms. Deleting one drops its tenant's database.
+            Family::Branches => {
+                const OPS: &[OpDecl] = &[
+                    read(branch_ops::BRANCHES, Owner),
+                    write(branch_ops::DELETE_BRANCH, Owner, Deploying),
+                    write(branch_ops::SET_SETTING, Owner, Deploying),
+                ];
+                OPS
+            }
+            Family::Reap => {
+                const OPS: &[OpDecl] = &[write(reap_op::REAP, Owner, DeletingTenant)];
+                OPS
+            }
+            // 17aa. Owner, and `TenantOps::create` refuses unless the bound
+            // space is the platform's own: creating the next tenant decides
+            // who the deployment serves and who pays for it.
+            Family::TenantCreate => {
+                const OPS: &[OpDecl] = &[write(crate::tenant_ops::CREATE, Owner, CreatingTenant)];
+                OPS
+            }
+            // E3. Who is in a space, and at what level, is the owner's to
+            // decide (`crate::member_ops`). An owner can still remove a
+            // departing employee during a pause.
+            Family::Members => {
+                const OPS: &[OpDecl] = &[
+                    write(member_ops::ADMIT, Owner, Membership),
+                    write(member_ops::SET_ROLE, Owner, Membership).while_paused(),
+                    write(member_ops::SUSPEND, Owner, Membership).while_paused(),
+                    write(member_ops::REINSTATE, Owner, Membership).while_paused(),
+                    write(member_ops::REMOVE, Owner, Membership).while_paused(),
+                ];
+                OPS
+            }
+            // L1 (owner, 2026-10-09). A tenant's own sign-in providers are
+            // its owner's to add, change, retire and read. A stolen session
+            // that adds one keeps a way in after it ends.
+            Family::TenantProviders => {
+                const OPS: &[OpDecl] = &[
+                    write(tenant_providers::ADD, Owner, AccountSecurity),
+                    write(tenant_providers::UPDATE, Owner, AccountSecurity),
+                    write(tenant_providers::RETIRE, Owner, AccountSecurity),
+                    read(tenant_providers::LIST, Owner),
+                ];
+                OPS
+            }
+            // 27ah. A tenant's own profile and groups. Who may call what is
+            // read back while paused.
+            Family::Profiles => {
+                const OPS: &[OpDecl] = &[
+                    read(profile_ops::PROFILE, Manager).while_paused(),
+                    write(profile_ops::SET_OP_ACCESS, Manager, Membership),
+                    write(profile_ops::RESET_OP_ACCESS, Manager, Membership),
+                    write(profile_ops::SET_MEMBER_ACCESS, Manager, Membership),
+                    write(profile_ops::CREATE_GROUP, Manager, Membership),
+                    write(profile_ops::ADD_TO_GROUP, Manager, Membership),
+                    write(profile_ops::REMOVE_FROM_GROUP, Manager, Membership),
+                    write(profile_ops::DELETE_GROUP, Manager, Membership),
+                    read(profile_ops::GROUPS, Manager).while_paused(),
+                ];
+                OPS
+            }
+            // G5. Who is in the tenant and what they may do.
+            Family::People => {
+                const OPS: &[OpDecl] = &[
+                    read(people_ops::MEMBERS, Manager).while_paused(),
+                    read(people_ops::GRANTS, Manager).while_paused(),
+                    read(people_ops::GROUP_MEMBERS, Manager).while_paused(),
+                    read(people_ops::CALLABLE_BY, Manager).while_paused(),
+                ];
+                OPS
+            }
+            // Between Ordo deployments (`plan-federation-grants.md` §4): the
+            // deployment's, on `APPLY`'s terms. Another deployment reaches
+            // the two it calls only through the door for other deployments
+            // (`crate::peer_door`), as itself, never through a role. Letting
+            // a calling space in through the grantee is the granter's
+            // `setGrantee`, from the grantee's side: it asks as that does.
+            Family::Peers => {
+                const OPS: &[OpDecl] = &[
+                    read(peers::GRANT, Owner),
+                    write(peers::RECORD_USE, Owner, Deploying),
+                    write(peers::REGISTER_KEY, Owner, Deploying),
+                    write(peers::ROTATE_KEY, Owner, Deploying),
+                    write(peers::SET_GRANTEE, Owner, Membership),
+                    read(peers::KEY_STATUS, Owner),
+                ];
+                OPS
+            }
+            // The signed rehearsal (§3.2, 12b): the deployment's, on
+            // `APPLY`'s terms. A `clone.readers` person may also rehearse
+            // (Q12): the door lets them, not a role. Breaking glass on the
+            // gate always asks the deployment owner to reauth, at every
+            // level (owner, 2026-11-25).
+            Family::Rehearsals => {
+                const OPS: &[OpDecl] = &[
+                    write(rehearsals::REHEARSE, Owner, Deploying),
+                    read(rehearsals::REHEARSALS, Owner),
+                    write(rehearsals::ACCEPT, Owner, Deploying),
+                    write(rehearsals::BREAK_GLASS, Owner, BreakingGlass),
+                ];
+                OPS
+            }
+            // Maintenance windows (owner, 2026-11-04): the app developer's
+            // contract with each tenant, set by the deployment owner on
+            // `APPLY`'s terms. A tenant has no say in them through Ordo.
+            Family::Windows => {
+                const OPS: &[OpDecl] = &[
+                    read(window_ops::WINDOWS, Owner),
+                    write(window_ops::SET_WINDOW, Owner, Deploying),
+                    write(window_ops::DELETE_WINDOW, Owner, Deploying),
+                    write(window_ops::SKIP_WINDOW, Owner, Deploying),
+                    write(window_ops::DELETE_SKIP, Owner, Deploying),
+                ];
+                OPS
+            }
+            // Tenant builds (versions increment 16): the deployment's, on
+            // `APPLY`'s terms.
+            Family::TenantBuilds => {
+                const OPS: &[OpDecl] = &[
+                    read(tenant_builds::BUILDS, Owner),
+                    write(tenant_builds::SET_BUILD, Owner, Deploying),
+                    write(tenant_builds::JOIN_BUILD, Owner, Deploying),
+                    write(tenant_builds::LEAVE_BUILD, Owner, Deploying),
+                    write(tenant_builds::REMOVE_BUILD, Owner, Deploying),
+                ];
+                OPS
+            }
         }
     }
 }
@@ -490,6 +685,13 @@ mod tests {
                 d.name
             );
         }
+    }
+
+    /// Breaking glass on the rehearsal gate asks at every level.
+    #[test]
+    fn breaking_glass_asks_at_the_lowest_level() {
+        assert!(asks_for_op(SecurityLevel::Low, rehearsals::BREAK_GLASS));
+        assert!(!asks_for_op(SecurityLevel::Standard, apply_op::APPLY));
     }
 
     /// The SDK mints no `Idempotency-Key` for an op the door refuses one on.

@@ -133,10 +133,21 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   or registered name, with parens/projection), never a nested pipeline.
   Multiple appends chain (`append a … append b`); a branch needing its own
   steps is a `let` first.
-- **`since` anchor precision**: `since` on a `date` field compares against the
-  execution-time UTC **date**; on a `datetime` field against the
-  execution-time UTC **instant**. Not built yet for `datetime`: the anchor is
-  the date, and a unit under a day (`since 2h`) is refused.
+- **`since` anchor precision**: day windows are whole days, and hour windows
+  roll.
+  - A window of whole days (`since 7d`, `since 1mo`, and `since 48h`) starts at
+    midnight UTC, counted back from the execution **date**, on a `date` and on
+    a `datetime`.
+  - Any other window (`since 2h`, `since 45m`) counts back from the execution
+    **instant**, to the second. It needs a `datetime`: on a `date` it is refused
+    (`duration_unit_mismatch`).
+  - In a routine, now is when it runs, not when it was scheduled. A daily
+    routine that reads `since 1d` misses nothing when it runs late, because the
+    day starts at midnight. One that reads `since 2h` can miss rows between two
+    runs.
+  - A public read with an hour window can be stale until the next write: a
+    stored public answer has no expiry unless the op reads an external entity,
+    and the tick that would work it out again is not built.
 - **`since <months>` clamping [settled]**: `since 1mo` means "at or after
   (execution anchor − 1mo)", and the subtraction uses the **same clamping rule
   as all month arithmetic** (see Duration semantics): the day-of-month is
@@ -186,19 +197,21 @@ duration comparability is ruled below.)
 > parameters, bounds and `check`, and `money_places_mismatch` when two
 > places meet. A literal finer than a slot's places is `implicit_rounding`;
 > in a comparison it is compared exactly. A new storable `decimal(p)` field
-> holds rates and unit prices at any precision; it becomes `money` only
-> through an explicit `round`. **Built:** `decimal(p)` fields and
+> holds rates and unit prices at any precision; it lands in a `money` field
+> with as many places, and through an explicit `round` in one with fewer.
+> **Built:** `decimal(p)` fields and
 > parameters, stored as `numeric(1000, p)`, exact on the wire as a decimal
-> string; a decimal landing in a `money` or `int` slot without
-> `round`/`floor`/`ceil` is `implicit_rounding`, and a value finer than a
-> `decimal(p)` slot is too. The passage below that calls `decimal` an
+> string; a decimal with more places than the `money`, `int` or `decimal(p)`
+> slot it lands in is `implicit_rounding` without `round`/`floor`/`ceil`
+> (ruled 2026-12-31; "No implicit rounding, anywhere" below). The passage below that calls `decimal` an
 > expression type only predates the ruling.
 >
 > How money meets other numbers: an `int` or a literal beside a money is
 > in major units (`price > 30` is $30.00). A money times a count is a money.
 > A money times a money is a decimal at every places value, `money(0)`
-> included: `yen * yen` is a `decimal(0)`, and like `price * price` it needs
-> a `round` to land in a money slot (ruled 2026-10-05).
+> included, and it is a plain number, not an amount. It lands in no money or
+> `int` slot without a `round`, even where its places fit (ruled 2026-10-05):
+> `yen * yen` is a `decimal(0)` and needs one, as `price * price` does.
 > A money times a decimal, divided by anything, averaged, or passed to
 > `round`/`floor`/`ceil` is read in major units (`price * 0.01` at places
 > 2), so `round(price * 0.08, 2)` is a tax to the cent and lands in a
@@ -209,8 +222,13 @@ duration comparability is ruled below.)
 > not mix with money of other places, with one exception: a parameter with
 > fewer places than the field fits it, so a bare `money` parameter adds
 > whole dollars to a `money(2)` field (`balance + $amount`). A value of the wrong type is refused at
-> registration: `price: $a * $b` is `implicit_rounding`, and `yen + $a` with
-> `$a: money(2)` is `money_places_mismatch`.
+> registration, over a field as over a parameter: `price: price * fee` and
+> `price: $a * $b` are `implicit_rounding`, and `yen + $a` with `$a: money(2)`
+> is `money_places_mismatch`. Money without places lands in an `int` as its
+> whole units (`count: yen * 2`). Money with places does not
+> (`param_type_mismatch`): write `round(price, 0)`.
+> Each clause of a condition is read on its own, so what stands beside it
+> does not change it.
 > `mod(a, b)` of an `int` and a money is the remainder in major units,
 > whichever comes first. Money and a duration do not add or multiply
 > (`argument_type_mismatch`).
@@ -242,8 +260,8 @@ first-class (`everyDays: duration = 7d`).
 
 **`decimal` is an expression type
 only [settled]**. It is what `/` and `avg` produce, it has no field
-declaration form, and it never lands anywhere by itself: every decimal that
-reaches a `money`/`int` field, projection, or write RHS must be converted by an
+declaration form, and a decimal with more places than the
+`money`/`int` field, projection, or write RHS it reaches must be converted by an
 explicit `round(x, n)` / `floor(x)` / `ceil(x)` (see Numeric semantics). Date
 arithmetic is blessed in
 expressions (`date ± duration`, `datetime ± duration`, `int * duration`), pure
@@ -259,9 +277,30 @@ Overflow on `int`/`money` is a typed runtime error, never wraparound.
 
 **No implicit rounding, anywhere [settled].** A `decimal` value **landing in a
 typed slot** (a projection declared `money`/`int`, a write RHS for a
-`money`/`int` field, an aggregate argument that must return one) must be
+`money`/`int`/`decimal(p)` field, an aggregate argument that must return one)
+with more places than the slot keeps must be
 converted by an explicit `round(x, n)`, `floor(x)`, or `ceil(x)`. An unconverted
 decimal in such a slot is a **compile error**, class `implicit_rounding`.
+
+**A conversion that rounds nothing is not a rounding** (ruled 2026-12-31). A
+decimal with no more places than the slot stores as it is: a `decimal(2)` lands
+in a `money(2)` or a `money(3)`, and a `decimal(0)` in an `int`. The types
+decide, not the value: a `decimal(4)` that holds 0.50 today does not land in a
+`money(2)`, because it may hold 0.0825 tomorrow. A money times a money is the
+exception: whatever its places, it needs a `round` to land in a money or an
+`int`.
+
+| Step | What happens to the places |
+|---|---|
+| A product | Keeps every place: `decimal(7) * decimal(7)` has up to 14 |
+| A division | Is cut at 12 places, half-up |
+| A store | Accepts what fits by its type and refuses what does not |
+
+A sum has the places of its finer side. The refusal is given when the op
+registers. A call gives it only where the types cannot decide: `round(x, $n)`
+with the places a parameter, or a caller's own value with too many places for a
+`decimal(p)` field.
+
 **Comparisons are not typed slots**: `value > total / 3` widens both sides to
 decimal and compares exactly at the pinned scale, with no conversion and no
 rounding. Nothing is being stored, so nothing needs a mode. This deletes the
@@ -1047,8 +1086,8 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
     | mode | the leftover units go to | why you would name it |
     | --- | --- | --- |
     | `largestRemainder` | the largest fractional remainders, ties by weight order | **the default.** What accounting texts and regulators mean by "allocate"; it minimises the largest deviation from an exact share |
-    | `first` | the earliest parties, in order | a contract that names a residual party first ("the lead bears rounding") |
-    | `last` | the latest parties, in reverse order | the ledger habit: the difference is plugged into the final line |
+    | `first` | the earliest parties with a share, in order | a contract that names a residual party first ("the lead bears rounding") |
+    | `last` | the latest parties with a share, in reverse order | the ledger habit: the difference is plugged into the final line |
     | `largestShare` | the parties with the largest shares (by \|weight\|), ties by weight order | puts the rounding where it is proportionally smallest |
 
     A mode is **not a second algorithm**. Every mode floors every exact share
@@ -1056,9 +1095,8 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
     only the *order of the queue*. Two properties follow from that and hold for
     every mode: the parts sum to the total exactly, and **no part is more than
     one minor unit from its exact share**. A "mode" that broke either would not
-    be a mode. `first` and `last` count every element, one whose weight is 0
-    included, so such an element may get one odd unit. Under the other two it
-    always gets 0.
+    be a mode. An element whose weight is 0 has no share, and gets 0 under
+    every mode.
 
     **A mode may depend only on `(total, weights)`.** That is the whole
     admission test for a new one. It is why **rotation** (spreading the odd
@@ -5034,18 +5072,19 @@ Where the values go:
 
 - The compiled program carries an `auth` section with every default filled
   in. A program without a block keeps its document and its version.
-- The interface descriptor (`ordo.interface/2`) gains an `auth` key: the
-  methods, each provider's name, preset, kind and label, the provisioning
-  **mode**, and whether guests, linking and self-serve are on, the second
-  factor level and user verification. It never lists the provisioning
+- The interface descriptor (`ordo.interface/2`) has an `auth` key for the
+  values the host enforces, and no others: a page is never told of a
+  protection that is not there. None is enforced today, so the key is absent.
+  It will hold the methods, each provider's name, preset, kind and label, the
+  provisioning **mode**, whether guests, linking and self-serve are on, the
+  second factor level and user verification. It never lists the provisioning
   domains (owner, 2026-11-14). The app developer decides what a person sees.
 - The CDK writes the block with `auth({ … })`.
 
 Not yet: the host still reads sign-in from its settings, so nothing in the
 block is enforced, `secondFactor required` included. `ordo check` warns
-`auth_not_enforced` and names the settings to set. The interface
-descriptor shows the block's values, and they are not applied yet, so a page that needs what the deployment does today asks
-`GET /auth/methods`. Reading the block at
+`auth_not_enforced` and names the settings to set. A page that needs what the
+deployment does today asks `GET /auth/methods`. Reading the block at
 boot and on apply, the ceilings, and the migration of the old settings are
 the next step of the plan.
 

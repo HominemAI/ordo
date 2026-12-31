@@ -62,7 +62,18 @@ pub const LEAVE_BUILD: &str = "std.deployment.leaveTenantBuild";
 /// Remove a build that holds no tenant.
 pub const REMOVE_BUILD: &str = "std.deployment.removeTenantBuild";
 
-pub const OPS: [&str; 5] = [BUILDS, SET_BUILD, JOIN_BUILD, LEAVE_BUILD, REMOVE_BUILD];
+ordo_api::op_enum! {
+    /// Every tenant build op.
+    enum BuildOp {
+        List => BUILDS,
+        Set => SET_BUILD,
+        Join => JOIN_BUILD,
+        Leave => LEAVE_BUILD,
+        Remove => REMOVE_BUILD,
+    }
+}
+
+pub const OPS: [&str; 5] = BuildOp::NAMES;
 
 /// The actor of a pin a build made is the person; this is the op string.
 const OP: &str = "tenant_build";
@@ -665,37 +676,40 @@ pub fn specs() -> Vec<OpSpec> {
         bounds: None,
     };
     let moved = ["build", "version", "ordinal", "tenants"];
-    vec![
-        spec(BUILDS, OpKind::Read, vec![], &["builds"]),
-        spec(
-            SET_BUILD,
-            OpKind::Write,
-            vec![
-                text("name", 64, true),
-                text("version", 256, true),
-                text("reason", 2048, true),
-            ],
-            &moved,
-        ),
-        spec(
-            JOIN_BUILD,
-            OpKind::Write,
-            vec![text("name", 64, true), text("tenant", 128, true)],
-            &moved,
-        ),
-        spec(
-            LEAVE_BUILD,
-            OpKind::Write,
-            vec![text("tenant", 128, true)],
-            &moved,
-        ),
-        spec(
-            REMOVE_BUILD,
-            OpKind::Write,
-            vec![text("name", 64, true), text("reason", 2048, true)],
-            &["build", "version", "removed"],
-        ),
-    ]
+    BuildOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            BuildOp::List => spec(op.name(), OpKind::Read, vec![], &["builds"]),
+            BuildOp::Set => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    text("name", 64, true),
+                    text("version", 256, true),
+                    text("reason", 2048, true),
+                ],
+                &moved,
+            ),
+            BuildOp::Join => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("name", 64, true), text("tenant", 128, true)],
+                &moved,
+            ),
+            BuildOp::Leave => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("tenant", 128, true)],
+                &moved,
+            ),
+            BuildOp::Remove => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("name", 64, true), text("reason", 2048, true)],
+                &["build", "version", "removed"],
+            ),
+        })
+        .collect()
 }
 
 /// Run one of them. `caller` is the principal the door proved.
@@ -724,8 +738,10 @@ pub async fn execute(
             "build": m.build, "version": m.version, "ordinal": ordinal, "tenants": m.tenants,
         })
     };
-    let row = match name {
-        BUILDS => {
+    let op = BuildOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not a tenant build op")))?;
+    let row = match op {
+        BuildOp::List => {
             let list = b
                 .list()
                 .await
@@ -745,7 +761,7 @@ pub async fn execute(
                 })).collect::<Vec<_>>(),
             })
         }
-        SET_BUILD => {
+        BuildOp::Set => {
             let m = b
                 .set(
                     &text("name"),
@@ -770,7 +786,7 @@ pub async fn execute(
             );
             moved_json(&m, versions.ordinal_of(&m.version).await.ok().flatten())
         }
-        JOIN_BUILD => {
+        BuildOp::Join => {
             let m = b
                 .join(&text("name"), &text("tenant"), caller, now)
                 .await
@@ -788,7 +804,7 @@ pub async fn execute(
             );
             moved_json(&m, versions.ordinal_of(&m.version).await.ok().flatten())
         }
-        LEAVE_BUILD => {
+        BuildOp::Leave => {
             let m = b
                 .leave(&text("tenant"), caller, now)
                 .await
@@ -806,7 +822,7 @@ pub async fn execute(
             );
             moved_json(&m, versions.ordinal_of(&m.version).await.ok().flatten())
         }
-        REMOVE_BUILD => {
+        BuildOp::Remove => {
             let reason = crate::versions::check_reason(&text("reason"))
                 .map_err(|e| e.to_exec_error("the tenant build was not removed"))?;
             let gone = b
@@ -823,11 +839,6 @@ pub async fn execute(
                 ),
             );
             json!({ "build": gone.name, "version": gone.version, "removed": true })
-        }
-        other => {
-            return Err(ExecError::internal(format!(
-                "`{other}` is not a tenant build op"
-            )))
         }
     };
     Ok(ExecResult {

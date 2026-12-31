@@ -26,9 +26,18 @@ pub const DELETE_BRANCH: &str = "std.deployment.deleteBranch";
 /// Set `branch.idle_list_after`, with a reason.
 pub const SET_SETTING: &str = "std.deployment.setBranchSetting";
 
+ordo_api::op_enum! {
+    /// Every branch op.
+    enum BranchOp {
+        List => BRANCHES,
+        Delete => DELETE_BRANCH,
+        SetSetting => SET_SETTING,
+    }
+}
+
 /// Every op of this module. `std.deployment.apply` with `branch` is the
 /// apply's own op.
-pub const OPS: [&str; 3] = [BRANCHES, DELETE_BRANCH, SET_SETTING];
+pub const OPS: [&str; 3] = BranchOp::NAMES;
 
 /// The apply's parameter that names a branch.
 pub const BRANCH_PARAM: &str = "branch";
@@ -403,8 +412,10 @@ pub async fn execute(
     ops.home_only(space)?;
     let now = ordo_exec::clock::now_secs();
     let text = |k: &str| bound.0.get(k).and_then(|v| v.as_str()).unwrap_or_default();
-    let row = match name {
-        BRANCHES => {
+    let op = BranchOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not a branch op")))?;
+    let row = match op {
+        BranchOp::List => {
             let (idle_after, problem) = idle_setting(&ops.pool).await.map_err(|e| {
                 BranchRefusal::Store(e).to_exec_error("the idle setting could not be read")
             })?;
@@ -418,7 +429,7 @@ pub async fn execute(
                 "idleProblem": problem,
             })
         }
-        SET_SETTING => {
+        BranchOp::SetSetting => {
             let (idle_after, problem) =
                 set_idle(&ops.pool, text("value"), caller, text("reason"), now)
                     .await
@@ -437,7 +448,7 @@ pub async fn execute(
                 "setting": IDLE_SETTING, "idleAfter": idle_after, "idleProblem": problem,
             })
         }
-        DELETE_BRANCH => {
+        BranchOp::Delete => {
             let reap = reap.ok_or_else(|| {
                 ExecError::internal(
                     "this deployment registered the branch ops and wired no reap for them",
@@ -451,7 +462,6 @@ pub async fn execute(
                 .unwrap_or((IDLE_DEFAULT_SECS, None));
             json!({ "branch": b.to_json(now, idle_after), "reaped": reaped })
         }
-        other => return Err(ExecError::internal(format!("`{other}` is not a branch op"))),
     };
     Ok(ExecResult {
         position: None,
@@ -491,27 +501,30 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            BRANCHES,
-            OpKind::Read,
-            vec![],
-            &["branches", "idleAfter", "idleSetting", "idleProblem"],
-        ),
-        spec(
-            DELETE_BRANCH,
-            OpKind::Write,
-            vec![
-                param("branch", MAX_BRANCH_CHARS as u32 * 4, true),
-                param("reason", 4096, true),
-            ],
-            &["branch", "reaped"],
-        ),
-        spec(
-            SET_SETTING,
-            OpKind::Write,
-            vec![param("value", 64, true), param("reason", 4096, true)],
-            &["setting", "idleAfter", "idleProblem"],
-        ),
-    ]
+    BranchOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            BranchOp::List => spec(
+                op.name(),
+                OpKind::Read,
+                vec![],
+                &["branches", "idleAfter", "idleSetting", "idleProblem"],
+            ),
+            BranchOp::Delete => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("branch", MAX_BRANCH_CHARS as u32 * 4, true),
+                    param("reason", 4096, true),
+                ],
+                &["branch", "reaped"],
+            ),
+            BranchOp::SetSetting => spec(
+                op.name(),
+                OpKind::Write,
+                vec![param("value", 64, true), param("reason", 4096, true)],
+                &["setting", "idleAfter", "idleProblem"],
+            ),
+        })
+        .collect()
 }

@@ -42,6 +42,15 @@ pub const ORPHANS: &str = "std.deployment.orphans";
 /// Remove one orphan from every database.
 pub const PRUNE: &str = "std.deployment.prune";
 
+ordo_api::op_enum! {
+    /// The two ops. [`execute`] matches on it with no catch-all, so an op
+    /// with no arm does not compile.
+    pub enum OrphanOp {
+        List => ORPHANS,
+        Prune => PRUNE,
+    }
+}
+
 /// Why a prune did not happen. The one typed error (rule 9);
 /// [`PruneRefusal::to_exec_error`] is where it becomes a door answer.
 #[derive(Debug)]
@@ -558,9 +567,11 @@ pub async fn execute(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    match name {
-        ORPHANS => list(ops).await.map_err(|e| e.to_exec_error()),
-        PRUNE => prune(
+    let op = OrphanOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not an orphan op")))?;
+    match op {
+        OrphanOp::List => list(ops).await.map_err(|e| e.to_exec_error()),
+        OrphanOp::Prune => prune(
             ops,
             text("name").unwrap_or_default(),
             text("confirm"),
@@ -569,8 +580,5 @@ pub async fn execute(
         )
         .await
         .map_err(|e| e.to_exec_error()),
-        other => Err(ExecError::internal(format!(
-            "`{other}` is not an orphan op"
-        ))),
     }
 }

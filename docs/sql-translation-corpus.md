@@ -191,7 +191,7 @@ products[name, salePrice: price * 0.9]
 ✅ direct, and **exact**: `+ - *` are closed over `money` and round nothing.
 Nothing rounds implicitly anywhere: `/` and `avg` yield `decimal` at a fixed
 **fractional scale of 12** (not "38 significant digits", which was withdrawn as
-unimplementable), and a `decimal` may not land in a `money` field slot on its
+unimplementable), and a `decimal` with more places than a `money` field may not land in it on its
 own, that is the compile error `implicit_rounding`. The fix is an explicit
 `round(x, n)` / `floor` / `ceil`, and **`round` is half-up, away from zero:
 globally and unconfigurably** (M4-002; the earlier "the mode is the author's to

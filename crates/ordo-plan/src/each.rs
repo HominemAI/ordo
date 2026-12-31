@@ -88,6 +88,7 @@ pub fn placeholder_params(r: &RoutineDecl) -> Vec<(String, Expr)> {
                     hh: 0,
                     mm: 0,
                     ss: 0,
+                    us: 0,
                     span,
                 },
             )),

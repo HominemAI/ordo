@@ -226,6 +226,11 @@ pub const LEADER_LOST: Number = Number::new("ORDO_LEADER_LOST_SECS", Unit::Secs,
     .at_most(3600);
 /// How long a job that was quarantined goes without a failure before health
 /// calls it well.
+/// The least the clock of scheduled routines rests between 2 looks, when a
+/// look took longer than its tick.
+pub const CLOCK_REST: Number = Number::new("ORDO_TRIGGERS_CLOCK_REST_MS", Unit::Millis, 20)
+    .at_least(1)
+    .at_most(1_000);
 pub const WORKER_SETTLE: Number =
     Number::new("ORDO_WORKER_SETTLE_SECS", Unit::Secs, 300).at_most(DAY);
 pub const WORKER_BUSY_RAISE: Number = Number::new("ORDO_WORKER_BUSY_RAISE_SECS", Unit::Secs, 60)
@@ -413,6 +418,7 @@ pub static NUMBERS: &[Number] = &[
     LEADER_LOST,
     WORKER_SETTLE,
     ordo_exec::triggers::CLOCK_LATE,
+    CLOCK_REST,
     ordo_exec::skips::SKIPS_RETENTION,
     SESSIONS_STALE,
     MEMBERS_STALE,

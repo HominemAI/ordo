@@ -876,6 +876,38 @@ async fn a_quarantined_worker_is_disabled_on_health_deep_while_the_door_stays_li
 
 // ── leadership ───────────────────────────────────────────────────────────
 
+/// A worker whose tick is 10 minutes, and that says its next pass is sooner.
+struct Sooner(AtomicU64);
+
+impl Worker for Sooner {
+    fn name(&self) -> &'static str {
+        "test.sooner"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_secs(600))
+    }
+    fn rests(&self, tick: Duration, _ended: std::time::Instant) -> Duration {
+        tick / 60_000
+    }
+    fn run<'a>(&'a self, _c: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Progress::did(1))
+        })
+    }
+}
+
+/// The loop waits for as long as the worker says, not for its tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_says_when_its_next_pass_is_gets_it_then() {
+    const DB: &str = "ordo_rt_sup_sooner";
+    let sooner = Arc::new(Sooner(AtomicU64::new(0)));
+    let (_, _, sup) = on_one_connection(DB, vec![sooner.clone()], Duration::from_secs(60)).await;
+    let passes = || sooner.0.load(Ordering::SeqCst) >= 3;
+    assert!(wait_for(Duration::from_secs(30), passes).await);
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
 /// A leader-only worker that counts the units it ran.
 struct LeaderOnly(AtomicU64);
 
@@ -2086,14 +2118,7 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
     server.abort();
     sup.shutdown(Duration::from_secs(5)).await;
 
-    let acts: Vec<(String, String)> = stream
-        .drain_all(ordo_commandlog::Timestamp(u64::MAX))
-        .into_iter()
-        .filter_map(|e| match e.kind {
-            ordo_secevent::EventKind::DoorList { act, detail } => Some((act, detail)),
-            _ => None,
-        })
-        .collect();
+    let acts = door_acts(&stream);
     let words: Vec<&str> = acts.iter().map(|(a, _)| a.as_str()).collect();
     assert_eq!(words, ["stale", "left-traffic", "recovered"], "{acts:?}");
     assert_eq!(acts[1].1, format!("node={me} to=another"));
@@ -2104,6 +2129,14 @@ async fn a_replica_with_a_stale_list_leaves_traffic_only_while_another_is_fresh(
 /// This replica with a stale list, and what it does about its traffic. The
 /// other processes are `another_process`es over the same deployment.
 async fn stale_door(db: &str) -> (runtime::Runtime, Arc<Supervisor>) {
+    stale_door_into(db, Default::default()).await
+}
+
+/// [`stale_door`], whose security events go to `stream`.
+async fn stale_door_into(
+    db: &str,
+    stream: Arc<ordo_secevent::Recorder>,
+) -> (runtime::Runtime, Arc<Supervisor>) {
     deployment_ready(db).await;
     let rt = runtime::assemble(config(db)).await.expect("assembles");
     ordo_exec::nodes::ensure_table(&rt.pool)
@@ -2111,10 +2144,61 @@ async fn stale_door(db: &str) -> (runtime::Runtime, Arc<Supervisor>) {
         .expect("$nodes");
     rt.pool.rows("TRUNCATE \"$nodes\"").await.unwrap();
     let jobs: Vec<Arc<dyn Worker>> = vec![Named::new("sessions.refresh", true)];
-    let sup = watching(&rt, db, jobs, false, Default::default()).await;
+    let sup = watching(&rt, db, jobs, false, stream).await;
     let is_stale = || sup.stale_lists()[0]["list"] == "revoked-sessions";
     assert!(wait_for(Duration::from_secs(20), is_stale).await);
     (rt, sup)
+}
+
+/// The door's security events so far, each with its detail.
+fn door_acts(stream: &ordo_secevent::Recorder) -> Vec<(String, String)> {
+    stream
+        .drain_all(ordo_commandlog::Timestamp(u64::MAX))
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            ordo_secevent::EventKind::DoorList { act, detail } => Some((act, detail)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A probe is told that this replica left traffic, and no look comes after
+/// it. Only a look wrote the `left-traffic` event, so a replica that was back
+/// before the next one had left with no record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_leaves_traffic_between_2_looks_says_so() {
+    use ordo_host::door_lists::Traffic;
+    const DB: &str = "ordo_rt_sup_left_unseen";
+    let stream = Arc::new(ordo_secevent::Recorder::default());
+    let (rt, sup) = stale_door_into(DB, stream.clone()).await;
+    // The others could read that it is stale: a look has said so.
+    let mut alone = false;
+    for _ in 0..200 {
+        alone = matches!(sup.traffic().await, Traffic::Keeps(why)
+            if why.contains("no other replica is known"));
+        if alone {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(alone, "{:?}", sup.traffic().await);
+    // The looks end here, and the door still answers.
+    sup.shutdown(Duration::from_secs(5)).await;
+    let fresh = ordo_exec::nodes::Node {
+        node: "another".into(),
+        beat_secs: 600,
+        stale_lists: Some(vec![]),
+        ..Default::default()
+    };
+    ordo_exec::nodes::beat(&rt.pool, &fresh).await.unwrap();
+    for _ in 0..2 {
+        let traffic = sup.traffic().await;
+        assert!(matches!(traffic, Traffic::Leaves(_)), "{traffic:?}");
+    }
+    let acts = door_acts(&stream);
+    let words: Vec<&str> = acts.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(words, ["stale", "left-traffic"], "{acts:?}");
+    assert!(acts[1].1.ends_with("to=another"), "{acts:?}");
 }
 
 fn every_list() -> Vec<Arc<dyn Worker>> {

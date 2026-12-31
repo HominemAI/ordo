@@ -2299,6 +2299,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"0 to 86400"#,
     ),
     s(
+        "ORDO_TRIGGERS_CLOCK_REST_MS",
+        "Workers and periods",
+        r#"20 ms"#,
+        r#"1 to 1000"#,
+    ),
+    s(
         "ORDO_ROUTINE_SKIPS_RETENTION_DAYS",
         "Workers and periods",
         r#"90"#,

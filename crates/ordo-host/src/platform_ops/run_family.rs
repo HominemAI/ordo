@@ -53,6 +53,19 @@ impl PlatformOps {
             Family::Settings => Box::pin(self.settings_family(call)),
             Family::Quotas => Box::pin(self.quotas_family(call)),
             Family::SecurityRecord => Box::pin(self.security_record_family(call)),
+            Family::Apply => Box::pin(self.apply_family(call)),
+            Family::Clones => Box::pin(self.clones_family(call)),
+            Family::Branches => Box::pin(self.branches_family(call)),
+            Family::Reap => Box::pin(self.reap_family(call)),
+            Family::TenantCreate => Box::pin(self.tenant_create_family(call)),
+            Family::Members => Box::pin(self.members_family(call)),
+            Family::TenantProviders => Box::pin(self.tenant_providers_family(call)),
+            Family::Profiles => Box::pin(self.profiles_family(call)),
+            Family::People => Box::pin(self.people_family(call)),
+            Family::Peers => Box::pin(self.peers_family(call)),
+            Family::Rehearsals => Box::pin(self.rehearsals_family(call)),
+            Family::Windows => Box::pin(self.windows_family(call)),
+            Family::TenantBuilds => Box::pin(self.tenant_builds_family(call)),
         }
     }
 
@@ -293,6 +306,137 @@ impl PlatformOps {
         .execute(c.space, c.bound)
         .await
     }
+
+    /// Put the stored input caps (`limits.*`, 2026-11-25) in force before an
+    /// evolution op checks a reason or a name. A deployment with no apply
+    /// state holds the defaults.
+    async fn refresh_input_caps(&self) {
+        if let Ok(ops) = self.apply_ops() {
+            let _ = crate::input_caps::refresh(&ops.pool).await;
+        }
+    }
+
+    /// `std.deployment.apply`. With a branch named (`ordo apply --branch`,
+    /// `plan-versions.md` §3.3) it takes the tenant ops too, to make the
+    /// branch's tenant.
+    async fn apply_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        if !crate::branches::names_branch(c.bound) {
+            return crate::apply_op::apply(
+                self.apply_ops()?,
+                self.peers(),
+                c.space,
+                c.bound,
+                c.caller,
+            )
+            .await;
+        }
+        let out = crate::branches::apply_op(
+            self.apply_ops()?,
+            self.peers(),
+            self.tenant_ops()?,
+            c.space,
+            c.bound,
+            c.caller,
+        )
+        .await;
+        self.refresh_branch_access().await;
+        out
+    }
+
+    async fn clones_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.refresh_input_caps().await;
+        let clones = wired(&self.clones, "the clone ops", "for them")?;
+        let peers = self.peers();
+        clones
+            .execute(peers, c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    async fn branches_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let apply = self.apply_ops()?;
+        let reap = self.reap.as_deref();
+        let out = crate::branches::execute(apply, reap, c.name, c.space, c.bound, c.caller).await;
+        self.refresh_branch_access().await;
+        out
+    }
+
+    async fn reap_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.reap_ops()?.reap(c.space, c.bound, c.caller).await
+    }
+
+    async fn tenant_create_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.tenant_ops()?.create(c.space, c.bound, c.caller).await
+    }
+
+    /// A removal, a suspension or a demotion takes an owner away, so with
+    /// the tenant's own providers on it runs under the check that the tenant
+    /// keeps an owner who signs in without them.
+    async fn members_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let ops = self.member_ops()?;
+        let run = || ops.execute(c.name, c.space, c.bound, c.caller);
+        let tc = self.tenant_connections.get().filter(|t| t.enabled);
+        let change = crate::tenant_providers::TenantConnections::member_change(c.name, c.bound);
+        match (tc, change) {
+            (Some(tc), Some(without)) => tc.guarded(c.space, without, false, run).await,
+            _ => run().await,
+        }
+    }
+
+    async fn tenant_providers_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        match self.tenant_connections.get() {
+            Some(tc) => tc.execute(c.name, c.space, c.bound, c.caller).await,
+            None => Err(ExecError::new(
+                ordo_api::ErrorCode::TenantRefused,
+                crate::tenant_providers::off_message(),
+            )),
+        }
+    }
+
+    async fn profiles_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        wired(&self.profiles, "the profile ops", "for them")?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    async fn people_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let state = crate::people_ops::PeopleState {
+            members: &self.members,
+            grants: self.grants.as_ref(),
+            delegations: &self.delegations,
+            now: self.now.as_ref(),
+            engine: &|| self.engine(),
+        };
+        crate::people_ops::execute(&state, c.name, c.space, c.bound, c.caller).await
+    }
+
+    /// `std.peer.setGrantee` asks the granter and has its own path.
+    async fn peers_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        if c.name == crate::peer_ops::SET_GRANTEE {
+            return self.peer_set_grantee(c.space, c.bound, c.caller).await;
+        }
+        wired(&self.peer, "the ops between deployments", "for them")?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    async fn rehearsals_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.refresh_input_caps().await;
+        let clones = wired(&self.clones, "the rehearsal ops", "for them")?;
+        let keys = clones.keys.as_ref();
+        crate::rehearsals::execute(&clones.apply, keys, c.name, c.space, c.bound, c.caller).await
+    }
+
+    async fn windows_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.refresh_input_caps().await;
+        let apply = self.apply_ops()?;
+        crate::window_ops::execute(apply, c.name, c.space, c.bound, c.caller).await
+    }
+
+    async fn tenant_builds_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.refresh_input_caps().await;
+        let apply = self.apply_ops()?;
+        crate::tenant_builds::execute(apply, c.name, c.space, c.bound, c.caller).await
+    }
 }
 
 /// Refuse a tenant setter the app developer has closed to the caller's role
@@ -450,7 +594,7 @@ mod tests {
         }
     }
 
-    /// Does each `.execute..(` call in `family`'s arm hand the op's name on?
+    /// Does each `execute(` call in `family`'s arm hand the op's name on?
     fn hands_the_name_on(source: &str, family: Family) -> Vec<bool> {
         let method = source
             .split_once(&format!("Family::{family:?} => "))
@@ -463,9 +607,9 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once("\n    }\n"))
             .map(|(body, _)| body)
             .unwrap_or_else(|| panic!("`{method}` is in this file"));
-        body.split(".execute")
+        body.split("execute(")
             .skip(1)
-            .filter_map(|call| call.split_once('(')?.1.split_once(')'))
+            .filter_map(|call| call.split_once(')'))
             .map(|(args, _)| {
                 args.split(',')
                     .any(|a| matches!(a.trim(), "name" | "c.name"))
@@ -473,15 +617,15 @@ mod tests {
             .collect()
     }
 
-    /// An `execute` that takes no name runs one op, whatever was called. A
+    /// An `execute` that takes no name, or a method that calls its op by
+    /// another word (`reap`, `create`), runs one op, whatever was called. A
     /// second row would run the first op's code.
     #[test]
     fn a_family_whose_execute_takes_no_name_has_one_row() {
         let source = include_str!("run_family.rs");
         for family in Family::ALL {
             let calls = hands_the_name_on(source, family);
-            assert!(!calls.is_empty(), "{family:?}: no `execute` call was found");
-            if calls.contains(&false) {
+            if calls.is_empty() || calls.contains(&false) {
                 assert_eq!(
                     family.ops().len(),
                     1,

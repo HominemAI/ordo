@@ -107,12 +107,33 @@ pub use ordo_signin::recovery_ops::{
     RECOVER_MEMBER, RESOLVE_OBJECTION, SET_RECOVERY_POLICY, SUCCEED_OWNER,
 };
 
+ordo_api::op_enum! {
+    /// The recovery ops, in the order of `specs()`.
+    enum IdentityOp {
+        Recover => RECOVER,
+        ApproveRecovery => APPROVE_RECOVERY,
+        ApproveMemberRecovery => APPROVE_MEMBER_RECOVERY,
+        RecoveryTicket => RECOVERY_TICKET,
+        CancelRecovery => CANCEL_RECOVERY,
+        RecoverMember => RECOVER_MEMBER,
+        SetRecoveryPolicy => SET_RECOVERY_POLICY,
+        SucceedOwner => SUCCEED_OWNER,
+        ObjectToCase => OBJECT_TO_CASE,
+        ResolveObjection => RESOLVE_OBJECTION,
+        CloseContest => CLOSE_CONTEST,
+        OpenCases => OPEN_CASES,
+    }
+}
+
 /// The ops that answer only in the deployment's own space. The others answer
 /// in a tenant, for that tenant's owner.
-fn deployment_scoped(op: &str) -> bool {
+fn deployment_scoped(op: IdentityOp) -> bool {
     !matches!(
         op,
-        RECOVER_MEMBER | SET_RECOVERY_POLICY | APPROVE_MEMBER_RECOVERY | OBJECT_TO_CASE
+        IdentityOp::RecoverMember
+            | IdentityOp::SetRecoveryPolicy
+            | IdentityOp::ApproveMemberRecovery
+            | IdentityOp::ObjectToCase
     )
 }
 
@@ -257,37 +278,32 @@ impl IdentityOps {
             .await?
             .unwrap_or_else(|| caller.to_string());
         let caller = resolved.as_str();
-        // A tenant's own ops: the owner of the tenant, in the tenant.
-        match op {
-            RECOVER_MEMBER => return self.recover_member(space, bound, caller).await,
-            SET_RECOVERY_POLICY => return self.set_policy(space, bound, caller).await,
-            APPROVE_MEMBER_RECOVERY => return self.approve_member(space, bound, caller).await,
-            OBJECT_TO_CASE => return self.object(space, bound, caller).await,
-            _ => {}
-        }
-        // Deployment-scoped, like `std.deployment.apply`: it answers in the
+        let op = IdentityOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not an identity command")))?;
+        // A tenant's own ops answer in the tenant, to its owner. The rest are
+        // deployment-scoped, like `std.deployment.apply`: they answer in the
         // deployment's own space and nowhere else. A tenant's owner is not a
         // member of that space, so the door has already refused them, and
         // this is the second lock on the same door.
-        debug_assert!(deployment_scoped(op));
-        if space != self.home {
+        if deployment_scoped(op) && space != self.home {
             return Err(refused(
                 "this op answers only in the deployment's own space: credentials belong to \
                  the deployment, and no tenant administers them",
             ));
         }
         match op {
-            RECOVER => self.recover(bound, caller).await,
-            RECOVERY_TICKET => self.ticket(bound).await,
-            CANCEL_RECOVERY => self.cancel(bound, caller).await,
-            SUCCEED_OWNER => self.succeed(bound, caller).await,
-            APPROVE_RECOVERY => self.approve(bound, caller).await,
-            RESOLVE_OBJECTION => self.resolve(bound, caller).await,
-            OPEN_CASES => self.open_cases(bound).await,
-            CLOSE_CONTEST => self.close_contest(bound, caller).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not an identity command"
-            ))),
+            IdentityOp::RecoverMember => self.recover_member(space, bound, caller).await,
+            IdentityOp::SetRecoveryPolicy => self.set_policy(space, bound, caller).await,
+            IdentityOp::ApproveMemberRecovery => self.approve_member(space, bound, caller).await,
+            IdentityOp::ObjectToCase => self.object(space, bound, caller).await,
+            IdentityOp::Recover => self.recover(bound, caller).await,
+            IdentityOp::RecoveryTicket => self.ticket(bound).await,
+            IdentityOp::CancelRecovery => self.cancel(bound, caller).await,
+            IdentityOp::SucceedOwner => self.succeed(bound, caller).await,
+            IdentityOp::ApproveRecovery => self.approve(bound, caller).await,
+            IdentityOp::ResolveObjection => self.resolve(bound, caller).await,
+            IdentityOp::OpenCases => self.open_cases(bound).await,
+            IdentityOp::CloseContest => self.close_contest(bound, caller).await,
         }
     }
 
@@ -1357,9 +1373,9 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            RECOVER,
+    let of = |op: IdentityOp| match op {
+        IdentityOp::Recover => spec(
+            op.name(),
             vec![
                 text("principal", 256, true),
                 text("evidence", 64, true),
@@ -1376,13 +1392,13 @@ pub fn specs() -> Vec<OpSpec> {
                 "outcome",
             ],
         ),
-        spec(
-            APPROVE_RECOVERY,
+        IdentityOp::ApproveRecovery => spec(
+            op.name(),
             vec![text("case", 256, true)],
             &["case", "approvals", "approvalsRequired", "outcome"],
         ),
-        spec(
-            APPROVE_MEMBER_RECOVERY,
+        IdentityOp::ApproveMemberRecovery => spec(
+            op.name(),
             vec![text("member", 256, true), text("case", 256, true)],
             &[
                 "case",
@@ -1392,18 +1408,18 @@ pub fn specs() -> Vec<OpSpec> {
                 "outcome",
             ],
         ),
-        spec(
-            RECOVERY_TICKET,
+        IdentityOp::RecoveryTicket => spec(
+            op.name(),
             vec![text("case", 256, true)],
             &["case", "ticket", "ticketExpiresAt", "outcome"],
         ),
-        spec(
-            CANCEL_RECOVERY,
+        IdentityOp::CancelRecovery => spec(
+            op.name(),
             vec![text("case", 256, true), text("reason", 64, false)],
             &["case", "outcome"],
         ),
-        spec(
-            RECOVER_MEMBER,
+        IdentityOp::RecoverMember => spec(
+            op.name(),
             vec![text("member", 256, true), text("case", 256, false)],
             &[
                 "case",
@@ -1417,8 +1433,8 @@ pub fn specs() -> Vec<OpSpec> {
                 "outcome",
             ],
         ),
-        spec(
-            SET_RECOVERY_POLICY,
+        IdentityOp::SetRecoveryPolicy => spec(
+            op.name(),
             vec![
                 optional("hold", ParamTy::Bool),
                 optional("delaySecs", ParamTy::Int),
@@ -1438,8 +1454,8 @@ pub fn specs() -> Vec<OpSpec> {
                 "outcome",
             ],
         ),
-        spec(
-            SUCCEED_OWNER,
+        IdentityOp::SucceedOwner => spec(
+            op.name(),
             vec![
                 text("tenant", 256, true),
                 text("principal", 256, false),
@@ -1466,13 +1482,13 @@ pub fn specs() -> Vec<OpSpec> {
                 "door",
             ],
         ),
-        spec(
-            OBJECT_TO_CASE,
+        IdentityOp::ObjectToCase => spec(
+            op.name(),
             vec![text("case", 256, true)],
             &["case", "tenant", "path", "state", "outcome"],
         ),
-        spec(
-            RESOLVE_OBJECTION,
+        IdentityOp::ResolveObjection => spec(
+            op.name(),
             vec![
                 text("case", 256, true),
                 text("decision", 16, true),
@@ -1487,16 +1503,16 @@ pub fn specs() -> Vec<OpSpec> {
                 "outcome",
             ],
         ),
-        spec(
-            CLOSE_CONTEST,
+        IdentityOp::CloseContest => spec(
+            op.name(),
             vec![text("case", 256, true), text("reason", 64, true)],
             &["case", "principal", "reason", "retired", "state", "outcome"],
         ),
-        OpSpec {
+        IdentityOp::OpenCases => OpSpec {
             kind: OpKind::Read,
             sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
             ..spec(
-                OPEN_CASES,
+                op.name(),
                 vec![text("tenant", 256, false)],
                 &[
                     "case",
@@ -1517,5 +1533,6 @@ pub fn specs() -> Vec<OpSpec> {
                 ],
             )
         },
-    ]
+    };
+    IdentityOp::ALL.map(of).into()
 }

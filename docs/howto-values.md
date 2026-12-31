@@ -104,7 +104,8 @@ op addItem($price: money(2)) =
 - An `int` beside a money is in dollars too: `price > 30` means $30.00.
 - A literal with more places than the field holds is refused in a parameter, a write or a default, class `implicit_rounding`: `29.999` does not fit `money(2)`. In a filter it is compared exactly instead, because a comparison stores nothing.
 - Money with different places does not mix: `money(2)` beside `money(0)` is `money_places_mismatch`, for a field and for a parameter. One exception: in a write, a parameter with fewer places than the field fits it, so `balance + $amount` with a bare `money` parameter adds whole dollars to a `money(2)` field.
-- A `money` parameter is money in a write's arithmetic: `price: $fee * 2` with `$fee: money(2)` stores 21.00 for `10.50`. A value of the wrong type, such as `price: $fee * $fee`, is refused when the op registers.
+- A `money` parameter is money in a write's arithmetic: `price: $fee * 2` with `$fee: money(2)` stores 21.00 for `10.50`. A value of the wrong type, such as `price: $fee * $fee` or `price: price * fee`, is refused when the op registers. Write `round(price * fee, 2)`.
+- Money without places lands in an `int` field as its whole units: `count: yen * 2`, for a field and for a parameter. Money with places does not: write `round(price, 0)`.
 - An amount means the same however it is spelled: `10`, `10.0` and `10.00` give one result.
 - Money becomes text in its currency's places: `"r" + price` and `text(price)` give `r10.50` and `10.50`, for a field and for a parameter.
 - `int(price)` is refused (`argument_type_mismatch`), because it does not say how the cents go. Write `round(price, 0)`, `floor(price)` or `ceil(price)`.
@@ -137,7 +138,7 @@ op addItem($price: money(2)) =
 - Neither the program nor a variable nor an `ordo revert` flag spells it. `ordo revert` uses the default, so it refuses.
 - Until it has one, write the amount you want with an ordinary command.
 
-A money times a count is a money. A money times a rate, or divided by anything, is a `decimal` in major units, and it lands back in a money field only through an explicit rounding.
+A money times a count is a money. A money times a rate, or divided by anything, is a `decimal` in major units. It lands back in a money field as it is when its type has no more places than the field, and through an explicit rounding when it has more. `price * 0.08` has 4 places, and a division has 12. A money times a money is a plain number: it always needs a `round` to land in a money or an `int`.
 
 ```ordo
 op addTax($i: id) =
@@ -151,7 +152,13 @@ op setPerHead($total: money(2), $heads: int) =
 
 `round(x, n)` lands in a `money(p)` field when `n` is at most `p`. `floor` and `ceil` work in major units: `floor(price)` is whole dollars.
 
-**Rates and unit prices are `decimal(p)`.** A `decimal(4)` field stores an exact decimal with four places, as a Postgres `numeric`. It compares exactly and never becomes money on its own: `fee: round(price * rate, 2)` is the conversion, and `fee: rate` is `implicit_rounding`. A value with more places than the field holds is refused, not rounded.
+**Rates and unit prices are `decimal(p)`.** A `decimal(4)` field stores an exact decimal with four places, as a Postgres `numeric`. It compares exactly. A `decimal(2)` lands in a `money(2)` without a `round`, because no digit is lost. A `decimal(4)` does not: `fee: rate` is `implicit_rounding`, and `fee: round(price * rate, 2)` is the conversion. The type decides, not the value it holds today, so the op is refused when it registers. A value with more places than the field holds is refused, not rounded.
+
+| Step | What happens to the places |
+|---|---|
+| A product | Keeps every place |
+| A division | Is cut at 12 places, half-up |
+| A store | Accepts what fits by its type and refuses what does not |
 
 ```ordo
 entity items {
@@ -187,7 +194,7 @@ A whole number added to or taken from a `date` counts days: `due + 7` is the sam
 
 `orders(placed since 30d)[total]` on 2026-06-01 shows orders from 2026-05-02 onward. The same op on 2026-07-01 shows orders from 2026-06-01 onward. The window moves with the clock.
 
-**The binding-time guarantee:** the window is folded to a date literal at the moment the op binds to a request. The SQL contains `DATE '2026-05-02'`, not `NOW()`. Two runs of the same op are identical given the same clock. This is what makes `since` different from a true nondeterminism. It is nondeterministic by design (the window legitimately changes day to day) and reproducible by construction (the value is bound at request time).
+**The binding-time guarantee:** the window is folded to a date or datetime literal at the moment the op binds to a request. The SQL contains `DATE '2026-05-02'`, not `NOW()`. Two runs of the same op are identical given the same clock. This is what makes `since` different from a true nondeterminism. It is nondeterministic by design (the window legitimately changes day to day) and reproducible by construction (the value is bound at request time).
 
 ```
 orders(placed since 30d)[total]
@@ -195,7 +202,7 @@ orders(placed since 30d)[total]
 # On 2026-06-01: placed >= DATE '2026-05-02'
 ```
 
-Write the window in `d`, `w`, `mo` or `y`. It is anchored to the execution date, on a `datetime` field too. A shorter unit (`since 2h`) is refused: it is not built yet. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
+Day windows are whole days: `since 7d` starts at midnight UTC, on a `date` and on a `datetime` field. Hour windows roll: `visits(at since 2h)` at 10:30:15 shows visits from 08:30:15 onward, and needs a `datetime` field. A public read with an hour window can be stale until the next write. In a routine, now is when it runs. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
 
 **Why:** dashboards and routine triggers need a moving window. An export or audit trail needs the same data every time, so `since` is forbidden in an op marked `reproducible` (class `reproducible_clock`). Use explicit bounds or parameters there instead. The binding-time folding is what makes this safe: the plan is reproducible because the window is data, not a function call.
 

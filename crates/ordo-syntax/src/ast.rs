@@ -117,6 +117,9 @@ pub enum Expr {
         hh: u8,
         mm: u8,
         ss: u8,
+        /// Microseconds in the second, 0 to 999,999. Source writes whole
+        /// seconds; a stored value or a caller's may have a part of one.
+        us: u32,
         span: Span,
     },
     DurationLit {
@@ -189,6 +192,68 @@ impl Expr {
             | Expr::FnCall { span, .. }
             | Expr::Cond { span, .. } => *span,
         }
+    }
+
+    /// An instant as RFC 3339 writes it in UTC (`2026-01-31T09:00:00Z`), a
+    /// part of a second in 3 or 6 digits. `None` for any other expression.
+    pub fn instant_text(&self) -> Option<String> {
+        let Expr::DatetimeLit {
+            y,
+            m,
+            d,
+            hh,
+            mm,
+            ss,
+            us,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let part = match us {
+            0 => String::new(),
+            us if us % 1000 == 0 => format!(".{:03}", us / 1000),
+            us => format!(".{us:06}"),
+        };
+        Some(format!(
+            "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}{part}Z"
+        ))
+    }
+
+    /// The instant a stored or sent value names, as the literal it means:
+    /// `2026-10-08T09:00:00.25Z`, or with a space and `+00` as Postgres
+    /// prints it. `None` where it is not in UTC or is finer than the
+    /// microseconds a `datetime` holds.
+    pub fn parse_instant(s: &str, span: Span) -> Option<Expr> {
+        let s = ["+00:00", "+00", "Z"]
+            .iter()
+            .find_map(|zone| s.strip_suffix(zone))?;
+        let (date, time) = s.split_once([' ', 'T'])?;
+        let (time, us) = match time.split_once('.') {
+            None => (time, 0),
+            Some((time, part)) => {
+                let digits = part.bytes().all(|b| b.is_ascii_digit());
+                if !digits || !(1..=6).contains(&part.len()) {
+                    return None;
+                }
+                (time, format!("{part:0<6}").parse().ok()?)
+            }
+        };
+        let d: Vec<&str> = date.split('-').collect();
+        let t: Vec<&str> = time.split(':').collect();
+        let ([y, m, d], [hh, mm, ss]) = (d.as_slice(), t.as_slice()) else {
+            return None;
+        };
+        Some(Expr::DatetimeLit {
+            y: y.parse().ok()?,
+            m: m.parse().ok()?,
+            d: d.parse().ok()?,
+            hh: hh.parse().ok()?,
+            mm: mm.parse().ok()?,
+            ss: ss.parse().ok()?,
+            us,
+            span,
+        })
     }
 }
 

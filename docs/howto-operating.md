@@ -566,7 +566,7 @@ Point a Kubernetes readiness probe at this endpoint (see
 ### Scheduled runs that were missed
 
 - A scheduled run that no server started within 300 s of its time (`ORDO_TRIGGERS_CLOCK_LATE_SECS`, 0 to 86400) is recorded as skipped and is not run late. Within that time it still begins.
-- It is a row in `$routineskips` with the reason `missed` and a `count`, kept 90 days (`ORDO_ROUTINE_SKIPS_RETENTION_DAYS`).
+- It is a row in `$routineskips` with a `count` and the reason `missed`, or `late` when the server was up and its clock came too late, kept 90 days (`ORDO_ROUTINE_SKIPS_RETENTION_DAYS`).
 - `howto-routines.md`, "Missed runs", says how to see them and how to replay one.
 
 ## Metrics
@@ -1556,7 +1556,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 
 - The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.
 - `group` is the correlation of the run's entry. `ordo revert --space <tenant> --group` takes it.
-- A run that changed nothing, or was skipped or missed, has no entry and reads `NOT FOUND`. `$routineskips` has the skipped and missed ones. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
+- A run that changed nothing, or was skipped or missed, has no entry and reads `NOT FOUND`. `$routineskips` has the skipped, missed and late ones. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
 - A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.
 - A function's run that reads `DEAD-LETTERED` keeps what its ops wrote before it failed.

@@ -135,8 +135,12 @@ fn expected_recipients(
         AllocateMode::LargestRemainder => {
             q.sort_by(|a, b| fracs[*b].cmp(&fracs[*a]).then(a.cmp(b)))
         }
-        AllocateMode::First => {}
-        AllocateMode::Last => q.reverse(),
+        // One with no share takes no odd unit.
+        AllocateMode::First => q.retain(|i| ws[*i] != 0),
+        AllocateMode::Last => {
+            q.retain(|i| ws[*i] != 0);
+            q.reverse()
+        }
         AllocateMode::LargestShare => {
             let mag = |i: usize| i128::from(ws[i]).abs();
             q.sort_by(|a, b| mag(*b).cmp(&mag(*a)).then(a.cmp(b)));
@@ -389,6 +393,41 @@ fn each_mode_hands_the_units_to_the_queue_it_names() {
             }
         }
     }
+}
+
+/// **A party with no share pays nothing, whatever the mode.** `first` and
+/// `last` counted it, so `allocate(0.10, (0, 3, 3, 3), first)` charged a cent
+/// to a party whose weight is 0.
+#[test]
+fn a_zero_weight_gets_zero_in_every_mode() {
+    let vectors: [&[i64]; 7] = [
+        &[0, 3, 3, 3],
+        &[3, 3, 3, 0],
+        &[0, 1, 0, 1, 0, 1, 0],
+        &[0, 0, 7],
+        &[7, 0, 0],
+        &[0, -1, -1, -1],
+        &[0, 5, -2, 0],
+    ];
+    for mode in AllocateMode::ALL.iter().copied() {
+        for ws in vectors {
+            for total in [10, -10, 1, -1, 100, 101, 0, 99_999] {
+                let parts = allocate_with(total, ws, mode).unwrap();
+                assert_eq!(parts.iter().sum::<i64>(), total);
+                for (w, part) in ws.iter().zip(&parts) {
+                    assert!(
+                        *w != 0 || *part == 0,
+                        "allocate({total}, {ws:?}, {}) = {parts:?}",
+                        mode.name()
+                    );
+                }
+            }
+        }
+    }
+    let first = allocate_with(10, &[0, 3, 3, 3], AllocateMode::First).unwrap();
+    assert_eq!(first, [0, 4, 3, 3]);
+    let last = allocate_with(10, &[3, 3, 3, 0], AllocateMode::Last).unwrap();
+    assert_eq!(last, [3, 3, 4, 0]);
 }
 
 /// **Four names are four functions.**

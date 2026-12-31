@@ -12,7 +12,8 @@ use crate::spec::{BoundParams, OpSpec, ParamSpec, ParamTy};
 
 /// Bind a JSON object of bare-keyed parameters against the op's declared
 /// specs. Unknown keys are rejected first, so typos surface before "missing"
-/// noise. An explicit `null` counts as absent.
+/// noise. An explicit `null` counts as absent, except on an optional param of
+/// a derived `put`, which is bound as `null`.
 pub fn bind_params(op: &OpSpec, supplied: &Map<String, Value>) -> Result<BoundParams, ApiError> {
     for key in supplied.keys() {
         if !op.params.iter().any(|p| p.name == *key) {
@@ -31,9 +32,18 @@ pub fn bind_params(op: &OpSpec, supplied: &Map<String, Value>) -> Result<BoundPa
         }
     }
 
+    // A derived `put` keeps a field it is not given and empties one given
+    // `null` (owner, 2026-12-30), so its `null` stays apart from a key left
+    // out. The write decides what a `null` means for each field. For every
+    // other op the two are the same.
+    let put = op.name.starts_with("std.") && op.name.ends_with(".put");
     let mut out = Map::new();
     for p in &op.params {
         let value = supplied.get(&p.name).filter(|v| !v.is_null());
+        if put && !p.required && supplied.get(&p.name).is_some_and(Value::is_null) {
+            out.insert(p.name.clone(), Value::Null);
+            continue;
+        }
         match value {
             None if p.required => {
                 return Err(ApiError::for_op(

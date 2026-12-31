@@ -297,8 +297,13 @@ describe('validation mirrors the door’s own classes', () => {
     expect(toParams(model, values)).toEqual(values);
   });
 
-  it('drops absent values from the wire payload rather than sending nulls', () => {
+  it('drops absent values from the wire payload', () => {
     expect(toParams(model, { name: 'Anvil', active: undefined })).toEqual({ name: 'Anvil' });
+    expect(toParams(model, { name: null, active: undefined })).toEqual({});
+  });
+
+  it('sends an optional null, which a built-in put reads as "empty it"', () => {
+    expect(toParams(model, { name: 'Anvil', active: null })).toEqual({ name: 'Anvil', active: null });
   });
 });
 

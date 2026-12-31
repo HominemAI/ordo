@@ -441,6 +441,7 @@ pub static NUMBERS: &[Number] = &[
     ordo_exec::settings::WRITE_RETRIES,
     ordo_exec::settings::WRITE_RETRY_MAX,
     ordo_exec::settings::WRITE_ALONE_WAIT,
+    ordo_exec::settings::WRITE_LOOK_AGAIN,
     ordo_exec::settings::WRITE_ALONE_MAX,
     ordo_exec::settings::ERASE_WAIT,
     ordo_exec::settings::REGEX_MAX_LEN,

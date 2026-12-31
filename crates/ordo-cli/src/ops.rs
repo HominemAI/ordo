@@ -144,6 +144,11 @@ struct Param {
     max: Option<String>,
     /// The field it fills, and whether that field may be empty.
     fills: Option<(String, String, bool)>,
+    /// A derived `put`'s param: left out, a stored row keeps its value.
+    kept: bool,
+    /// A derived `put`'s param that fills part of the key: optional in the
+    /// descriptor, and refused without a value.
+    keyed: bool,
 }
 
 /// One op, everything the output says about it.
@@ -242,7 +247,10 @@ impl Catalog {
                         .and_then(|d| d.params.iter().find(|dp| dp.name.name == pname))
                         .and_then(|dp| dp.default.as_ref())
                         .map(ordo_schema::diff::render_default);
-                    program_param(p, default, entities)
+                    let mut out = program_param(p, default, entities);
+                    out.kept = ordo_gen::sdk::kept_when_left_out(op, p, entities);
+                    out.keyed = ordo_gen::sdk::put_needs_value(op, p, entities);
+                    out
                 })
                 .collect();
             let artifact_op = scopes.get(name.as_str()).copied().unwrap_or(&Value::Null);
@@ -395,6 +403,12 @@ impl Catalog {
                 self.domain,
                 ops.len()
             ));
+            if ops.iter().any(|o| o.params.iter().any(|p| p.kept)) {
+                s.push_str(
+                    "`std.*.put`: leave a field out to keep the stored value, send null to empty \
+                     it; on a new row a field left out takes its default or is empty.\n",
+                );
+            }
         }
         let mut groups: BTreeMap<(u8, &str), Vec<&Op>> = BTreeMap::new();
         for o in ops {
@@ -517,6 +531,8 @@ fn program_param(p: &Value, default: Option<String>, entities: &[Value]) -> Para
         max: max.filter(|_| pty != "text" || !enums.is_empty()),
         default,
         fills,
+        kept: false,
+        keyed: false,
         ty,
     }
 }
@@ -548,6 +564,8 @@ fn platform_ops() -> Vec<Op> {
                     min: None,
                     max: None,
                     fills: None,
+                    kept: false,
+                    keyed: false,
                 }
             })
             .collect();
@@ -617,7 +635,7 @@ fn matches(o: &Op, needle: &str) -> bool {
 
 fn param_short(p: &Param) -> String {
     let mut s = p.name.clone();
-    if !p.required {
+    if !p.required && !p.keyed {
         s.push('?');
     }
     s.push_str(": ");
@@ -628,7 +646,7 @@ fn param_short(p: &Param) -> String {
     if p.filled {
         s.push_str(" filled");
     }
-    if let Some(d) = &p.default {
+    if let Some(d) = p.default.as_ref().filter(|_| !p.kept && !p.keyed) {
         s.push_str(&format!(" = {d}"));
     }
     s
@@ -701,6 +719,16 @@ fn clearing(o: &Op, p: &Param) -> Option<String> {
         return None;
     }
     let field = format!("{e}.{f}");
+    if p.keyed {
+        return Some(format!(
+            "a put cannot empty {field}: it is part of the row's key"
+        ));
+    }
+    if p.kept {
+        return Some(format!(
+            "to clear {field}: send null. Leave it out to keep the stored value"
+        ));
+    }
     Some(match (&p.default, p.required) {
         (Some(d), _) if d == "null" => {
             let mut s = format!(
@@ -753,8 +781,16 @@ fn card(o: &Op) -> String {
             notes.push(
                 "filled: the generated client sends the caller's clock when left out".to_string(),
             );
-        } else if p.required {
+        } else if p.required || p.keyed {
             notes.push("required".to_string());
+        } else if p.kept {
+            let new = match &p.default {
+                Some(d) if d != "null" => format!("takes default {d}"),
+                _ => "is empty".to_string(),
+            };
+            notes.push(format!(
+                "optional; left out, a stored row keeps its value and a new row {new}"
+            ));
         } else {
             match &p.default {
                 Some(d) => notes.push(format!("optional, default {d}")),

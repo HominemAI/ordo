@@ -12857,3 +12857,47 @@ What follows from it:
 The lead's account, not the owner's words: PR 298 covers fields with a default
 only. The optional field with no default is a follow-up build on the same
 code (`leave_to_the_row` in `crates/ordo-write/src/write.rs`).
+
+## Host jobs: the late window, and a stale replica on a quiet deployment (owner, 2026-12-30)
+
+Board task `a-quarantined-worker-has-no-way`, asks 8 and 9, and the owner's
+comment on the task.
+
+Ask 8. The question: a scheduled run found up to 300 seconds late (a restart,
+a change of leader) still runs; later than that it is skipped and recorded.
+Keep that window? The owner's answer: "ok".
+
+Ask 9. The question: on a quiet deployment, should a stale replica leave
+traffic when another replica is fresh and ready, even if no request has been
+seen there? The owner's answer: "yes."
+
+The owner's comment on the task: "While designing this, consider the fact that
+at some point replicas will run across k8s pods."
+
+What follows from it:
+
+- The late window stays, default 300 seconds, as the setting
+  `ORDO_TRIGGERS_CLOCK_LATE_SECS`. Its floor is 0, so "never late" can be
+  chosen.
+- A replica counts as serving correctly when its lists are fresh and its door
+  is ready. Seeing a request is not required.
+
+The lead's account, not the owner's words: the rule in PR 306 that waited for
+a signed request in the last 600 seconds (`ORDO_TRAFFIC_SEEN_SECS`,
+`signed_here`) is taken out. The comment about pods is read as a design
+constraint for this work: a replica's name changes at each restart, replicas
+come and go during a rolling deploy, and readiness is what the platform's
+probe sees. It is not read as a go to build anything for Kubernetes.
+
+## The run gate's lock-before-snapshot idea is roadmap work (owner, 2026-12-30)
+
+Board task `a-page-write-can-lose-to-a-run`, ask 1. The question: the page
+write fix repeats about 2% of writes on a busy server; a briefly held
+connection lock would end that but bends an earlier rule; look into it?
+
+The owner's answer: "Leave for Roadmap".
+
+What follows: PR 305 stands as built (the check, bounded by
+`ORDO_WRITE_LOOK_AGAIN_MS`). The connection lock idea is filed as
+`run-gate-lock-before-the-snapshot` and is not built now. The 2026-09-08
+ruling on session-scoped Postgres state is unchanged.

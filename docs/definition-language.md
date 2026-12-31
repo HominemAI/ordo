@@ -203,6 +203,17 @@ duration comparability is ruled below.)
 > `round`/`floor`/`ceil` is read in major units (`price * 0.01` at places
 > 2), so `round(price * 0.08, 2)` is a tax to the cent and lands in a
 > `money(2)` slot. `round(x, n)` lands in `money(p)` when `n <= p`.
+> In a write's values and its condition, a `money(p)` parameter, or a list
+> element's `money(p)` field, follows the same rules, and its amount means the same however it is
+> spelled: `price: $fee * 2` is a money for `10` and for `10.00`. It does
+> not mix with money of other places, with one exception: a parameter with
+> fewer places than the field fits it, so a bare `money` parameter adds
+> whole dollars to a `money(2)` field (`balance + $amount`). A value of the wrong type is refused at
+> registration: `price: $a * $b` is `implicit_rounding`, and `yen + $a` with
+> `$a: money(2)` is `money_places_mismatch`.
+> `mod(a, b)` of an `int` and a money is the remainder in major units,
+> whichever comes first. Money and a duration do not add or multiply
+> (`argument_type_mismatch`).
 > `allocate` splits in the minor units of the total's places: `100.00` at
 > places 2 is `33.34 / 33.33 / 33.33`, `100` at places 0 is `34 / 33 / 33`.
 > Its one home is `$list each ->` ("Expression functions", §3).
@@ -1127,13 +1138,16 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
   whitespace), `before(t, sep)` and `after(t, sep)` (the part before or
   after the first `sep`, null when `sep` is not in `t`; built 2026-11-25
   for field splits, legal anywhere), and `+` for concatenation
-  (`"lease ends " + end`; non-text operands render canonically); matching
+  (`"lease ends " + end`; non-text operands render canonically, a money in
+  its currency's places: `"r" + price` is `r10.50`); matching
   stays in operators
 - Conversions (built 2026-11-25 for type casts on a rename, legal
   anywhere): `text(x)`, the value's canonical text; `int(t)`, the whole
   number `t` spells, spaces around it allowed; `bool(t)`, `true` or `false`
   as `t` spells it, in any case. Each is null where the value does not
-  convert, never an error
+  convert, never an error. `int` of a `decimal(p)` or a `money(p)` with
+  places is `argument_type_mismatch`: write `round(x, 0)`, `floor(x)` or
+  `ceil(x)`
 - Dates (built 2026-11-25, legal anywhere): `date(t)`, the date `t` spells
   as `YYYY-MM-DD`; `date(t, "DD/MM/YYYY")`, the date in the format named;
   `datetime(t)`, the ISO 8601 instant `t` spells (`2026-11-25T09:30`,

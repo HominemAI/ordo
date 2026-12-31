@@ -402,7 +402,7 @@ impl Listening {
         let attempt = entry.attempt;
         entry.attempt = attempt.saturating_add(1);
         Some(match attempt.checked_sub(1) {
-            None => ordo_api::live::part_of(self.spread),
+            None => ordo_api::spread::part_of(self.spread),
             Some(n) => ordo_exec::jobs::reopen_wait(n),
         })
     }
@@ -545,7 +545,7 @@ impl PgInvalidationBus {
                 index: Arc::new(std::sync::RwLock::new(Arc::new(entity_index(f)))),
                 metrics,
                 dials: tokio::sync::Semaphore::new(dials),
-                spread: ordo_api::live::SPREAD.checked_duration(),
+                spread: ordo_api::spread::SPREAD.checked_duration(),
                 hearing: Default::default(),
                 held: Default::default(),
                 unheard: Default::default(),

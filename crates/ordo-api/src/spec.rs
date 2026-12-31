@@ -1521,7 +1521,7 @@ impl Subscription {
     /// Tell this reader that the bus hears again at a random time within
     /// `window`. Every reader of a database is told of it by one event, and
     /// all of them reading at once would be a burst. The feeds use it
-    /// ([`crate::LiveSettings::spread`]). The public cache does not: until it
+    /// (`LiveSettings::spread`). The public cache does not: until it
     /// is told, it could serve what it should drop.
     #[must_use]
     pub fn spread_over(mut self, window: std::time::Duration) -> Subscription {
@@ -1579,7 +1579,7 @@ impl Subscription {
                             if self.spread.is_zero() {
                                 return Ok(());
                             }
-                            let wait = crate::live::part_of(self.spread);
+                            let wait = crate::spread::part_of(self.spread);
                             self.due = Some(tokio::time::Instant::now() + wait);
                         }
                     }

@@ -43,6 +43,7 @@ pub mod refine;
 pub mod registry;
 pub mod router;
 pub mod spec;
+pub mod spread;
 pub mod sync;
 
 pub use blob::{

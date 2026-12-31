@@ -23,7 +23,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::json;
 
@@ -271,6 +274,42 @@ impl ordo_api::cors::TenantOrigins for TenantOriginMap {
             .values()
             .any(|l| l.iter().any(|o| o == origin))
     }
+}
+
+/// `std.space.setOrigins` and `std.space.origins`.
+pub fn specs() -> Vec<OpSpec> {
+    let base = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind,
+        params,
+        output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(match kind {
+            OpKind::Read => NotSyncable::NoAnchor,
+            _ => NotSyncable::NotARead,
+        }),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    let fields = ["origins", "max"];
+    let origins = ParamSpec {
+        name: "origins".to_string(),
+        ty: ParamTy::Text {
+            max_len: Some(8192),
+        },
+        required: true,
+        bounds: None,
+    };
+    vec![
+        base(SET_ORIGINS, OpKind::Write, vec![origins], &fields),
+        base(ORIGINS, OpKind::Read, Vec::new(), &fields),
+    ]
 }
 
 #[cfg(test)]

@@ -73,15 +73,8 @@ pub use crate::pause_state::{
 };
 use crate::tenants::{self, Paused, Resumed, PAUSED_BY_DEPLOYMENT, PAUSED_BY_TENANT, PAUSE_NOTES};
 
-/// The tenant pauses itself. Granted to no role until the app developer
-/// names some ([`PAUSE_ROLES_ENV`]).
-pub const PAUSE: &str = "std.space.pause";
-/// The tenant lifts its own pause. Granted as [`RESUME_ROLES_ENV`] says.
-pub const RESUME: &str = "std.space.resume";
-/// The deployment owner pauses a tenant, from the deployment's own space.
-pub const PAUSE_TENANT: &str = "std.deployment.pauseTenant";
-/// The deployment owner resumes a tenant, from the deployment's own space.
-pub const RESUME_TENANT: &str = "std.deployment.resumeTenant";
+mod op_names;
+pub use op_names::{PAUSE, PAUSE_TENANT, RESUME, RESUME_TENANT};
 
 pub const OPS: [&str; 4] = [PAUSE, RESUME, PAUSE_TENANT, RESUME_TENANT];
 

@@ -36,7 +36,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::{json, Value};
 
@@ -1222,6 +1225,59 @@ pub const APP_FIELDS: [&str; 10] = [
     "rememberMaxSecsRange",
     "inForce",
 ];
+
+/// The session policy ops ([`crate::session_policy`]): the app developer's
+/// layer, a tenant's own values and their read. Every parameter is optional
+/// text: a number of seconds, `on` or `off`, a `min-max` range, or
+/// `default` to clear that layer's value.
+pub fn specs() -> Vec<OpSpec> {
+    let text = |name: &str| ParamSpec {
+        name: name.to_string(),
+        ty: ParamTy::Text { max_len: Some(32) },
+        required: false,
+        bounds: None,
+    };
+    let values = || {
+        vec![
+            text("tokenSecs"),
+            text("maxSecs"),
+            text("remember"),
+            text("rememberSecs"),
+            text("rememberMaxSecs"),
+        ]
+    };
+    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind,
+        params,
+        output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    let mut app = values();
+    app.extend([
+        text("tokenSecsRange"),
+        text("maxSecsRange"),
+        text("rememberSecsRange"),
+        text("rememberMaxSecsRange"),
+    ]);
+    vec![
+        spec(SET_APP, OpKind::Write, app, &APP_FIELDS),
+        spec(SET_TENANT, OpKind::Write, values(), &TENANT_FIELDS),
+        OpSpec {
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            ..spec(READ_TENANT, OpKind::Read, Vec::new(), &TENANT_FIELDS)
+        },
+    ]
+}
 
 #[cfg(test)]
 mod tests {

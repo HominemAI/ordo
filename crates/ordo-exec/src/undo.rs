@@ -2682,7 +2682,7 @@ async fn log_revert(
     })?;
     // Invalidation rides the same transaction as the effect, which
     // is the whole of "fires only on commit": a rollback
-    // un-enqueues it. The signal names the entity, never the rows.
+    // discards it. The signal names the entity, never the rows.
     let mut touched: Vec<&str> = recorded
         .commands
         .iter()
@@ -2691,9 +2691,6 @@ async fn log_revert(
     touched.sort_unstable();
     touched.dedup();
     for entity in touched {
-        tx.enqueue("invalidate", entity)
-            .await
-            .map_err(RevertFailure::Store)?;
         tx.notify("ordo.invalidate", entity)
             .await
             .map_err(RevertFailure::Store)?;

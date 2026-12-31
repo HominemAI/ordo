@@ -400,8 +400,8 @@ what a provider can make the deployment read) and the group name limit of 120
 | `ORDO_CHECKPOINT_KEY` and `ORDO_CHECKPOINT_KEY_ID` | Signs command log checkpoints. The key may be given as `ORDO_CHECKPOINT_KEY_FILE`. Unset turns the feature off | none | built | sets | | | | commandlog/sign.rs:107-118; host/runtime.rs:812 |
 | `ORDO_CHECKPOINT_PUBKEY` | Public key the prune worker, `ordo prune` and the CLI verify against | none | built | sets | | | | host/runtime.rs:4110; cli/deployment/checkpoint_keys.rs |
 | `ORDO_SECURITY_CHECKPOINT_KEY`, `ORDO_SECURITY_CHECKPOINT_KEY_ID`, `ORDO_SECURITY_CHECKPOINT_PUBKEY` | Signs and verifies the security stream. The key may be given as `ORDO_SECURITY_CHECKPOINT_KEY_FILE`. Unset, the first boot makes one, sealed under the master key in `$securitykey`, and prints the key id and public key to verify with; set always wins | none | built | sets | | | | secevent/store.rs:113-127; host/security_key.rs |
-| `ORDO_RESEAL_CHUNK` | Rows re-sealed per step after a key rotation | 256 | built | sets | | | | host/workers.rs:820,829 |
-| `ORDO_RESEAL_PAUSE_MS` | Pause between re-seal steps | 250 ms | built | sets | | | | host/workers.rs:821,834 |
+| `ORDO_RESEAL_CHUNK` | Rows re-sealed per step after a key rotation, and values per step of what Ordo keeps sealed for itself. 1 or more | 256 | built | sets | | | | host/workers.rs:820,829 |
+| `ORDO_RESEAL_PAUSE_MS` | Pause between re-seal steps. The spaces with an open pass take turns, one step each | 250 ms | built | sets | | | | host/workers.rs:821,834 |
 | `ORDO_DECRYPT_SEEN_SECS` | How often changed "last decrypted" entries are written to the control database, and once more at graceful shutdown | 60 | built | sets | | | | host/decrypt_seen.rs (FLUSH_SETTING); host/runtime.rs |
 | Key cache time in memory | How long a released key stays in memory | 5 min | planned (plan-key-service §6) | planned | | | | plan-key-service.md:106 |
 

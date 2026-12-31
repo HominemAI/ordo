@@ -977,12 +977,23 @@ pub async fn write_sealed(
     sql: &str,
 ) -> Result<Vec<TextRow>, PoolError> {
     let tx = pool.begin().await?;
-    if let Some(epoch) = ordo_crypto::envelope_epoch(sealed) {
-        key_stands(&tx, space, epoch).await?;
-    }
-    let rows = tx.rows(sql).await?;
+    let rows = write_sealed_in(&tx, space, sealed, sql).await?;
     tx.commit().await?;
     Ok(rows)
+}
+
+/// [`write_sealed`] in a transaction of the caller's, for one that stores
+/// more with it.
+pub async fn write_sealed_in(
+    tx: &TxConn,
+    space: &SpaceId,
+    sealed: &[u8],
+    sql: &str,
+) -> Result<Vec<TextRow>, PoolError> {
+    if let Some(epoch) = ordo_crypto::envelope_epoch(sealed) {
+        key_stands(tx, space, epoch).await?;
+    }
+    tx.rows(sql).await
 }
 
 /// Ask every server to read the keys of `space` again, and answer the time to

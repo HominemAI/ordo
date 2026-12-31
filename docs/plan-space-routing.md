@@ -683,7 +683,7 @@ design.**
 - **D-3 · The security drain.** `start_routed` exists; the binary calls `start`.
   Until it is wired, an attached tenant's space-scope security events land in
   the control database, the one place §3 says they must not.
-- **D-4 · `$jobs` and `$schedules` contradict §3's own correction.** §3 ruled
+- **D-4 · `$jobs` and `$schedules` contradict §3's own correction.** (`$jobs`: moot since 2026-12-30. Nothing read it, and the table is gone.) §3 ruled
   `$jobs` is owed by every target, because a write enqueues its invalidation
   inside the write's transaction. Two things in the tree disagree. Neither table
   has a **`$space` column** (`crates/ordo-exec/src/jobs.rs:44-55`), so a

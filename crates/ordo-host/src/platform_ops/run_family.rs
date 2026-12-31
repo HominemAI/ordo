@@ -317,3 +317,181 @@ fn closed_to_tenant(
         None => Ok(()),
     }
 }
+
+/// The ratchet on op names that reach no arm (SOLID finding 5, part 2).
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::Family;
+
+    /// The crates whose `src` holds an op family.
+    const CRATES: [&str; 5] = [
+        "ordo-evolution",
+        "ordo-host",
+        "ordo-peer",
+        "ordo-secstream",
+        "ordo-signin",
+    ];
+
+    /// The files that still answer an unknown name in a fallback, as found
+    /// on 2026-12-30. **It only shrinks**: never add a file. An entry whose
+    /// file is converted may stay until the last slice empties the list.
+    const FROZEN: [&str; 28] = [
+        "ordo-evolution/src/evolve.rs",
+        "ordo-evolution/src/orphan_ops.rs",
+        "ordo-evolution/src/rehearsals.rs",
+        "ordo-evolution/src/rollouts.rs",
+        "ordo-evolution/src/tenant_builds.rs",
+        "ordo-evolution/src/window_ops.rs",
+        "ordo-host/src/evolution_ops/branch_ops.rs",
+        "ordo-host/src/evolution_ops/clone_ops.rs",
+        "ordo-host/src/evolution_ops/deploy_ops.rs",
+        "ordo-host/src/fn_runs.rs",
+        "ordo-host/src/secrets.rs",
+        "ordo-host/src/share_ops.rs",
+        "ordo-host/src/signin_ops/admission_ops.rs",
+        "ordo-host/src/signin_ops/consent.rs",
+        "ordo-host/src/signin_ops/credential_ops.rs",
+        "ordo-host/src/signin_ops/identity_ops.rs",
+        "ordo-host/src/signin_ops/invite_ops.rs",
+        "ordo-host/src/signin_ops/member_ops.rs",
+        "ordo-host/src/signin_ops/people_ops.rs",
+        "ordo-host/src/signin_ops/profile_ops.rs",
+        "ordo-host/src/signin_ops/tenant_provider_ops.rs",
+        "ordo-host/src/tenant_ops/release_ops.rs",
+        "ordo-host/src/tenant_touches.rs",
+        "ordo-peer/src/space_grantees.rs",
+        "ordo-signin/src/contact_email.rs",
+        "ordo-signin/src/guess_limits.rs",
+        "ordo-signin/src/session_policy.rs",
+        "ordo-signin/src/tenant_origins.rs",
+    ];
+
+    /// The refusals in `source` that say a name "is not a(n) ... op",
+    /// "command" or "read" from anywhere but an `ok_or_else`, which is where
+    /// the one lookup by name (`ordo_api::op_enum!`) refuses. Comments are
+    /// left out.
+    fn fallbacks(source: &str) -> Vec<String> {
+        const SAYS: &str = "is not a";
+        let code: Vec<&str> = source
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        let code = code.join("\n");
+        code.match_indices(SAYS)
+            .filter_map(|(at, _)| {
+                let what = code[at + SAYS.len()..].split('"').next()?;
+                let last = what.split_whitespace().last()?;
+                let before = &code[..at];
+                let looked_up = before.rfind("ok_or_else(") > before.rfind("=>");
+                (["op", "command", "read"].contains(&last) && !looked_up)
+                    .then(|| format!("{SAYS}{what}"))
+            })
+            .collect()
+    }
+
+    fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("a source folder") {
+            let path = entry.expect("a folder entry").path();
+            if path.is_dir() {
+                rust_files(&path, into);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                into.push(path);
+            }
+        }
+    }
+
+    /// An op with a row and a spec and no arm reaches a fallback, and fails
+    /// at run time. With an op enum it does not compile.
+    ///
+    /// **What this cannot see.** It reads text. A bare `_ =>` that runs
+    /// another op's code says nothing, so it passes here (`quotas.rs` and
+    /// `peer_ops.rs` do that today). So does a refusal in other words
+    /// (`pause.rs`). Those are for the reader of a change.
+    #[test]
+    fn no_new_family_answers_an_unknown_op_in_a_fallback() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        for name in CRATES {
+            let mut files = Vec::new();
+            rust_files(&crates.join(name).join("src"), &mut files);
+            for path in files {
+                let source = std::fs::read_to_string(&path).expect("a source file");
+                let file = path.strip_prefix(&crates).expect("under crates/");
+                let file = file.to_string_lossy().replace('\\', "/");
+                if !FROZEN.contains(&file.as_str()) {
+                    found.extend(fallbacks(&source).into_iter().map(|f| (file.clone(), f)));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "{found:#?}\nmake the family's ops an `ordo_api::op_enum!`, refuse an unknown name \
+             once with `named(name).ok_or_else(..)`, and match on the enum with no catch-all"
+        );
+    }
+
+    /// The scan finds a fallback and passes the lookup, so an empty answer
+    /// above is not a scan that finds nothing. (The words are filled in, so
+    /// this file does not hold what it looks for.)
+    #[test]
+    fn the_scan_tells_a_fallback_from_the_lookup() {
+        for (kind, article) in [
+            ("op", "a door"),
+            ("command", "an entry"),
+            ("read", "a door"),
+        ] {
+            let refusal = format!("format!(\"`{{x}}` is not {article} {kind}\")");
+            let fallback = format!("A => a(),\nother => Err(internal({refusal})),");
+            let lookup = format!("A => a(),\nDoorOp::named(x).ok_or_else(|| {refusal})?");
+            assert_eq!(fallbacks(&fallback).len(), 1, "{fallback}");
+            assert_eq!(fallbacks(&lookup).len(), 0, "{lookup}");
+        }
+    }
+
+    /// Does each `.execute..(` call in `family`'s arm hand the op's name on?
+    fn hands_the_name_on(source: &str, family: Family) -> Vec<bool> {
+        let method = source
+            .split_once(&format!("Family::{family:?} => "))
+            .and_then(|(_, arm)| arm.split_once("self."))
+            .and_then(|(_, call)| call.split_once('('))
+            .map(|(method, _)| method)
+            .unwrap_or_else(|| panic!("{family:?} has an arm that calls its method"));
+        let body = source
+            .split_once(&format!("async fn {method}("))
+            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("`{method}` is in this file"));
+        body.split(".execute")
+            .skip(1)
+            .filter_map(|call| call.split_once('(')?.1.split_once(')'))
+            .map(|(args, _)| {
+                args.split(',')
+                    .any(|a| matches!(a.trim(), "name" | "c.name"))
+            })
+            .collect()
+    }
+
+    /// An `execute` that takes no name runs one op, whatever was called. A
+    /// second row would run the first op's code.
+    #[test]
+    fn a_family_whose_execute_takes_no_name_has_one_row() {
+        let source = include_str!("run_family.rs");
+        for family in Family::ALL {
+            let calls = hands_the_name_on(source, family);
+            assert!(!calls.is_empty(), "{family:?}: no `execute` call was found");
+            if calls.contains(&false) {
+                assert_eq!(
+                    family.ops().len(),
+                    1,
+                    "{family:?}: its `execute` takes no op name, so it runs one op. Give it the \
+                     name before the family gets a second row"
+                );
+            }
+        }
+        // Both kinds are told apart.
+        assert_eq!(hands_the_name_on(source, Family::Settings), [false]);
+        assert_eq!(hands_the_name_on(source, Family::Quotas), [true]);
+    }
+}

@@ -53,7 +53,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::{sql_lit, Pool};
 use ordo_identity::credentials::CredentialStore;
 use ordo_identity::directory::DirectoryStore;
@@ -818,4 +821,64 @@ impl CredentialOps {
             );
         }
     }
+}
+
+/// `std.space.createPerson`, `std.space.resetCredential` and
+/// `std.space.setTemporaryPassword` (E6).
+pub fn specs() -> Vec<OpSpec> {
+    let text = |name: &str, max: u32, required: bool| ParamSpec {
+        name: name.to_string(),
+        ty: ParamTy::Text { max_len: Some(max) },
+        required,
+        bounds: None,
+    };
+    let spec = |name: &str, params: Vec<ParamSpec>, out: &[&str]| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params,
+        output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    vec![
+        spec(
+            CREATE_PERSON,
+            vec![
+                text("display", 256, true),
+                text("role", 32, false),
+                text("purpose", 16, false),
+            ],
+            &[
+                "principal",
+                "member",
+                "role",
+                "ticket",
+                "expiresAt",
+                "outcome",
+                "door",
+            ],
+        ),
+        spec(
+            RESET_CREDENTIAL,
+            vec![text("member", 256, true)],
+            &["principal", "member", "ticket", "expiresAt", "outcome"],
+        ),
+        spec(
+            SET_TEMPORARY_PASSWORD,
+            vec![
+                text("member", 256, true),
+                text("identifier", 256, true),
+                text("password", 1024, true),
+            ],
+            &["principal", "member", "outcome"],
+        ),
+    ]
 }

@@ -8,7 +8,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::{sql_lit, Pool};
 use ordo_identity::StoreFault;
 use ordo_signin::store_failure::IntoFault;
@@ -266,4 +269,30 @@ impl GuestOps {
             next_cursor: None,
         })
     }
+}
+
+/// `std.deployment.setGuest` (`plan-auth-federated.md` §7A): one optional
+/// text parameter, `on` or `off`.
+pub fn specs() -> Vec<OpSpec> {
+    vec![OpSpec {
+        name: SET_GUEST.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params: vec![ParamSpec {
+            name: "mode".to_string(),
+            ty: ParamTy::Text { max_len: Some(8) },
+            required: false,
+            bounds: None,
+        }],
+        output_fields: vec![FieldSpec::new("mode")],
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    }]
 }

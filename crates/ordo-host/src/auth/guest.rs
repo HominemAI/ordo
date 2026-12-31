@@ -63,7 +63,7 @@ use super::AuthState;
 /// method.
 pub(crate) use super::guest_setting::KEY;
 pub use super::guest_setting::{
-    GuestConfig, GuestMode, GuestOps, GuestStore, Guests, SETTING, SET_GUEST, TTL_SETTING,
+    specs, GuestConfig, GuestMode, GuestOps, GuestStore, Guests, SETTING, SET_GUEST, TTL_SETTING,
 };
 
 /// The method word, in `/auth/complete` and in the registry.

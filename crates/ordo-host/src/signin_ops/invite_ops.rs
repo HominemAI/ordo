@@ -38,7 +38,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_identity::principal::{PrincipalId, SpaceId};
 use ordo_identity::AccessEngine;
 use ordo_secevent::Recorder;
@@ -280,4 +283,73 @@ impl InviteOps {
             );
         }
     }
+}
+
+/// `std.space.invite`, `std.space.invitations` and
+/// `std.space.revokeInvitation` (24e).
+pub fn specs() -> Vec<OpSpec> {
+    let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
+        name: name.to_string(),
+        ty,
+        required,
+        bounds: None,
+    };
+    let text = |name: &str, max: u32, required: bool| {
+        param(name, ParamTy::Text { max_len: Some(max) }, required)
+    };
+    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, out: &[&str]| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        sync: if kind == OpKind::Read {
+            Syncability::NotSyncable(NotSyncable::NoAnchor)
+        } else {
+            Syncability::NotSyncable(NotSyncable::NotARead)
+        },
+        kind,
+        params,
+        output_fields: out.iter().map(|f| FieldSpec::new(*f)).collect(),
+        live_capable: false,
+        reads_external: false,
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    vec![
+        spec(
+            INVITE,
+            OpKind::Write,
+            vec![
+                text("role", 32, false),
+                param("expires", ParamTy::Duration, false),
+                text("to", 256, false),
+                text("label", 256, false),
+            ],
+            &["ticket", "expiresAt", "role", "outcome"],
+        ),
+        spec(
+            INVITATIONS,
+            OpKind::Read,
+            Vec::new(),
+            &[
+                "id",
+                "role",
+                "for",
+                "label",
+                "issuedBy",
+                "issuedAt",
+                "expiresAt",
+                "status",
+                "declinedAt",
+            ],
+        ),
+        spec(
+            REVOKE_INVITATION,
+            OpKind::Write,
+            vec![text("id", 64, true)],
+            &["id", "outcome"],
+        ),
+    ]
 }

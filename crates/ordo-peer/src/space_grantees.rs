@@ -30,7 +30,10 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::{sql_lit, Pool, PoolError};
 use serde_json::{json, Value};
 
@@ -483,6 +486,59 @@ pub async fn forget(pool: &Pool, space: &str) -> Result<(), PoolError> {
 
 fn fault(e: PoolError) -> ExecError {
     ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string())
+}
+
+/// `std.space.setGrantee` and `std.space.grantees`
+/// (`plan-federation-service-spaces.md` I2).
+pub fn specs() -> Vec<OpSpec> {
+    let param = |name: &str, ty: ParamTy| ParamSpec {
+        name: name.to_string(),
+        ty,
+        required: true,
+        bounds: None,
+    };
+    let base = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind,
+        params,
+        output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(match kind {
+            OpKind::Read => NotSyncable::NoAnchor,
+            _ => NotSyncable::NotARead,
+        }),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    vec![
+        base(
+            SET_GRANTEE,
+            OpKind::Write,
+            vec![
+                param("grantee", ParamTy::Text { max_len: Some(63) }),
+                param(
+                    "from",
+                    ParamTy::Text {
+                        max_len: Some(ordo_identity::principal::MAX_SPACE_LEN as u32),
+                    },
+                ),
+                param("on", ParamTy::Bool),
+            ],
+            &["grantee", "from", "on", "by", "at", "outcome"],
+        ),
+        base(
+            GRANTEES,
+            OpKind::Read,
+            Vec::new(),
+            &["grantee", "from", "on", "by", "at"],
+        ),
+    ]
 }
 
 #[cfg(test)]

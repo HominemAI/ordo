@@ -197,7 +197,8 @@ pub(crate) struct DoorLists {
     every_look: Duration,
     /// The lists that were stale at the last look.
     stale: Mutex<Vec<&'static str>>,
-    /// The replica this one left traffic to, as of the last look.
+    /// The replica this one left traffic to. Set when it leaves, and cleared
+    /// by the first look that finds it back.
     left_to: Mutex<Option<String>>,
 }
 
@@ -314,13 +315,13 @@ impl DoorLists {
         if self.watch.node.stale_lists(row, fresh_until) {
             self.watch.node.write().await;
         }
-        self.say_who_serves(pool, now).await;
+        let to = self.judge(pool).await.1;
+        self.say_who_serves(to, now);
     }
 
     /// Say it when this replica leaves traffic, and to which one. If that one
     /// serves nobody ([`TAKES_TRAFFIC`]), this is where it can be seen.
-    async fn say_who_serves(&self, pool: &Pool, now: u64) {
-        let to = self.judge(pool).await.1;
+    fn say_who_serves(&self, to: Option<String>, now: u64) {
         let before = {
             let mut left = self.left_to.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *left, to.clone())
@@ -367,9 +368,15 @@ impl DoorLists {
     }
 
     /// Whether this replica belongs in traffic now. The others are read only
-    /// when a list here is stale.
-    pub(crate) async fn traffic(&self, pool: &Pool) -> Traffic {
-        self.judge(pool).await.0
+    /// when a list here is stale. An answer that takes it out is said here
+    /// too: it can be back before the next look, and nothing would say that
+    /// it had left.
+    pub(crate) async fn traffic(&self, pool: &Pool, now: u64) -> Traffic {
+        let (traffic, to) = self.judge(pool).await;
+        if to.is_some() {
+            self.say_who_serves(to, now);
+        }
+        traffic
     }
 
     /// [`DoorLists::traffic`], and the replica it leaves to.

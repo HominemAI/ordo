@@ -909,7 +909,7 @@ impl Supervisor {
     /// door answers from.
     pub async fn traffic(&self) -> Traffic {
         match &self.lists {
-            Some(l) => l.traffic(&self.ctx.pool).await,
+            Some(l) => l.traffic(&self.ctx.pool, self.ctx.now()).await,
             None => Traffic::Fresh,
         }
     }

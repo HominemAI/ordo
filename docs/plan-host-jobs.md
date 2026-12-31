@@ -134,6 +134,7 @@ As built (`ordo-host/src/door_lists.rs`).
 - `ORDO_SERVE_WHEN_STALE` (off) keeps a stale replica in traffic regardless. The 503 text names it.
 - Any other job past the failure limit makes `/health/deep` `degraded` and is named there. It never causes a 503. Proven before the change: a failing `auth.ceremony.sweep` answered 503.
 - 2 security events for each episode, kind `door-list`: `stale` and `recovered`, in the deployment's stream. A replica that stops while stale writes no `recovered`.
+- `left-traffic` is written when a probe is first told that the replica left, or at the next look, whichever comes first. Only the look wrote it at first, so a replica that was back before the next look (5 s) had left with no record. Test: `a_replica_that_leaves_traffic_between_2_looks_says_so`.
 - "Serving correctly" is read as: ready by every other check, with all 4 lists fresh. The first build read it as alive with no stale list. A process that runs jobs only then counted as fresh, and the only door left traffic: a full outage (security review of PR 302).
 - A process whose `ORDO_WORKERS` leaves a refresh job out never counts as fresh for others. It is not watched for that list itself, so do not route traffic to it.
 - A replica that is killed still counts for up to 1 beat and 2 s.

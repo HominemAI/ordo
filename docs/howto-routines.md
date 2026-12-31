@@ -233,7 +233,7 @@ See `howto-pause.md` for what a pause is.
 
 ## Missed runs
 
-A scheduled run is missed when no server was up to start it, or when it could not be queued for a tenant.
+A scheduled run is missed when no server was up to start it, or when it could not be queued for a tenant. A routine on `every 1s` also misses one now and then on a healthy server, because the clock looks once a second and no more often.
 
 - **A missed run is recorded as skipped. It is not run late.**
 - The record is a row in the control database's `$routineskips`, with the reason `missed`.

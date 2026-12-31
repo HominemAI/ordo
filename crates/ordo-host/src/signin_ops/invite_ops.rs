@@ -55,6 +55,15 @@ pub const INVITE: &str = "std.space.invite";
 pub const INVITATIONS: &str = "std.space.invitations";
 pub const REVOKE_INVITATION: &str = "std.space.revokeInvitation";
 
+ordo_api::op_enum! {
+    /// The invitation ops.
+    enum InviteOp {
+        Invite => INVITE,
+        Invitations => INVITATIONS,
+        Revoke => REVOKE_INVITATION,
+    }
+}
+
 fn refused(why: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, why.into())
 }
@@ -94,13 +103,12 @@ impl InviteOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = InviteOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not an invitation command")))?;
         match op {
-            INVITE => self.invite(engine, space, bound, caller),
-            INVITATIONS => self.invitations(space),
-            REVOKE_INVITATION => self.revoke(space, bound, caller),
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not an invitation command"
-            ))),
+            InviteOp::Invite => self.invite(engine, space, bound, caller),
+            InviteOp::Invitations => self.invitations(space),
+            InviteOp::Revoke => self.revoke(space, bound, caller),
         }
     }
 
@@ -317,9 +325,9 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            INVITE,
+    let of = |op: InviteOp| match op {
+        InviteOp::Invite => spec(
+            op.name(),
             OpKind::Write,
             vec![
                 text("role", 32, false),
@@ -329,8 +337,8 @@ pub fn specs() -> Vec<OpSpec> {
             ],
             &["ticket", "expiresAt", "role", "outcome"],
         ),
-        spec(
-            INVITATIONS,
+        InviteOp::Invitations => spec(
+            op.name(),
             OpKind::Read,
             Vec::new(),
             &[
@@ -345,11 +353,12 @@ pub fn specs() -> Vec<OpSpec> {
                 "declinedAt",
             ],
         ),
-        spec(
-            REVOKE_INVITATION,
+        InviteOp::Revoke => spec(
+            op.name(),
             OpKind::Write,
             vec![text("id", 64, true)],
             &["id", "outcome"],
         ),
-    ]
+    };
+    InviteOp::ALL.map(of).into()
 }

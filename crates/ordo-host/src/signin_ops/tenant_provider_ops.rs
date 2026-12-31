@@ -31,6 +31,16 @@ use serde_json::{json, Map, Value};
 use crate::member_ops::{MemberOps, ROLES};
 use crate::platform_ops::PLATFORM_VERSION;
 
+ordo_api::op_enum! {
+    /// The four ops, in the order of their specs.
+    enum ProviderOp {
+        Add => ADD,
+        Update => UPDATE,
+        Retire => RETIRE,
+        List => LIST,
+    }
+}
+
 /// The tenants' own connections, as the host serves them.
 pub struct TenantConnections {
     /// `ORDO_AUTH_TENANT_PROVIDERS`.
@@ -284,14 +294,13 @@ impl TenantConnections {
                  (ORDO_AUTH_METHODS and ORDO_AUTH_<NAME>_*), not through a tenant's connection",
             ));
         }
+        let op = ProviderOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a tenant connection op")))?;
         match op {
-            ADD => self.add(space, bound, caller).await,
-            UPDATE => self.update(space, bound, caller).await,
-            RETIRE => self.retire(space, bound, caller).await,
-            LIST => self.list(space).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a tenant connection op"
-            ))),
+            ProviderOp::Add => self.add(space, bound, caller).await,
+            ProviderOp::Update => self.update(space, bound, caller).await,
+            ProviderOp::Retire => self.retire(space, bound, caller).await,
+            ProviderOp::List => self.list(space).await,
         }
     }
 
@@ -641,10 +650,13 @@ pub fn specs() -> Vec<OpSpec> {
             text("role", 32, false),
         ]
     };
-    vec![
-        spec(ADD, OpKind::Write, settings(true, true, true)),
-        spec(UPDATE, OpKind::Write, settings(true, false, false)),
-        spec(RETIRE, OpKind::Write, vec![text("name", 32, true)]),
-        spec(LIST, OpKind::Read, Vec::new()),
-    ]
+    ProviderOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            ProviderOp::Add => spec(op.name(), OpKind::Write, settings(true, true, true)),
+            ProviderOp::Update => spec(op.name(), OpKind::Write, settings(true, false, false)),
+            ProviderOp::Retire => spec(op.name(), OpKind::Write, vec![text("name", 32, true)]),
+            ProviderOp::List => spec(op.name(), OpKind::Read, Vec::new()),
+        })
+        .collect()
 }

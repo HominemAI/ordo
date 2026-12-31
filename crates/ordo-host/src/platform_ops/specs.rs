@@ -62,28 +62,51 @@ pub fn specs() -> Vec<OpSpec> {
     .chain(crate::exit_ops::specs())
     .chain(crate::attest_ops::specs())
     .chain(crate::bucket_ops::specs())
-    .chain(crate::apply_op::specs())
-    .chain(crate::reap_op::specs())
-    .chain(crate::tenant_ops::specs())
-    .chain(crate::member_ops::specs())
+    .chain(of_family(Family::Apply))
+    .chain(of_family(Family::Reap))
+    .chain(of_family(Family::TenantCreate))
+    .chain(of_family(Family::Members))
     .chain(crate::release_ops::specs())
     .chain(person_specs())
     .chain(crate::pause::specs())
-    .chain(crate::tenant_providers::specs())
+    .chain(of_family(Family::TenantProviders))
     .chain(crate::consent::specs())
-    .chain(crate::profile_ops::specs())
+    .chain(of_family(Family::Profiles))
     .chain(crate::deploy_ops::specs())
-    .chain(crate::peer_ops::specs())
-    .chain(crate::clones::specs())
-    .chain(crate::branches::specs())
-    .chain(crate::rehearsals::specs())
-    .chain(crate::window_ops::specs())
-    .chain(crate::tenant_builds::specs())
+    .chain(of_family(Family::Peers))
+    .chain(of_family(Family::Clones))
+    .chain(of_family(Family::Branches))
+    .chain(of_family(Family::Rehearsals))
+    .chain(of_family(Family::Windows))
+    .chain(of_family(Family::TenantBuilds))
     .chain(crate::revoked_moves::specs())
-    .chain(crate::people_ops::specs())
-    .chain(Family::ALL.into_iter().flat_map(of_family))
+    .chain(of_family(Family::People))
+    .chain(
+        Family::ALL
+            .into_iter()
+            .filter(|f| !PLACED.contains(f))
+            .flat_map(of_family),
+    )
     .collect()
 }
+
+/// The families [`specs`] lists by name, at the place their specs hold in
+/// the served order (`specs.snapshot`), between families not declared yet.
+const PLACED: [Family; 13] = [
+    Family::Apply,
+    Family::Reap,
+    Family::TenantCreate,
+    Family::Members,
+    Family::TenantProviders,
+    Family::Profiles,
+    Family::Peers,
+    Family::Clones,
+    Family::Branches,
+    Family::Rehearsals,
+    Family::Windows,
+    Family::TenantBuilds,
+    Family::People,
+];
 
 /// The specs of one declared family ([`super::families`]).
 pub(super) fn of_family(family: Family) -> Vec<OpSpec> {
@@ -111,6 +134,19 @@ pub(super) fn of_family(family: Family) -> Vec<OpSpec> {
         Family::Settings => crate::settings::specs(),
         Family::Quotas => crate::quotas::specs(),
         Family::SecurityRecord => crate::security_record::specs(),
+        Family::Apply => crate::apply_op::specs(),
+        Family::Clones => crate::clones::specs(),
+        Family::Branches => crate::branches::specs(),
+        Family::Reap => crate::reap_op::specs(),
+        Family::TenantCreate => crate::tenant_ops::specs(),
+        Family::Members => crate::member_ops::specs(),
+        Family::TenantProviders => crate::tenant_providers::specs(),
+        Family::Profiles => crate::profile_ops::specs(),
+        Family::People => crate::people_ops::specs(),
+        Family::Peers => crate::peer_ops::specs(),
+        Family::Rehearsals => crate::rehearsals::specs(),
+        Family::Windows => crate::window_ops::specs(),
+        Family::TenantBuilds => crate::tenant_builds::specs(),
     }
 }
 

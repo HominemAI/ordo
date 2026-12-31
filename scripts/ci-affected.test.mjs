@@ -237,6 +237,16 @@ const cases = [
     want: { identity_e2e: 'true', crates: ' ordo-identity-service ', console_e2e: 'false' },
   },
   {
+    name: 'the script that writes the examples\' clients again',
+    files: ['scripts/examples-generated.sh'],
+    want: { generated: 'true', rest: 'false', examples: '' },
+  },
+  {
+    name: 'an example\'s program: its generated client',
+    files: ['examples/shopfront/shopfront.ordo'],
+    want: { generated: 'true', examples: ' shopfront ' },
+  },
+  {
     name: 'the upgrade script',
     files: ['scripts/upgrade-continuity.sh'],
     want: { upgrade: 'true', rest: 'false' },

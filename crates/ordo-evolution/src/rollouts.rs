@@ -86,7 +86,22 @@ pub const FINISH: &str = "std.deployment.rollout.finish";
 /// Hold one tenant's moves, or lift the hold.
 pub const HOLD: &str = "std.deployment.rollout.hold";
 
-pub const OPS: [&str; 8] = [START, STATUS, RESUME, SKIP, RETRY, ABORT, FINISH, HOLD];
+ordo_api::op_enum! {
+    /// The 8 ops. [`execute`] matches on it with no catch-all, so an op with
+    /// no arm does not compile.
+    pub enum RolloutOp {
+        Start => START,
+        Status => STATUS,
+        Resume => RESUME,
+        Skip => SKIP,
+        Retry => RETRY,
+        Abort => ABORT,
+        Finish => FINISH,
+        Hold => HOLD,
+    }
+}
+
+pub const OPS: [&str; 8] = RolloutOp::NAMES;
 
 /// The rollout row naming the deployment's own space (§1.14, Q4). A
 /// tenant's id never starts with `$`.
@@ -4247,8 +4262,10 @@ pub async fn execute(
             .await
             .map(|s| s.map(|s| s.to_json()).unwrap_or(Value::Null))
     };
-    match name {
-        START => {
+    let op = RolloutOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not a rollout op")))?;
+    match op {
+        RolloutOp::Start => {
             const WHAT: &str = "the rollout was not started";
             let strategy = match text("strategy") {
                 None => None,
@@ -4330,7 +4347,7 @@ pub async fn execute(
                 .await
                 .map_err(|e| e.to_exec_error("the rollout started and could not be read"))
         }
-        STATUS => {
+        RolloutOp::Status => {
             let s = rollouts
                 .status(int("id"))
                 .await
@@ -4340,7 +4357,7 @@ pub async fn execute(
                 None => json!({ "id": null, "state": null, "tenants": [] }),
             })
         }
-        RESUME => {
+        RolloutOp::Resume => {
             let r = rollouts
                 .resume(now)
                 .await
@@ -4355,7 +4372,7 @@ pub async fn execute(
                 .await
                 .map_err(|e| e.to_exec_error("the rollout could not be read"))
         }
-        SKIP => {
+        RolloutOp::Skip => {
             let tenant = text("tenant").unwrap_or_default();
             let (r, t) = rollouts
                 .skip(tenant, caller, text("reason"), now)
@@ -4371,7 +4388,7 @@ pub async fn execute(
                 "rollout": r.id, "tenant": t.space, "state": t.state.as_str(), "reason": t.reason,
             }))
         }
-        RETRY => {
+        RolloutOp::Retry => {
             let tenant = text("tenant").unwrap_or_default();
             let done = rollouts
                 .retry(tenant, now)
@@ -4396,7 +4413,7 @@ pub async fn execute(
                 }
             })
         }
-        ABORT => {
+        RolloutOp::Abort => {
             let r = rollouts
                 .abort(text("reason").unwrap_or_default(), now)
                 .await
@@ -4411,7 +4428,7 @@ pub async fn execute(
                 .await
                 .map_err(|e| e.to_exec_error("the rollout could not be read"))
         }
-        FINISH => {
+        RolloutOp::Finish => {
             let r = rollouts
                 .finish(&ops.home, caller, text("reason"), now)
                 .await
@@ -4426,7 +4443,7 @@ pub async fn execute(
                 .await
                 .map_err(|e| e.to_exec_error("the rollout could not be read"))
         }
-        HOLD => {
+        RolloutOp::Hold => {
             let tenant = text("tenant").unwrap_or_default();
             let clear = bound
                 .0
@@ -4466,9 +4483,6 @@ pub async fn execute(
                     "at": null }),
             })
         }
-        other => Err(ExecError::internal(format!(
-            "`{other}` is not a rollout op"
-        ))),
     }
 }
 

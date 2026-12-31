@@ -849,6 +849,7 @@ impl<'t> Parser<'t> {
                     hh,
                     mm,
                     ss,
+                    us: 0,
                     span: t.span,
                 })
             }

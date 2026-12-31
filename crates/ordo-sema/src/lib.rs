@@ -49,6 +49,7 @@ use ordo_schema::{FieldTy, Schema};
 
 pub mod ir;
 mod prune;
+pub mod rounding;
 
 pub use ir::{BCond, BExpr, Cte, From, Group, Join, OutField, Query, Sort, SourceJoin};
 
@@ -1186,7 +1187,7 @@ pub struct Binder<'a> {
     /// happens to compose.
     provenance: Provenance,
     /// The execution clock `since` windows anchor to — see [`Clock`].
-    clock: (i32, u8, u8),
+    clock: Clock,
     /// Compile no guard at all, in this body or any callee. Set only by
     /// [`bind_op_body_only`], whose query is never run: it exists so the
     /// field-scope manifest can tell what the op's own pipeline reads from
@@ -1204,7 +1205,7 @@ pub struct Binder<'a> {
 ///
 /// DL §5: *"`since` anchors to execution time — the same op returns
 /// different rows tomorrow."* The engine folds it at BIND time into an exact
-/// date literal, so no `NOW()` ever reaches SQL and a plan stays
+/// date or datetime literal, so no `NOW()` ever reaches SQL and a plan stays
 /// reproducible; that part was always right. What was missing is that
 /// **nothing supplied one**. All eight `Binder` construction sites hard-coded
 /// the conformance corpus's pinned date, including the one the executor calls
@@ -1216,19 +1217,36 @@ pub struct Binder<'a> {
 /// is precisely the shape of the bug: the wrong answer, available without
 /// anyone choosing it. A test that wants the pinned date now says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Clock(pub (i32, u8, u8));
+pub struct Clock {
+    /// The UTC day: the anchor of a window over a `date`.
+    pub day: (i32, u8, u8),
+    /// The second in it: with the day, the anchor over a `datetime`.
+    pub second: u32,
+}
 
 impl Clock {
     /// The date the conformance corpus pins (§2.4 stage 3). Deliberately
     /// named rather than written as a literal at each site, so a reader can
     /// tell "this test wants the fixed date" from "somebody forgot".
-    pub const CORPUS: Clock = Clock((2026, 5, 1));
+    pub const CORPUS: Clock = Clock::at(2026, 5, 1);
 
+    /// The start of a day.
     pub const fn at(y: i32, m: u8, d: u8) -> Clock {
-        Clock((y, m, d))
+        Clock {
+            day: (y, m, d),
+            second: 0,
+        }
     }
 
-    /// The real execution date, UTC.
+    /// An instant, in seconds since 1970.
+    pub fn from_unix(secs: u64) -> Clock {
+        Clock {
+            day: temporal::civil_from_days((secs / 86_400) as i64),
+            second: (secs % 86_400) as u32,
+        }
+    }
+
+    /// The real execution instant, UTC.
     ///
     /// Civil arithmetic rather than a time crate: [`temporal::civil_from_days`] is
     /// already here for `since`'s own shifting, and the platform's one
@@ -1239,9 +1257,9 @@ impl Clock {
     pub fn now() -> Clock {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
+            .map(|d| d.as_secs())
             .unwrap_or(0);
-        Clock(temporal::civil_from_days(secs.div_euclid(86_400)))
+        Clock::from_unix(secs)
     }
 }
 
@@ -1263,7 +1281,7 @@ pub fn bind(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     b.pipeline(pl, &ParamEnv::new()).map(|q| pruned(q, schema))
 }
@@ -1329,7 +1347,7 @@ pub fn whole_guard_cond_at(
         // `since` is a STEP, and neither a guard atom nor a write
         // right-hand side can contain one — so no window is folded
         // on this path and the value cannot reach a plan.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     if let Some(id) = caller {
@@ -1412,17 +1430,24 @@ pub fn write_value_expr(
     entity: &str,
     value: &Expr,
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<MoneyParam>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
-    read_money(params, money, &|money| {
-        write_value_as(schema, entity, value, params, money, caller, declared)
+    read_money(params, money, &|reading| {
+        // Two money parameters of different places are not made to meet by
+        // reading both as numbers: that sum is a decimal that would fit.
+        let as_numbers = params
+            .iter()
+            .any(|(n, _)| money(n).is_some() && reading(n).is_none());
+        write_value_as(
+            schema, entity, value, params, reading, caller, declared, as_numbers,
+        )
     })
 }
 
-/// The places of a parameter read as money, by name.
-type MoneyPlaces<'a> = dyn Fn(&str) -> Option<u8> + 'a;
+/// Which parameters are read as money, by name.
+type AsMoney<'a> = dyn Fn(&str) -> Option<MoneyParam> + 'a;
 
 /// **How a write reads its money parameters**, in a value and in a
 /// condition: as money of their declared places, as a money field holding
@@ -1440,26 +1465,101 @@ type MoneyPlaces<'a> = dyn Fn(&str) -> Option<u8> + 'a;
 /// wrote an amount.
 fn read_money<T>(
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<MoneyParam>,
-    bind: &dyn Fn(&MoneyPlaces<'_>) -> Result<T, SemaError>,
+    money: &AsMoney<'_>,
+    bind: &dyn Fn(&AsMoney<'_>) -> Result<T, SemaError>,
 ) -> Result<T, SemaError> {
-    let part = |name: &str| match money(name) {
-        Some(MoneyParam::Part(p)) => Some(p),
-        _ => None,
-    };
-    let every = |name: &str| match money(name) {
-        Some(MoneyParam::Part(p) | MoneyParam::Declared(p)) => Some(p),
-        None => None,
-    };
-    match bind(&every) {
-        Err(why)
-            if why.code != "implicit_rounding"
-                && params.iter().any(|(n, _)| part(n) != every(n)) =>
-        {
-            bind(&part).map_err(|_| why)
+    let declared = |name: &str| matches!(money(name), Some(MoneyParam::Declared(_)));
+    match bind(money) {
+        Err(why) if why.code != "implicit_rounding" && params.iter().any(|(n, _)| declared(n)) => {
+            bind(&|name| money(name).filter(|_| !declared(name))).map_err(|_| why)
         }
         read => read,
     }
+}
+
+/// [`read_money`] of a condition. Where neither reading fits the whole of it,
+/// each clause takes its own: `mod($a, 3) == price and p2 > $y`.
+fn read_money_by_clause<T>(
+    params: &[(String, Expr)],
+    money: &AsMoney<'_>,
+    bind: &dyn Fn(&AsMoney<'_>) -> Result<T, SemaError>,
+) -> Result<T, SemaError> {
+    let by_clause = |name: &str| match money(name) {
+        Some(MoneyParam::Declared(p)) => Some(MoneyParam::ByClause(p)),
+        other => other,
+    };
+    read_money(params, money, bind).or_else(|why| bind(&by_clause).map_err(|_| why))
+}
+
+/// What a sealed field seals: the text Postgres prints for the value in an
+/// open column, so an opened value is decoded as an open one is. Money is its
+/// minor units and a duration its count, as their columns hold them. A
+/// decimal has exactly the field's places, so `10.5` and `10.500` are one key,
+/// and `-0.0` is `0`. `None`: null, which seals nothing. `Err`: a decimal with
+/// more places than the field, which is refused as an open one is.
+///
+/// A sealed key's digest is taken over this text on every path: the write that
+/// stores it, and the condition that looks for it.
+pub fn sealed_text(ty: ScalarTy, v: &CreateVal) -> Result<Option<String>, String> {
+    let decimal = |digits: &str, p: u8| {
+        ordo_syntax::numeric::at_places(digits, p).ok_or_else(|| {
+            format!(
+                "`{digits}` does not fit `decimal({p})`; storing it would round, and nothing \
+                 rounds implicitly. Write `round(x, {p})`"
+            )
+        })
+    };
+    Ok(Some(match v {
+        CreateVal::Null => return Ok(None),
+        CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
+        CreateVal::Bool(b) => b.to_string(),
+        CreateVal::Int(n) => match ty {
+            ScalarTy::Decimal(p) => decimal(&n.to_string(), p)?,
+            _ => n.to_string(),
+        },
+        CreateVal::Decimal(d) => match ty {
+            ScalarTy::Decimal(p) => decimal(d, p)?,
+            _ => d.clone(),
+        },
+    }))
+}
+
+/// What the name of a parameter an author declared money is bound under a
+/// second time, as the number it was written as ([`read_money_by_clause`]). No
+/// parameter can be declared with a space in its name.
+const NUMBER: &str = " as a number";
+
+/// Bind one parameter as `money` says, and a [`MoneyParam::ByClause`] under
+/// [`NUMBER`] too.
+fn bind_param(
+    env: &mut ParamEnv,
+    name: &str,
+    value: Expr,
+    ty: ScalarTy,
+    money: Option<MoneyParam>,
+    span: Span,
+) -> Result<(), SemaError> {
+    let places = money.map(MoneyParam::places);
+    if let Some(MoneyParam::ByClause(_)) = money {
+        let number = param_lit(value.clone(), ty, None, span)?;
+        env.insert(format!("{name}{NUMBER}"), number);
+    }
+    env.insert(name.to_string(), param_lit(value, ty, places, span)?);
+    Ok(())
+}
+
+/// `env` with each money parameter as the number it was written as. `None`:
+/// it holds none.
+fn numbers(env: &ParamEnv) -> Option<ParamEnv> {
+    let mut read = env.clone();
+    let mut any = false;
+    for (name, number) in env {
+        if let Some(name) = name.strip_suffix(NUMBER) {
+            read.insert(name.to_string(), number.clone());
+            any = true;
+        }
+    }
+    any.then_some(read)
 }
 
 /// A bound parameter. One read as money is money in arithmetic, as a money
@@ -1480,18 +1580,31 @@ pub enum MoneyParam {
     Part(u8),
     /// One an author declared `money(p)`.
     Declared(u8),
+    /// The same one while each clause of a condition is read on its own
+    /// ([`read_money_by_clause`]).
+    ByClause(u8),
+}
+
+impl MoneyParam {
+    fn places(self) -> u8 {
+        let (MoneyParam::Part(p) | MoneyParam::Declared(p) | MoneyParam::ByClause(p)) = self;
+        p
+    }
 }
 
 /// [`write_value_expr`] under one reading: `money` answers the places of a
 /// parameter bound as money, and any other is typed by its literal.
+/// `as_numbers`: a money parameter is one of the others.
+#[allow(clippy::too_many_arguments)]
 fn write_value_as(
     schema: &Schema,
     entity: &str,
     value: &Expr,
     params: &[(String, Expr)],
-    money: &MoneyPlaces<'_>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     declared: ScalarTy,
+    as_numbers: bool,
 ) -> Result<WriteValue, SemaError> {
     let span = value.span();
     if schema.entity(entity).is_none() {
@@ -1514,7 +1627,7 @@ fn write_value_as(
         },
         // `since` is a STEP; a write right-hand side cannot contain one, so
         // no window is folded here and no date can reach the statement.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     for (name, v) in params {
@@ -1532,7 +1645,14 @@ fn write_value_as(
                 format!("`${name}` is bound to something that is not a value"),
             )
         })?;
-        env.insert(name.clone(), param_lit(v, ty, money(name), span)?);
+        // `0.50` and `0.5` are one value, so they have one type.
+        let ty = match &v {
+            Expr::DecimalLit { digits, .. } => ordo_syntax::numeric::significant_places(digits)
+                .and_then(|p| u8::try_from(p).ok())
+                .map_or(ty, ScalarTy::Decimal),
+            _ => ty,
+        };
+        bind_param(&mut env, name, v, ty, money(name), span)?;
     }
     if let Some(id) = caller {
         env.insert(
@@ -1589,6 +1709,36 @@ fn write_value_as(
             span,
             "a write's right-hand side is a per-row value, and an aggregate needs rows to \
              aggregate over — DL §11 declines inter-row computation",
+        ));
+    }
+    let decimal_into_whole = matches!(bound.ty(), ScalarTy::Decimal(_))
+        && matches!(declared, ScalarTy::Money(_) | ScalarTy::Int);
+    // Two moneys multiply to a plain number, which no money or `int` takes on
+    // its own at any places (ruled 2026-10-05).
+    let is_money = |x: &Expr| match x {
+        Expr::Path { segments, .. } if segments.len() == 1 => schema
+            .entity(entity)
+            .and_then(|e| e.field(&segments[0].name))
+            .is_some_and(|f| matches!(f.ty.value_ty(), ScalarTy::Money(_))),
+        Expr::Param { name, .. } => money(name).is_some(),
+        _ => false,
+    };
+    if decimal_into_whole && rounding::money_degree(value, &is_money) >= 2 {
+        return Err(err(
+            "implicit_rounding",
+            span,
+            rounding::message(&rounding::DecimalFrom::Moneys, declared),
+        ));
+    }
+    if as_numbers
+        && decimal_into_whole
+        && !matches!(&bound, BExpr::Fn { name, .. } if name == "round")
+        && !is_numeric_lit(&bound)
+    {
+        return Err(err(
+            "implicit_rounding",
+            span,
+            rounding::message(&rounding::decimal_from(&bound), declared),
         ));
     }
     let bound = fit_slot(bound, declared, span)?;
@@ -1658,7 +1808,7 @@ pub fn guard_filter_query(
         // `since` is a STEP, and neither a guard atom nor a write
         // right-hand side can contain one — so no window is folded
         // on this path and the value cannot reach a plan.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     if let Some(id) = caller {
@@ -1763,7 +1913,7 @@ pub fn release_query(
         provenance: Provenance::Caller,
         caller: Caller::Slot,
         // No step in a guard walk can fold a window.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     env.insert(
@@ -1962,7 +2112,7 @@ pub fn create_write_query(
         // `since` is a STEP, and neither a guard atom nor a write
         // right-hand side can contain one — so no window is folded
         // on this path and the value cannot reach a plan.
-        clock: Clock::CORPUS.0,
+        clock: Clock::CORPUS,
     };
     let mut env = ParamEnv::new();
     env.insert(
@@ -2485,7 +2635,7 @@ fn woken_binder<'a>(
         // `Slot` rather than `Anonymous` because `Anonymous` means "every
         // guard false", and no arm of `Provenance` wants that.
         caller: Caller::Slot,
-        clock: clock.0,
+        clock,
     }
 }
 
@@ -2522,7 +2672,7 @@ pub fn bind_write_range(
     entity: &str,
     cond: &Condition,
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<MoneyParam>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     clock: Clock,
 ) -> Result<Query, SemaError> {
@@ -2545,7 +2695,7 @@ pub fn bind_write_range(
         steps: Vec::new(),
         span,
     };
-    read_money(params, money, &|money| {
+    read_money_by_clause(params, money, &|money| {
         bind_source(schema, registry, &pl, params, money, caller, clock, true)
     })
 }
@@ -2556,7 +2706,7 @@ fn bind_source(
     registry: &Registry,
     pl: &Pipeline,
     params: &[(String, Expr)],
-    money: &MoneyPlaces<'_>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     clock: Clock,
     source_holds_values: bool,
@@ -2573,7 +2723,7 @@ fn bind_source(
             )
         })?;
         let span = value.span();
-        env.insert(name.clone(), param_lit(value, ty, money(name), span)?);
+        bind_param(&mut env, name, value, ty, money(name), span)?;
     }
     let mut b = Binder {
         schema,
@@ -2589,7 +2739,7 @@ fn bind_source(
             Some(_) => Caller::Slot,
             None => Caller::Anonymous,
         },
-        clock: clock.0,
+        clock,
     };
     if let Some(id) = caller {
         env.insert(
@@ -2640,7 +2790,7 @@ pub fn bind_with_params(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     b.pipeline(pl, &env).map(|q| pruned(q, schema))
 }
@@ -2700,7 +2850,7 @@ pub fn bind_op_generic(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     let mut env = ParamEnv::new();
     // The session's binding, as a slot. `Caller::Slot` is this binder's
@@ -2773,7 +2923,7 @@ pub fn bind_op_body_only(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     let mut env = ParamEnv::new();
     env.insert(
@@ -2830,7 +2980,7 @@ pub fn bind_op(
         source_holds_values: false,
         provenance: Provenance::Caller,
         caller: Caller::default(),
-        clock: clock.0,
+        clock,
     };
     let env = b.param_env(op, &[], op.span)?;
     b.unguarded = op.flags.unguarded;
@@ -6261,6 +6411,55 @@ impl<'a> Binder<'a> {
 
     // ── expressions and conditions ───────────────────────────────────────
 
+    /// The text a literal beside the sealed `entity.field` was sealed as.
+    fn sealed_literal(
+        &self,
+        entity: &str,
+        field: &str,
+        value: BExpr,
+        span: Span,
+    ) -> Result<String, SemaError> {
+        let refused = || {
+            err(
+                "sealed_unsupported",
+                span,
+                "blind-index equality compares against a value or `null`",
+            )
+        };
+        let ty = self
+            .schema
+            .entity(entity)
+            .and_then(|e| e.field(field))
+            .map(|f| f.ty.value_ty())
+            .ok_or_else(refused)?;
+        if !matches!(value, BExpr::Lit { .. }) {
+            return Err(refused());
+        }
+        let BExpr::Lit { value, .. } = fit_slot(value, ty, span)? else {
+            return Err(refused());
+        };
+        let held = match fold_neg_lit(&value) {
+            Expr::IntLit { value, .. } => {
+                CreateVal::Int(i64::try_from(value).map_err(|_| refused())?)
+            }
+            Expr::DurationLit { n, unit, .. } => match ty {
+                ScalarTy::Duration(to) => CreateVal::Int(
+                    ordo_schema::ddl::convert_duration(i128::from(n), unit, to)
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or_else(refused)?,
+                ),
+                _ => return Err(refused()),
+            },
+            Expr::DecimalLit { digits, .. } => CreateVal::Decimal(digits),
+            Expr::BoolLit { value, .. } => CreateVal::Bool(value),
+            Expr::DateLit { y, m, d, .. } => CreateVal::Text(format!("{y:04}-{m:02}-{d:02}")),
+            at => CreateVal::Text(at.instant_text().ok_or_else(refused)?),
+        };
+        sealed_text(ty, &held)
+            .map_err(|why| err("implicit_rounding", span, why))?
+            .ok_or_else(refused)
+    }
+
     /// The blind-index path for a sealed-indexed field under `==`. Returns
     /// None when the condition is not that shape (and the ordinary path —
     /// including the sealed refusal — proceeds).
@@ -6359,16 +6558,13 @@ impl<'a> Binder<'a> {
                 },
             }));
         }
-        let BExpr::Lit {
-            value: Expr::StrLit { value, .. },
-            ..
-        } = r
-        else {
-            return Err(err(
-                "sealed_unsupported",
-                span,
-                "blind-index equality compares against a text value or `null`",
-            ));
+        let value = match r {
+            BExpr::Lit {
+                value: Expr::StrLit { value, .. },
+                ..
+            } => value,
+            // Any other value digests as the text a write sealed for it.
+            r => self.sealed_literal(&entity, &field, r, span)?,
         };
         // The SITE, not the digest. Normalization is a schema fact and
         // travels with it; the executor applies it and then HMACs, behind
@@ -6822,7 +7018,33 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Bind a condition. Under [`MoneyParam::ByClause`], a clause whose money
+    /// reading is refused reads its parameters as numbers, and no other does.
     fn cond(
+        &mut self,
+        c: &Condition,
+        scope: &Scope,
+        q: &mut Query,
+        env: &ParamEnv,
+    ) -> Result<BCond, SemaError> {
+        let joined = matches!(
+            c,
+            Condition::And { .. } | Condition::Or { .. } | Condition::Not { .. }
+        );
+        let Some(numbers) = (!joined).then(|| numbers(env)).flatten() else {
+            return self.cond_as(c, scope, q, env);
+        };
+        let before = q.clone();
+        match self.cond_as(c, scope, q, env) {
+            Err(why) if why.code != "implicit_rounding" => {
+                *q = before;
+                self.cond_as(c, scope, q, &numbers).map_err(|_| why)
+            }
+            read => read,
+        }
+    }
+
+    fn cond_as(
         &mut self,
         c: &Condition,
         scope: &Scope,
@@ -6967,29 +7189,54 @@ impl<'a> Binder<'a> {
                         "`since` takes a duration literal",
                     ));
                 };
-                let anchor = temporal::check_written(ScalarTy::Date, dur)
-                    .ok()
-                    .and_then(|()| temporal::shift_date(self.clock, -i128::from(*n), *unit))
-                    .ok_or_else(|| {
-                        err(
-                            "unsupported",
-                            *span,
-                            "`since` over sub-day units needs a datetime clock (not in this slice)",
-                        )
-                    })?;
-                let (ay, am, ad) = anchor;
-                BCond::Cmp {
-                    op: ordo_syntax::CmpOp::Ge,
-                    lhs,
-                    rhs: BExpr::Lit {
+                let ty = lhs.ty();
+                if !matches!(ty, ScalarTy::Date | ScalarTy::Datetime) {
+                    return Err(err(
+                        "argument_type_mismatch",
+                        *span,
+                        format!(
+                            "`since` takes a `date` or a `datetime`, and this is `{}`",
+                            ty.spelled()
+                        ),
+                    ));
+                }
+                let outside = || {
+                    err(
+                        "invalid_binding_expr",
+                        *span,
+                        "this window starts before the year 1: write a shorter one",
+                    )
+                };
+                // Whole days start at midnight, on a `datetime` too: a daily
+                // routine reads a day that overlaps the last one, however
+                // late it runs. Only a window that is not whole days rolls
+                // from the instant, and a `date` has none.
+                let days = temporal::check_written(ScalarTy::Date, dur);
+                let (from, n) = (self.clock.day, -i128::from(*n));
+                let rhs = if ty == ScalarTy::Date || days.is_ok() {
+                    days.map_err(|why| time_refused(why, *span))?;
+                    let (y, m, d) = temporal::shift_date(from, n, *unit).ok_or_else(outside)?;
+                    BExpr::Lit {
                         value: Expr::DateLit {
-                            y: ay,
-                            m: am,
-                            d: ad,
+                            y,
+                            m,
+                            d,
                             span: *span,
                         },
                         ty: ScalarTy::Date,
-                    },
+                    }
+                } else {
+                    let us = u64::from(self.clock.second) * 1_000_000;
+                    let at = temporal::shift_datetime(from, us, n, *unit).ok_or_else(outside)?;
+                    BExpr::Lit {
+                        value: instant(at, *span),
+                        ty,
+                    }
+                };
+                BCond::Cmp {
+                    op: ordo_syntax::CmpOp::Ge,
+                    lhs,
+                    rhs,
                 }
             }
             Condition::Under { expr, id, span } | Condition::Above { expr, id, span } => {
@@ -7096,6 +7343,21 @@ fn duration_footing(l: BExpr, r: BExpr, span: Span) -> Result<(BExpr, BExpr), Se
     Ok((l, r))
 }
 
+/// A day and the microsecond in it, as a literal.
+fn instant(((y, m, d), us): ((i32, u8, u8), u64), span: Span) -> Expr {
+    let s = us / 1_000_000;
+    Expr::DatetimeLit {
+        y,
+        m,
+        d,
+        hh: (s / 3600) as u8,
+        mm: (s % 3600 / 60) as u8,
+        ss: (s % 60) as u8,
+        us: (us % 1_000_000) as u32,
+        span,
+    }
+}
+
 /// `$today + 7d` with both sides known: the literal Postgres would answer.
 fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<Expr, SemaError> {
     let refuse = |why: &str| err("invalid_binding_expr", span, why.to_string());
@@ -7120,7 +7382,7 @@ fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<
     let outside = || {
         refuse(
             "the result is not a value a literal can write: a date or a datetime runs from the \
-             year 1 to 9999, in whole seconds",
+             year 1 to 9999",
         )
     };
     match from {
@@ -7135,20 +7397,13 @@ fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<
             hh,
             mm,
             ss,
+            us,
             ..
         } => {
-            let second = u32::from(*hh) * 3600 + u32::from(*mm) * 60 + u32::from(*ss);
-            let ((y, m, d), s) =
-                temporal::shift_datetime((*y, *m, *d), second, n, by).ok_or_else(outside)?;
-            Ok(Expr::DatetimeLit {
-                y,
-                m,
-                d,
-                hh: (s / 3600) as u8,
-                mm: (s % 3600 / 60) as u8,
-                ss: (s % 60) as u8,
-                span,
-            })
+            let second = u64::from(*hh) * 3600 + u64::from(*mm) * 60 + u64::from(*ss);
+            let us = second * 1_000_000 + u64::from(*us);
+            let at = temporal::shift_datetime((*y, *m, *d), us, n, by).ok_or_else(outside)?;
+            Ok(instant(at, span))
         }
         _ => Err(refuse("this arithmetic does not fold to a constant")),
     }
@@ -7330,9 +7585,9 @@ fn check_guard_lit_ty(
 /// The checks are the ones a parameter always had, and since 27ak (ruled 2026-10-04)
 /// the fit also converts: a numeric literal written in major units lands in
 /// a `money(p)` slot as whole minor units (`29.99` into `money(2)` is
-/// `2999`), an `int` expression is scaled by `10^p`, and an explicit
-/// `round(x, n)` with `n <= p` is scaled the same way. A literal finer than
-/// the places is `implicit_rounding`: storing it would round, and nothing
+/// `2999`), an `int` expression is scaled by `10^p`, and a decimal whose type
+/// has no more than `p` places is scaled the same way. One finer than the
+/// places is `implicit_rounding`: storing it would round, and nothing
 /// rounds implicitly (DL §2). This is antagonist finding 6 fixed by
 /// building the conversion the first spec promised, where 2026-08-12 fixed
 /// it by refusing the literal.
@@ -7393,25 +7648,24 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
         // above.
         (Money(p), Int | Decimal(_)) if is_numeric_lit(&value) => return money_lit(value, p, span),
         (Money(p), Int) => return Ok(scale_to_money(value, p)),
-        // An explicit `round(x, n)` with `n` no finer than the places is
-        // the conversion the author wrote; scaling it by `10^p` is exact.
-        (Money(p), Decimal(n)) if n <= p && is_round_call(&value) => {
-            return Ok(scale_to_money(value, p))
-        }
+        // Money without places is whole units and is stored as them, so the
+        // count is the amount. One with places does not say how the cents go.
+        (Int, Money(0)) if places_held(&value) == 0 => return Ok(coerce(value, Int)),
+        // A decimal with no more places than the slot loses nothing, so
+        // nothing has to say how it converts (ruled 2026-12-31). By type: a
+        // `decimal(4)` that holds 0.50 today may hold 0.0825 tomorrow.
+        (Money(p), Decimal(n)) if n <= p => return Ok(fitting_decimal(value, p, declared)),
+        (Int, Decimal(0)) => return Ok(fitting_decimal(value, 0, declared)),
         (Decimal(p), Int | Decimal(_)) if is_numeric_lit(&value) => {
             return decimal_lit(value, p, span)
         }
         (Decimal(p), Decimal(s) | Money(s)) if s <= p => return Ok(widen(value)),
         (Decimal(_), Int) => return Ok(value),
-        (Decimal(p), Decimal(s) | Money(s)) => {
+        (Decimal(_), Decimal(_) | Money(_)) => {
             return Err(err(
                 "implicit_rounding",
                 span,
-                format!(
-                    "a value with up to {s} places cannot land in a `decimal({p})` slot on \
-                     its own — say how it converts with `round(x, {p})`, `floor(x)` or \
-                     `ceil(x)`"
-                ),
+                rounding::message(&rounding::decimal_from(&value), declared),
             ))
         }
         _ => {}
@@ -7423,19 +7677,10 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
     // alternative is a compiler that silently drops digits exactly where
     // the cents are decided.
     if matches!(got, Decimal(_)) && matches!(declared, Money(_) | Int | Duration(_)) {
-        let places = match declared {
-            Money(p) if p > 0 => format!("`round(x, {p})`, "),
-            _ => String::new(),
-        };
         return Err(err(
             "implicit_rounding",
             span,
-            format!(
-                "a `decimal` cannot land in a `{}` slot on its own — division and \
-                 `avg` produce decimal at scale 12; write {places}`round(x, 0)`, \
-                 `floor(x)` or `ceil(x)` to say how it converts",
-                declared.spelled()
-            ),
+            rounding::message(&rounding::decimal_from(&value), declared),
         ));
     }
     let ok = got == declared
@@ -7559,10 +7804,6 @@ fn is_numeric_lit(e: &BExpr) -> bool {
     )
 }
 
-fn is_round_call(e: &BExpr) -> bool {
-    matches!(e, BExpr::Fn { name, .. } if name == "round")
-}
-
 fn lit_span(e: &BExpr) -> Option<Span> {
     match e {
         BExpr::Lit { value, .. } => Some(value.span()),
@@ -7636,6 +7877,75 @@ fn lit_text(e: &Expr) -> String {
         Expr::IntLit { value, .. } => value.to_string(),
         Expr::DecimalLit { digits, .. } => digits.clone(),
         _ => String::new(),
+    }
+}
+
+/// The most places a value typed `money` without places may have. A choice
+/// takes its first side's type, so `least(yen, rate)` and
+/// `cond(n > 1 -> yen, yen / 3)` are money and may answer a decimal.
+fn places_held(e: &BExpr) -> u8 {
+    let most = |of: &mut dyn Iterator<Item = &BExpr>| of.map(places_held).max().unwrap_or(0);
+    match e {
+        BExpr::Lit {
+            value: Expr::DecimalLit { digits, .. },
+            ..
+        } => ordo_syntax::numeric::significant_places(digits)
+            .and_then(|p| u8::try_from(p).ok())
+            .unwrap_or(u8::MAX),
+        BExpr::Neg { expr, .. } => places_held(expr),
+        BExpr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::Div => DIVISION_SCALE,
+            BinOp::Mul => places_held(lhs).saturating_add(places_held(rhs)),
+            BinOp::Add | BinOp::Sub => places_held(lhs).max(places_held(rhs)),
+        },
+        BExpr::Fn { name, args, .. } => match (name.as_str(), args.as_slice()) {
+            ("floor" | "ceil" | "int" | "length" | "hash" | "year" | "dow", _) => 0,
+            ("round", [_]) => 0,
+            ("round", [x, n]) => match n {
+                BExpr::Lit {
+                    value: Expr::IntLit { value, .. },
+                    ..
+                } => places_held(x).min(u8::try_from(*value).unwrap_or(0)),
+                _ => places_held(x),
+            },
+            _ => most(&mut args.iter()),
+        },
+        BExpr::Cond { arms, else_, .. } => {
+            most(&mut arms.iter().map(|(_, v)| v)).max(places_held(else_))
+        }
+        BExpr::Col { ty, .. } | BExpr::Param { ty, .. } | BExpr::Lit { ty, .. } => match ty {
+            ScalarTy::Int => 0,
+            ty => ty.places().unwrap_or(DIVISION_SCALE),
+        },
+        // An aggregate or a read of its own hides what it was made of.
+        other if other.ty() == ScalarTy::Int => 0,
+        _ => DIVISION_SCALE,
+    }
+}
+
+/// A decimal of at most `p` places as the whole units a `money(p)` or an
+/// `int` (`p` 0) stores: `x * 10^p`. It is exact; the `round` around it only
+/// makes the `numeric` the `bigint` the column holds.
+fn fitting_decimal(e: BExpr, p: u8, slot: ScalarTy) -> BExpr {
+    let whole = match p {
+        0 => e,
+        _ => BExpr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(e),
+            rhs: Box::new(BExpr::Lit {
+                value: Expr::IntLit {
+                    value: pow10(p),
+                    span: Span::new(0, 0, 0, 0),
+                },
+                ty: ScalarTy::Int,
+            }),
+            ty: ScalarTy::Decimal(p),
+        },
+    };
+    BExpr::Fn {
+        name: "round".into(),
+        args: vec![whole],
+        ty: slot,
     }
 }
 
@@ -7952,6 +8262,11 @@ pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
         {
             match ordo_syntax::parse_expr(value) {
                 Ok(v) if matches!(v, Expr::DatetimeLit { .. } | Expr::DurationLit { .. }) => v,
+                // `09:00:00.250Z`: a part of a second, which source does
+                // not write and a caller's clock does.
+                _ if declared == ScalarTy::Datetime => {
+                    Expr::parse_instant(value, span).unwrap_or_else(|| e.clone())
+                }
                 _ => e.clone(),
             }
         }
@@ -7989,8 +8304,8 @@ pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
 /// An instant as the text a caller sends it in (`2026-01-31T09:00:00Z`).
 /// None for any other value.
 pub fn instant_text(e: &Expr) -> Option<Expr> {
-    matches!(e, Expr::DatetimeLit { .. }).then(|| Expr::StrLit {
-        value: ordo_schema::diff::render_default(e),
+    e.instant_text().map(|value| Expr::StrLit {
+        value,
         span: e.span(),
     })
 }

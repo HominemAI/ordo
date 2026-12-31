@@ -374,7 +374,6 @@ The reference marks these as settled, lean or illustrative. The parser reads
 | `restock: duration = 7d` (bare `duration`) | DL 2 "Types" [settled], owed | `expected ( , duration declares its unit`; spell `duration(d)` |
 | `check assignee.org == customer.org` | DL 3 "check may walk refs" [settled], owed | `check_beyond_row`: a CHECK sees one row, the ref-walking form is owed. An op's condition cannot hold it (`invalid_binding_expr`), nor can a guard (`invalid_guard_walk`); a read can find the rows that break it (DL 3) |
 | `products[photo.mime, photo.size]` | DL 2 "Content types" [settled], owed | `not_a_ref`: `photo` is not a ref, so `.mime` has nothing to walk to |
-| `since 2h` on a `datetime` | DL 5 "since" [settled] | `unsupported`: sub-day `since` needs a datetime clock |
 | `patients(diagnosis == $d)` on a sealed field with no index | DL 3 "Sealed fields" | `sealed_unsupported`: `diagnosis` is sealed: the database holds only its ciphertext, so it cannot filter, sort, aggregate or compute on it (the message goes on to name what works). The fixture `market.ordo` op `giftOrders` shows the same line |
 
 ## Findings: the reference and the compiler disagree

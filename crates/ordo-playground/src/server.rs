@@ -178,7 +178,7 @@ pub fn forward(app: &App, req: &ForwardReq) -> Value {
     match f.compile(&req.source) {
         Err(e) => json!({ "error": e }),
         Ok(plan) => {
-            let (y, m, d) = CLOCK.0;
+            let (y, m, d) = CLOCK.day;
             let mut out = json!({
                 "cost": bound_info.as_ref().map(|(c, _)| c.clone()),
                 "rows_bound": bound_info.as_ref().map(|(_, b)| b.clone()),

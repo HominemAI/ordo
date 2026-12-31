@@ -18,7 +18,7 @@ supersedes the earlier POST-only ruling]:
 | `GET /op/{name}` | read ops, one shot; params in the query string |
 | `GET /op/{name}?live=1` | read ops, live subscription (SSE), live-capable only |
 | `POST /op/{name}` | write ops containing any `set` (incl. mixed set+del) |
-| `DELETE /op/{name}` | pure-`del` ops; params in the query string |
+| `DELETE /op/{name}` | pure-`del` ops; params in the query string, or in a JSON body as a `POST` sends them. Never in both (`invalid_param`). The clients send a body when a value is a list or a document, so 100 ids are not in a URL |
 | `GET /live` | one shared live stream (SSE) for many reads (§6.1) |
 | `POST /live/{stream}` | add one read to a shared stream (§6.1) |
 | `DELETE /live/{stream}/{key}` | drop one read from a shared stream (§6.1) |

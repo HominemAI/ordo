@@ -582,6 +582,7 @@
     "crates/ordo-sema/src/ir.rs",
     "crates/ordo-sema/src/lib.rs",
     "crates/ordo-sema/src/prune.rs",
+    "crates/ordo-sema/src/rounding.rs",
     "crates/ordo-signin/src/access_template.rs",
     "crates/ordo-signin/src/admission.rs",
     "crates/ordo-signin/src/ceremonies.rs",
@@ -2997,6 +2998,34 @@
       "expression": "std.deployment.resumeTenant",
       "symbol": "RESUME_TENANT",
       "id": "crates/ordo-host/src/pause/op_names.rs:operation-candidate:std.deployment.resumeTenant"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/platform_ops/families.rs",
+      "expression": "std.deployment.apply",
+      "symbol": "APPLY",
+      "id": "crates/ordo-host/src/platform_ops/families.rs:operation-candidate:std.deployment.apply"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/platform_ops/families.rs",
+      "expression": "std.deployment.branches",
+      "symbol": "BRANCHES",
+      "id": "crates/ordo-host/src/platform_ops/families.rs:operation-candidate:std.deployment.branches"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/platform_ops/families.rs",
+      "expression": "std.deployment.deleteBranch",
+      "symbol": "DELETE_BRANCH",
+      "id": "crates/ordo-host/src/platform_ops/families.rs:operation-candidate:std.deployment.deleteBranch"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/platform_ops/families.rs",
+      "expression": "std.deployment.setBranchSetting",
+      "symbol": "SET_SETTING",
+      "id": "crates/ordo-host/src/platform_ops/families.rs:operation-candidate:std.deployment.setBranchSetting"
     },
     {
       "kind": "operation-candidate",

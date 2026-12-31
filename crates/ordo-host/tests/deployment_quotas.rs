@@ -326,6 +326,29 @@ async fn the_deployment_owner_sets_and_reads_a_quota_and_each_change_is_recorded
     assert!(text.contains(DEPLOYMENT_OWNER), "who did it: {text}");
 }
 
+/// A name with no arm once ran the read and answered every quota.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_no_quota_op_is_refused_not_read() {
+    let h = harness("ordo_dq_unknown").await;
+    let ops = quotas::QuotaOps {
+        control: h.pool.clone(),
+        home: HOME.into(),
+        enforced: false,
+        stream: None,
+        now: Arc::new(|| NOW),
+    };
+    let err = ops
+        .execute(
+            "std.deployment.dropQuota",
+            HOME,
+            &ordo_api::BoundParams(Default::default()),
+            DEPLOYMENT_OWNER,
+        )
+        .await
+        .expect_err("no such op");
+    assert!(err.to_string().contains("not a quota op"), "{err}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn set_quota_refuses_what_would_gate_nothing_and_records_the_refusal() {
     let h = harness("ordo_dq_refuse").await;

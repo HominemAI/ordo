@@ -84,6 +84,9 @@ use ordo_api::{
 use serde_json::json;
 
 use crate::apply_op::{self, Activation, DeploymentOps};
+use crate::evolve::EvolveOp;
+use crate::orphan_ops::OrphanOp;
+use crate::rollouts::RolloutOp;
 
 pub mod no_presence;
 
@@ -220,6 +223,47 @@ pub const OPS: [&str; 42] = [
     REMOVE_VERSION,
     BACKUPS,
 ];
+
+ordo_api::op_enum! {
+    /// The deploy ops this file runs itself. [`execute`] matches on it with
+    /// no catch-all, so an op with no arm does not compile. The other ops in
+    /// [`OPS`] are [`EvolveOp`]s, [`RolloutOp`]s and [`OrphanOp`]s, each
+    /// matched the same way in its own `execute`.
+    enum DeployOp {
+        Versions => VERSIONS,
+        Activate => ACTIVATE,
+        Plan => PLAN,
+        Label => LABEL,
+        Diff => DIFF,
+        Revoke => REVOKE,
+        Unrevoke => UNREVOKE,
+        Revoked => REVOKED,
+        Pin => PIN,
+        TenantVersion => TENANT_VERSION,
+        MoveOffRevoked => MOVE_OFF_REVOKED,
+        SetMoveTarget => SET_MOVE_TARGET,
+        VersionSettings => VERSION_SETTINGS,
+        SetVersionSetting => SET_VERSION_SETTING,
+        Environments => ENVIRONMENTS,
+        RegisterEnvironment => REGISTER_ENVIRONMENT,
+        SetOwnEnvironment => SET_OWN_ENVIRONMENT,
+        RemoveEnvironment => REMOVE_ENVIRONMENT,
+        RenameEnvironment => RENAME_ENVIRONMENT,
+        VersionSource => VERSION_SOURCE,
+        Promote => PROMOTE,
+        SetEnvironmentDoor => SET_ENVIRONMENT_DOOR,
+        SetPromotionSetting => SET_PROMOTION_SETTING,
+        RemoveVersion => REMOVE_VERSION,
+        Backups => BACKUPS,
+    }
+}
+
+/// An op added to [`OPS`] and to no enum, or the reverse, does not compile.
+/// A test holds the names equal too.
+const _: () = assert!(
+    OPS.len()
+        == DeployOp::ALL.len() + EvolveOp::ALL.len() + RolloutOp::ALL.len() + OrphanOp::ALL.len()
+);
 
 /// The activation log's length when the caller names none.
 pub const DEFAULT_LIMIT: i64 = 20;
@@ -897,10 +941,7 @@ pub fn execute_boxed<'a>(
     bound: &'a BoundParams,
     caller: &'a str,
 ) -> futures::future::BoxFuture<'a, Result<ExecResult, ExecError>> {
-    if !matches!(
-        name,
-        EVOLVE | PLANS | FAILURES | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK
-    ) {
+    if EvolveOp::named(name).is_none() {
         return Box::pin(execute(ops, peers, name, space, bound, caller));
     }
     if let Err(e) = ops.home_only(space) {
@@ -934,100 +975,106 @@ pub async fn execute(
     crate::input_caps::refresh(&ops.pool)
         .await
         .map_err(|e| e.to_exec_error("the input caps could not be read"))?;
-    let row = match name {
-        VERSIONS => {
-            let limit = bound
-                .0
-                .get("limit")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(DEFAULT_LIMIT)
-                .clamp(1, MAX_LIMIT);
-            let mut row = apply_op::history(&ops.pool, usize::try_from(limit).unwrap_or(20))
+    let row = if EvolveOp::named(name).is_some() {
+        // Boxed: a step's future is deep, and a door task's stack is
+        // not (a move overflowed it on CI's runners).
+        crate::evolve::execute_boxed(ops, name, bound, caller).await?
+    } else if RolloutOp::named(name).is_some() {
+        crate::rollouts::execute(ops, name, bound, caller).await?
+    } else if OrphanOp::named(name).is_some() {
+        crate::orphan_ops::execute(ops, name, bound, caller).await?
+    } else {
+        let op = DeployOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a deploy op")))?;
+        match op {
+            DeployOp::Versions => {
+                let limit = bound
+                    .0
+                    .get("limit")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(DEFAULT_LIMIT)
+                    .clamp(1, MAX_LIMIT);
+                let mut row = apply_op::history(&ops.pool, usize::try_from(limit).unwrap_or(20))
+                    .await
+                    .map_err(|e| {
+                        e.to_exec_error("the deployment's program history could not be read")
+                    })?
+                    .to_json();
+                // Which deployment answered, for a command that names it
+                // before it acts (`ordo rollback`).
+                let on = crate::environments::Environments::on(&ops.pool)
+                    .acts_on(&ops.home)
+                    .await
+                    .map_err(|e| {
+                        e.to_exec_error("the deployment's environment could not be read")
+                    })?;
+                row["deployment"] = json!(on.deployment);
+                row["environment"] = json!(on.environment);
+                row
+            }
+            DeployOp::Activate => activate(ops, bound, caller).await?,
+            DeployOp::Plan => plan(ops, peers, bound).await?,
+            DeployOp::Label => label(ops, bound, caller).await?,
+            DeployOp::Diff => {
+                let on = |k: &str| bound.0.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
+                crate::versions_diff::diff(
+                    &ops.pool,
+                    text(bound, "a").unwrap_or_default(),
+                    text(bound, "b").unwrap_or_default(),
+                    on("schema"),
+                    on("source"),
+                )
                 .await
-                .map_err(|e| e.to_exec_error("the deployment's program history could not be read"))?
-                .to_json();
-            // Which deployment answered, for a command that names it
-            // before it acts (`ordo rollback`).
-            let on = crate::environments::Environments::on(&ops.pool)
-                .acts_on(&ops.home)
-                .await
-                .map_err(|e| e.to_exec_error("the deployment's environment could not be read"))?;
-            row["deployment"] = json!(on.deployment);
-            row["environment"] = json!(on.environment);
-            row
+                .map_err(|e| e.to_exec_error("the two versions could not be compared"))?
+                .to_json()
+            }
+            DeployOp::Revoke => revoke(ops, bound, caller).await?,
+            DeployOp::Unrevoke => unrevoke(ops, bound, caller).await?,
+            DeployOp::Backups => crate::backups::execute(&ops.pool).await?,
+            DeployOp::RemoveVersion => remove_version(ops, bound, caller).await?,
+            DeployOp::Pin => pin(ops, bound, caller).await?,
+            DeployOp::TenantVersion => tenant_version(ops, bound).await?,
+            DeployOp::Revoked => {
+                let mut list = crate::versions::Versions::on(&ops.pool)
+                    .pinned_to_revoked()
+                    .await
+                    .map_err(|e| e.to_exec_error("the revoked versions could not be read"))?;
+                crate::revoked_moves::note_next_windows(
+                    &ops.pool,
+                    &mut list,
+                    ordo_exec::clock::now_secs(),
+                )
+                .await;
+                json!({ "versions": list.iter().map(revoked_json).collect::<Vec<_>>() })
+            }
+            DeployOp::MoveOffRevoked => move_off_revoked(ops, bound, caller).await?,
+            DeployOp::SetMoveTarget => set_move_target(ops, bound, caller).await?,
+            DeployOp::VersionSettings => version_settings(ops, bound).await?,
+            DeployOp::SetVersionSetting => set_version_setting(ops, bound, caller).await?,
+            DeployOp::Environments => environments(ops, bound).await?,
+            DeployOp::RegisterEnvironment => register_environment(ops, bound, caller).await?,
+            DeployOp::SetOwnEnvironment => set_own_environment(ops, bound, caller).await?,
+            DeployOp::RemoveEnvironment => remove_environment(ops, bound, caller).await?,
+            DeployOp::RenameEnvironment => rename_environment(ops, bound, caller).await?,
+            DeployOp::VersionSource => version_source(ops, bound, caller).await?,
+            DeployOp::Promote => promote(ops, peers, bound, caller).await?,
+            DeployOp::SetEnvironmentDoor => set_environment_door(ops, bound, caller).await?,
+            DeployOp::SetPromotionSetting
+                if crate::environments::is_prune_setting(
+                    text(bound, "setting").unwrap_or_default(),
+                ) =>
+            {
+                set_prune_setting(ops, bound, caller).await?
+            }
+            DeployOp::SetPromotionSetting
+                if crate::environments::is_preview_setting(
+                    text(bound, "setting").unwrap_or_default(),
+                ) =>
+            {
+                set_preview_setting(ops, bound, caller).await?
+            }
+            DeployOp::SetPromotionSetting => set_promotion_setting(ops, bound, caller).await?,
         }
-        ACTIVATE => activate(ops, bound, caller).await?,
-        PLAN => plan(ops, peers, bound).await?,
-        LABEL => label(ops, bound, caller).await?,
-        DIFF => {
-            let on = |k: &str| bound.0.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
-            crate::versions_diff::diff(
-                &ops.pool,
-                text(bound, "a").unwrap_or_default(),
-                text(bound, "b").unwrap_or_default(),
-                on("schema"),
-                on("source"),
-            )
-            .await
-            .map_err(|e| e.to_exec_error("the two versions could not be compared"))?
-            .to_json()
-        }
-        REVOKE => revoke(ops, bound, caller).await?,
-        UNREVOKE => unrevoke(ops, bound, caller).await?,
-        EVOLVE | PLANS | FAILURES | REPLAY | ROLLBACK_CHECK | REVERT_SOAK | CLOSE_SOAK => {
-            // Boxed: a step's future is deep, and a door task's stack is
-            // not (a move overflowed it on CI's runners).
-            crate::evolve::execute_boxed(ops, name, bound, caller).await?
-        }
-        name if crate::rollouts::OPS.contains(&name) => {
-            crate::rollouts::execute(ops, name, bound, caller).await?
-        }
-        ORPHANS | PRUNE => crate::orphan_ops::execute(ops, name, bound, caller).await?,
-        BACKUPS => crate::backups::execute(&ops.pool).await?,
-        REMOVE_VERSION => remove_version(ops, bound, caller).await?,
-        PIN => pin(ops, bound, caller).await?,
-        TENANT_VERSION => tenant_version(ops, bound).await?,
-        REVOKED => {
-            let mut list = crate::versions::Versions::on(&ops.pool)
-                .pinned_to_revoked()
-                .await
-                .map_err(|e| e.to_exec_error("the revoked versions could not be read"))?;
-            crate::revoked_moves::note_next_windows(
-                &ops.pool,
-                &mut list,
-                ordo_exec::clock::now_secs(),
-            )
-            .await;
-            json!({ "versions": list.iter().map(revoked_json).collect::<Vec<_>>() })
-        }
-        MOVE_OFF_REVOKED => move_off_revoked(ops, bound, caller).await?,
-        SET_MOVE_TARGET => set_move_target(ops, bound, caller).await?,
-        VERSION_SETTINGS => version_settings(ops, bound).await?,
-        SET_VERSION_SETTING => set_version_setting(ops, bound, caller).await?,
-        ENVIRONMENTS => environments(ops, bound).await?,
-        REGISTER_ENVIRONMENT => register_environment(ops, bound, caller).await?,
-        SET_OWN_ENVIRONMENT => set_own_environment(ops, bound, caller).await?,
-        REMOVE_ENVIRONMENT => remove_environment(ops, bound, caller).await?,
-        RENAME_ENVIRONMENT => rename_environment(ops, bound, caller).await?,
-        VERSION_SOURCE => version_source(ops, bound, caller).await?,
-        PROMOTE => promote(ops, peers, bound, caller).await?,
-        SET_ENVIRONMENT_DOOR => set_environment_door(ops, bound, caller).await?,
-        SET_PROMOTION_SETTING
-            if crate::environments::is_prune_setting(
-                text(bound, "setting").unwrap_or_default(),
-            ) =>
-        {
-            set_prune_setting(ops, bound, caller).await?
-        }
-        SET_PROMOTION_SETTING
-            if crate::environments::is_preview_setting(
-                text(bound, "setting").unwrap_or_default(),
-            ) =>
-        {
-            set_preview_setting(ops, bound, caller).await?
-        }
-        SET_PROMOTION_SETTING => set_promotion_setting(ops, bound, caller).await?,
-        other => return Err(ExecError::internal(format!("`{other}` is not a deploy op"))),
     };
     Ok(ExecResult {
         position: None,
@@ -2284,6 +2331,23 @@ mod tests {
         assert_eq!(kind(UNREVOKE), Some(OpKind::Write));
         assert_eq!(kind(REVOKED), Some(OpKind::Read));
         assert_eq!(specs.len(), OPS.len());
+    }
+
+    /// Each op in [`OPS`] is in exactly one enum, whose match has no
+    /// catch-all.
+    #[test]
+    fn every_op_is_in_one_enum() {
+        let mut matched = [
+            &DeployOp::NAMES[..],
+            &EvolveOp::NAMES,
+            &RolloutOp::NAMES,
+            &OrphanOp::NAMES,
+        ]
+        .concat();
+        let mut ops = OPS.to_vec();
+        matched.sort_unstable();
+        ops.sort_unstable();
+        assert_eq!(matched, ops);
     }
 
     #[test]

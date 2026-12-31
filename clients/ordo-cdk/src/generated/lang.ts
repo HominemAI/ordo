@@ -370,7 +370,7 @@ export const t = {
   /** `money(<places>)` — exact decimal string (`"-12.50"`) — never a float, never a number The places are the currency's: `t.money(2)` stores cents and is written `29.99`. Omitted, they are 0. */
   money: (places?: number): TypeSpec =>
     new TypeSpec({ k: 'scalar', ty: places === undefined ? { name: 'money' } : { name: 'money', places } }),
-  /** `decimal(<places>)` — exact decimal string with at most the declared places (`"0.0825"`) — never a float Rates and unit prices; it becomes money only through `round`. */
+  /** `decimal(<places>)` — exact decimal string with at most the declared places (`"0.0825"`) — never a float Rates and unit prices; it lands in a `money` field with as many places, and through `round` in one with fewer. */
   decimal: (places: number): TypeSpec =>
     new TypeSpec({ k: 'scalar', ty: { name: 'decimal', places } }),
   /** `bool` — JSON boolean */

@@ -133,11 +133,21 @@ Folds in engine-plan G1–G8 and G13 as spec text.
   or registered name, with parens/projection), never a nested pipeline.
   Multiple appends chain (`append a … append b`); a branch needing its own
   steps is a `let` first.
-- **`since` anchor precision**: `since` on a `date` field compares against the
-  execution-time UTC **date**; on a `datetime` field against the
-  execution-time UTC **instant**, to the second, so a window may be shorter than
-  a day (`since 2h`). A `date` has no time of day: a window on one that is not
-  whole days is refused (`duration_unit_mismatch`).
+- **`since` anchor precision**: day windows are whole days, and hour windows
+  roll.
+  - A window of whole days (`since 7d`, `since 1mo`, and `since 48h`) starts at
+    midnight UTC, counted back from the execution **date**, on a `date` and on
+    a `datetime`.
+  - Any other window (`since 2h`, `since 45m`) counts back from the execution
+    **instant**, to the second. It needs a `datetime`: on a `date` it is refused
+    (`duration_unit_mismatch`).
+  - In a routine, now is when it runs, not when it was scheduled. A daily
+    routine that reads `since 1d` misses nothing when it runs late, because the
+    day starts at midnight. One that reads `since 2h` can miss rows between two
+    runs.
+  - A public read with an hour window can be stale until the next write: a
+    stored public answer has no expiry unless the op reads an external entity,
+    and the tick that would work it out again is not built.
 - **`since <months>` clamping [settled]**: `since 1mo` means "at or after
   (execution anchor − 1mo)", and the subtraction uses the **same clamping rule
   as all month arithmetic** (see Duration semantics): the day-of-month is

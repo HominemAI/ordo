@@ -7054,7 +7054,6 @@ impl<'a> Binder<'a> {
                         ),
                     ));
                 }
-                temporal::check_written(ty, dur).map_err(|why| time_refused(why, *span))?;
                 let outside = || {
                     err(
                         "invalid_binding_expr",
@@ -7062,24 +7061,36 @@ impl<'a> Binder<'a> {
                         "this window starts before the year 1: write a shorter one",
                     )
                 };
+                // Whole days start at midnight, on a `datetime` too: a daily
+                // routine reads a day that overlaps the last one, however
+                // late it runs. Only a window that is not whole days rolls
+                // from the instant, and a `date` has none.
+                let days = temporal::check_written(ScalarTy::Date, dur);
                 let (from, n) = (self.clock.day, -i128::from(*n));
-                let value = if ty == ScalarTy::Date {
+                let rhs = if ty == ScalarTy::Date || days.is_ok() {
+                    days.map_err(|why| time_refused(why, *span))?;
                     let (y, m, d) = temporal::shift_date(from, n, *unit).ok_or_else(outside)?;
-                    Expr::DateLit {
-                        y,
-                        m,
-                        d,
-                        span: *span,
+                    BExpr::Lit {
+                        value: Expr::DateLit {
+                            y,
+                            m,
+                            d,
+                            span: *span,
+                        },
+                        ty: ScalarTy::Date,
                     }
                 } else {
                     let us = u64::from(self.clock.second) * 1_000_000;
                     let at = temporal::shift_datetime(from, us, n, *unit).ok_or_else(outside)?;
-                    instant(at, *span)
+                    BExpr::Lit {
+                        value: instant(at, *span),
+                        ty,
+                    }
                 };
                 BCond::Cmp {
                     op: ordo_syntax::CmpOp::Ge,
                     lhs,
-                    rhs: BExpr::Lit { value, ty },
+                    rhs,
                 }
             }
             Condition::Under { expr, id, span } | Condition::Above { expr, id, span } => {

@@ -109,12 +109,33 @@ fn a_datetime_window_starts_from_the_instant() {
         ("90s", "2026-05-01T10:28:45Z"),
         ("250ms", "2026-05-01T10:30:14.750Z"),
         ("11h", "2026-04-30T23:30:15Z"),
-        ("7d", "2026-04-24T10:30:15Z"),
-        ("3mo", "2026-02-01T10:30:15Z"),
+        ("25h", "2026-04-30T09:30:15Z"),
     ] {
         let sql = anchor("at", window).unwrap_or_else(|e| panic!("since {window}: {e}"));
         assert!(
             sql.contains(&format!("TIMESTAMPTZ '{from}'")),
+            "since {window}:\n{sql}"
+        );
+    }
+}
+
+/// **A window of whole days starts at midnight**, on a `datetime` too, as it
+/// always has. A regression is one that rolls: a daily routine reads
+/// `since 1d` whenever it comes to run, so a rolling day would skip the rows
+/// between two runs.
+#[test]
+fn a_day_window_on_a_datetime_starts_at_midnight() {
+    for (window, from) in [
+        ("1d", "2026-04-30"),
+        ("7d", "2026-04-24"),
+        ("2w", "2026-04-17"),
+        ("3mo", "2026-02-01"),
+        ("1y", "2025-05-01"),
+        ("48h", "2026-04-29"),
+    ] {
+        let sql = anchor("at", window).unwrap_or_else(|e| panic!("since {window}: {e}"));
+        assert!(
+            sql.contains(&format!("DATE '{from}'")) && !sql.contains("TIMESTAMPTZ"),
             "since {window}:\n{sql}"
         );
     }

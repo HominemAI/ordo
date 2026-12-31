@@ -196,7 +196,7 @@ orders(placed since 30d)[total]
 # On 2026-06-01: placed >= DATE '2026-05-02'
 ```
 
-On a `date` field the window is anchored to the execution date, and is whole days. On a `datetime` field it is anchored to the execution instant, to the second, so it may be shorter than a day: `visits(at since 2h)` at 10:30:15 shows visits from 08:30:15 onward. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
+Day windows are whole days: `since 7d` starts at midnight UTC, on a `date` and on a `datetime` field. Hour windows roll: `visits(at since 2h)` at 10:30:15 shows visits from 08:30:15 onward, and needs a `datetime` field. A public read with an hour window can be stale until the next write. In a routine, now is when it runs. Window clamping for months uses the same rule as all month arithmetic: `2026-01-31 + 1mo = 2026-02-28` (clamped to the last day of February).
 
 **Why:** dashboards and routine triggers need a moving window. An export or audit trail needs the same data every time, so `since` is forbidden in an op marked `reproducible` (class `reproducible_clock`). Use explicit bounds or parameters there instead. The binding-time folding is what makes this safe: the plan is reproducible because the window is data, not a function call.
 

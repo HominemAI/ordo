@@ -78,6 +78,17 @@ use sha2::{Digest, Sha256};
 mod op_names;
 pub use op_names::{any_member, asks_presence, APPROVE, DECLINE, MINE, OPS, REVIEW, REVOKE};
 
+ordo_api::op_enum! {
+    /// The five ops, in the order of their specs.
+    enum ConsentOp {
+        Review => REVIEW,
+        Approve => APPROVE,
+        Decline => DECLINE,
+        Mine => MINE,
+        Revoke => REVOKE,
+    }
+}
+
 /// The specs, registered with the other platform ops.
 pub fn specs() -> Vec<OpSpec> {
     let text = |name: &str| ParamSpec {
@@ -106,70 +117,73 @@ pub fn specs() -> Vec<OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            REVIEW,
-            OpKind::Read,
-            vec![text("request")],
-            &[
-                "request",
-                "tenant",
-                "agent",
-                "person",
-                "term",
-                "requestExpiresAt",
-                "ops",
-                "notGranted",
-                "unknownNames",
-                "cannot",
-                "ceiling",
-                "revoke",
-                "ownerSees",
-            ],
-        ),
-        spec(
-            APPROVE,
-            OpKind::Write,
-            vec![text("request")],
-            &[
-                "request",
-                "delegation",
-                "agent",
-                "ops",
-                "expiresAt",
-                "replaced",
-                "outcome",
-            ],
-        ),
-        spec(
-            DECLINE,
-            OpKind::Write,
-            vec![text("request")],
-            &["request", "outcome"],
-        ),
-        spec(
-            MINE,
-            OpKind::Read,
-            Vec::new(),
-            &[
-                "request",
-                "delegation",
-                "agent",
-                "agentName",
-                "state",
-                "ops",
-                "grantedAt",
-                "expiresAt",
-                "revokedAt",
-            ],
-        ),
-        spec(
-            REVOKE,
-            OpKind::Write,
-            vec![text("delegation")],
-            &["delegation", "outcome"],
-        ),
-    ]
+    ConsentOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            ConsentOp::Review => spec(
+                op.name(),
+                OpKind::Read,
+                vec![text("request")],
+                &[
+                    "request",
+                    "tenant",
+                    "agent",
+                    "person",
+                    "term",
+                    "requestExpiresAt",
+                    "ops",
+                    "notGranted",
+                    "unknownNames",
+                    "cannot",
+                    "ceiling",
+                    "revoke",
+                    "ownerSees",
+                ],
+            ),
+            ConsentOp::Approve => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("request")],
+                &[
+                    "request",
+                    "delegation",
+                    "agent",
+                    "ops",
+                    "expiresAt",
+                    "replaced",
+                    "outcome",
+                ],
+            ),
+            ConsentOp::Decline => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("request")],
+                &["request", "outcome"],
+            ),
+            ConsentOp::Mine => spec(
+                op.name(),
+                OpKind::Read,
+                Vec::new(),
+                &[
+                    "request",
+                    "delegation",
+                    "agent",
+                    "agentName",
+                    "state",
+                    "ops",
+                    "grantedAt",
+                    "expiresAt",
+                    "revokedAt",
+                ],
+            ),
+            ConsentOp::Revoke => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("delegation")],
+                &["delegation", "outcome"],
+            ),
+        })
+        .collect()
 }
 
 // ── the settings ─────────────────────────────────────────────────────────
@@ -1703,24 +1717,23 @@ impl Ceremony {
             rows: vec![v],
             next_cursor: None,
         };
+        let op = ConsentOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a delegation command")))?;
         match op {
-            REVIEW => {
+            ConsentOp::Review => {
                 let request = required(bound, "request")?;
                 self.disclosure(space, request, caller).await.map(one)
             }
-            APPROVE => {
+            ConsentOp::Approve => {
                 let request = required(bound, "request")?;
                 self.accept(space, request, caller).await.map(one)
             }
-            DECLINE => {
+            ConsentOp::Decline => {
                 let request = required(bound, "request")?;
                 self.decline(space, request, caller).await.map(one)
             }
-            MINE => self.mine(space, caller).await,
-            REVOKE => self.revoke(space, bound, caller).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a delegation command"
-            ))),
+            ConsentOp::Mine => self.mine(space, caller).await,
+            ConsentOp::Revoke => self.revoke(space, bound, caller).await,
         }
     }
 }

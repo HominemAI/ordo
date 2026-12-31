@@ -27,6 +27,10 @@
   "mark": "done",
   "at": "2026-10-30T08:55:45+00:00"
  },
+ "a-page-write-can-lose-to-a-run:1": {
+  "mark": "done",
+  "at": "2026-12-31T04:13:40+00:00"
+ },
  "a-program-with-a-function-never:1": {
   "mark": "done",
   "at": "2026-10-31T20:19:56+00:00"
@@ -66,6 +70,10 @@
  "a-quarantined-worker-has-no-way:7": {
   "mark": "done",
   "at": "2026-12-30T09:53:54+00:00"
+ },
+ "a-quarantined-worker-has-no-way:8": {
+  "mark": "done",
+  "at": "2026-12-30T20:22:05+00:00"
  },
  "a-routine-run-claimed-by-a:1": {
   "mark": "done",

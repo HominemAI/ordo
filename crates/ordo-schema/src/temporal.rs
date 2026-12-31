@@ -89,6 +89,19 @@ pub fn time_op(op: BinOp, l: ScalarTy, r: ScalarTy) -> Result<Option<TimeOp>, Re
                     .into(),
             ))
         }
+        (BinOp::Add | BinOp::Sub | BinOp::Mul, ScalarTy::Money(_), Duration(_))
+        | (BinOp::Add | BinOp::Sub | BinOp::Mul, Duration(_), ScalarTy::Money(_)) => {
+            return Err(refuse(
+                "argument_type_mismatch",
+                format!(
+                    "`{} {} {}` has no meaning: a duration is a count of time and not an \
+                     amount",
+                    l.spelled(),
+                    op.as_str(),
+                    r.spelled()
+                ),
+            ))
+        }
         _ if is_time(l) || is_time(r) => {
             return Err(refuse(
                 "argument_type_mismatch",

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -153,12 +153,15 @@ async fn settle_fired(
     fired: triggers::Fired,
 ) -> Result<Progress, WorkerError> {
     let units = fired.runs.len() as u64;
-    for (schedule, n) in &fired.missed {
+    for (schedule, n, why) in &fired.missed {
+        let how = match *why {
+            crate::routines::SKIP_LATE => "before the clock looked again, which was late",
+            _ => "while nothing could start it",
+        };
         eprintln!(
-            "worker {}: `{schedule}` was due {n} time(s) while nothing could start it. Those \
-             runs are skipped, not run late, and written down in $routineskips as `{}`",
+            "worker {}: `{schedule}` was due {n} time(s) {how}. Those runs are skipped, not run \
+             late, and written down in $routineskips as `{why}`",
             aside.worker(),
-            crate::routines::SKIP_MISSED
         );
     }
     if units > 0 {
@@ -271,13 +274,51 @@ pub struct TriggersClock {
     /// space alone.
     pub live: Arc<crate::routines::LiveRoutines>,
     aside: Arc<SetAside>,
+    /// The last look, while every one since worked and this replica led.
+    looked: Mutex<Option<Look>>,
+}
+
+/// One look of the clock at the schedules.
+#[derive(Clone, Copy)]
+struct Look {
+    /// When it was: by the database's clock in milliseconds, and by this
+    /// process's, which says how long ago that is.
+    millis: u64,
+    at: Instant,
+    /// When a schedule is next due.
+    due: Option<u64>,
+}
+
+impl Look {
+    /// How long after `ended` the next look is: at the next whole `tick` of
+    /// the database's clock, or when a schedule is due if that is sooner. Not
+    /// a `tick` after the pass, or each look would be later than the last by
+    /// the length of one, and in time a second would have no look. At `least`
+    /// that much, or passes longer than a `tick` would follow each other with
+    /// no rest for the database.
+    fn rests(&self, tick: Duration, least: Duration, ended: Instant) -> Duration {
+        let tick = (tick.as_millis() as u64).max(1);
+        let boundary = self.millis - self.millis % tick + tick;
+        // One that is due already could not be claimed: not again at once.
+        let due = self.due.map(|secs| secs * 1000);
+        let due = due.filter(|due| *due > self.millis);
+        let next = due.map_or(boundary, |due| due.min(boundary));
+        Duration::from_millis(next - self.millis)
+            .saturating_sub(ended.saturating_duration_since(self.at))
+            .max(least)
+    }
 }
 
 impl TriggersClock {
+    fn looked(&self) -> MutexGuard<'_, Option<Look>> {
+        self.looked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(live: Arc<crate::routines::LiveRoutines>) -> TriggersClock {
         TriggersClock {
             live,
             aside: Arc::new(SetAside::new("triggers.clock")),
+            looked: Mutex::default(),
         }
     }
 }
@@ -292,11 +333,22 @@ impl Worker for TriggersClock {
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_secs(1))
     }
+    fn rests(&self, tick: Duration, ended: Instant) -> Duration {
+        let least = settings_declared::CLOCK_REST.checked_duration();
+        self.looked().map_or(tick, |l| l.rests(tick, least, ended))
+    }
+    fn stands_down(&self) {
+        *self.looked() = None;
+    }
     fn requires_leadership(&self) -> bool {
         true
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
+            // Put back only by a pass that works: after one that did not, or
+            // a break in this replica's lead, what fell due had no clock.
+            let before = self.looked().take();
+            let looked = before.map(|l| l.millis / 1000);
             // Read the schedules first and list the tenants only when one is
             // due, so an idle clock costs one query a second whatever the
             // number of tenants (audit 2026-10-08 finding 7).
@@ -305,10 +357,23 @@ impl Worker for TriggersClock {
                 return Ok(Progress::idle());
             }
             // The database's: see `triggers::register_clock`.
-            let now = ctx.pool.now_secs().await?;
-            if !triggers::clock_due(&ctx.pool, &wiring.clock, now).await? {
+            let millis = ctx.pool.now_millis().await?;
+            let (now, at) = (millis / 1000, Instant::now());
+            let due = triggers::clock_next_due(&ctx.pool, &wiring.clock).await?;
+            if due.is_none_or(|due| due > now) {
+                *self.looked() = Some(Look { millis, at, due });
                 return Ok(Progress::idle());
             }
+            // What is due next is read once what is due now has been claimed.
+            // The runs are queued by then, so a read that fails is no failure
+            // of the pass: the next look is at the next tick.
+            let clock = &wiring.clock;
+            let settled = |done: Progress| async move {
+                let due = triggers::clock_next_due(&ctx.pool, clock).await;
+                let due = due.unwrap_or_default();
+                *self.looked() = Some(Look { millis, at, due });
+                Ok(done)
+            };
             // A paused tenant is listed too. Its run is enqueued and the
             // runner's handler skips it and writes the skip down
             // (`routines.rs`, `$routineskips`, reason `paused`), so a clock
@@ -317,8 +382,9 @@ impl Worker for TriggersClock {
             // the clock and the runner (`plan-tenant-pause.md` §5).
             let Some(t) = &wiring.tenants else {
                 let spaces = vec![LogSpace(ctx.space.0.clone())];
-                let fired = triggers::fire_clock_in(&ctx.pool, &spaces, &wiring.clock, now).await?;
-                return settle_fired(ctx, &self.aside, &wiring, fired).await;
+                let fired =
+                    triggers::fire_clock_in(&ctx.pool, &spaces, &wiring.clock, now, looked).await?;
+                return settled(settle_fired(ctx, &self.aside, &wiring, fired).await?).await;
             };
             // The schedules are the union over served versions
             // (`plan-versions.md` §1.10): each one enqueues a run only for
@@ -336,13 +402,13 @@ impl Worker for TriggersClock {
                     .cloned()
                     .map(LogSpace)
                     .collect();
-                let one = triggers::fire_clock_in(&ctx.pool, &spaces, std::slice::from_ref(r), now)
-                    .await?;
+                let r = std::slice::from_ref(r);
+                let one = triggers::fire_clock_in(&ctx.pool, &spaces, r, now, looked).await?;
                 fired.runs.extend(one.runs);
                 fired.failed.extend(one.failed);
                 fired.missed.extend(one.missed);
             }
-            settle_fired(ctx, &self.aside, &wiring, fired).await
+            settled(settle_fired(ctx, &self.aside, &wiring, fired).await?).await
         })
     }
 }
@@ -2376,5 +2442,26 @@ impl Worker for SessionsSweep {
             }
             Ok(Progress::did(1))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_looks_at_each_whole_tick_and_sooner_when_a_schedule_is_due() {
+        let at = Instant::now();
+        let ms = Duration::from_millis;
+        let rests = |millis, due, tick, took| {
+            let look = Look { millis, at, due };
+            look.rests(ms(tick), ms(20), at + ms(took)).as_millis()
+        };
+        assert_eq!(rests(10_300, None, 1000, 0), 700);
+        assert_eq!(rests(10_300, Some(11), 1000, 120), 580, "less the pass");
+        assert_eq!(rests(10_300, Some(11), 1000, 900), 20, "a second went by");
+        assert_eq!(rests(10_000, Some(60), 5000, 0), 5000);
+        assert_eq!(rests(10_000, Some(12), 5000, 0), 2000, "due sooner");
+        assert_eq!(rests(12_000, Some(12), 5000, 0), 3000, "it was not claimed");
     }
 }

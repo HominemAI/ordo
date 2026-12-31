@@ -134,6 +134,7 @@ As built (`ordo-host/src/door_lists.rs`).
 - `ORDO_SERVE_WHEN_STALE` (off) keeps a stale replica in traffic regardless. The 503 text names it.
 - Any other job past the failure limit makes `/health/deep` `degraded` and is named there. It never causes a 503. Proven before the change: a failing `auth.ceremony.sweep` answered 503.
 - 2 security events for each episode, kind `door-list`: `stale` and `recovered`, in the deployment's stream. A replica that stops while stale writes no `recovered`.
+- `left-traffic` is written when a probe is first told that the replica left, or at the next look, whichever comes first. Only the look wrote it at first, so a replica that was back before the next look (5 s) had left with no record. Test: `a_replica_that_leaves_traffic_between_2_looks_says_so`.
 - "Serving correctly" is read as: ready by every other check, with all 4 lists fresh. The first build read it as alive with no stale list. A process that runs jobs only then counted as fresh, and the only door left traffic: a full outage (security review of PR 302).
 - A process whose `ORDO_WORKERS` leaves a refresh job out never counts as fresh for others. It is not watched for that list itself, so do not route traffic to it.
 - A replica that is killed still counts for up to 1 beat and 2 s.
@@ -257,6 +258,7 @@ As built.
 
 - Owner: a missed scheduled run is recorded as skipped and not run late.
 - The clock counts the times that passed when it next claims. The last one still runs if it is at most `ORDO_TRIGGERS_CLOCK_LATE_SECS` old (300, 0 to 86400), by the database's clock. The others are 1 `$routineskips` row for each tenant and routine, reason `missed`, with the count.
+- The clock looks at each whole second of the database's clock, not 1 s after its last pass. Before, each look was later by the length of a pass, so an `every 1s` routine missed a second now and then on a healthy server. A run passed over by a look that came late, with the clock at work since the look before it, has the reason `late` and not `missed`. Test: `a_clock_whose_passes_take_time_misses_no_second_and_says_when_a_look_was_late`.
 - A tenant whose run could not be queued while others' were gets 1 row for each routine and version, and its count rises.
 - Entries are kept `ORDO_ROUTINE_SKIPS_RETENTION_DAYS` (90).
 - `$nodes` has a `jobs` column: who leads, and what fails.

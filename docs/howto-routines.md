@@ -233,23 +233,24 @@ See `howto-pause.md` for what a pause is.
 
 ## Missed runs
 
-A scheduled run is missed when no server was up to start it, or when it could not be queued for a tenant.
+A scheduled run is missed when no server was up to start it, or when it could not be queued for a tenant. A run is `late` when the server was up and its clock came too late to it, for example because the database was slow.
 
-- **A missed run is recorded as skipped. It is not run late.**
-- The record is a row in the control database's `$routineskips`, with the reason `missed`.
-- One outage makes one row for each tenant and routine. `count` is how many runs were missed. The key, `missed-<first>-<last>:<routine>@<version>`, holds the first and last time missed, in Unix seconds.
+- **A missed or late run is recorded as skipped. It is not run late.**
+- The record is a row in the control database's `$routineskips`, with the reason `missed` or `late`.
+- One outage makes one row for each tenant and routine. `count` is how many runs were missed. The key, `missed-<first>-<last>:<routine>@<version>`, holds the first and last time missed, in Unix seconds. 1 late look makes one row in the same way, and its key begins with `late-`.
 - A tenant whose run could not be queued has one row for each routine and version, `unqueued:<routine>@<version>`. Its `count` rises each time and `at` is the last.
 - A row is kept 90 days after it was last written (`ORDO_ROUTINE_SKIPS_RETENTION_DAYS`).
 - The log has a line for an outage too.
 - **What counts as late: more than 300 s after its time**, by the database's clock. Up to then the run still begins, so a short restart loses nothing. `ORDO_TRIGGERS_CLOCK_LATE_SECS` changes it, from 0 to 86400.
-- With 0 no run begins late. A run whose time comes during a restart is then missed. The clock looks once a second, so a run found within 2 s is on time.
+- **Late to begin and the reason `late` are 2 things.** That setting is how old a run may be and still begin. The reason `late` says why a run was skipped: the clock was at work and came too late to it, also by 1 s when the next run was due by then.
+- With 0 no run begins late. A run whose time comes during a restart is then missed. The clock looks at each whole second, so a run found within 2 s is on time.
 - Of several times that passed, only the last can still run, and only within that limit. The next run is at the next time on the schedule.
 - A change trigger misses nothing. The server reads the log from where it stopped.
 
 To see them, in the control database:
 
 ```sql
-SELECT "space", "run_key", "count", "at" FROM "$routineskips" WHERE "reason" = 'missed';
+SELECT "space", "run_key", "reason", "count", "at" FROM "$routineskips" WHERE "reason" IN ('missed', 'late');
 ```
 
 **To replay one:**
@@ -362,7 +363,7 @@ There is no command that runs a routine now.
 
 - `ordo check` prints a ROUTINES section.
 - The startup log prints a `routines` line.
-- A skipped run is a row in `$routineskips`. Its reason is `paused`, `undeclared`, `deleted` or `missed`.
+- A skipped run is a row in `$routineskips`. Its reason is `paused`, `undeclared`, `deleted`, `missed` or `late`.
 - A row skipped because the peer's tenant refused the call (`peer <name> at <field>`) is recorded in `$routineskips` too. There is one entry for each routine and peer, with the `peer`, a `count` of rows skipped so far, the latest reason and time. A refusal that repeats every run raises the count and adds no row. The table holds at most one such entry for each routine and peer in a tenant, so it needs no cap.
 - A program with no routines runs the `triggers.*` workers idle, so a later version that adds one starts it with no restart. Idle costs no query.
 - A Rust embedding that sets its own wiring (`Runtime::with_triggers`) keeps it across switches. With none, the workers are disabled and the log says "the program declares no routine".

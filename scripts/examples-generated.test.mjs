@@ -20,7 +20,11 @@ function repository(t) {
   const root = mkdtempSync(join(tmpdir(), 'ordo-generated-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) =>
-    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: root });
+    execFileSync(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args],
+      { cwd: root },
+    );
   const write = (path, text) => {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), text);

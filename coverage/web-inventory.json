@@ -253,6 +253,7 @@
     "crates/ordo-exec/src/route.rs",
     "crates/ordo-exec/src/sealed.rs",
     "crates/ordo-exec/src/secevent.rs",
+    "crates/ordo-exec/src/skips.rs",
     "crates/ordo-exec/src/spacedb.rs",
     "crates/ordo-exec/src/triggers.rs",
     "crates/ordo-exec/src/turn.rs",

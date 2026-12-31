@@ -15,6 +15,7 @@ use std::time::Duration;
 use ordo_conformance::{Fixture, Pg, RunOnPsql};
 use ordo_crypto::{Anchor, BlindValue, Epoch, KeyError, KeyLease, KeyProvider, NonceBase, Purpose};
 use ordo_exec::reseal;
+use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::metrics::{RESEAL_REMAINING, RESEAL_STUCK};
 use ordo_host::runtime::{self, CustodyChoice, RuntimeConfig};
@@ -553,13 +554,8 @@ async fn a_wedged_pass_raises_the_stuck_gauge() {
     let metrics = Arc::new(ordo_host::metrics::Metrics::new());
     let deployment =
         ordo_host::deploy::Deployment::empty(space(), pool.clone(), keys.clone()).expect("empty");
-    let worker = Arc::new(KeysReseal {
-        chunk: 8,
-        pause: Duration::from_secs(1),
-        stream: None,
-        stores: None,
-        turns: Default::default(),
-    });
+    let pools = Arc::new(SinglePool::new(pool.clone()));
+    let worker = Arc::new(KeysReseal::new(8, Duration::from_secs(1), pools));
     let sup = Supervisor::start(
         pool.clone(),
         keys,
@@ -924,6 +920,19 @@ async fn reseal_job(
     metrics: Arc<ordo_host::metrics::Metrics>,
     chunk: usize,
 ) -> Supervisor {
+    let pools = Arc::new(SinglePool::new(pool.clone()));
+    reseal_job_over(db, pool, keys, metrics, chunk, pools).await
+}
+
+/// [`reseal_job`], reaching the tenants' databases through `pools`.
+async fn reseal_job_over(
+    db: &str,
+    pool: &Pool,
+    keys: Arc<dyn KeyProvider>,
+    metrics: Arc<ordo_host::metrics::Metrics>,
+    chunk: usize,
+    pools: Arc<dyn PoolResolver>,
+) -> Supervisor {
     let deployment = ordo_host::deploy::Deployment::empty(space(), pool.clone(), keys.clone());
     Supervisor::start(
         pool.clone(),
@@ -933,13 +942,11 @@ async fn reseal_job(
         space(),
         pg_cfg(db),
         Plan {
-            workers: vec![Arc::new(KeysReseal {
+            workers: vec![Arc::new(KeysReseal::new(
                 chunk,
-                pause: Duration::from_millis(20),
-                stream: None,
-                stores: None,
-                turns: Default::default(),
-            })],
+                Duration::from_millis(20),
+                pools,
+            ))],
             timing: Timing {
                 backoff_unit: Duration::from_millis(20),
                 leader_tick: Duration::from_millis(200),

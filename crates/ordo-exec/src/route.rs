@@ -151,6 +151,13 @@ pub trait PoolResolver: Send + Sync {
     /// and first.
     fn resolve<'a>(&'a self, space: &'a SpaceId) -> Resolving<'a>;
 
+    /// [`PoolResolver::resolve`], for a background job that visits one tenant
+    /// after another: the handle keeps no connection open between its uses,
+    /// as those of [`PoolResolver::targets`].
+    fn resolve_to_sweep<'a>(&'a self, space: &'a SpaceId) -> Resolving<'a> {
+        self.resolve(space)
+    }
+
     /// Every database this resolver can route a space to, each once.
     ///
     /// For the work that walks every database rather than one space's:
@@ -674,6 +681,15 @@ impl PoolResolver for AttachedPools {
         Box::pin(async move {
             match self.route(space).await? {
                 Some(target) => self.pool_for(&target).await,
+                None => Ok(self.default.clone()),
+            }
+        })
+    }
+
+    fn resolve_to_sweep<'a>(&'a self, space: &'a SpaceId) -> Resolving<'a> {
+        Box::pin(async move {
+            match self.route(space).await? {
+                Some(target) => self.pool_for_as(&target, true).await,
                 None => Ok(self.default.clone()),
             }
         })

@@ -889,7 +889,7 @@ fn drop_dek_sql(space: &SpaceId, epoch: Epoch, channel: &str) -> String {
 /// **Destroy an epoch's key if nothing is under it, with no write between the
 /// question and the answer.** `ask` counts, and `clear` reads its answer. The
 /// key's row is locked before `ask` begins, and a write that attaches what it
-/// sealed earlier holds that row until it commits ([`stands_sql`]): it is
+/// sealed earlier holds that row until it commits ([`key_stands`]): it is
 /// either counted, or finds the key gone and refuses.
 pub async fn destroy_epoch_when<T, E: From<KeyError>>(
     pool: &Pool,
@@ -923,9 +923,8 @@ pub async fn destroy_epoch_when<T, E: From<KeyError>>(
 /// The space's master key and `epoch`'s data key, those that are there, held
 /// until the transaction ends. For a write that attaches what was sealed
 /// before it began. A master key with no data key beside it is an epoch that
-/// was destroyed. A tenant with its own database has no row here, and no epoch
-/// of it can be destroyed.
-pub fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
+/// was destroyed.
+fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
     format!(
         r#"SELECT "kind" FROM "$keycustody" WHERE "space" = {}
            AND ("kind" = 'smk' OR ("kind" = 'dek' AND "epoch" = {epoch}))
@@ -934,18 +933,77 @@ pub fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
     )
 }
 
-/// Whether this database has a custody table at all. One without is a tenant's
-/// own, whose epochs are never destroyed.
-pub const CUSTODY_HERE_SQL: &str = r#"SELECT 1 WHERE to_regclass('"$keycustody"') IS NOT NULL"#;
+/// **The fence in a database that holds a tenant's rows and no keys**: the
+/// lowest epoch a value may still be stored under there. The keys are in the
+/// control database, so a write here cannot hold one. Beside an epoch's
+/// destruction the fence is raised first ([`raise_fence`]).
+///
+/// Its column is `$space`, so an erasure takes the row with the tenant's: a
+/// space made again under the same name begins at epoch 1.
+pub const FENCE_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$keyfence" (
+  "$space" text NOT NULL,
+  "lowest" int  NOT NULL,
+  PRIMARY KEY ("$space")
+)"#;
 
-/// What the answer to [`stands_sql`] says: `Ok` while the key stands. The
-/// refusal is a lost race, so the same request can be made again.
+/// Refuse every epoch up to `epoch` of `space` in `rows`, the tenant's own
+/// database. Never lowers it.
+///
+/// A transaction that was open when this commits may have asked before it. The
+/// caller waits for those to end and counts after, so what one of them stored
+/// is in the count. The writers therefore take no lock on the row, and this
+/// waits for none of them.
+pub async fn raise_fence(rows: &Pool, space: &SpaceId, epoch: Epoch) -> Result<(), PoolError> {
+    rows.ensure_ddl(FENCE_DDL).await?;
+    let sql = format!(
+        r#"INSERT INTO "$keyfence" ("$space", "lowest") VALUES ({}, {})
+           ON CONFLICT ("$space") DO UPDATE
+           SET "lowest" = greatest("$keyfence"."lowest", EXCLUDED."lowest")"#,
+        sql_lit(&space.0),
+        u16::from(epoch) + 1
+    );
+    rows.rows(&sql).await.map(|_| ())
+}
+
+/// Whether `rows` refuses `epoch` of `space` ([`raise_fence`]).
+pub async fn is_fenced(rows: &Pool, space: &SpaceId, epoch: Epoch) -> Result<bool, PoolError> {
+    if !rows.table_exists("$keyfence").await? {
+        return Ok(false);
+    }
+    Ok(!rows.rows(&fenced_sql(space, epoch)).await?.is_empty())
+}
+
+fn fenced_sql(space: &SpaceId, epoch: Epoch) -> String {
+    format!(
+        r#"SELECT 'fenced' FROM "$keyfence" WHERE "$space" = {} AND "lowest" > {epoch}"#,
+        sql_lit(&space.0)
+    )
+}
+
+/// Which of the 2 this database has, a row for each: the keys, and a tenant's
+/// fence. Neither: no epoch was ever destroyed over what is in it.
+pub const STANDING_SQL: &str = r#"SELECT 'keys' WHERE to_regclass('"$keycustody"') IS NOT NULL
+  UNION ALL SELECT 'fence' WHERE to_regclass('"$keyfence"') IS NOT NULL"#;
+
+/// What to ask next, from the answer to [`STANDING_SQL`]. [`stands`] reads the
+/// rows of all of them.
+pub fn standing_questions(here: &[TextRow], space: &SpaceId, epoch: Epoch) -> Vec<String> {
+    here.iter()
+        .filter_map(|row| match row.first()?.as_deref()? {
+            "keys" => Some(stands_sql(space, epoch)),
+            _ => Some(fenced_sql(space, epoch)),
+        })
+        .collect()
+}
+
+/// What the answers to [`standing_questions`] say: `Ok` while the key stands.
+/// The refusal is a lost race, so the same request can be made again.
 pub fn stands(held: &[TextRow]) -> Result<(), PoolError> {
     let has = |kind: &str| {
         held.iter()
             .any(|r| matches!(r.first(), Some(Some(k)) if k == kind))
     };
-    if has("smk") && !has("dek") {
+    if has("fenced") || (has("smk") && !has("dek")) {
         return Err(PoolError::Serialization(
             "the key this was sealed under was replaced and destroyed before it was stored. \
              Nothing was written, and the same request can be made again"
@@ -960,12 +1018,13 @@ pub fn stands(held: &[TextRow]) -> Result<(), PoolError> {
 /// **Every write of a value that was sealed outside its transaction asks this
 /// inside it**: `ordo keys destroy` then counts the value, or the write finds
 /// the key gone. Without it a write that stalled lands after the count, and
-/// nothing opens it again.
+/// nothing opens it again. In a tenant's own database the fence answers.
 pub async fn key_stands(tx: &TxConn, space: &SpaceId, epoch: Epoch) -> Result<(), PoolError> {
-    if tx.rows(CUSTODY_HERE_SQL).await?.is_empty() {
-        return Ok(());
+    let mut held = Vec::new();
+    for ask in standing_questions(&tx.rows(STANDING_SQL).await?, space, epoch) {
+        held.extend(tx.rows(&ask).await?);
     }
-    stands(&tx.rows(&stands_sql(space, epoch)).await?)
+    stands(&held)
 }
 
 /// Run `sql`, the one statement that stores `sealed`, while its key is held

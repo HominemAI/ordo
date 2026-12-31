@@ -1005,13 +1005,11 @@ async fn checkpoint_attest_prune_and_reseal_still_run() {
                     policy,
                     period: Duration::from_secs(1),
                 }),
-                Arc::new(KeysReseal {
-                    chunk: 16,
-                    pause: Duration::from_millis(50),
-                    stream: None,
-                    stores: None,
-                    turns: Default::default(),
-                }),
+                Arc::new(KeysReseal::new(
+                    16,
+                    Duration::from_millis(50),
+                    h.spaces.pools().clone(),
+                )),
             ],
             ..Plan::default()
         },

@@ -1341,10 +1341,14 @@ impl Worker for UsageRollup {
 
 /// K1: move every ciphertext a space holds off a retired epoch, one chunk
 /// per run. The spaces that wait for one take turns: this deployment's own,
-/// the system space, and every tenant for what Ordo keeps sealed of it.
+/// the system space, and every tenant, whose rows are in a database of its own.
 ///
 /// The pass itself is `ordo_exec::reseal`; this is the loop that calls it,
-/// and three decisions live here rather than there:
+/// and these decisions live here rather than there:
+///
+/// - **A tenant whose own database is away is [set aside](SetAside)**, and so
+///   is one whose database is at a version this deployment cannot load. What
+///   Ordo keeps of it is moved, its pass stays open, and the others go on.
 ///
 /// - **Leader-only.** Two replicas stepping one pass would both read a
 ///   chunk and both try the CAS; the second would count every row as
@@ -1370,7 +1374,28 @@ pub struct KeysReseal {
     /// Where the space's objects are. `None` on a deployment with no blob
     /// tier: the object population is then counted, empty, and closed.
     pub stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
+    /// Which database a space's rows are in.
+    pub pools: Arc<dyn route::PoolResolver>,
     pub turns: std::sync::Mutex<ResealTurns>,
+    pub programs: reseal::Programs,
+    pub aside: Arc<SetAside>,
+}
+
+/// Where a space's rows are, and the schema of the version they are at.
+struct RowsOf {
+    tenant: Option<ordo_exec::Pool>,
+    schema: Arc<ordo_schema::Schema>,
+    /// They are in a database of the space's own that cannot be used now.
+    away: bool,
+}
+
+impl RowsOf {
+    fn at<'a>(&'a self, ctx: &'a WorkerCtx) -> reseal::Databases<'a> {
+        reseal::Databases {
+            control: &ctx.pool,
+            tenant: self.tenant.as_ref(),
+        }
+    }
 }
 
 /// Whose turn it was last at `keys.reseal`. The next space by name follows, so
@@ -1412,15 +1437,93 @@ impl KeysReseal {
     pub fn from_env(
         stream: Option<Arc<ordo_secevent::Recorder>>,
         stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
+        pools: Arc<dyn route::PoolResolver>,
     ) -> KeysReseal {
         let chunk = settings_declared::RESEAL_CHUNK.checked() as usize;
         let pause = settings_declared::RESEAL_PAUSE.checked_duration();
         KeysReseal {
-            chunk,
-            pause,
             stream,
             stores,
+            ..KeysReseal::new(chunk, pause, pools)
+        }
+    }
+
+    /// With no stream and no store.
+    pub fn new(chunk: usize, pause: Duration, pools: Arc<dyn route::PoolResolver>) -> KeysReseal {
+        KeysReseal {
+            chunk,
+            pause,
+            stream: None,
+            stores: None,
+            pools,
             turns: std::sync::Mutex::default(),
+            programs: reseal::Programs::default(),
+            aside: Arc::new(SetAside::new("keys.reseal")),
+        }
+    }
+
+    /// Reach the rows of `space`. A tenant's own database that does not answer,
+    /// or whose version does not load, sets the tenant aside.
+    async fn rows_of(
+        &self,
+        ctx: &WorkerCtx,
+        space: &ordo_crypto::SpaceId,
+    ) -> Result<RowsOf, WorkerError> {
+        let mut rows = RowsOf {
+            tenant: None,
+            schema: Arc::new(ctx.deployment.current().fixture.schema.clone()),
+            away: false,
+        };
+        if reseal::attached(&ctx.pool, space).await?.is_none() {
+            return Ok(rows);
+        }
+        rows.away = true;
+        let tenant = match self.pools.resolve_to_sweep(space).await {
+            Ok(tenant) if tenant.same_database(&ctx.pool) => {
+                let why = "this process reaches no tenant's own database".to_string();
+                self.aside.unreached(&space.0, why, ctx.now());
+                return Ok(rows);
+            }
+            Ok(tenant) => tenant,
+            Err(e) => {
+                self.aside.unreached(&space.0, e.to_string(), ctx.now());
+                return Ok(rows);
+            }
+        };
+        match self.programs.of(&ctx.pool, &tenant).await {
+            Ok(schema) => {
+                rows = RowsOf {
+                    tenant: Some(tenant),
+                    schema,
+                    away: false,
+                }
+            }
+            Err(e) => self.set_aside(ctx, &tenant, space, e).await?,
+        }
+        Ok(rows)
+    }
+
+    /// `space`'s work in its own database `tenant` failed with `e`: set it
+    /// aside, or answer the fault that is not one tenant's.
+    async fn set_aside(
+        &self,
+        ctx: &WorkerCtx,
+        tenant: &ordo_exec::Pool,
+        space: &ordo_crypto::SpaceId,
+        e: reseal::ResealError,
+    ) -> Result<(), WorkerError> {
+        match e {
+            reseal::ResealError::Db(e) => {
+                let taken = self.aside.take(&ctx.pool, tenant, &space.0, e, ctx.now());
+                Ok(taken.await?)
+            }
+            e @ (reseal::ResealError::ProgramUnknown { .. }
+            | reseal::ResealError::RowsElsewhere { .. }) => {
+                let why = ordo_exec::PoolError::db(e.to_string());
+                self.aside.alone(&space.0, &why, ctx.now());
+                Ok(())
+            }
+            e => Err(WorkerError::of(e)),
         }
     }
 
@@ -1441,6 +1544,7 @@ impl KeysReseal {
                 }
             }
         }
+        self.aside.keep(open.iter().map(|o| o.space.0.as_str()));
         let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
         let mut over = std::mem::take(&mut turns.shown);
         // This deployment's own is on the gauges from the start.
@@ -1451,7 +1555,9 @@ impl KeysReseal {
         }
         let of = |waiting: bool| {
             let mine = open.iter().filter(move |o| o.waiting == waiting);
-            mine.map(|o| &o.space).collect::<Vec<_>>()
+            mine.map(|o| &o.space)
+                .filter(|s| !self.aside.rests(&s.0, ctx.now()))
+                .collect::<Vec<_>>()
         };
         Ok((
             whose_turn(&of(true), &mut turns.moved),
@@ -1459,24 +1565,23 @@ impl KeysReseal {
         ))
     }
 
-    /// Publish the two K3 gauges for whatever pass of `space` is open.
+    /// Publish the two K3 gauges for whatever pass of `space` is open. Rows
+    /// that cannot be counted now keep their last number, and count as stuck.
     async fn report(
         &self,
         ctx: &WorkerCtx,
-        schema: &ordo_schema::Schema,
+        rows: &RowsOf,
         space: &ordo_crypto::SpaceId,
-    ) -> Result<(), WorkerError> {
+    ) -> Result<(), reseal::ResealError> {
         let now = ctx.now();
-        let open = reseal::unfinished(&ctx.pool, space)
-            .await
-            .map_err(WorkerError::of)?;
+        let open = reseal::unfinished(rows.at(ctx), space).await?;
         let Some(from) = open.iter().map(|r| r.from_epoch).min() else {
             nothing_left(ctx, space);
             return Ok(());
         };
-        let left = reseal::left_to_move(&ctx.pool, schema, ctx.keys.as_ref(), space, from)
-            .await
-            .map_err(WorkerError::of)?;
+        let left =
+            reseal::left_to_move(rows.at(ctx), &rows.schema, ctx.keys.as_ref(), space, from)
+                .await?;
         for (p, n) in &left {
             ctx.metrics.gauge(
                 crate::metrics::RESEAL_REMAINING,
@@ -1490,7 +1595,7 @@ impl KeysReseal {
             .map(|r| r.advanced_at)
             .max()
             .unwrap_or(now);
-        let stuck = if left.iter().any(|(_, n)| *n > 0) {
+        let stuck = if rows.away || left.iter().any(|(_, n)| *n > 0) {
             now.saturating_sub(advanced)
         } else {
             0
@@ -1504,33 +1609,63 @@ impl KeysReseal {
     async fn chunk_of(
         &self,
         ctx: &WorkerCtx,
-        schema: &ordo_schema::Schema,
+        rows: &RowsOf,
         space: &ordo_crypto::SpaceId,
-    ) -> Result<Progress, WorkerError> {
-        self.report(ctx, schema, space).await?;
+    ) -> Result<Progress, reseal::ResealError> {
+        self.report(ctx, rows, space).await?;
         let engine = reseal::Reseal {
             pool: &ctx.pool,
+            tenant: rows.tenant.as_ref(),
             keys: ctx.keys.as_ref(),
-            schema,
+            schema: &rows.schema,
             space,
             chunk: self.chunk,
             stores: self.stores.as_deref(),
         };
-        match engine.step(ctx.now()).await.map_err(WorkerError::of)? {
+        match engine.step(ctx.now()).await? {
             reseal::Step::Idle | reseal::Step::Blocked { .. } => Ok(Progress::idle()),
             reseal::Step::Moved { done, .. } => Ok(Progress::did(done)),
             reseal::Step::Reopened { .. } => Ok(Progress::idle()),
             reseal::Step::Completed { from_epoch } => {
                 self.record_completed(ctx, space, from_epoch);
                 // The gauges say zero now rather than on the next tick.
-                self.report(ctx, schema, space).await?;
+                self.report(ctx, rows, space).await?;
                 Ok(Progress::did(1))
             }
-            // Not recorded as completed: its rows were never counted.
+            // Not recorded as completed: the pass over its rows is not over.
             reseal::Step::OwnMoved { .. } => {
-                self.report(ctx, schema, space).await?;
+                self.report(ctx, rows, space).await?;
                 Ok(Progress::did(1))
             }
+        }
+    }
+
+    /// The turn of `space`: a chunk, or only its gauges. What fails in a
+    /// tenant's own database is that tenant's.
+    async fn turn_of(
+        &self,
+        ctx: &WorkerCtx,
+        space: &ordo_crypto::SpaceId,
+        moves: bool,
+    ) -> Result<Progress, WorkerError> {
+        let rows = self.rows_of(ctx, space).await?;
+        let done = match moves {
+            true => self.chunk_of(ctx, &rows, space).await,
+            false => self
+                .report(ctx, &rows, space)
+                .await
+                .map(|()| Progress::idle()),
+        };
+        match (done, &rows.tenant) {
+            (Ok(done), Some(_)) => {
+                self.aside.works(&space.0);
+                Ok(done)
+            }
+            (Err(e), Some(tenant)) => {
+                self.set_aside(ctx, tenant, space, e).await?;
+                Ok(Progress::idle())
+            }
+            (done, None) => done.map_err(WorkerError::of),
         }
     }
 
@@ -1561,6 +1696,9 @@ impl Worker for KeysReseal {
     fn name(&self) -> &'static str {
         "keys.reseal"
     }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
+    }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(self.pause)
     }
@@ -1569,17 +1707,15 @@ impl Worker for KeysReseal {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            let loaded = ctx.deployment.current();
-            let schema = &loaded.fixture.schema;
             let (moves, blocked) = self.next(ctx).await?;
             // The chunk first: a blocked space that cannot be counted holds up
             // no other's.
             let moved = match moves {
-                Some(space) => self.chunk_of(ctx, schema, &space).await,
+                Some(space) => self.turn_of(ctx, &space, true).await,
                 None => Ok(Progress::idle()),
             };
             if let Some(blocked) = blocked {
-                self.report(ctx, schema, &blocked).await?;
+                self.turn_of(ctx, &blocked, false).await?;
             }
             moved
         })

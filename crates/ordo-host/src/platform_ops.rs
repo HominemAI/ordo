@@ -156,6 +156,7 @@ mod run_family;
 mod specs;
 
 pub use executor::PlatformExecutor;
+pub use families::{any_member, never_asks, NeverAsks};
 pub use gates::{default_roles, is_platform_op, manager_reachable, owner_only};
 pub use handles::PlatformOps;
 pub use manifest::{manifest, manifests};

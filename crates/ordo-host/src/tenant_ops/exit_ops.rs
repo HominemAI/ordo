@@ -91,6 +91,15 @@ pub const DELETE: &str = "std.space.delete";
 /// also the 2026-09-20 ruling for every operator act.
 pub const IMPORT: &str = "std.space.import";
 
+ordo_api::op_enum! {
+    /// Every exit op.
+    enum ExitOp {
+        Export => EXPORT,
+        Import => IMPORT,
+        Delete => DELETE,
+    }
+}
+
 /// Everything the exit ops need that the access engine does not have.
 ///
 /// Optional on [`crate::platform_ops::PlatformOps`] for the reason its
@@ -563,6 +572,23 @@ impl ExitOps {
             // of who reaches these ops at all.
             ordo_secevent::Relationship::Member,
         );
+    }
+
+    /// Run one of this module's ops.
+    pub async fn execute(
+        &self,
+        name: &str,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        let op = ExitOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not an exit op")))?;
+        match op {
+            ExitOp::Export => self.export(space, bound, caller).await,
+            ExitOp::Import => self.import(space, bound, caller).await,
+            ExitOp::Delete => self.delete(space, bound, caller).await,
+        }
     }
 
     /// `std.space.export`.

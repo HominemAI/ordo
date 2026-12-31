@@ -5,20 +5,7 @@
 /// The platform op names no [`super::families`] row declares yet, grouped by
 /// the module that defines them.
 const GROUPS: &[&[&str]] = &[
-    &[super::kit::CALLERS_OF, super::kit::MY_TENANTS],
-    &[
-        crate::exit_ops::EXPORT,
-        crate::exit_ops::IMPORT,
-        crate::exit_ops::DELETE,
-    ],
-    &crate::attest_ops::OPS,
-    &[
-        crate::bucket_ops::ATTACH_BUCKET,
-        crate::bucket_ops::DETACH_BUCKET,
-    ],
-    &crate::release_ops::OPS,
     &crate::pause::OPS,
-    &crate::consent::OPS,
     &crate::deploy_ops::OPS,
     &crate::revoked_moves::OPS,
 ];

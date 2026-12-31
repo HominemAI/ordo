@@ -105,7 +105,7 @@ fn presence_free(name: &str) -> bool {
         // (owner, 2026-11-05: "If they are logged in they proved their
         // access").
         || ordo_host::deploy_ops::NO_PRESENCE.contains(&name)
-        || (ordo_host::consent::any_member(name) && !ordo_host::consent::asks_presence(name))
+        || ordo_host::platform_ops::never_asks(name).is_some()
 }
 
 fn allowed(d: &IdentityAccess, who: &str, present: bool, op: &str) -> bool {

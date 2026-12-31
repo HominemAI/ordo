@@ -138,19 +138,11 @@ pub fn specs() -> Vec<OpSpec> {
 /// reach it. A new member, a share, a bucket, an attestation destination
 /// and a leave are all something new happening, and are refused.
 pub fn answers_while_paused(name: &str) -> bool {
-    use crate::{attest_ops, exit_ops};
     // A declared family says so on the op's row (`platform_ops::families`).
     if let Some((_, op)) = crate::platform_ops::families::declared(name) {
         return op.while_paused;
     }
     OPS.contains(&name)
-        || name == exit_ops::EXPORT
-        || name == exit_ops::DELETE
-        || name == attest_ops::CHAIN_PROOF
-        || name == attest_ops::ATTESTATION
-        || name == attest_ops::ATTESTATION_DEAD_LETTERS
-        || name == crate::platform_ops::CALLERS_OF
-        || name == crate::platform_ops::MY_TENANTS
 }
 
 /// Is `op` an app op the serving program marks `nopause`?

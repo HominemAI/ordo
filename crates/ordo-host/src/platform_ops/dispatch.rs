@@ -9,7 +9,6 @@ use super::families::declared;
 use super::handles::wired;
 use super::run_family::Call;
 use super::PlatformOps;
-use super::{CALLERS_OF, MY_TENANTS};
 
 impl PlatformOps {
     /// Run a platform op. `caller` is the principal the door proved.
@@ -60,65 +59,6 @@ impl PlatformOps {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         match op.name.as_str() {
-            CALLERS_OF => self.callers_of(space, bound, caller).await,
-            MY_TENANTS => self.my_tenants(space, caller).await,
-            crate::exit_ops::EXPORT => self.exit()?.export(space, bound, caller).await,
-            crate::exit_ops::IMPORT => self.exit()?.import(space, bound, caller).await,
-            // E7: with the identity settlement wired, a deletion is followed
-            // by what it does to the people the tenant made. The erasure has
-            // already happened by then, so a settlement that fails is
-            // reported in the answer and never turns a completed erasure into
-            // a refusal.
-            crate::exit_ops::DELETE if self.identities.is_some() => {
-                self.delete_settled(space, bound, caller).await
-            }
-            crate::exit_ops::DELETE => self.exit()?.delete(space, bound, caller).await,
-            crate::attest_ops::ATTEST_TO => self.attest()?.attest_to(space, bound, caller).await,
-            crate::attest_ops::ATTESTATION => self.attest()?.attestation(space).await,
-            crate::attest_ops::ATTESTATION_DEAD_LETTERS => self.attest()?.dead_letters(space).await,
-            crate::attest_ops::CHAIN_PROOF => {
-                self.attest()?.chain_proof(space, bound, caller).await
-            }
-            crate::bucket_ops::ATTACH_BUCKET => self.buckets()?.attach(space, bound, caller).await,
-            crate::bucket_ops::DETACH_BUCKET => self.buckets()?.detach(space, caller).await,
-            _ => self.execute_versions(op, space, bound, caller).await,
-        }
-    }
-
-    /// The settlement half of [`Self::execute_all`]'s guarded delete.
-    async fn delete_settled(
-        &self,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        let mut out = self.exit()?.delete(space, bound, caller).await?;
-        let settled = match &self.identities {
-            Some(ids) => match ids.after_delete(space, caller).await {
-                Ok(o) => json!({
-                    "released": o.released,
-                    "removed": o.removed,
-                    "retired": o.retired,
-                }),
-                Err(e) => json!({ "error": e.to_string() }),
-            },
-            None => serde_json::Value::Null,
-        };
-        if let Some(row) = out.rows.first_mut() {
-            row["identities"] = settled;
-        }
-        Ok(out)
-    }
-
-    /// [`Self::execute_all`]'s next arms: versions and pausing.
-    async fn execute_versions(
-        &self,
-        op: &OpSpec,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        match op.name.as_str() {
             name if crate::deploy_ops::OPS.contains(&name) => {
                 crate::deploy_ops::execute_boxed(
                     self.apply_ops()?,
@@ -141,40 +81,6 @@ impl PlatformOps {
             }
             name if crate::pause::OPS.contains(&name) => {
                 self.pause_ops()?.execute(name, space, bound, caller).await
-            }
-            _ => self.execute_people(op, space, bound, caller).await,
-        }
-    }
-
-    /// [`Self::execute_all`]'s last arms: leaving and consent.
-    async fn execute_people(
-        &self,
-        op: &OpSpec,
-        space: &str,
-        bound: &BoundParams,
-        caller: &str,
-    ) -> Result<ExecResult, ExecError> {
-        match op.name.as_str() {
-            name if crate::release_ops::OPS.contains(&name) => {
-                // A tenant keeps an owner who signs in without its own
-                // providers (`plan-tenant-providers.md` §8).
-                // The check and the write share the tenant's lock.
-                let ops = self.release_ops()?;
-                match self.tenant_connections.get().filter(|t| t.enabled) {
-                    Some(tc) => {
-                        let without = crate::tenant_providers::Without::Principal(caller);
-                        tc.guarded(space, without, false, || {
-                            ops.execute(name, space, bound, caller)
-                        })
-                        .await
-                    }
-                    None => ops.execute(name, space, bound, caller).await,
-                }
-            }
-            name if crate::consent::OPS.contains(&name) => {
-                wired(&self.consent, "the delegation ops", "for them")?
-                    .execute(name, space, bound, caller)
-                    .await
             }
             other => Err(ExecError::internal(format!(
                 "`{other}` is registered as a platform op and has no handler"
@@ -250,7 +156,11 @@ impl PlatformOps {
     /// seat there (ask 37). `caller` is then their principal id, and the
     /// engine opened the call only if no member here holds that string as
     /// a member id, so [`person`] cannot read it as somebody else.
-    async fn my_tenants(&self, space: &str, caller: &str) -> Result<ExecResult, ExecError> {
+    pub(super) async fn my_tenants(
+        &self,
+        space: &str,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
         let engine = self.engine();
         let person = person(&engine, space, caller);
         let mut rows = Vec::new();
@@ -283,7 +193,7 @@ impl PlatformOps {
         })
     }
 
-    async fn callers_of(
+    pub(super) async fn callers_of(
         &self,
         space: &str,
         bound: &BoundParams,

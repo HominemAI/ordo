@@ -110,6 +110,14 @@ pub const ATTACH_BUCKET: &str = "std.space.attachBucket";
 /// `st-attach-existing` ask 2).
 pub const DETACH_BUCKET: &str = "std.space.detachBucket";
 
+ordo_api::op_enum! {
+    /// Every bucket op.
+    enum BucketOp {
+        Attach => ATTACH_BUCKET,
+        Detach => DETACH_BUCKET,
+    }
+}
+
 /// What a change or a detach does to the files a tenant already holds, in
 /// the answer to both. Ruled 2026-10-06 (`st-attach-existing` ask 2).
 pub const EXISTING_OBJECTS: &str = "this change governs uploads from now on. Files already \
@@ -324,6 +332,22 @@ impl BucketOps {
             ));
         }
         Ok(())
+    }
+
+    /// Run one of this module's ops.
+    pub async fn execute(
+        &self,
+        name: &str,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        let op = BucketOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a bucket op")))?;
+        match op {
+            BucketOp::Attach => self.attach(space, bound, caller).await,
+            BucketOp::Detach => self.detach(space, caller).await,
+        }
     }
 
     /// `std.space.attachBucket`.

@@ -5,6 +5,7 @@ use futures::future::BoxFuture;
 use ordo_api::{BoundParams, ExecError, ExecResult};
 use ordo_identity::principal::SpaceId;
 use ordo_identity::AccessEngine;
+use serde_json::json;
 
 use super::dispatch::person;
 use super::families::Family;
@@ -30,6 +31,13 @@ impl PlatformOps {
         call: Call<'a>,
     ) -> BoxFuture<'a, Result<ExecResult, ExecError>> {
         match family {
+            Family::CallersOf => Box::pin(self.callers_of_family(call)),
+            Family::Exit => Box::pin(self.exit_family(call)),
+            Family::Attest => Box::pin(self.attest_family(call)),
+            Family::Bucket => Box::pin(self.bucket_family(call)),
+            Family::Leave => Box::pin(self.leave_family(call)),
+            Family::OwnTenants => Box::pin(self.own_tenants_family(call)),
+            Family::Consent => Box::pin(self.consent_family(call)),
             Family::Admission => Box::pin(self.admission_family(call)),
             Family::Origins => Box::pin(self.origins_family(call)),
             Family::Grantees => Box::pin(self.space_grantees(call)),
@@ -67,6 +75,75 @@ impl PlatformOps {
             Family::Windows => Box::pin(self.windows_family(call)),
             Family::TenantBuilds => Box::pin(self.tenant_builds_family(call)),
         }
+    }
+
+    async fn callers_of_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.callers_of(c.space, c.bound, c.caller).await
+    }
+
+    async fn own_tenants_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.my_tenants(c.space, c.caller).await
+    }
+
+    /// E7: with the identity settlement wired, a deletion is followed by
+    /// what it does to the people the tenant made. The erasure has already
+    /// happened by then, so a settlement that fails is reported in the
+    /// answer and never turns a completed erasure into a refusal.
+    async fn exit_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let exit = self.exit()?;
+        let mut out = exit.execute(c.name, c.space, c.bound, c.caller).await?;
+        let Some(ids) = self
+            .identities
+            .as_ref()
+            .filter(|_| c.name == crate::exit_ops::DELETE)
+        else {
+            return Ok(out);
+        };
+        let settled = match ids.after_delete(c.space, c.caller).await {
+            Ok(o) => json!({
+                "released": o.released,
+                "removed": o.removed,
+                "retired": o.retired,
+            }),
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+        if let Some(row) = out.rows.first_mut() {
+            row["identities"] = settled;
+        }
+        Ok(out)
+    }
+
+    async fn attest_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.attest()?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    async fn bucket_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.buckets()?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    /// A tenant keeps an owner who signs in without its own providers
+    /// (`plan-tenant-providers.md` §8). The check and the write share the
+    /// tenant's lock.
+    async fn leave_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let ops = self.release_ops()?;
+        let run = || ops.execute(c.name, c.space, c.bound, c.caller);
+        match self.tenant_connections.get().filter(|t| t.enabled) {
+            Some(tc) => {
+                let without = crate::tenant_providers::Without::Principal(c.caller);
+                tc.guarded(c.space, without, false, run).await
+            }
+            None => run().await,
+        }
+    }
+
+    async fn consent_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        wired(&self.consent, "the delegation ops", "for them")?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
     }
 
     async fn admission_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {

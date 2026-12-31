@@ -899,8 +899,7 @@ fn guard_platform_op(
     // The consent ceremony asks for presence at the approval alone:
     // reading a request, declining it, listing and revoking take
     // nothing from anyone but the agent (11-4b).
-    let consent_free =
-        crate::consent::any_member(&spec.name) && !crate::consent::asks_presence(&spec.name);
+    let consent_free = platform_ops::never_asks(&spec.name).is_some();
     if policy.requires(&spec.name, spec.kind) && !consent_free {
         engine.require_step_up(&spec.name);
     }

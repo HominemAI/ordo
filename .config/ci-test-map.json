@@ -24,6 +24,8 @@
     "crates/ordo-host/src/signin_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/apply_op.rs": "all",
+    "crates/ordo-host/src/evolution_ops/apply_op/op_names.rs": "all",
+    "crates/ordo-host/src/evolution_ops/branch_ops/op_names.rs": "all",
     "crates/ordo-host/src/auth.rs": "all",
     "crates/ordo-host/src/auth/account.rs": "all",
     "crates/ordo-host/src/auth/accounts.rs": "all",

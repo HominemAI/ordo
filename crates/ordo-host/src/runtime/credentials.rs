@@ -253,36 +253,28 @@ pub(super) fn platform_specs(
     attest: bool,
     buckets: bool,
 ) -> Vec<ordo_api::OpSpec> {
-    use crate::{attest_ops, bucket_ops, exit_ops, platform_ops};
+    use crate::platform_ops::{
+        self,
+        families::{declared, Needs},
+    };
     platform_ops::specs()
         .into_iter()
         .filter(|s| match s.name.as_str() {
-            // A declared family is served wherever platform ops are: its
-            // state is in the control database or the process every assembly
-            // has, and one a setting switches off answers with that setting.
-            name if platform_ops::families::declared(name).is_some() => true,
-            platform_ops::CALLERS_OF => true,
-            // A person's own tenants (owner, 2026-09-29): wired by nothing
-            // beyond the engine, so it is served wherever platform ops are.
-            platform_ops::MY_TENANTS => true,
+            name if declared(name).is_some() => match declared(name).map(|(_, d)| d.needs) {
+                Some(Needs::ExitBundles) => exit,
+                Some(Needs::ImportBundles) => imports,
+                Some(Needs::CheckpointSigner) => attest,
+                Some(Needs::AttachedBuckets) => buckets,
+                Some(Needs::Nothing) | None => true,
+            },
             // G1 to G3, wired with the apply op's state.
             name if crate::deploy_ops::OPS.contains(&name) => true,
             // The tenant's own move off a revoked version, wired with the
             // apply op's state.
             crate::revoked_moves::MOVE_SELF => true,
             crate::revoked_moves::VERSION_SELF => true,
-            exit_ops::EXPORT | exit_ops::DELETE => exit,
-            exit_ops::IMPORT => imports,
-            name if attest_ops::OPS.contains(&name) => attest,
-            bucket_ops::ATTACH_BUCKET | bucket_ops::DETACH_BUCKET => buckets,
-            // 27aq: leaving a tenant, wired beside the membership commands.
-            name if crate::release_ops::OPS.contains(&name) => true,
             // 27ar: pausing a tenant, wired unconditionally beside reap.
             name if crate::pause::OPS.contains(&name) => true,
-            // 11-4b: the consent ceremony. Always registered: with no agent
-            // named in `ORDO_DELEGATION_AGENTS` no request is accepted, so
-            // there is nothing for the five ops to find.
-            name if crate::consent::OPS.contains(&name) => true,
             _ => false,
         })
         .collect()

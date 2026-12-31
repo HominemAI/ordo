@@ -24,34 +24,18 @@ use serde_json::{json, Map, Value};
 /// The longest name a key may carry.
 const MAX_NAME: usize = 64;
 
-/// The three ops. [`KeyOp::spec`] and `execute` match on it with no
-/// catch-all, and a test holds [`KeyOp::ALL`] equal to the family's rows
-/// (`platform_ops::families`), so an op with no spec or no arm is caught.
-#[derive(Clone, Copy)]
-enum KeyOp {
-    Issue,
-    List,
-    Revoke,
+ordo_api::op_enum! {
+    /// The three ops. [`KeyOp::spec`] and `execute` match on it with no
+    /// catch-all, and a test holds [`KeyOp::ALL`] equal to the family's rows
+    /// (`platform_ops::families`), so an op with no spec or no arm is caught.
+    enum KeyOp {
+        Issue => ISSUE,
+        List => KEYS,
+        Revoke => REVOKE,
+    }
 }
 
 impl KeyOp {
-    const ALL: [KeyOp; 3] = [KeyOp::Issue, KeyOp::List, KeyOp::Revoke];
-
-    fn name(self) -> &'static str {
-        match self {
-            KeyOp::Issue => ISSUE,
-            KeyOp::List => KEYS,
-            KeyOp::Revoke => REVOKE,
-        }
-    }
-
-    fn named(name: &str) -> Result<KeyOp, ExecError> {
-        KeyOp::ALL
-            .into_iter()
-            .find(|op| op.name() == name)
-            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a key op")))
-    }
-
     fn spec(self) -> OpSpec {
         let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
             name: name.to_string(),
@@ -212,7 +196,8 @@ impl GrantKeyOps {
                  space",
             ));
         }
-        let op = KeyOp::named(name)?;
+        let op = KeyOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a key op")))?;
         let now = (self.now)();
         let rows = match op {
             KeyOp::Issue => {

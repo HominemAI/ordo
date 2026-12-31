@@ -121,12 +121,6 @@ op stampPlant($prefix: text) =
 # no bound parameters until the call arrives.
 op badTy($t: id) =
   set teams(id == $t) { used: name + "1" }
-
-# Registers (the structural gate sees a `round`, which is a conversion) and
-# refuses at plan time, where the RESULT type is known: `round(x, 2)` is
-# still a decimal.
-op badScale($m: id) =
-  set meters { id: $m, spent: round(budget / heads, 2) }
 "#;
 
 fn fixture() -> Fixture {
@@ -796,10 +790,11 @@ fn round_to_two_places_still_does_not_reach_a_money_slot() {
         .unwrap()
         .to_string();
 
-    let e = f
-        .run_write_as(&pg, &mut log, &format!(r#"badScale($m: "{m}")"#), ANA)
-        .expect_err("two digits finer than a minor unit is not a conversion");
-    assert_eq!(class_of(&e), "implicit_rounding", "{e}");
+    // Two digits finer than a minor unit is not a conversion, and no row
+    // makes it one, so the op does not register.
+    let e =
+        refusal("op badScale($m: id) =\n  set meters { id: $m, spent: round(budget / heads, 2) }");
+    assert_eq!(reg_class(&e), "implicit_rounding", "{e}");
 
     // `round(x, 0)` is the conversion, and it lands.
     f.run_write_as(&pg, &mut log, &format!(r#"perHead($m: "{m}")"#), ANA)

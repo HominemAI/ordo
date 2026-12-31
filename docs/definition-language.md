@@ -1048,8 +1048,8 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
     | mode | the leftover units go to | why you would name it |
     | --- | --- | --- |
     | `largestRemainder` | the largest fractional remainders, ties by weight order | **the default.** What accounting texts and regulators mean by "allocate"; it minimises the largest deviation from an exact share |
-    | `first` | the earliest parties, in order | a contract that names a residual party first ("the lead bears rounding") |
-    | `last` | the latest parties, in reverse order | the ledger habit: the difference is plugged into the final line |
+    | `first` | the earliest parties with a share, in order | a contract that names a residual party first ("the lead bears rounding") |
+    | `last` | the latest parties with a share, in reverse order | the ledger habit: the difference is plugged into the final line |
     | `largestShare` | the parties with the largest shares (by \|weight\|), ties by weight order | puts the rounding where it is proportionally smallest |
 
     A mode is **not a second algorithm**. Every mode floors every exact share
@@ -1057,9 +1057,8 @@ exclusively `since` or a parameter, so nondeterminism has one keyword.
     only the *order of the queue*. Two properties follow from that and hold for
     every mode: the parts sum to the total exactly, and **no part is more than
     one minor unit from its exact share**. A "mode" that broke either would not
-    be a mode. `first` and `last` count every element, one whose weight is 0
-    included, so such an element may get one odd unit. Under the other two it
-    always gets 0.
+    be a mode. An element whose weight is 0 has no share, and gets 0 under
+    every mode.
 
     **A mode may depend only on `(total, weights)`.** That is the whole
     admission test for a new one. It is why **rotation** (spreading the odd

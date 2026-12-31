@@ -385,9 +385,9 @@ async fn the_reseal_worker_releases_through_the_metered_custody() {
         .expect("rotation");
     let moved = wait_for(Duration::from_secs(30), || {
         let pool = pool.clone();
-        let schema = schema.clone();
+        let (schema, keys) = (schema.clone(), rt.keys.clone());
         futures::executor::block_on(async move {
-            reseal::remaining(&pool, &schema, &space(), old)
+            reseal::remaining(&pool, &schema, keys.as_ref(), &space(), old)
                 .await
                 .map(|r| r.total() == 0)
                 .unwrap_or(false)

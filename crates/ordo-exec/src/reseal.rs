@@ -8,7 +8,8 @@
 //!
 //! # What a pass moves, and what it never touches
 //!
-//! Four populations, in this order (`plan-production-ops.md` §1.3, §1.6):
+//! Four populations of the space's own rows, in this order
+//! (`plan-production-ops.md` §1.3, §1.6), and a fifth that is Ordo's:
 //!
 //! 1. **`$sealedpayload` rows** — the command images' payloads. Re-sealed
 //!    **in place**: the chain hashes the sixteen-byte handle and never the
@@ -32,6 +33,12 @@
 //!    move now (unreferenced old pairs, or no store wired) reports
 //!    [`PassState::Blocked`] rather than re-opening; the gate still
 //!    refuses by name until the count is zero.
+//! 5. **What Ordo keeps sealed for itself** ([`KEPT`]): stored secrets,
+//!    authenticator secrets, tenants' sign-in connections, the signing,
+//!    rehearsal and clone keys. They are in the database the keys are in, so
+//!    this population is the one a pass can move for a tenant whose rows are
+//!    in a database of its own. Each value is stored through
+//!    [`crate::keystore::write_sealed`], as its writers store it.
 //!
 //! **Blind-index columns are not a population.** The blind-index key is
 //! SMK-derived and epoch-independent, and no statement in this module names
@@ -107,7 +114,7 @@ pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
     Ok(())
 }
 
-/// The four populations, in the order a pass moves them.
+/// The populations, in the order a pass moves them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Population {
     /// `$sealedpayload` rows. First, because it is the population the
@@ -119,14 +126,17 @@ pub enum Population {
     BlobRefs,
     /// Stored objects, by `$blobref."epoch"`.
     Objects,
+    /// What Ordo keeps sealed for itself, over every table of [`KEPT`].
+    Own,
 }
 
 impl Population {
-    pub const ALL: [Population; 4] = [
+    pub const ALL: [Population; 5] = [
         Population::Payloads,
         Population::Columns,
         Population::BlobRefs,
         Population::Objects,
+        Population::Own,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -135,7 +145,14 @@ impl Population {
             Population::Columns => "columns",
             Population::BlobRefs => "blobrefs",
             Population::Objects => "objects",
+            Population::Own => "own",
         }
+    }
+
+    /// Whether a pass can count and move it: always what Ordo keeps, and the
+    /// space's rows only where they are in this database ([`countable`]).
+    fn reached(self, rows_here: bool) -> bool {
+        rows_here || self == Population::Own
     }
 
     pub fn parse(s: &str) -> Option<Population> {
@@ -159,8 +176,9 @@ pub enum PassState {
     /// The cursor is exhausted and the re-count agreed.
     Done,
     /// Rows remain and nothing can move them now: old object pairs waiting
-    /// on `blobgc`, or objects with no store wired. The gate still counts
-    /// them, and `ordo keys reseal` re-opens the row for another sweep.
+    /// on `blobgc`, objects with no store wired, or values of Ordo's own that
+    /// open under no key. The gate still counts them, and `ordo keys reseal`
+    /// re-opens the row for another sweep.
     Blocked,
 }
 
@@ -371,6 +389,9 @@ pub async fn enqueue_rotation(
 /// an exposure when the rotation already happened, and what gives a
 /// blocked object population another sweep once `blobgc` has run. Returns
 /// whether any row was created or re-opened.
+///
+/// For a space whose rows are in a database of its own only
+/// [`Population::Own`] is enqueued: a pass here can move nothing else of it.
 pub async fn enqueue_pass(
     pool: &Pool,
     space: &SpaceId,
@@ -380,7 +401,8 @@ pub async fn enqueue_pass(
     now: u64,
 ) -> Result<bool, ResealError> {
     let mut touched = false;
-    for p in Population::ALL {
+    let rows_here = rows_are_here(pool, space).await?;
+    for p in Population::ALL.into_iter().filter(|p| p.reached(rows_here)) {
         let rows = pool
             .rows(&format!(
                 "INSERT INTO \"{RESEAL_TABLE}\" (\"space\", \"from_epoch\", \"to_epoch\", \
@@ -419,6 +441,39 @@ pub async fn passes(pool: &Pool, space: &SpaceId) -> Result<Vec<PassRow>, PoolEr
     Ok(out)
 }
 
+/// The passes of a space that are not done, of the populations a pass can
+/// reach. Oldest epoch first.
+pub async fn unfinished(pool: &Pool, space: &SpaceId) -> Result<Vec<PassRow>, ResealError> {
+    let rows_here = rows_are_here(pool, space).await?;
+    let mut rows = passes(pool, space).await?;
+    rows.retain(|r| r.state != PassState::Done && r.population.reached(rows_here));
+    Ok(rows)
+}
+
+/// Every space with a chunk to move, in order of name: an open pass of what
+/// Ordo keeps, or of the rows of a space that has no database of its own.
+pub async fn spaces_waiting(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {
+    let here = match pool.table_exists(crate::spacedb::SPACEDB_TABLE).await? {
+        true => format!(
+            "NOT EXISTS (SELECT 1 FROM {} d WHERE d.\"$space\" = r.\"space\")",
+            q(crate::spacedb::SPACEDB_TABLE)
+        ),
+        false => "true".into(),
+    };
+    let rows = pool
+        .rows(&format!(
+            "SELECT DISTINCT r.\"space\" FROM \"{RESEAL_TABLE}\" r \
+             WHERE r.\"state\" IN ('pending', 'running') \
+               AND (r.\"population\" = {} OR {here}) ORDER BY 1",
+            sql_lit(Population::Own.as_str())
+        ))
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten().map(SpaceId))
+        .collect())
+}
+
 // ── counting ─────────────────────────────────────────────────────────────
 
 /// How much of a space is still under an epoch, per population.
@@ -428,11 +483,13 @@ pub struct Remaining {
     pub columns: i64,
     pub blobrefs: i64,
     pub objects: i64,
+    /// What Ordo keeps sealed for itself. [`own_left`] has it by table.
+    pub own: i64,
 }
 
 impl Remaining {
     pub fn total(&self) -> i64 {
-        self.payloads + self.columns + self.blobrefs + self.objects
+        self.payloads + self.columns + self.blobrefs + self.objects + self.own
     }
 
     pub fn of(&self, p: Population) -> i64 {
@@ -441,6 +498,7 @@ impl Remaining {
             Population::Columns => self.columns,
             Population::BlobRefs => self.blobrefs,
             Population::Objects => self.objects,
+            Population::Own => self.own,
         }
     }
 
@@ -493,13 +551,15 @@ async fn count(pool: &Pool, sql: &str) -> Result<i64, PoolError> {
         .unwrap_or(0))
 }
 
-/// Count all four populations under `epoch`.
+/// Count every population under `epoch`. For a space whose rows are in this
+/// database ([`countable`]).
 pub async fn remaining(
     pool: &Pool,
     schema: &Schema,
+    keys: &dyn KeyProvider,
     space: &SpaceId,
     epoch: Epoch,
-) -> Result<Remaining, PoolError> {
+) -> Result<Remaining, ResealError> {
     let s = sql_lit(&space.0);
     let payloads = count(pool, &ordo_crypto::sealed::epoch_count_sql(space, epoch)).await?;
     let mut columns = 0;
@@ -533,7 +593,151 @@ pub async fn remaining(
         columns,
         blobrefs,
         objects,
+        own: own_count(pool, keys, space, epoch).await?,
     })
+}
+
+/// [`Remaining::own`] alone: the part that can be counted for every space.
+pub async fn own_count(
+    pool: &Pool,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<i64, ResealError> {
+    let mut own = 0;
+    for kept in &KEPT {
+        own += kept.count(pool, keys, space, epoch).await?;
+    }
+    Ok(own)
+}
+
+/// How much is left for the open pass off `epoch`, by population: all of them,
+/// or for a space whose rows are elsewhere the one a pass can reach.
+pub async fn left_to_move(
+    pool: &Pool,
+    schema: &Schema,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Vec<(Population, i64)>, ResealError> {
+    if !rows_are_here(pool, space).await? {
+        let own = own_count(pool, keys, space, epoch).await?;
+        return Ok(vec![(Population::Own, own)]);
+    }
+    let left = remaining(pool, schema, keys, space, epoch).await?;
+    Ok(Population::ALL.map(|p| (p, left.of(p))).to_vec())
+}
+
+/// Values under an epoch in one of the tables Ordo keeps for itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnLeft {
+    pub table: &'static str,
+    /// They open under the epoch, so a pass moves them.
+    pub kept: usize,
+    /// They name the epoch and open under no key there is, so no pass can.
+    pub unreadable: usize,
+}
+
+/// What of Ordo's own is under `epoch` of `space`, by table, each value
+/// opened. A table that holds none is not in the answer.
+pub async fn own_left(
+    pool: &Pool,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Vec<OwnLeft>, ResealError> {
+    let mut out = Vec::new();
+    for kept in &KEPT {
+        let left = kept.left(pool, keys, space, epoch).await?;
+        if left.kept + left.unreadable > 0 {
+            out.push(left);
+        }
+    }
+    Ok(out)
+}
+
+/// Sealed values in a column the schema does not declare sealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undeclared {
+    pub entity: String,
+    pub column: String,
+    pub count: i64,
+}
+
+/// Values under `epoch` in columns [`remaining`] does not look at, because
+/// `schema` does not say they are sealed.
+///
+/// The schema is the active version's. A change that is under way fills the
+/// next version's sealed column beside the plaintext one, and a column a
+/// version let go stays until it is pruned, so a rollback still reads it. A
+/// pass moves neither, and the key has to stay for both. Read from the
+/// database's own catalog, so no version has to be known. Blind indexes are
+/// digests and are left out, and so is a field stored as plain bytes.
+pub async fn undeclared(
+    pool: &Pool,
+    schema: &Schema,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Vec<Undeclared>, PoolError> {
+    let known: std::collections::BTreeSet<(String, String)> = schema
+        .entities
+        .iter()
+        .flat_map(|e| e.fields.iter().map(move |f| (e, f)))
+        .filter(|(_, f)| ordo_schema::ddl::column_ty(f) == "bytea")
+        .map(|(e, f)| (e.name.clone(), f.column()))
+        .collect();
+    let rows = pool
+        .rows(&format!(
+            "SELECT c.relname, a.attname FROM pg_class c \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+             WHERE c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) \
+               AND a.atttypid = 'bytea'::regtype \
+               AND left(c.relname, 1) <> '$' AND position('$bidx' in a.attname) = 0 \
+               AND EXISTS (SELECT 1 FROM pg_attribute s WHERE s.attrelid = c.oid \
+                 AND s.attname = {} AND NOT s.attisdropped) \
+             ORDER BY 1, 2",
+            sql_lit(ordo_schema::SPACE_COLUMN)
+        ))
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut cells = row.into_iter().flatten();
+        let (Some(entity), Some(column)) = (cells.next(), cells.next()) else {
+            continue;
+        };
+        if known.contains(&(entity.clone(), column.clone())) {
+            continue;
+        }
+        let count = count(
+            pool,
+            &format!(
+                "SELECT count(*) FROM {} WHERE {} = {} AND {}",
+                q(&entity),
+                q(ordo_schema::SPACE_COLUMN),
+                sql_lit(&space.0),
+                under(&q(&column), epoch)
+            ),
+        )
+        .await?;
+        if count > 0 {
+            out.push(Undeclared {
+                entity,
+                column,
+                count,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// [`countable`] as a yes or no, for a caller that has something to do either
+/// way.
+async fn rows_are_here(pool: &Pool, space: &SpaceId) -> Result<bool, ResealError> {
+    match countable(pool, space).await {
+        Ok(()) => Ok(true),
+        Err(ResealError::RowsElsewhere { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether [`remaining`] over `pool` can answer for `space`: `Ok` when the
@@ -568,8 +772,11 @@ pub enum Gate {
     Clear { resealed_at: Option<u64> },
     /// Rows remain, and this is the first population that has any.
     Refused { population: Population, count: i64 },
-    /// Values Ordo itself keeps are under it, in the table named, and no pass
-    /// moves those ([`KEPT`]).
+    /// Sealed values are under it in a column the active version does not
+    /// declare sealed, so nothing counts or moves them ([`undeclared`]).
+    Undeclared(Undeclared),
+    /// Values Ordo itself keeps are under it, in the table named. A pass moves
+    /// them ([`Population::Own`]).
     Kept { table: &'static str, count: usize },
     /// Values of such a table name the epoch and open under no key there is.
     /// Whose they are cannot be said, so they may be this space's.
@@ -578,16 +785,14 @@ pub enum Gate {
     Current,
 }
 
-/// A table of Ordo's own that holds sealed values outside every population
-/// above: the pass does not move them, so the epoch they are under has to
-/// stay. `row` is what each value is sealed at.
+/// A table of Ordo's own that holds sealed values: [`Population::Own`]. `row`
+/// is what each value is sealed at, and the table's name is its entity.
 struct Kept {
     table: &'static str,
     row: &'static str,
     value: &'static str,
     /// The column is hex text and not `bytea`.
     hex: bool,
-    entity: &'static str,
     field: &'static str,
     whose: Whose,
 }
@@ -659,81 +864,136 @@ impl Kept {
             row,
             value,
             hex,
-            entity: table,
             field,
             whose,
         }
     }
 
-    /// Why `epoch` of `space` has to stay for this table, if it does.
-    ///
-    /// Every space has an epoch 1, so a value that names the epoch may be
-    /// another space's. **That has to be shown**: by the table, which says
-    /// whose it is, or by opening the value under that other space's key. A
-    /// value that only fails to open here proves nothing (it may be damaged,
-    /// or looked for at the wrong place), and refuses.
-    async fn holds(
-        &self,
-        pool: &Pool,
-        keys: &dyn KeyProvider,
-        space: &SpaceId,
-        epoch: Epoch,
-    ) -> Result<Option<Gate>, ResealError> {
-        if !pool.table_exists(self.table).await? {
-            return Ok(None);
-        }
+    /// The rows that can hold a value of `space`, as a condition. `None` when
+    /// there are none: not its table, or no such table in this database.
+    async fn whose(&self, pool: &Pool, space: &SpaceId) -> Result<Option<String>, PoolError> {
         let mine = match &self.whose {
             Whose::System { .. } if space.0 != crate::erase::SYSTEM_SPACE => return Ok(None),
             Whose::System { only } => only.to_string(),
             Whose::Column(c) => format!("{} = {}", q(c), sql_lit(&space.0)),
             Whose::Home => "true".into(),
         };
-        // `CASE`, because the rows left out may hold what is not hex, and the
-        // planner is free to look at the value first.
-        let value = match self.hex {
+        Ok(pool.table_exists(self.table).await?.then_some(mine))
+    }
+
+    /// The sealed bytes of a row that `mine` picks. `CASE`, because the rows
+    /// left out may hold what is not hex, and the planner is free to look at
+    /// the value first.
+    fn bytes(&self, mine: &str) -> String {
+        match self.hex {
             true => format!("CASE WHEN {mine} THEN decode({}, 'hex') END", q(self.value)),
             false => q(self.value),
+        }
+    }
+
+    /// The values under `epoch` and what each is sealed at, in that order:
+    /// all of them, or the first `most` after a place.
+    async fn values(
+        &self,
+        pool: &Pool,
+        mine: &str,
+        epoch: Epoch,
+        page: Option<(&str, usize)>,
+    ) -> Result<Vec<(String, Vec<u8>)>, ResealError> {
+        let (row, value) = (format!("{}::text", q(self.row)), self.bytes(mine));
+        let (after, limit) = match page {
+            Some((after, most)) => (
+                format!("AND {row} > {}", sql_lit(after)),
+                format!("LIMIT {}", most.max(1)),
+            ),
+            None => (String::new(), String::new()),
         };
         let rows = pool
             .rows(&format!(
-                "SELECT {}::text, encode({value}, 'hex') FROM {} WHERE {mine} AND {}",
-                q(self.row),
+                "SELECT {row}, encode({value}, 'hex') FROM {} WHERE {mine} AND {} {after} \
+                 ORDER BY {row} {limit}",
                 q(self.table),
                 under(&value, epoch)
             ))
             .await?;
-        let table = self.table;
-        if !matches!(self.whose, Whose::Home) {
-            let count = rows.len();
-            return Ok((count > 0).then_some(Gate::Kept { table, count }));
+        rows.into_iter()
+            .map(|r| {
+                let mut cells = r.into_iter().flatten();
+                match (cells.next(), cells.next()) {
+                    (Some(at), Some(sealed)) => Ok((at, unhex(&sealed)?)),
+                    _ => Err(ResealError::Malformed {
+                        at: self.table.to_string(),
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    /// How many values are under `epoch` of `space`. Only a table that does
+    /// not say whose they are has its values opened, and those hold few.
+    async fn count(
+        &self,
+        pool: &Pool,
+        keys: &dyn KeyProvider,
+        space: &SpaceId,
+        epoch: Epoch,
+    ) -> Result<i64, ResealError> {
+        if matches!(self.whose, Whose::Home) {
+            let left = self.left(pool, keys, space, epoch).await?;
+            return Ok((left.kept + left.unreadable) as i64);
         }
-        let others = if rows.is_empty() {
-            Vec::new()
-        } else {
-            others_with(pool, space, epoch).await?
+        let Some(mine) = self.whose(pool, space).await? else {
+            return Ok(0);
         };
-        let (mut kept, mut unreadable) = (0, 0);
-        for row in &rows {
-            let (Some(Some(at)), Some(Some(sealed))) = (row.first(), row.get(1)) else {
-                unreadable += 1;
-                continue;
-            };
-            let sealed = unhex(sealed)?;
-            if self.opens(keys, space, at, &sealed)? {
-                kept += 1;
+        let sql = format!(
+            "SELECT count(*) FROM {} WHERE {mine} AND {}",
+            q(self.table),
+            under(&self.bytes(&mine), epoch)
+        );
+        Ok(count(pool, &sql).await?)
+    }
+
+    /// The values under `epoch` that have to keep it, each opened.
+    ///
+    /// Every space has an epoch 1, so a value that names the epoch may be
+    /// another space's. **That has to be shown**: by the table, which says
+    /// whose it is, or by opening the value under that other space's key. A
+    /// value that only fails to open here proves nothing (it may be damaged,
+    /// or looked for at the wrong place), and is [`OwnLeft::unreadable`].
+    async fn left(
+        &self,
+        pool: &Pool,
+        keys: &dyn KeyProvider,
+        space: &SpaceId,
+        epoch: Epoch,
+    ) -> Result<OwnLeft, ResealError> {
+        let mut left = OwnLeft {
+            table: self.table,
+            kept: 0,
+            unreadable: 0,
+        };
+        let Some(mine) = self.whose(pool, space).await? else {
+            return Ok(left);
+        };
+        let rows = self.values(pool, &mine, epoch, None).await?;
+        let mut others = None;
+        for (at, sealed) in &rows {
+            if self.opens(keys, space, at, sealed)? {
+                left.kept += 1;
                 continue;
             }
             let mut anothers = false;
-            for other in &others {
-                anothers = anothers || self.opens(keys, other, at, &sealed)?;
+            if matches!(self.whose, Whose::Home) {
+                if others.is_none() {
+                    others = Some(others_with(pool, space, epoch).await?);
+                }
+                for other in others.iter().flatten() {
+                    anothers = anothers || self.opens(keys, other, at, sealed)?;
+                }
             }
-            unreadable += usize::from(!anothers);
+            left.unreadable += usize::from(!anothers);
         }
-        Ok(match (kept, unreadable) {
-            (0, 0) => None,
-            (0, count) => Some(Gate::Unreadable { table, count }),
-            (count, _) => Some(Gate::Kept { table, count }),
-        })
+        Ok(left)
     }
 
     fn opens(
@@ -745,7 +1005,7 @@ impl Kept {
     ) -> Result<bool, ResealError> {
         let lease = keys.release(space, Purpose::Read, "keys-destroy")?;
         let at = ordo_crypto::Anchor::Row(at);
-        match keys.open_at(&lease, self.entity, self.field, at, sealed) {
+        match keys.open_at(&lease, self.table, self.field, at, sealed) {
             Ok(_) => Ok(true),
             Err(KeyError::Seal) => Ok(false),
             Err(e) => Err(e.into()),
@@ -772,7 +1032,7 @@ async fn others_with(
         .collect())
 }
 
-/// Count all four populations and resolve the gate. The check
+/// Count every population and resolve the gate. The check
 /// `KeyProvider::destroy_epoch`'s doc says the caller owes.
 ///
 /// With every population re-sealed, the §7 rule ("no command image within
@@ -795,14 +1055,28 @@ pub async fn destroy_gate(
         return Ok(Gate::Current);
     }
     countable(pool, space).await?;
-    let left = remaining(pool, schema, space, epoch).await?;
-    if let Some((population, count)) = left.first_nonzero() {
-        return Ok(Gate::Refused { population, count });
+    let left = remaining(pool, schema, keys, space, epoch).await?;
+    match left.first_nonzero() {
+        // Said by table below.
+        None | Some((Population::Own, _)) => {}
+        Some((population, count)) => return Ok(Gate::Refused { population, count }),
     }
-    for kept in &KEPT {
-        if let Some(gate) = kept.holds(pool, keys, space, epoch).await? {
-            return Ok(gate);
-        }
+    if let Some(found) = undeclared(pool, schema, space, epoch)
+        .await?
+        .into_iter()
+        .next()
+    {
+        return Ok(Gate::Undeclared(found));
+    }
+    if let Some(own) = own_left(pool, keys, space, epoch).await?.first() {
+        let table = own.table;
+        return Ok(match own.kept {
+            0 => Gate::Unreadable {
+                table,
+                count: own.unreadable,
+            },
+            count => Gate::Kept { table, count },
+        });
     }
     let resealed_at = passes(pool, space)
         .await?
@@ -903,6 +1177,10 @@ pub enum Step {
     },
     /// Every population is at zero. Returned once per pass.
     Completed { from_epoch: Epoch },
+    /// What Ordo keeps of the space is at zero, and the space's rows are in a
+    /// database of its own, where nothing was counted or moved. Returned once
+    /// per pass, and never says that the epoch is empty.
+    OwnMoved { from_epoch: Epoch },
 }
 
 /// The pass engine. Holds references, because the worker builds one per
@@ -975,7 +1253,7 @@ impl Reseal<'_> {
     /// delay, and a caller that wants the whole pass calls this until
     /// [`Step::Idle`].
     pub async fn step(&self, now: u64) -> Result<Step, ResealError> {
-        let open = passes(self.pool, self.space)
+        let open = unfinished(self.pool, self.space)
             .await?
             .into_iter()
             .filter(|r| matches!(r.state, PassState::Pending | PassState::Running))
@@ -983,10 +1261,20 @@ impl Reseal<'_> {
         let Some(row) = open else {
             return Ok(Step::Idle);
         };
-        if self.keys.current_epoch(self.space)? == row.from_epoch {
-            return Err(ResealError::EpochIsCurrent(row.from_epoch));
+        match self.keys.current_epoch(self.space) {
+            Ok(current) if current == row.from_epoch => {
+                return Err(ResealError::EpochIsCurrent(row.from_epoch))
+            }
+            Ok(_) => {}
+            // The space was erased, and nothing of it is left to open.
+            Err(KeyError::UnknownSpace) => return Ok(Step::Idle),
+            Err(e) => return Err(e.into()),
         }
-        match self.chunk_of(&row, now).await {
+        let moved = match row.population {
+            Population::Own => self.own_chunk(&row, now).await,
+            _ => self.chunk_of(&row, now).await,
+        };
+        match moved {
             Ok(step) => Ok(step),
             Err(e) => {
                 // Counted outside the chunk's transaction, which rolled
@@ -1065,42 +1353,135 @@ impl Reseal<'_> {
                         .await?
                 }
             },
+            Population::Own => return self.own_chunk(row, now).await,
         };
 
-        let s = sql_lit(&self.space.0);
-        let p = sql_lit(row.population.as_str());
+        tx.rows(&self.said(row, &chunk, now)).await?;
+        tx.commit().await?;
+        self.after(row, chunk, now).await
+    }
+
+    /// The statement that writes a chunk's outcome on its pass row: the cursor
+    /// moved, or the population closed when the chunk read nothing.
+    fn said(&self, row: &PassRow, chunk: &Chunk, now: u64) -> String {
+        let set = match &chunk.last {
+            Some(cursor) => format!(
+                "\"state\" = 'running', \"cursor\" = {}, \
+                 \"rows_done\" = \"rows_done\" + {}, \"rows_skipped\" = \"rows_skipped\" + {}, \
+                 \"chunk_digest\" = {}",
+                sql_lit(cursor),
+                chunk.done,
+                chunk.skipped,
+                sql_lit(&chunk.digest),
+            ),
+            None => format!("\"state\" = 'done', \"finished_at\" = {now}"),
+        };
+        format!(
+            "UPDATE \"{RESEAL_TABLE}\" SET {set}, \"advanced_at\" = {now} \
+             WHERE \"space\" = {} AND \"from_epoch\" = {} AND \"population\" = {}",
+            sql_lit(&self.space.0),
+            row.from_epoch,
+            sql_lit(row.population.as_str())
+        )
+    }
+
+    /// What the step did, once [`Reseal::said`] is stored.
+    async fn after(&self, row: &PassRow, chunk: Chunk, now: u64) -> Result<Step, ResealError> {
         match chunk.last {
-            Some(cursor) => {
-                tx.rows(&format!(
-                    "UPDATE \"{RESEAL_TABLE}\" SET \"state\" = 'running', \"cursor\" = {}, \
-                     \"rows_done\" = \"rows_done\" + {}, \"rows_skipped\" = \"rows_skipped\" + {}, \
-                     \"chunk_digest\" = {}, \"advanced_at\" = {now} \
-                     WHERE \"space\" = {s} AND \"from_epoch\" = {from} AND \"population\" = {p}",
-                    sql_lit(&cursor),
-                    chunk.done,
-                    chunk.skipped,
-                    sql_lit(&chunk.digest),
-                ))
-                .await?;
-                tx.commit().await?;
-                Ok(Step::Moved {
-                    from_epoch: from,
-                    population: row.population,
-                    done: chunk.done,
-                    skipped: chunk.skipped,
-                })
-            }
-            None => {
-                tx.rows(&format!(
-                    "UPDATE \"{RESEAL_TABLE}\" SET \"state\" = 'done', \"finished_at\" = {now}, \
-                     \"advanced_at\" = {now} \
-                     WHERE \"space\" = {s} AND \"from_epoch\" = {from} AND \"population\" = {p}",
-                ))
-                .await?;
-                tx.commit().await?;
-                self.recount(row, now).await
-            }
+            Some(_) => Ok(Step::Moved {
+                from_epoch: row.from_epoch,
+                population: row.population,
+                done: chunk.done,
+                skipped: chunk.skipped,
+            }),
+            None => self.recount(row, now).await,
         }
+    }
+
+    // ── what Ordo keeps ──
+
+    /// One chunk of [`Population::Own`], from the first table at or after the
+    /// cursor that has any.
+    ///
+    /// Each value is stored by the one path its writers use
+    /// ([`crate::keystore::write_sealed`]), in a transaction of its own that
+    /// holds the new key, and only over the envelope that was read: a value
+    /// set again meanwhile stays as it was set. The cursor moves after the
+    /// chunk. A process that ends before that leaves values already moved,
+    /// which are no longer under the epoch and are not read again.
+    ///
+    /// A value that does not open is passed over, so one damaged value does
+    /// not hold up the rest. [`Reseal::recount`] says what it means.
+    async fn own_chunk(&self, row: &PassRow, now: u64) -> Result<Step, ResealError> {
+        let from = row.from_epoch;
+        let mut chunk = Chunk {
+            done: 0,
+            skipped: 0,
+            last: None,
+            digest: String::new(),
+        };
+        let (first, mut after) = match row.cursor.as_deref().and_then(parse_column_cursor) {
+            Some((table, _, at)) => match KEPT.iter().position(|k| k.table == table) {
+                Some(i) => (i, at),
+                None => (0, String::new()),
+            },
+            None => (0, String::new()),
+        };
+        for kept in &KEPT[first..] {
+            let after = std::mem::take(&mut after);
+            let Some(mine) = kept.whose(self.pool, self.space).await? else {
+                continue;
+            };
+            let page = Some((after.as_str(), self.chunk));
+            let values = kept.values(self.pool, &mine, from, page).await?;
+            if values.is_empty() {
+                continue;
+            }
+            let lease = self.lease(&format!("reseal:{}:{from}:{}", self.space.0, kept.table))?;
+            let mut hasher = Sha256::new();
+            for (at, old) in values {
+                let anchor = ordo_crypto::Anchor::Row(&at).label();
+                let place = format!("{}#{at}", kept.table);
+                let new = match self.reseal_one(
+                    &lease,
+                    Population::Own,
+                    &place,
+                    kept.table,
+                    kept.field,
+                    &anchor,
+                    &old,
+                ) {
+                    Err(ResealError::Key(KeyError::Seal)) => {
+                        chunk.skipped += 1;
+                        chunk.last = Some(column_cursor(kept.table, kept.field, &at));
+                        continue;
+                    }
+                    new => new?,
+                };
+                let stored = match kept.hex {
+                    true => sql_lit(&ordo_crypto::hex(&new)),
+                    false => bytea(&new),
+                };
+                let update = format!(
+                    "UPDATE {} SET {} = {stored} WHERE {mine} AND {}::text = {} AND {} = {} \
+                     RETURNING 1",
+                    q(kept.table),
+                    q(kept.value),
+                    q(kept.row),
+                    sql_lit(&at),
+                    kept.bytes(&mine),
+                    bytea(&old),
+                );
+                let updated =
+                    crate::keystore::write_sealed(self.pool, self.space, &new, &update).await?;
+                tally(&mut chunk, &mut hasher, updated.len(), &at, &new);
+                chunk.last = Some(column_cursor(kept.table, kept.field, &at));
+            }
+            chunk.digest = ordo_crypto::hex(&hasher.finalize());
+            break;
+        }
+        self.pool.rows(&self.said(row, &chunk, now)).await?;
+        self.after(row, chunk, now).await
     }
 
     /// After a population closes: if any population of this epoch is still
@@ -1108,15 +1489,9 @@ impl Reseal<'_> {
     /// complete.
     async fn recount(&self, row: &PassRow, now: u64) -> Result<Step, ResealError> {
         let from = row.from_epoch;
-        let rows: Vec<PassRow> = passes(self.pool, self.space)
-            .await?
-            .into_iter()
-            .filter(|r| r.from_epoch == from)
-            .collect();
-        if rows
-            .iter()
-            .any(|r| matches!(r.state, PassState::Pending | PassState::Running))
-        {
+        if unfinished(self.pool, self.space).await?.iter().any(|r| {
+            r.from_epoch == from && matches!(r.state, PassState::Pending | PassState::Running)
+        }) {
             return Ok(Step::Moved {
                 from_epoch: from,
                 population: row.population,
@@ -1124,40 +1499,56 @@ impl Reseal<'_> {
                 skipped: 0,
             });
         }
-        let left = remaining(self.pool, self.schema, self.space, from).await?;
-        let Some((population, count)) = left.first_nonzero() else {
-            return Ok(Step::Completed { from_epoch: from });
-        };
-        let s = sql_lit(&self.space.0);
-        let p = sql_lit(population.as_str());
-        // Objects are never re-opened by the pass itself: what an objects
-        // sweep leaves behind is old pairs only `blobgc` can retire, and
-        // re-opening would scan them once per tick forever. `ordo keys
-        // reseal` re-opens the row when an operator wants another sweep.
-        if population == Population::Objects {
+        let left = left_to_move(self.pool, self.schema, self.keys, self.space, from).await?;
+        let mut blocked = None;
+        for (population, count) in left.into_iter().filter(|(_, n)| *n > 0) {
+            // Objects are never re-opened by the pass itself: what an objects
+            // sweep leaves behind is old pairs only `blobgc` can retire, and
+            // re-opening would scan them once per tick forever. Neither are
+            // values of Ordo's own that open under no key. `ordo keys reseal`
+            // re-opens the row when the deployment owner wants another sweep.
+            let stays = match population {
+                Population::Objects => true,
+                Population::Own => own_left(self.pool, self.keys, self.space, from)
+                    .await?
+                    .iter()
+                    .all(|own| own.kept == 0),
+                _ => false,
+            };
+            let set = match stays {
+                true => "\"state\" = 'blocked', \"finished_at\" = NULL".to_string(),
+                false => format!(
+                    "\"state\" = 'pending', \"cursor\" = NULL, \"finished_at\" = NULL, \
+                     \"advanced_at\" = {now}"
+                ),
+            };
             self.pool
                 .rows(&format!(
-                    "UPDATE \"{RESEAL_TABLE}\" SET \"state\" = 'blocked', \"finished_at\" = NULL \
-                     WHERE \"space\" = {s} AND \"from_epoch\" = {from} AND \"population\" = {p}",
+                    "UPDATE \"{RESEAL_TABLE}\" SET {set} \
+                     WHERE \"space\" = {} AND \"from_epoch\" = {from} AND \"population\" = {}",
+                    sql_lit(&self.space.0),
+                    sql_lit(population.as_str()),
                 ))
                 .await?;
-            return Ok(Step::Blocked {
+            if !stays {
+                return Ok(Step::Reopened {
+                    from_epoch: from,
+                    population,
+                    count,
+                });
+            }
+            blocked = blocked.or(Some((population, count)));
+        }
+        Ok(match blocked {
+            Some((population, count)) => Step::Blocked {
                 from_epoch: from,
                 population,
                 count,
-            });
-        }
-        self.pool
-            .rows(&format!(
-                "UPDATE \"{RESEAL_TABLE}\" SET \"state\" = 'pending', \"cursor\" = NULL, \
-                 \"finished_at\" = NULL, \"advanced_at\" = {now} \
-                 WHERE \"space\" = {s} AND \"from_epoch\" = {from} AND \"population\" = {p}",
-            ))
-            .await?;
-        Ok(Step::Reopened {
-            from_epoch: from,
-            population,
-            count,
+            },
+            None if rows_are_here(self.pool, self.space).await? => {
+                Step::Completed { from_epoch: from }
+            }
+            None => Step::OwnMoved { from_epoch: from },
         })
     }
 
@@ -1184,8 +1575,14 @@ impl Reseal<'_> {
         // made up here, so a reseal cannot quietly re-home a value.
         let plain = open_label(self.keys, lease, entity, field, anchor, old)?;
         let new = seal_label(self.keys, lease, entity, field, anchor, &plain)?;
-        let back = open_label(self.keys, lease, entity, field, anchor, &new)?;
-        if back != plain || ordo_crypto::envelope_epoch(&new) == ordo_crypto::envelope_epoch(old) {
+        let back = match open_label(self.keys, lease, entity, field, anchor, &new) {
+            // Said of the new envelope, never of the one that was read.
+            Err(KeyError::Seal) => None,
+            back => Some(back?),
+        };
+        if back != Some(plain)
+            || ordo_crypto::envelope_epoch(&new) == ordo_crypto::envelope_epoch(old)
+        {
             return Err(ResealError::Verify {
                 population,
                 at: at.to_string(),

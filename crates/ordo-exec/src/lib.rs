@@ -177,7 +177,10 @@ fn keys_too_old(
     if !refused_to_seal(e) {
         return None;
     }
-    let why = keys.sealing().err().filter(ordo_crypto::KeyError::is_busy)?;
+    let why = keys
+        .sealing()
+        .err()
+        .filter(ordo_crypto::KeyError::is_busy)?;
     Some(PoolError::KeysTooOld(DbDetail::caused_by(
         why.to_string(),
         why,

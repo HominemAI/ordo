@@ -1048,11 +1048,14 @@ fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed()
     assert!(steps.contains(&ordo_exec::reseal::Step::OwnMoved { from_epoch: 2 }));
 
     let after = t.keys("status", &[]);
-    assert!(
-        !after.report.contains("$tenantconnection"),
-        "{}",
-        after.report
-    );
+    // Moved: the one value is under the current epoch, and none under the old.
+    let of_kind: Vec<Vec<&str>> = after
+        .report
+        .lines()
+        .filter(|l| l.contains("value(s) in `$tenantconnection`"))
+        .map(|l| l.split_whitespace().take(2).collect())
+        .collect();
+    assert_eq!(of_kind, [["3", "1"]], "{}", after.report);
     assert!(after.report.contains("cannot count"), "{}", after.report);
     assert!(!after.report.contains("destroyable"), "{}", after.report);
     let refused = t.keys("destroy", &["--epoch", "2", "--confirm", "acme:2"]);

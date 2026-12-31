@@ -86,9 +86,16 @@
 //! ([`ReplayCache::keep`], [`RESERVATION`]). The effect commits before the key is
 //! marked. Where the mark is never made (the server stopped in between, the
 //! caller hung up, or the statement that marks the key failed), the reservation
-//! says nothing of the effect, and after the timeout the next caller takes it. A
-//! write of the program is still answered by `$replay`. A platform op or a
-//! function runs again.
+//! says nothing of the effect, and after the timeout the next caller takes it.
+//!
+//! The same can happen while the first call still runs. Its server is cut off
+//! from this database for longer than the timeout, so no refresh arrives, and
+//! another server takes the key and runs the op at the same time. The first
+//! call's answer is then not stored, its caller still gets it, and the log warns
+//! ([`ReplayCache::put`]).
+//!
+//! In both cases a write of the program is still answered by `$replay`. A
+//! platform op or a function runs twice.
 //!
 //! # What this does NOT do, stated rather than discovered later
 //!
@@ -611,7 +618,8 @@ impl ReplayCache for PgReplayCache {
                \"response\" = excluded.\"response\", \"stored_at\" = now(), \
                \"fingerprint\" = excluded.\"fingerprint\", \
                \"permanent\" = excluded.\"permanent\" \
-             WHERE i.\"state\" = 'pending' AND i.\"reserved_by\" = excluded.\"reserved_by\"",
+             WHERE i.\"state\" = 'pending' AND i.\"reserved_by\" = excluded.\"reserved_by\" \
+             RETURNING 1",
             st = sealed
                 .as_ref()
                 .map_or("NULL".into(), |_| response.status.to_string()),
@@ -623,8 +631,16 @@ impl ReplayCache for PgReplayCache {
             op = lit(&key.op),
             k = lit(&key.key),
         );
-        if tx.rows(&sql).await.is_ok() {
+        if let Ok(marked) = tx.rows(&sql).await {
             let _ = tx.commit().await;
+            if marked.is_empty() && response.status < 400 {
+                eprintln!(
+                    "WARNING: `{}` succeeded in space {}, but its idempotency key was taken over \
+                     while it ran, so another request with the same key may have run it too. This \
+                     server could not refresh the key within {}. Look for the effect twice",
+                    key.op, key.space, RESERVATION.name
+                );
+            }
         }
     }
 

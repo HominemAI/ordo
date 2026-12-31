@@ -55,6 +55,9 @@
 //! the timeout and cannot know that the effect was made. The process died in
 //! between, the caller hung up, or the statement that marks the key failed. An
 //! op that answers an error frees its key at once, whatever it had done by then.
+//! And a server that cannot reach the store for longer than the timeout loses
+//! the key while its op still runs: 2 calls then run at once, and both callers
+//! get an answer.
 //! For a write of a program the `$replay` journal knows, and nothing runs twice.
 //! For a function and a platform op nothing does, and it runs again.
 //!

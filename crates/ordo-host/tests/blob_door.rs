@@ -3907,7 +3907,8 @@ async fn an_upload_that_may_not_be_sealed_to_its_end_says_why() {
 }
 
 /// A visitor with no token who reads a file while the keys are busy hears the
-/// general busy answer and nothing of the keys.
+/// general busy answer and nothing of the keys, whether the key store says so
+/// itself or the error comes up through file storage.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_while_the_keys_are_busy_says_nothing_of_the_keys() {
     let h = harness("ordo_blobdoor_busy_read").await;
@@ -3919,31 +3920,48 @@ async fn a_read_while_the_keys_are_busy_says_nothing_of_the_keys() {
             stopped: Arc::new(true.into()),
         }),
     );
-    let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
-        spaces: h.spaces.clone(),
-        pipeline: BlobPipeline::new(
-            Arc::new(ordo_blob::SingleStore::new(
-                FsStore::shared(&h.dir).expect("store"),
-            )),
+    let under_storage = Failing(ordo_blob::BlobError::Caused {
+        context: "reading".into(),
+        class: ordo_exec::FaultClass::Busy,
+        source: Arc::new(ordo_crypto::KeyError::of_class(
+            ordo_exec::FaultClass::Busy,
+            "key epoch 7: the same request can be sent again",
+        )),
+    });
+    let files = FsStore::shared(&h.dir).expect("store");
+    let pipelines = [
+        BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(files)),
             Arc::new(keys),
             BlobPolicy::DEFAULT,
         ),
-    });
-    let app = router_with_blobs(
-        h.state.clone(),
-        BlobState {
-            port,
-            limits: BlobLimits::DEFAULT,
-        },
-    );
-    let (status, body, _) = get_anonymous(&app, &public, None).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let body: Value = serde_json::from_slice(&body).expect("an error");
-    assert_eq!(body["error"]["code"], "server_busy", "{body}");
-    let general = ordo_api::ApiError::server_busy();
-    assert_eq!(body["error"]["message"], general.message.as_str(), "{body}");
-    let text = body.to_string().to_lowercase();
-    for word in ["key", "epoch", "seal"] {
-        assert!(!text.contains(word), "{word}: {body}");
+        BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(Arc::new(under_storage))),
+            h.fixture.keys.clone(),
+            BlobPolicy::DEFAULT,
+        ),
+    ];
+    for pipeline in pipelines {
+        let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
+            spaces: h.spaces.clone(),
+            pipeline,
+        });
+        let app = router_with_blobs(
+            h.state.clone(),
+            BlobState {
+                port,
+                limits: BlobLimits::DEFAULT,
+            },
+        );
+        let (status, body, _) = get_anonymous(&app, &public, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = serde_json::from_slice(&body).expect("an error");
+        assert_eq!(body["error"]["code"], "server_busy", "{body}");
+        let general = ordo_api::ApiError::server_busy();
+        assert_eq!(body["error"]["message"], general.message.as_str(), "{body}");
+        let text = body.to_string().to_lowercase();
+        for word in ["key", "epoch", "seal"] {
+            assert!(!text.contains(word), "{word}: {body}");
+        }
     }
 }

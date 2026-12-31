@@ -268,6 +268,11 @@ database did not take the mark. After 60 seconds
 (`ORDO_IDEMPOTENCY_RESERVATION_SECS`) the same key builds again. So after a
 crash or a cut call, look in the list of tenants before you send it again.
 
+It is also possible where a server loses the database for longer than that while
+it still builds. Another replica then takes the key and builds too, and both
+calls answer 200. The first server logs a warning that the key of
+`std.space.create` was taken over.
+
 `ordo space create` mints a key per invocation, prints it if the call fails in transport,
 and takes `--idempotency-key` so you can pin it:
 

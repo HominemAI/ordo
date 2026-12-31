@@ -603,6 +603,15 @@ mark is never made in 3 cases:
 
 The next caller then takes the key after the timeout, and cannot know that the
 effect was made.
+
+A key can also be taken while its first call still runs:
+- The server is cut off from the tenant's database for longer than the timeout,
+  so its refreshes fail.
+- Another replica takes the key and runs the op at the same time.
+- The first call's answer is not stored. Its caller still gets a 200, and the
+  server logs a warning with the op and the space.
+
+What that means for each kind:
 - A program's write is safe: the `$replay` journal says that it was made.
 - A platform op and a function run again. `std.space.create` can then build a
   second tenant. Both are in the list of tenants.

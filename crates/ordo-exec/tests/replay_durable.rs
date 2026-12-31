@@ -610,7 +610,7 @@ async fn only_the_call_that_reserved_touches_its_row() {
     assert_eq!(claim(&b).await, ReplayClaim::Reserved, "a is gone");
 
     let late = StoredResponse {
-        status: 409,
+        status: 200,
         body: json!({"late": true}),
     };
     let put = |of: RequestFingerprint, answer: StoredResponse, by: &ReservedBy| {

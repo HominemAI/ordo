@@ -341,14 +341,32 @@ fn storage_busy() -> ApiError {
 }
 
 /// The blob store's error, by its class ([`ordo_blob::BlobError::class`]).
-/// One whose cause is the key provider's is an upload that could not be sealed
-/// any further, and is answered as that: file storage did nothing wrong.
+/// One whose cause is the key provider's is answered as custody's: file
+/// storage did nothing wrong.
 fn from_blob(e: &ordo_blob::BlobError) -> ApiError {
-    let cause = std::error::Error::source(e);
-    if let Some(e) = cause.and_then(|c| c.downcast_ref::<ordo_crypto::KeyError>()) {
-        return not_sealed(e);
+    match key_cause(e) {
+        Some(e) => from_custody(e),
+        None => by_class(e.class(), storage_busy()),
     }
-    by_class(e.class(), storage_busy())
+}
+
+/// The key provider's error under a blob store's, if that is its cause.
+fn key_cause(e: &ordo_blob::BlobError) -> Option<&ordo_crypto::KeyError> {
+    std::error::Error::source(e)?.downcast_ref()
+}
+
+/// [`from_pipeline`] for an upload, whose caller may be told why nothing is
+/// sealed now: before the first byte, or in the middle of the file.
+fn from_upload(e: PipelineError) -> ApiError {
+    let keys = match &e {
+        PipelineError::Custody(e) => Some(e),
+        PipelineError::Store(e) => key_cause(e),
+        _ => None,
+    };
+    match keys {
+        Some(e) => not_sealed(e),
+        None => from_pipeline(e),
+    }
 }
 
 /// Custody's error on a read: a busy key store is busy, in the general words,
@@ -662,10 +680,7 @@ impl BlobPort for PlatformBlobs {
                 })),
             )
             .await
-            .map_err(|e| match e {
-                PipelineError::Custody(e) => not_sealed(&e),
-                e => from_pipeline(e),
-            })?;
+            .map_err(from_upload)?;
 
         // The bytes are written. Binding them to a row is a converge, and
         // the token is what the write protocol converges with. The door's

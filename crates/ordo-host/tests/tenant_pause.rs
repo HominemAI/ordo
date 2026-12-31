@@ -1010,6 +1010,7 @@ async fn checkpoint_attest_prune_and_reseal_still_run() {
                     pause: Duration::from_millis(50),
                     stream: None,
                     stores: None,
+                    turns: Default::default(),
                 }),
             ],
             ..Plan::default()

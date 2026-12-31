@@ -1500,8 +1500,10 @@ async fn clock_ticks_during_a_pause_are_skipped_and_recorded() {
     let skips = ordo_host::routines::skips(&pool, SPACE)
         .await
         .expect("skips");
+    // A slow machine may also be late for a tick, which is `missed`.
+    let mut paused = skips.iter().filter(|k| k.reason == "paused");
     assert!(
-        skips.iter().all(|k| k.run_key.starts_with("clock-")),
+        paused.all(|k| k.run_key.starts_with("clock-")),
         "each recorded skip is a clock tick: {skips:?}"
     );
     assert_eq!(

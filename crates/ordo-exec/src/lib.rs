@@ -163,6 +163,30 @@ impl ExecFail {
     }
 }
 
+/// The write stopped at sealing a value because the keys here are too old to
+/// seal with ([`PoolError::KeysTooOld`]): that is the provider's own typed
+/// answer, kept as the cause.
+///
+/// That it stopped at a seal is still read from the protocol's `seal:` class,
+/// because `ordo_write` makes a string of the provider's error. It goes when
+/// that crate hands the error on (`WriteFail::Store`).
+fn keys_too_old(
+    e: &ordo_write::write::WriteFail,
+    keys: &dyn ordo_crypto::KeyProvider,
+) -> Option<PoolError> {
+    if !refused_to_seal(e) {
+        return None;
+    }
+    let why = keys
+        .sealing()
+        .err()
+        .filter(ordo_crypto::KeyError::is_busy)?;
+    Some(PoolError::KeysTooOld(DbDetail::caused_by(
+        why.to_string(),
+        why,
+    )))
+}
+
 /// Did the write protocol stop at sealing a value (its `seal:` class).
 fn refused_to_seal(e: &ordo_write::write::WriteFail) -> bool {
     match e {
@@ -1514,11 +1538,9 @@ impl Executor {
         // difference between a retryable conflict and a caller being told
         // their perfectly good write is malformed.
         if let Err(e) = &result {
-            // The write protocol says a refused seal in words. Whether it was
-            // the keys being too old is asked of the provider, by type.
-            if refused_to_seal(e) && self.keys.sealing().is_err_and(|e| e.is_busy()) {
+            if let Some(e) = keys_too_old(e, self.keys.as_ref()) {
                 let _ = tx.rollback().await;
-                return Err(ExecFail::Pool(PoolError::Saturated));
+                return Err(ExecFail::Pool(e));
             }
             if conflict_seen.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = tx.rollback().await;

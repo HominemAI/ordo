@@ -849,10 +849,11 @@ async fn a_write_that_may_not_be_sealed_yet_is_busy() {
     assert!(
         matches!(
             refused,
-            ordo_exec::ExecFail::Pool(ordo_exec::PoolError::Saturated)
+            ordo_exec::ExecFail::Pool(ordo_exec::PoolError::KeysTooOld(_))
         ),
         "{refused:?}"
     );
+    assert!(refused.is_busy() && refused.to_string().contains("the keys are too old"));
     let groups = e.pool.rows("SELECT 1 FROM \"$commandlog\"").await;
     assert!(groups.expect("the log").is_empty());
 }

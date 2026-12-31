@@ -88,6 +88,10 @@ mod tests {
             (PoolError::Saturated, ErrorCode::ServerBusy),
             (PoolError::SpaceSaturated, ErrorCode::ServerBusy),
             (
+                PoolError::KeysTooOld("read them again".into()),
+                ErrorCode::ServerBusy,
+            ),
+            (
                 PoolError::PinMoved {
                     space: "s".into(),
                     held: Some(1),

@@ -69,7 +69,7 @@
 //!
 //! Owner, 2026-11-05: *"If they are logged in they proved their access."*
 //! Moving a tenant's version (`std.deployment.pin`,
-//! [`crate::deploy_ops::NO_PRESENCE`]) asks no touch of anyone, strict or
+//! [`NeverAsks::VersionMove`]) asks no touch of anyone, strict or
 //! not. The same day: a system caller is never asked for a touch on an op
 //! its credential is granted. A machine key needs none in the home space
 //! (`deployment_access`). A delegated token is refused every op that asks
@@ -96,6 +96,8 @@
 //! nothing to say about an op that asks for none.
 
 use std::sync::OnceLock;
+
+use crate::platform_ops::NeverAsks;
 
 /// The ops [`ENV`] can never exempt. Breaking glass on the rehearsal gate
 /// skips the staging check and always asks the deployment owner to reauth
@@ -204,8 +206,9 @@ impl PresencePolicy {
     pub fn requires(&self, op: &str, kind: ordo_api::OpKind) -> bool {
         // Moving a tenant between versions asks no touch of anyone signed
         // in (owner, 2026-11-05: "If they are logged in they proved their
-        // access"). Strict mode does not bring it back.
-        if crate::deploy_ops::NO_PRESENCE.contains(&op) {
+        // access"), and neither does a step of the consent ceremony but the
+        // approval (11-4b). Strict mode does not bring it back.
+        if crate::platform_ops::never_asks(op).is_some() {
             return false;
         }
         if self.names_required(op) {
@@ -223,8 +226,12 @@ impl PresencePolicy {
     /// these settings, the tenant's choice, the level
     /// ([`crate::tenant_touches`], owner 2026-11-05).
     pub fn decided_by(&self, op: &str) -> Option<&'static str> {
-        if crate::deploy_ops::NO_PRESENCE.contains(&op) {
-            return Some("a version move, which never asks");
+        match crate::platform_ops::never_asks(op) {
+            Some(NeverAsks::VersionMove) => return Some("a version move, which never asks"),
+            Some(NeverAsks::OwnDelegation) => {
+                return Some("a step of the consent ceremony, which never asks")
+            }
+            None => {}
         }
         if NEVER_EXEMPT.contains(&op) {
             return Some("breaking glass, which always asks");
@@ -255,7 +262,7 @@ impl PresencePolicy {
     pub fn with_required(mut self, list: &str, known: &[String]) -> Result<PresencePolicy, String> {
         let named = PresencePolicy::parse(list, known).map_err(|e| e.replace(ENV, REQUIRED_ENV))?;
         for entry in &named.exempt {
-            if crate::deploy_ops::NO_PRESENCE.contains(&entry.as_str()) {
+            if crate::platform_ops::never_asks(entry) == Some(NeverAsks::VersionMove) {
                 return Err(format!(
                     "`{entry}` never asks for a touch: moving a tenant's version is open to \
                      anyone signed in who may move it (owner, 2026-11-05). Remove it from \

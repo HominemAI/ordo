@@ -414,7 +414,7 @@ pub fn op_class(name: &str) -> Option<OpClass> {
 /// Moving a tenant's version asks none (owner, 2026-11-05: *"If they are
 /// logged in they proved their access"*).
 fn needs_presence(name: &str, class: OpClass, kind: ordo_api::OpKind) -> bool {
-    if ordo_host::deploy_ops::NO_PRESENCE.contains(&name) {
+    if ordo_host::platform_ops::never_asks(name).is_some() {
         return false;
     }
     let write = kind != ordo_api::OpKind::Read;
@@ -504,7 +504,7 @@ fn deployment_op(name: &str, kind: ordo_api::OpKind, who: Kind, home: bool) -> E
         // At the default level (`security_level.rs`) only some do.
         let gated = kind != ordo_api::OpKind::Read
             && !matches!(class, OpClass::AnyMember { presence: false })
-            && !ordo_host::deploy_ops::NO_PRESENCE.contains(&name)
+            && !ordo_host::platform_ops::never_asks(name).is_some()
             && ordo_host::security_level::asks_for_op(
                 ordo_host::security_level::SecurityLevel::Standard,
                 name,

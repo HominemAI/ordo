@@ -5,6 +5,7 @@ use futures::future::BoxFuture;
 use ordo_api::{BoundParams, ExecError, ExecResult};
 use ordo_identity::principal::SpaceId;
 use ordo_identity::AccessEngine;
+use serde_json::json;
 
 use super::dispatch::person;
 use super::families::Family;
@@ -30,6 +31,16 @@ impl PlatformOps {
         call: Call<'a>,
     ) -> BoxFuture<'a, Result<ExecResult, ExecError>> {
         match family {
+            Family::CallersOf => Box::pin(self.callers_of_family(call)),
+            Family::Exit => Box::pin(self.exit_family(call)),
+            Family::Attest => Box::pin(self.attest_family(call)),
+            Family::Bucket => Box::pin(self.bucket_family(call)),
+            Family::Leave => Box::pin(self.leave_family(call)),
+            Family::OwnTenants => Box::pin(self.own_tenants_family(call)),
+            Family::Consent => Box::pin(self.consent_family(call)),
+            Family::Pause => Box::pin(self.pause_family(call)),
+            Family::RevokedMoves => Box::pin(self.revoked_moves_family(call)),
+            Family::Deploy => self.deploy_family(call),
             Family::Admission => Box::pin(self.admission_family(call)),
             Family::Origins => Box::pin(self.origins_family(call)),
             Family::Grantees => Box::pin(self.space_grantees(call)),
@@ -67,6 +78,102 @@ impl PlatformOps {
             Family::Windows => Box::pin(self.windows_family(call)),
             Family::TenantBuilds => Box::pin(self.tenant_builds_family(call)),
         }
+    }
+
+    async fn callers_of_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.callers_of(c.space, c.bound, c.caller).await
+    }
+
+    async fn own_tenants_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.my_tenants(c.space, c.caller).await
+    }
+
+    /// E7: with the identity settlement wired, a deletion is followed by
+    /// what it does to the people the tenant made. The erasure has already
+    /// happened by then, so a settlement that fails is reported in the
+    /// answer and never turns a completed erasure into a refusal.
+    async fn exit_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let exit = self.exit()?;
+        let mut out = exit.execute(c.name, c.space, c.bound, c.caller).await?;
+        let Some(ids) = self
+            .identities
+            .as_ref()
+            .filter(|_| c.name == crate::exit_ops::DELETE)
+        else {
+            return Ok(out);
+        };
+        let settled = match ids.after_delete(c.space, c.caller).await {
+            Ok(o) => json!({
+                "released": o.released,
+                "removed": o.removed,
+                "retired": o.retired,
+            }),
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+        if let Some(row) = out.rows.first_mut() {
+            row["identities"] = settled;
+        }
+        Ok(out)
+    }
+
+    async fn attest_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.attest()?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    async fn bucket_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.buckets()?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    /// A tenant keeps an owner who signs in without its own providers
+    /// (`plan-tenant-providers.md` §8). The check and the write share the
+    /// tenant's lock.
+    async fn leave_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let ops = self.release_ops()?;
+        let run = || ops.execute(c.name, c.space, c.bound, c.caller);
+        match self.tenant_connections.get().filter(|t| t.enabled) {
+            Some(tc) => {
+                let without = crate::tenant_providers::Without::Principal(c.caller);
+                tc.guarded(c.space, without, false, run).await
+            }
+            None => run().await,
+        }
+    }
+
+    async fn pause_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        self.pause_ops()?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
+    }
+
+    /// Bound to the tenant: its own move off a revoked version, and its own
+    /// version and label.
+    async fn revoked_moves_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        let ops = self.apply_ops()?;
+        crate::revoked_moves::execute(ops, c.name, c.space, c.caller).await
+    }
+
+    /// A plain function, not an `async fn`: a stored step's door op is deep
+    /// enough without another poll frame around it
+    /// (`crate::deploy_ops::execute_boxed`; Reported fix, 2026-11-25:
+    /// `ordo evolve --run` overflowed a door task's 2 MiB worker stack).
+    fn deploy_family<'a>(&'a self, c: Call<'a>) -> BoxFuture<'a, Result<ExecResult, ExecError>> {
+        match self.apply_ops() {
+            Ok(ops) => {
+                let peers = self.peers();
+                crate::deploy_ops::execute_boxed(ops, peers, c.name, c.space, c.bound, c.caller)
+            }
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
+    }
+
+    async fn consent_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
+        wired(&self.consent, "the delegation ops", "for them")?
+            .execute(c.name, c.space, c.bound, c.caller)
+            .await
     }
 
     async fn admission_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
@@ -478,40 +585,6 @@ mod tests {
         "ordo-signin",
     ];
 
-    /// The files that still answer an unknown name in a fallback, as found
-    /// on 2026-12-30. **It only shrinks**: never add a file. An entry whose
-    /// file is converted may stay until the last slice empties the list.
-    const FROZEN: [&str; 28] = [
-        "ordo-evolution/src/evolve.rs",
-        "ordo-evolution/src/orphan_ops.rs",
-        "ordo-evolution/src/rehearsals.rs",
-        "ordo-evolution/src/rollouts.rs",
-        "ordo-evolution/src/tenant_builds.rs",
-        "ordo-evolution/src/window_ops.rs",
-        "ordo-host/src/evolution_ops/branch_ops.rs",
-        "ordo-host/src/evolution_ops/clone_ops.rs",
-        "ordo-host/src/evolution_ops/deploy_ops.rs",
-        "ordo-host/src/fn_runs.rs",
-        "ordo-host/src/secrets.rs",
-        "ordo-host/src/share_ops.rs",
-        "ordo-host/src/signin_ops/admission_ops.rs",
-        "ordo-host/src/signin_ops/consent.rs",
-        "ordo-host/src/signin_ops/credential_ops.rs",
-        "ordo-host/src/signin_ops/identity_ops.rs",
-        "ordo-host/src/signin_ops/invite_ops.rs",
-        "ordo-host/src/signin_ops/member_ops.rs",
-        "ordo-host/src/signin_ops/people_ops.rs",
-        "ordo-host/src/signin_ops/profile_ops.rs",
-        "ordo-host/src/signin_ops/tenant_provider_ops.rs",
-        "ordo-host/src/tenant_ops/release_ops.rs",
-        "ordo-host/src/tenant_touches.rs",
-        "ordo-peer/src/space_grantees.rs",
-        "ordo-signin/src/contact_email.rs",
-        "ordo-signin/src/guess_limits.rs",
-        "ordo-signin/src/session_policy.rs",
-        "ordo-signin/src/tenant_origins.rs",
-    ];
-
     /// The refusals in `source` that say a name "is not a(n) ... op",
     /// "command" or "read" from anywhere but an `ok_or_else`, which is where
     /// the one lookup by name (`ordo_api::op_enum!`) refuses. Comments are
@@ -550,11 +623,10 @@ mod tests {
     /// at run time. With an op enum it does not compile.
     ///
     /// **What this cannot see.** It reads text. A bare `_ =>` that runs
-    /// another op's code says nothing, so it passes here (`quotas.rs` and
-    /// `peer_ops.rs` do that today). So does a refusal in other words
-    /// (`pause.rs`). Those are for the reader of a change.
+    /// another op's code says nothing, so it passes here, and so does a
+    /// refusal in other words. Those are for the reader of a change.
     #[test]
-    fn no_new_family_answers_an_unknown_op_in_a_fallback() {
+    fn no_family_answers_an_unknown_op_in_a_fallback() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = Vec::new();
         for name in CRATES {
@@ -564,9 +636,7 @@ mod tests {
                 let source = std::fs::read_to_string(&path).expect("a source file");
                 let file = path.strip_prefix(&crates).expect("under crates/");
                 let file = file.to_string_lossy().replace('\\', "/");
-                if !FROZEN.contains(&file.as_str()) {
-                    found.extend(fallbacks(&source).into_iter().map(|f| (file.clone(), f)));
-                }
+                found.extend(fallbacks(&source).into_iter().map(|f| (file.clone(), f)));
             }
         }
         assert!(
@@ -603,11 +673,12 @@ mod tests {
             .map(|(method, _)| method)
             .unwrap_or_else(|| panic!("{family:?} has an arm that calls its method"));
         let body = source
-            .split_once(&format!("async fn {method}("))
+            .split_once(&format!("fn {method}"))
             .and_then(|(_, rest)| rest.split_once("\n    }\n"))
             .map(|(body, _)| body)
             .unwrap_or_else(|| panic!("`{method}` is in this file"));
-        body.split("execute(")
+        body.replace("execute_boxed(", "execute(")
+            .split("execute(")
             .skip(1)
             .filter_map(|call| call.split_once(')'))
             .map(|(args, _)| {

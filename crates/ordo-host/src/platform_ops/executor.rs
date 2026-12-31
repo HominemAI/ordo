@@ -5,8 +5,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use ordo_api::{BoundParams, ErrorCode, ExecError, ExecOutcome, OpExecutor, OpSpec, ReplayLease};
 
-use super::families::{declared, ShownOnce};
-use super::gates::is_platform_op;
+use super::families::{declared, is_platform_op, ShownOnce};
 use super::PlatformOps;
 
 /// The executor decorator that serves platform ops and delegates the rest.

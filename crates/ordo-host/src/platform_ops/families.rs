@@ -5,23 +5,20 @@
 //! # Adding an op to a family
 //!
 //! Add its row in [`Family::ops`]. From the row come whether the name is a
-//! platform op (`all_names`), who may call it by default (`gates`), what it
-//! asks a person for ([`situation_of`]), whether it answers on a paused
-//! tenant (`crate::pause`), whether the door refuses an `Idempotency-Key`
-//! (`executor`) and that the binary registers it (`runtime::credentials`).
-//! Then write its spec and its arm where the family's others are. A row with
-//! no spec, a spec with no row, and a read declared as a write each fail a
-//! test.
+//! platform op ([`is_platform_op`]), who may call it by default (`gates`),
+//! what it asks a person for ([`situation_of`]) or that it never asks
+//! ([`never_asks`]), whether it answers on a paused tenant (`crate::pause`),
+//! whether the door refuses an `Idempotency-Key` (`executor`) and what the
+//! deployment must have set up for the binary to register it ([`Needs`],
+//! `runtime::credentials`). Then write its spec and its arm where the
+//! family's others are. A row with no spec, a spec with no row, and a read
+//! declared as a write each fail a test, and `gates.snapshot` holds what a
+//! door grants for each op.
 //!
 //! # Adding a family
 //!
 //! Add a [`Family`] variant. `specs::of_family` and `PlatformOps::run_family`
 //! match on it with no catch-all, so the compiler names both.
-//!
-//! # What is not here yet
-//!
-//! The families still named by hand are in `all_names::GROUPS`, and every
-//! reader of this table falls back to the hand-written list for them.
 //!
 //! **A leaf.** It names op-name constants and sign-in's [`Situation`], never
 //! a family's state or specs, so the presence policy, the pause gate and the
@@ -29,33 +26,26 @@
 
 // Where a family's own file reaches this table back, its names come from
 // its leaf.
+use super::kit;
+use crate::apply_op::op_names as apply_op;
+use crate::branch_ops::op_names as branch_ops;
+use crate::consent::op_names as consent;
+use crate::deploy_ops::op_names as deploy_ops;
 use crate::fn_runs::op_names as fn_runs;
+use crate::pause::op_names as pause;
 use crate::secrets::op_names as secrets;
 use crate::tenant_touches::op_names as tenant_touches;
 use crate::{
-    admission, command_log_ops, contact_email, credential_ops, fleet, grant_keys, guess_limits,
-    invite_ops, member_ops, observed_cost, people_ops, quotas, reap_op, security_record,
-    self_serve, session_policy, settings, share_links, share_ops, space_grantees, tenant_origins,
+    admission, attest_ops, bucket_ops, command_log_ops, contact_email, credential_ops, exit_ops,
+    fleet, grant_keys, guess_limits, invite_ops, member_ops, observed_cost, people_ops, quotas,
+    reap_op, release_ops, security_record, self_serve, session_policy, settings, share_links,
+    share_ops, space_grantees, tenant_origins,
 };
-use ordo_evolution::{clones, rehearsals, tenant_builds, window_ops};
+use ordo_evolution::{clones, rehearsals, revoked_moves, tenant_builds, window_ops};
 use ordo_peer::peer_uses as peers;
 use ordo_signin::recovery_ops as identity_ops;
 use ordo_signin::security_level::{SecurityLevel, Situation};
 use ordo_signin::{profile_ops, tenant_providers};
-
-/// The apply and branch ops' names, written out: their files sit on a path
-/// back to this table through `pause`, so naming their constants would close
-/// a cycle (`scripts/dep-graph/check.sh`). `each_familys_rows_are_its_specs`
-/// holds these equal to the specs, which are built from the constants. An
-/// `op_names` leaf beside each file replaces this.
-mod apply_op {
-    pub const APPLY: &str = "std.deployment.apply";
-}
-mod branch_ops {
-    pub const BRANCHES: &str = "std.deployment.branches";
-    pub const DELETE_BRANCH: &str = "std.deployment.deleteBranch";
-    pub const SET_SETTING: &str = "std.deployment.setBranchSetting";
-}
 
 /// Who reaches an op by default, before an access template says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +59,47 @@ pub enum Who {
     OwnerOrAllowedManager,
     /// Managers and owners.
     Manager,
+    /// Every role: the person's own act, or an answer about them alone. A
+    /// guest, who holds no role, has none of these.
+    AnyMember,
+    /// The tenant roles the app developer's setting names, and none until it
+    /// names some (`pause::PausePolicy`, `revoked_moves::MovePolicy`). Holds
+    /// the setting's environment variable.
+    Granted(&'static str),
+}
+
+/// What a deployment must have set up for an op to be registered. An op
+/// whose state is missing answers as a name nobody registered, rather than
+/// failing when it is called (`runtime::credentials::platform_specs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    /// Nothing more: its state is in the control database or the process
+    /// every assembly has, and one a setting switches off answers with that
+    /// setting.
+    Nothing,
+    /// A folder to write bundles to.
+    ExitBundles,
+    /// A folder staged bundles are read from.
+    ImportBundles,
+    /// The checkpoint signer.
+    CheckpointSigner,
+    /// Bucket attachments that uploads honour.
+    AttachedBuckets,
+}
+
+/// Why an op asks for no touch at any level, strict deployment or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeverAsks {
+    /// Reading, declining, listing or ending a delegation takes nothing
+    /// from anyone but the agent (11-4b).
+    OwnDelegation,
+    /// A move of a tenant between versions, a rollout's controls included.
+    /// The owner, 2026-11-05: *"They could be moving many at a time, It
+    /// would be ridiculous to ask for each one. If they are logged in they
+    /// proved their access."* A system caller is never asked either (same
+    /// day). Who may call it is unchanged, and a delegated token stays
+    /// refused (`delegable.rs`).
+    VersionMove,
 }
 
 /// An answer that holds a secret shown once. The replay cache would keep it,
@@ -88,12 +119,15 @@ pub struct ShownOnce {
 pub struct OpDecl {
     pub name: &'static str,
     pub who: Who,
-    /// The security level situation a write falls in; `None` is a read.
+    /// The security level situation a write falls in. `None` is a read, or
+    /// a write that never asks.
     pub asks: Option<Situation>,
+    pub never_asks: Option<NeverAsks>,
     /// Does it answer on a paused tenant? What does lets people look, or
     /// takes access away (`crate::pause::answers_while_paused`).
     pub while_paused: bool,
     pub shown_once: Option<ShownOnce>,
+    pub needs: Needs,
 }
 
 const fn read(name: &'static str, who: Who) -> OpDecl {
@@ -101,8 +135,10 @@ const fn read(name: &'static str, who: Who) -> OpDecl {
         name,
         who,
         asks: None,
+        never_asks: None,
         while_paused: false,
         shown_once: None,
+        needs: Needs::Nothing,
     }
 }
 
@@ -113,7 +149,27 @@ const fn write(name: &'static str, who: Who, asks: Situation) -> OpDecl {
     }
 }
 
+/// A step of the consent ceremony other than the approval.
+const fn own_delegation(name: &'static str) -> OpDecl {
+    OpDecl {
+        never_asks: Some(NeverAsks::OwnDelegation),
+        ..read(name, Who::AnyMember)
+    }
+}
+
+/// A move of a tenant between versions.
+const fn version_move(name: &'static str, who: Who) -> OpDecl {
+    OpDecl {
+        never_asks: Some(NeverAsks::VersionMove),
+        ..write(name, who, Situation::Deploying)
+    }
+}
+
 impl OpDecl {
+    const fn needs(self, needs: Needs) -> OpDecl {
+        OpDecl { needs, ..self }
+    }
+
     const fn while_paused(self) -> OpDecl {
         OpDecl {
             while_paused: true,
@@ -129,9 +185,32 @@ impl OpDecl {
     }
 }
 
-/// The families declared here.
+/// Every op family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
+    CallersOf,
+    Exit,
+    Attest,
+    Bucket,
+    Apply,
+    Reap,
+    TenantCreate,
+    Members,
+    Leave,
+    OwnTenants,
+    Pause,
+    TenantProviders,
+    Consent,
+    Profiles,
+    Deploy,
+    Peers,
+    Clones,
+    Branches,
+    Rehearsals,
+    Windows,
+    TenantBuilds,
+    RevokedMoves,
+    People,
     Admission,
     Origins,
     Grantees,
@@ -155,25 +234,36 @@ pub enum Family {
     Settings,
     Quotas,
     SecurityRecord,
-    Apply,
-    Clones,
-    Branches,
-    Reap,
-    TenantCreate,
-    Members,
-    TenantProviders,
-    Profiles,
-    People,
-    Peers,
-    Rehearsals,
-    Windows,
-    TenantBuilds,
 }
 
 impl Family {
-    /// Every family. One left out is never constructed, which the compiler
-    /// reports.
-    pub const ALL: [Family; 36] = [
+    /// Every family, in the order the catalogue serves their specs
+    /// (`specs.snapshot`). One left out is never constructed, which the
+    /// compiler reports.
+    pub const ALL: [Family; 46] = [
+        Family::CallersOf,
+        Family::Exit,
+        Family::Attest,
+        Family::Bucket,
+        Family::Apply,
+        Family::Reap,
+        Family::TenantCreate,
+        Family::Members,
+        Family::Leave,
+        Family::OwnTenants,
+        Family::Pause,
+        Family::TenantProviders,
+        Family::Consent,
+        Family::Profiles,
+        Family::Deploy,
+        Family::Peers,
+        Family::Clones,
+        Family::Branches,
+        Family::Rehearsals,
+        Family::Windows,
+        Family::TenantBuilds,
+        Family::RevokedMoves,
+        Family::People,
         Family::Admission,
         Family::Origins,
         Family::Grantees,
@@ -197,29 +287,177 @@ impl Family {
         Family::Settings,
         Family::Quotas,
         Family::SecurityRecord,
-        Family::Apply,
-        Family::Clones,
-        Family::Branches,
-        Family::Reap,
-        Family::TenantCreate,
-        Family::Members,
-        Family::TenantProviders,
-        Family::Profiles,
-        Family::People,
-        Family::Peers,
-        Family::Rehearsals,
-        Family::Windows,
-        Family::TenantBuilds,
     ];
 
     /// The family's ops.
     pub fn ops(self) -> &'static [OpDecl] {
         use Situation::{
-            AccountSecurity, ApiKeys, BreakingGlass, CreatingTenant, DeletingTenant, Deploying,
-            Membership, Recovery,
+            AccountSecurity, ApiKeys, ApprovingDelegation, BreakingGlass, CreatingTenant,
+            DeletingTenant, Deploying, ExportImport, Membership, Recovery, TenantStorage,
         };
-        use Who::{Manager, Owner, OwnerOrAllowedManager};
+        use Who::{AnyMember, Granted, Manager, Owner, OwnerOrAllowedManager};
         match self {
+            // The managers' to read: an audit surface its own administrator
+            // cannot read pushes deployments to hand out owner.
+            Family::CallersOf => {
+                const OPS: &[OpDecl] = &[read(kit::CALLERS_OF, Manager).while_paused()];
+                OPS
+            }
+            // Ending a space and disclosing all of it are not
+            // administration, so they are the owner's alone. A paused
+            // tenant can still leave; loading a bundle into it is something
+            // new happening. The import has its own folder, so a deployment
+            // may let tenants leave and stage nothing.
+            Family::Exit => {
+                const OPS: &[OpDecl] = &[
+                    write(exit_ops::EXPORT, Owner, ExportImport)
+                        .while_paused()
+                        .needs(Needs::ExitBundles),
+                    write(exit_ops::IMPORT, Owner, ExportImport).needs(Needs::ImportBundles),
+                    write(exit_ops::DELETE, Owner, DeletingTenant)
+                        .while_paused()
+                        .needs(Needs::ExitBundles),
+                ];
+                OPS
+            }
+            // Nominating where a space's history is published names a third
+            // party who will hold signed statements about its chain
+            // forever: a custody decision, as export is. Reading the
+            // destination back, and the deliveries to it that gave up, are
+            // the owner's who set it (owner, 2026-10-05). A proof is
+            // positions, digests and signatures: less than `callersOf`
+            // discloses, so the managers' too.
+            Family::Attest => {
+                const SIGNER: Needs = Needs::CheckpointSigner;
+                const OPS: &[OpDecl] = &[
+                    write(attest_ops::ATTEST_TO, Owner, TenantStorage).needs(SIGNER),
+                    read(attest_ops::CHAIN_PROOF, Manager)
+                        .while_paused()
+                        .needs(SIGNER),
+                    read(attest_ops::ATTESTATION, Owner)
+                        .while_paused()
+                        .needs(SIGNER),
+                    read(attest_ops::ATTESTATION_DEAD_LETTERS, Owner)
+                        .while_paused()
+                        .needs(SIGNER),
+                ];
+                OPS
+            }
+            // Attaching a bucket decides where a space's files live and who
+            // can read them, which decides what leaving the platform means.
+            // Detaching is the same decision run back (owner, 2026-10-05).
+            Family::Bucket => {
+                const OPS: &[OpDecl] = &[
+                    write(bucket_ops::ATTACH_BUCKET, Owner, TenantStorage)
+                        .needs(Needs::AttachedBuckets),
+                    write(bucket_ops::DETACH_BUCKET, Owner, TenantStorage)
+                        .needs(Needs::AttachedBuckets),
+                ];
+                OPS
+            }
+            // 27aq. Leaving is every member's own act: any role may ask, and
+            // the program's release rule decides. A guest keeps
+            // `/auth/share/leave`.
+            Family::Leave => {
+                const OPS: &[OpDecl] = &[write(release_ops::LEAVE, AnyMember, Membership)];
+                OPS
+            }
+            // The person's own tenants (owner, 2026-09-29). It answers about
+            // the caller and acts on no space, so it asks nothing, strict or
+            // not (`kit::person_scoped`).
+            Family::OwnTenants => {
+                const OPS: &[OpDecl] = &[read(kit::MY_TENANTS, AnyMember).while_paused()];
+                OPS
+            }
+            // 27ar. Pausing a tenant is a deployment operation (owner,
+            // 2026-10-05): the deployment owner's two answer only in its own
+            // space, and the tenant's two are the app developer's to grant.
+            // All four answer while paused, or a resume could not.
+            Family::Pause => {
+                const OPS: &[OpDecl] = &[
+                    write(pause::PAUSE, Granted(pause::PAUSE_ROLES_ENV), Membership).while_paused(),
+                    write(pause::RESUME, Granted(pause::RESUME_ROLES_ENV), Membership)
+                        .while_paused(),
+                    write(pause::PAUSE_TENANT, Owner, Deploying).while_paused(),
+                    write(pause::RESUME_TENANT, Owner, Deploying).while_paused(),
+                ];
+                OPS
+            }
+            // The tenant's own move off a revoked version is the app
+            // developer's to grant (owner, 2026-11-05). Its version and
+            // label (§1.9) are its managers' to read, as its other settings
+            // are.
+            Family::RevokedMoves => {
+                const OPS: &[OpDecl] = &[
+                    version_move(revoked_moves::MOVE_SELF, Granted(revoked_moves::ROLES_ENV)),
+                    read(revoked_moves::VERSION_SELF, Manager),
+                ];
+                OPS
+            }
+            // G1 to G3 and what followed: the program's history, its
+            // versions, environments, plans and rollouts are the
+            // deployment's, on `APPLY`'s terms.
+            Family::Deploy => {
+                const OPS: &[OpDecl] = &[
+                    read(deploy_ops::VERSIONS, Owner),
+                    write(deploy_ops::ACTIVATE, Owner, Deploying),
+                    write(deploy_ops::PLAN, Owner, Deploying),
+                    write(deploy_ops::LABEL, Owner, Deploying),
+                    read(deploy_ops::DIFF, Owner),
+                    write(deploy_ops::REVOKE, Owner, Deploying),
+                    write(deploy_ops::UNREVOKE, Owner, Deploying),
+                    read(deploy_ops::REVOKED, Owner),
+                    version_move(deploy_ops::PIN, Owner),
+                    read(deploy_ops::TENANT_VERSION, Owner),
+                    version_move(deploy_ops::MOVE_OFF_REVOKED, Owner),
+                    version_move(deploy_ops::SET_MOVE_TARGET, Owner),
+                    read(deploy_ops::VERSION_SETTINGS, Owner),
+                    write(deploy_ops::SET_VERSION_SETTING, Owner, Deploying),
+                    read(deploy_ops::ENVIRONMENTS, Owner),
+                    write(deploy_ops::REGISTER_ENVIRONMENT, Owner, Deploying),
+                    write(deploy_ops::SET_OWN_ENVIRONMENT, Owner, Deploying),
+                    write(deploy_ops::REMOVE_ENVIRONMENT, Owner, Deploying),
+                    write(deploy_ops::RENAME_ENVIRONMENT, Owner, Deploying),
+                    read(deploy_ops::VERSION_SOURCE, Owner),
+                    write(deploy_ops::PROMOTE, Owner, Deploying),
+                    write(deploy_ops::SET_ENVIRONMENT_DOOR, Owner, Deploying),
+                    write(deploy_ops::SET_PROMOTION_SETTING, Owner, Deploying),
+                    write(deploy_ops::EVOLVE, Owner, Deploying),
+                    read(deploy_ops::PLANS, Owner),
+                    write(deploy_ops::REPLAY, Owner, Deploying),
+                    read(deploy_ops::ROLLBACK_CHECK, Owner),
+                    read(deploy_ops::FAILURES, Owner),
+                    write(deploy_ops::REVERT_SOAK, Owner, Deploying),
+                    write(deploy_ops::CLOSE_SOAK, Owner, Deploying),
+                    version_move(deploy_ops::ROLLOUT_START, Owner),
+                    read(deploy_ops::ROLLOUT_STATUS, Owner),
+                    version_move(deploy_ops::ROLLOUT_RESUME, Owner),
+                    version_move(deploy_ops::ROLLOUT_SKIP, Owner),
+                    version_move(deploy_ops::ROLLOUT_RETRY, Owner),
+                    version_move(deploy_ops::ROLLOUT_ABORT, Owner),
+                    version_move(deploy_ops::ROLLOUT_FINISH, Owner),
+                    version_move(deploy_ops::ROLLOUT_HOLD, Owner),
+                    read(deploy_ops::ORPHANS, Owner),
+                    write(deploy_ops::PRUNE, Owner, Deploying),
+                    write(deploy_ops::REMOVE_VERSION, Owner, Deploying),
+                    read(deploy_ops::BACKUPS, Owner),
+                ];
+                OPS
+            }
+            // 11-4b. A person lends their own rights, whatever their role,
+            // and the delegation never exceeds that role. Only the approval
+            // asks for presence. With no agent named in
+            // `ORDO_DELEGATION_AGENTS` there is nothing for the five to find.
+            Family::Consent => {
+                const OPS: &[OpDecl] = &[
+                    own_delegation(consent::REVIEW),
+                    write(consent::APPROVE, AnyMember, ApprovingDelegation),
+                    own_delegation(consent::DECLINE),
+                    own_delegation(consent::MINE),
+                    own_delegation(consent::REVOKE),
+                ];
+                OPS
+            }
             // E4. How open a space is, is the owner's to decide, and to read.
             Family::Admission => {
                 const OPS: &[OpDecl] = &[
@@ -612,20 +850,36 @@ impl Family {
     }
 }
 
-/// `op`'s family and its row. `None` for a name no family here declares.
+/// `op`'s family and its row. `None` for a name that is no platform op.
 pub fn declared(op: &str) -> Option<(Family, &'static OpDecl)> {
     Family::ALL
         .into_iter()
         .find_map(|f| f.ops().iter().find(|d| d.name == op).map(|d| (f, d)))
 }
 
-/// The situation a platform op that changes something falls in: from the
-/// op's row, or from sign-in's table for the families not declared here.
+/// Is `name` one of this build's platform ops? The same answer as asking
+/// whether `platform_ops::specs` has an op of that name, without building
+/// every spec.
+pub fn is_platform_op(name: &str) -> bool {
+    declared(name).is_some()
+}
+
+/// The situation a platform op that changes something falls in, from its
+/// row. `None` for a read, for a step of the consent ceremony that never
+/// asks, and for a name that is no platform op.
 pub fn situation_of(op: &str) -> Option<Situation> {
-    match declared(op) {
-        Some((_, d)) => d.asks,
-        None => ordo_signin::security_level::situation_of(op),
-    }
+    declared(op).and_then(|(_, d)| d.asks)
+}
+
+/// Why `op` asks for no touch whatever the level and the settings say, when
+/// it never does.
+pub fn never_asks(op: &str) -> Option<NeverAsks> {
+    declared(op).and_then(|(_, d)| d.never_asks)
+}
+
+/// May every member call `op`, whatever their role?
+pub fn any_member(op: &str) -> bool {
+    declared(op).is_some_and(|(_, d)| d.who == Who::AnyMember)
 }
 
 /// Does `level` ask a person for a touch on this platform write? An op
@@ -665,8 +919,11 @@ mod tests {
                 .into_iter()
                 .find(|s| s.name == d.name)
                 .expect("each row has a spec");
+            // A step of the consent ceremony says for itself that it never
+            // asks, read or write.
             assert_eq!(
-                spec.kind != ordo_api::OpKind::Read,
+                spec.kind != ordo_api::OpKind::Read
+                    && d.never_asks != Some(NeverAsks::OwnDelegation),
                 d.asks.is_some(),
                 "{}: `write` in the table is a spec that changes something",
                 d.name
@@ -679,9 +936,21 @@ mod tests {
         let mut seen = BTreeSet::new();
         for (_, d) in rows() {
             assert!(seen.insert(d.name), "{} is declared twice", d.name);
-            assert!(
-                !super::super::all_names::named_by_hand(d.name),
-                "{} is declared here and in `all_names::GROUPS`",
+        }
+    }
+
+    /// `Granted` is said of the ops a setting names roles for, and of no
+    /// others.
+    #[test]
+    fn a_granted_op_has_a_setting_that_names_its_roles() {
+        let pausing = crate::pause::PausePolicy::deployment_only();
+        let moving = revoked_moves::MovePolicy::default();
+        for (_, d) in rows() {
+            let named = pausing.roles_for(d.name).or(moving.roles_for(d.name));
+            assert_eq!(
+                matches!(d.who, Who::Granted(_)),
+                named.is_some(),
+                "{}",
                 d.name
             );
         }
@@ -692,6 +961,16 @@ mod tests {
     fn breaking_glass_asks_at_the_lowest_level() {
         assert!(asks_for_op(SecurityLevel::Low, rehearsals::BREAK_GLASS));
         assert!(!asks_for_op(SecurityLevel::Standard, apply_op::APPLY));
+    }
+
+    /// A write with no row asks a person at every level.
+    #[test]
+    fn an_op_with_no_row_asks_at_the_lowest_level() {
+        assert_eq!(situation_of("std.deployment.somethingNew"), None);
+        assert!(asks_for_op(
+            SecurityLevel::Low,
+            "std.deployment.somethingNew"
+        ));
     }
 
     /// The SDK mints no `Idempotency-Key` for an op the door refuses one on.

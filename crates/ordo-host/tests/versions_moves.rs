@@ -454,7 +454,7 @@ async fn the_door_moves_a_tenant_on_demand() {
             .unwrap_err();
         assert_eq!(e.code, ordo_api::ErrorCode::NotFound, "{op}");
         assert!(
-            deploy_ops::NO_PRESENCE.contains(&op),
+            ordo_host::platform_ops::never_asks(op).is_some(),
             "{op} asks no passkey touch"
         );
     }
@@ -494,7 +494,7 @@ async fn the_tenants_own_move_is_off_by_default_and_moves_itself() {
         "home",
         None,
     );
-    let r = revoked_moves::execute(&ops, "spc_a", &BoundParams::default(), "mem_owner")
+    let r = revoked_moves::execute(&ops, revoked_moves::MOVE_SELF, "spc_a", "mem_owner")
         .await
         .expect("moved");
     assert_eq!(r.rows[0]["to"], "0.3.0");

@@ -6,7 +6,7 @@
 //! never changes silently."*
 //!
 //! Built by the recipe `platform_ops`'s module doc states: a spec in
-//! `specs()`, an arm in `PlatformOps::execute`, `owner_only`, and
+//! `specs()`, a row in `platform_ops/families.rs`, an arm in `execute`, and
 //! `engine.require_step_up` from the registration loop — which the loop
 //! already applies to every platform op, so this one inherits it rather
 //! than opting in. `require_step_up`'s own doc lists **custody
@@ -109,6 +109,14 @@ pub const ATTACH_BUCKET: &str = "std.space.attachBucket";
 /// are still read and cleaned up there (ruled 2026-10-06,
 /// `st-attach-existing` ask 2).
 pub const DETACH_BUCKET: &str = "std.space.detachBucket";
+
+ordo_api::op_enum! {
+    /// Every bucket op.
+    enum BucketOp {
+        Attach => ATTACH_BUCKET,
+        Detach => DETACH_BUCKET,
+    }
+}
 
 /// What a change or a detach does to the files a tenant already holds, in
 /// the answer to both. Ruled 2026-10-06 (`st-attach-existing` ask 2).
@@ -324,6 +332,22 @@ impl BucketOps {
             ));
         }
         Ok(())
+    }
+
+    /// Run one of this module's ops.
+    pub async fn execute(
+        &self,
+        name: &str,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        let op = BucketOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a bucket op")))?;
+        match op {
+            BucketOp::Attach => self.attach(space, bound, caller).await,
+            BucketOp::Detach => self.detach(space, caller).await,
+        }
     }
 
     /// `std.space.attachBucket`.

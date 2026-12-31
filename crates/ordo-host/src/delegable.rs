@@ -123,9 +123,10 @@ pub fn close(
         }
     }
     for s in platform {
-        // The consent ops, reads included: an agent never reviews, approves
-        // or lists a delegation in its delegator's name (11-4b).
-        if s.kind != ordo_api::OpKind::Read || crate::consent::any_member(&s.name) {
+        // What a person does for themselves, reads included: an agent never
+        // reviews, approves or lists a delegation in its delegator's name
+        // (11-4b), nor lists their tenants.
+        if s.kind != ordo_api::OpKind::Read || crate::platform_ops::any_member(&s.name) {
             engine.forbid_delegation(&s.name);
         }
     }

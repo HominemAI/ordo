@@ -24,6 +24,8 @@
     "crates/ordo-host/src/signin_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/mod.rs": "all",
     "crates/ordo-host/src/evolution_ops/apply_op.rs": "all",
+    "crates/ordo-host/src/evolution_ops/apply_op/op_names.rs": "all",
+    "crates/ordo-host/src/evolution_ops/branch_ops/op_names.rs": "all",
     "crates/ordo-host/src/auth.rs": "all",
     "crates/ordo-host/src/auth/account.rs": "all",
     "crates/ordo-host/src/auth/accounts.rs": "all",
@@ -159,7 +161,7 @@
       "versions_moves_door",
       "versions_settings"
     ],
-    "crates/ordo-host/src/evolution_ops/deploy_ops/no_presence.rs": [
+    "crates/ordo-host/src/evolution_ops/deploy_ops/op_names.rs": [
       "deploy_apply",
       "marketing_site_app",
       "notes_app",
@@ -287,7 +289,6 @@
     "crates/ordo-host/src/signin_ops/people_ops.rs": "all",
     "crates/ordo-host/src/evolution_ops/pin_stream.rs": "all",
     "crates/ordo-host/src/platform_ops.rs": "all",
-    "crates/ordo-host/src/platform_ops/all_names.rs": "all",
     "crates/ordo-host/src/platform_ops/dispatch.rs": "all",
     "crates/ordo-host/src/platform_ops/executor.rs": "all",
     "crates/ordo-host/src/platform_ops/families.rs": "all",

@@ -105,8 +105,8 @@ price | p0 * q | register money_places_mismatch
 price | $n + $y | 1200
 price | $a + 0.5 | 1050
 price | p2 + 0.5 | 1050
-price | $y + 0.5 | register implicit_rounding
-price | p0 * 0.5 | register implicit_rounding
+price | $y + 0.5 | 950
+price | p0 * 0.5 | 350
 price | $a / 3 | register implicit_rounding
 price | p2 / 3 | register implicit_rounding
 price | $y / 3 | register implicit_rounding
@@ -119,9 +119,9 @@ price | p0 - $y | register money_places_mismatch
 price | $a + p2 | 2000
 price | $a * $b | register implicit_rounding
 price | p2 * p2 | register implicit_rounding
-price | p0 * p0 | register implicit_rounding
+price | p0 * p0 | 4900
 price | p2 * $a | register implicit_rounding
-price | $y * p2 | register implicit_rounding
+price | $y * p2 | 9000
 price | $d * $a | register implicit_rounding
 price | p2 * rate | register implicit_rounding
 price | p0 * rate | register implicit_rounding
@@ -208,7 +208,7 @@ yen | p0 - $y | -2
 yen | $a + p2 | register money_places_mismatch
 yen | $a * $b | register implicit_rounding
 yen | p2 * p2 | register implicit_rounding
-yen | p0 * p0 | register implicit_rounding
+yen | p0 * p0 | 49
 yen | p2 * $a | register implicit_rounding
 yen | $y * p2 | register implicit_rounding
 yen | $d * $a | register implicit_rounding
@@ -386,7 +386,7 @@ n | p0 - $y | -2
 n | $a + p2 | register param_type_mismatch
 n | $a * $b | register implicit_rounding
 n | p2 * p2 | register implicit_rounding
-n | p0 * p0 | register implicit_rounding
+n | p0 * p0 | 49
 n | p2 * $a | register implicit_rounding
 n | $y * p2 | register implicit_rounding
 n | $d * $a | register implicit_rounding
@@ -490,9 +490,9 @@ argument | 3 * 4 | "12"
 argument | 1.2345678 * 2.3456789 | call invalid_binding_expr
 argument | 1.2345678 * 2 | call invalid_binding_expr
 argument | 1.5 + 1 | call invalid_binding_expr
-wide | a7 * b7 | call implicit_rounding
+wide | a7 * b7 | register implicit_rounding
 wide | $e * $f | call implicit_rounding
-wide | (a7 / b7) * a7 | call implicit_rounding
+wide | (a7 / b7) * a7 | register implicit_rounding
 wide | a7 | 1.234567800000
 wide | a7 / b7 | 0.526315771524
 wide | round(a7 * b7, 12) | 2.895899639079
@@ -508,7 +508,7 @@ price | round((a7 / b7) * a7, 2) | 65
 price | floor(a7 * b7) | 200
 price | ceil(a7 * b7) | 300
 price | round(a7 * b7, 3) | call implicit_rounding
-price | d2 | register implicit_rounding
+price | d2 | 125
 price | round(d2, 2) | 125
 price | p2 | 1000
 price | dec | register implicit_rounding
@@ -523,16 +523,75 @@ m3 | round((a7 / b7) * a7, 3) | 650
 m3 | floor(a7 * b7) | 2000
 m3 | ceil(a7 * b7) | 3000
 m3 | round(a7 * b7, 4) | call implicit_rounding
-m3 | d2 | register implicit_rounding
+m3 | d2 | 1250
 m3 | round(d2, 2) | 1250
 m3 | round(d2, 3) | 1250
 m3 | p2 | register money_places_mismatch
 m3 | dec | register implicit_rounding
 m3 | round(dec, 2) | 500
 m3 | 1.25 | 1250
-d2 | a7 * b7 | call implicit_rounding
+d2 | a7 * b7 | register implicit_rounding
 d2 | $e * $f | call implicit_rounding
-d2 | (a7 / b7) * a7 | call implicit_rounding
+d2 | (a7 / b7) * a7 | register implicit_rounding
 d2 | round(a7 * b7, 2) | 2.90
 d2 | p2 | 10.00
-d2 | dec | call implicit_rounding
+d2 | dec | register implicit_rounding
+price | $g | 125
+price | -$g | -125
+price | d2 + d2 | 250
+price | $g + d2 | 250
+price | d2 * 2 | 250
+price | d2 * $n | 375
+price | $g * $n | 375
+price | $g + $y | 1025
+price | d2 * $g | register implicit_rounding
+price | d2 / 1 | register implicit_rounding
+price | cond(q > 1 -> $g, 0) | 125
+price | cond(q > 1 -> 1, d2) | 100
+price | cond(q > 9 -> 1, d2) | 125
+price | cond(q > 1 -> d2, rate) | register implicit_rounding
+price | least(d2, $g) | 125
+price | coalesce(d2, 1) | 125
+price | round(rate, $n) | call implicit_rounding
+price | $a + d2 | 1125
+price | $y + d2 | 1025
+yen | d2 | register implicit_rounding
+yen | $g | register implicit_rounding
+yen | d2 * 2 | register implicit_rounding
+yen | $y * $y | 81
+yen | floor(d2) | 1
+yen | cond(q > 9 -> 1, d2) | register implicit_rounding
+yen | p0 * $y * 2 | 126
+n | d2 | register implicit_rounding
+n | $g | register implicit_rounding
+n | d2 * 2 | register implicit_rounding
+n | $y * $y | 81
+n | floor(d2) | 1
+n | cond(q > 9 -> 1, d2) | register implicit_rounding
+m3 | $g | 1250
+m3 | d2 * 2 | 2500
+m3 | $g * $n | 3750
+m3 | d2 * d2 | register implicit_rounding
+m3 | d2 + m3 | 2250
+m3 | cond(q > 9 -> 1, d2) | 1250
+m3 | $y * 0.125 | 1125
+d2 | $g | 1.25
+d2 | d2 * 2 | 2.50
+d2 | d2 * $g | call implicit_rounding
+d2 | rate | register implicit_rounding
+d2 | $d | 0.50
+d2 | round(rate, $n) | call implicit_rounding
+d2 | cond(q > 1 -> d2, rate) | register implicit_rounding
+d2 | p2 * 0.5 | register implicit_rounding
+d2 | $d * $n | 1.50
+wide | d2 * d2 | 1.562500000000
+wide | a7 * $f | call implicit_rounding
+wide | $e | 1.234567800000
+wide | a7 * rate | 0.101851843500
+dec | d2 * d2 | 1.5625
+dec | d2 * rate | register implicit_rounding
+dec | a7 | register implicit_rounding
+dec | d2 * $g | 1.5625
+where | price == d2 | does not meet
+where | p2 > d2 * 2 | meets
+where | p2 > $g | meets

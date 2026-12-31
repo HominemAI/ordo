@@ -1434,8 +1434,15 @@ pub fn write_value_expr(
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
-    read_money(params, money, &|money| {
-        write_value_as(schema, entity, value, params, money, caller, declared)
+    read_money(params, money, &|reading| {
+        // Two money parameters of different places are not made to meet by
+        // reading both as numbers: that sum is a decimal that would fit.
+        let as_numbers = params
+            .iter()
+            .any(|(n, _)| money(n).is_some() && reading(n).is_none());
+        write_value_as(
+            schema, entity, value, params, reading, caller, declared, as_numbers,
+        )
     })
 }
 
@@ -1587,6 +1594,8 @@ impl MoneyParam {
 
 /// [`write_value_expr`] under one reading: `money` answers the places of a
 /// parameter bound as money, and any other is typed by its literal.
+/// `as_numbers`: a money parameter is one of the others.
+#[allow(clippy::too_many_arguments)]
 fn write_value_as(
     schema: &Schema,
     entity: &str,
@@ -1595,6 +1604,7 @@ fn write_value_as(
     money: &AsMoney<'_>,
     caller: Option<&str>,
     declared: ScalarTy,
+    as_numbers: bool,
 ) -> Result<WriteValue, SemaError> {
     let span = value.span();
     if schema.entity(entity).is_none() {
@@ -1635,6 +1645,13 @@ fn write_value_as(
                 format!("`${name}` is bound to something that is not a value"),
             )
         })?;
+        // `0.50` and `0.5` are one value, so they have one type.
+        let ty = match &v {
+            Expr::DecimalLit { digits, .. } => ordo_syntax::numeric::significant_places(digits)
+                .and_then(|p| u8::try_from(p).ok())
+                .map_or(ty, ScalarTy::Decimal),
+            _ => ty,
+        };
         bind_param(&mut env, name, v, ty, money(name), span)?;
     }
     if let Some(id) = caller {
@@ -1692,6 +1709,18 @@ fn write_value_as(
             span,
             "a write's right-hand side is a per-row value, and an aggregate needs rows to \
              aggregate over — DL §11 declines inter-row computation",
+        ));
+    }
+    if as_numbers
+        && matches!(bound.ty(), ScalarTy::Decimal(_))
+        && matches!(declared, ScalarTy::Money(_) | ScalarTy::Int)
+        && !matches!(&bound, BExpr::Fn { name, .. } if name == "round")
+        && !is_numeric_lit(&bound)
+    {
+        return Err(err(
+            "implicit_rounding",
+            span,
+            rounding::message(&rounding::decimal_from(&bound), declared),
         ));
     }
     let bound = fit_slot(bound, declared, span)?;
@@ -7538,9 +7567,9 @@ fn check_guard_lit_ty(
 /// The checks are the ones a parameter always had, and since 27ak (ruled 2026-10-04)
 /// the fit also converts: a numeric literal written in major units lands in
 /// a `money(p)` slot as whole minor units (`29.99` into `money(2)` is
-/// `2999`), an `int` expression is scaled by `10^p`, and an explicit
-/// `round(x, n)` with `n <= p` is scaled the same way. A literal finer than
-/// the places is `implicit_rounding`: storing it would round, and nothing
+/// `2999`), an `int` expression is scaled by `10^p`, and a decimal whose type
+/// has no more than `p` places is scaled the same way. One finer than the
+/// places is `implicit_rounding`: storing it would round, and nothing
 /// rounds implicitly (DL §2). This is antagonist finding 6 fixed by
 /// building the conversion the first spec promised, where 2026-08-12 fixed
 /// it by refusing the literal.
@@ -7603,12 +7632,12 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
         (Money(p), Int) => return Ok(scale_to_money(value, p)),
         // Money without places is whole units and is stored as them, so the
         // count is the amount. One with places does not say how the cents go.
-        (Int, Money(0)) if !may_be_fractional(&value) => return Ok(coerce(value, Int)),
-        // An explicit `round(x, n)` with `n` no finer than the places is
-        // the conversion the author wrote; scaling it by `10^p` is exact.
-        (Money(p), Decimal(n)) if n <= p && is_round_call(&value) => {
-            return Ok(scale_to_money(value, p))
-        }
+        (Int, Money(0)) if places_held(&value) == 0 => return Ok(coerce(value, Int)),
+        // A decimal with no more places than the slot loses nothing, so
+        // nothing has to say how it converts (ruled 2026-12-31). By type: a
+        // `decimal(4)` that holds 0.50 today may hold 0.0825 tomorrow.
+        (Money(p), Decimal(n)) if n <= p => return Ok(fitting_decimal(value, p, declared)),
+        (Int, Decimal(0)) => return Ok(fitting_decimal(value, 0, declared)),
         (Decimal(p), Int | Decimal(_)) if is_numeric_lit(&value) => {
             return decimal_lit(value, p, span)
         }
@@ -7757,10 +7786,6 @@ fn is_numeric_lit(e: &BExpr) -> bool {
     )
 }
 
-fn is_round_call(e: &BExpr) -> bool {
-    matches!(e, BExpr::Fn { name, .. } if name == "round")
-}
-
 fn lit_span(e: &BExpr) -> Option<Span> {
     match e {
         BExpr::Lit { value, .. } => Some(value.span()),
@@ -7837,34 +7862,72 @@ fn lit_text(e: &Expr) -> String {
     }
 }
 
-/// Whether a value typed `money` may still hold a fraction of a unit. A choice
+/// The most places a value typed `money` without places may have. A choice
 /// takes its first side's type, so `least(yen, rate)` and
 /// `cond(n > 1 -> yen, yen / 3)` are money and may answer a decimal.
-fn may_be_fractional(e: &BExpr) -> bool {
+fn places_held(e: &BExpr) -> u8 {
+    let most = |of: &mut dyn Iterator<Item = &BExpr>| of.map(places_held).max().unwrap_or(0);
     match e {
         BExpr::Lit {
             value: Expr::DecimalLit { digits, .. },
             ..
-        } => ordo_syntax::numeric::significant_places(digits) != Some(0),
-        BExpr::Neg { expr, .. } => may_be_fractional(expr),
-        BExpr::Binary { op, lhs, rhs, .. } => {
-            *op == BinOp::Div || may_be_fractional(lhs) || may_be_fractional(rhs)
-        }
-        BExpr::Fn { name, args, .. } => match name.as_str() {
-            "floor" | "ceil" | "int" | "length" | "hash" | "year" | "dow" => false,
-            "round" => {
-                !rounds_to_integral(name, args) && args.first().is_some_and(may_be_fractional)
-            }
-            _ => args.iter().any(may_be_fractional),
+        } => ordo_syntax::numeric::significant_places(digits)
+            .and_then(|p| u8::try_from(p).ok())
+            .unwrap_or(u8::MAX),
+        BExpr::Neg { expr, .. } => places_held(expr),
+        BExpr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::Div => DIVISION_SCALE,
+            BinOp::Mul => places_held(lhs).saturating_add(places_held(rhs)),
+            BinOp::Add | BinOp::Sub => places_held(lhs).max(places_held(rhs)),
+        },
+        BExpr::Fn { name, args, .. } => match (name.as_str(), args.as_slice()) {
+            ("floor" | "ceil" | "int" | "length" | "hash" | "year" | "dow", _) => 0,
+            ("round", [_]) => 0,
+            ("round", [x, n]) => match n {
+                BExpr::Lit {
+                    value: Expr::IntLit { value, .. },
+                    ..
+                } => places_held(x).min(u8::try_from(*value).unwrap_or(0)),
+                _ => places_held(x),
+            },
+            _ => most(&mut args.iter()),
         },
         BExpr::Cond { arms, else_, .. } => {
-            arms.iter().any(|(_, v)| may_be_fractional(v)) || may_be_fractional(else_)
+            most(&mut arms.iter().map(|(_, v)| v)).max(places_held(else_))
         }
-        BExpr::Col { ty, .. } | BExpr::Param { ty, .. } | BExpr::Lit { ty, .. } => {
-            !matches!(ty, ScalarTy::Int | ScalarTy::Money(0))
-        }
+        BExpr::Col { ty, .. } | BExpr::Param { ty, .. } | BExpr::Lit { ty, .. } => match ty {
+            ScalarTy::Int => 0,
+            ty => ty.places().unwrap_or(DIVISION_SCALE),
+        },
         // An aggregate or a read of its own hides what it was made of.
-        other => other.ty() != ScalarTy::Int,
+        other if other.ty() == ScalarTy::Int => 0,
+        _ => DIVISION_SCALE,
+    }
+}
+
+/// A decimal of at most `p` places as the whole units a `money(p)` or an
+/// `int` (`p` 0) stores: `x * 10^p`. It is exact; the `round` around it only
+/// makes the `numeric` the `bigint` the column holds.
+fn fitting_decimal(e: BExpr, p: u8, slot: ScalarTy) -> BExpr {
+    let whole = match p {
+        0 => e,
+        _ => BExpr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(e),
+            rhs: Box::new(BExpr::Lit {
+                value: Expr::IntLit {
+                    value: pow10(p),
+                    span: Span::new(0, 0, 0, 0),
+                },
+                ty: ScalarTy::Int,
+            }),
+            ty: ScalarTy::Decimal(p),
+        },
+    };
+    BExpr::Fn {
+        name: "round".into(),
+        args: vec![whole],
+        ty: slot,
     }
 }
 

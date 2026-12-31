@@ -46,7 +46,7 @@ fn outcomes(column: &str) -> (Vec<String>, Vec<String>) {
     one.reset(&pg).expect("fresh");
     let mut log = WriteLog::new();
     let params = "$i: id, $a: money(2), $b: money(2), $y: money, $n: int, $d: decimal(4), \
-                  $e: decimal(7), $f: decimal(7)";
+                  $e: decimal(7), $f: decimal(7), $g: decimal(2)";
     let code = |e: String| {
         // `register: [code] …` of a registration, `code: …` of a call.
         let e = e.split_once('[').map_or(e.as_str(), |(_, e)| e);
@@ -96,7 +96,7 @@ fn outcomes(column: &str) -> (Vec<String>, Vec<String>) {
             Ok(f) => {
                 let call = format!(
                     "t($i: \"{id}\", $a: 10, $b: 2.25, $y: 9, $n: 3, $d: 0.5, \
-                     $e: 1.2345678, $f: 2.3456789)"
+                     $e: 1.2345678, $f: 2.3456789, $g: 1.25)"
                 );
                 match f.run_write_as(&pg, &mut log, &call, ANA) {
                     Err(e) => format!("call {}", code(e)),

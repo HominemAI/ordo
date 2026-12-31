@@ -25,7 +25,7 @@
  */
 
 import type { OrdoClient, Params } from '../core/client.js';
-import { OrdoVersionChanged, RECONNECT_CLASSES, reconnectDelayMs } from '../core/busy.js';
+import { askedDelayMs, OrdoVersionChanged, RECONNECT_CLASSES, reconnectDelayMs } from '../core/busy.js';
 import { OrdoNetworkError } from '../core/network.js';
 import { OrdoRefusal } from '../core/refusal.js';
 import type { RefusalClass } from '../core/refusal.js';
@@ -254,7 +254,7 @@ const REVOKING: ReadonlySet<string> = new Set<RefusalClass>([
   'versions_disagree',
 ]);
 
-/** 0, then 250 ms doubling to 30 s: the one reconnect backoff. A clean end reconnects at once. */
+/** 0, then 250 ms doubling to 30 s, with jitter: the one reconnect backoff. A clean end reconnects at once. */
 function defaultBackoff(attempts: number): number {
   return reconnectDelayMs(attempts);
 }
@@ -820,7 +820,7 @@ export class SyncManager {
       // A busy door's own `Retry-After` is a floor under the backoff.
       const asked = entry.retryAfterMs ?? 0;
       entry.retryAfterMs = null;
-      if (!nudged) await this.#pause(entry, Math.max(this.#backoff(entry.attempts), asked));
+      if (!nudged) await this.#pause(entry, Math.max(this.#backoff(entry.attempts), askedDelayMs(asked)));
     }
   }
 

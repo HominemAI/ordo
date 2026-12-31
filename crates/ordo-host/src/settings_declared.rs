@@ -460,6 +460,7 @@ pub static NUMBERS: &[Number] = &[
     ordo_api::live::MAX_READS,
     ordo_api::live::IDLE_CLOSE,
     ordo_api::live::RECHECK,
+    ordo_api::live::SPREAD,
     ordo_api::refine::MAX_CONDITIONS,
     ordo_api::refine::MAX_IN_VALUES,
     ordo_api::refine::MAX_LIMIT,

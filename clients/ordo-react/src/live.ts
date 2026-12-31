@@ -46,7 +46,7 @@ import type { Refine } from './refine.js';
 import { OrdoRefusal, decodeRefusal, type Refusal } from './refusal.js';
 import { OrdoNetworkError } from '@hominemai/ordo-sdk/core/network.js';
 import { frames } from './sse.js';
-import { RECONNECT_CLASSES, VERSION_CHANGED_EVENT, reconnectDelayMs } from '@hominemai/ordo-sdk/core/busy.js';
+import { RECONNECT_CLASSES, VERSION_CHANGED_EVENT, askedDelayMs, reconnectDelayMs } from '@hominemai/ordo-sdk/core/busy.js';
 
 export type LiveStatus =
   | { readonly state: 'connecting' }
@@ -90,7 +90,7 @@ export const DEFAULT_LIVE_CONNECT_MS = 3000;
  */
 const RETRYABLE: ReadonlySet<string> = RECONNECT_CLASSES;
 
-/** 0, then 250 ms doubling to 30 s: the SDK's one reconnect backoff. */
+/** 0, then 250 ms doubling to 30 s, with jitter: the SDK's one reconnect backoff. */
 function defaultBackoff(attempts: number): number {
   return reconnectDelayMs(attempts);
 }
@@ -316,7 +316,7 @@ export class LiveHub {
       this.#set(entry, { state: 'reconnecting' });
       const retry = new AbortController();
       entry.retry = retry;
-      await this.#wait(Math.max(this.#backoff(attempt + 1), askedOf(error)), retry.signal);
+      await this.#wait(Math.max(this.#backoff(attempt + 1), askedDelayMs(askedOf(error))), retry.signal);
       if (retry.signal.aborted || !this.#current(entry, conn, stream)) return;
       entry.retry = null;
       return this.#add(entry, conn, stream, attempt + 1);
@@ -439,7 +439,7 @@ export class LiveHub {
         this.#set(entry, { state: 'reconnecting' });
       }
       // A new token reconnects at once.
-      if (!skipWait) await this.#wait(Math.max(this.#backoff(attempts), asked), signal);
+      if (!skipWait) await this.#wait(Math.max(this.#backoff(attempts), askedDelayMs(asked)), signal);
     }
   }
 

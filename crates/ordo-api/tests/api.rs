@@ -7,7 +7,7 @@
 //! space the executor is handed.
 
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -3345,6 +3345,8 @@ async fn a_hash_the_server_never_minted_loads_in_full() {
 /// A bus whose listener the test loses and opens again.
 struct DeafBus {
     signals: MemoryBus,
+    /// The space's database cannot be found.
+    unfound: AtomicBool,
     hearing: tokio::sync::watch::Sender<Hearing>,
 }
 
@@ -3354,8 +3356,11 @@ impl InvalidationBus for DeafBus {
     }
     fn subscribe_in<'a>(&'a self, op: &'a str, _space: &'a str) -> ordo_api::Subscribing<'a> {
         Box::pin(async move {
+            if self.unfound.load(AtomicOrdering::SeqCst) {
+                return Err(ExecError::server_busy());
+            }
             let hearing = Some(self.hearing.subscribe());
-            Subscription::new(self.signals.subscribe(op), None, hearing)
+            Ok(Subscription::new(self.signals.subscribe(op), None, hearing))
         })
     }
 }
@@ -3364,6 +3369,7 @@ impl InvalidationBus for DeafBus {
 fn harness_deaf(heard: bool) -> (Harness, Arc<DeafBus>) {
     let bus = Arc::new(DeafBus {
         signals: MemoryBus::new(),
+        unfound: AtomicBool::new(false),
         hearing: tokio::sync::watch::channel(Hearing { heard, losses: 0 }).0,
     });
     let mut h = harness_with(five_vendors());
@@ -3442,6 +3448,79 @@ async fn a_feed_opened_while_deaf_reads_again_once_the_bus_hears() {
         losses: 0,
     });
     read_until(&mut live, &mut buffer, "event: invalidate").await;
+}
+
+/// A feed whose database could not be found was opened with nobody to tell it
+/// anything, then or later. It is refused, and its client asks again.
+#[tokio::test]
+async fn a_feed_that_could_never_be_told_is_refused() {
+    let (h, bus) = harness_deaf(true);
+    let (_stream, id, _) = open_shared(&h, "tok-ok").await;
+    bus.unfound.store(true, AtomicOrdering::SeqCst);
+    for request in [
+        get_op("syncRows", "live=1"),
+        get_op("syncRows", "live=1&sync=1"),
+        add_read(&id, "tok-ok", rows_read("a")),
+    ] {
+        let (status, _, body) = send(&h.app, request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(error_code(&body), "server_busy");
+    }
+    bus.unfound.store(false, AtomicOrdering::SeqCst);
+    let (status, _, body) = send(&h.app, add_read(&id, "tok-ok", rows_read("a"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// One event tells every feed of a database that its listener is back. They
+/// read again spread over the window, so it is not one burst.
+#[tokio::test(start_paused = true)]
+async fn feeds_told_together_read_again_at_different_times() {
+    let signals = MemoryBus::new();
+    let hearing = tokio::sync::watch::channel(Hearing {
+        heard: true,
+        losses: 0,
+    })
+    .0;
+    let subscribe = |window: u64| {
+        Subscription::new(signals.subscribe("a"), None, Some(hearing.subscribe()))
+            .spread_over(Duration::from_millis(window))
+    };
+    let mut at_once = subscribe(0);
+    let mut feeds: Vec<_> = (0..50).map(|_| subscribe(10_000)).collect();
+    let back = |losses| {
+        for heard in [false, true] {
+            hearing.send_replace(Hearing { heard, losses });
+        }
+        tokio::time::Instant::now()
+    };
+
+    let start = back(1);
+    assert_eq!(at_once.stale().await, Ok(()));
+    assert_eq!(start.elapsed(), Duration::ZERO, "a window of 0 is at once");
+    let waits = futures::future::join_all(feeds.iter_mut().map(|f| async {
+        // As `select!` does it: dropped and called again, it keeps its turn.
+        while timeout(Duration::from_millis(100), f.stale())
+            .await
+            .is_err()
+        {}
+        start.elapsed()
+    }))
+    .await;
+    let distinct: std::collections::HashSet<_> = waits.iter().collect();
+    assert!(distinct.len() > 25, "{waits:?}");
+    assert!(
+        waits.iter().all(|w| *w <= Duration::from_millis(10_100)),
+        "{waits:?}"
+    );
+
+    // A signal in the meantime is the same read: one return for both.
+    let feed = &mut feeds[0];
+    back(2);
+    assert!(timeout(Duration::ZERO, feed.stale()).await.is_err());
+    signals.publish("a");
+    assert_eq!(feed.stale().await, Ok(()));
+    let again = timeout(Duration::from_secs(60), feed.stale()).await;
+    assert!(again.is_err(), "read twice for one loss");
 }
 
 // ── GET /live: one stream, many reads (27s) ──

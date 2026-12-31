@@ -218,26 +218,34 @@ fn step(schema: &Schema, cur: &str, seg: &str) -> Option<String> {
 /// The payload is still only an entity name: hearing one from any database
 /// wakes every subscriber of that entity's ops, and each refetches under its
 /// own scope, so listening more widely costs wake-ups and discloses nothing.
+///
+/// # A listener that was lost
+///
+/// The loss itself starts the reopening ([`Listening::reopen_later`]): the
+/// first try within `ORDO_LIVE_SPREAD_MS`, then at growing waits
+/// ([`ordo_exec::jobs::reopen_wait`]). [`PgInvalidationBus::refresh`], on its
+/// period, is the fallback.
 pub struct PgInvalidationBus {
-    /// Per-op fan-out inside this process. The listeners publish into it;
-    /// nothing else does.
-    local: Arc<MemoryBus>,
-    index: SharedIndex,
-    metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
     /// Where the databases come from, for a routed bus. `None` for a bus on
     /// one database, which listens to it for its life.
     pools: Option<Arc<dyn ordo_exec::route::PoolResolver>>,
     /// How long a database with no feed keeps its listener. `None` keeps it.
     linger: Option<std::time::Duration>,
     listening: Arc<Listening>,
-    /// Serialises opening a session, so two feeds on one database cannot
-    /// both open a listener for it.
-    dial: tokio::sync::Mutex<()>,
 }
 
 /// Every `LISTEN` session this bus holds, by database.
-#[derive(Default)]
 struct Listening {
+    /// Per-op fan-out inside this process. The listeners publish into it;
+    /// nothing else does.
+    local: Arc<MemoryBus>,
+    index: SharedIndex,
+    metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
+    /// How many databases are dialled at once, so that some that do not
+    /// answer do not hold up the rest.
+    dials: tokio::sync::Semaphore,
+    /// The window the first try after a loss falls in.
+    spread: std::time::Duration,
     /// Per database: whether it is heard now, and how many times it was
     /// lost. The public cache watches it (`design-public-path.md` §3, "A
     /// lost listener").
@@ -280,6 +288,124 @@ impl Listening {
             h.heard = heard;
         });
     }
+
+    /// Open the session for `key` if it has none. Returns whether one was
+    /// opened. A failure is remembered in [`PgInvalidationBus::unheard`],
+    /// tried again later, and returned.
+    async fn open(self: &Arc<Self>, key: &str) -> Result<bool, ordo_exec::PoolError> {
+        // One dial per database at a time, so two feeds on it cannot both
+        // open a listener.
+        let Some(dial) = self.held().get(key).map(|e| e.dial.clone()) else {
+            return Ok(false);
+        };
+        let _dialling = dial.lock().await;
+        let cfg = match self.held().get(key) {
+            Some(e) if e.session.is_none() => e.cfg.clone(),
+            _ => return Ok(false),
+        };
+        let opened = {
+            let _permit = self.dials.acquire().await;
+            ordo_exec::jobs::listen(&cfg, &[INVALIDATE_CHANNEL]).await
+        };
+        let mut held = self.held();
+        // Released while it was opening, and perhaps opened again since: this
+        // session is not wanted.
+        let Some(entry) = held.get_mut(key).filter(|e| e.session.is_none()) else {
+            return Ok(false);
+        };
+        let (listener, rx) = match opened {
+            Ok(session) => session,
+            Err(e) => {
+                // An earlier session that was released may have left it said
+                // to be heard.
+                self.set_heard(key, false);
+                self.unheard()
+                    .insert(key.to_string(), format!("{key}: {e}"));
+                self.reopen_later(key, entry);
+                return Err(e);
+            }
+        };
+        let session = self
+            .next_session
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        entry.session = Some((session, listener));
+        entry.opened = std::time::Instant::now();
+        self.unheard().remove(key);
+        // Said under the lock [`Listening::ended`] takes, and before anything
+        // can say the session ended, so a session that dies at once is never
+        // left said to be heard.
+        self.set_heard(key, true);
+        drop(held);
+        let (listening, name) = (Arc::downgrade(self), key.to_string());
+        forward(
+            rx,
+            self.index.clone(),
+            self.local.clone(),
+            self.metrics.clone(),
+            move || {
+                if let Some(listening) = listening.upgrade() {
+                    listening.ended(&name, session);
+                }
+            },
+        );
+        Ok(true)
+    }
+
+    /// A session went away. One that ended without being released is a
+    /// listener that died: say so, and open another.
+    fn ended(self: &Arc<Self>, key: &str, session: u64) {
+        let mut held = self.held();
+        let Some(entry) = held
+            .get_mut(key)
+            .filter(|e| e.session.as_ref().is_some_and(|(n, _)| *n == session))
+        else {
+            return;
+        };
+        entry.session = None;
+        // One that ends as it opens is not a new start.
+        if entry.opened.elapsed() >= ordo_exec::settings::LISTEN_RETRY_MAX.checked_duration() {
+            entry.attempt = 0;
+        }
+        self.set_heard(key, false);
+        self.unheard()
+            .insert(key.to_string(), format!("{key}: the session ended"));
+        self.reopen_later(key, entry);
+    }
+
+    /// Try to open `key`'s session until it is open or released, in a task of
+    /// its own. The first try is soon, at a random time in `spread`, because
+    /// most losses are of the connection and not of the database.
+    fn reopen_later(self: &Arc<Self>, key: &str, entry: &mut Held) {
+        if std::mem::replace(&mut entry.reopening, true) {
+            return;
+        }
+        // Weak: a bus that is gone stops trying.
+        let (bus, key) = (Arc::downgrade(self), key.to_string());
+        tokio::spawn(async move {
+            while let Some(wait) = bus.upgrade().and_then(|b| b.next_try(&key)) {
+                tokio::time::sleep(wait).await;
+                if let Some(bus) = bus.upgrade() {
+                    let _ = bus.open(&key).await;
+                }
+            }
+        });
+    }
+
+    /// How long until the next try at `key`, or `None` when none is needed.
+    fn next_try(&self, key: &str) -> Option<std::time::Duration> {
+        let mut held = self.held();
+        let entry = held.get_mut(key)?;
+        if entry.session.is_some() {
+            entry.reopening = false;
+            return None;
+        }
+        let attempt = entry.attempt;
+        entry.attempt = attempt.saturating_add(1);
+        Some(match attempt.checked_sub(1) {
+            None => ordo_api::live::part_of(self.spread),
+            Some(n) => ordo_exec::jobs::reopen_wait(n),
+        })
+    }
 }
 
 struct Held {
@@ -294,6 +420,30 @@ struct Held {
     generation: u64,
     /// The open session and its number. Dropping it closes the connection.
     session: Option<(u64, ordo_exec::jobs::Listener)>,
+    /// When the last session was opened.
+    opened: std::time::Instant,
+    /// Tries made since a session last stayed open.
+    attempt: u32,
+    /// Whether a task is trying to open one again.
+    reopening: bool,
+    /// Held while a session is opened.
+    dial: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Held {
+    fn new(cfg: PoolConfig) -> Held {
+        Held {
+            cfg,
+            leases: 0,
+            permanent: false,
+            generation: 0,
+            session: None,
+            opened: std::time::Instant::now(),
+            attempt: 0,
+            reopening: false,
+            dial: Arc::default(),
+        }
+    }
 }
 
 /// A feed's claim on a database's listener, released by dropping it.
@@ -386,14 +536,21 @@ impl PgInvalidationBus {
         pools: Option<Arc<dyn ordo_exec::route::PoolResolver>>,
         metrics: Option<Arc<ordo_metrics::metrics::Metrics>>,
     ) -> PgInvalidationBus {
+        let dials = pools.as_ref().map_or(1, |p| p.walk_concurrency().max(1));
         PgInvalidationBus {
-            local: Arc::new(MemoryBus::new()),
-            index: Arc::new(std::sync::RwLock::new(Arc::new(entity_index(f)))),
-            metrics,
             pools,
             linger: ordo_exec::PoolLimits::from_env().idle_timeout,
-            listening: Arc::new(Listening::default()),
-            dial: tokio::sync::Mutex::new(()),
+            listening: Arc::new(Listening {
+                local: Arc::new(MemoryBus::new()),
+                index: Arc::new(std::sync::RwLock::new(Arc::new(entity_index(f)))),
+                metrics,
+                dials: tokio::sync::Semaphore::new(dials),
+                spread: ordo_api::live::SPREAD.checked_duration(),
+                hearing: Default::default(),
+                held: Default::default(),
+                unheard: Default::default(),
+                next_session: Default::default(),
+            }),
         }
     }
 
@@ -403,75 +560,9 @@ impl PgInvalidationBus {
         self.listening
             .held()
             .entry(key.clone())
-            .or_insert_with(|| Held {
-                cfg,
-                leases: 0,
-                permanent: false,
-                generation: 0,
-                session: None,
-            })
+            .or_insert_with(|| Held::new(cfg))
             .permanent = true;
-        self.ensure(&key).await.map(|_| ())
-    }
-
-    /// Open the session for `key` if it has none. Returns whether one was
-    /// opened. A failure is remembered in [`PgInvalidationBus::unheard`] and
-    /// returned.
-    async fn ensure(&self, key: &str) -> Result<bool, ordo_exec::PoolError> {
-        let _dialling = self.dial.lock().await;
-        let cfg = match self.listening.held().get(key) {
-            Some(e) if e.session.is_none() => e.cfg.clone(),
-            _ => return Ok(false),
-        };
-        match ordo_exec::jobs::listen(&cfg, &[INVALIDATE_CHANNEL]).await {
-            Ok((listener, rx)) => {
-                let session = self
-                    .listening
-                    .next_session
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (listening, name) = (self.listening.clone(), key.to_string());
-                forward(
-                    rx,
-                    self.index.clone(),
-                    self.local.clone(),
-                    self.metrics.clone(),
-                    move || {
-                        // A session that ended without being released is a
-                        // listener that died. Say so, so the next refresh
-                        // or feed opens another.
-                        let mut held = listening.held();
-                        if let Some(e) = held.get_mut(&name) {
-                            if e.session.as_ref().is_some_and(|(n, _)| *n == session) {
-                                e.session = None;
-                                listening.set_heard(&name, false);
-                                listening
-                                    .unheard()
-                                    .insert(name.clone(), format!("{name}: the session ended"));
-                            }
-                        }
-                    },
-                );
-                let mut held = self.listening.held();
-                match held.get_mut(key) {
-                    Some(e) => e.session = Some((session, listener)),
-                    // Released while it was opening: the listener drops here.
-                    None => return Ok(false),
-                }
-                self.listening.unheard().remove(key);
-                drop(held);
-                self.listening.set_heard(key, true);
-                Ok(true)
-            }
-            Err(e) => {
-                // An earlier session that was released may have left it said
-                // to be heard.
-                self.listening.set_heard(key, false);
-                self.listening
-                    .unheard()
-                    .insert(key.to_string(), format!("{key}: {e}"));
-                Err(e)
-            }
-        }
+        self.listening.open(&key).await.map(|_| ())
     }
 
     /// Open the listener and start republishing. `cfg` names the database
@@ -498,8 +589,7 @@ impl PgInvalidationBus {
     /// The deployment's own database failing to accept a listener refuses the
     /// boot, as it does for [`PgInvalidationBus::connect`]. A tenant's
     /// database that cannot be listened to does not stop the others: it is
-    /// named in [`PgInvalidationBus::unheard`], and the next
-    /// [`PgInvalidationBus::refresh`] tries it again.
+    /// named in [`PgInvalidationBus::unheard`] and tried again.
     pub async fn connect_routed(
         f: &Fixture,
         pools: Arc<dyn ordo_exec::route::PoolResolver>,
@@ -511,13 +601,11 @@ impl PgInvalidationBus {
         Ok(bus)
     }
 
-    /// How long a database keeps its listener after its last feed ends.
-    /// `None` keeps it. Defaults to `ORDO_PG_IDLE_SECS`.
     /// Install the entity index of a newly served version. Called on every
     /// deploy, so the ops it adds are invalidated by the writes they read.
     pub fn reindex(&self, f: &Fixture) {
         let next = Arc::new(entity_index(f));
-        if let Ok(mut slot) = self.index.write() {
+        if let Ok(mut slot) = self.listening.index.write() {
             *slot = next;
         }
     }
@@ -529,7 +617,7 @@ impl PgInvalidationBus {
     /// its own reads as it installs the version. Answers how many feeds
     /// heard it.
     pub fn signal_local(&self, op: &str) -> usize {
-        self.local.publish(op)
+        self.listening.local.publish(op)
     }
 
     /// Mark a database lost, as the listener's end does. For tests of what
@@ -550,6 +638,8 @@ impl PgInvalidationBus {
         }
     }
 
+    /// How long a database keeps its listener after its last feed ends.
+    /// `None` keeps it. Defaults to `ORDO_PG_IDLE_SECS`.
     pub fn with_linger(mut self, linger: Option<std::time::Duration>) -> Self {
         self.linger = linger;
         self
@@ -562,14 +652,14 @@ impl PgInvalidationBus {
     /// A tenant's database is not opened here without a feed: that is the
     /// cost this bus exists to avoid. A node that has just provisioned a
     /// tenant, and a periodic tick on every other node, call this and pay
-    /// for nothing until someone opens a feed. A bus on one database has
-    /// nothing to refresh.
+    /// for nothing until someone opens a feed.
+    ///
+    /// The fallback: a lost listener starts its own reopening.
     pub async fn refresh(&self) -> Result<usize, ordo_exec::PoolError> {
-        let Some(pools) = &self.pools else {
-            return Ok(0);
-        };
-        let own = pools.default_pool().await?.config();
-        self.hold_for_life(own).await.ok();
+        if let Some(pools) = &self.pools {
+            let own = pools.default_pool().await?.config();
+            self.hold_for_life(own).await.ok();
+        }
         let idle: Vec<String> = self
             .listening
             .held()
@@ -577,17 +667,13 @@ impl PgInvalidationBus {
             .filter(|(_, e)| e.session.is_none())
             .map(|(k, _)| k.clone())
             .collect();
-        let mut added = 0;
-        for key in idle {
-            if matches!(self.ensure(&key).await, Ok(true)) {
-                added += 1;
-            }
-        }
-        Ok(added)
+        // At once: `Listening::dials` bounds how many are dialled together.
+        let opened = futures::future::join_all(idle.iter().map(|k| self.listening.open(k))).await;
+        Ok(opened.iter().filter(|o| matches!(o, Ok(true))).count())
     }
 
     /// Databases a listener could not be opened on, or that lost theirs.
-    /// Feeds there hear nothing until a refresh reaches them, which is why
+    /// Feeds there hear nothing until it is opened again, which is why
     /// this is reported rather than logged away.
     pub fn unheard(&self) -> Vec<String> {
         self.listening.unheard().values().cloned().collect()
@@ -608,19 +694,13 @@ impl PgInvalidationBus {
         let key = key_of(&cfg);
         {
             let mut held = self.listening.held();
-            let entry = held.entry(key.clone()).or_insert_with(|| Held {
-                cfg,
-                leases: 0,
-                permanent: false,
-                generation: 0,
-                session: None,
-            });
+            let entry = held.entry(key.clone()).or_insert_with(|| Held::new(cfg));
             entry.leases += 1;
             entry.generation += 1;
         }
         // A failure is in `unheard`, and the feed opens regardless: its first
         // load does not depend on hearing anything.
-        let _ = self.ensure(&key).await;
+        let _ = self.listening.open(&key).await;
         Lease {
             listening: self.listening.clone(),
             key,
@@ -631,11 +711,16 @@ impl PgInvalidationBus {
 
 impl InvalidationBus for PgInvalidationBus {
     fn subscribe(&self, op_name: &str) -> broadcast::Receiver<InvalidationEvent> {
-        self.local.subscribe(op_name)
+        self.listening.local.subscribe(op_name)
     }
 
     fn entities_of(&self, op_name: &str) -> Vec<String> {
-        let index = self.index.read().map(|i| i.clone()).unwrap_or_default();
+        let index = self
+            .listening
+            .index
+            .read()
+            .map(|i| i.clone())
+            .unwrap_or_default();
         index
             .iter()
             .filter(|(_, ops)| ops.iter().any(|o| o == op_name))
@@ -647,33 +732,27 @@ impl InvalidationBus for PgInvalidationBus {
         Box::pin(async move {
             // Subscribe first, so a signal between the listener opening and
             // the caller's first read is not lost.
-            let receiver = self.local.subscribe(op_name);
-            let mut hearing = None;
-            let lease = match &self.pools {
-                Some(pools) => match pools
-                    .resolve(&ordo_crypto::SpaceId(space.to_string()))
-                    .await
-                {
-                    Ok(pool) => {
-                        let lease = self.lease(pool.config()).await;
-                        hearing = Some(self.listening.hearing_of(&lease.key));
-                        Some(Box::new(lease) as Box<dyn std::any::Any + Send + Sync>)
-                    }
-                    Err(e) => {
-                        self.listening
-                            .unheard()
-                            .insert(format!("space {space}"), format!("space {space}: {e}"));
-                        None
-                    }
-                },
+            let receiver = self.listening.local.subscribe(op_name);
+            let (lease, hearing) = match &self.pools {
+                Some(pools) => {
+                    // A feed whose database is not known could be told
+                    // nothing, then or later, so it is refused.
+                    let pool = pools
+                        .resolve(&ordo_crypto::SpaceId(space.to_string()))
+                        .await
+                        .map_err(|e| ordo_exec::pool_refusal(&e))?;
+                    let lease = self.lease(pool.config()).await;
+                    let hearing = self.listening.hearing_of(&lease.key);
+                    let lease = Box::new(lease) as Box<dyn std::any::Any + Send + Sync>;
+                    (Some(lease), Some(hearing))
+                }
                 // One database, held for life: its hearing is the bus's.
                 None => {
                     let key = self.listening.held().keys().next().cloned();
-                    hearing = key.map(|k| self.listening.hearing_of(&k));
-                    None
+                    (None, key.map(|k| self.listening.hearing_of(&k)))
                 }
             };
-            Subscription::new(receiver, lease, hearing)
+            Ok(Subscription::new(receiver, lease, hearing))
         })
     }
 }

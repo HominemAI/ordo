@@ -1460,14 +1460,18 @@ pub trait InvalidationBus: Send + Sync {
     /// Postgres bus, one per database) opens it here and lets it go when the
     /// last feed on that database has ended, so a tenant nobody is watching
     /// holds no listening connection. The default holds nothing.
+    ///
+    /// `Err` is a space whose database could not be found: a reader without
+    /// one would never be told anything, so it is refused and asks again.
     fn subscribe_in<'a>(&'a self, op_name: &'a str, _space: &'a str) -> Subscribing<'a> {
-        Box::pin(async move { Subscription::new(self.subscribe(op_name), None, None) })
+        Box::pin(async move { Ok(Subscription::new(self.subscribe(op_name), None, None)) })
     }
 }
 
 /// What [`InvalidationBus::subscribe_in`] returns.
-pub type Subscribing<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Subscription> + Send + 'a>>;
+pub type Subscribing<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Subscription, ExecError>> + Send + 'a>,
+>;
 
 /// A feed's subscription: the signals, and the lease that keeps the bus
 /// listening for them. The feed keeps the whole value for as long as it is
@@ -1485,6 +1489,10 @@ pub struct Subscription {
     /// [`Hearing::losses`] when the bus was last known to hear, which is what
     /// the reader's last read is good for. `None` while it has not heard yet.
     heard_at: Option<u64>,
+    /// The window [`Subscription::spread_over`] set.
+    spread: std::time::Duration,
+    /// When the reader is told that the bus hears again.
+    due: Option<tokio::time::Instant>,
 }
 
 /// The bus is gone, and will say nothing more.
@@ -1505,7 +1513,20 @@ impl Subscription {
             lease,
             hearing,
             heard_at: now.filter(|h| h.heard).map(|h| h.losses),
+            spread: std::time::Duration::ZERO,
+            due: None,
         }
+    }
+
+    /// Tell this reader that the bus hears again at a random time within
+    /// `window`. Every reader of a database is told of it by one event, and
+    /// all of them reading at once would be a burst. The feeds use it
+    /// ([`crate::LiveSettings::spread`]). The public cache does not: until it
+    /// is told, it could serve what it should drop.
+    #[must_use]
+    pub fn spread_over(mut self, window: std::time::Duration) -> Subscription {
+        self.spread = window;
+        self
     }
 
     /// Wait until what was read under this subscription may be stale: read it
@@ -1517,7 +1538,9 @@ impl Subscription {
     /// - **The bus hears again after it did not.** Postgres keeps no notice
     ///   for a listener that is away, so any write in between was missed. It
     ///   returns once the listener is back and not when it is lost: a read
-    ///   made while deaf could miss the write after it.
+    ///   made while deaf could miss the write after it. With
+    ///   [`Subscription::spread_over`] it returns a little later, or with the
+    ///   next signal.
     ///
     /// Safe to drop and call again, as `tokio::select!` does.
     pub async fn stale(&mut self) -> Result<(), BusClosed> {
@@ -1538,15 +1561,34 @@ impl Subscription {
                         return Err(BusClosed);
                     }
                     while let Ok(_) | Err(TryRecvError::Lagged(_)) = self.receiver.try_recv() {}
+                    self.due = None;
+                    return Ok(());
+                }
+                () = async {
+                    match self.due {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.due = None;
                     return Ok(());
                 }
                 now = hears => match now {
                     Some(now) if now.heard => {
                         if self.heard_at.replace(now.losses) != Some(now.losses) {
-                            return Ok(());
+                            if self.spread.is_zero() {
+                                return Ok(());
+                            }
+                            let wait = crate::live::part_of(self.spread);
+                            self.due = Some(tokio::time::Instant::now() + wait);
                         }
                     }
-                    Some(_) => {}
+                    // Lost, perhaps before the reader was told of the last
+                    // return: the next one tells it.
+                    Some(_) => {
+                        self.heard_at = None;
+                        self.due = None;
+                    }
                     // Nobody says any more whether it hears.
                     None => self.hearing = None,
                 },

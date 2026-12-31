@@ -163,24 +163,38 @@ export interface ReconnectBackoff {
   readonly firstDelayMs?: number;
   /** No wait is longer than this, in milliseconds. Default 30000. */
   readonly maxDelayMs?: number;
+  /** Wait a random time from half the computed wait to all of it. Default true. */
+  readonly jitter?: boolean;
 }
 
 /**
  * The wait before reconnect number `attempts` (0 for the first try, which
  * does not wait): `firstDelayMs` doubling to `maxDelayMs`, and never less
- * than a `Retry-After` the door sent (held to `maxDelayMs`). The one backoff
- * of the SDK's sync manager, its tenant watch and ordo-react's live hub.
+ * than a `Retry-After` the door sent (held to `maxDelayMs`). With jitter, as
+ * by default, feeds the door refused together do not come back together. The
+ * one backoff of the SDK's sync manager, its tenant watch and ordo-react's
+ * live hub. `random` is a source of numbers in [0, 1), for tests.
  */
 export function reconnectDelayMs(
   attempts: number,
   retryAfter: number | null = null,
   backoff: ReconnectBackoff = {},
+  random: () => number = Math.random,
 ): number {
   const first = backoff.firstDelayMs ?? 250;
   const max = backoff.maxDelayMs ?? 30_000;
   const computed = attempts <= 0 ? 0 : Math.min(max, first * 2 ** (attempts - 1));
   const asked = retryAfter === null ? 0 : Math.min(max, Math.max(0, retryAfter));
-  return Math.max(computed, asked);
+  if (backoff.jitter === false) return Math.max(computed, asked);
+  return Math.max(computed * (0.5 + 0.5 * random()), askedDelayMs(asked, random));
+}
+
+/**
+ * A `Retry-After` as a wait: up to 20% longer at random and never shorter, so
+ * clients told the same time do not come back together.
+ */
+export function askedDelayMs(asked: number, random: () => number = Math.random): number {
+  return asked * (1 + JITTER_FRACTION * random());
 }
 
 function bad(name: string, want: string, got: unknown): never {

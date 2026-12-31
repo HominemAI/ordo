@@ -2968,6 +2968,10 @@ async fn subscribe_then_read(
             next_cursor: None,
         },
     };
+    // After the read: when both fail, the read's refusal says more.
+    let subscription = subscription
+        .map_err(|e| ApiError::from_exec(op, e))?
+        .spread_over(state.live_streams.settings().spread);
     Ok((
         subscription,
         success_envelope(state, space, op, principal, result),

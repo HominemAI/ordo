@@ -259,6 +259,10 @@ pub(crate) async fn start(
         keyed,
     };
     let first = reader.page(None).await?;
+    // After the read: when both fail, the read's refusal says more.
+    let subscription = subscription
+        .map_err(|e| ApiError::from_exec(op, e))?
+        .spread_over(state.live_streams.settings().spread);
     // A small buffer: a slow client holds the task back rather than letting
     // frames pile up in memory.
     let (tx, rx) = mpsc::channel::<Event>(4);

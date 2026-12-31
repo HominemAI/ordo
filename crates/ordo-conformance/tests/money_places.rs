@@ -455,9 +455,11 @@ fn outcome(f: &Fixture, pg: &ordo_conformance::Pg, log: &mut WriteLog, call: &st
 /// `10`, `10.0` and `10.00`. A regression is an amount that is stored one
 /// way and refused, or stored as another number, the other way.
 ///
-/// **And a field holding the amount has the same one.** The two exceptions
-/// are the language's: a parameter meets money of other places and a bare
-/// one is a whole number, where two fields are refused.
+/// **And a field holding the amount has the same one**, a refusal when the op
+/// registers included. The one exception is the language's: a parameter meets
+/// money of other places, where two of the same kind (two fields, or two
+/// parameters) are refused.
+///
 /// One test per kind of field, so they run side by side.
 fn spelling_never_decides(field: &str) {
     let pg = db(&format!("ordo_money_param_spelling_{field}"));
@@ -534,18 +536,6 @@ fn spelling_never_decides(field: &str) {
                  $d: decimal(4)) =\n  set items {{ {} }}\n",
             fields.join(", ")
         );
-        let Ok(f) = Fixture::from_source(&src, "") else {
-            refused += 1;
-            continue;
-        };
-        let got = ["10", "10.0", "10.00"].map(|m| {
-            let call = format!("sum($a: {m}, $b: 2.25, $y: {m}, $n: 3, $d: 0.5)");
-            outcome(&f, &pg, &mut log, &call)
-        });
-        wrote += 1;
-        if got[0] != got[1] || got[1] != got[2] {
-            differ.push(format!("`{field}: {value}`: {got:?}"));
-        }
         // The same value over the row's own money.
         let of_field = value.replace("$a", "p2").replace("$y", "p0");
         let update = |value: &str| {
@@ -556,12 +546,46 @@ fn spelling_never_decides(field: &str) {
                 ),
                 "",
             )
+            .map_err(|e| e.to_string())
         };
-        let (Ok(own), Ok(field_s)) = (update(value), update(&of_field)) else {
-            differ.push(format!(
-                "`{field}: {of_field}` does not register as `{value}` does"
-            ));
-            continue;
+        let (own, field_s) = (update(value), update(&of_field));
+        let f = match Fixture::from_source(&src, "") {
+            Ok(f) => f,
+            // A create has no row to read `p0` from.
+            Err(_) if value.contains("p0") => continue,
+            Err(e) => {
+                refused += 1;
+                // `$y` and `$b` are two moneys of different places, refused
+                // as two fields are. Here `$b` meets a field.
+                let two = value.contains("$y") && value.contains("$b");
+                let apart = two && e.to_string().contains("money_places_mismatch");
+                if own.is_ok() || (field_s.is_ok() && !apart) {
+                    differ.push(format!(
+                        "`{field}: {value}` is refused, and an update or `{of_field}` registers"
+                    ));
+                }
+                continue;
+            }
+        };
+        let got = ["10", "10.0", "10.00"].map(|m| {
+            let call = format!("sum($a: {m}, $b: 2.25, $y: {m}, $n: 3, $d: 0.5)");
+            outcome(&f, &pg, &mut log, &call)
+        });
+        wrote += 1;
+        if got[0] != got[1] || got[1] != got[2] {
+            differ.push(format!("`{field}: {value}`: {got:?}"));
+        }
+        let (own, field_s) = match (own, field_s) {
+            (Ok(own), Ok(field_s)) => (own, field_s),
+            (Ok(_), Err(e)) if e.contains("money_places_mismatch") => continue,
+            (own, field_s) => {
+                differ.push(format!(
+                    "`{field}: {value}` registers. An update: {:?}. `{of_field}`: {:?}",
+                    own.err(),
+                    field_s.err()
+                ));
+                continue;
+            }
         };
         let call = format!("set1($i: \"{row}\", $a: 10, $b: 2.25, $y: 10, $n: 3, $d: 0.5)");
         let mut run = |f: &Fixture| match f.run_write_as(&pg, &mut log, &call, ANA) {
@@ -569,9 +593,7 @@ fn spelling_never_decides(field: &str) {
             Ok(_) => col(&pg, &row, field),
         };
         let (own, field_s) = (run(&own), run(&field_s));
-        let excepted = field_s.starts_with("money_places_mismatch")
-            || (value.contains("$y") && field_s.starts_with("param_type_mismatch"));
-        if own != field_s && !excepted {
+        if own != field_s {
             differ.push(format!(
                 "`{field}: {value}` {own:?}, `{of_field}` {field_s:?}"
             ));
@@ -956,5 +978,172 @@ fn a_write_condition_is_checked_when_the_op_registers() {
         f.run_write_as(&pg, &mut log, "t($a: 10, $y: 9)", ANA)
             .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
         assert_eq!(col(&pg, &i, "n"), "77", "`{cond}`");
+    }
+}
+
+/// **What no call could write does not register, whatever it reads.** Two
+/// money fields multiply to a decimal, so `price: price * fee` registered and
+/// refused every call. A bare money into an `int` was refused of a field at
+/// the call and accepted of a parameter. The refusal says what to write, and
+/// what it says registers and runs.
+#[test]
+fn a_money_that_can_never_land_does_not_register() {
+    let program = |field: &str, value: &str| {
+        Fixture::from_source(
+            &format!(
+                "domain m @ 1.0.0\n{CLUSTER}\n\
+                 op add =\n  set items {{ name: \"a\", price: 2, fee: 1.50, yen: 7 }}\n\
+                 op t($i: id, $y: money, $a: money(2)) =\n  \
+                 set items {{ id: $i, {field}: {value} }}\n"
+            ),
+            "",
+        )
+        .map_err(|e| e.to_string())
+    };
+    let pg = db("ordo_money_never_lands");
+    let mut fresh = true;
+    let mut log = WriteLog::new();
+    for (field, value, class, says, instead, want) in [
+        (
+            "price",
+            "price * fee",
+            "implicit_rounding",
+            "round(x, 2)",
+            "round(price * fee, 2)",
+            "300",
+        ),
+        (
+            "yen",
+            "yen * yen",
+            "implicit_rounding",
+            "round(x, 0)",
+            "round(yen * yen, 0)",
+            "49",
+        ),
+        ("n", "yen", "param_type_mismatch", "int(x)", "int(yen)", "7"),
+        ("n", "$y", "param_type_mismatch", "int(x)", "int($y)", "9"),
+        (
+            "n",
+            "yen * 2",
+            "param_type_mismatch",
+            "int(x)",
+            "int(yen * 2)",
+            "14",
+        ),
+        (
+            "n",
+            "$y * 2",
+            "param_type_mismatch",
+            "int(x)",
+            "int($y * 2)",
+            "18",
+        ),
+        (
+            "n",
+            "$y + yen",
+            "param_type_mismatch",
+            "int(x)",
+            "int($y + yen)",
+            "16",
+        ),
+        (
+            "n",
+            "fee * 2",
+            "param_type_mismatch",
+            "round(x, 0)",
+            "round(fee * 2, 0)",
+            "3",
+        ),
+        (
+            "n",
+            "$a * 2",
+            "param_type_mismatch",
+            "round(x, 0)",
+            "round($a * 2, 0)",
+            "5",
+        ),
+        (
+            "price",
+            "yen",
+            "money_places_mismatch",
+            "round(x * 1.0, 2)",
+            "round(yen * 1.0, 2)",
+            "700",
+        ),
+    ] {
+        let e = match program(field, value) {
+            Ok(_) => panic!("`{field}: {value}` registered"),
+            Err(e) => e,
+        };
+        assert!(
+            e.contains(class) && e.contains(says),
+            "`{field}: {value}`: {e}"
+        );
+        assert!(e.contains("`t`"), "names the op: {e}");
+        let f = program(field, instead).unwrap_or_else(|e| panic!("`{instead}`: {e}"));
+        if std::mem::take(&mut fresh) {
+            f.reset(&pg).expect("fresh");
+        }
+        let i = add(&f, &pg, &mut log, "add");
+        f.run_write_as(
+            &pg,
+            &mut log,
+            &format!("t($i: \"{i}\", $y: 9, $a: 2.50)"),
+            ANA,
+        )
+        .unwrap_or_else(|e| panic!("`{instead}`: {e}"));
+        assert_eq!(col(&pg, &i, field), want, "`{field}: {instead}`");
+    }
+}
+
+/// **Each clause of a condition is read on its own.** `mod($a, 3) == price
+/// and p2 > $y` was refused, though each half registers alone: `$y` is whole
+/// dollars beside a `money(2)`, and that reading was taken for the whole
+/// condition. A regression is a condition that means something else once
+/// another clause stands beside it.
+#[test]
+fn a_clause_means_the_same_beside_another() {
+    let clauses = [
+        "mod($a, 3) == price",
+        "p2 > $y",
+        "p0 < $y * 2",
+        "$y == n - 16",
+        "$a * 2 > p2",
+        "\"r\" + $y == \"r9\"",
+        "fee in ($y, 1.50)",
+        "price != $y",
+    ];
+    let pg = db("ordo_money_clauses");
+    let mut fresh = true;
+    let mut log = WriteLog::new();
+    let mut program = |cond: &str| {
+        let f = Fixture::from_source(
+            &format!(
+                "domain m @ 1.0.0\n{CLUSTER}\nop add =\n  set items {{ name: \"a\", price: 1 }}\n\
+                 op t($a: money(2), $y: money) unbounded =\n  \
+                 set items({cond}) {{ cadence: 9d }}\n"
+            ),
+            "",
+        )
+        .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
+        if std::mem::take(&mut fresh) {
+            f.reset(&pg).expect("fresh");
+        }
+        f
+    };
+    let mut holds = |cond: &str| {
+        let f = program(cond);
+        let i = add(&f, &pg, &mut log, "add");
+        f.run_write_as(&pg, &mut log, "t($a: 10, $y: 9)", ANA)
+            .unwrap_or_else(|e| panic!("`{cond}`: {e}"));
+        col(&pg, &i, "cadence") == "9"
+    };
+    let alone = clauses.map(&mut holds);
+    assert!(alone.iter().all(|h| *h), "{alone:?}");
+    // Each beside the next, and the last beside the first.
+    for (i, a) in clauses.iter().enumerate() {
+        let b = clauses[(i + 1) % clauses.len()];
+        assert!(holds(&format!("{a} and {b}")), "`{a} and {b}`");
+        assert!(!holds(&format!("{a} and not ({b})")), "`{a}`, not `{b}`");
     }
 }

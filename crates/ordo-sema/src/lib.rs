@@ -1429,7 +1429,7 @@ pub fn write_value_expr(
     entity: &str,
     value: &Expr,
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<MoneyParam>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
@@ -1438,45 +1438,77 @@ pub fn write_value_expr(
     })
 }
 
-/// The places of a parameter read as money, by name.
-type MoneyPlaces<'a> = dyn Fn(&str) -> Option<u8> + 'a;
+/// Which parameters are read as money, by name.
+type AsMoney<'a> = dyn Fn(&str) -> Option<MoneyParam> + 'a;
 
 /// **How a write reads its money parameters**, in a value and in a
 /// condition: as money of their declared places, as a money field holding
 /// the amount is read.
 ///
-/// One case is wider than a field. Where that reading is refused, the
+/// One case is wider than a field. Where it meets money of other places, the
 /// parameter is read as the number it was written as, which is how bare
 /// `money` meets a `money(2)` field (`balance + $amount` adds whole
-/// dollars). A product of two moneys is not that case: it is a decimal at 0
-/// places too. Where neither reading binds, the refusal is the first's,
-/// which names the declared type.
+/// dollars). Where neither reading binds, the refusal is the first's, which
+/// names the declared type.
+///
+/// A clause of a condition takes its reading on its own ([`NUMBER`]), so
+/// what stands beside it does not change it.
 ///
 /// A money parameter arrives in its one spelling ([`param_literal`]), so
 /// which reading is taken depends on the program and never on how a caller
 /// wrote an amount.
 fn read_money<T>(
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<MoneyParam>,
-    bind: &dyn Fn(&MoneyPlaces<'_>) -> Result<T, SemaError>,
+    money: &AsMoney<'_>,
+    bind: &dyn Fn(&AsMoney<'_>) -> Result<T, SemaError>,
 ) -> Result<T, SemaError> {
-    let part = |name: &str| match money(name) {
-        Some(MoneyParam::Part(p)) => Some(p),
-        _ => None,
-    };
-    let every = |name: &str| match money(name) {
-        Some(MoneyParam::Part(p) | MoneyParam::Declared(p)) => Some(p),
-        None => None,
-    };
-    match bind(&every) {
+    let declared = |name: &str| matches!(money(name), Some(MoneyParam::Declared(_)));
+    match bind(money) {
         Err(why)
-            if why.code == "money_places_mismatch"
-                && params.iter().any(|(n, _)| part(n) != every(n)) =>
+            if why.code == "money_places_mismatch" && params.iter().any(|(n, _)| declared(n)) =>
         {
-            bind(&part).map_err(|_| why)
+            bind(&|name| money(name).filter(|_| !declared(name))).map_err(|_| why)
         }
         read => read,
     }
+}
+
+/// What the name of a parameter an author declared money is bound under a
+/// second time, as the number it was written as ([`read_money`]). No
+/// parameter can be declared with a space in its name.
+const NUMBER: &str = " as a number";
+
+/// Bind one parameter as `money` says, and one an author declared money under
+/// [`NUMBER`] too.
+fn bind_param(
+    env: &mut ParamEnv,
+    name: &str,
+    value: Expr,
+    ty: ScalarTy,
+    money: Option<MoneyParam>,
+    span: Span,
+) -> Result<(), SemaError> {
+    let places = money.map(|(MoneyParam::Part(p) | MoneyParam::Declared(p))| p);
+    if let Some(MoneyParam::Declared(_)) = money {
+        let number = param_lit(value.clone(), ty, None, span)?;
+        env.insert(format!("{name}{NUMBER}"), number);
+    }
+    env.insert(name.to_string(), param_lit(value, ty, places, span)?);
+    Ok(())
+}
+
+/// `env` with each money parameter as the number it was written as. `None`:
+/// it holds none.
+fn numbers(env: &ParamEnv) -> Option<ParamEnv> {
+    let mut read = env.clone();
+    let mut any = false;
+    for (name, number) in env {
+        if let Some(name) = name.strip_suffix(NUMBER) {
+            read.insert(name.to_string(), number.clone());
+            any = true;
+        }
+    }
+    any.then_some(read)
 }
 
 /// A bound parameter. One read as money is money in arithmetic, as a money
@@ -1506,7 +1538,7 @@ fn write_value_as(
     entity: &str,
     value: &Expr,
     params: &[(String, Expr)],
-    money: &MoneyPlaces<'_>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     declared: ScalarTy,
 ) -> Result<WriteValue, SemaError> {
@@ -1549,7 +1581,7 @@ fn write_value_as(
                 format!("`${name}` is bound to something that is not a value"),
             )
         })?;
-        env.insert(name.clone(), param_lit(v, ty, money(name), span)?);
+        bind_param(&mut env, name, v, ty, money(name), span)?;
     }
     if let Some(id) = caller {
         env.insert(
@@ -2539,7 +2571,7 @@ pub fn bind_write_range(
     entity: &str,
     cond: &Condition,
     params: &[(String, Expr)],
-    money: &dyn Fn(&str) -> Option<MoneyParam>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     clock: Clock,
 ) -> Result<Query, SemaError> {
@@ -2573,7 +2605,7 @@ fn bind_source(
     registry: &Registry,
     pl: &Pipeline,
     params: &[(String, Expr)],
-    money: &MoneyPlaces<'_>,
+    money: &AsMoney<'_>,
     caller: Option<&str>,
     clock: Clock,
     source_holds_values: bool,
@@ -2590,7 +2622,7 @@ fn bind_source(
             )
         })?;
         let span = value.span();
-        env.insert(name.clone(), param_lit(value, ty, money(name), span)?);
+        bind_param(&mut env, name, value, ty, money(name), span)?;
     }
     let mut b = Binder {
         schema,
@@ -6839,7 +6871,34 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Bind a condition. A clause where a money parameter meets money of
+    /// other places reads it as a number, and that clause alone
+    /// ([`read_money`]).
     fn cond(
+        &mut self,
+        c: &Condition,
+        scope: &Scope,
+        q: &mut Query,
+        env: &ParamEnv,
+    ) -> Result<BCond, SemaError> {
+        let joined = matches!(
+            c,
+            Condition::And { .. } | Condition::Or { .. } | Condition::Not { .. }
+        );
+        let Some(numbers) = (!joined).then(|| numbers(env)).flatten() else {
+            return self.cond_as(c, scope, q, env);
+        };
+        let before = q.clone();
+        match self.cond_as(c, scope, q, env) {
+            Err(why) if why.code == "money_places_mismatch" => {
+                *q = before;
+                self.cond_as(c, scope, q, &numbers).map_err(|_| why)
+            }
+            read => read,
+        }
+    }
+
+    fn cond_as(
         &mut self,
         c: &Condition,
         scope: &Scope,

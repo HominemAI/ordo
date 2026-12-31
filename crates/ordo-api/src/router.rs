@@ -1489,7 +1489,18 @@ fn gate(
         return Err(method_mismatch(op));
     }
 
-    let mut envelope = if method == Method::POST {
+    // A delete's parameters ride in the query, or in the body: a list of ids
+    // does not fit in a URL. Never both, so nothing sent is left unread.
+    let in_body = method == Method::POST || (method == Method::DELETE && !body.is_empty());
+    if in_body && method == Method::DELETE && !query.is_empty() {
+        return Err(ApiError::for_op(
+            ErrorCode::InvalidParam,
+            op,
+            "a delete sends its parameters in the query string or in a JSON body, not in \
+             both: move them all to one",
+        ));
+    }
+    let mut envelope = if in_body {
         split_envelope(op, body)?
     } else {
         split_query(op, query)?

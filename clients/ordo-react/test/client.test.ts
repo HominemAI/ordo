@@ -56,11 +56,14 @@ describe('a round trip per terminal verb', () => {
     expect(door.last.headers['Idempotency-Key']).toBe('idem-0');
   });
 
-  it('.commit() on a delete that takes a list: the list is JSON text in the query', async () => {
+  it('.commit() on a delete that takes a list: every param in the body, none in the URL', async () => {
     const door = new MockDoor().program({ body: { op: 'std.tasks.delete', mode: 'deletes', rows: [] } });
     const gone = [{ id: 'task_1' }, { id: 'task_2' }];
     await client(door).commit('std.tasks.delete', { params: { id: 'task_0', gone } });
-    expect(JSON.parse(door.last.query.get('gone') ?? '')).toEqual(gone);
+    expect(door.last.method).toBe('DELETE');
+    expect(door.last.url).not.toContain('?');
+    expect(door.last.headers['Content-Type']).toBe('application/json');
+    expect(door.last.body).toEqual({ id: 'task_0', gone });
   });
 });
 

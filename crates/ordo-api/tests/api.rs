@@ -2144,6 +2144,43 @@ async fn delete_happy_path() {
     assert_eq!(body["rows"], json!([{"id": "note_01ABC"}]));
 }
 
+/// **A delete takes its parameters in the body too**, so a list of ids is not
+/// in the URL. The key is bound to the body's parameters as to the query's,
+/// and a request that sends both is refused, never half read.
+#[tokio::test]
+async fn a_delete_sends_its_parameters_in_the_body() {
+    let h = harness();
+    let request = |query: &str, body: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/op/removeNote{query}"))
+            .header("authorization", "Bearer tok-ok")
+            .header("x-ordo-space", SPACE)
+            .header("content-type", "application/json")
+            .header("idempotency-key", "k-del-body")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let one = r#"{"note":"note_01ABC"}"#;
+    let (status, _, body) = send(&h.app, request("", one)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([{"id": "note_01ABC"}]));
+
+    // The same parameters in the query are the same request.
+    let (status, headers, _) = send(&h.app, request("?note=note_01ABC", "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("x-ordo-idempotent-replay").unwrap(), "true");
+
+    let (status, _, body) = send(&h.app, request("", r#"{"note":"note_02DEF"}"#)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), "idempotency_mismatch");
+
+    let (status, _, body) = send(&h.app, request("?note=note_02DEF", one)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "invalid_param");
+    assert_eq!(h.exec.calls.load(AtomicOrdering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn idempotent_delete_replays_without_reexecution() {
     let h = harness();

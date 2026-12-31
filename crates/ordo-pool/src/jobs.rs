@@ -30,7 +30,7 @@
 //! LOCKED` plus a `next_due` advance in one transaction. Both are here,
 //! and they are separate on purpose.
 
-use crate::{sql_lit, PoolError, TxConn};
+use crate::{sql_lit, Pool, PoolError, TxConn};
 
 /// The queue and schedule tables.
 ///
@@ -60,6 +60,60 @@ pub struct Job {
     pub id: i64,
     pub kind: String,
     pub payload: String,
+}
+
+impl Pool {
+    /// Give back a claim of `name` whose work was not done: it is due at
+    /// `now`, for any replica. `claimed` is the `next_due` the claim set. A
+    /// schedule somebody claimed since is left alone.
+    pub async fn give_back_schedule(
+        &self,
+        name: &str,
+        claimed: i64,
+        now: i64,
+    ) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "UPDATE \"$schedules\" SET \"next_due\" = {now} \
+             WHERE \"name\" = {} AND \"next_due\" = {claimed}",
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    /// The schedules whose name starts with `prefix` and that are due at
+    /// `now`, the longest due first, `limit` at most. For work that is owed
+    /// once: it has a row under its own name until it is done
+    /// ([`Pool::unschedule`]). Each with how often it was fired.
+    pub async fn due_under(
+        &self,
+        prefix: &str,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, u64)>, PoolError> {
+        let rows = self
+            .rows(&format!(
+                "SELECT \"name\", \"fires\" FROM \"$schedules\" \
+                 WHERE starts_with(\"name\", {}) AND \"next_due\" <= {now} \
+                 ORDER BY \"next_due\", \"name\" LIMIT {limit}",
+                sql_lit(prefix)
+            ))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| Some((r.first()?.clone()?, r.get(1)?.clone()?.parse().ok()?)))
+            .collect())
+    }
+
+    /// Forget the schedule `name`: what it was for is done.
+    pub async fn unschedule(&self, name: &str) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "DELETE FROM \"$schedules\" WHERE \"name\" = {}",
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
+    }
 }
 
 impl TxConn {
@@ -183,18 +237,48 @@ impl TxConn {
         now: i64,
         period: i64,
     ) -> Result<bool, PoolError> {
+        if self.due_schedule(name, now).await?.is_none() {
+            return Ok(false);
+        }
+        self.advance_schedule(name, now + period, true).await?;
+        Ok(true)
+    }
+
+    /// The moment `name` was due at, when that is not after `now`. The row
+    /// is held until this transaction ends, and [`advance_schedule`] moves
+    /// it: for a caller that has to know how late it is before it says when
+    /// the schedule is next due. `None` when it is not due, or another
+    /// replica has it.
+    ///
+    /// [`advance_schedule`]: Self::advance_schedule
+    pub async fn due_schedule(&self, name: &str, now: i64) -> Result<Option<i64>, PoolError> {
         let rows = self
             .rows(&format!(
-                "UPDATE \"$schedules\" SET \"next_due\" = {now} + {period}, \
-                 \"fires\" = \"fires\" + 1 WHERE \"name\" IN ( \
-                   SELECT \"name\" FROM \"$schedules\" \
-                   WHERE \"name\" = {} AND \"next_due\" <= {now} \
-                   FOR UPDATE SKIP LOCKED \
-                 ) RETURNING \"name\"",
+                "SELECT \"next_due\" FROM \"$schedules\" \
+                 WHERE \"name\" = {} AND \"next_due\" <= {now} FOR UPDATE SKIP LOCKED",
                 sql_lit(name)
             ))
             .await?;
-        Ok(!rows.is_empty())
+        let due = rows.into_iter().next().and_then(|r| r.into_iter().next());
+        Ok(due.flatten().and_then(|d| d.parse().ok()))
+    }
+
+    /// The schedule [`due_schedule`](Self::due_schedule) holds falls due next
+    /// at `next`. `fired` says whether it was carried out this time.
+    pub async fn advance_schedule(
+        &self,
+        name: &str,
+        next: i64,
+        fired: bool,
+    ) -> Result<(), PoolError> {
+        self.rows(&format!(
+            "UPDATE \"$schedules\" SET \"next_due\" = {next}, \"fires\" = \"fires\" + {} \
+             WHERE \"name\" = {}",
+            u8::from(fired),
+            sql_lit(name)
+        ))
+        .await
+        .map(|_| ())
     }
 
     /// Register (or leave alone) a schedule.
@@ -275,6 +359,13 @@ pub const INVALIDATE_CHANNEL: &str = "ordo.invalidate";
 /// itself — so it is there for the log line an operator reads.
 pub const MEMBERS_CHANNEL: &str = "ordo.members";
 
+/// The channel that says a space's data keys changed: an epoch was added by
+/// a rotation, or destroyed. The payload is the space id. Sent by the key
+/// store in the statement that changes them ([`crate::keystore`]); a replica
+/// that hears it reads that space's keys again on their next use. Apart from
+/// [`MEMBERS_CHANNEL`], which rebuilds the door.
+pub const KEYS_CHANNEL: &str = "ordo.keys";
+
 /// One delivered `NOTIFY`, as the listener saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
@@ -320,13 +411,23 @@ pub struct Listener {
 /// Reconnection is **not** handled here. If the connection dies the sender
 /// drops, so `recv()` returns `None` and the caller learns that it has
 /// stopped hearing. A bus that went quiet while still claiming to be live
-/// would be worse than one that says it stopped.
+/// would be worse than one that says it stopped. [`keep_listening`] opens it
+/// again.
+///
+/// **A connection that is dead and says nothing is found too.** This one only
+/// ever waits, so a peer that vanished without closing the socket (a failover,
+/// a dropped NAT entry) looks like a quiet day. The operating system probes it
+/// every [`crate::settings::LISTEN_CHECK`] and closes it after 3 unanswered.
 pub async fn listen(
     cfg: &crate::PoolConfig,
     channels: &[&str],
 ) -> Result<(Listener, tokio::sync::mpsc::UnboundedReceiver<Notification>), PoolError> {
+    let check = crate::settings::LISTEN_CHECK.checked_duration();
     let (client, connection) = cfg
         .pg()
+        .keepalives_idle(check)
+        .keepalives_interval(check)
+        .keepalives_retries(3)
         .connect(tokio_postgres::NoTls)
         .await
         .map_err(crate::driver_error)?;
@@ -382,6 +483,99 @@ pub async fn listen(
     Ok((Listener { _client: client }, rx))
 }
 
+/// What [`keep_listening`] hands on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    Notice(Notification),
+    /// The session is open after a time without one. Postgres keeps no notice
+    /// for a listener that is away, so **any number were missed on every
+    /// channel**: read again whatever they would have announced.
+    Reopened,
+}
+
+/// How long to wait before try `attempt` (from 0) to open a lost connection:
+/// a window that doubles up to `max`, of which half is certain and half is
+/// drawn, so servers that lost it together do not come back together.
+fn reopen_after(
+    attempt: u32,
+    first: std::time::Duration,
+    max: std::time::Duration,
+    draw: u64,
+) -> std::time::Duration {
+    let half = first
+        .saturating_mul(1u32 << attempt.min(16))
+        .min(max.max(first))
+        / 2;
+    let millis = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
+    half + std::time::Duration::from_millis(draw % millis.saturating_add(1))
+}
+
+/// [`listen`] for the life of the process: a session that ends is opened
+/// again, and one that would not open is tried until it does, at growing
+/// waits up to [`crate::settings::LISTEN_RETRY_MAX`]. It ends when the receiver
+/// is dropped.
+///
+/// The first try is made before this returns, so a caller that reads the
+/// state it follows right after misses nothing.
+///
+/// `ordo.deploy`, `ordo.members`, `ordo.keys` and `ordo_pins` were heard
+/// through [`listen`] alone until 2026-12-30, and one dropped connection made
+/// a server deaf to all 4 until a restart.
+pub async fn keep_listening(
+    cfg: &crate::PoolConfig,
+    channels: &'static [&'static str],
+) -> tokio::sync::mpsc::UnboundedReceiver<Heard> {
+    let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
+    let first = crate::settings::LISTEN_CHECK.checked_duration();
+    let max = crate::settings::LISTEN_RETRY_MAX.checked_duration();
+    let cfg = cfg.clone();
+    let mut session = listen(&cfg, channels).await;
+    tokio::spawn(async move {
+        let mut attempt = 0;
+        loop {
+            let opened = tokio::time::Instant::now();
+            let failed = match session {
+                Ok((_listener, mut notes)) => {
+                    loop {
+                        let note = tokio::select! {
+                            note = notes.recv() => note,
+                            () = tx.closed() => return,
+                        };
+                        let Some(note) = note else { break };
+                        if tx.send(Heard::Notice(note)).is_err() {
+                            return;
+                        }
+                    }
+                    // One that ends as it opens is not a new start.
+                    if opened.elapsed() >= max {
+                        attempt = 0;
+                    }
+                    "the connection was lost".to_string()
+                }
+                Err(e) => format!("not listening ({e})"),
+            };
+            let wait = reopen_after(attempt, first, max, crate::random_u64());
+            attempt = attempt.saturating_add(1);
+            eprintln!(
+                "notices: {failed}; opened again in {:.1} s",
+                wait.as_secs_f64()
+            );
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = tx.closed() => return,
+            }
+            session = listen(&cfg, channels).await;
+            if session.is_ok() {
+                println!("notices: listening again");
+                if tx.send(Heard::Reopened).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    heard
+}
+
 // ── leadership, on a connection of its own ───────────────────────────────
 
 /// A session advisory lock held on a connection **the pool does not own**.
@@ -418,9 +612,12 @@ const LEAD_NS: i32 = 0x005D_0555;
 
 impl Leadership {
     /// Try to become leader for `realm`. `None` is "somebody else is".
+    /// `lost` is how long the server keeps the lead for a machine that went
+    /// away without closing the connection.
     pub async fn acquire(
         cfg: &crate::PoolConfig,
         realm: &str,
+        lost: std::time::Duration,
     ) -> Result<Option<Leadership>, String> {
         // Per deployment: advisory locks are per database, and two
         // deployments sharing one (`ORDO_PG_SCHEMA`) must each have a
@@ -434,6 +631,11 @@ impl Leadership {
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        // Before the lock: a session that has it must have this too.
+        client
+            .batch_execute(&notices_a_lost_client(lost))
+            .await
+            .map_err(|e| e.to_string())?;
         let got: bool = client
             .query_one(
                 &format!("SELECT pg_try_advisory_lock({LEAD_NS}, {key})"),
@@ -443,6 +645,11 @@ impl Leadership {
             .map_err(|e| e.to_string())?
             .get(0);
         Ok(got.then_some(Leadership { client }))
+    }
+
+    /// The session that holds the lock.
+    pub fn session(&self) -> &tokio_postgres::Client {
+        &self.client
     }
 
     /// Whether the session that holds the lock is still there.
@@ -461,9 +668,60 @@ impl Leadership {
     }
 }
 
+/// Make the server ask whether the client is still there, and end the session
+/// `lost` after it last answered. A process that is killed closes its
+/// connection. A machine that is lost does not, and the server's own default
+/// is over 2 hours, in which no replica could lead. It does not ask while an
+/// answer it sent is not acknowledged, so that has the same limit.
+fn notices_a_lost_client(lost: std::time::Duration) -> String {
+    let secs = lost.as_secs().max(10);
+    let millis = secs * 1_000;
+    let every = secs / 10;
+    let idle = secs - 5 * every;
+    format!(
+        "SET tcp_keepalives_idle = {idle}; SET tcp_keepalives_interval = {every}; \
+         SET tcp_keepalives_count = 5; SET tcp_user_timeout = {millis}"
+    )
+}
+
 /// The realm's advisory key, derived from the space the way
 /// `space_lock_key` and `scope_lock_key` already derive theirs.
 fn realm_key(realm: &str) -> i32 {
     let d = ordo_crypto::hmac_sha256(b"ordo.supervisor.realm.v1", realm.as_bytes());
     i32::from_be_bytes([d[0], d[1], d[2], d[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{notices_a_lost_client, reopen_after};
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_for_a_lost_connection_doubles_and_stops_at_the_setting() {
+        let s = Duration::from_secs;
+        let shortest = |attempt| reopen_after(attempt, s(5), s(30), 0);
+        assert_eq!(shortest(0), Duration::from_millis(2_500));
+        assert_eq!(shortest(1), s(5));
+        assert_eq!(shortest(2), s(10));
+        assert_eq!(shortest(40), s(15));
+        for draw in [1, 14_999, 15_000, u64::MAX] {
+            assert!(reopen_after(40, s(5), s(30), draw) <= s(30));
+        }
+        // A limit below the first wait does not make it shorter.
+        assert_eq!(reopen_after(9, s(5), s(1), 0), Duration::from_millis(2_500));
+    }
+
+    #[test]
+    fn a_lost_leaders_session_ends_in_the_time_given() {
+        for secs in [10, 30, 45, 3_600] {
+            let sql = notices_a_lost_client(Duration::from_secs(secs));
+            let ns: Vec<u64> = sql
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            assert_eq!(ns[0] + ns[1] * ns[2], secs, "{sql}");
+            assert_eq!(ns[3], secs * 1_000, "{sql}");
+            assert!(ns.iter().all(|n| *n > 0), "{sql}");
+        }
+    }
 }

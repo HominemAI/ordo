@@ -57,6 +57,16 @@ pub enum Finished {
     Left { database: String, why: &'static str },
 }
 
+/// What one [`Finisher::sweep`] did.
+#[derive(Debug, Default)]
+pub struct Swept {
+    /// The tenants whose database was dropped.
+    pub dropped: Vec<String>,
+    /// The tenants whose database could not be, with why. Each is tried again
+    /// at the next sweep.
+    pub failed: Vec<(String, StoreFault)>,
+}
+
 pub struct Finisher {
     pub pool: Pool,
     pub credentials: Arc<dyn ordo_exec::route::DbCredentials>,
@@ -148,21 +158,20 @@ impl Finisher {
     }
 
     /// Every deleted tenant that still holds a database the platform made.
-    /// Answers how many were finished. A failure is reported by tenant and
-    /// does not stop the rest.
-    pub async fn sweep(&self, now: u64) -> Result<u64, StoreFault> {
+    /// A failure is answered by tenant and does not stop the rest.
+    pub async fn sweep(&self, now: u64) -> Result<Swept, StoreFault> {
+        let mut swept = Swept::default();
         let deleted = tenants::deleted_ids(&self.pool)
             .await
             .map_err(ordo_exec::store_fault)?;
         if deleted.is_empty() {
-            return Ok(0);
+            return Ok(swept);
         }
         let attached = match spacedb::all(&self.pool).await {
             Ok(a) => a,
-            Err(e) if e.is_missing_table() => return Ok(0),
+            Err(e) if e.is_missing_table() => return Ok(swept),
             Err(e) => return Err(ordo_exec::store_fault(e)),
         };
-        let mut done = 0;
         let mut seen: HashSet<String> = HashSet::new();
         for (space, a) in attached {
             if !deleted.contains(&space.0)
@@ -172,16 +181,12 @@ impl Finisher {
                 continue;
             }
             match self.finish(&space.0, now).await {
-                Ok(Finished::Dropped { .. }) => done += 1,
+                Ok(Finished::Dropped { .. }) => swept.dropped.push(space.0),
                 Ok(_) => {}
-                Err(e) => eprintln!(
-                    "deleted tenant {}: its database could not be dropped yet ({e}); \
-                     it is tried again at the next sweep",
-                    space.0
-                ),
+                Err(e) => swept.failed.push((space.0, e)),
             }
         }
-        Ok(done)
+        Ok(swept)
     }
 
     async fn drop_and_release(

@@ -11,6 +11,9 @@
 //! - `--wait-secs <n>`, or `ORDO_APPLY_WAIT_SECS`, bounds the wait
 //!   (default 300). Past it the apply exits 1 and names what each node is
 //!   still doing. The version stays active.
+//!
+//! `ordo keys destroy` waits the same way, with the same flags, for every node
+//! to have read the keys again ([`until`]).
 
 use std::time::{Duration, Instant};
 
@@ -123,32 +126,40 @@ pub fn seen_from_status(body: &Value) -> Seen {
     }
 }
 
+/// Look again and again until `done` accepts what was seen, or `limit` passes.
+/// `Err` is what the last look saw. One look is always made.
+pub async fn until<T, F, Fut>(
+    limit: Duration,
+    mut look: F,
+    done: impl Fn(&T) -> bool,
+) -> Result<T, Result<T, String>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let started = Instant::now();
+    loop {
+        match look().await {
+            Ok(seen) if done(&seen) => return Ok(seen),
+            last if started.elapsed() >= limit => return Err(last),
+            _ => tokio::time::sleep(POLL).await,
+        }
+    }
+}
+
 /// Look until every live node serves `version` and has caught its tenants
 /// up, or `limit` passes. `Ok` is the lines to print; `Err` is the timeout
 /// report.
-pub async fn until_served<F, Fut>(
-    version: &str,
-    limit: Duration,
-    mut look: F,
-) -> Result<String, String>
+pub async fn until_served<F, Fut>(version: &str, limit: Duration, look: F) -> Result<String, String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Seen, String>>,
 {
     let started = Instant::now();
-    let mut last: Result<Seen, String>;
-    loop {
-        last = look().await;
-        if let Ok(seen) = &last {
-            if seen.pending.is_empty() {
-                return Ok(served(version, seen, started.elapsed()));
-            }
-        }
-        if started.elapsed() >= limit {
-            break;
-        }
-        tokio::time::sleep(POLL).await;
-    }
+    let last = match until(limit, look, |seen: &Seen| seen.pending.is_empty()).await {
+        Ok(seen) => return Ok(served(version, &seen, started.elapsed())),
+        Err(last) => last,
+    };
     let mut out = format!(
         "served     not yet: waited {}s. {version} is active, and these nodes are not done:\n",
         limit.as_secs()

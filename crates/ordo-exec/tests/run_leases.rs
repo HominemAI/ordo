@@ -603,6 +603,7 @@ async fn no_replica_clock_reaches_a_queue_row() {
     let pool = pool("ordo_lease_clock").await;
     let sp = ordo_commandlog::SpaceId("sp".into());
     let ahead = ordo_exec::clock::now_secs() + 86_400;
+    ordo_exec::skips::ensure_tables(&pool).await.unwrap();
     for (i, now) in [ahead, 100].into_iter().enumerate() {
         let r = triggers::ClockRoutine {
             routine: format!("skewed{i}"),

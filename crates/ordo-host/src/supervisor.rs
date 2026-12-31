@@ -90,6 +90,9 @@ pub const WORKER_UNITS: &str = "ordo_worker_units_total";
 /// `ordo_worker_database_busy_raised_total`: how many times a busy database
 /// was raised ([`BusyDatabase`]).
 pub const DATABASE_BUSY_RAISED: &str = "ordo_worker_database_busy_raised_total";
+/// `ordo_worker_failing{worker}`: 1 while the worker keeps failing on this
+/// replica, or did until less than `ORDO_WORKER_SETTLE_SECS` ago.
+pub const WORKER_FAILING: &str = "ordo_worker_failing";
 /// `ordo_supervisor_leader{}`: 1 while this replica holds leadership, 0
 /// while it does not. Set only by a supervisor that has a leader-only
 /// worker to run, so an absent series is a replica that never competed.
@@ -167,6 +170,18 @@ pub struct WorkerStatus {
     /// The same moment by the clock that only goes forward.
     last_success: std::sync::Mutex<Option<std::time::Instant>>,
     pub leader: AtomicBool,
+    /// Unix seconds until which a worker that was quarantined still counts as
+    /// failing, or 0. So one that works and fails by turns does not make
+    /// health go back and forth.
+    settles_at_secs: AtomicU64,
+    /// This replica gave the lead away over this worker, which has not
+    /// worked since, here or where the lead went.
+    gave_away: AtomicBool,
+    /// It failed here again after that, and the lead stays here all the same.
+    kept: AtomicBool,
+    /// Told each time leadership comes or goes, so a worker in a long wait
+    /// hears of it.
+    moved: tokio::sync::Notify,
 }
 
 impl WorkerStatus {
@@ -179,6 +194,11 @@ impl WorkerStatus {
 
     fn succeeded(&self, now: u64) {
         self.last_success_secs.store(now, Ordering::Relaxed);
+        self.gave_away.store(false, Ordering::Relaxed);
+        self.kept.store(false, Ordering::Relaxed);
+        if self.settles_at_secs.load(Ordering::Relaxed) <= now {
+            self.settles_at_secs.store(0, Ordering::Relaxed);
+        }
         let mut last = self.last_success.lock().unwrap_or_else(|e| e.into_inner());
         *last = Some(std::time::Instant::now());
     }
@@ -205,6 +225,13 @@ impl WorkerStatus {
         was
     }
 
+    /// Whether health counts it as failing at `now`: it is quarantined, or
+    /// was and has not settled.
+    fn failing(&self, now: u64) -> bool {
+        self.quarantined.load(Ordering::Relaxed)
+            || self.settles_at_secs.load(Ordering::Relaxed) > now
+    }
+
     /// The `/health/deep` shape, mirroring the security drain's section —
     /// including the posture that **not running is a first-class value**.
     pub fn json(&self) -> serde_json::Value {
@@ -224,6 +251,7 @@ impl WorkerStatus {
             ("last_success_secs", &self.last_success_secs),
             ("failing_since_secs", &self.failing_since_secs),
             ("next_try_secs", &self.next_try_secs),
+            ("settles_at_secs", &self.settles_at_secs),
         ] {
             let n = n.load(Ordering::Relaxed);
             if n > 0 {
@@ -232,6 +260,9 @@ impl WorkerStatus {
         }
         if self.leader.load(Ordering::Relaxed) {
             o["leader"] = serde_json::json!(true);
+        }
+        if self.gave_away.load(Ordering::Relaxed) {
+            o["gave_lead_away"] = serde_json::json!(true);
         }
         o
     }
@@ -256,6 +287,10 @@ pub struct LeaderState {
     /// failed), as distinct from "another replica is leader". Empty when
     /// the last attempt got an answer.
     pub last_error: std::sync::Mutex<String>,
+    /// Why the lead stays here while a job only the leader runs keeps
+    /// failing: another replica cannot run all of the leader's jobs. Empty
+    /// when nothing of the kind is in the way.
+    pub kept_because: std::sync::Mutex<String>,
 }
 
 impl LeaderState {
@@ -280,7 +315,22 @@ impl LeaderState {
         if !err.is_empty() {
             o["last_error"] = serde_json::Value::String(err);
         }
+        let kept = self.kept_because.lock().unwrap_or_else(|e| e.into_inner());
+        if !kept.is_empty() {
+            o["kept_because"] = serde_json::json!(*kept);
+        }
         o
+    }
+
+    /// Say why the lead stays here, in the log too when it is new.
+    fn keeps(&self, why: String) {
+        let mut kept = self.kept_because.lock().unwrap_or_else(|e| e.into_inner());
+        if *kept != why {
+            if !why.is_empty() {
+                eprintln!("supervisor: the lead stays here though a job keeps failing: {why}");
+            }
+            *kept = why;
+        }
     }
 
     fn set_error(&self, e: String) {
@@ -291,9 +341,37 @@ impl LeaderState {
     }
 }
 
+/// The lead as this replica gave it away last.
+#[derive(Default)]
+struct Away {
+    /// Since when this replica leaves the lead to the others.
+    since: Option<std::time::Instant>,
+    /// The jobs it did so over, until another replica has the lead.
+    over: Vec<Arc<WorkerStatus>>,
+    /// The replicas that could take it then.
+    to: Vec<String>,
+    /// Since when it is known that none of `to` did.
+    untaken: Option<std::time::Instant>,
+}
+
+impl Away {
+    /// Whether one of `to` has not already let the lead go by. One that did
+    /// is asked again after `wait`, and never when that is zero: each time
+    /// costs [`HANDOVER_TICKS`] with nobody leading.
+    fn any_new(&self, to: &[String], wait: Duration) -> bool {
+        let lately = |t: std::time::Instant| wait.is_zero() || t.elapsed() < wait;
+        let passed = self.untaken.is_some_and(lately);
+        to.iter().any(|n| !passed || !self.to.contains(n))
+    }
+}
+
 /// How many dead letters `/health/deep` lists, newest first. The total is
 /// reported beside them, so the cut is visible.
 const DEAD_LETTERS_SHOWN: usize = 10;
+
+/// How much of a failing job's last error a replica's `$nodes` row keeps, in
+/// characters. The whole of it is on that replica's own `/health/deep`.
+const REASON_SHOWN: usize = 200;
 
 /// The host of a webhook destination, and nothing after it.
 fn destination_host(url: &str) -> String {
@@ -572,6 +650,12 @@ impl Supervisor {
             lead: lead.clone(),
             leadership: leadership.clone(),
             leader_only,
+            every: registered
+                .iter()
+                .map(|r| (r.worker.clone(), r.status.clone()))
+                .collect(),
+            away: std::sync::Mutex::default(),
+            led_since: std::sync::Mutex::new(None),
             orphans: orphans.clone(),
             dead: dead.clone(),
             listeners: plan.listeners,
@@ -796,6 +880,23 @@ impl Supervisor {
             .collect()
     }
 
+    /// The workers `/health/deep` counts as failing here: the quarantined,
+    /// those that were less than `ORDO_WORKER_SETTLE_SECS` ago, and those
+    /// with a tenant whose work failed again.
+    pub fn failing(&self) -> Vec<&'static str> {
+        let now = self.ctx.now();
+        self.registered
+            .iter()
+            .filter(|r| r.status.failing(now) || tenants_failing(&r.worker) > 0)
+            .map(|r| r.status.name)
+            .collect()
+    }
+
+    /// This replica's name in `$nodes`, where it has a row.
+    pub fn node(&self) -> Option<String> {
+        self.lists.as_ref().map(|l| l.node().node())
+    }
+
     /// What answers whether this replica could serve, its lists aside: its
     /// `$nodes` row says that it does only then.
     pub(crate) fn judged_by(&self, ready: crate::door_lists::Ready) {
@@ -863,6 +964,10 @@ impl Supervisor {
     }
 }
 
+/// How many leadership ticks the other replicas get to take a lead that was
+/// left to them, before the one that left it asks whether any did.
+const HANDOVER_TICKS: u32 = 3;
+
 /// The supervisor's own background task: leadership on §3.5's slow tick,
 /// and the orphaned-cursor census.
 ///
@@ -882,6 +987,10 @@ struct Overseer {
     lead: Arc<LeaderState>,
     leadership: Arc<tokio::sync::Mutex<Option<Leadership>>>,
     leader_only: Vec<Arc<WorkerStatus>>,
+    every: Vec<(Arc<dyn Worker>, Arc<WorkerStatus>)>,
+    away: std::sync::Mutex<Away>,
+    /// Since when this replica leads.
+    led_since: std::sync::Mutex<Option<std::time::Instant>>,
     orphans: Arc<std::sync::Mutex<Vec<Orphan>>>,
     dead: Arc<std::sync::Mutex<DeadLetters>>,
     listeners: Vec<String>,
@@ -889,6 +998,39 @@ struct Overseer {
 
 impl Overseer {
     async fn run(self) {
+        tokio::join!(self.leads(), self.watches());
+    }
+
+    /// Apart from [`Overseer::watches`], and with nothing in it unbounded: a
+    /// leader that is cut off from the database has to ask for its lock again
+    /// before `ORDO_LEADER_LOST_SECS`, when another may have it.
+    async fn leads(&self) {
+        let timing = &self.ctx.timing;
+        loop {
+            self.ctx.cancel.sleep(timing.leader_tick).await;
+            if self.ctx.cancel.is_cancelled() {
+                return;
+            }
+            self.contend().await;
+            self.within(async {
+                self.forgive().await;
+                self.report().await;
+            })
+            .await;
+        }
+    }
+
+    /// How long one act on the database may hold up the next look at the
+    /// lead.
+    fn bound(&self) -> Duration {
+        self.ctx.timing.leader_tick.max(Duration::from_secs(1))
+    }
+
+    async fn within<T>(&self, act: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::time::timeout(self.bound(), act).await.ok()
+    }
+
+    async fn watches(&self) {
         let tick = self.ctx.timing.leader_tick;
         let census_every = self.ctx.timing.census_every;
         let mut last_census = tokio::time::Instant::now();
@@ -898,9 +1040,8 @@ impl Overseer {
                 return;
             }
             if let Some(lists) = &self.lists {
-                lists.look(self.ctx.now()).await;
+                lists.look(&self.ctx.pool, self.ctx.now()).await;
             }
-            self.contend().await;
             if last_census.elapsed() >= census_every {
                 self.census().await;
                 last_census = tokio::time::Instant::now();
@@ -913,7 +1054,7 @@ impl Overseer {
         if !self.lead.wanted {
             return;
         }
-        let bound = self.ctx.timing.leader_tick.max(Duration::from_secs(1));
+        let bound = self.bound();
         let mut held = self.leadership.lock().await;
         if let Some(l) = held.as_ref() {
             let alive = tokio::time::timeout(bound, l.is_held())
@@ -928,12 +1069,25 @@ impl Overseer {
                 self.flip(false);
             }
         }
+        if held.is_some() && self.steps_down().await {
+            // The others read that it holds off before they can take it.
+            self.within(self.report()).await;
+            // Closing the session gives the lock back.
+            *held = None;
+            self.flip(false);
+        }
+        if held.is_none() && self.held_off().await {
+            self.ctx.metrics.set(SUPERVISOR_LEADER, &[], 0);
+            return;
+        }
         if held.is_none() {
-            match tokio::time::timeout(bound, Leadership::acquire(&self.pg, &self.ctx.space.0))
-                .await
-            {
+            let dial = Leadership::acquire(&self.pg, &self.ctx.space.0, self.ctx.timing.lost);
+            match tokio::time::timeout(bound, dial).await {
                 Ok(Ok(l)) => {
                     self.lead.set_error(String::new());
+                    if l.is_some() {
+                        self.nobody_took_it();
+                    }
                     self.flip(l.is_some());
                     *held = l;
                 }
@@ -953,6 +1107,239 @@ impl Overseer {
             .set(SUPERVISOR_LEADER, &[], u64::from(held.is_some()));
     }
 
+    /// Does a job only the leader runs keep failing here, so another replica
+    /// should try it (owner, 2026-12-30)? Once for each job, until it has
+    /// worked: a cause every replica shares moves the lead once from each and
+    /// then stays where it is, and health says so.
+    async fn steps_down(&self) -> bool {
+        let away = self.ctx.timing.step_down;
+        let quarantined = |s: &&Arc<WorkerStatus>| s.quarantined.load(Ordering::Relaxed);
+        let (tried, failing): (Vec<_>, Vec<_>) = self
+            .leader_only
+            .iter()
+            .filter(quarantined)
+            .partition(|s| s.gave_away.load(Ordering::Relaxed));
+        for s in tried {
+            if !s.kept.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "worker {}: it fails here again after this replica gave the lead away over \
+                     it. The lead stays here now, and it is tried slowly until it works",
+                    s.name
+                );
+            }
+        }
+        if away.is_zero() || failing.is_empty() {
+            self.lead.keeps(String::new());
+            return false;
+        }
+        let to = match self.takers().await {
+            Ok(to) => to,
+            Err(why) => {
+                self.lead.keeps(why);
+                return false;
+            }
+        };
+        self.lead.keeps(String::new());
+        if !self.away().any_new(&to, self.ctx.timing.retry_max) {
+            return false;
+        }
+        let names: Vec<_> = failing.iter().map(|s| s.name).collect();
+        eprintln!(
+            "supervisor: {} keeps failing here, so this replica leaves the lead to another for \
+             {} s ({})",
+            names.join(", "),
+            away.as_secs(),
+            crate::settings_declared::LEADER_STEP_DOWN.name
+        );
+        *self.away() = Away {
+            since: Some(std::time::Instant::now()),
+            over: failing.into_iter().cloned().collect(),
+            to,
+            untaken: None,
+        };
+        true
+    }
+
+    fn away(&self) -> std::sync::MutexGuard<'_, Away> {
+        self.away.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lead came back. If no other replica had it meanwhile, no job was
+    /// tried anywhere else, so none has used up its once.
+    fn nobody_took_it(&self) {
+        let over = {
+            let mut away = self.away();
+            away.since = None;
+            if away.over.is_empty() {
+                return;
+            }
+            away.untaken = Some(std::time::Instant::now());
+            std::mem::take(&mut away.over)
+        };
+        self.record("leadership-not-taken", &over, "");
+    }
+
+    /// Replica `to` has the lead this one gave away: the once is used up.
+    fn taken_by(&self, to: &str) {
+        let over = std::mem::take(&mut self.away().over);
+        if over.is_empty() {
+            return;
+        }
+        for s in &over {
+            s.gave_away.store(true, Ordering::Relaxed);
+        }
+        self.record("leadership-given-away", &over, &format!(" to {to}"));
+    }
+
+    fn record(&self, act: &str, over: &[Arc<WorkerStatus>], to: &str) {
+        let Some(lists) = &self.lists else { return };
+        let jobs: Vec<_> = over.iter().map(|s| s.name).collect();
+        let action = format!("{act}{to} over {}", jobs.join(", "));
+        eprintln!("supervisor: {action}");
+        crate::worker::record_act(lists.stream(), "supervisor", action, self.ctx.now());
+    }
+
+    /// The other replicas whose rows are of now.
+    async fn others(&self) -> Vec<ordo_exec::nodes::Node> {
+        let Some(lists) = &self.lists else {
+            return Vec::new();
+        };
+        let me = lists.node().node();
+        let live = self.within(ordo_exec::nodes::live(&self.ctx.pool)).await;
+        let mut all = live.and_then(Result::ok).unwrap_or_default();
+        all.retain(|n| n.node != me && n.heard_now());
+        all
+    }
+
+    /// The replicas the lead could go to, or why it must stay. Each that
+    /// could take it has to run every job it is for, because this one does
+    /// not choose which does: one that `ORDO_WORKERS` gives fewer jobs, or
+    /// that does not say which it has, would leave the rest with nobody. One
+    /// that gave the lead away itself takes nothing now.
+    async fn takers(&self) -> Result<Vec<String>, String> {
+        let others = self.others().await;
+        // This replica has the lock, so a row that says so is an old one. It
+        // must not be read as that replica taking the lead afterwards.
+        if others.iter().any(|n| n.jobs_say("leader")) {
+            return Ok(Vec::new());
+        }
+        let mut to = Vec::new();
+        for n in others.iter().filter(|n| !n.jobs_say("holds_off")) {
+            let Some(can) = n.jobs_under("can_lead") else {
+                return Err(format!(
+                    "replica {} does not say which jobs it runs, as one of an older version",
+                    n.node
+                ));
+            };
+            let missing = self.leader_only.iter().find(|s| !can.contains(&s.name));
+            match missing {
+                _ if can.is_empty() => {}
+                Some(s) => {
+                    return Err(format!(
+                        "replica {} could take it and does not run {} (its ORDO_WORKERS)",
+                        n.node, s.name
+                    ));
+                }
+                None => to.push(n.node.clone()),
+            }
+        }
+        Ok(to)
+    }
+
+    /// Does this replica leave the lead to the others now? For as long as the
+    /// setting says, and no longer than one of them holds it: a replica that
+    /// was to take it and was killed leaves nobody.
+    async fn held_off(&self) -> bool {
+        let (since, waits) = {
+            let away = self.away();
+            (away.since, !away.over.is_empty())
+        };
+        if since.is_none() && !waits {
+            return false;
+        }
+        let others = self.others().await;
+        let leads = others.iter().find(|n| n.jobs_say("leader"));
+        if let Some(n) = leads {
+            self.taken_by(&n.node);
+        }
+        let timing = &self.ctx.timing;
+        let holds = since.is_some_and(|since| {
+            since.elapsed() < timing.step_down
+                && (since.elapsed() < timing.leader_tick * HANDOVER_TICKS || leads.is_some())
+        });
+        if !holds {
+            self.away().since = None;
+        }
+        holds
+    }
+
+    /// Forget that the lead was given away over a job once it has worked on
+    /// the replica that leads now: its next trouble is a new one.
+    async fn forgive(&self) {
+        let gave = |s: &&Arc<WorkerStatus>| s.gave_away.load(Ordering::Relaxed);
+        let gave: Vec<_> = self.leader_only.iter().filter(gave).collect();
+        if gave.is_empty() || self.lead.leader.load(Ordering::Relaxed) {
+            return;
+        }
+        let others = self.others().await;
+        let leads = others.iter().find(|n| n.jobs_say("leader"));
+        let worked = leads.and_then(|n| n.jobs_under("worked"));
+        for s in gave {
+            if worked.iter().flatten().any(|w| *w == s.name) {
+                s.gave_away.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Say which jobs keep failing here: in the metrics, and in this
+    /// replica's `$nodes` row, where every other replica reads it.
+    async fn report(&self) {
+        let now = self.ctx.now();
+        let mut all = Vec::new();
+        for (worker, s) in &self.every {
+            let (failing, tenants) = (s.failing(now), tenants_failing(worker));
+            self.ctx.metrics.gauge(
+                WORKER_FAILING,
+                &[("worker", s.name)],
+                u64::from(failing || tenants > 0),
+            );
+            if !failing && tenants == 0 {
+                continue;
+            }
+            let mut o = serde_json::json!({ "job": s.name });
+            let since = s.failing_since_secs.load(Ordering::Relaxed);
+            if since > 0 {
+                o["failing_since_secs"] = serde_json::json!(since);
+            }
+            if tenants > 0 {
+                o["tenants"] = serde_json::json!(tenants);
+            }
+            let reason: String = s.reason().chars().take(REASON_SHOWN).collect();
+            if !reason.is_empty() {
+                o["reason"] = serde_json::json!(reason);
+            }
+            all.push(o);
+        }
+        let Some(lists) = &self.lists else { return };
+        let leads = self.lead.leader.load(Ordering::Relaxed);
+        let since = *self.led_since.lock().unwrap_or_else(|e| e.into_inner());
+        let named = |which: &dyn Fn(&WorkerStatus) -> bool| -> Vec<&str> {
+            let these = self.leader_only.iter().filter(|s| which(s));
+            these.map(|s| s.name).collect()
+        };
+        let jobs = serde_json::json!({
+            "leader": leads,
+            "failing": all,
+            "can_lead": named(&|_| true),
+            "holds_off": self.away().since.is_some(),
+            "gave_away": named(&|s| s.gave_away.load(Ordering::Relaxed)),
+            "worked": named(&|s| leads && since.is_some() && s.last_success() >= since),
+        });
+        if lists.node().jobs(jobs) {
+            lists.node().write().await;
+        }
+    }
+
     /// Record this replica's leadership, and count it if it changed.
     ///
     /// The per-worker flags are written first, so a leader-only worker has
@@ -963,6 +1350,14 @@ impl Overseer {
         }
         if self.lead.leader.swap(now, Ordering::SeqCst) != now {
             let to = if now { "leader" } else { "follower" };
+            if !now {
+                self.lead.keeps(String::new());
+            }
+            *self.led_since.lock().unwrap_or_else(|e| e.into_inner()) =
+                now.then(std::time::Instant::now);
+            for s in &self.leader_only {
+                s.moved.notify_one();
+            }
             self.lead.changes.fetch_add(1, Ordering::Relaxed);
             self.lead.since_secs.store(now_secs(), Ordering::Relaxed);
             self.ctx
@@ -977,6 +1372,9 @@ impl Overseer {
     /// database blinked would report "no orphans" at exactly the wrong
     /// moment.
     async fn census(&self) {
+        if let Err(e) = ordo_exec::nodes::forget_gone(&self.ctx.pool).await {
+            eprintln!("supervisor: the rows of replicas that are gone were not deleted: {e}");
+        }
         let space = ordo_commandlog::SpaceId(self.ctx.space.0.clone());
         if let Ok(all) = triggers::dead_letters(&self.ctx.pool, &space).await {
             let total = all.len();
@@ -1050,9 +1448,9 @@ async fn worker_loop(
     };
     // Since when every pass has succeeded.
     let mut well_since: Option<std::time::Instant> = None;
-    // The schedule was claimed and a busy database turned its pass away: the
-    // pass is still owed, and the schedule would not say so for a period.
-    let mut owed = false;
+    // The schedule was claimed until this moment, and the pass did not work:
+    // it is still owed, and the schedule would not say so for a period.
+    let mut owed: Option<Claimed> = None;
 
     while !cancel.is_cancelled() {
         // Leader-only workers idle rather than exit when this replica is a
@@ -1060,16 +1458,18 @@ async fn worker_loop(
         // need a restart to notice. The overseer flips the flag; this is
         // where "start" and "stop" take effect, between units.
         if worker.requires_leadership() && !status.leader.load(Ordering::Relaxed) {
-            owed = false;
             // The replica that leads now runs it, and says how it does.
+            give_back(&ctx, owed.take()).await;
             status.leave_quarantine();
+            status.settles_at_secs.store(0, Ordering::Relaxed);
             status.consecutive.store(0, Ordering::Relaxed);
+            if let Some(aside) = worker.set_aside() {
+                aside.keep([]);
+            }
             not_busy(&ctx, name);
-            cancel.sleep(ctx.timing.leader_tick).await;
+            job.rest(ctx.timing.leader_tick).await;
             continue;
         }
-        // When a schedule claimed now falls due again, or 0.
-        let mut next_due = 0;
         // Obligation 2: the schedule is claimed with the worker's OWN
         // period, so two cadences cannot advance one another's `next_due`.
         if let Cadence::Schedule {
@@ -1077,18 +1477,15 @@ async fn worker_loop(
             period,
         } = worker.cadence()
         {
-            let due = if owed {
-                Ok(true)
-            } else {
-                claim(&ctx, sched, period).await
-            };
-            match due {
-                Ok(false) => {
+            // An owed pass asks too: where it is due again, this is both.
+            match claim(&ctx, sched, period).await {
+                Ok(Some(claimed)) => owed = Some(claimed),
+                Ok(None) if owed.is_some() => {}
+                Ok(None) => {
                     not_busy(&ctx, name);
                     cancel.sleep(tick).await;
                     continue;
                 }
-                Ok(true) => next_due = ctx.now() + period.as_secs(),
                 Err(e) if e.is_busy() => {
                     well_since = None;
                     job.turned_away(&WorkerError::from(e)).await;
@@ -1101,8 +1498,8 @@ async fn worker_loop(
                         e.class()
                     );
                     well_since = None;
-                    if job.fail("error", &what, 0).await == Then::Stop {
-                        return;
+                    if job.fail("error", &what, None).await == Then::Stop {
+                        break;
                     }
                     continue;
                 }
@@ -1117,7 +1514,9 @@ async fn worker_loop(
             .await;
 
         let busy = matches!(&outcome, Ok(Err(e)) if e.is_busy());
-        owed = busy;
+        if matches!(outcome, Ok(Ok(_))) {
+            owed = None;
+        }
         if !busy {
             not_busy(&ctx, name);
         }
@@ -1147,6 +1546,8 @@ async fn worker_loop(
                     // The next failure is the first again, so it waits 1
                     // backoff and not the slow wait this pass ended.
                     status.consecutive.store(0, Ordering::Relaxed);
+                    let settles = ctx.now() + ctx.timing.settle.as_secs();
+                    status.settles_at_secs.store(settles, Ordering::Relaxed);
                 }
                 // **The reset rule.** Consecutive failures reset once the
                 // worker *has gone on succeeding for longer than the current
@@ -1189,10 +1590,22 @@ async fn worker_loop(
         };
         if let Some((outcome, what)) = failed {
             well_since = None;
-            if job.fail(outcome, &what, next_due).await == Then::Stop {
-                return;
+            let at_most = worker.set_aside().and_then(|a| a.shares_a_fault());
+            if job.fail(outcome, &what, at_most).await == Then::Stop {
+                break;
             }
         }
+    }
+    give_back(&ctx, owed).await;
+}
+
+/// A schedule this replica claimed: its name, and when it is due next.
+type Claimed = (&'static str, i64);
+
+/// Give back a claim whose pass did not work ([`WorkerCtx::give_back`]).
+async fn give_back(ctx: &WorkerCtx, owed: Option<Claimed>) {
+    if let Some((name, claimed)) = owed {
+        ctx.give_back(name, claimed).await;
     }
 }
 
@@ -1215,20 +1628,26 @@ pub(crate) fn resolve_tick(cadence: Cadence, override_ms: Option<Duration>) -> D
     }
 }
 
-/// Claim `name`'s schedule when it is due. A store that failed keeps its
+/// Claim `name`'s schedule when it is due, and answer the claim. A store that failed keeps its
 /// class, so the log says whether it was busy.
 async fn claim(
     ctx: &WorkerCtx,
-    name: &str,
+    name: &'static str,
     period: Duration,
-) -> Result<bool, ordo_fault::StoreFault> {
+) -> Result<Option<Claimed>, ordo_fault::StoreFault> {
     let tx = ctx.pool.begin().await.map_err(ordo_exec::store_fault)?;
+    let (now, period) = (ctx.now() as i64, period.as_secs() as i64);
     let due = tx
-        .claim_schedule(name, ctx.now() as i64, period.as_secs() as i64)
+        .claim_schedule(name, now, period)
         .await
         .map_err(ordo_exec::store_fault)?;
     tx.commit().await.map_err(ordo_exec::store_fault)?;
-    Ok(due)
+    Ok(due.then_some((name, now + period)))
+}
+
+/// How many of `worker`'s tenants failed again when they were tried again.
+fn tenants_failing(worker: &Arc<dyn Worker>) -> usize {
+    worker.set_aside().map_or(0, |a| a.failing())
 }
 
 /// What a worker's loop does after a failed pass.
@@ -1252,6 +1671,14 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    /// Wait, or until leadership comes or goes.
+    async fn rest(&self, wait: Duration) {
+        tokio::select! {
+            () = self.cancel.sleep(wait) => {}
+            () = self.status.moved.notified() => {}
+        }
+    }
+
     /// The database was busy and turned the pass away. That is no fault of
     /// the worker's: the pass is tried again after a backoff and is not
     /// counted toward quarantine (owner, 2026-12-25). It is not logged each
@@ -1282,9 +1709,8 @@ impl Job<'_> {
     /// count starts over and the worker keeps trying. A panic is always the
     /// worker's own.
     ///
-    /// `next_due` is when the schedule the pass was claimed on falls due
-    /// again, or 0: a try before it finds nothing to do.
-    async fn fail(&self, outcome: &'static str, what: &str, next_due: u64) -> Then {
+    /// `at_most` bounds the slow wait below `ORDO_WORKER_RETRY_MAX_SECS`.
+    async fn fail(&self, outcome: &'static str, what: &str, at_most: Option<Duration>) -> Then {
         let Job {
             ctx, status, name, ..
         } = self;
@@ -1309,6 +1735,10 @@ impl Job<'_> {
             return Then::Go;
         }
         status.away.store(0, Ordering::Relaxed);
+        if status.settles_at_secs.load(Ordering::Relaxed) > 0 {
+            let settles = ctx.now() + ctx.timing.settle.as_secs();
+            status.settles_at_secs.store(settles, Ordering::Relaxed);
+        }
         let _ = status.failing_since_secs.compare_exchange(
             0,
             ctx.now(),
@@ -1347,13 +1777,14 @@ impl Job<'_> {
             );
             return Then::Stop;
         }
+        timing.retry_max = timing.retry_max.min(at_most.unwrap_or(Duration::MAX));
         let slow = slow_wait(&timing, n - limit, self.tick);
         let wait = if self.keeps_its_period {
             retry_wait(ctx.timing.backoff(n), self.tick).min(slow)
         } else {
             spread(slow)
         };
-        let next = (ctx.now() + wait.as_secs()).max(next_due);
+        let next = ctx.now() + wait.as_secs();
         status.next_try_secs.store(next, Ordering::Relaxed);
         if first {
             eprintln!(
@@ -1371,7 +1802,7 @@ impl Job<'_> {
                 next.saturating_sub(ctx.now())
             );
         }
-        self.cancel.sleep(wait).await;
+        self.rest(wait).await;
         Then::Go
     }
 }

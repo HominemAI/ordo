@@ -4148,6 +4148,17 @@ async fn a_fault_of_the_deployments_database_is_never_a_tenants() {
         .await
         .unwrap();
     assert_eq!(drain(103).await.expect("drains").units, 1, "at once");
+
+    // The other way round: 1 tenant's batch is past one of the database's
+    // limits. That failed the drain, and slowed it for every tenant.
+    let limit = "CREATE FUNCTION too_big() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                   RAISE EXCEPTION 'too big' USING ERRCODE = '54000'; END $$; \
+                 CREATE TRIGGER too_big BEFORE INSERT OR UPDATE ON \"$triggerbatches\" \
+                   FOR EACH ROW EXECUTE FUNCTION too_big()";
+    s.pool.rows(limit).await.expect("the trigger");
+    write_op_in(&s.rt, "fine", place).await.expect("writes");
+    drain(104).await.expect("it is the tenant's own");
+    assert_eq!(t.aside().json()[0]["space"], "fine");
 }
 
 /// The clock and the batches as the supervisor runs them. A run that cannot
@@ -4333,6 +4344,195 @@ async fn one_tenants_run_that_cannot_be_queued_keeps_no_other_tenants_back() {
     })
     .await;
     assert!(back, "{:?} {}", queued().await, shown());
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// Owner, 2026-12-30: a scheduled run that was missed is recorded as skipped
+/// and not run late. One was run for them all, however late, and nothing said
+/// how many there had been.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_run_that_was_missed_is_recorded_and_never_run_late() {
+    use ordo_exec::triggers;
+    use ordo_host::routines::{skips, SKIP_MISSED};
+    let s = several("ordo_rt_routine_missed", &["fine"]).await;
+    s.pool
+        .rows("DROP TABLE IF EXISTS \"$routineskips\"")
+        .await
+        .unwrap();
+    let id = |s: &str| ordo_commandlog::SpaceId(s.into());
+    let spaces = [id(SPACE), id("fine")];
+    let clock = [triggers::ClockRoutine {
+        routine: "tick".into(),
+        version: "1".into(),
+        schedule: ordo_syntax::trigger::Schedule::parse("every 1h").expect("a schedule"),
+    }];
+    triggers::register_clock(&s.pool, &clock, 0).await.unwrap();
+    let fire = |now| triggers::fire_clock_in(&s.pool, &spaces, &clock, now);
+    let missed = |space: &'static str| {
+        let pool = s.pool.clone();
+        async move {
+            let all = skips(&pool, space).await.unwrap();
+            assert!(all.iter().all(|s| s.reason == SKIP_MISSED), "{all:?}");
+            let one = |s: ordo_host::routines::Skip| (s.run_key, s.count);
+            all.into_iter().map(one).collect::<Vec<_>>()
+        }
+    };
+
+    // On time, to the second and a short restart later.
+    assert_eq!(fire(3600).await.unwrap().runs.len(), 2);
+    assert_eq!(fire(7260).await.unwrap().runs.len(), 2);
+    assert!(missed(SPACE).await.is_empty());
+
+    // Nothing ran the clock for 3 periods. The last is on time still.
+    let fired = fire(3 * 3600 + 2 * 3600 + 30).await.unwrap();
+    assert_eq!(fired.runs.len(), 2, "1 run for each tenant: {fired:?}");
+    let first = ("missed-10800-14400:tick@1".to_string(), 2);
+    for space in [SPACE, "fine"] {
+        assert_eq!(missed(space).await, std::slice::from_ref(&first), "{space}");
+    }
+
+    // An hour and 6 minutes: past ORDO_TRIGGERS_CLOCK_LATE_SECS. Nobody's.
+    let fired = fire(7 * 3600 + 360).await.unwrap();
+    assert!(fired.runs.is_empty(), "a run is late: {fired:?}");
+    let second = ("missed-21600-25200:tick@1".to_string(), 2);
+    assert_eq!(missed("fine").await, [first, second]);
+    assert!(!triggers::clock_due(&s.pool, &clock, 8 * 3600 - 1)
+        .await
+        .unwrap());
+    assert_eq!(fire(8 * 3600).await.unwrap().runs.len(), 2, "back on time");
+
+    // One tenant's cannot be queued while the other's is: it lost the tick,
+    // and nothing said so.
+    let only = NO_RUN_FOR_SPOILED.replace("'spoiled'", "'fine'");
+    s.pool.rows(&only).await.expect("the trigger");
+    // One entry, however often it happens.
+    assert_eq!(fire(9 * 3600).await.unwrap().runs.len(), 1);
+    assert_eq!(fire(10 * 3600).await.unwrap().runs.len(), 1);
+    let last = ("unqueued:tick@1".to_string(), 2);
+    assert_eq!(missed("fine").await.last(), Some(&last));
+    assert_eq!(missed("fine").await.len(), 3);
+    assert_eq!(missed(SPACE).await.len(), 2);
+
+    // The record is kept for `ORDO_ROUTINE_SKIPS_RETENTION_DAYS`.
+    let old = ordo_exec::skips::forget_before(&s.pool, 7 * 3600, 1).await;
+    assert_eq!(old.unwrap(), 1, "at most as many as it is asked");
+    let old = ordo_exec::skips::forget_before(&s.pool, 7 * 3600, 100).await;
+    assert_eq!(old.unwrap(), 1);
+    assert_eq!(missed("fine").await.len(), 2);
+}
+
+/// Review of PR 306. The lead goes to a replica whose clock is an hour ahead.
+/// It called a run late that was on time, and skipped it. The database here
+/// is an hour behind this process, which is the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replicas_own_clock_makes_no_run_late() {
+    const DB: &str = "ordo_rt_routine_skew";
+    const HOURLY: &str = "routine sweep {
+  trigger every 1h
+  run:
+    set orders(status == \"new\") { status: \"seen\" }
+}";
+    let s = several_of(DB, HOURLY, &["fine"]).await;
+    s.pool
+        .rows(&format!(
+            "CREATE OR REPLACE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql \
+               AS $$ SELECT pg_catalog.clock_timestamp() - interval '1 hour' $$; \
+             ALTER DATABASE {DB} SET search_path = public, pg_catalog"
+        ))
+        .await
+        .expect("the database's clock");
+    let pool = ordo_exec::Pool::connect(pg_cfg(DB)).await.expect("a pool");
+    let behind = pool.now_secs().await.expect("its time");
+    let schedules = &s.rt.routines.current().clock;
+    ordo_exec::triggers::register_clock(&pool, schedules, behind)
+        .await
+        .unwrap();
+    pool.rows(&format!(
+        "DELETE FROM \"$routineskips\"; DELETE FROM \"$triggerruns\"; \
+         UPDATE \"$schedules\" SET \"next_due\" = {} WHERE \"name\" LIKE '%sweep%'",
+        behind - 1
+    ))
+    .await
+    .unwrap();
+    let clock = ordo_host::workers::TriggersClock::new(s.rt.routines.clone());
+    let sup = ordo_host::supervisor::Supervisor::start(
+        pool.clone(),
+        s.rt.keys.clone(),
+        s.rt.deployment.clone(),
+        s.rt.metrics.clone(),
+        s.rt.space.clone(),
+        pg_cfg(DB),
+        ordo_host::supervisor::Plan {
+            workers: vec![Arc::new(clock)],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let shown = || sup.health()["triggers.clock"].clone();
+    let ran = wait_until(Duration::from_secs(20), || async {
+        shown()["units"].as_u64() > Some(0)
+    })
+    .await;
+    sup.shutdown(Duration::from_secs(5)).await;
+    let skips = ordo_host::routines::skips(&pool, "fine").await.unwrap();
+    pool.rows(&format!(
+        "ALTER DATABASE {DB} RESET search_path; DROP FUNCTION public.clock_timestamp()"
+    ))
+    .await
+    .unwrap();
+    assert!(ran, "{} {skips:?}", shown());
+    assert!(skips.is_empty(), "{skips:?}");
+}
+
+/// Review of PR 302. Every write of a table is refused. Each tenant with work
+/// was set aside for it, the idle one was served, and health said `ok`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_every_tenant_with_work_meets_is_the_jobs_fault() {
+    let s = several("ordo_rt_routine_shared", &["spoiled", "fine"]).await;
+    let refuses = NO_RUN_FOR_SPOILED.replace("NEW.\"space\" = 'spoiled'", "true");
+    s.pool.rows(&refuses).await.expect("the trigger");
+    let l = s.rt.triggers.listeners[0].key();
+    // The first tenant has nothing to do.
+    for (i, space) in ["fine", "spoiled"].iter().enumerate() {
+        s.pool
+            .rows(&format!(
+                "INSERT INTO \"$triggerbatches\" VALUES \
+                 ('{space}', '{l}', 'b{i}', 1, 1, 'o{i}', '')"
+            ))
+            .await
+            .expect("a batch");
+    }
+    let workers = ordo_host::workers::TriggersBatch::new(s.rt.routines.clone());
+    let sup = ordo_host::supervisor::Supervisor::start(
+        s.pool.clone(),
+        s.rt.keys.clone(),
+        s.rt.deployment.clone(),
+        s.rt.metrics.clone(),
+        s.rt.space.clone(),
+        pg_cfg(&s.dbs[0]),
+        ordo_host::supervisor::Plan {
+            workers: vec![Arc::new(workers)],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let shown = || sup.health()["triggers.batch"].clone();
+    let failed = wait_until(Duration::from_secs(20), || async {
+        shown()["failures"].as_u64() >= Some(2)
+    });
+    assert!(failed.await, "{}", shown());
+    assert_eq!(sup.failing(), ["triggers.batch"], "{}", shown());
+
+    s.pool
+        .rows("DROP TRIGGER no_run ON \"$triggerruns\"")
+        .await
+        .unwrap();
+    let back = wait_until(Duration::from_secs(30), || async {
+        shown()["not_done"].is_null() && sup.failing().is_empty()
+    });
+    assert!(back.await, "{}", shown());
     sup.shutdown(Duration::from_secs(5)).await;
 }
 

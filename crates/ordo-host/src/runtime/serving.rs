@@ -19,6 +19,25 @@ use crate::platform_ops::names::acts_on_the_deployment;
 
 // ── serving ──────────────────────────────────────────────────────────────
 
+/// Say that this node is there, and only then read the keys again, before
+/// anything here may seal.
+///
+/// Custody was opened early in the boot. A rotation and a destruction since
+/// then were announced to nobody here, and `ordo keys destroy` waits only for
+/// the nodes that have a row. With the row first there is no gap: a
+/// destruction that looked before the row belongs to a rotation this read
+/// sees, and one that looks after it waits for this node.
+///
+/// The row names no version yet, so an apply does not take this node for one
+/// that serves. A read that fails is not fatal: the row says how old the keys
+/// are, and the next refresh tries again.
+async fn announce_keys(rt: &Runtime) {
+    rt.node_status.write().await;
+    if let Err(e) = rt.keys.read_now() {
+        eprintln!("keys: not read again before serving ({e}); the next refresh tries again");
+    }
+}
+
 /// Bind, serve, and shut down in the order the tree's own data loss
 /// requires.
 ///
@@ -32,6 +51,8 @@ use crate::platform_ops::names::acts_on_the_deployment;
 /// 7  exit 0 — or 1 if step 2 hit its bound
 /// ```
 pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
+    announce_keys(&rt).await;
+
     // 14 — the supervisor, BEFORE the door. A write that lands before
     // `drain_listener` has a cursor is a write whose events are read from
     // position 0 on the first drain: correct, but it makes the listener's
@@ -73,9 +94,14 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
     // it (seen on CI, 2026-09-19).
     let shutdown = shutdown_signal();
 
-    let listener = tokio::net::TcpListener::bind(rt.cfg_addr)
-        .await
-        .map_err(|e| BootRefusal::Serve(format!("cannot bind {}: {e}", rt.cfg_addr)))?;
+    let listener = match tokio::net::TcpListener::bind(rt.cfg_addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            rt.node_status.leave().await;
+            let why = format!("cannot bind {}: {e}", rt.cfg_addr);
+            return Err(BootRefusal::Serve(why));
+        }
+    };
 
     // G16: what started this deployment, in its own security record and on
     // `/health/deep` (`crate::boot_record`). Written once the port is held,
@@ -250,9 +276,7 @@ pub async fn serve(mut rt: Runtime) -> Result<(), BootRefusal> {
         }
     };
 
-    if let Some(task) = deploys {
-        task.abort();
-    }
+    deploys.abort();
     // Gone from `$nodes`, so an apply does not wait for this node.
     heartbeat.abort();
     rt.node_status.leave().await;

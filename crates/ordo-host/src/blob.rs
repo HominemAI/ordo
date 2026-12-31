@@ -673,6 +673,7 @@ impl BlobPort for PlatformBlobs {
         // success the `$blobref` insert inside this transaction cancels the
         // intent in the same statement, so a committed upload is never a
         // live object with a tombstone queued against it.
+        let under = stored.epoch();
         let value = mint(stored, &space, entity, field, row_id, at);
         let attached = bound
             .view
@@ -681,6 +682,7 @@ impl BlobPort for PlatformBlobs {
                 bound.view.fixture.clone(),
                 bound.log.clone(),
                 value,
+                under,
                 req.principal.clone(),
                 req.agent.clone(),
             )

@@ -221,7 +221,7 @@ A refusal on 3 or 4 answers `memberships_remain` with one row per tenant: id, na
 - The identity is marked deleted (`$principal.deleted_at`). Sign-in, step-up and recovery refuse it.
 - Its sign-in links stay, so its identifiers cannot be reused until removal.
 - `identity-deleted` is recorded on the deployment stream.
-- The person's `left` seats in every tenant become `deleted`, one converge each. The name stays. A tenant that cannot be reached is listed under `seats.unreached`.
+- The person's `left` seats in every tenant become `deleted`, one converge each. The name stays. A tenant that cannot be reached is listed under `seats.unreached`, written down in `$schedules` (`account.seats:...`) and marked later by the worker `accounts.seats`.
 - Removal follows `ORDO_ACCOUNT_REMOVAL`: `never` (default), `now`, or `<n>d` run by the `accounts.removal` worker.
 
 The table below is what removal erases. It is the existing `identity_removal::remove` path.

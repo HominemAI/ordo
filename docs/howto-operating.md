@@ -445,6 +445,24 @@ A node can serve more than one version at once. The active version is the one an
 - **A stored problem never stops a boot.** If a stored setting no longer fits what is applied, boot logs it, naming the setting, and serves on (owner, 2026-11-02: an upgrade never stops a running deployment).
 - **Per-node health.** `/health/deploy`, read with the deployment owner's token, lists each node with `alsoServing` (versions served beside the active one), `newTenant` (`versions.new_tenant` as that node last read it), and `notLoaded`: each version a pin names that the node could not load, with why. Their tenants are closed on that node until it loads. `loading` lists the versions the node is loading now, apart from the ones it serves.
 
+## Rotating Keys
+
+`ordo keys rotate` and `ordo keys destroy` need no restart. [How to Use Sealed Fields and Key Custody](howto-custody.md#key-rotation-and-crypto-erasure) has the commands.
+
+- **How a server learns of it.** The change notifies every server as it commits. Each server also reads all wrapped keys again every `ORDO_KEYS_REFRESH_SECS` (30 s, from 1 to 3600), so a missed notice costs at most that long.
+- **Values from another server.** A server that meets a value under an epoch it does not hold reads the keys again once before it refuses the value.
+- **If the read fails.** The server goes on with the keys it holds, logs `keys: not read again`, and tries at the next refresh. Once its keys are older than `ORDO_KEYS_MAX_AGE_SECS` (300 s) it still opens what is stored, and refuses to seal with `server_busy` until a read works. Raise the setting, up to a day, to seal through a longer outage.
+- **If the notice connection is lost.** The server opens it again, logs `notices: listening again`, and reads everything it may have missed: keys, deploys, tenants, pins and members. No restart is needed. What it could not read is tried again until it can. `ORDO_LISTEN_CHECK_SECS` (5 s) sets how soon a silent, dead connection is found, and `ORDO_LISTEN_RETRY_MAX_SECS` (30 s) the longest wait between tries.
+- **`ordo keys destroy` is safe in a script.** It can run straight after a re-seal, with no pause of your own, because it makes these checks itself, in this order:
+  1. It asks every server to read the keys again, and waits until each one says it has. A server that is starting reads the keys once more before it seals anything.
+  2. It waits for every transaction that was open in the database at that moment to end.
+  3. It locks the key, counts what is still sealed under it, and deletes it only if that is nothing.
+- **When it refuses.** It exits 1, destroys nothing, and names the servers or the database processes in the way. It says what to do for each: restart or stop a server that answers, let a transaction finish, or give a longer wait with `--wait-secs <n>`. Then run it again. The wait is `ORDO_APPLY_WAIT_SECS` (300 s) unless you give one. `--no-wait` checks once.
+- **After a server was killed.** Its row stays, and a new pod has a name of its own, so a restart does not clear it. The command waits until the keys that server held are too old to seal with: `ORDO_KEYS_MAX_AGE_SECS` (300 s) after its last sign of life. The refusal says how many seconds are left. A server that stopped in the ordinary way removes its row and is not waited for.
+- **Values sealed earlier.** An upload, a stored secret, an authenticator enrolment or a chunk of `ordo apply --direct` checks as it is stored that its key still exists. If the key was destroyed it stores nothing, and the same request can be sent again.
+- **What Ordo keeps sealed for itself.** Stored secrets, authenticator secrets, tenants' sign-in connections and the deployment's own signing and clone keys are not moved by a re-seal yet. `ordo keys destroy` refuses an epoch any of them is under, even if `ordo keys status` calls it destroyable. Keep that epoch. It also refuses while one of those values opens under no key at all, because it cannot tell whose that value is. Set the value again, or remove it.
+- **After `ordo keys rewrap-master`.** Running servers keep working with the master key they started with, and still follow rotations. Give them the new master before their next restart. A tenant made after the re-wrap opens on them only after that restart.
+
 ## Health Endpoints
 
 **`/health/live`**: process liveness.
@@ -476,7 +494,7 @@ Point a Kubernetes readiness probe at this endpoint (see
     replica fails this check only while another replica serves: ready by
     every other check, with all 4 lists fresh. A process whose
     `ORDO_WORKERS` leaves one of the 4 refresh workers out never counts as
-    one. If no other serves, this one keeps serving and `/health/deep` says
+    one, nor does one with `ORDO_TAKES_TRAFFIC=off`. If no other serves, this one keeps serving and `/health/deep` says
     `degraded`. `ORDO_SERVE_WHEN_STALE=on` keeps it
     serving in every case. Any other failing worker is named here and fails
     nothing. A process with no supervisor passes.
@@ -518,13 +536,30 @@ Point a Kubernetes readiness probe at this endpoint (see
   - Whether the database and key provider are reachable.
   - `database.busy`: `null`, or since when the database has been busy for the background workers of this server, and which ones. It appears after `ORDO_WORKER_BUSY_RAISE_SECS` (60 s by default), with one line in the service log that starts `database busy:`. A second line says when it is over. `status` is `degraded` meanwhile. `/health/ready` has no such entry, and its own database check is unchanged.
   - `stale_lists`: each list the door answers from that is past its age, with `list`, `job`, `age_secs`, `limit_secs`, `setting` and `reason`. `age_secs` is `null` for a list that was never read since the boot. Empty is the ordinary answer. The deployment's security events have a `door-list` entry when a list goes stale and one when it recovers. Between the 2, that replica may have served somebody who was signed out or removed elsewhere.
-  - `status` is `degraded` while a list is stale or any worker is `quarantined`.
+  - `status` is `degraded` while a list is stale, or a worker is failing on this replica or on any other live one.
+    - A worker is failing once it is `quarantined`, and for `ORDO_WORKER_SETTLE_SECS` (300 s by default) after it works again.
+    - It is also failing while a tenant it set aside was refused more than once. One it has `given_up` on does not count: that is in the security events, and it is still tried slowly.
+    - None of these takes a replica out of traffic.
+  - `replicas`: each live replica, with `node`, `seen_secs_ago` and `jobs`. `jobs.leader` says which one leads, and `jobs.can_lead` which of the leader's workers each runs. `jobs.holds_off` is a replica that left the lead to the others, and `jobs.gave_away` the workers it did so over. `jobs.failing` lists its failing workers with `job`, `failing_since_secs`, `tenants` and `reason`. So any replica tells you about all of them. `jobs` is `null` for a replica on an older version.
   - Each worker's own counts under `workers`. `busy` is how many of its passes a busy database turned away. Those are tried again, are not in `failures`, and never quarantine the worker. A pass that failed while the database was away or read-only is in `failures`, and does not count toward quarantine either.
     - `quarantined` is `true` for a worker that failed `ORDO_WORKER_QUARANTINE_AFTER` times in a row (10 by default). It keeps trying, each wait twice the one before, up to `ORDO_WORKER_RETRY_MAX_SECS` (900 s by default). `reason` is the last error, `failing_since_secs` when the failures began and `next_try_secs` when it tries next, both in Unix seconds. One pass that works clears all of it. The service log has a line for each slow try and one when it works again. **You need no restart.** Mend the cause and wait for the next try. With `ORDO_WORKER_RETRY_MAX_SECS=0` the worker stops instead, `enabled` is `false`, and only a restart starts it. The 4 workers that re-read the lists the door answers from never stop.
-    - `not_done` lists the tenants a worker set aside because their own work fails: `space`, `since_secs`, `next_try_secs` and `reason`. The other tenants are served. Each is tried again up to every `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60 s by default). It is absent when there are none. A fault of the deployment's own database is not a tenant's: the worker itself fails, with the reason.
+    - `not_done` lists the tenants a worker set aside because their own work fails: `space`, `since_secs`, `next_try_secs`, `reason` and `given_up`. The other tenants are served. Each is tried again up to every `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60 s by default). It is absent when there are none. A fault of the deployment's own database is not a tenant's: the worker itself fails, with the reason.
   - The current program version and op count.
   - Shape verification status: which ops were verified, which have no result shape (writes, deletes), which could not be posed to the database, and any live-schema drift.
 - If drift is present, the deployment is serving but the database schema does not match what the program asserts. This happens if a deployment was pinned (booted directly without a registry) and later the database drifted, or if a schema change was applied after the program was deployed.
+
+### A worker that keeps failing
+
+- **On the leader.** Some workers run on one replica only, the leader. When such a worker is quarantined there, the leader gives the lead to another replica that runs the same workers, and stays out for up to `ORDO_LEADER_STEP_DOWN_SECS` (60 s by default). If no other replica takes the lead, it takes it back sooner. It does so once for each worker, and only a replica that really took the lead uses that up. When another replica is in the way, `supervisor.leadership.kept_because` in `/health/deep` names it: it does not run all of the leader's workers, or it is of an older version. The deployment's security events have `leadership-given-away to <replica> over <worker>`, or `leadership-not-taken over <worker>`. If the worker fails on every replica, the lead moves once from each and then stays. The worker then has `gave_lead_away` and `quarantined` on the leader, and is tried slowly until it works.
+- **A pass on a schedule.** A daily or hourly pass that fails is tried again after a short wait, and not a period later. A replica that stops, or loses the lead, leaves the pass due for the next one.
+- **A deleted tenant's database that cannot be dropped.** The deployment's security events have `deleted-tenant-database-not-dropped <tenant>` when it starts and `deleted-tenant-database-dropped <tenant>` when it is done. A change of leader meanwhile writes the first one again. The tenant is under `not_done` of `tenant.erased` meanwhile.
+- **A process that only runs jobs.** A stale replica leaves traffic when another replica is ready and holds the 4 lists fresh. It does not matter whether that one has had a request. So set `ORDO_TAKES_TRAFFIC=off` on a process that no request is routed to, unless its `ORDO_WORKERS` already leaves out one of the 4 refresh workers. Otherwise the only replica people reach may leave its traffic to it, and nobody is served. The replica that left names the one it left to in its log, in the security events (`left-traffic`) and in `/health/ready`.
+
+### Scheduled runs that were missed
+
+- A scheduled run that no server started within 300 s of its time (`ORDO_TRIGGERS_CLOCK_LATE_SECS`, 0 to 86400) is recorded as skipped and is not run late. Within that time it still begins.
+- It is a row in `$routineskips` with the reason `missed` and a `count`, kept 90 days (`ORDO_ROUTINE_SKIPS_RETENTION_DAYS`).
+- `howto-routines.md`, "Missed runs", says how to see them and how to replay one.
 
 ## Metrics
 
@@ -537,6 +572,7 @@ Point a Kubernetes readiness probe at this endpoint (see
 - `ordo_invalidations_total{source}`: staleness signals published.
 - `ordo_worker_runs_total{worker, outcome}`: passes of the background workers. `outcome` is `ok`, `error`, `panic`, or `busy` for a pass a busy database turned away.
 - `ordo_worker_tenants_set_aside{worker}`: how many tenants a worker set aside because their own work fails.
+- `ordo_worker_failing{worker}`: 1 while the worker counts as failing on this replica, else 0.
 - `ordo_worker_database_busy_raised_total`: how many times a busy database was raised.
 - `ordo_metrics_series_dropped_total`: series refused by cardinality cap (if principals or ops exceed the limit).
 - Histograms: `ordo_chain_append_lock_wait_seconds` (time blocked on the per-space advisory lock), `ordo_chain_append_seconds` (time inside the append critical section), and `ordo_op_duration_seconds{op,outcome}` (per-op service latency), all on a shared bucket ladder.
@@ -1512,7 +1548,7 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 
 - The key is in the server's log lines about a run, and in `$triggerruns` and `$deadletters`.
 - `group` is the correlation of the run's entry. `ordo revert --space <tenant> --group` takes it.
-- A run that changed nothing, or was skipped, has no entry and reads `NOT FOUND`. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
+- A run that changed nothing, or was skipped or missed, has no entry and reads `NOT FOUND`. `$routineskips` has the skipped and missed ones. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
 - A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.
 - A function's run that reads `DEAD-LETTERED` keeps what its ops wrote before it failed.

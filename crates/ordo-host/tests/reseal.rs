@@ -632,3 +632,174 @@ async fn a_wedged_pass_raises_the_stuck_gauge() {
 
     sup.shutdown(Duration::from_secs(5)).await;
 }
+
+/// What Ordo itself keeps sealed is not moved by a re-seal: the deployment's
+/// secrets, its signing and clone keys, authenticator secrets and the tenants'
+/// sign-in connections. An epoch any of them is under is not destroyed, and
+/// another space's epoch of the same number does not count. All 4 populations
+/// were at 0 and the epoch was destroyed under them (2026-12-30).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_that_ordos_own_values_are_under_is_kept() {
+    use ordo_host::{clones, rehearsals, second_factors, secrets, security_key, tenant_providers};
+    let pool = deployment_ready("ordo_rt_reseal_kept").await;
+    reseal::ensure_tables(&pool).await.expect("passes");
+    let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg("ordo_rt_reseal_kept"));
+    let keys: Arc<dyn KeyProvider> = Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+        master(),
+        Box::new(store.expect("store")),
+    ));
+    let schema = ordo_schema::build(&ordo_syntax::parse_program("").expect("parses"));
+    let schema = schema.expect("an empty schema");
+    let system = ordo_crypto::SpaceId(ordo_host::provision::SYSTEM_SPACE.into());
+    let (home, clean) = (
+        ordo_crypto::SpaceId(SPACE.into()),
+        ordo_crypto::SpaceId("clean".into()),
+    );
+    for space in [&system, &home, &clean] {
+        keys.create_space(space).expect("custody");
+    }
+
+    let stored = secrets::SecretStore::pg(pool.clone(), keys.clone(), SPACE);
+    stored.ensure_table().await.expect("secrets");
+    stored
+        .set("mailKey", b"value", "dev:ada", 1)
+        .await
+        .expect("a secret");
+    rehearsals::own_key(&pool, keys.as_ref(), SPACE, 1)
+        .await
+        .expect("a rehearsal key");
+    clones::own_key(&pool, keys.as_ref(), SPACE, 1)
+        .await
+        .expect("a clone key");
+    let missing = Err(ordo_commandlog::sign::SignerError::Missing(
+        ordo_secevent::SECURITY_KEY_ENV.into(),
+    ));
+    let kept_key = security_key::SecurityKeyStore::pg(pool.clone());
+    security_key::resolve(missing, &kept_key, keys.as_ref(), 1)
+        .await
+        .expect("a security key");
+    let factors = "INSERT INTO \"$secondfactor\" \
+         (\"id\", \"principal\", \"kind\", \"label\", \"secret\", \"enrolled_at\")";
+    ordo_host::second_factor_store::ensure_table(&pool)
+        .await
+        .expect("factors");
+    let sealed = second_factors::Sealer::new(keys.clone())
+        .seal("f_1", b"totp")
+        .expect("sealed");
+    pool.rows(&format!(
+        "{factors} VALUES ('f_1', 'p_ada', 'totp', 'phone', '{sealed}', 1)"
+    ))
+    .await
+    .expect("a factor");
+    let connections = tenant_providers::TenantProviderStore::new(keys.clone());
+    connections.ensure(&pool, SPACE).await.expect("connections");
+    let sealed = connections
+        .seal(SPACE, "acme.okta", "secret")
+        .expect("sealed");
+    pool.rows(&format!(
+        "INSERT INTO \"$tenantconnection\" (\"$space\", \"name\", \"key\", \"kind\", \
+           \"settings\", \"secret\", \"updated_by\", \"updated_at\") \
+         VALUES ('{SPACE}', 'okta', 'acme.okta', 'oidc', '{{}}', '{sealed}', 'dev:ada', 1)"
+    ))
+    .await
+    .expect("a connection");
+
+    for space in [&system, &home, &clean] {
+        assert_eq!(keys.rotate(space, "test").expect("rotates"), 2);
+    }
+    // Beside them, 2 rows that hold no sealed value: what a security key keeps
+    // is not hex, and a lock row keeps nothing.
+    pool.rows(
+        "INSERT INTO \"$secondfactor\" \
+         (\"id\", \"principal\", \"kind\", \"label\", \"secret\", \"enrolled_at\") VALUES \
+         ('f_2', 'p_ada', 'security-key', 'key', 'AQ_not-hex', 1), \
+         ('lock_p_ada', 'p_ada', 'backup-code', '', '', 1)",
+    )
+    .await
+    .expect("rows");
+    let gate = |space: ordo_crypto::SpaceId| {
+        let (pool, keys, schema) = (&pool, keys.as_ref(), &schema);
+        async move {
+            reseal::destroy(pool, schema, keys, &space, 1)
+                .await
+                .expect("an answer")
+        }
+    };
+    let held_by = [
+        (&home, "$secrets"),
+        (&home, "$rehearsal_key"),
+        (&home, "$clone_key"),
+        (&system, "$secondfactor"),
+        (&system, "$securitykey"),
+        (&home, "$tenantconnection"),
+    ];
+    for (space, table) in held_by {
+        assert_eq!(
+            gate(space.clone()).await,
+            reseal::Gate::Kept { table, count: 1 }
+        );
+        pool.rows(&format!("DELETE FROM \"{table}\""))
+            .await
+            .expect("gone");
+        if table == "$secrets" {
+            // Beside the others' epoch 1, this space's is free.
+            let free = gate(clean.clone()).await;
+            assert!(matches!(free, reseal::Gate::Clear { .. }), "{free:?}");
+            // One that opens under no key is nobody's for certain. It keeps
+            // the epoch of every space, and not opening is no proof.
+            pool.rows(
+                "INSERT INTO \"$secrets\" (\"name\", \"value\", \"version\", \"set_by\", \"set_at\") \
+                 VALUES ('broken', '\\x01ff'::bytea, 1, 'dev:ada', 1)",
+            )
+            .await
+            .expect("a damaged value");
+            let table = "$secrets";
+            let unsure = reseal::Gate::Unreadable { table, count: 1 };
+            assert_eq!(gate(home.clone()).await, unsure);
+            pool.rows("DELETE FROM \"$secrets\"").await.expect("gone");
+        }
+    }
+    for space in [&system, &home] {
+        let free = gate(space.clone()).await;
+        assert!(matches!(free, reseal::Gate::Clear { .. }), "{free:?}");
+        let left = ordo_exec::keystore::epochs(&pool, space).await;
+        assert_eq!(left.expect("epochs"), [2]);
+    }
+}
+
+/// A value sealed before its key was destroyed is not stored after it. The
+/// server here stalled between the 2, and never heard. It is told to try
+/// again, stores nothing, and the next try is under the key there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_sealed_under_a_destroyed_key_is_not_stored() {
+    use ordo_host::secrets::{SecretError, SecretStore};
+    const DB: &str = "ordo_rt_reseal_stalled";
+    let pool = deployment_ready(DB).await;
+    let provider = || {
+        let store = ordo_exec::keystore::PgKeyStore::open(pg_cfg(DB)).expect("store");
+        Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+            master(),
+            Box::new(store),
+        ))
+    };
+    let home = ordo_crypto::SpaceId(SPACE.into());
+    let command = provider();
+    command.create_space(&home).expect("custody");
+    let stalled = provider();
+    assert_eq!(stalled.current_epoch(&home).expect("custody"), 1);
+    let secrets = SecretStore::pg(pool.clone(), stalled.clone(), SPACE);
+    secrets.ensure_table().await.expect("secrets");
+    pool.rows("DELETE FROM \"$secrets\"").await.expect("empty");
+    command.rotate(&home, "test").expect("rotates");
+    command.destroy_epoch(&home, 1).expect("destroyed");
+
+    let late = secrets.set("mailKey", b"value", "dev:ada", 1).await;
+    match late {
+        Err(SecretError::Store(f)) => assert!(f.class().may_retry(), "{f:?}"),
+        other => panic!("it was stored: {other:?}"),
+    }
+    assert!(secrets.list().await.expect("the list").is_empty());
+    stalled.forget(&home);
+    let kept = secrets.set("mailKey", b"value", "dev:ada", 2).await;
+    assert_eq!(kept.expect("stored").version, 1);
+}

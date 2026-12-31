@@ -1578,3 +1578,77 @@ async fn a_leave_and_a_seats_mark_read_a_moved_pin_again() {
         marked.unreached
     );
 }
+
+/// `seat-marking-is-tried-once`: a tenant that could not be reached while an
+/// account was deleted kept the seat as `left` for good. The job marks it
+/// later, also when the person's own rows are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_the_delete_could_not_mark_is_marked_by_the_job() {
+    let h = harness("ordo_release_seats_owed", "release member open").await;
+    an_identity(&h, VIEWER).await;
+    let app = auth_app(&h, Arc::new(MemorySessionRevocations::new()));
+    let (status, body) = leave(&h, VIEWER).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let owed = || async {
+        let sql = r#"SELECT "name" FROM "$schedules" WHERE "name" LIKE 'account.seats:%'"#;
+        rows(&h, sql).await.len()
+    };
+    h.pool
+        .rows(
+            "CREATE OR REPLACE FUNCTION no_mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.\"status\" = 'deleted' THEN RAISE EXCEPTION 'not now'; END IF; \
+               RETURN NEW; END $$; \
+             CREATE OR REPLACE TRIGGER no_mark BEFORE UPDATE ON \"members\" \
+               FOR EACH ROW EXECUTE FUNCTION no_mark()",
+        )
+        .await
+        .expect("the trigger");
+    let (status, out) = delete_account(&app, VIEWER, true, VIEWER).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["seats"]["marked"], 0, "{out}");
+    assert_eq!(out["seats"]["unreached"][0], h.space, "{out}");
+    assert_eq!(identity_rows(&h, VIEWER).await, (0, 0), "removed at once");
+    assert_eq!(owed().await, 1, "it is written down");
+
+    use ordo_host::supervisor::Worker as _;
+    let stream = Arc::new(ordo_secevent::Recorder::default());
+    let job = account_removal::AccountSeats::new(h.release.clone(), stream.clone());
+    let every = account_removal::AccountSeats::DEFAULT_SECS;
+    assert_eq!(job.pass(NOW).await.expect("a pass"), 0, "not due yet");
+    let mut now = NOW + every;
+    assert_eq!(job.pass(now).await.expect("a pass"), 0);
+    let aside = job.set_aside().expect("it names them");
+    assert_eq!(aside.json()[0]["space"], h.space, "{}", aside.json());
+    assert_eq!(seat(&h, VIEWER).await.2, "left");
+
+    // It waits longer each time, and is given up on after 10 tries: written
+    // down once, no longer `degraded`, and still tried slowly.
+    now += every;
+    job.pass(now).await.expect("a pass");
+    assert_eq!(aside.failing(), 1);
+    job.pass(now + every).await.expect("a pass");
+    assert_eq!(aside.json()[0]["next_try_secs"], now + 2 * every);
+    for _ in 0..12 {
+        now += 900;
+        job.pass(now).await.expect("a pass");
+    }
+    assert_eq!(aside.failing(), 0, "{}", aside.json());
+    assert_eq!(aside.json()[0]["given_up"], true, "{}", aside.json());
+    let acts = stream.drain_all(ordo_commandlog::Timestamp(u64::MAX));
+    let acts: Vec<_> = acts.iter().map(|e| format!("{:?}", e.kind)).collect();
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(
+        acts[0].contains("deleted-account-seats-not-marked"),
+        "{acts:?}"
+    );
+
+    h.pool
+        .rows("DROP TRIGGER no_mark ON \"members\"")
+        .await
+        .expect("dropped");
+    now += 900;
+    assert_eq!(job.pass(now).await.expect("a pass"), 1);
+    assert_eq!(seat(&h, VIEWER).await.2, "deleted");
+    assert!(aside.is_empty(), "{}", aside.json());
+    assert_eq!(owed().await, 0, "and it is done");
+}

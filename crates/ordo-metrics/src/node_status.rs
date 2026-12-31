@@ -8,7 +8,7 @@
 //! `GET /health/deploy` shows them.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ordo_exec::nodes::{self, Node};
@@ -30,6 +30,8 @@ pub struct NodeStatus {
     fresh_until: Mutex<Option<Instant>>,
     /// Since when the stored row says that a list is stale.
     stale_since: Mutex<Option<Instant>>,
+    /// Asked on every write when it last read the wrapped keys.
+    keys: OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,
 }
 
 impl NodeStatus {
@@ -45,7 +47,14 @@ impl NodeStatus {
             stopping: AtomicBool::new(false),
             fresh_until: Mutex::new(None),
             stale_since: Mutex::new(None),
+            keys: OnceLock::new(),
         })
+    }
+
+    /// The custody this node seals with, whose last read of the keys goes
+    /// into every row ([`Node::keys_read`]).
+    pub fn seals_with(&self, keys: Arc<dyn ordo_crypto::KeyProvider>) {
+        let _ = self.keys.set(keys);
     }
 
     pub fn node(&self) -> String {
@@ -65,6 +74,7 @@ impl NodeStatus {
         if self.stopping.load(Ordering::SeqCst) || (claims && old) {
             row.stale_lists = None;
         }
+        row.keys_read = self.keys.get().and_then(|k| k.last_read());
         row
     }
 
@@ -121,6 +131,16 @@ impl NodeStatus {
         changed
     }
 
+    /// What this node's background jobs do ([`Node::jobs`]). True when it
+    /// changed, so the caller writes the row now.
+    pub fn jobs(&self, jobs: serde_json::Value) -> bool {
+        let mut row = self.row.lock().expect("node row lock");
+        let jobs = Some(jobs);
+        let changed = row.jobs != jobs;
+        row.jobs = jobs;
+        changed
+    }
+
     /// For how long the stored row has said that a list here is stale, so that
     /// the other nodes could read it. `None` when it is not known to say so.
     pub fn said_stale_for(&self) -> Option<Duration> {
@@ -165,10 +185,24 @@ impl NodeStatus {
         if !stale {
             *since() = None;
         }
-        let mut out = nodes::beat(&self.pool, &row).await;
-        if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
-            out = nodes::beat(&self.pool, &row).await;
-        }
+        // By then the row is too old to count ([`Node::heard_now`]). A write on
+        // a connection that is cut off would hold up every later one.
+        let bound = Duration::from_secs(row.beat_secs.max(1) + 2);
+        let write = async {
+            let out = nodes::beat(&self.pool, &row).await;
+            if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
+                return nodes::beat(&self.pool, &row).await;
+            }
+            out
+        };
+        let Ok(out) = tokio::time::timeout(bound, write).await else {
+            eprintln!(
+                "node {}: its row in `$nodes` was not written in {} s",
+                row.node,
+                bound.as_secs()
+            );
+            return;
+        };
         if out.is_ok() && stale {
             since().get_or_insert_with(Instant::now);
         }

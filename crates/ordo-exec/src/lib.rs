@@ -32,6 +32,7 @@ pub mod reseal;
 pub mod route;
 pub mod sealed;
 pub mod secevent;
+pub mod skips;
 pub mod spacedb;
 pub mod triggers;
 pub mod turn;
@@ -160,6 +161,29 @@ impl ExecFail {
     pub fn is_busy(&self) -> bool {
         self.pool_error().is_some_and(PoolError::is_busy)
     }
+}
+
+/// Did the write protocol stop at sealing a value (its `seal:` class).
+fn refused_to_seal(e: &ordo_write::write::WriteFail) -> bool {
+    match e {
+        ordo_write::write::WriteFail::Refused(m) => m.starts_with("seal: "),
+        ordo_write::write::WriteFail::At { fail, .. } => refused_to_seal(fail),
+        ordo_write::write::WriteFail::Store(_) => false,
+    }
+}
+
+/// [`keystore::key_stands`] for a write's own transaction.
+fn key_stands(
+    db: &BlockingTx,
+    space: &ordo_crypto::SpaceId,
+    epoch: ordo_crypto::Epoch,
+) -> Result<(), ordo_write::write::WriteFail> {
+    use ordo_write::write::WriteDb;
+    if db.rows(keystore::CUSTODY_HERE_SQL)?.is_empty() {
+        return Ok(());
+    }
+    let held = db.rows(&keystore::stands_sql(space, epoch))?;
+    keystore::stands(&held).map_err(|e| store_fault(e).into())
 }
 
 /// An append that failed, with what a caller can do about it kept.
@@ -1490,6 +1514,12 @@ impl Executor {
         // difference between a retryable conflict and a caller being told
         // their perfectly good write is malformed.
         if let Err(e) = &result {
+            // The write protocol says a refused seal in words. Whether it was
+            // the keys being too old is asked of the provider, by type.
+            if refused_to_seal(e) && self.keys.sealing().is_err_and(|e| e.is_busy()) {
+                let _ = tx.rollback().await;
+                return Err(ExecFail::Pool(PoolError::Saturated));
+            }
             if conflict_seen.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = tx.rollback().await;
                 // The conflict itself, when it reached here whole; else a
@@ -1870,11 +1900,18 @@ impl Executor {
     /// forbid it. So a `40001` here surfaces as a retryable
     /// [`PoolError::Serialization`] and the caller decides; nothing is
     /// committed and nothing is appended.
+    ///
+    /// `under` is the epoch the bytes were sealed at, which was fixed when the
+    /// upload began and may be long ago. The transaction holds that epoch's
+    /// key ([`keystore::destroy_epoch_when`]), or finds it destroyed and
+    /// refuses as a conflict: the same file sent again seals under the
+    /// current one.
     pub async fn attach_write<V>(
         &self,
         fixture: std::sync::Arc<ordo_write::Fixture>,
         log: std::sync::Arc<std::sync::Mutex<ordo_write::WriteLog>>,
         value: V,
+        under: ordo_crypto::Epoch,
         caller: String,
         agent: Option<String>,
     ) -> Result<serde_json::Value, ExecFail>
@@ -1884,6 +1921,7 @@ impl Executor {
         // Appended to this executor's own chain, always. Its one caller is
         // the blob door, and an upload is revertible only because the revert
         // applier finds its group in the durable chain.
+        let space = self.space.clone();
         self.attempt(
             log,
             None,
@@ -1891,6 +1929,7 @@ impl Executor {
             Alone::GivesWay,
             None,
             move |db, log| {
+                key_stands(db, &space, under)?;
                 log.act_for(agent);
                 fixture.run_platform_converge(db, log, value, &caller)
             },

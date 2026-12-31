@@ -308,7 +308,7 @@ pub struct TenantProviderStore {
 }
 
 impl TenantProviderStore {
-    fn new(keys: Arc<dyn KeyProvider>) -> TenantProviderStore {
+    pub fn new(keys: Arc<dyn KeyProvider>) -> TenantProviderStore {
         TenantProviderStore {
             keys,
             ensured: Mutex::new(HashSet::new()),
@@ -395,7 +395,7 @@ impl TenantProviderStore {
         let key = tenant_key(&SpaceId(space.into()), &random)
             .ok_or_else(|| ExecError::internal("a tenant connection key could not be made"))?;
         let sealed = self.seal(space, &key, secret)?;
-        pool.rows(&format!(
+        let insert = format!(
             r#"INSERT INTO "{TABLE}" ("$space","name","key","kind","settings","secret","state","rev","updated_by","updated_at")
                VALUES ({s},{n},{k},{kind},{set},{sec},'active',{rev},{by},{at})
                ON CONFLICT ("$space","name") DO UPDATE SET
@@ -411,9 +411,8 @@ impl TenantProviderStore {
             set = sql_lit(&settings.to_json().to_string()),
             sec = sql_lit(&sealed),
             by = sql_lit(caller),
-        ))
-        .await
-        .map_err(unavailable)?;
+        );
+        self.write(pool, space, &sealed, &insert).await?;
         self.rows(pool, space, Some(name))
             .await?
             .into_iter()
@@ -439,23 +438,36 @@ impl TenantProviderStore {
         caller: &str,
         at: u64,
     ) -> Result<bool, ExecError> {
-        let done = pool
-            .rows(&format!(
-                r#"UPDATE "{TABLE}" SET "settings" = {set}, "secret" = {sec},
+        let update = format!(
+            r#"UPDATE "{TABLE}" SET "settings" = {set}, "secret" = {sec},
                      "rev" = "rev" + 1, "updated_by" = {by}, "updated_at" = {at}
                    WHERE "$space" = {sp} AND "name" = {n} AND "key" = {k} AND "state" = 'active'
                    RETURNING "rev""#,
-                set = sql_lit(&s.to_json().to_string()),
-                sec = sql_lit(secret),
-                by = sql_lit(caller),
-                at = at,
-                sp = sql_lit(space),
-                n = sql_lit(&row.name),
-                k = sql_lit(&row.key),
-            ))
-            .await
-            .map_err(unavailable)?;
+            set = sql_lit(&s.to_json().to_string()),
+            sec = sql_lit(secret),
+            by = sql_lit(caller),
+            at = at,
+            sp = sql_lit(space),
+            n = sql_lit(&row.name),
+            k = sql_lit(&row.key),
+        );
+        let done = self.write(pool, space, secret, &update).await?;
         Ok(!done.is_empty())
+    }
+
+    /// The one statement that stores `sealed`, while its key is held.
+    async fn write(
+        &self,
+        pool: &Pool,
+        space: &str,
+        sealed: &str,
+        sql: &str,
+    ) -> Result<Vec<ordo_exec::TextRow>, ExecError> {
+        let bytes = ordo_crypto::sealed::unhex(&format!("\\x{sealed}"))
+            .ok_or_else(|| ExecError::internal("a sealed secret is not hex"))?;
+        ordo_exec::keystore::write_sealed(pool, &ordo_crypto::SpaceId(space.into()), &bytes, sql)
+            .await
+            .map_err(unavailable)
     }
 
     /// Mark `row` retired, a revision up.

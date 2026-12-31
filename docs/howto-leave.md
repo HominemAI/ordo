@@ -209,6 +209,7 @@ The answer is a receipt:
 - `setting` is `never`, `now` or `after`.
 - `removeAt` is the due time in seconds. For `now` it is the request time.
 - `seats.unreached` lists each tenant that could not be reached.
+- The server tries those again after 1 minute, then 2, 4 and on, up to every 15 minutes (`ORDO_WORKER_RETRY_MAX_SECS`), until each is marked. After 10 tries (`ORDO_WORKER_QUARANTINE_AFTER`) the deployment's security events have `deleted-account-seats-not-marked` with the account and the tenants. The worker is `accounts.seats`, and `/health/deep` names the tenants it still owes under `not_done`.
 
 ### When the account is removed
 

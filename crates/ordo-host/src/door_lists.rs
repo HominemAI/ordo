@@ -10,8 +10,12 @@
 //! Such a replica leaves traffic, but only while another replica serves with
 //! every list fresh (owner, 2026-12-30: "yes, as long as others are serving
 //! correctly"). Each says so in its `$nodes` row, by the database's clock,
-//! and only when it watches every list and its other readiness checks pass. A
-//! process whose `ORDO_WORKERS` leaves one of the jobs out does not say so.
+//! and only when it watches every list and its other readiness checks pass. It
+//! needs no request to say so: on a quiet deployment a stale replica leaves
+//! too (owner, 2026-12-30). A process that serves nobody must not count, and
+//! that is its own configuration's to say: one whose `ORDO_WORKERS` leaves one
+//! of the jobs out does not, and neither does one with
+//! `ORDO_TAKES_TRAFFIC=off`.
 //! It leaves only once its own row has said for one look that it is stale. So
 //! 2 replicas that go stale together never both leave: each writes its own row
 //! before it reads the other's.
@@ -35,6 +39,10 @@ use crate::supervisor::{Registered, WorkerStatus};
 
 /// Keeps a stale replica in traffic whatever the others do.
 pub const SERVE_WHEN_STALE: &str = "ORDO_SERVE_WHEN_STALE";
+
+/// Whether requests are routed to this process. Off for one that only runs
+/// jobs: a stale replica never leaves its traffic to it.
+pub const TAKES_TRAFFIC: &str = "ORDO_TAKES_TRAFFIC";
 
 /// One list, the job that re-reads it, and the setting for its limit.
 pub struct DoorList {
@@ -98,6 +106,8 @@ pub struct ListWatch {
     pub limits: HashMap<&'static str, u64>,
     /// [`SERVE_WHEN_STALE`].
     pub serve: bool,
+    /// [`TAKES_TRAFFIC`].
+    pub takes_traffic: bool,
     /// The jobs in [`DOOR_LISTS`] whose list the boot could not read. It is
     /// stale from the start.
     pub unread: Vec<&'static str>,
@@ -176,8 +186,9 @@ struct Watched {
 pub(crate) struct DoorLists {
     watch: ListWatch,
     lists: Vec<Watched>,
+    /// This process is one that serves: [`TAKES_TRAFFIC`] is on, and
     /// `ORDO_WORKERS` leaves none of the jobs out.
-    every: bool,
+    serves: bool,
     ready: OnceLock<Ready>,
     /// The readiness checks still running from an earlier look. A check that
     /// hangs is waited for, and not started again.
@@ -186,6 +197,8 @@ pub(crate) struct DoorLists {
     every_look: Duration,
     /// The lists that were stale at the last look.
     stale: Mutex<Vec<&'static str>>,
+    /// The replica this one left traffic to, as of the last look.
+    left_to: Mutex<Option<String>>,
 }
 
 impl DoorLists {
@@ -198,6 +211,7 @@ impl DoorLists {
     ) -> DoorLists {
         let now = Instant::now();
         let every = !DOOR_LISTS.iter().any(|l| omitted.contains(&l.job));
+        let serves = every && watch.takes_traffic;
         let lists = DOOR_LISTS.into_iter().filter_map(|list| {
             let r = registered.iter().find(|r| r.status.name == list.job)?;
             let limit = watch.limits.get(list.job).copied();
@@ -211,11 +225,12 @@ impl DoorLists {
         DoorLists {
             lists: lists.collect(),
             watch,
-            every,
+            serves,
             ready: OnceLock::new(),
             asking: tokio::sync::Mutex::default(),
             every_look,
             stale: Mutex::default(),
+            left_to: Mutex::default(),
         }
     }
 
@@ -249,7 +264,7 @@ impl DoorLists {
 
     /// What this replica's row says of its lists ([`ListWatch::node`]).
     async fn row(&self, stale: &[&'static str]) -> Option<Vec<String>> {
-        if stale.is_empty() && !(self.every && self.is_ready().await) {
+        if stale.is_empty() && !(self.serves && self.is_ready().await) {
             return None;
         }
         Some(stale.iter().map(|s| s.to_string()).collect())
@@ -272,7 +287,7 @@ impl DoorLists {
 
     /// Say what changed since the last look: in the log, in the deployment's
     /// security events, and in this replica's row for the others to read.
-    pub(crate) async fn look(&self, now: u64) {
+    pub(crate) async fn look(&self, pool: &Pool, now: u64) {
         // Until the next look has had its time to answer.
         let fresh_until = Instant::now() + self.every_look + READY_WAIT;
         let stale = self.stale();
@@ -299,6 +314,39 @@ impl DoorLists {
         if self.watch.node.stale_lists(row, fresh_until) {
             self.watch.node.write().await;
         }
+        self.say_who_serves(pool, now).await;
+    }
+
+    /// Say it when this replica leaves traffic, and to which one. If that one
+    /// serves nobody ([`TAKES_TRAFFIC`]), this is where it can be seen.
+    async fn say_who_serves(&self, pool: &Pool, now: u64) {
+        let to = self.judge(pool).await.1;
+        let before = {
+            let mut left = self.left_to.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *left, to.clone())
+        };
+        match (before, to) {
+            (None, Some(to)) => {
+                eprintln!(
+                    "door: this replica left traffic, because replica {to} serves with fresh \
+                     lists. If no request is routed to {to}, set {TAKES_TRAFFIC}=off there"
+                );
+                let detail = format!("node={} to={to}", self.watch.node.node());
+                self.record("left-traffic", detail, now);
+            }
+            (Some(_), None) => eprintln!("door: this replica is back in traffic"),
+            _ => {}
+        }
+    }
+
+    /// This process's `$nodes` row.
+    pub(crate) fn node(&self) -> &NodeStatus {
+        &self.watch.node
+    }
+
+    /// The deployment's security events.
+    pub(crate) fn stream(&self) -> &ordo_secevent::Recorder {
+        &self.watch.stream
     }
 
     fn record(&self, act: &str, detail: String, now: u64) {
@@ -321,37 +369,42 @@ impl DoorLists {
     /// Whether this replica belongs in traffic now. The others are read only
     /// when a list here is stale.
     pub(crate) async fn traffic(&self, pool: &Pool) -> Traffic {
+        self.judge(pool).await.0
+    }
+
+    /// [`DoorLists::traffic`], and the replica it leaves to.
+    async fn judge(&self, pool: &Pool) -> (Traffic, Option<String>) {
         let stale = self.stale();
         if stale.is_empty() {
-            return Traffic::Fresh;
+            return (Traffic::Fresh, None);
         }
         let what = stale.iter().map(Stale::says).collect::<Vec<_>>().join("; ");
+        let keeps = |why: &str| {
+            (
+                Traffic::Keeps(format!("{what}. It keeps serving{why}")),
+                None,
+            )
+        };
         if self.watch.serve {
-            return Traffic::Keeps(format!(
-                "{what}. It keeps serving: {SERVE_WHEN_STALE} is on"
-            ));
+            return keeps(&format!(": {SERVE_WHEN_STALE} is on"));
         }
         let said = self.watch.node.said_stale_for();
         if said.is_none_or(|d| d < self.every_look) {
-            return Traffic::Keeps(format!(
-                "{what}. It keeps serving until the other replicas could read that it is stale"
-            ));
+            return keeps(" until the other replicas could read that it is stale");
         }
         let me = self.watch.node.node();
         // Rows that cannot be read are of replicas not known to be fresh.
-        let fresh = ordo_exec::nodes::live(pool)
-            .await
-            .is_ok_and(|all| all.iter().any(|n| n.node != me && n.serves_fresh()));
-        if fresh {
-            Traffic::Leaves(format!(
-                "{what}. Another replica serves with fresh lists, so this one leaves traffic until it reads \
-                 again. {SERVE_WHEN_STALE}=on keeps it serving"
-            ))
-        } else {
-            Traffic::Keeps(format!(
-                "{what}. It keeps serving: no other replica is known to be fresh"
-            ))
-        }
+        let all = ordo_exec::nodes::live(pool).await.unwrap_or_default();
+        let Some(to) = all.iter().find(|n| n.node != me && n.serves_fresh()) else {
+            return keeps(": no other replica is known to be fresh");
+        };
+        let to = &to.node;
+        let why = format!(
+            "{what}. Replica {to} serves with fresh lists, so this one leaves traffic until it \
+             reads again. {SERVE_WHEN_STALE}=on keeps it serving. If no request is routed to \
+             {to}, set {TAKES_TRAFFIC}=off there"
+        );
+        (Traffic::Leaves(why), Some(to.clone()))
     }
 }
 

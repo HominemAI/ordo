@@ -54,6 +54,7 @@ use std::sync::Arc;
 use ordo_commandlog::{
     read_group, Actor, CommandGroup, CommandKind, CorrelationId, SpaceId, REVERT_PREFIX,
 };
+use ordo_env::{Number, Unit};
 use ordo_syntax::trigger::{EventKind, KindPos, ListenerPattern, Modifiers, Schedule};
 use sha2::{Digest, Sha256};
 
@@ -62,6 +63,7 @@ use ordo_write::write::WriteDb;
 use ordo_pool::clock::DB_NOW;
 use ordo_pool::lease::{Claim, KeyColumn, Lease, Leases, Queue, Settle};
 
+use crate::skips::{missed_key, record_missed, unqueued_key};
 use crate::{prune, sql_lit, Pool, PoolError, SecurityLogTx, TxConn};
 
 pub use ordo_pool::platform_ddl::TRIGGERS_DDL;
@@ -386,8 +388,12 @@ pub struct Fired {
     pub runs: Vec<(SpaceId, String)>,
     /// Each tenant whose run could not be enqueued, with why. Its batch is
     /// kept and tried again. Its tick of a schedule is not, once another
-    /// tenant's was queued: the schedule is one row for them all.
+    /// tenant's was queued: the schedule is one row for them all, and the
+    /// tick is written down as missed.
     pub failed: Vec<(SpaceId, PoolError)>,
+    /// Each schedule found so late that runs of it were missed, with how
+    /// many. They are in `$routineskips`.
+    pub missed: Vec<(String, u64)>,
 }
 
 impl Fired {
@@ -1372,11 +1378,16 @@ impl ClockRoutine {
 /// Register every clock routine's schedule. Idempotent — `schedule` is `ON
 /// CONFLICT DO NOTHING`, so a redeploy does not reset a `next_due` and a
 /// pending firing survives it.
+///
+/// `now`, here and where the schedules are fired, is the database's clock
+/// ([`Pool::now_secs`]): the lead moves between replicas, and one whose own
+/// clock is ahead would call a run late that is on time.
 pub async fn register_clock(
     pool: &Pool,
     routines: &[ClockRoutine],
     now: u64,
 ) -> Result<(), PoolError> {
+    crate::skips::ensure_tables(pool).await?;
     let tx = pool.begin().await?;
     for r in routines {
         tx.schedule(&r.key(), r.schedule.next_due(now) as i64)
@@ -1387,14 +1398,14 @@ pub async fn register_clock(
 
 /// Fire every due clock routine, enqueueing one run each.
 ///
-/// Uses `claim_schedule` **per routine** rather than `claim_due` for the
+/// Claims each schedule **per routine** rather than `claim_due` for the
 /// reason `jobs.rs` records: `claim_due` advances every due schedule by the
 /// one period it was handed, which silently gives two routines with
 /// different cadences whichever period won the race. Two routines with
 /// different schedules is the ordinary case here, not the exotic one.
 ///
 /// Leadership is the caller's business — [`TxConn::try_lead`] keeps a
-/// hundred replicas from all trying at once, and `claim_schedule` is what
+/// hundred replicas from all trying at once, and the claim is what
 /// makes firing exactly-once. §7 wants both and they are not the same
 /// property.
 pub async fn fire_clock(
@@ -1435,8 +1446,15 @@ pub async fn clock_due(
 /// a run is a property of a tenant, so each tenant's run retries and
 /// dead-letters on its own.
 ///
-/// A tenant whose run cannot be queued does not keep the others from theirs.
-/// When no tenant's can be, the schedule is not claimed, so it stays due.
+/// **A run is started on time or not at all.** A schedule found past due
+/// runs for the last time it was due, when that is no more than
+/// [`CLOCK_LATE`] ago. Every time before it was missed: it is written down
+/// for each tenant ([`crate::skips::SKIP_MISSED`]) and never run late
+/// (owner, 2026-12-30).
+///
+/// A tenant whose run cannot be queued does not keep the others from theirs,
+/// and its run is written down as missed. When no tenant's can be, the
+/// schedule is not claimed, so it stays due.
 pub async fn fire_clock_in(
     pool: &Pool,
     spaces: &[SpaceId],
@@ -1446,11 +1464,26 @@ pub async fn fire_clock_in(
     let mut fired = Fired::default();
     for r in routines {
         let tx = pool.begin().await?;
-        let due = tx
-            .claim_schedule(&r.key(), now as i64, r.schedule.period_secs() as i64)
-            .await?;
-        if !due {
+        let Some(due) = tx.due_schedule(&r.key(), now as i64).await? else {
             tx.commit().await?;
+            continue;
+        };
+        let missed = Missed::of(
+            due as u64,
+            r.schedule.period_secs(),
+            now,
+            CLOCK_LATE.checked(),
+        );
+        let name = (r.routine.as_str(), r.version.as_str());
+        if let Some((times, count)) = missed.times {
+            let key = missed_key(name, times);
+            record_missed(&tx, spaces.iter(), &key, name.0, count, now).await?;
+        }
+        tx.advance_schedule(&r.key(), missed.next as i64, missed.run.is_some())
+            .await?;
+        if missed.run.is_none() {
+            tx.commit().await?;
+            fired.missed.extend(missed.times.map(|(_, n)| (r.key(), n)));
             continue;
         }
         let run_key = format!("clock-{now}:{}@{}", r.routine, r.version);
@@ -1479,7 +1512,10 @@ pub async fn fire_clock_in(
         if !failed.is_empty() && failed.len() == spaces.len() {
             tx.rollback().await?;
         } else {
+            let lost = failed.iter().map(|(s, _)| s);
+            record_missed(&tx, lost, &unqueued_key(name), name.0, 1, now).await?;
             tx.commit().await?;
+            fired.missed.extend(missed.times.map(|(_, n)| (r.key(), n)));
             let queued = spaces
                 .iter()
                 .filter(|s| !failed.iter().any(|(f, _)| f == *s));
@@ -1490,6 +1526,42 @@ pub async fn fire_clock_in(
         fired.failed.append(&mut failed);
     }
     Ok(fired)
+}
+
+/// How late a scheduled run may start. One found later than this is missed. 0
+/// is never late, and then a run found within [`ON_TIME_SECS`] is on time.
+pub const CLOCK_LATE: Number =
+    Number::new("ORDO_TRIGGERS_CLOCK_LATE_SECS", Unit::Secs, 300).at_most(86_400);
+
+/// The clock looks once a second, so a run it finds this many seconds after
+/// its time was not kept waiting.
+const ON_TIME_SECS: u64 = 2;
+
+/// What is done about a schedule found past due.
+#[derive(Debug, PartialEq, Eq)]
+struct Missed {
+    /// The time it was due that is run now.
+    run: Option<u64>,
+    /// The first and last of the times that are not run, and how many.
+    times: Option<((u64, u64), u64)>,
+    /// When it is due next.
+    next: u64,
+}
+
+impl Missed {
+    fn of(due: u64, period: u64, now: u64, late: u64) -> Missed {
+        let period = period.max(1);
+        let since = now.saturating_sub(due) / period;
+        let last = due + since * period;
+        let run = (now.saturating_sub(last) <= late.max(ON_TIME_SECS)).then_some(last);
+        // The times before the one that runs, or all of them.
+        let count = since + u64::from(run.is_none());
+        Missed {
+            run,
+            times: (count > 0).then(|| ((due, due + (count - 1) * period), count)),
+            next: last + period,
+        }
+    }
 }
 
 // ── reachability: resolving `$trigger.ids` into a row bound ──────────────
@@ -1927,5 +1999,40 @@ mod tests {
         // listener has got to. If this ever stops holding, every deploy
         // replays the whole chain.
         assert_eq!(a.key(), b.key());
+    }
+}
+
+#[cfg(test)]
+mod missed_tests {
+    use super::*;
+
+    #[test]
+    fn a_schedule_runs_for_the_last_time_it_was_due_and_never_late() {
+        const DAY: u64 = 86_400;
+        let on_time = Missed {
+            run: Some(1000),
+            times: None,
+            next: 1000 + DAY,
+        };
+        assert_eq!(Missed::of(1000, DAY, 1000, 300), on_time);
+        assert_eq!(Missed::of(1000, DAY, 1300, 300), on_time, "a short restart");
+        let late = Missed {
+            run: None,
+            times: Some(((1000, 1000), 1)),
+            next: 1000 + DAY,
+        };
+        assert_eq!(Missed::of(1000, DAY, 1301, 300), late);
+        // 0: never late, but for the clock's own look once a second.
+        assert_eq!(Missed::of(1000, DAY, 1001, 0), on_time);
+        assert_eq!(Missed::of(1000, DAY, 1003, 0), late);
+        // Every minute, found 10 minutes on: the last of them is on time.
+        let minutes = Missed {
+            run: Some(1600),
+            times: Some(((1000, 1540), 10)),
+            next: 1660,
+        };
+        assert_eq!(Missed::of(1000, 60, 1630, 300), minutes);
+        // The clock of the replica before was ahead.
+        assert_eq!(Missed::of(1000, 60, 990, 300).run, Some(1000));
     }
 }

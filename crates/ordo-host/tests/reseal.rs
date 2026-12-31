@@ -558,7 +558,7 @@ async fn a_wedged_pass_raises_the_stuck_gauge() {
         pause: Duration::from_secs(1),
         stream: None,
         stores: None,
-        last: Default::default(),
+        turns: Default::default(),
     });
     let sup = Supervisor::start(
         pool.clone(),
@@ -787,7 +787,8 @@ async fn an_epoch_that_ordos_own_values_are_under_is_kept() {
             .await
             .expect("a damaged value");
             let table = "$secrets";
-            let unsure = reseal::Gate::Unreadable { table, count: 1 };
+            let rows = vec!["broken".to_string()];
+            let unsure = reseal::Gate::Unreadable { table, rows };
             assert_eq!(gate(home.clone()).await, unsure);
             pool.rows("DELETE FROM \"$secrets\"").await.expect("gone");
         }
@@ -832,7 +833,7 @@ async fn a_reseal_moves_ordos_own_values_and_the_old_epoch_goes() {
         let left = reseal::own_left(pool, keys.as_ref(), &space, 1).await;
         left.expect("counted")
             .iter()
-            .map(|l| (l.table, l.kept, l.unreadable))
+            .map(|l| (l.table, l.kept, l.unreadable.len()))
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -850,33 +851,8 @@ async fn a_reseal_moves_ordos_own_values_and_the_old_epoch_goes() {
     );
 
     let refusing: Arc<dyn KeyProvider> = Arc::new(RefusesReseal(keys.clone(), Some("clean")));
-    let deployment = ordo_host::deploy::Deployment::empty(space(), pool.clone(), refusing.clone());
-    let sup = Supervisor::start(
-        pool.clone(),
-        refusing,
-        deployment.expect("empty"),
-        Arc::new(ordo_host::metrics::Metrics::new()),
-        space(),
-        pg_cfg(DB),
-        Plan {
-            workers: vec![Arc::new(KeysReseal {
-                chunk: 1,
-                pause: Duration::from_millis(20),
-                stream: None,
-                stores: None,
-                last: Default::default(),
-            })],
-            timing: Timing {
-                backoff_unit: Duration::from_millis(20),
-                leader_tick: Duration::from_millis(200),
-                census_every: Duration::from_secs(60),
-                ..Timing::default()
-            },
-            ..Plan::default()
-        },
-    )
-    .await
-    .expect("the supervisor starts");
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = reseal_job(DB, pool, refusing, metrics, 1).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let mut open = 0;
@@ -938,6 +914,86 @@ async fn a_reseal_moves_ordos_own_values_and_the_old_epoch_goes() {
         let opened = fresh.open_at(&lease, table, field, Anchor::Row(row), &sealed);
         assert_eq!(opened.expect("opens"), plain.as_bytes(), "{table}");
     }
+}
+
+/// A supervisor that runs `keys.reseal` and nothing else.
+async fn reseal_job(
+    db: &str,
+    pool: &Pool,
+    keys: Arc<dyn KeyProvider>,
+    metrics: Arc<ordo_host::metrics::Metrics>,
+    chunk: usize,
+) -> Supervisor {
+    let deployment = ordo_host::deploy::Deployment::empty(space(), pool.clone(), keys.clone());
+    Supervisor::start(
+        pool.clone(),
+        keys,
+        deployment.expect("empty"),
+        metrics,
+        space(),
+        pg_cfg(db),
+        Plan {
+            workers: vec![Arc::new(KeysReseal {
+                chunk,
+                pause: Duration::from_millis(20),
+                stream: None,
+                stores: None,
+                turns: Default::default(),
+            })],
+            timing: Timing {
+                backoff_unit: Duration::from_millis(20),
+                leader_tick: Duration::from_millis(200),
+                census_every: Duration::from_secs(60),
+                ..Timing::default()
+            },
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("the supervisor starts")
+}
+
+/// A blocked pass is on the gauges whichever space it is of. Only the
+/// deployment's own was, so a tenant's showed nowhere but in that tenant's
+/// `ordo keys status`. Once the tenant is erased its pass rows go and its
+/// gauges say 0, and the job has nothing open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_blocked_pass_is_on_the_gauges_until_it_is_erased() {
+    const DB: &str = "ordo_rt_reseal_blocked";
+    let own = own_values(DB).await;
+    let (pool, keys) = (&own.pool, &own.keys);
+    pool.rows("UPDATE \"$tenantconnection\" SET \"$space\" = 'clean', \"secret\" = '01ffff'")
+        .await
+        .expect("a damaged value of the tenant");
+    reseal::enqueue_rotation(pool, keys.as_ref(), &own.clean, "test", now())
+        .await
+        .expect("rotates");
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = reseal_job(DB, pool, keys.clone(), metrics.clone(), 8).await;
+    let of = |name: &str, labels: &str| gauge(&metrics.render_prometheus(), name, labels);
+    let (stuck, left) = ("space=\"clean\"", "population=\"own\",space=\"clean\"");
+
+    let shown = wait_for(Duration::from_secs(30), || {
+        of(RESEAL_STUCK, stuck).unwrap_or(0) >= 2
+    })
+    .await;
+    assert!(shown, "{}", metrics.render_prometheus());
+    assert_eq!(of(RESEAL_REMAINING, left), Some(1));
+    let blocked = reseal::OpenSpace {
+        space: own.clean.clone(),
+        waiting: false,
+    };
+    let open = reseal::open_spaces(pool).await.expect("passes");
+    assert_eq!(open, [blocked]);
+
+    keys.destroy_space(&own.clean).expect("erased");
+    let gone = wait_for(Duration::from_secs(30), || {
+        of(RESEAL_STUCK, stuck) == Some(0) && of(RESEAL_REMAINING, left) == Some(0)
+    })
+    .await;
+    assert!(gone, "{}", metrics.render_prometheus());
+    assert!(!reseal::any_unfinished(pool).await.expect("passes"));
+    sup.shutdown(Duration::from_secs(5)).await;
 }
 
 /// A value sealed before its key was destroyed is not stored after it. The

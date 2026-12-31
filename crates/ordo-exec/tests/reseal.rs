@@ -1336,11 +1336,17 @@ async fn a_value_no_key_opens_blocks_the_pass_and_not_the_others() {
         [reseal::OwnLeft {
             table,
             kept: 0,
-            unreadable: 1
+            unreadable: vec!["a".into()]
         }]
     );
     let gate = || async { reseal::destroy_gate(&e.pool, &e.schema, e.keys(), &space(), old).await };
-    assert_eq!(gate().await.unwrap(), Gate::Unreadable { table, count: 1 });
+    assert_eq!(
+        gate().await.unwrap(),
+        Gate::Unreadable {
+            table,
+            rows: vec!["a".into()]
+        }
+    );
 
     e.pool
         .rows("DELETE FROM \"$secrets\" WHERE \"name\" = 'a'")
@@ -1389,7 +1395,11 @@ async fn a_tenant_with_its_own_database_has_only_ordos_values_moved() {
     let queued: Vec<_> = reseal::passes(&e.pool, &space()).await.unwrap();
     assert_eq!(queued.len(), 1, "{queued:?}");
     assert_eq!(queued[0].population, Population::Own);
-    assert_eq!(reseal::spaces_waiting(&e.pool).await.unwrap(), [space()]);
+    let waiting = reseal::OpenSpace {
+        space: space(),
+        waiting: true,
+    };
+    assert_eq!(reseal::open_spaces(&e.pool).await.unwrap(), [waiting]);
 
     let payloads = e.payloads().await;
     let steps = e.drain(e.keys(), 8).await;
@@ -1397,7 +1407,7 @@ async fn a_tenant_with_its_own_database_has_only_ordos_values_moved() {
     assert!(!steps.iter().any(|s| matches!(s, Step::Completed { .. })));
     assert_eq!(e.secret("mail").await, (Some(new), "value".into()));
     assert_eq!(e.payloads().await, payloads);
-    assert!(reseal::spaces_waiting(&e.pool).await.unwrap().is_empty());
+    assert!(reseal::open_spaces(&e.pool).await.unwrap().is_empty());
     let refused = reseal::destroy_gate(&e.pool, &e.schema, e.keys(), &space(), old).await;
     assert!(
         matches!(refused, Err(ResealError::RowsElsewhere { .. })),
@@ -1449,6 +1459,171 @@ async fn a_sealed_column_of_another_version_keeps_the_epoch() {
         .await
         .unwrap();
     assert!(matches!(gate().await.unwrap(), Gate::Clear { .. }));
+}
+
+impl Env {
+    /// Refuse the write that takes the pass row of Ordo's own values to where
+    /// `when` holds, as a process does that ends right before it.
+    async fn ends_before(&self, when: &str) {
+        self.goes_on().await;
+        for sql in [
+            "CREATE OR REPLACE FUNCTION ends_here() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'the process ends here'; END $$"
+                .to_string(),
+            format!(
+                "CREATE TRIGGER ends_here BEFORE UPDATE ON \"$reseal\" FOR EACH ROW \
+                 WHEN (NEW.\"population\" = 'own' AND {when}) EXECUTE FUNCTION ends_here()"
+            ),
+        ] {
+            self.pool.rows(&sql).await.expect("the trigger");
+        }
+    }
+
+    async fn goes_on(&self) {
+        let sql = "DROP TRIGGER IF EXISTS ends_here ON \"$reseal\"";
+        self.pool.rows(sql).await.expect("no trigger");
+    }
+
+    /// Step until a step fails.
+    async fn step_until_it_ends(&self, chunk: usize) {
+        for _ in 0..50 {
+            match self.engine(self.keys(), chunk).step(now()).await {
+                Ok(Step::Idle) => panic!("the pass went on to its end"),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+        panic!("the pass did not get there");
+    }
+}
+
+/// A process that ends between a chunk's values and its progress leaves
+/// neither: the values are where they were, and each is counted once in the
+/// end. The values were moved and `rows_done` was short of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_and_its_progress_are_stored_together() {
+    let e = env("ordo_reseal_own_kill_chunk").await;
+    e.own_tables().await;
+    let old = e.keys().current_epoch(&space()).unwrap();
+    for name in ["a", "b", "c"] {
+        e.put_secret(name, &kept(e.keys(), &space(), name, name))
+            .await;
+    }
+    let new = reseal::enqueue_rotation(&e.pool, e.keys(), &space(), "test", now())
+        .await
+        .unwrap();
+    e.ends_before("NEW.\"cursor\" IS NOT NULL").await;
+    e.step_until_it_ends(2).await;
+    assert_eq!(e.remaining(old).await.own, 3);
+    let pass = e.own_pass().await;
+    assert_eq!((pass.rows_done, pass.cursor), (0, None));
+
+    e.goes_on().await;
+    let steps = e.drain(e.keys(), 2).await;
+    assert!(steps.contains(&Step::Completed { from_epoch: old }));
+    let pass = e.own_pass().await;
+    assert_eq!((pass.state, pass.rows_done), (PassState::Done, 3));
+    assert_eq!(e.secret("c").await, (Some(new), "c".into()));
+}
+
+/// A process that ends between the last chunk and what the count says of it
+/// leaves the pass open, never `done` over a value nothing opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_is_not_done_before_the_count_is_stored() {
+    let e = env("ordo_reseal_own_kill_close").await;
+    e.own_tables().await;
+    let old = e.keys().current_epoch(&space()).unwrap();
+    e.put_secret("a", &[old, 0xff, 0xff]).await;
+    reseal::enqueue_rotation(&e.pool, e.keys(), &space(), "test", now())
+        .await
+        .unwrap();
+    e.ends_before("NEW.\"state\" = 'blocked'").await;
+    e.step_until_it_ends(8).await;
+    assert_eq!(e.own_pass().await.state, PassState::Running);
+
+    e.goes_on().await;
+    let steps = e.drain(e.keys(), 8).await;
+    assert!(!steps.contains(&Step::Completed { from_epoch: old }));
+    assert_eq!(e.own_pass().await.state, PassState::Blocked);
+}
+
+/// A second server that holds a chunk while the first finishes the pass
+/// changes nothing after it: the pass stays done, is counted once, and
+/// completes once. It was opened again, and completed twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_behind_does_not_open_a_finished_pass() {
+    let e = env("ordo_reseal_own_behind").await;
+    e.own_tables().await;
+    let old = e.keys().current_epoch(&space()).unwrap();
+    e.put_secret("mail", &kept(e.keys(), &space(), "mail", "value"))
+        .await;
+    let new = reseal::enqueue_rotation(&e.pool, e.keys(), &space(), "test", now())
+        .await
+        .unwrap();
+
+    let behind = Interposed::new(e.fixture.keys.clone());
+    let first = Arc::new(Mutex::new(Vec::new()));
+    let (pool, keys, schema) = (e.pool.clone(), e.fixture.keys.clone(), e.schema.clone());
+    let (took, here) = (first.clone(), tokio::runtime::Handle::current());
+    *behind.on_seal.lock().unwrap() = Some((
+        "$secrets".into(),
+        Box::new(move || {
+            let whole = async {
+                let engine = Reseal {
+                    pool: &pool,
+                    keys: keys.as_ref(),
+                    schema: &schema,
+                    space: &space(),
+                    chunk: 8,
+                    stores: None,
+                };
+                for _ in 0..50 {
+                    let step = engine.step(now()).await.expect("a step");
+                    let idle = step == Step::Idle;
+                    took.lock().unwrap().push(step);
+                    if idle {
+                        return;
+                    }
+                }
+                panic!("the first server did not finish");
+            };
+            tokio::task::block_in_place(|| here.block_on(whole));
+        }),
+    ));
+    let second = e.drain(&behind, 8).await;
+    let first = first.lock().unwrap().clone();
+    let done = Step::Completed { from_epoch: old };
+    assert!(first.contains(&done), "{first:?}");
+    assert!(!second.contains(&done), "{second:?}");
+    let pass = e.own_pass().await;
+    assert_eq!((pass.state, pass.rows_done), (PassState::Done, 1));
+    assert_eq!(e.secret("mail").await, (Some(new), "value".into()));
+}
+
+/// The passes of an erased space go with it. They stayed open for good. A
+/// server that does not know a space yet drops nothing: its keys are there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_passes_of_an_erased_space_are_closed() {
+    let e = env("ordo_reseal_erased").await;
+    e.own_tables().await;
+    reseal::enqueue_rotation(&e.pool, e.keys(), &space(), "test", now())
+        .await
+        .unwrap();
+    e.pool
+        .rows(&format!(
+            "INSERT INTO \"$keycustody\" (\"space\", \"kind\", \"epoch\", \"wrapped\") \
+             VALUES ('{}', 'smk', 0, '\\x00'::bytea)",
+            space().0
+        ))
+        .await
+        .expect("a key");
+    e.keys().destroy_space(&space()).expect("no key here");
+    assert_eq!(e.drain(e.keys(), 8).await, [Step::Idle]);
+    assert!(reseal::any_unfinished(&e.pool).await.unwrap());
+
+    e.pool.rows("DELETE FROM \"$keycustody\"").await.unwrap();
+    assert_eq!(e.drain(e.keys(), 8).await, [Step::Idle]);
+    assert!(!reseal::any_unfinished(&e.pool).await.unwrap());
 }
 
 /// **Every place in the source that seals a value, and what keeps its key from

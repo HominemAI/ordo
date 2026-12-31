@@ -1115,6 +1115,76 @@ fn status_and_rotate_count_what_ordo_keeps_by_kind() {
     );
 }
 
+/// A value no key opens is named by table and row, never by what is in it, with
+/// what to do about it. So is a column of plain bytes that a version let go and
+/// that begins like a sealed one: it was called a sealed column.
+#[test]
+fn what_keeps_an_epoch_is_named_with_the_way_out() {
+    let t = OwnDatabase::sealed_in("named", false);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let control = rt
+        .block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(&t.control)))
+        .expect("control");
+    let run = |sql: &str| rt.block_on(control.rows(sql)).expect("runs");
+    run(r#"DROP TABLE IF EXISTS "$secrets", "notes""#);
+    run(r#"CREATE TABLE "$secrets" ("name" text PRIMARY KEY, "value" bytea NOT NULL)"#);
+    run(r#"INSERT INTO "$secrets" VALUES ('mail', '\x01c0ffee'::bytea)"#);
+    let destroy = || t.keys("destroy", &["--epoch", "1", "--confirm", "acme:1"]);
+    for report in [t.keys("status", &[]).report, destroy().report] {
+        for needle in ["`$secrets` (row `mail`)", "std.deployment.setSecret"] {
+            assert!(report.contains(needle), "{needle}: {report}");
+        }
+        assert!(!report.contains("c0ffee"), "{report}");
+    }
+
+    run(r#"DELETE FROM "$secrets""#);
+    run(r#"CREATE TABLE "notes" ("$space" text, "id" text, "old" bytea)"#);
+    run(r#"INSERT INTO "notes" VALUES ('acme', 'n1', '\x01c0ffee'::bytea)"#);
+    for report in [t.keys("status", &[]).report, destroy().report] {
+        for needle in [
+            "`notes`.`old` begin with the number of epoch 1",
+            "plain bytes",
+        ] {
+            assert!(report.contains(needle), "{needle}: {report}");
+        }
+        assert!(!report.contains("sealed column"), "{report}");
+    }
+    run(r#"DROP TABLE "notes""#);
+}
+
+/// `status` without a space says which spaces have a pass that is blocked, and
+/// which one still open. It takes no master key.
+#[test]
+fn status_without_a_space_names_the_blocked_ones() {
+    let t = OwnDatabase::sealed_in("all", false);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let control = rt
+        .block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(&t.control)))
+        .expect("control");
+    let run = |sql: &str| rt.block_on(control.rows(sql)).expect("runs");
+    let all = || {
+        let flags = ["status", "--as", "user:ada", "--db", &t.control];
+        let said = deployment::run("keys", &args(&flags));
+        assert_eq!(said.code, 0, "{}", said.report);
+        said.report
+    };
+    // `acme` was rotated by the setup, and no server runs.
+    run(
+        r#"INSERT INTO "$reseal" ("space", "from_epoch", "to_epoch", "population", "state",
+           "reason", "started_at", "advanced_at")
+           VALUES ('birch', 1, 2, 'own', 'blocked', 'test', 1, 1),
+                  ('cedar', 1, 2, 'own', 'blocked', 'test', 1, 1),
+                  ('dune', 1, 2, 'own', 'done', 'test', 1, 1)"#,
+    );
+    let report = all();
+    for needle in ["2 space(s): birch, cedar", "1 space(s): acme"] {
+        assert!(report.contains(needle), "{needle}: {report}");
+    }
+    assert!(!report.contains("dune"), "{report}");
+    run(r#"DELETE FROM "$reseal""#);
+    assert!(all().contains("blocked  0 space(s)"));
+}
+
 // ── seal-master --from-env ───────────────────────────────────────────────
 //
 // A deployment that ran on `ORDO_KEY_PROVIDER=local` moves to `sealed-master`

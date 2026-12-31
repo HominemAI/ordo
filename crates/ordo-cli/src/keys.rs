@@ -589,6 +589,7 @@ fn iso_date(secs: u64) -> String {
 
 /// What is under one epoch, as far as this command can count it.
 struct Under {
+    epoch: ordo_crypto::Epoch,
     /// The space's rows, and beside them those in a column the active version
     /// does not declare sealed. `None`: they are in another database.
     rows: Option<(reseal::Remaining, Vec<reseal::Undeclared>)>,
@@ -616,7 +617,7 @@ impl Under {
             (_, reseal::Population::Own) => self
                 .own
                 .iter()
-                .map(|o| o.kept + o.unreadable)
+                .map(|o| o.kept + o.unreadable.len())
                 .sum::<usize>()
                 .to_string(),
             (Some((left, _)), p) => left.of(p).to_string(),
@@ -642,26 +643,68 @@ impl Under {
             if o.kept > 0 {
                 out.push(format!("{} value(s) in `{}`", o.kept, o.table));
             }
-            if o.unreadable > 0 {
+            if !o.unreadable.is_empty() {
                 out.push(format!(
-                    "{} value(s) in `{}` that no key opens: set them again or remove them",
-                    o.unreadable, o.table
+                    "{} that no key opens. To fix it: {}",
+                    rows_of(o.table, &o.unreadable),
+                    way_out(o.table)
                 ));
             }
         }
         for u in self.rows.iter().flat_map(|(_, other)| other) {
-            out.push(undeclared(u));
+            out.push(undeclared(u, self.epoch));
         }
         out
     }
 }
 
-fn undeclared(u: &reseal::Undeclared) -> String {
+/// What was found, and no more: a sealed value begins with its epoch's number,
+/// and a column of plain bytes that a version let go may begin the same way.
+fn undeclared(u: &reseal::Undeclared, epoch: ordo_crypto::Epoch) -> String {
     format!(
-        "{} value(s) in `{}`.`{}`, a column the active version does not declare sealed: no \
-         pass moves them. Finish or cancel the change that made it, or prune the column",
+        "{} value(s) in `{}`.`{}` begin with the number of epoch {epoch}, in a column the active \
+         version does not declare. They may be sealed under it, or be plain bytes that begin \
+         that way, and no pass moves them. Finish or cancel the change that made the column, or \
+         prune it",
         u.count, u.entity, u.column
     )
+}
+
+/// The rows by name, never what is in them.
+fn rows_of(table: &str, rows: &[String]) -> String {
+    let named: Vec<String> = rows.iter().map(|r| format!("`{r}`")).collect();
+    format!(
+        "{} value(s) in `{table}` (row {})",
+        rows.len(),
+        named.join(", ")
+    )
+}
+
+/// What the deployment owner can do about a value Ordo keeps in `table` that no
+/// key opens.
+fn way_out(table: &str) -> &'static str {
+    match table {
+        "$secrets" => {
+            "set the secret of that name again with `std.deployment.setSecret`, or remove it with \
+             `std.deployment.removeSecret`"
+        }
+        "$tenantconnection" => {
+            "give the connection its client secret again with `std.space.updateConnection`"
+        }
+        "$secondfactor" => {
+            "delete the row. That person's authenticator app then no longer counts, and they set \
+             it up again"
+        }
+        "$securitykey" => {
+            "delete the row and start the server again. It makes a new key, and whoever checks \
+             the security log needs the new public key"
+        }
+        "$rehearsal_key" | "$clone_key" => {
+            "delete the row. Ordo makes a new key at the next use, and the deployments that were \
+             given the old public key need the new one"
+        }
+        _ => "store the value again, or delete the row",
+    }
 }
 
 /// Count what is under `epoch`. `schema` is `None` for a space whose rows are
@@ -680,7 +723,7 @@ fn under(
             None => None,
         };
         let own = reseal::own_left(&s.pool, &s.provider, &s.space, epoch).await?;
-        Ok::<_, reseal::ResealError>(Under { rows, own })
+        Ok::<_, reseal::ResealError>(Under { epoch, rows, own })
     });
     counted.map_err(|e| Outcome::failed(format!("counting epoch {epoch}: {e}\n")))
 }
@@ -695,7 +738,51 @@ fn countable_schema(s: &Session) -> Result<(Option<ordo_schema::Schema>, Option<
     }
 }
 
-/// `ordo keys status --space <s> --as <who>`
+/// `ordo keys status --as <who>`, with no space: which spaces have a re-seal
+/// pass that is blocked or still open. It counts no value and needs no master
+/// key.
+fn status_of_all(flags: &Flags, cfg: PoolConfig) -> Outcome {
+    if let Err(e) = flags.require("--as") {
+        return Outcome::usage(e);
+    }
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return Outcome::failed(format!("runtime: {e}\n")),
+    };
+    let read = rt.block_on(async {
+        let pool = Pool::connect(cfg).await?;
+        reseal::ensure_tables(&pool).await?;
+        reseal::open_spaces(&pool).await
+    });
+    let open = match read {
+        Ok(v) => v,
+        Err(e) => return Outcome::failed(format!("database: {e}\n")),
+    };
+    let line = |waiting: bool| {
+        let of: Vec<&str> = open
+            .iter()
+            .filter(|o| o.waiting == waiting)
+            .map(|o| o.space.0.as_str())
+            .collect();
+        match of.is_empty() {
+            true => "0 space(s)".to_string(),
+            false => format!("{} space(s): {}", of.len(), of.join(", ")),
+        }
+    };
+    let mut out = format!("blocked  {}\nopen     {}\n", line(false), line(true));
+    if !open.is_empty() {
+        out.push_str(
+            "note     `ordo keys status --space <s>` says what is left in one of them, and why\n",
+        );
+    }
+    Outcome::ok(out)
+}
+
+/// `ordo keys status --space <s> --as <who>`. Without `--space`,
+/// [`status_of_all`].
 ///
 /// Current epoch; every live epoch with its counts and what stands between it
 /// and destruction; every pass row with its cursor, counts, attempts and the
@@ -704,6 +791,9 @@ fn countable_schema(s: &Session) -> Result<(Option<ordo_schema::Schema>, Option<
 fn status(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(LIFECYCLE_FLAGS) {
         return Outcome::usage(e);
+    }
+    if !flags.named.contains_key("--space") {
+        return status_of_all(&flags, cfg);
     }
     let s = match open_session(&flags, cfg) {
         Ok(s) => s,
@@ -941,7 +1031,7 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
         };
         if let Some((_, other)) = &left.rows {
             for u in other {
-                stays.push_str(&format!("note     epoch {e}: {}\n", undeclared(u)));
+                stays.push_str(&format!("note     epoch {e}: {}\n", undeclared(u, e)));
             }
         }
         if left.rows.as_ref().map_or(0, |(l, _)| l.total()) == 0 && left.own.is_empty() {
@@ -1132,7 +1222,7 @@ fn gate_refusal(
         reseal::Gate::Undeclared(found) => {
             format!(
                 "refused: {}. Epoch {epoch} stays until then\n",
-                undeclared(found)
+                undeclared(found, epoch)
             )
         }
         reseal::Gate::Kept { table, count } => format!(
@@ -1141,9 +1231,11 @@ fn gate_refusal(
              run `ordo keys reseal --space {space} --as {}` and watch `ordo keys status`\n",
             s.actor,
         ),
-        reseal::Gate::Unreadable { table, count } => format!(
-            "refused: {count} value(s) in `{table}` say epoch {epoch}, and no key of any space \
-             opens them. They may be under this one. Set them again or remove them first\n"
+        reseal::Gate::Unreadable { table, rows } => format!(
+            "refused: {} that say epoch {epoch} and that no key of any space opens. They may be \
+             under this one\n  to fix it: {}\n",
+            rows_of(table, rows),
+            way_out(table)
         ),
         reseal::Gate::Clear { .. } => String::new(),
     }

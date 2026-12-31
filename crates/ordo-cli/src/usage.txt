@@ -560,6 +560,9 @@ custody nobody performed:
       the current epoch, each live epoch with its counts and standing,
       what Ordo keeps sealed for itself by table, and every re-seal pass
       with its cursor and attempts. `?` is a count that cannot be made.
+  ordo keys status  --direct --as <who> [--db <name>]
+      without a space: how many spaces have a pass that is blocked or
+      still open, and their names. Needs no master key.
   ordo keys rotate  --direct --space <spc> --as <who> --reason <text>
                    [--db <name>] [--master-key-file <f> --passphrase-file <p>]
       mint the next DEK and queue a re-seal pass for the epoch it replaces.

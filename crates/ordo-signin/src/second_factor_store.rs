@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use ordo_exec::{sql_lit, Pool, PoolConfig, PoolError};
-use ordo_identity::second_step::PersonMode;
+use ordo_identity::second_step::{PersonMode, SecondStepKind};
 
 use crate::pgsync::{cell, PgSync, Source};
 use ordo_identity::StoreFault;
@@ -361,7 +361,7 @@ impl PgSecondFactorStore {
 
 impl SecondFactorStore for PgSecondFactorStore {
     fn insert(&self, f: &Factor) -> Result<(), StoreFault> {
-        self.db.sql(&format!(
+        let insert = format!(
             r#"INSERT INTO "$secondfactor" ({COLUMNS}) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {})"#,
             sql_lit(&f.id),
             sql_lit(&f.principal),
@@ -373,7 +373,16 @@ impl SecondFactorStore for PgSecondFactorStore {
             f.disabled_at,
             f.enrolled_at,
             f.last_used_at,
-        ))?;
+        );
+        // Sealed when the enrolment began, which may be minutes ago.
+        if f.kind == SecondStepKind::Totp.as_str() {
+            let sealed = ordo_crypto::sealed::unhex(&format!("\\x{}", f.secret))
+                .ok_or("a sealed secret is not hex")?;
+            let system = ordo_crypto::SpaceId(ordo_exec::erase::SYSTEM_SPACE.to_string());
+            self.db.sql_sealed(system, sealed, &insert)?;
+        } else {
+            self.db.sql(&insert)?;
+        }
         Ok(())
     }
 

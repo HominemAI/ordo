@@ -673,7 +673,11 @@ impl ordo_crypto::KeyProvider for FailingKeys {
         a: ordo_crypto::Anchor<'_>,
         v: &[u8],
     ) -> Result<Vec<u8>, ordo_crypto::KeyError> {
+        self.sealing()?;
         self.inner.seal_at(l, e, f, a, v)
+    }
+    fn sealing(&self) -> Result<(), ordo_crypto::KeyError> {
+        Err(self.fault.clone())
     }
     fn open_at(
         &self,
@@ -806,6 +810,51 @@ async fn a_busy_or_broken_key_store_is_never_a_destroyed_key() {
             .unwrap(),
         Resolved::Destroyed(epoch)
     );
+}
+
+/// A server whose keys are too old to seal with refuses a sealed write as
+/// busy, so the door says `server_busy` and the caller sends it again, here
+/// or to another replica. Nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_may_not_be_sealed_yet_is_busy() {
+    let e = env("ordo_seal_too_old").await;
+    // As a deployment has it: the plan and the executor share 1 provider.
+    let mut planned = Fixture::load().expect("fixture");
+    planned.keys = Arc::new(FailingKeys {
+        inner: e.fixture.keys.clone(),
+        fault: ordo_crypto::KeyError::of_class(
+            ordo_fault::FaultClass::Busy,
+            "the keys are too old",
+        ),
+    });
+    let executor = LoggedExecutor::new(
+        Executor {
+            pool: e.pool.clone(),
+            schema: e.fixture.schema.clone(),
+            registry: e.fixture.registry.clone(),
+            keys: planned.keys.clone(),
+            space: ordo_conformance::fixture_space(),
+        },
+        "conformance",
+    );
+    let refused = executor
+        .write_as(
+            Arc::new(planned),
+            e.log.clone(),
+            r#"setMemo($order: "ord_1", $memo: "late")"#.to_string(),
+            "mem_1".to_string(),
+        )
+        .await
+        .expect_err("nothing seals");
+    assert!(
+        matches!(
+            refused,
+            ordo_exec::ExecFail::Pool(ordo_exec::PoolError::Saturated)
+        ),
+        "{refused:?}"
+    );
+    let groups = e.pool.rows("SELECT 1 FROM \"$commandlog\"").await;
+    assert!(groups.expect("the log").is_empty());
 }
 
 // ── garbage ──────────────────────────────────────────────────────────────

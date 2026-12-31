@@ -3674,3 +3674,83 @@ async fn an_upload_reads_a_moved_pin_again() {
     let (status, body) = send().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
+
+/// An upload takes as long as it takes, and is sealed under the epoch it
+/// began with. If that epoch was destroyed before it ended, its reference row
+/// would name a file nobody can open. It is refused as a conflict, writes
+/// nothing, and lands while the key stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_whose_key_was_destroyed_meanwhile_writes_nothing() {
+    let h = harness("ordo_blobdoor_key_gone").await;
+    insert_doc(&h.pool, "doc_1", OWNER, "owner's file").await;
+    // The rig seals with the test provider, which keeps no custody table:
+    // this one says what a destruction leaves, the master key and epoch 2.
+    ordo_exec::keystore::ensure_tables(&h.pool)
+        .await
+        .expect("custody table");
+    let key = |kind: &str, epoch: u8| {
+        format!(
+            "INSERT INTO \"$keycustody\" (\"space\", \"kind\", \"epoch\", \"wrapped\") \
+             VALUES ('{}', '{kind}', {epoch}, '\\x00')",
+            ordo_host::DEFAULT_SPACE
+        )
+    };
+    h.pool.rows("DELETE FROM \"$keycustody\"").await.unwrap();
+    for row in [key("smk", 0), key("dek", 2)] {
+        h.pool.rows(&row).await.expect("a key");
+    }
+    let put = || put_blob(&h.app, "docs", "scan", "doc_1", OWNER, b"a scan".to_vec());
+    let (status, body) = put().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "serialization_conflict", "{body}");
+    assert_eq!(blobref_count(&h.pool).await, 0);
+    assert_eq!(scan_column(&h.pool, "doc_1").await, None);
+
+    h.pool.rows(&key("dek", 1)).await.expect("the key stands");
+    let (status, body) = put().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// An upload to a server whose keys are too old to seal with is `server_busy`,
+/// so a client sends it again, and leaves neither a file nor a record of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_may_not_be_sealed_yet_is_busy() {
+    const DB: &str = "ordo_blobdoor_keys_too_old";
+    let h = harness(DB).await;
+    insert_doc(&h.pool, "doc_1", OWNER, "owner's file").await;
+    ordo_exec::keystore::ensure_tables(&h.pool)
+        .await
+        .expect("custody table");
+    let old = std::time::Duration::from_millis(1);
+    let fresh = ordo_exec::keystore::Freshness {
+        refresh_every: std::time::Duration::from_secs(3_600),
+        max_age: old,
+    };
+    let store = ordo_exec::keystore::PgKeyStore::open_on(h.pool.clone(), fresh).expect("store");
+    let keys = Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+        [7; 32],
+        Box::new(store),
+    ));
+    tokio::time::sleep(old * 20).await;
+    let files = FsStore::shared(&h.dir).expect("store");
+    let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
+        spaces: h.spaces.clone(),
+        pipeline: BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(files)),
+            keys,
+            BlobPolicy::DEFAULT,
+        ),
+    });
+    let app = router_with_blobs(
+        h.state.clone(),
+        BlobState {
+            port,
+            limits: BlobLimits::DEFAULT,
+        },
+    );
+    let (status, body) = put_blob(&app, "docs", "scan", "doc_1", OWNER, b"late".to_vec()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    assert_eq!(open_intents(&h.pool).await, Vec::<String>::new());
+    assert_eq!(blobref_count(&h.pool).await, 0);
+}

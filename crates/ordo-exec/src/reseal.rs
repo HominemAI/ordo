@@ -568,8 +568,208 @@ pub enum Gate {
     Clear { resealed_at: Option<u64> },
     /// Rows remain, and this is the first population that has any.
     Refused { population: Population, count: i64 },
+    /// Values Ordo itself keeps are under it, in the table named, and no pass
+    /// moves those ([`KEPT`]).
+    Kept { table: &'static str, count: usize },
+    /// Values of such a table name the epoch and open under no key there is.
+    /// Whose they are cannot be said, so they may be this space's.
+    Unreadable { table: &'static str, count: usize },
     /// The epoch new writes seal under. Rotate first.
     Current,
+}
+
+/// A table of Ordo's own that holds sealed values outside every population
+/// above: the pass does not move them, so the epoch they are under has to
+/// stay. `row` is what each value is sealed at.
+struct Kept {
+    table: &'static str,
+    row: &'static str,
+    value: &'static str,
+    /// The column is hex text and not `bytea`.
+    hex: bool,
+    entity: &'static str,
+    field: &'static str,
+    whose: Whose,
+}
+
+/// Whose key a value is under.
+enum Whose {
+    /// The system space's. `only` is the SQL for the rows that hold a value
+    /// sealed at all.
+    System { only: &'static str },
+    /// The space this column names.
+    Column(&'static str),
+    /// The deployment's own space, which no row names: each value is opened to
+    /// find out.
+    Home,
+}
+
+/// Every one of them. `$idempotency` is left out: a stored answer that no
+/// longer opens is a request made again, by its design. The test
+/// `every_place_that_seals_is_counted_before_a_key_is_destroyed` holds the
+/// source to this list.
+const KEPT: [Kept; 6] = [
+    Kept::new("$secrets", "name", "value", false, "value", Whose::Home),
+    Kept::new("$rehearsal_key", "id", "sealed", false, "seed", Whose::Home),
+    Kept::new("$clone_key", "id", "sealed", false, "secret", Whose::Home),
+    Kept::new(
+        "$secondfactor",
+        "id",
+        "secret",
+        true,
+        "secret",
+        Whose::System {
+            only: "\"kind\" = 'totp'",
+        },
+    ),
+    Kept::new(
+        "$securitykey",
+        "name",
+        "sealed",
+        true,
+        "seed",
+        Whose::System { only: "true" },
+    ),
+    Kept::new(
+        "$tenantconnection",
+        "key",
+        "secret",
+        true,
+        "client_secret",
+        Whose::Column("$space"),
+    ),
+];
+
+/// The tables of [`KEPT`], for the test that walks every place that seals.
+pub fn kept_tables() -> Vec<&'static str> {
+    KEPT.iter().map(|k| k.table).collect()
+}
+
+impl Kept {
+    const fn new(
+        table: &'static str,
+        row: &'static str,
+        value: &'static str,
+        hex: bool,
+        field: &'static str,
+        whose: Whose,
+    ) -> Kept {
+        Kept {
+            table,
+            row,
+            value,
+            hex,
+            entity: table,
+            field,
+            whose,
+        }
+    }
+
+    /// Why `epoch` of `space` has to stay for this table, if it does.
+    ///
+    /// Every space has an epoch 1, so a value that names the epoch may be
+    /// another space's. **That has to be shown**: by the table, which says
+    /// whose it is, or by opening the value under that other space's key. A
+    /// value that only fails to open here proves nothing (it may be damaged,
+    /// or looked for at the wrong place), and refuses.
+    async fn holds(
+        &self,
+        pool: &Pool,
+        keys: &dyn KeyProvider,
+        space: &SpaceId,
+        epoch: Epoch,
+    ) -> Result<Option<Gate>, ResealError> {
+        if !pool.table_exists(self.table).await? {
+            return Ok(None);
+        }
+        let mine = match &self.whose {
+            Whose::System { .. } if space.0 != crate::erase::SYSTEM_SPACE => return Ok(None),
+            Whose::System { only } => only.to_string(),
+            Whose::Column(c) => format!("{} = {}", q(c), sql_lit(&space.0)),
+            Whose::Home => "true".into(),
+        };
+        // `CASE`, because the rows left out may hold what is not hex, and the
+        // planner is free to look at the value first.
+        let value = match self.hex {
+            true => format!("CASE WHEN {mine} THEN decode({}, 'hex') END", q(self.value)),
+            false => q(self.value),
+        };
+        let rows = pool
+            .rows(&format!(
+                "SELECT {}::text, encode({value}, 'hex') FROM {} WHERE {mine} AND {}",
+                q(self.row),
+                q(self.table),
+                under(&value, epoch)
+            ))
+            .await?;
+        let table = self.table;
+        if !matches!(self.whose, Whose::Home) {
+            let count = rows.len();
+            return Ok((count > 0).then_some(Gate::Kept { table, count }));
+        }
+        let others = if rows.is_empty() {
+            Vec::new()
+        } else {
+            others_with(pool, space, epoch).await?
+        };
+        let (mut kept, mut unreadable) = (0, 0);
+        for row in &rows {
+            let (Some(Some(at)), Some(Some(sealed))) = (row.first(), row.get(1)) else {
+                unreadable += 1;
+                continue;
+            };
+            let sealed = unhex(sealed)?;
+            if self.opens(keys, space, at, &sealed)? {
+                kept += 1;
+                continue;
+            }
+            let mut anothers = false;
+            for other in &others {
+                anothers = anothers || self.opens(keys, other, at, &sealed)?;
+            }
+            unreadable += usize::from(!anothers);
+        }
+        Ok(match (kept, unreadable) {
+            (0, 0) => None,
+            (0, count) => Some(Gate::Unreadable { table, count }),
+            (count, _) => Some(Gate::Kept { table, count }),
+        })
+    }
+
+    fn opens(
+        &self,
+        keys: &dyn KeyProvider,
+        space: &SpaceId,
+        at: &str,
+        sealed: &[u8],
+    ) -> Result<bool, ResealError> {
+        let lease = keys.release(space, Purpose::Read, "keys-destroy")?;
+        let at = ordo_crypto::Anchor::Row(at);
+        match keys.open_at(&lease, self.entity, self.field, at, sealed) {
+            Ok(_) => Ok(true),
+            Err(KeyError::Seal) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// The other spaces that have a key of this number.
+async fn others_with(
+    pool: &Pool,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Vec<SpaceId>, PoolError> {
+    let rows = pool
+        .rows(&format!(
+            r#"SELECT "space" FROM "$keycustody"
+               WHERE "kind" = 'dek' AND "epoch" = {epoch} AND "space" <> {} ORDER BY "space""#,
+            sql_lit(&space.0)
+        ))
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten().map(SpaceId))
+        .collect())
 }
 
 /// Count all four populations and resolve the gate. The check
@@ -599,6 +799,11 @@ pub async fn destroy_gate(
     if let Some((population, count)) = left.first_nonzero() {
         return Ok(Gate::Refused { population, count });
     }
+    for kept in &KEPT {
+        if let Some(gate) = kept.holds(pool, keys, space, epoch).await? {
+            return Ok(gate);
+        }
+    }
     let resealed_at = passes(pool, space)
         .await?
         .into_iter()
@@ -606,6 +811,67 @@ pub async fn destroy_gate(
         .filter_map(|r| r.finished_at)
         .max();
     Ok(Gate::Clear { resealed_at })
+}
+
+/// **The gate, and the destruction if it is clear, as one act.** The answer
+/// is the gate's; the key is gone when it is [`Gate::Clear`].
+///
+/// The caller first makes sure that nothing seals under the epoch any more,
+/// and that what did has ended, in this order:
+///
+/// 1. every server has read the keys since the rotation
+///    ([`crate::nodes::keys_behind`]), so none begins to;
+/// 2. every transaction that was open then has ended ([`open_transactions`]),
+///    so what one sealed is in the count or was never written.
+///
+/// What was sealed before its transaction began holds the key itself: an
+/// upload ([`crate::Executor::attach_write`]), a value Ordo keeps
+/// ([`crate::keystore::write_sealed`]), a backfill's chunk. So does anything a
+/// process seals that no server knows of.
+///
+/// A lock the writer takes on the key's row is not enough by itself: a
+/// deletion that waited for the writer would still go on, on a count made
+/// before it. Here the row is locked first and the count made after.
+pub async fn destroy(
+    pool: &Pool,
+    schema: &Schema,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Gate, ResealError> {
+    let gate = crate::keystore::destroy_epoch_when(
+        pool,
+        space,
+        epoch,
+        destroy_gate(pool, schema, keys, space, epoch),
+        |gate| matches!(gate, Gate::Clear { .. }),
+    )
+    .await?;
+    // This process holds the key too.
+    keys.forget(space);
+    Ok(gate)
+}
+
+/// The transactions open in this database now, but for this connection's own.
+/// Each has a name no later one is given. Read from the locks every
+/// transaction holds on itself, which every role may see, as
+/// `CREATE INDEX CONCURRENTLY` does.
+pub async fn open_transactions(
+    pool: &Pool,
+) -> Result<std::collections::BTreeSet<String>, PoolError> {
+    let rows = pool
+        .rows(
+            "SELECT l.\"virtualtransaction\" || ' (process ' || l.\"pid\" || ')' \
+             FROM pg_locks l JOIN pg_stat_activity a ON a.\"pid\" = l.\"pid\" \
+             WHERE l.\"locktype\" = 'virtualxid' AND l.\"granted\" \
+               AND a.\"datname\" = current_database() AND a.\"usename\" IS NOT NULL \
+               AND l.\"pid\" <> pg_backend_pid()",
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect())
 }
 
 // ── the pass ─────────────────────────────────────────────────────────────

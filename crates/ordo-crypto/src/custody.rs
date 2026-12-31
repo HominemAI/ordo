@@ -395,6 +395,17 @@ impl From<SealError> for KeyError {
     }
 }
 
+/// When a provider that caches keys last read them all, and for how long it
+/// may go on sealing after that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeysRead {
+    /// When the last whole read that worked began, in milliseconds by the
+    /// clock of the database that holds the keys.
+    pub at_ms: u64,
+    /// How old that read may be before the provider refuses to seal.
+    pub max_age_secs: u64,
+}
+
 /// Key custody. Implementations hold key material and never return it.
 pub trait KeyProvider: Send + Sync {
     /// The provider's name, for the deployment's status answer. A wrapping
@@ -756,18 +767,46 @@ pub trait KeyProvider: Send + Sync {
     /// so twice is not an error.
     fn destroy_space(&self, space: &SpaceId) -> Result<(), KeyError>;
 
-    /// Drop whatever this process holds of `space`'s keys in memory, so the
-    /// next use reads the store again. Destroys nothing.
+    /// Stop using whatever this process holds of `space`'s keys in memory:
+    /// the next use reads the store again. Destroys nothing.
     ///
-    /// The other replicas' half of [`KeyProvider::destroy_space`]: the
-    /// replica that erased a space cleared its own cache, and every other
-    /// replica learns of the erasure by the announcement and forgets here.
+    /// The other replicas' half of [`KeyProvider::destroy_space`],
+    /// [`KeyProvider::rotate`] and [`KeyProvider::destroy_epoch`]: the
+    /// process that acted changed its own cache, and every other one learns
+    /// of it by the announcement and forgets here.
     /// A space that still has custody is read again on its next use.
     ///
     /// Defaulted because a provider with no cache has nothing to forget. A
     /// wrapping provider must forward it, or the replica it runs on keeps
     /// sealing under a destroyed key until it restarts.
     fn forget(&self, _space: &SpaceId) {}
+
+    /// Read every key again soon, without waiting for it. For a process that
+    /// may have missed any number of announcements, and for one that is asked
+    /// how fresh its keys are. Defaulted, and forwarded, as [`Self::forget`].
+    fn read_again(&self) {}
+
+    /// Read every key again and wait for it. For a server that is starting:
+    /// what changed since it opened its custody was announced before it could
+    /// hear. Defaulted, and forwarded, as [`Self::forget`].
+    fn read_now(&self) -> Result<(), KeyError> {
+        Ok(())
+    }
+
+    /// When this process last read every key, for its row in `$nodes`:
+    /// `ordo keys destroy` waits on it. `None` for a provider that caches
+    /// nothing, and before the first read.
+    fn last_read(&self) -> Option<KeysRead> {
+        None
+    }
+
+    /// Whether this process may seal now. A provider whose keys are too old
+    /// refuses with a busy store fault: the epoch it would seal under may
+    /// have been replaced and destroyed since. Opening is not affected.
+    /// [`Self::seal_at`] and [`Self::seal_chunk`] ask it themselves.
+    fn sealing(&self) -> Result<(), KeyError> {
+        Ok(())
+    }
 }
 
 // ── the wrapped-key store ────────────────────────────────────────────────
@@ -792,6 +831,13 @@ pub trait WrappedKeyStore: Send + Sync {
     fn mint(&self, space: &SpaceId, smk: &[u8], dek: &[u8]) -> Result<bool, KeyError>;
     /// Wrapped DEKs by epoch, ascending.
     fn deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError>;
+    /// [`Self::deks`], read past any cache. Asked once when a payload names
+    /// an epoch the space does not seem to have: another process may have
+    /// rotated, and "not available" is read as a destroyed key. A store that
+    /// caches nothing has nothing else to say.
+    fn reread_deks(&self, space: &SpaceId) -> Result<Vec<(Epoch, Vec<u8>)>, KeyError> {
+        self.deks(space)
+    }
     /// Add one epoch's wrapped DEK to a space that has an SMK. `false` when
     /// the epoch is taken or the SMK is gone: nothing was written, and the
     /// next [`Self::deks`] answers what the backing store holds, so the
@@ -811,10 +857,24 @@ pub trait WrappedKeyStore: Send + Sync {
     /// backed by a database makes this one statement pair in one
     /// transaction; the in-memory one takes both locks.
     fn drop_space(&self, space: &SpaceId) -> Result<(), KeyError>;
-    /// Drop any cached copy of `space`'s wrapped keys, so the next read
-    /// asks the backing store ([`KeyProvider::forget`]). A store that
+    /// Stop answering from any cached copy of `space`'s wrapped keys: the
+    /// next read asks the backing store ([`KeyProvider::forget`]). A store that
     /// caches nothing has nothing to do.
     fn forget(&self, _space: &SpaceId) {}
+    /// [`KeyProvider::read_again`].
+    fn read_again(&self) {}
+    /// [`KeyProvider::read_now`].
+    fn read_now(&self) -> Result<(), KeyError> {
+        Ok(())
+    }
+    /// [`KeyProvider::last_read`].
+    fn last_read(&self) -> Option<KeysRead> {
+        None
+    }
+    /// [`KeyProvider::sealing`].
+    fn sealing(&self) -> Result<(), KeyError> {
+        Ok(())
+    }
 }
 
 /// In-memory store — tests, and single-process embeddings.
@@ -1008,14 +1068,25 @@ impl LocalKeyProvider {
     }
 
     fn dek_of(&self, space: &SpaceId, epoch: Epoch) -> Result<[u8; 32], KeyError> {
-        let smk = self.smk_of(space)?;
-        let wrapped = self
-            .store
-            .deks(space)?
-            .into_iter()
-            .find(|(e, _)| *e == epoch)
-            .map(|(_, w)| w)
-            .ok_or(KeyError::UnknownEpoch(epoch))?;
+        let named = |deks: Vec<(Epoch, Vec<u8>)>| {
+            deks.into_iter().find(|(e, _)| *e == epoch).map(|(_, w)| w)
+        };
+        let mut smk = self.smk_of(space)?;
+        let held = self.store.deks(space)?;
+        // Epochs are only ever added after the newest, so one below it that
+        // is not here was destroyed. Said without a read: a list of 10,000
+        // rows under a destroyed epoch would make 10,000.
+        let newer = held.iter().any(|(e, _)| *e > epoch);
+        let wrapped = match named(held) {
+            Some(wrapped) => wrapped,
+            None if newer => return Err(KeyError::UnknownEpoch(epoch)),
+            None => {
+                // Another process may have rotated since the store last read.
+                let wrapped = named(self.store.reread_deks(space)?);
+                smk = self.smk_of(space)?;
+                wrapped.ok_or(KeyError::UnknownEpoch(epoch))?
+            }
+        };
         self.unwrap_key(&smk, &wrapped, "dek", &format!("{}:{epoch}", space.0))
     }
 }
@@ -1073,6 +1144,7 @@ impl KeyProvider for LocalKeyProvider {
         if lease.purpose == Purpose::Read {
             return Err(KeyError::NotLeased);
         }
+        self.sealing()?;
         let epoch = self.current_epoch(&lease.space)?;
         let dek = self.dek_of(&lease.space, epoch)?;
         Ok(crate::seal_at_with(
@@ -1109,6 +1181,7 @@ impl KeyProvider for LocalKeyProvider {
         if lease.purpose == Purpose::Read {
             return Err(KeyError::NotLeased);
         }
+        self.sealing()?;
         let dek = self.dek_of(&lease.space, epoch)?;
         Ok(crate::stream::seal_chunk_with(
             &dek, entity, field, anchor, base, counter, last, plaintext,
@@ -1211,6 +1284,22 @@ impl KeyProvider for LocalKeyProvider {
 
     fn forget(&self, space: &SpaceId) {
         self.store.forget(space)
+    }
+
+    fn read_again(&self) {
+        self.store.read_again()
+    }
+
+    fn read_now(&self) -> Result<(), KeyError> {
+        self.store.read_now()
+    }
+
+    fn last_read(&self) -> Option<KeysRead> {
+        self.store.last_read()
+    }
+
+    fn sealing(&self) -> Result<(), KeyError> {
+        self.store.sealing()
     }
 }
 

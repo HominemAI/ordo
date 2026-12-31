@@ -2203,33 +2203,32 @@ impl OpRegistry for Deployment {
     }
 }
 
-/// The notifications a node acts on: a new version, and a new tenant.
+/// The notifications a node acts on: a new version, a new tenant, a moved
+/// pin, and a tenant's keys rotated or destroyed.
 ///
 /// Separated from the swap itself so a caller decides its own policy for a
 /// refused load. The one this platform recommends is *keep serving*: a node
 /// that cannot load the new version must not stop serving the old one, and
 /// the refusal is an operator alert, not an outage.
 ///
-/// **Two channels, one socket.** A `LISTEN` session is a dedicated
+/// **Several channels, one socket.** A `LISTEN` session is a dedicated
 /// connection ([`ordo_exec::jobs::Listener`]'s own doc says why it cannot
-/// be a pooled one), so a second listener for the second channel would
-/// double the connections every replica holds idle to learn about events
+/// be a pooled one), so a listener for each channel would
+/// multiply the connections every replica holds idle to learn about events
 /// that arrive a handful of times a day. The receiver carries
 /// `Notification::channel`, so one task tells them apart.
+///
+/// The session is opened again when it is lost, and the caller is told: see
+/// [`ordo_exec::jobs::keep_listening`].
 pub async fn listen_for_changes(
     cfg: &PoolConfig,
-) -> Result<
-    (
-        ordo_exec::jobs::Listener,
-        tokio::sync::mpsc::UnboundedReceiver<ordo_exec::jobs::Notification>,
-    ),
-    ordo_exec::PoolError,
-> {
-    ordo_exec::jobs::listen(
+) -> tokio::sync::mpsc::UnboundedReceiver<ordo_exec::jobs::Heard> {
+    ordo_exec::jobs::keep_listening(
         cfg,
         &[
             artifacts::DEPLOY_CHANNEL,
             ordo_exec::jobs::MEMBERS_CHANNEL,
+            ordo_exec::jobs::KEYS_CHANNEL,
             artifacts::PINS_CHANNEL,
         ],
     )

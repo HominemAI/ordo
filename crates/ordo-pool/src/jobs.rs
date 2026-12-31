@@ -359,6 +359,13 @@ pub const INVALIDATE_CHANNEL: &str = "ordo.invalidate";
 /// itself — so it is there for the log line an operator reads.
 pub const MEMBERS_CHANNEL: &str = "ordo.members";
 
+/// The channel that says a space's data keys changed: an epoch was added by
+/// a rotation, or destroyed. The payload is the space id. Sent by the key
+/// store in the statement that changes them ([`crate::keystore`]); a replica
+/// that hears it reads that space's keys again on their next use. Apart from
+/// [`MEMBERS_CHANNEL`], which rebuilds the door.
+pub const KEYS_CHANNEL: &str = "ordo.keys";
+
 /// One delivered `NOTIFY`, as the listener saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
@@ -404,13 +411,23 @@ pub struct Listener {
 /// Reconnection is **not** handled here. If the connection dies the sender
 /// drops, so `recv()` returns `None` and the caller learns that it has
 /// stopped hearing. A bus that went quiet while still claiming to be live
-/// would be worse than one that says it stopped.
+/// would be worse than one that says it stopped. [`keep_listening`] opens it
+/// again.
+///
+/// **A connection that is dead and says nothing is found too.** This one only
+/// ever waits, so a peer that vanished without closing the socket (a failover,
+/// a dropped NAT entry) looks like a quiet day. The operating system probes it
+/// every [`crate::settings::LISTEN_CHECK`] and closes it after 3 unanswered.
 pub async fn listen(
     cfg: &crate::PoolConfig,
     channels: &[&str],
 ) -> Result<(Listener, tokio::sync::mpsc::UnboundedReceiver<Notification>), PoolError> {
+    let check = crate::settings::LISTEN_CHECK.checked_duration();
     let (client, connection) = cfg
         .pg()
+        .keepalives_idle(check)
+        .keepalives_interval(check)
+        .keepalives_retries(3)
         .connect(tokio_postgres::NoTls)
         .await
         .map_err(crate::driver_error)?;
@@ -464,6 +481,99 @@ pub async fn listen(
             .map_err(crate::driver_error)?;
     }
     Ok((Listener { _client: client }, rx))
+}
+
+/// What [`keep_listening`] hands on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    Notice(Notification),
+    /// The session is open after a time without one. Postgres keeps no notice
+    /// for a listener that is away, so **any number were missed on every
+    /// channel**: read again whatever they would have announced.
+    Reopened,
+}
+
+/// How long to wait before try `attempt` (from 0) to open a lost connection:
+/// a window that doubles up to `max`, of which half is certain and half is
+/// drawn, so servers that lost it together do not come back together.
+fn reopen_after(
+    attempt: u32,
+    first: std::time::Duration,
+    max: std::time::Duration,
+    draw: u64,
+) -> std::time::Duration {
+    let half = first
+        .saturating_mul(1u32 << attempt.min(16))
+        .min(max.max(first))
+        / 2;
+    let millis = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
+    half + std::time::Duration::from_millis(draw % millis.saturating_add(1))
+}
+
+/// [`listen`] for the life of the process: a session that ends is opened
+/// again, and one that would not open is tried until it does, at growing
+/// waits up to [`crate::settings::LISTEN_RETRY_MAX`]. It ends when the receiver
+/// is dropped.
+///
+/// The first try is made before this returns, so a caller that reads the
+/// state it follows right after misses nothing.
+///
+/// `ordo.deploy`, `ordo.members`, `ordo.keys` and `ordo_pins` were heard
+/// through [`listen`] alone until 2026-12-30, and one dropped connection made
+/// a server deaf to all 4 until a restart.
+pub async fn keep_listening(
+    cfg: &crate::PoolConfig,
+    channels: &'static [&'static str],
+) -> tokio::sync::mpsc::UnboundedReceiver<Heard> {
+    let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
+    let first = crate::settings::LISTEN_CHECK.checked_duration();
+    let max = crate::settings::LISTEN_RETRY_MAX.checked_duration();
+    let cfg = cfg.clone();
+    let mut session = listen(&cfg, channels).await;
+    tokio::spawn(async move {
+        let mut attempt = 0;
+        loop {
+            let opened = tokio::time::Instant::now();
+            let failed = match session {
+                Ok((_listener, mut notes)) => {
+                    loop {
+                        let note = tokio::select! {
+                            note = notes.recv() => note,
+                            () = tx.closed() => return,
+                        };
+                        let Some(note) = note else { break };
+                        if tx.send(Heard::Notice(note)).is_err() {
+                            return;
+                        }
+                    }
+                    // One that ends as it opens is not a new start.
+                    if opened.elapsed() >= max {
+                        attempt = 0;
+                    }
+                    "the connection was lost".to_string()
+                }
+                Err(e) => format!("not listening ({e})"),
+            };
+            let wait = reopen_after(attempt, first, max, crate::random_u64());
+            attempt = attempt.saturating_add(1);
+            eprintln!(
+                "notices: {failed}; opened again in {:.1} s",
+                wait.as_secs_f64()
+            );
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = tx.closed() => return,
+            }
+            session = listen(&cfg, channels).await;
+            if session.is_ok() {
+                println!("notices: listening again");
+                if tx.send(Heard::Reopened).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    heard
 }
 
 // ── leadership, on a connection of its own ───────────────────────────────
@@ -583,12 +693,28 @@ fn realm_key(realm: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::notices_a_lost_client;
+    use super::{notices_a_lost_client, reopen_after};
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_for_a_lost_connection_doubles_and_stops_at_the_setting() {
+        let s = Duration::from_secs;
+        let shortest = |attempt| reopen_after(attempt, s(5), s(30), 0);
+        assert_eq!(shortest(0), Duration::from_millis(2_500));
+        assert_eq!(shortest(1), s(5));
+        assert_eq!(shortest(2), s(10));
+        assert_eq!(shortest(40), s(15));
+        for draw in [1, 14_999, 15_000, u64::MAX] {
+            assert!(reopen_after(40, s(5), s(30), draw) <= s(30));
+        }
+        // A limit below the first wait does not make it shorter.
+        assert_eq!(reopen_after(9, s(5), s(1), 0), Duration::from_millis(2_500));
+    }
 
     #[test]
     fn a_lost_leaders_session_ends_in_the_time_given() {
         for secs in [10, 30, 45, 3_600] {
-            let sql = notices_a_lost_client(std::time::Duration::from_secs(secs));
+            let sql = notices_a_lost_client(Duration::from_secs(secs));
             let ns: Vec<u64> = sql
                 .split(|c: char| !c.is_ascii_digit())
                 .filter_map(|n| n.parse().ok())

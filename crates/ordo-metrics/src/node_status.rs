@@ -8,7 +8,7 @@
 //! `GET /health/deploy` shows them.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ordo_exec::nodes::{self, Node};
@@ -30,6 +30,8 @@ pub struct NodeStatus {
     fresh_until: Mutex<Option<Instant>>,
     /// Since when the stored row says that a list is stale.
     stale_since: Mutex<Option<Instant>>,
+    /// Asked on every write when it last read the wrapped keys.
+    keys: OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,
 }
 
 impl NodeStatus {
@@ -45,7 +47,14 @@ impl NodeStatus {
             stopping: AtomicBool::new(false),
             fresh_until: Mutex::new(None),
             stale_since: Mutex::new(None),
+            keys: OnceLock::new(),
         })
+    }
+
+    /// The custody this node seals with, whose last read of the keys goes
+    /// into every row ([`Node::keys_read`]).
+    pub fn seals_with(&self, keys: Arc<dyn ordo_crypto::KeyProvider>) {
+        let _ = self.keys.set(keys);
     }
 
     pub fn node(&self) -> String {
@@ -65,6 +74,7 @@ impl NodeStatus {
         if self.stopping.load(Ordering::SeqCst) || (claims && old) {
             row.stale_lists = None;
         }
+        row.keys_read = self.keys.get().and_then(|k| k.last_read());
         row
     }
 

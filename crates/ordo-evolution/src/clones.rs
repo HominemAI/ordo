@@ -661,13 +661,13 @@ pub async fn own_key(
                 &fresh.to_bytes(),
             )
             .map_err(|e| CloneRefusal::Custody(e.to_string()))?;
-        pool.rows(&format!(
+        let insert = format!(
             "INSERT INTO \"$clone_key\" (\"id\", \"public\", \"sealed\", \"at\") \
              VALUES (1, {}, {}, {at}) ON CONFLICT DO NOTHING",
             sql_lit(&fresh.public().hex()),
             ordo_crypto::sealed::bytea_lit(&sealed)
-        ))
-        .await?;
+        );
+        ordo_exec::keystore::write_sealed(pool, &home_id, &sealed, &insert).await?;
     }
     let rows = read().await?;
     let row = rows

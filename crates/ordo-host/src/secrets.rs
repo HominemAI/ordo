@@ -300,9 +300,8 @@ impl SecretStore {
                 Ok(meta)
             }
             Backend::Pg(pool) => {
-                let rows = pool
-                    .rows(&format!(
-                        r#"INSERT INTO "{TABLE}" ("name", "value", "version", "set_by", "set_at")
+                let insert = format!(
+                    r#"INSERT INTO "{TABLE}" ("name", "value", "version", "set_by", "set_at")
                            VALUES ({n}, {v}, 1, {by}, {at})
                            ON CONFLICT ("name") DO UPDATE SET
                              "value" = EXCLUDED."value",
@@ -310,10 +309,11 @@ impl SecretStore {
                              "set_by" = EXCLUDED."set_by",
                              "set_at" = EXCLUDED."set_at"
                            RETURNING "version""#,
-                        n = sql_lit(name),
-                        v = ordo_crypto::sealed::bytea_lit(&sealed),
-                        by = sql_lit(by),
-                    ))
+                    n = sql_lit(name),
+                    v = ordo_crypto::sealed::bytea_lit(&sealed),
+                    by = sql_lit(by),
+                );
+                let rows = ordo_exec::keystore::write_sealed(pool, &self.home, &sealed, &insert)
                     .await
                     .map_err(fault)?;
                 let version = rows

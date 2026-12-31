@@ -2976,7 +2976,11 @@ async fn a_lead_nobody_took_goes_back_and_is_given_to_the_next_that_can_take_it(
     assert!(both.sups[1].is_leader() && !both.sups[0].is_leader());
 
     // Each start takes a new name, so the killed one's row is nobody's. It
-    // stayed for good.
+    // stayed for good. It goes once its keys are too old to seal under.
+    both.pool
+        .rows("UPDATE \"$nodes\" SET \"keys_at\" = 1, \"keys_max_secs\" = 1 WHERE \"node\" = 'killed'")
+        .await
+        .unwrap();
     let mut left = 1;
     for _ in 0..200 {
         let rows = both

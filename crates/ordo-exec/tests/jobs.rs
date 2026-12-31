@@ -369,3 +369,38 @@ async fn the_leaders_session_notices_a_lost_machine() {
         ]
     );
 }
+
+/// A listener whose connection is cut opens another by itself, says that it
+/// was away, and hears again. It ended for good, and a server went deaf to
+/// deploys, new tenants, pins and key changes until a restart (2026-12-30).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_listener_is_opened_again_and_says_so() {
+    use ordo_exec::jobs::{keep_listening, Heard, Notification, KEYS_CHANNEL, MEMBERS_CHANNEL};
+    let pool = fresh("ordo_jobs_relisten", 2).await;
+    let mut heard = keep_listening(&pool.config(), &[MEMBERS_CHANNEL, KEYS_CHANNEL]).await;
+    let ten = Duration::from_secs(10);
+    for channel in [MEMBERS_CHANNEL, KEYS_CHANNEL] {
+        let say = format!("SELECT pg_notify('{channel}', 'acme')");
+        let notice = Heard::Notice(Notification {
+            channel: channel.into(),
+            payload: "acme".into(),
+        });
+        pool.rows(&say).await.unwrap();
+        let first = tokio::time::timeout(ten, heard.recv()).await;
+        assert_eq!(first.expect("in time"), Some(notice.clone()));
+
+        let cut = pool
+            .rows(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(cut.len(), 1, "one connection for every channel");
+        let away = tokio::time::timeout(ten, heard.recv()).await;
+        assert_eq!(away.expect("in time"), Some(Heard::Reopened));
+        pool.rows(&say).await.unwrap();
+        let again = tokio::time::timeout(ten, heard.recv()).await;
+        assert_eq!(again.expect("in time"), Some(notice));
+    }
+}

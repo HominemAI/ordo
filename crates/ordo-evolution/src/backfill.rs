@@ -2575,6 +2575,7 @@ impl<'a> Backfill<'a> {
             ))
             .await?;
         let mut lease: Option<(String, ordo_crypto::KeyLease)> = None;
+        let mut under = std::collections::BTreeSet::new();
         for r in rows {
             let (Some(space), Some(id), Some(text)) = (
                 r.first().cloned().flatten(),
@@ -2588,7 +2589,7 @@ impl<'a> Backfill<'a> {
             }
             let (_, l) = lease.as_ref().expect("taken just above");
             let keys = self.keys.as_ref().expect("a lease was taken");
-            let sealed = keys
+            let sealed: Vec<u8> = keys
                 .seal_at(
                     l,
                     &self.fill.entity,
@@ -2600,6 +2601,7 @@ impl<'a> Backfill<'a> {
                     space: space.clone(),
                     why: format!("seal: {e}"),
                 })?;
+            under.extend(ordo_crypto::envelope_epoch(&sealed).map(|e| (space.clone(), e)));
             tx.rows(&format!(
                 "UPDATE {t} SET {c} = '\\x{}'::bytea WHERE {sp} = {} AND \"id\" = {} AND {c} IS NULL",
                 hex(&sealed),
@@ -2610,6 +2612,29 @@ impl<'a> Backfill<'a> {
                 sp = q(SPACE),
             ))
             .await?;
+        }
+        self.keys_stand(tx, under).await
+    }
+
+    /// Hold every key this chunk sealed under until it commits, or refuse the
+    /// chunk. This process may be one no server knows of (`ordo apply
+    /// --direct`), so `ordo keys destroy` does not wait for it to read the
+    /// keys. A refused chunk is tried again, under the keys as they are then.
+    async fn keys_stand(
+        &self,
+        tx: &ordo_exec::TxConn,
+        under: std::collections::BTreeSet<(String, ordo_crypto::Epoch)>,
+    ) -> Result<(), BackfillRefusal> {
+        for (space, epoch) in &under {
+            let id = ordo_crypto::SpaceId(space.clone());
+            if let Err(e) = ordo_exec::keystore::key_stands(tx, &id, *epoch).await {
+                for (space, _) in &under {
+                    if let Some(keys) = &self.keys {
+                        keys.forget(&ordo_crypto::SpaceId(space.clone()));
+                    }
+                }
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -3363,6 +3388,27 @@ impl<'a> Backfill<'a> {
                 .await?;
             }
             filled.push((&r.space, &r.id));
+        }
+        if !filled.is_empty() && self.fill.column_ty == "bytea" && self.field_decl()?.sealed {
+            let sealed = tx
+                .rows(&format!(
+                    "SELECT DISTINCT {sp}, get_byte({c}, 0) FROM {t} \
+                     WHERE length({c}) > 0 AND ({sp}, \"id\") IN ({})",
+                    filled
+                        .iter()
+                        .map(|(s, i)| format!("({}, {})", sql_lit(s), sql_lit(i)))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    sp = q(SPACE),
+                    c = self.col(),
+                    t = self.table(),
+                ))
+                .await?;
+            let under = sealed.into_iter().filter_map(|r| {
+                let mut r = r.into_iter();
+                Some((r.next()??, r.next()??.parse().ok()?))
+            });
+            self.keys_stand(&tx, under.collect()).await?;
         }
         // The list: a row filled is off it; a failed row is on it, or
         // counted again; a fallback is recorded.

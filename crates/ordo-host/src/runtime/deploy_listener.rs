@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use ordo_exec::jobs::Heard;
+
 use crate::deploy::{self, Swapped};
 
 use super::access::{refresh_access, refresh_access_for};
@@ -11,29 +13,23 @@ use super::now_secs;
 
 /// Listen for deploy notifications and swap what they name.
 ///
-/// Returns `None` when the channel cannot be opened, which is logged and is
-/// not fatal: a node that cannot hear about deploys still serves the
-/// version it has.
+/// A connection that cannot be opened, or is lost, is not fatal: the node
+/// serves the version it has, tries again, and then catches up on what it did
+/// not hear ([`catch_up`]).
 pub(super) async fn spawn_deploy_listener(
     rt: &Runtime,
     pin_every: std::time::Duration,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> tokio::task::JoinHandle<()> {
     // Step G10: follow each granter's grant this deployment's served
     // versions call. Started before the channel, so a node that cannot
     // hear deploys still follows its granters.
     if let Some(watch) = &rt.peer_watch {
         watch.start();
     }
-    let (listener, mut rx) = match deploy::listen_for_changes(&rt.pg).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!(
-                "deploy channel: not listening ({e}) — deploys and new tenants need a restart"
-            );
-            return None;
-        }
-    };
+    let mut rx = deploy::listen_for_changes(&rt.pg).await;
     let l = Listening::of(rt);
+    // A key changed before the channel opened was not heard.
+    l.keys.read_again();
     // The serving version's functions, read before the first call can come.
     load_served_functions(&l).await;
     // The boot's sweep: a tenant whose database was left behind while this
@@ -71,11 +67,26 @@ pub(super) async fn spawn_deploy_listener(
     // The reconcile tick: a whole read, whatever the stream said, the
     // version settings with it.
     spawn_reconcile(&pins, &rebuild, &l.pool, pin_every);
-    Some(tokio::spawn(async move {
-        // Held for the task's life: dropping the listener closes the
-        // channel.
-        let _listener = listener;
-        while let Some(note) = rx.recv().await {
+    let again = ordo_exec::settings::LISTEN_CHECK.checked_duration();
+    tokio::spawn(async move {
+        // The channel was opened again, and what it missed is not read yet.
+        // A time and not a pause: notices that keep coming do not put it off.
+        let mut behind: Option<tokio::time::Instant> = None;
+        loop {
+            let heard = tokio::select! {
+                heard = rx.recv() => heard,
+                () = tokio::time::sleep_until(behind.unwrap_or_else(tokio::time::Instant::now)),
+                    if behind.is_some() => Some(Heard::Reopened),
+            };
+            let note = match heard {
+                Some(Heard::Notice(note)) => note,
+                Some(Heard::Reopened) => {
+                    let done = catch_up(&l, &pins, &rebuild).await;
+                    behind = (!done).then(|| tokio::time::Instant::now() + again);
+                    continue;
+                }
+                None => return,
+            };
             // A pin moved: read the stream from where this node left it.
             if note.channel == crate::versions::PINS_CHANNEL {
                 match pins.tail().await {
@@ -84,6 +95,15 @@ pub(super) async fn spawn_deploy_listener(
                         "pins: the stream was not read ({e}); the reconcile tick reads them"
                     ),
                 }
+                continue;
+            }
+            // A tenant's keys were rotated, an epoch destroyed, or the tenant
+            // erased. They are read again on their next use, and all of them
+            // now: an erased tenant has no next use, and `ordo keys destroy`
+            // waits for this node to have read them.
+            if note.channel == ordo_exec::jobs::KEYS_CHANNEL {
+                l.keys.forget(&ordo_crypto::SpaceId(note.payload.clone()));
+                l.keys.read_again();
                 continue;
             }
             // A new tenant, not a new version. The door is rebuilt and
@@ -99,8 +119,66 @@ pub(super) async fn spawn_deploy_listener(
             let version = note.payload.trim().to_string();
             deploy_version(&l, &pins, &rebuild, version).await;
         }
-        eprintln!("deploy channel: closed — deploys now need a restart");
-    }))
+    })
+}
+
+/// Read again everything the notices would have announced, after a time in
+/// which none could be heard: keys, pauses, tenants and members, the active
+/// version and the pins. `false` when any of them could not be read: all are
+/// read again until one pass reads every one.
+async fn catch_up<R, F>(
+    l: &Listening,
+    pins: &Arc<crate::pin_stream::PinStream>,
+    rebuild: &R,
+) -> bool
+where
+    R: Fn(crate::pin_stream::Read) -> F + Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut missed: Vec<String> = Vec::new();
+    if let Err(e) = l.keys.read_now() {
+        missed.push(format!("the keys were not read ({e})"));
+    }
+    if let Err(e) = crate::pause::reload(&l.spaces, &l.pool).await {
+        missed.push(format!("the pause register was not read ({e})"));
+    }
+    if let Err(e) = l.pg_bus.refresh().await {
+        missed.push(format!("live updates are not attached ({e})"));
+    }
+    if let Err(e) = refresh_access(
+        &l.deployment,
+        &l.pool,
+        &l.token_secret,
+        &l.metrics,
+        &l.access,
+        l.delegations.clone(),
+        &l.credentials,
+    )
+    .await
+    {
+        missed.push(format!("the access engine did not rebuild ({e})"));
+    }
+    let active = crate::versions::Versions::on(&l.pool)
+        .active_version()
+        .await;
+    match active {
+        Ok(Some(version)) if version != l.deployment.current().version => {
+            deploy_version(l, pins, rebuild, version).await;
+        }
+        // The swap reads the pins itself; with nothing to swap they are read
+        // here.
+        Ok(_) => match pins.reload().await {
+            Ok(read) => rebuild(read).await,
+            Err(e) => missed.push(format!("the pins were not read ({e})")),
+        },
+        Err(e) => missed.push(format!("the active version was not read ({e})")),
+    }
+    if !missed.is_empty() {
+        eprintln!("notices: {}; tried again shortly", missed.join("; "));
+        return false;
+    }
+    println!("notices: caught up on what was not heard");
+    true
 }
 
 /// What the listener holds of the runtime, for its tasks.

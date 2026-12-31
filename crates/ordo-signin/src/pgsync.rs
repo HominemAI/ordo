@@ -20,6 +20,8 @@ use ordo_identity::StoreFault;
 
 struct Job {
     sql: String,
+    /// The value `sql` stores and the space it was sealed for, when it is one.
+    sealed: Option<(ordo_crypto::SpaceId, Vec<u8>)>,
     reply: SyncSender<Result<Vec<TextRow>, PoolError>>,
 }
 
@@ -75,7 +77,13 @@ impl PgSync {
                     };
                     let _ = ready.send(Ok(()));
                     while let Some(job) = rx.recv().await {
-                        let out = pool.rows(&job.sql).await;
+                        let out = match &job.sealed {
+                            Some((space, value)) => {
+                                ordo_exec::keystore::write_sealed(&pool, space, value, &job.sql)
+                                    .await
+                            }
+                            None => pool.rows(&job.sql).await,
+                        };
                         let _ = job.reply.send(out);
                     }
                 });
@@ -97,6 +105,25 @@ impl PgSync {
     /// names the store and never the statement, with the pool's class
     /// (`PoolError::class`) and, when busy, the pool error as its cause.
     pub fn sql(&self, sql: &str) -> Result<Vec<TextRow>, StoreFault> {
+        self.run(sql, None)
+    }
+
+    /// [`PgSync::sql`] for the statement that stores `sealed`, while its key is
+    /// held (`ordo_exec::keystore::write_sealed`).
+    pub fn sql_sealed(
+        &self,
+        space: ordo_crypto::SpaceId,
+        sealed: Vec<u8>,
+        sql: &str,
+    ) -> Result<Vec<TextRow>, StoreFault> {
+        self.run(sql, Some((space, sealed)))
+    }
+
+    fn run(
+        &self,
+        sql: &str,
+        sealed: Option<(ordo_crypto::SpaceId, Vec<u8>)>,
+    ) -> Result<Vec<TextRow>, StoreFault> {
         let closed = || StoreFault::unavailable(format!("the {} store is closed", self.name));
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
         self.jobs
@@ -104,6 +131,7 @@ impl PgSync {
             .ok_or_else(closed)?
             .send(Job {
                 sql: sql.to_string(),
+                sealed,
                 reply,
             })
             .map_err(|_| closed())?;

@@ -544,7 +544,7 @@ mod tests {
     fn a_bad_value_of_each_kind_is_refused_by_name() {
         for (name, raw, says) in [
             ("ORDO_BLOB_GC_SECS", "abc", "1 or more"),
-            ("ORDO_RESEAL_CHUNK", "0", "1 or more"),
+            ("ORDO_RESEAL_CHUNK", "0", "from 1 to 10000"),
             ("ORDO_RESEAL_PAUSE_MS", "250ms", "of milliseconds"),
             ("ORDO_FN_RUN_RETENTION_DAYS", "3651", "from 1 to 3650"),
             ("ORDO_JSON_MAX_BYTES", "0", "refuses every json document"),

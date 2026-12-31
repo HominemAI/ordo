@@ -924,7 +924,7 @@ pub async fn destroy_epoch_when<T, E: From<KeyError>>(
 /// until the transaction ends. For a write that attaches what was sealed
 /// before it began. A master key with no data key beside it is an epoch that
 /// was destroyed.
-fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
+pub fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
     format!(
         r#"SELECT "kind" FROM "$keycustody" WHERE "space" = {}
            AND ("kind" = 'smk' OR ("kind" = 'dek' AND "epoch" = {epoch}))

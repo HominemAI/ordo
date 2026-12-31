@@ -12901,3 +12901,28 @@ What follows: PR 305 stands as built (the check, bounded by
 `ORDO_WRITE_LOOK_AGAIN_MS`). The connection lock idea is filed as
 `run-gate-lock-before-the-snapshot` and is not built now. The 2026-09-08
 ruling on session-scoped Postgres state is unchanged.
+
+## An empty list is valid (owner, 2026-12-30)
+
+Board task `small-defects-confirmed-2026-12-30`, ask 1. The question: an op
+cannot refuse an empty list today, so the shopfront example can write an order
+with no lines; should a list parameter be able to state a minimum count?
+
+The owner's words, on the board: "shopfront being an example? The real
+question is why should an empty list be disallowed? What are the concerns
+security-wise or otherwise". In conversation: "You techncially could
+intstantiate something empty and then ammed, as opposed to instantiate upon
+first ammend. I think that's valid". And the ruling: "Empty list is valid. It
+is a developer design choice to require some minimum."
+
+What follows from it:
+
+- An op given an empty list is not a defect. The shopfront item is taken off
+  the defects list.
+- Requiring a minimum is the app developer's choice in their own design.
+
+The lead's account, not the owner's words: there is no security concern in an
+empty list; the caller gains no power and no check is skipped. A developer who
+wants a minimum can put a guard on a later step (submit), where the rows
+exist. No minimum-count syntax is built. Whether the language should ever
+offer one was not decided.

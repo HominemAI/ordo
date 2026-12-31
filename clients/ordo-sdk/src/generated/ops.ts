@@ -4134,8 +4134,8 @@ export type StdCustomersPutRow = Readonly<Record<string, unknown>>;
 export type StdCustomersPutParams = {
   /** `text` · fills `customers.name` */
   readonly name: string;
-  /** `text` · fills `customers.email` · always written: pass the current value to keep it, or null to write the default (null clears it when the default is null) */
-  readonly email: string | null;
+  /** `text` · fills `customers.email` · part of the row's key: a put needs a value and cannot empty it */
+  readonly email: string;
   /** `text` · fills `customers.tier` · leave it out to keep the stored value; a new row takes its default or is empty */
   readonly tier?: string;
 };

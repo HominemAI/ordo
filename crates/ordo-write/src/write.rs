@@ -2139,8 +2139,9 @@ impl Fixture {
             // second row under the one blessed upsert.
             if matches!(key_val.gate, CreateVal::Null) {
                 return Err(refuse!(
-                    "null_key_address: `{entity}.{k}` is null, which addresses no row — a \
-                     create is spelled by leaving the key out"
+                    "null_key_address: `{entity}.{k}` is null, which addresses no row. `{k}` \
+                     is part of the key: send a value for it. To empty it on a row, use an \
+                     op that addresses the row by `id` and writes `{k}: null`"
                 ));
             }
             let (column, literal) = self.key_address(&e, &f, &key_val)?;

@@ -146,6 +146,9 @@ struct Param {
     fills: Option<(String, String, bool)>,
     /// A derived `put`'s param: left out, a stored row keeps its value.
     kept: bool,
+    /// A derived `put`'s param that fills part of the key: optional in the
+    /// descriptor, and refused without a value.
+    keyed: bool,
 }
 
 /// One op, everything the output says about it.
@@ -246,6 +249,7 @@ impl Catalog {
                         .map(ordo_schema::diff::render_default);
                     let mut out = program_param(p, default, entities);
                     out.kept = ordo_gen::sdk::kept_when_left_out(op, p, entities);
+                    out.keyed = ordo_gen::sdk::put_needs_value(op, p, entities);
                     out
                 })
                 .collect();
@@ -528,6 +532,7 @@ fn program_param(p: &Value, default: Option<String>, entities: &[Value]) -> Para
         default,
         fills,
         kept: false,
+        keyed: false,
         ty,
     }
 }
@@ -560,6 +565,7 @@ fn platform_ops() -> Vec<Op> {
                     max: None,
                     fills: None,
                     kept: false,
+                    keyed: false,
                 }
             })
             .collect();
@@ -629,7 +635,7 @@ fn matches(o: &Op, needle: &str) -> bool {
 
 fn param_short(p: &Param) -> String {
     let mut s = p.name.clone();
-    if !p.required {
+    if !p.required && !p.keyed {
         s.push('?');
     }
     s.push_str(": ");
@@ -640,7 +646,7 @@ fn param_short(p: &Param) -> String {
     if p.filled {
         s.push_str(" filled");
     }
-    if let Some(d) = p.default.as_ref().filter(|_| !p.kept) {
+    if let Some(d) = p.default.as_ref().filter(|_| !p.kept && !p.keyed) {
         s.push_str(&format!(" = {d}"));
     }
     s
@@ -713,6 +719,11 @@ fn clearing(o: &Op, p: &Param) -> Option<String> {
         return None;
     }
     let field = format!("{e}.{f}");
+    if p.keyed {
+        return Some(format!(
+            "a put cannot empty {field}: it is part of the row's key"
+        ));
+    }
     if p.kept {
         return Some(format!(
             "to clear {field}: send null. Leave it out to keep the stored value"
@@ -770,7 +781,7 @@ fn card(o: &Op) -> String {
             notes.push(
                 "filled: the generated client sends the caller's clock when left out".to_string(),
             );
-        } else if p.required {
+        } else if p.required || p.keyed {
             notes.push("required".to_string());
         } else if p.kept {
             let new = match &p.default {

@@ -33,11 +33,13 @@ entity memos (key: mmo) {
   parent -> memos?
   n:      int = 5
   later:  date? = today
+  price:  money(2)?
+  hush:   text? sealed
 }
 "#;
 
-const COLS: [&str; 8] = [
-    "memo", "count", "flag", "day", "doc", "parent", "n", "later",
+const COLS: [&str; 10] = [
+    "memo", "count", "flag", "day", "doc", "parent", "n", "later", "price", "hush",
 ];
 
 async fn door(db: &str) -> (ApiState, Pool) {
@@ -88,7 +90,7 @@ async fn a_key_left_out_keeps_and_a_null_empties() {
         &state,
         json!({"name": "a", "title": "one", "memo": "m", "count": 3, "flag": true,
                "day": "2020-02-02", "doc": {"k": 1}, "parent": parent, "n": 9,
-               "later": "2020-03-03"}),
+               "later": "2020-03-03", "price": "12.50", "hush": "secret"}),
     )
     .await;
     let stored = row(&pool, "a").await;
@@ -101,13 +103,26 @@ async fn a_key_left_out_keeps_and_a_null_empties() {
     put(
         &state,
         json!({"name": "a", "title": "two", "memo": null, "count": null, "flag": null,
-               "day": null, "doc": null, "parent": null, "n": null, "later": null}),
+               "day": null, "doc": null, "parent": null, "n": null, "later": null,
+               "price": null, "hush": null}),
     )
     .await;
     assert_eq!(
         row(&pool, "a").await,
-        ["null", "null", "null", "null", "null", "null", "9", "null"]
+        ["null", "null", "null", "null", "null", "null", "9", "null", "null", "null"]
     );
+
+    // A required field given `null` is missing, and nothing is written.
+    let (status, body) = call(
+        &state,
+        "POST",
+        "/op/std.memos.put",
+        Some(json!({"name": "a", "title": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "missing_param", "{body}");
+    assert_eq!(body["error"]["param"], "title", "{body}");
 
     // On a new row: `n` takes its default, and a `later` given as `null` is
     // empty, not today.
@@ -117,5 +132,5 @@ async fn a_key_left_out_keeps_and_a_null_empties() {
     )
     .await;
     let made = row(&pool, "b").await;
-    assert_eq!(made[6..], ["5", "null"]);
+    assert_eq!(made[6..8], ["5", "null"]);
 }

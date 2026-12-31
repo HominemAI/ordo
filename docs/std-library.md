@@ -126,6 +126,9 @@ Notes:
 - **`null` empties.** A `null` sent to a `put` empties an optional field, on a
   new row too (a `date? = today` sent `null` is empty). On a field that has a
   default and cannot be empty, `null` is the same as left out.
+- **The key is the exception.** A field that is part of the row's key cannot
+  be emptied by a `put`. If it is optional and has no default, a `put` needs a
+  value for it: left out or `null`, the call is refused `null_key_address`.
 - **Write results are protocol-standard**: addressed writes return the
   written row (post-defaults, post-`rev`); deletes return affected-id
   descriptors. `duplicate` / `cas_miss` / `conflicting_identity` pass

@@ -85,7 +85,7 @@ the page leaves it out. Split such fields into their own ops.
 
 **The built-in `std.E.put` is the exception.** A field left out keeps the
 stored value. On a new row it takes its default or is empty. A `null` sent to
-it empties an optional field.
+it empties an optional field, except one in its key.
 
 **On every other op, `null` from the page means "left out".** It never clears
 a field by itself. Clearing is `{ field: null }` written in the op.

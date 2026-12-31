@@ -324,7 +324,9 @@ impl Catalog {
             });
         }
         ops.sort_by(|a, b| op_order(&a.name).cmp(&op_order(&b.name)));
-        ops.extend(platform_ops());
+        ops.extend(platform_ops(
+            APP_PLATFORM_OPS.iter().chain(APP_PLATFORM_EXTRAS),
+        ));
 
         Ok(Catalog {
             domain: iface["domain"].as_str().unwrap_or("").to_string(),
@@ -537,11 +539,11 @@ fn program_param(p: &Value, default: Option<String>, entities: &[Value]) -> Para
     }
 }
 
-/// The platform ops an app calls, from the door's own manifests.
-fn platform_ops() -> Vec<Op> {
+/// The platform ops `names` lists, from the door's own manifests.
+fn platform_ops<'a>(names: impl Iterator<Item = &'a &'static str>) -> Vec<Op> {
     let manifests = ordo_host::platform_ops::manifests();
     let mut out = Vec::new();
-    for name in APP_PLATFORM_OPS.iter().chain(APP_PLATFORM_EXTRAS) {
+    for name in names {
         let Some((_, m)) = manifests.iter().find(|(n, _)| n == name) else {
             continue;
         };
@@ -672,7 +674,10 @@ fn returns_short(o: &Op) -> String {
 }
 
 fn who_short(o: &Op) -> String {
-    let mut s = o.roles.join(",");
+    let mut s = match ordo_host::platform_ops::granted_by(&o.name) {
+        Some(setting) => format!("nobody until {setting} grants it"),
+        None => o.roles.join(","),
+    };
     if o.public {
         s = format!("anyone (public); {s}");
     }
@@ -840,10 +845,15 @@ fn card(o: &Op) -> String {
     s.push_str(&format!("refusals\n  {}\n", o.refusals.join(", ")));
 
     s.push_str("who may call\n");
-    s.push_str(&format!(
-        "  roles {} (built-in default; ORDO_ACCESS_TEMPLATE changes it)\n",
-        o.roles.join(", ")
-    ));
+    match ordo_host::platform_ops::granted_by(&o.name) {
+        Some(setting) => s.push_str(&format!(
+            "  nobody by default: {setting} names the tenant roles that may\n"
+        )),
+        None => s.push_str(&format!(
+            "  roles {} (built-in default; ORDO_ACCESS_TEMPLATE changes it)\n",
+            o.roles.join(", ")
+        )),
+    }
     if o.public {
         s.push_str("  public: a visitor with no token may call it\n");
     }
@@ -1007,4 +1017,45 @@ pub fn ops_md(src: &Sources, path: &str) -> Result<String, OpsError> {
          Search with `ordo ops {path} <query>`; one op in full with `ordo ops {path} <op>`.\n\n\
          {index}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An op a setting grants prints nobody and the setting, in the index and
+    /// on its card. Every such op the door has is checked, listed for apps
+    /// ([`APP_PLATFORM_OPS`]) or not.
+    #[test]
+    fn a_granted_op_prints_nobody_and_the_setting_that_grants_it() {
+        let want = [
+            (
+                "std.space.moveOffRevoked",
+                "ORDO_VERSIONS_TENANT_MOVE_ROLES",
+            ),
+            ("std.space.pause", "ORDO_TENANT_PAUSE_ROLES"),
+            ("std.space.resume", "ORDO_TENANT_RESUME_ROLES"),
+        ];
+        let granted: BTreeSet<String> = ordo_host::platform_ops::manifests()
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| ordo_host::platform_ops::granted_by(n).is_some())
+            .collect();
+        assert_eq!(granted, want.map(|(n, _)| n.to_string()).into());
+
+        let ops = platform_ops(want.map(|(n, _)| n).iter());
+        assert_eq!(ops.len(), want.len());
+        for (op, (name, setting)) in ops.iter().zip(want) {
+            assert_eq!(op.name, name);
+            assert_eq!(who_short(op), format!("nobody until {setting} grants it"));
+            let card = card(op);
+            assert!(
+                card.contains(&format!(
+                    "who may call\n  nobody by default: {setting} names the tenant roles that may\n"
+                )),
+                "{card}"
+            );
+            assert!(!card.contains("  roles "), "{card}");
+        }
+    }
 }

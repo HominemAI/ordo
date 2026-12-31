@@ -20,20 +20,26 @@ pub fn owner_only(name: &str) -> bool {
 /// The roles that reach a platform op when nothing else names it: no access
 /// template entry, no pause policy and no tenant setter rule. Every member
 /// for leaving and the consent ceremony, the owner alone for
-/// [`owner_only`] ops a manager cannot reach, and manager and owner for the
-/// rest. The engine's registration loop and `ordo ops` both read it, so the
-/// roles the CLI prints are the roles the door grants by default.
+/// [`owner_only`] ops a manager cannot reach, nobody for an op a setting
+/// grants ([`granted_by`]), and manager and owner for the rest. The engine's
+/// registration loop and `ordo ops` both read it, so the roles the CLI
+/// prints are the roles the door grants by default.
 pub fn default_roles(name: &str) -> &'static [ordo_identity::principal::Role] {
     use ordo_identity::principal::Role;
     match declared(name).map(|(_, op)| op.who) {
         Some(Who::AnyMember) => &[Role::Viewer, Role::Editor, Role::Manager, Role::Owner],
         Some(Who::Owner) => &[Role::Owner],
-        // The door never asks this of a `Granted` op: its setting answers
-        // first, with nobody by default. What stands here is what
-        // `ordo ops` prints for one.
-        Some(Who::OwnerOrAllowedManager | Who::Manager | Who::Granted) | None => {
-            &[Role::Manager, Role::Owner]
-        }
+        Some(Who::Granted(_)) => &[],
+        Some(Who::OwnerOrAllowedManager | Who::Manager) | None => &[Role::Manager, Role::Owner],
+    }
+}
+
+/// The setting that names the roles for `name`, when it has none until that
+/// setting grants it ([`Who::Granted`]).
+pub fn granted_by(name: &str) -> Option<&'static str> {
+    match declared(name)?.1.who {
+        Who::Granted(setting) => Some(setting),
+        _ => None,
     }
 }
 

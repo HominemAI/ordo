@@ -63,9 +63,9 @@ pub enum Who {
     /// guest, who holds no role, has none of these.
     AnyMember,
     /// The tenant roles the app developer's setting names, and none until it
-    /// names some (`pause::PausePolicy`, `revoked_moves::MovePolicy`). The
-    /// door's grants read the setting.
-    Granted,
+    /// names some (`pause::PausePolicy`, `revoked_moves::MovePolicy`). Holds
+    /// the setting's environment variable.
+    Granted(&'static str),
 }
 
 /// What a deployment must have set up for an op to be registered. An op
@@ -375,8 +375,9 @@ impl Family {
             // All four answer while paused, or a resume could not.
             Family::Pause => {
                 const OPS: &[OpDecl] = &[
-                    write(pause::PAUSE, Granted, Membership).while_paused(),
-                    write(pause::RESUME, Granted, Membership).while_paused(),
+                    write(pause::PAUSE, Granted(pause::PAUSE_ROLES_ENV), Membership).while_paused(),
+                    write(pause::RESUME, Granted(pause::RESUME_ROLES_ENV), Membership)
+                        .while_paused(),
                     write(pause::PAUSE_TENANT, Owner, Deploying).while_paused(),
                     write(pause::RESUME_TENANT, Owner, Deploying).while_paused(),
                 ];
@@ -388,7 +389,7 @@ impl Family {
             // are.
             Family::RevokedMoves => {
                 const OPS: &[OpDecl] = &[
-                    version_move(revoked_moves::MOVE_SELF, Granted),
+                    version_move(revoked_moves::MOVE_SELF, Granted(revoked_moves::ROLES_ENV)),
                     read(revoked_moves::VERSION_SELF, Manager),
                 ];
                 OPS
@@ -946,7 +947,12 @@ mod tests {
         let moving = revoked_moves::MovePolicy::default();
         for (_, d) in rows() {
             let named = pausing.roles_for(d.name).or(moving.roles_for(d.name));
-            assert_eq!(d.who == Who::Granted, named.is_some(), "{}", d.name);
+            assert_eq!(
+                matches!(d.who, Who::Granted(_)),
+                named.is_some(),
+                "{}",
+                d.name
+            );
         }
     }
 

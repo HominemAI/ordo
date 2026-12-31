@@ -18,8 +18,8 @@ std.space.reinstate default=owner door=owner membership touch=high+strict lent=f
 std.space.remove default=owner door=owner membership touch=high+strict lent=false paused=true
 std.space.leave default=viewer+editor+manager+owner door=viewer+editor+manager+owner membership touch=high+strict lent=false paused=false
 std.person.tenants default=viewer+editor+manager+owner door=viewer+editor+manager+owner read touch=never lent=false paused=true
-std.space.pause default=manager+owner door=nobody membership touch=high+strict lent=false paused=true
-std.space.resume default=manager+owner door=nobody membership touch=high+strict lent=false paused=true
+std.space.pause default=nobody door=nobody membership touch=high+strict lent=false paused=true
+std.space.resume default=nobody door=nobody membership touch=high+strict lent=false paused=true
 std.deployment.pauseTenant default=owner door=owner deploying touch=high+strict lent=false paused=true
 std.deployment.resumeTenant default=owner door=owner deploying touch=high+strict lent=false paused=true
 std.space.addConnection default=owner door=owner account-security touch=standard+high+strict lent=false paused=false
@@ -112,7 +112,7 @@ std.deployment.setTenantBuild default=owner door=owner deploying touch=high+stri
 std.deployment.joinTenantBuild default=owner door=owner deploying touch=high+strict lent=false paused=false
 std.deployment.leaveTenantBuild default=owner door=owner deploying touch=high+strict lent=false paused=false
 std.deployment.removeTenantBuild default=owner door=owner deploying touch=high+strict lent=false paused=false
-std.space.moveOffRevoked default=manager+owner door=nobody deploying touch=never lent=false paused=false
+std.space.moveOffRevoked default=nobody door=nobody deploying touch=never lent=false paused=false
 std.space.version default=manager+owner door=manager+owner read touch=strict lent=false paused=false
 std.space.members default=manager+owner door=manager+owner read touch=strict lent=false paused=true
 std.space.grants default=manager+owner door=manager+owner read touch=strict lent=false paused=true

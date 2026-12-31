@@ -74,7 +74,7 @@ pub use crate::pause_state::{
 use crate::tenants::{self, Paused, Resumed, PAUSED_BY_DEPLOYMENT, PAUSED_BY_TENANT, PAUSE_NOTES};
 
 pub(crate) mod op_names;
-pub use op_names::{PAUSE, PAUSE_TENANT, RESUME, RESUME_TENANT};
+pub use op_names::{PAUSE, PAUSE_ROLES_ENV, PAUSE_TENANT, RESUME, RESUME_ROLES_ENV, RESUME_TENANT};
 
 ordo_api::op_enum! {
     /// Every pause op.
@@ -193,11 +193,6 @@ pub async fn reload(spaces: &Spaces, control: &Pool) -> Result<usize, ordo_fault
 }
 
 // ── who may, inside a tenant ─────────────────────────────────────────────
-
-/// The tenant roles that hold `std.space.pause`. Unset or empty: none.
-pub const PAUSE_ROLES_ENV: &str = "ORDO_TENANT_PAUSE_ROLES";
-/// The tenant roles that hold `std.space.resume`. Unset: the pause roles.
-pub const RESUME_ROLES_ENV: &str = "ORDO_TENANT_RESUME_ROLES";
 
 /// **Which tenant roles may pause and resume their own tenant.** The app
 /// developer's setting; the default is nobody, which leaves pausing to the

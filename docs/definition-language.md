@@ -5038,18 +5038,19 @@ Where the values go:
 
 - The compiled program carries an `auth` section with every default filled
   in. A program without a block keeps its document and its version.
-- The interface descriptor (`ordo.interface/2`) gains an `auth` key: the
-  methods, each provider's name, preset, kind and label, the provisioning
-  **mode**, and whether guests, linking and self-serve are on, the second
-  factor level and user verification. It never lists the provisioning
+- The interface descriptor (`ordo.interface/2`) has an `auth` key for the
+  values the host enforces, and no others: a page is never told of a
+  protection that is not there. None is enforced today, so the key is absent.
+  It will hold the methods, each provider's name, preset, kind and label, the
+  provisioning **mode**, whether guests, linking and self-serve are on, the
+  second factor level and user verification. It never lists the provisioning
   domains (owner, 2026-11-14). The app developer decides what a person sees.
 - The CDK writes the block with `auth({ … })`.
 
 Not yet: the host still reads sign-in from its settings, so nothing in the
 block is enforced, `secondFactor required` included. `ordo check` warns
-`auth_not_enforced` and names the settings to set. The interface
-descriptor shows the block's values, and they are not applied yet, so a page that needs what the deployment does today asks
-`GET /auth/methods`. Reading the block at
+`auth_not_enforced` and names the settings to set. A page that needs what the
+deployment does today asks `GET /auth/methods`. Reading the block at
 boot and on apply, the ceilings, and the migration of the old settings are
 the next step of the plan.
 

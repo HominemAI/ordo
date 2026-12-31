@@ -7,7 +7,8 @@
 use ordo_schema::Field;
 use ordo_syntax::{AuthDecl, FieldKind, Program, ScalarTy, Span};
 
-/// The program has an `auth` block. The host reads sign-in from its settings.
+/// The program has an `auth` block. The host reads sign-in from its settings
+/// ([`ordo_schema::auth::ENFORCED`]).
 pub const AUTH_NOT_ENFORCED: &str = "auth_not_enforced";
 /// The blob door refuses the upload and the read
 /// (`ordo_host::blob::PlatformBlobs`).

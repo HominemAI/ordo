@@ -680,3 +680,28 @@ async fn the_sweep_reads_its_index() {
         assert!(plan.contains("$idempotency_sweep"), "{plan}");
     }
 }
+
+/// The table as an Ordo before this one made it gains what is new, and its rows
+/// stay (`scripts/upgrade-continuity.sh` boots a whole server over one).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_of_an_earlier_ordo_gains_the_new_columns() {
+    let db = "ordo_idem_earlier";
+    let _ = cache(db).await;
+    let p = pool(db).await;
+    p.rows(
+        "DELETE FROM \"$idempotency\"; \
+         ALTER TABLE \"$idempotency\" DROP COLUMN \"permanent\", DROP COLUMN \"reserved_by\"; \
+         INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"reserved_at\") \
+         VALUES ('conformance', 'usr_a', 'op', 'old', 'f', 'pending', now())",
+    )
+    .await
+    .expect("the earlier table");
+    let c = cache(db).await;
+    let claimed = c
+        .claim(&key("k"), &fp(1), KeyBinding::Permanent, &me())
+        .await;
+    assert_eq!(claimed, ReplayClaim::Reserved);
+    let kept = p.rows("SELECT 1 FROM \"$idempotency\"").await.unwrap();
+    assert_eq!(kept.len(), 2);
+}

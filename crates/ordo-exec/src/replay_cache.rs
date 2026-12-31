@@ -154,6 +154,8 @@ CREATE TABLE IF NOT EXISTS "$idempotency" (
     "reserved_by"      text,
     PRIMARY KEY ("$space", "principal", "op", "key")
 );
+ALTER TABLE "$idempotency" ADD COLUMN IF NOT EXISTS "permanent" boolean NOT NULL DEFAULT false;
+ALTER TABLE "$idempotency" ADD COLUMN IF NOT EXISTS "reserved_by" text;
 CREATE INDEX IF NOT EXISTS "$idempotency_sweep" ON "$idempotency"
     ((coalesce("stored_at", "reserved_at")))
     WHERE NOT "permanent" OR "state" = 'pending' OR "response" IS NOT NULL"#;

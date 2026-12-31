@@ -222,6 +222,7 @@ export function everything(reason, packages, { perf = false } = {}) {
     clients: new Set(CLIENT_JOBS),
     examples: new Set(EXAMPLE_JOBS),
     upgrade: true,
+    generated: true,
     audit: true,
     notesE2e: true,
     authz: true,
@@ -396,6 +397,7 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
   const examples = new Set();
   const flags = {
     upgrade: false,
+    generated: false,
     audit: false,
     notesE2e: false,
     authz: false,
@@ -484,7 +486,10 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
     if ((m = f.match(/^examples\/([^/]+)\//))) {
       const app = m[1];
       if (app === 'marketing-site' || app === 'e2e-common') flags.marketingSiteE2e = true;
-      if (EXAMPLE_JOBS.includes(app)) examples.add(app);
+      if (EXAMPLE_JOBS.includes(app)) {
+        examples.add(app);
+        flags.generated = true;
+      }
       // notes v3 has no page and no job of its own: both e2e suites apply it
       // over a running notes v2 (plan-versions.md, increment 7a).
       if (app === 'notes' || app === 'notes-v2' || app === 'notes-v3') flags.notesE2e = true;
@@ -516,6 +521,10 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
     }
     if (f === 'scripts/upgrade-continuity.sh') {
       flags.upgrade = true;
+      continue;
+    }
+    if (f === 'scripts/examples-generated.sh') {
+      flags.generated = true;
       continue;
     }
     if (f === 'scripts/authz-matrix.sh') {
@@ -583,6 +592,8 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
   const any = (set, names) => names.some((n) => set.has(n));
   // The upgrade job builds both and runs an ordo-host test file.
   if (any(built, UPGRADE_BUILDS) || runs(HOST, 'upgrade_continuity')) flags.upgrade = true;
+  // scripts/examples-generated.sh runs `ordo gen ts` for each example.
+  if (built.has('ordo-cli')) flags.generated = true;
   // scripts/authz-matrix.sh runs ordo-host's authz_matrix.
   if (runs(HOST, 'authz_matrix')) flags.authz = true;
   if (any(built, NOTES_E2E_BUILDS)) { flags.notesE2e = true; flags.marketingSiteE2e = true; }
@@ -686,6 +697,7 @@ export function outputs(r) {
     host: b(rust || r.crates.has('ordo-host')),
     s3: b(rust || r.crates.has('ordo-blob')),
     upgrade: b(r.upgrade),
+    generated: b(r.generated),
     clients: list(r.clients),
     examples: list(r.examples),
     audit: b(r.audit),
@@ -898,7 +910,7 @@ function decide(argv, env) {
  * node at once failed timing tests that pass alone.
  */
 export function deferToPullRequest(out) {
-  const off = ['perf', 'rest', 'host', 's3', 'upgrade', 'audit', 'notes_e2e', 'authz', 'console_e2e', 'identity_e2e', 'federation_e2e', 'marketing_site_e2e', 'marketing_runs_e2e', 'teamspace_e2e', 'shopfront_e2e'];
+  const off = ['perf', 'rest', 'host', 's3', 'upgrade', 'generated', 'audit', 'notes_e2e', 'authz', 'console_e2e', 'identity_e2e', 'federation_e2e', 'marketing_site_e2e', 'marketing_runs_e2e', 'teamspace_e2e', 'shopfront_e2e'];
   const d = { ...out, reason: `a pull request to main is open and runs everything (${out.reason})` };
   for (const k of off) d[k] = 'false';
   d.clients = '';

@@ -49,7 +49,7 @@ mb=$(git merge-base "$base" HEAD)
 step "What this branch reaches against $base (merge-base ${mb:0:12}), as its pull request into bleeding"
 out=$(EVENT=pull_request BASE_REF=bleeding node scripts/ci-affected.mjs --diff "$mb")
 val() { printf '%s\n' "$out" | sed -n "s/^$1=//p"; }
-printf '%s\n' "$out" | grep -E '^(reason|full|crates|test_filter|host|upgrade|authz|clients|examples)='
+printf '%s\n' "$out" | grep -E '^(reason|full|crates|test_filter|host|upgrade|generated|authz|clients|examples)='
 crates=$(val crates)
 filter=$(val test_filter)
 
@@ -92,6 +92,11 @@ step "Settings: each is read by ordo-env, the list of the rest only shrinks"
 
 step "Host dependency cycle: the largest cycle in ordo-host only shrinks"
 bash scripts/dep-graph/check.sh || fail "host-cycle (scripts/dep-graph/check.sh; docs/plan-host-split.md item 14)"
+
+if [ "$(val generated)" = true ]; then
+  step "The examples' generated clients are current"
+  bash scripts/examples-generated.sh || fail "examples-generated (scripts/examples-generated.sh; commit what it wrote)"
+fi
 
 if [ "$crates" != "" ]; then
   step "cargo fmt"

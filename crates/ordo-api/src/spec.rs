@@ -524,6 +524,62 @@ pub struct OpSpec {
     pub public: PublicMode,
 }
 
+/// Makes the enum a family of platform ops matches on: `ALL`, `NAMES`,
+/// `name()` and `named(&str) -> Option<Self>`, from one line per op. Names
+/// only: the specs and the handlers are the family's own `match`es.
+///
+/// ```
+/// const LOCK: &str = "std.door.lock";
+/// const DOORS: &str = "std.door.list";
+/// ordo_api::op_enum! {
+///     /// The family's ops. `pub(crate) enum` works too.
+///     enum DoorOp { Lock => LOCK, List => DOORS }
+/// }
+/// fn execute(name: &str) -> Result<&'static str, String> {
+///     let op = DoorOp::named(name).ok_or_else(|| format!("`{name}` is not a door op"))?;
+///     Ok(match op { DoorOp::Lock => "locked", DoorOp::List => "listed" }) // No `_` arm.
+/// }
+/// assert_eq!(execute(LOCK).unwrap(), "locked");
+/// assert_eq!(DoorOp::ALL.map(DoorOp::name), DoorOp::NAMES); // `specs()` maps `ALL` too.
+/// ```
+///
+/// It derives `Clone, Copy, Debug, PartialEq, Eq`, so the caller derives
+/// none of them. A name is a constant or a literal.
+#[macro_export]
+macro_rules! op_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $Op:ident {
+            $( $(#[$doc:meta])* $variant:ident => $name:expr ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $Op { $( $(#[$doc])* $variant ),+ }
+
+        impl $Op {
+            /// Every op, in declaration order.
+            $vis const ALL: [$Op; [$( stringify!($variant) ),+].len()] = [$( $Op::$variant ),+];
+
+            /// Every op's name, in the order of `ALL`.
+            #[allow(dead_code)] // Not every family lists its names.
+            $vis const NAMES: [&'static str; $Op::ALL.len()] = [$( $name ),+];
+
+            /// The op's name at the door.
+            $vis fn name(self) -> &'static str {
+                match self {
+                    $( $Op::$variant => $name ),+
+                }
+            }
+
+            /// The op `name` names, or `None` when it is not one of these.
+            $vis fn named(name: &str) -> Option<$Op> {
+                $Op::ALL.into_iter().find(|op| op.name() == name)
+            }
+        }
+    };
+}
+
 /// How a visitor with no token may reach an op (`design-public-path.md` §1).
 ///
 /// `None` is every op that is not declared `public`, and every platform op:
@@ -1498,4 +1554,35 @@ pub struct Hearing {
     /// How many times the listener has been lost. A change means writes may
     /// have gone unheard.
     pub losses: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    const LOCK: &str = "std.door.lock";
+
+    crate::op_enum! {
+        /// Two ops, one named by a constant and one by a literal.
+        enum DoorOp {
+            Lock => LOCK,
+            /// A variant carries its own doc.
+            List => "std.door.list",
+        }
+    }
+
+    #[test]
+    fn an_op_enum_names_every_op_and_finds_it_again() {
+        assert_eq!(DoorOp::ALL, [DoorOp::Lock, DoorOp::List]);
+        assert_eq!(DoorOp::NAMES, [LOCK, "std.door.list"]);
+        assert_eq!(DoorOp::ALL.map(DoorOp::name), DoorOp::NAMES);
+        for op in DoorOp::ALL {
+            assert_eq!(DoorOp::named(op.name()), Some(op));
+        }
+    }
+
+    #[test]
+    fn a_name_no_op_has_is_none() {
+        for name in ["", "std.door", "std.door.lock ", "STD.DOOR.LOCK"] {
+            assert_eq!(DoorOp::named(name), None, "{name:?}");
+        }
+    }
 }

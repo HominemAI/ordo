@@ -38,7 +38,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_crypto::{KeyProvider, SpaceId};
 use ordo_exec::spacedb::{self, DbCustody};
 use ordo_exec::{Pool, PoolConfig};
@@ -359,4 +362,45 @@ fn refuse_unreapable(tenant: &tenants::Tenant) -> Result<(), ExecError> {
         ));
     }
     Ok(())
+}
+
+/// `std.space.reap`.
+pub fn specs() -> Vec<OpSpec> {
+    vec![
+        // `std.space.reap` — release what a failed provision left behind
+        // (`bootstrap.md` §4.5). **Deliberately not `std.space.delete`**:
+        // that one is the owner's and destroys a live space through
+        // crypto-erasure with a confirmation window. This one is the
+        // deployment operator's and refuses anything `active`, because a
+        // failed provision has no owner to ask and "clean up a mess" must
+        // never be the same button as "destroy a customer's world".
+        OpSpec {
+            name: REAP.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![ParamSpec {
+                // The tenant's minted id. Named rather than bound as
+                // `$space`, because the op is bound to the **deployment's**
+                // space: it is the deployment acting on one of its tenants.
+                name: "tenant".to_string(),
+                ty: ParamTy::Text { max_len: Some(128) },
+                required: true,
+                bounds: None,
+            }],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("outcome"),
+                FieldSpec::new("released"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+    ]
 }

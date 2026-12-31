@@ -88,7 +88,10 @@
 //! records who someone said they were and one that records who the door
 //! decided they were.
 
-use ordo_api::{BoundParams, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec, ParamSpec,
+    ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::Pool;
 use ordo_schema::diff::Change;
 use serde_json::{json, Value};
@@ -2129,6 +2132,141 @@ pub async fn check_peer_blocks(
         return Err(ApplyRefused::Peer(found.refusals));
     }
     Ok(found)
+}
+
+/// `std.deployment.apply`.
+pub fn specs() -> Vec<OpSpec> {
+    vec![
+        // ── the deploy door (18l) ──
+        //
+        // `std.deployment.*`, and the namespace is the gate restated in
+        // the name: every other op here acts on the space it is bound to,
+        // and this one acts on the deployment that holds every space. See
+        // `crate::apply_op`'s module doc for the three checks that stack
+        // behind it, and in particular for the one neither the profile nor
+        // step-up can express — the bound space must be the platform's
+        // own, because the profile is deployment-wide policy installed in
+        // every space and a tenant owner passes it.
+        //
+        // `Write`, and not arguably: it runs DDL, stores an artifact,
+        // re-points the deployment and writes a `$migrations` row and a
+        // security event. A `GET` that did any of those is a `GET` with
+        // side effects.
+        OpSpec {
+            name: APPLY.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![
+                ParamSpec {
+                    // The program **source**, not a compiled artifact.
+                    // The service compiles it, through the same pipeline
+                    // the load gate uses, which is what keeps "what was
+                    // planned against this database" and "what a node
+                    // would load" one thing. Accepting a client-compiled
+                    // artifact would put the compiler on the caller's side
+                    // of the trust boundary and make the deployment's
+                    // schema a function of whichever `ordo` binary was
+                    // nearest.
+                    //
+                    // A megabyte, measured at the door in the door's own
+                    // vocabulary (`bound_violation`). Every `.ordo` file
+                    // in this repository's corpus fits inside a few tens
+                    // of kilobytes; a program past this is not a program.
+                    name: "program".to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(1024 * 1024),
+                    },
+                    required: true,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // `--no-activate`, inverted. A bool for `ciphertext`'s
+                    // stated reason: text with two legal spellings puts an
+                    // enum check inside the handler, and an executor may
+                    // not say `invalid_param`.
+                    //
+                    // Optional, defaulting to **activate**, because that is
+                    // what `ordo apply` does without a flag. A door that
+                    // defaulted the other way would make a deploy over the
+                    // wire a different act from a deploy on the box, which
+                    // is the one difference 17u exists to remove.
+                    name: "activate".to_string(),
+                    ty: ParamTy::Bool,
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // Backend functions' code (`plan-backend-functions.md`
+                    // §4.3): a JSON object from each `code "..."` path to
+                    // `{"hash", "text"}`. The door hashes each text itself,
+                    // refuses one that does not match the hash the caller
+                    // read, and stores it by hash before the version that
+                    // names it ([`CodeFiles`]). Text and
+                    // not `json`, because `ORDO_JSON_MAX_BYTES` is the app's
+                    // field limit and a bundle is not app data. Required
+                    // only for a program that declares functions.
+                    name: "code".to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(MAX_DOOR_CODE as u32),
+                    },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // `ordo apply --label`: one line of at most 80
+                    // characters, which `run_with` checks and names. The
+                    // bound here is only a ceiling, wide enough that the
+                    // refusal a person reads is that one.
+                    name: "label".to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(1024),
+                    },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // `ordo apply --branch <name>` (`plan-versions.md`
+                    // §3.3): store without activating, and serve the
+                    // version to the branch's own tenant alone
+                    // (`crate::branches`). The name is checked there.
+                    name: crate::branches::BRANCH_PARAM.to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(crate::branches::MAX_BRANCH_CHARS as u32 * 4),
+                    },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // The git commit the CLI read where the source lives,
+                    // `-dirty` when the applied files had changes not in
+                    // it. Asserted by the caller, as `--as` is on the
+                    // direct path; checked for shape.
+                    name: "gitCommit".to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(crate::versions::MAX_COMMIT_CHARS as u32),
+                    },
+                    required: false,
+                    bounds: None,
+                },
+            ],
+            output_fields: vec![
+                FieldSpec::new("version"),
+                FieldSpec::new("notes"),
+                FieldSpec::new("schema"),
+                FieldSpec::new("stored"),
+                FieldSpec::new("activation"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+    ]
 }
 
 #[cfg(test)]

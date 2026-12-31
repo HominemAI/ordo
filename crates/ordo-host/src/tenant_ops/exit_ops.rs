@@ -65,7 +65,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::versions::{self as registry, RestorePin as registry_pin, Versions};
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_crypto::{KeyProvider, SpaceId};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::erase::{self, EraseRefusal};
@@ -1371,4 +1374,173 @@ fn erase_refusal(e: EraseRefusal) -> ExecError {
         EraseRefusal::Store(e) => ordo_exec::pool_refusal(&e),
         _ => ExecError::internal(message),
     }
+}
+
+/// `std.space.export`, `std.space.import` and `std.space.delete`.
+pub fn specs() -> Vec<OpSpec> {
+    vec![
+        // ── the exit ops (`definition-language.md` §8) ──
+        //
+        // `Write` rather than `Read` for the export, and the choice is not
+        // cosmetic: `OpKind` fixes the HTTP verb, and an export produces a
+        // durable artifact on the deployment's disk and a disclosure record in
+        // the owner's security stream. A `GET` that does both would be a `GET`
+        // with side effects, which every cache and every prefetcher in the
+        // world is entitled to repeat.
+        OpSpec {
+            name: EXPORT.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![ParamSpec {
+                // A **bool**, not a `mode: text` with two legal spellings,
+                // and the difference is which layer refuses a typo. Text
+                // would put an enum check inside the handler — and an
+                // executor may not say `invalid_param`, which is the
+                // door's word, so a typo would have reached the caller as
+                // `internal`. A bool has no invalid value: `bind_params`
+                // type-checks it at the door, in the door's own
+                // vocabulary, before the op is reached.
+                //
+                // Absent (or false) is *opened*, which is `migration.md`
+                // §6's disclosure and what an owner leaving the platform
+                // wants. The one thing this must never do is fall back to
+                // total disclosure on a value it did not understand.
+                name: "ciphertext".to_string(),
+                ty: ParamTy::Bool,
+                required: false,
+                bounds: None,
+            }],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("version"),
+                FieldSpec::new("sealed"),
+                FieldSpec::new("bundle"),
+                FieldSpec::new("members"),
+                FieldSpec::new("entities"),
+                FieldSpec::new("rows"),
+                FieldSpec::new("logGroups"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        // `std.space.import` (11-10a), and it is a `Write` for a stronger
+        // reason than the export's: it writes every row in the bundle
+        // through the write protocol. The verb is the honest one.
+        OpSpec {
+            name: IMPORT.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![
+                ParamSpec {
+                    // A **staged bundle's name**, never a path. The door
+                    // type-checks that it is text and the handler refuses
+                    // anything that is not a plain name, so `..` never
+                    // reaches the filesystem: see `ExitOps::staged` for why
+                    // an illegal name and an absent bundle are one refusal.
+                    name: "bundle".to_string(),
+                    ty: ParamTy::Text { max_len: Some(128) },
+                    required: true,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // The import's name, and it is **required** because it
+                    // is the resume key. Two runs under one name resume
+                    // each other and two names are two imports, so a
+                    // default would silently decide which of those an
+                    // operator meant on the one call where it matters: the
+                    // retry after a crash.
+                    name: "name".to_string(),
+                    ty: ParamTy::Text { max_len: Some(64) },
+                    required: true,
+                    bounds: None,
+                },
+            ],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("name"),
+                FieldSpec::new("bundle"),
+                FieldSpec::new("entities"),
+                FieldSpec::new("rows"),
+                FieldSpec::new("groups"),
+                FieldSpec::new("batchesWritten"),
+                FieldSpec::new("batchesSkipped"),
+                FieldSpec::new("objectsAttached"),
+                FieldSpec::new("objectsSkipped"),
+                FieldSpec::new("peopleMapped"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            // **Not required, and the import's own name is why.** Item 44
+            // put an `Idempotency-Key` on `std.space.create` because a
+            // retried create with no key mints a second tenant. A retried
+            // import under the same name resumes the first one: the batch
+            // leases in `$replay` are keyed by the import name and
+            // fingerprinted by their source ids. The parameter is the
+            // idempotency key.
+            //
+            // **It is weaker than this comment used to claim.** It said a
+            // changed bundle under a used name "refuses rather than
+            // skipping". The fingerprint covers ids and not values, so a
+            // bundle with the same ids and different values resumes and
+            // reports success over a mixture of old and new rows
+            // (`security-review-6.md` S6-006). Whether a header would have
+            // been stronger is therefore open again, and is not decided
+            // here.
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        OpSpec {
+            name: DELETE.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Delete,
+            params: vec![ParamSpec {
+                // The confirmation is the space's own id typed back. A
+                // `required` boolean would be supplied for free by any retry,
+                // and a token the platform issued would make the platform the
+                // party that decided.
+                name: "confirm".to_string(),
+                ty: ParamTy::Text { max_len: Some(128) },
+                required: true,
+                bounds: None,
+            }],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("rowsDeleted"),
+                FieldSpec::new("deleted"),
+                FieldSpec::new("retained"),
+                FieldSpec::new("logGroups"),
+                FieldSpec::new("insideUndoHorizon"),
+                FieldSpec::new("sealedPayloads"),
+                FieldSpec::new("strandedMirrors"),
+                FieldSpec::new("objectsDeleted"),
+                FieldSpec::new("objectsLeft"),
+                // E7: what deleting the tenant did to the identities it made.
+                FieldSpec::new("identities"),
+                // What versions left behind that the erasure reached
+                // (`$orphans`, plan-versions.md §2.7).
+                FieldSpec::new("orphans"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+    ]
 }

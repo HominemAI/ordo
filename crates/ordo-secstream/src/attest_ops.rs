@@ -65,7 +65,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_commandlog::{ChainHash, SpaceId as LogSpaceId};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::route::PoolResolver;
@@ -746,4 +749,187 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
         .collect()
+}
+
+/// `std.space.attestTo`, its two read-backs and `std.space.chainProof`.
+pub fn specs() -> Vec<OpSpec> {
+    vec![
+        // -- attestation (`security-logging-design.md` section 7, layers 2 and 4) --
+        //
+        // `Write`, on the export's argument: it mints a per-sink secret,
+        // stores a destination, and writes a `CustodyAction` into the owner's
+        // security stream. A `GET` that does those things is a `GET` with
+        // side effects, which every cache and every prefetcher in the world
+        // is entitled to repeat -- and repeating this one rotates the secret
+        // out from under a receiver who is already using it.
+        OpSpec {
+            name: ATTEST_TO.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![
+                ParamSpec {
+                    // 2048 rather than 256: a webhook URL with a signed path
+                    // segment is routinely longer than a hostname, and the
+                    // one thing this must not do is refuse a legitimate
+                    // destination for a length nobody chose on purpose. The
+                    // door measures it, so an over-long value is
+                    // `bound_violation` in the door's own vocabulary.
+                    //
+                    // **Optional** since the owner ruling of 2026-10-05: no
+                    // destination removes the one that is set. The three
+                    // below are optional with it, and the op refuses a
+                    // destination that comes without them.
+                    name: "destination".to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(2048),
+                    },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "ownerKeyId".to_string(),
+                    ty: ParamTy::Text { max_len: Some(128) },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // 64 hex characters of Ed25519 public key. Typed as text
+                    // with a length the door checks; the *content* check is
+                    // the signature verification, which is the only check
+                    // that means anything.
+                    name: "ownerKey".to_string(),
+                    ty: ParamTy::Text { max_len: Some(64) },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // 128 hex characters of Ed25519 signature over
+                    // `ordo_exec::webhook::consent_bytes`.
+                    name: "signature".to_string(),
+                    ty: ParamTy::Text { max_len: Some(128) },
+                    required: false,
+                    bounds: None,
+                },
+            ],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("destination"),
+                FieldSpec::new("destinationKeyId"),
+                // Shown once at grant, section 7b's word.
+                // `std.space.attestation` reads the destination back and
+                // never this.
+                FieldSpec::new("secret"),
+                FieldSpec::new("watchingFrom"),
+                FieldSpec::new("reachable"),
+                FieldSpec::new("schema"),
+                // `set`, or `removed` / `unchanged` for no destination.
+                FieldSpec::new("outcome"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        // `std.space.attestation` and `std.space.attestationDeadLetters`
+        // (owner ruling 2026-10-05): read-backs, owner-only like the
+        // `attestTo` they read. `Read`: neither writes or records anything.
+        OpSpec {
+            name: ATTESTATION.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Read,
+            params: Vec::new(),
+            output_fields: [
+                "space",
+                "destination",
+                "destinationKeyId",
+                "setAt",
+                "watchingFrom",
+                "deadLetters",
+            ]
+            .iter()
+            .map(|f| FieldSpec::new(*f))
+            .collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        OpSpec {
+            name: ATTESTATION_DEAD_LETTERS.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Read,
+            params: Vec::new(),
+            output_fields: ["upto", "destination", "attempts", "at", "kind"]
+                .iter()
+                .map(|f| FieldSpec::new(*f))
+                .collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        // `Read`, and the export's argument runs the other way here. A chain
+        // proof writes nothing, mints nothing, and records nothing -- it
+        // discloses no space content, only digests and signatures, so there
+        // is no disclosure whose record is owed. It is a pure function of
+        // (state, from, to), which is exactly the property a cache and a
+        // prefetcher are entitled to assume, so a `GET` is honest.
+        OpSpec {
+            name: CHAIN_PROOF.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Read,
+            params: vec![
+                ParamSpec {
+                    name: "from".to_string(),
+                    ty: ParamTy::Int,
+                    required: true,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "to".to_string(),
+                    ty: ParamTy::Int,
+                    required: true,
+                    bounds: None,
+                },
+            ],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("from"),
+                FieldSpec::new("to"),
+                FieldSpec::new("links"),
+                FieldSpec::new("anchors"),
+                FieldSpec::new("head"),
+                // The artifact, as a **string**. Structured JSON here would
+                // be re-serialised by whatever renders the response, and a
+                // verifier whose input depends on a client library's key
+                // ordering is a verifier that fails for reasons nobody can
+                // reproduce. The bytes built are the bytes checked.
+                FieldSpec::new("proof"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+    ]
 }

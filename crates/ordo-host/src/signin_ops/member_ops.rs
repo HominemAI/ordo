@@ -35,7 +35,10 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::route::PoolResolver;
 use ordo_exec::{sql_lit, Pool};
 use ordo_identity::directory::{random_principal_suffix, DirectoryStore};
@@ -781,4 +784,55 @@ fn answer(
         })],
         next_cursor: None,
     }
+}
+
+/// The membership commands' specs (`plan-enrolment.md` E3). Their own
+/// function so the five share one shape and a sixth is one line.
+pub fn specs() -> Vec<OpSpec> {
+    let text = |name: &str, max: u32, required: bool| ParamSpec {
+        name: name.to_string(),
+        ty: ParamTy::Text { max_len: Some(max) },
+        required,
+        bounds: None,
+    };
+    let spec = |name: &str, params: Vec<ParamSpec>| OpSpec {
+        name: name.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params,
+        output_fields: vec![
+            FieldSpec::new("member"),
+            FieldSpec::new("principal"),
+            FieldSpec::new("role"),
+            FieldSpec::new("status"),
+            FieldSpec::new("outcome"),
+            FieldSpec::new("door"),
+        ],
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    vec![
+        spec(
+            ADMIT,
+            vec![
+                text("principal", 256, true),
+                text("role", 32, true),
+                text("display", 256, false),
+            ],
+        ),
+        spec(
+            SET_ROLE,
+            vec![text("member", 256, true), text("role", 32, true)],
+        ),
+        spec(SUSPEND, vec![text("member", 256, true)]),
+        spec(REINSTATE, vec![text("member", 256, true)]),
+        spec(REMOVE, vec![text("member", 256, true)]),
+    ]
 }

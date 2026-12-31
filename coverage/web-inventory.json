@@ -20,6 +20,7 @@
     "crates/ordo-api/src/registry.rs",
     "crates/ordo-api/src/router.rs",
     "crates/ordo-api/src/spec.rs",
+    "crates/ordo-api/src/spread.rs",
     "crates/ordo-api/src/sync.rs",
     "crates/ordo-blob/src/contract.rs",
     "crates/ordo-blob/src/fs.rs",
@@ -347,6 +348,7 @@
     "crates/ordo-host/src/member_access.rs",
     "crates/ordo-host/src/own_download.rs",
     "crates/ordo-host/src/pause.rs",
+    "crates/ordo-host/src/pause/op_names.rs",
     "crates/ordo-host/src/peer_door.rs",
     "crates/ordo-host/src/peer_ops.rs",
     "crates/ordo-host/src/person_seats.rs",
@@ -2971,31 +2973,31 @@
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/pause.rs",
+      "file": "crates/ordo-host/src/pause/op_names.rs",
       "expression": "std.space.pause",
       "symbol": "PAUSE",
-      "id": "crates/ordo-host/src/pause.rs:operation-candidate:std.space.pause"
+      "id": "crates/ordo-host/src/pause/op_names.rs:operation-candidate:std.space.pause"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/pause.rs",
+      "file": "crates/ordo-host/src/pause/op_names.rs",
       "expression": "std.space.resume",
       "symbol": "RESUME",
-      "id": "crates/ordo-host/src/pause.rs:operation-candidate:std.space.resume"
+      "id": "crates/ordo-host/src/pause/op_names.rs:operation-candidate:std.space.resume"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/pause.rs",
+      "file": "crates/ordo-host/src/pause/op_names.rs",
       "expression": "std.deployment.pauseTenant",
       "symbol": "PAUSE_TENANT",
-      "id": "crates/ordo-host/src/pause.rs:operation-candidate:std.deployment.pauseTenant"
+      "id": "crates/ordo-host/src/pause/op_names.rs:operation-candidate:std.deployment.pauseTenant"
     },
     {
       "kind": "operation-candidate",
-      "file": "crates/ordo-host/src/pause.rs",
+      "file": "crates/ordo-host/src/pause/op_names.rs",
       "expression": "std.deployment.resumeTenant",
       "symbol": "RESUME_TENANT",
-      "id": "crates/ordo-host/src/pause.rs:operation-candidate:std.deployment.resumeTenant"
+      "id": "crates/ordo-host/src/pause/op_names.rs:operation-candidate:std.deployment.resumeTenant"
     },
     {
       "kind": "operation-candidate",

@@ -1340,7 +1340,8 @@ impl Worker for UsageRollup {
 // ── keys.reseal ──────────────────────────────────────────────────────────
 
 /// K1: move every ciphertext a space holds off a retired epoch, one chunk
-/// per run.
+/// per run. The spaces that wait for one take turns: this deployment's own,
+/// the system space, and every tenant for what Ordo keeps sealed of it.
 ///
 /// The pass itself is `ordo_exec::reseal`; this is the loop that calls it,
 /// and three decisions live here rather than there:
@@ -1369,6 +1370,41 @@ pub struct KeysReseal {
     /// Where the space's objects are. `None` on a deployment with no blob
     /// tier: the object population is then counted, empty, and closed.
     pub stores: Option<Arc<dyn ordo_blob::StoreResolver>>,
+    pub turns: std::sync::Mutex<ResealTurns>,
+}
+
+/// Whose turn it was last at `keys.reseal`. The next space by name follows, so
+/// one whose pass fails holds up none of the others.
+#[derive(Debug, Default)]
+pub struct ResealTurns {
+    moved: Option<ordo_crypto::SpaceId>,
+    /// The same among the spaces whose passes are all blocked: they are counted
+    /// for the gauges, one each tick.
+    counted: Option<ordo_crypto::SpaceId>,
+    /// The spaces the gauges say something of, to say 0 once a pass is over.
+    shown: std::collections::BTreeSet<ordo_crypto::SpaceId>,
+}
+
+/// The gauges of a space that has no open pass.
+fn nothing_left(ctx: &WorkerCtx, space: &ordo_crypto::SpaceId) {
+    let space = space.0.as_str();
+    for p in reseal::Population::ALL {
+        let of = [("space", space), ("population", p.as_str())];
+        ctx.metrics.gauge(crate::metrics::RESEAL_REMAINING, &of, 0);
+    }
+    let of = [("space", space)];
+    ctx.metrics.gauge(crate::metrics::RESEAL_STUCK, &of, 0);
+}
+
+/// The space after `last` in `spaces`, which are in order of name.
+fn whose_turn(
+    spaces: &[&ordo_crypto::SpaceId],
+    last: &mut Option<ordo_crypto::SpaceId>,
+) -> Option<ordo_crypto::SpaceId> {
+    let after = |s: &&&ordo_crypto::SpaceId| last.as_ref().is_none_or(|l| s.0 > l.0);
+    let next = spaces.iter().find(after).or(spaces.first());
+    *last = next.map(|s| (**s).clone());
+    last.clone()
 }
 
 impl KeysReseal {
@@ -1384,33 +1420,68 @@ impl KeysReseal {
             pause,
             stream,
             stores,
+            turns: std::sync::Mutex::default(),
         }
     }
 
-    /// Publish the two K3 gauges for whatever pass is open, and return
-    /// whether one is.
+    /// The space whose chunk is next, and the blocked one whose turn it is to
+    /// be counted for the gauges.
+    async fn next(
+        &self,
+        ctx: &WorkerCtx,
+    ) -> Result<(Option<ordo_crypto::SpaceId>, Option<ordo_crypto::SpaceId>), WorkerError> {
+        let mut open = Vec::new();
+        if reseal::any_unfinished(&ctx.pool).await? {
+            for o in reseal::open_spaces(&ctx.pool).await? {
+                match ctx.keys.current_epoch(&o.space) {
+                    Err(ordo_crypto::KeyError::UnknownSpace) => {
+                        reseal::close_erased(&ctx.pool, &o.space).await?
+                    }
+                    _ => open.push(o),
+                }
+            }
+        }
+        let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+        let mut over = std::mem::take(&mut turns.shown);
+        // This deployment's own is on the gauges from the start.
+        over.insert(ctx.space.clone());
+        turns.shown = open.iter().map(|o| o.space.clone()).collect();
+        for space in over.difference(&turns.shown) {
+            nothing_left(ctx, space);
+        }
+        let of = |waiting: bool| {
+            let mine = open.iter().filter(move |o| o.waiting == waiting);
+            mine.map(|o| &o.space).collect::<Vec<_>>()
+        };
+        Ok((
+            whose_turn(&of(true), &mut turns.moved),
+            whose_turn(&of(false), &mut turns.counted),
+        ))
+    }
+
+    /// Publish the two K3 gauges for whatever pass of `space` is open.
     async fn report(
         &self,
         ctx: &WorkerCtx,
         schema: &ordo_schema::Schema,
-    ) -> Result<bool, WorkerError> {
+        space: &ordo_crypto::SpaceId,
+    ) -> Result<(), WorkerError> {
         let now = ctx.now();
-        let rows = reseal::passes(&ctx.pool, &ctx.space).await?;
-        let open: Vec<&reseal::PassRow> = rows
-            .iter()
-            .filter(|r| r.state != reseal::PassState::Done)
-            .collect();
+        let open = reseal::unfinished(&ctx.pool, space)
+            .await
+            .map_err(WorkerError::of)?;
         let Some(from) = open.iter().map(|r| r.from_epoch).min() else {
-            ctx.metrics
-                .gauge(crate::metrics::RESEAL_STUCK, &[("space", &ctx.space.0)], 0);
-            return Ok(false);
+            nothing_left(ctx, space);
+            return Ok(());
         };
-        let left = reseal::remaining(&ctx.pool, schema, &ctx.space, from).await?;
-        for p in reseal::Population::ALL {
+        let left = reseal::left_to_move(&ctx.pool, schema, ctx.keys.as_ref(), space, from)
+            .await
+            .map_err(WorkerError::of)?;
+        for (p, n) in &left {
             ctx.metrics.gauge(
                 crate::metrics::RESEAL_REMAINING,
-                &[("space", &ctx.space.0), ("population", p.as_str())],
-                left.of(p).max(0) as u64,
+                &[("space", &space.0), ("population", p.as_str())],
+                (*n).max(0) as u64,
             );
         }
         let advanced = open
@@ -1419,24 +1490,60 @@ impl KeysReseal {
             .map(|r| r.advanced_at)
             .max()
             .unwrap_or(now);
-        let stuck = if left.total() > 0 {
+        let stuck = if left.iter().any(|(_, n)| *n > 0) {
             now.saturating_sub(advanced)
         } else {
             0
         };
-        ctx.metrics.gauge(
-            crate::metrics::RESEAL_STUCK,
-            &[("space", &ctx.space.0)],
-            stuck,
-        );
-        Ok(true)
+        ctx.metrics
+            .gauge(crate::metrics::RESEAL_STUCK, &[("space", &space.0)], stuck);
+        Ok(())
     }
 
-    fn record_completed(&self, ctx: &WorkerCtx, from: ordo_crypto::Epoch) {
+    /// One chunk of `space`, with its gauges.
+    async fn chunk_of(
+        &self,
+        ctx: &WorkerCtx,
+        schema: &ordo_schema::Schema,
+        space: &ordo_crypto::SpaceId,
+    ) -> Result<Progress, WorkerError> {
+        self.report(ctx, schema, space).await?;
+        let engine = reseal::Reseal {
+            pool: &ctx.pool,
+            keys: ctx.keys.as_ref(),
+            schema,
+            space,
+            chunk: self.chunk,
+            stores: self.stores.as_deref(),
+        };
+        match engine.step(ctx.now()).await.map_err(WorkerError::of)? {
+            reseal::Step::Idle | reseal::Step::Blocked { .. } => Ok(Progress::idle()),
+            reseal::Step::Moved { done, .. } => Ok(Progress::did(done)),
+            reseal::Step::Reopened { .. } => Ok(Progress::idle()),
+            reseal::Step::Completed { from_epoch } => {
+                self.record_completed(ctx, space, from_epoch);
+                // The gauges say zero now rather than on the next tick.
+                self.report(ctx, schema, space).await?;
+                Ok(Progress::did(1))
+            }
+            // Not recorded as completed: its rows were never counted.
+            reseal::Step::OwnMoved { .. } => {
+                self.report(ctx, schema, space).await?;
+                Ok(Progress::did(1))
+            }
+        }
+    }
+
+    fn record_completed(
+        &self,
+        ctx: &WorkerCtx,
+        space: &ordo_crypto::SpaceId,
+        from: ordo_crypto::Epoch,
+    ) {
         let Some(stream) = &self.stream else { return };
         stream.observe(
             ordo_secevent::Observation {
-                space: Some(LogSpace(ctx.space.0.clone())),
+                space: Some(LogSpace(space.0.clone())),
                 subject: ordo_secevent::Subject::platform("keys.reseal"),
                 op: "keys.reseal".into(),
                 kind: ordo_secevent::EventKind::CustodyAction {
@@ -1464,28 +1571,17 @@ impl Worker for KeysReseal {
         Box::pin(async move {
             let loaded = ctx.deployment.current();
             let schema = &loaded.fixture.schema;
-            if !self.report(ctx, schema).await? {
-                return Ok(Progress::idle());
-            }
-            let engine = reseal::Reseal {
-                pool: &ctx.pool,
-                keys: ctx.keys.as_ref(),
-                schema,
-                space: &ctx.space,
-                chunk: self.chunk,
-                stores: self.stores.as_deref(),
+            let (moves, blocked) = self.next(ctx).await?;
+            // The chunk first: a blocked space that cannot be counted holds up
+            // no other's.
+            let moved = match moves {
+                Some(space) => self.chunk_of(ctx, schema, &space).await,
+                None => Ok(Progress::idle()),
             };
-            match engine.step(ctx.now()).await.map_err(WorkerError::of)? {
-                reseal::Step::Idle | reseal::Step::Blocked { .. } => Ok(Progress::idle()),
-                reseal::Step::Moved { done, .. } => Ok(Progress::did(done)),
-                reseal::Step::Reopened { .. } => Ok(Progress::idle()),
-                reseal::Step::Completed { from_epoch } => {
-                    self.record_completed(ctx, from_epoch);
-                    // The gauges say zero now rather than on the next tick.
-                    self.report(ctx, schema).await?;
-                    Ok(Progress::did(1))
-                }
+            if let Some(blocked) = blocked {
+                self.report(ctx, schema, &blocked).await?;
             }
+            moved
         })
     }
 }

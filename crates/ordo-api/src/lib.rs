@@ -43,6 +43,7 @@ pub mod refine;
 pub mod registry;
 pub mod router;
 pub mod spec;
+pub mod spread;
 pub mod sync;
 
 pub use blob::{
@@ -72,11 +73,12 @@ pub use router::{
 #[cfg(feature = "test-support")]
 pub use spec::access_fakes;
 pub use spec::{
-    AccessChecker, AccessDecision, BoundParams, Bounds, CallerKind, CostClass, DoorRefusal,
-    EmailGate, ExecError, ExecOutcome, ExecResult, FieldSpec, FieldTy, Hearing, InvalidationBus,
-    InvalidationEvent, NoQuota, NotSyncable, OpCost, OpExecutor, OpKind, OpRegistry, OpSpec,
-    ParamSpec, ParamTy, PeerRefused, PublicMode, QuotaDecision, QuotaGate, RefineTier, ReplayLease,
-    SpecError, Subscribing, Subscription, Syncability, TokenGate, ANONYMOUS, PLATFORM_VERSION,
+    AccessChecker, AccessDecision, BoundParams, Bounds, BusClosed, CallerKind, CostClass,
+    DoorRefusal, EmailGate, ExecError, ExecOutcome, ExecResult, FieldSpec, FieldTy, Hearing,
+    InvalidationBus, InvalidationEvent, NoQuota, NotSyncable, OpCost, OpExecutor, OpKind,
+    OpRegistry, OpSpec, ParamSpec, ParamTy, PeerRefused, PublicMode, QuotaDecision, QuotaGate,
+    RefineTier, ReplayLease, SpecError, Subscribing, Subscription, Syncability, TokenGate,
+    ANONYMOUS, PLATFORM_VERSION,
 };
 pub use sync::SyncPacing;
 pub use sync::{

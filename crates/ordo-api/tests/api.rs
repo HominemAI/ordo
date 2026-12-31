@@ -7,7 +7,7 @@
 //! space the executor is handed.
 
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,10 +23,10 @@ use tower::util::ServiceExt;
 
 use ordo_api::{
     access_fakes::PermissiveAccess, router, AccessDecision, ApiState, BoundParams, Bounds,
-    CostClass, ErrorCode, ExecError, ExecResult, FieldSpec, FieldTy, MapRegistry, MemoryBus,
-    MemoryReplayCache, NotSyncable, OpCost, OpExecutor, OpKind, OpSpec, PageCursor, PageKey,
-    ParamSpec, ParamTy, RefineCond, RefineOp, RefineTier, Refinement, RegistryHandle, SpecError,
-    Syncability,
+    CostClass, ErrorCode, ExecError, ExecResult, FieldSpec, FieldTy, Hearing, InvalidationBus,
+    InvalidationEvent, MapRegistry, MemoryBus, MemoryReplayCache, NotSyncable, OpCost, OpExecutor,
+    OpKind, OpSpec, PageCursor, PageKey, ParamSpec, ParamTy, RefineCond, RefineOp, RefineTier,
+    Refinement, RegistryHandle, SpecError, Subscription, Syncability,
 };
 
 // ── canned ops ──
@@ -3375,6 +3375,189 @@ async fn a_hash_the_server_never_minted_loads_in_full() {
         .map(|f| f["rows"].as_array().unwrap().len())
         .sum();
     assert_eq!(rows, 5);
+}
+
+// ── a feed whose bus stopped hearing the database ──
+
+/// A bus whose listener the test loses and opens again.
+struct DeafBus {
+    signals: MemoryBus,
+    /// The space's database cannot be found.
+    unfound: AtomicBool,
+    hearing: tokio::sync::watch::Sender<Hearing>,
+}
+
+impl InvalidationBus for DeafBus {
+    fn subscribe(&self, op: &str) -> tokio::sync::broadcast::Receiver<InvalidationEvent> {
+        self.signals.subscribe(op)
+    }
+    fn subscribe_in<'a>(&'a self, op: &'a str, _space: &'a str) -> ordo_api::Subscribing<'a> {
+        Box::pin(async move {
+            if self.unfound.load(AtomicOrdering::SeqCst) {
+                return Err(ExecError::server_busy());
+            }
+            let hearing = Some(self.hearing.subscribe());
+            Ok(Subscription::new(self.signals.subscribe(op), None, hearing))
+        })
+    }
+}
+
+/// The harness over a [`DeafBus`] that hears now or does not.
+fn harness_deaf(heard: bool) -> (Harness, Arc<DeafBus>) {
+    let bus = Arc::new(DeafBus {
+        signals: MemoryBus::new(),
+        unfound: AtomicBool::new(false),
+        hearing: tokio::sync::watch::channel(Hearing { heard, losses: 0 }).0,
+    });
+    let mut h = harness_with(five_vendors());
+    h.state.bus = bus.clone();
+    h.app = router(h.state.clone());
+    (h, bus)
+}
+
+/// Nothing arrives on `stream` for a while, apart from heartbeats.
+async fn quiet(stream: &mut (impl futures::Stream<Item = Result<Bytes, axum::Error>> + Unpin)) {
+    let next = timeout(Duration::from_millis(200), stream.next()).await;
+    assert!(next.is_err(), "a frame: {next:?}");
+}
+
+/// Postgres keeps no notice for a listener that is away. A write in that time
+/// was never shown by an open feed, until the next write to the same data
+/// (2026-12-30). Every kind of feed reads again once the bus hears again, and
+/// not before: a read made while it is deaf could miss the next write.
+#[tokio::test]
+async fn every_open_feed_reads_again_once_a_lost_listener_is_back() {
+    let (h, bus) = harness_deaf(true);
+    let mut live = open_stream(&h, get_op("syncRows", "live=1")).await;
+    let mut live_buf = String::new();
+    read_until(&mut live, &mut live_buf, "\n\n").await;
+    let mut sync = open_sync(&h).await;
+    let mut sync_buf = String::new();
+    until(&mut sync, &mut sync_buf, loaded).await;
+    let (mut shared, id, mut shared_buf) = open_shared(&h, "tok-ok").await;
+    let (status, _, body) = send(&h.app, add_read(&id, "tok-ok", rows_read("b"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    bus.hearing.send_replace(Hearing {
+        heard: false,
+        losses: 1,
+    });
+    // Written while nobody hears: no signal.
+    h.exec.sync_rows.lock().unwrap()[0] = vendor("v_1", "Acme Inc");
+    quiet(&mut live).await;
+    quiet(&mut sync).await;
+    quiet(&mut shared).await;
+
+    bus.hearing.send_replace(Hearing {
+        heard: true,
+        losses: 1,
+    });
+    read_until(&mut live, &mut live_buf, "event: invalidate").await;
+    until(&mut sync, &mut sync_buf, |b| !of(b, "change").is_empty()).await;
+    assert_eq!(
+        of(&sync_buf, "change")[0]["upserts"],
+        json!([vendor("v_1", "Acme Inc")])
+    );
+    read_until(&mut shared, &mut shared_buf, "\"key\":\"b\"").await;
+
+    // Once for one loss, and an ordinary signal still arrives.
+    quiet(&mut live).await;
+    bus.signals.publish("syncRows");
+    read_until(
+        &mut live,
+        &mut live_buf,
+        "event: invalidate\ndata: {}\n\nevent: invalidate",
+    )
+    .await;
+}
+
+/// A feed opened while the listener could not be opened has the same gap,
+/// between its first read and the listener's start.
+#[tokio::test]
+async fn a_feed_opened_while_deaf_reads_again_once_the_bus_hears() {
+    let (h, bus) = harness_deaf(false);
+    let mut live = open_stream(&h, get_op("syncRows", "live=1")).await;
+    let mut buffer = String::new();
+    read_until(&mut live, &mut buffer, "\n\n").await;
+    quiet(&mut live).await;
+    bus.hearing.send_replace(Hearing {
+        heard: true,
+        losses: 0,
+    });
+    read_until(&mut live, &mut buffer, "event: invalidate").await;
+}
+
+/// A feed whose database could not be found was opened with nobody to tell it
+/// anything, then or later. It is refused, and its client asks again.
+#[tokio::test]
+async fn a_feed_that_could_never_be_told_is_refused() {
+    let (h, bus) = harness_deaf(true);
+    let (_stream, id, _) = open_shared(&h, "tok-ok").await;
+    bus.unfound.store(true, AtomicOrdering::SeqCst);
+    for request in [
+        get_op("syncRows", "live=1"),
+        get_op("syncRows", "live=1&sync=1"),
+        add_read(&id, "tok-ok", rows_read("a")),
+    ] {
+        let (status, _, body) = send(&h.app, request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(error_code(&body), "server_busy");
+    }
+    bus.unfound.store(false, AtomicOrdering::SeqCst);
+    let (status, _, body) = send(&h.app, add_read(&id, "tok-ok", rows_read("a"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// One event tells every feed of a database that its listener is back. They
+/// read again spread over the window, so it is not one burst.
+#[tokio::test(start_paused = true)]
+async fn feeds_told_together_read_again_at_different_times() {
+    let signals = MemoryBus::new();
+    let hearing = tokio::sync::watch::channel(Hearing {
+        heard: true,
+        losses: 0,
+    })
+    .0;
+    let subscribe = |window: u64| {
+        Subscription::new(signals.subscribe("a"), None, Some(hearing.subscribe()))
+            .spread_over(Duration::from_millis(window))
+    };
+    let mut at_once = subscribe(0);
+    let mut feeds: Vec<_> = (0..50).map(|_| subscribe(10_000)).collect();
+    let back = |losses| {
+        for heard in [false, true] {
+            hearing.send_replace(Hearing { heard, losses });
+        }
+        tokio::time::Instant::now()
+    };
+
+    let start = back(1);
+    assert_eq!(at_once.stale().await, Ok(()));
+    assert_eq!(start.elapsed(), Duration::ZERO, "a window of 0 is at once");
+    let waits = futures::future::join_all(feeds.iter_mut().map(|f| async {
+        // As `select!` does it: dropped and called again, it keeps its turn.
+        while timeout(Duration::from_millis(100), f.stale())
+            .await
+            .is_err()
+        {}
+        start.elapsed()
+    }))
+    .await;
+    let distinct: std::collections::HashSet<_> = waits.iter().collect();
+    assert!(distinct.len() > 25, "{waits:?}");
+    assert!(
+        waits.iter().all(|w| *w <= Duration::from_millis(10_100)),
+        "{waits:?}"
+    );
+
+    // A signal in the meantime is the same read: one return for both.
+    let feed = &mut feeds[0];
+    back(2);
+    assert!(timeout(Duration::ZERO, feed.stale()).await.is_err());
+    signals.publish("a");
+    assert_eq!(feed.stale().await, Ok(()));
+    let again = timeout(Duration::from_secs(60), feed.stale()).await;
+    assert!(again.is_err(), "read twice for one loss");
 }
 
 // ── GET /live: one stream, many reads (27s) ──

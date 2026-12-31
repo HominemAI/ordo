@@ -431,6 +431,17 @@ stream with `{key, op, params, refine}`):
 - In React, two hooks on one op with different refinements are two reads on
   the shared stream. The door checks each refinement when its read is added.
   One write refreshes both.
+- If the replica loses its listening connection to the tenant's database:
+  - It tries to open another within `ORDO_LIVE_SPREAD_MS` (1 s). While the
+    database does not answer it tries again, at waits that grow to about
+    `ORDO_LISTEN_RETRY_MAX_SECS` (30 s). So the time without signals is the
+    time the database is away, and up to about 30 s more.
+  - Once it is open, every open read on that database, a sync included, is
+    read again once, because a write in between was not heard. Each read
+    waits a random time of up to `ORDO_LIVE_SPREAD_MS`, so they do not all
+    reach the database together.
+  - A connection that died without closing is noticed only when it is
+    checked: about 4 times `ORDO_LISTEN_CHECK_SECS` (5 s).
 
 **Sync** (`?live=1&sync=1`):
 

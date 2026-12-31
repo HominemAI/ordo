@@ -462,7 +462,7 @@ impl Pool {
     /// Every shadow column must exist live, with the same type, length,
     /// precision, nullability and collation. **Extra live columns and extra
     /// live tables are not drift.** The platform's own tables
-    /// (`$commandlog`, `$jobs`, `$artifacts`, `$sealedpayload`) are live and
+    /// (`$commandlog`, `$schedules`, `$artifacts`, `$sealedpayload`) are live and
     /// in no artifact's DDL; and `migration.md`'s additive-then-swap
     /// sequence puts the new column in the database one deploy *before* the
     /// artifact that reads it, so a deployment mid-migration must keep

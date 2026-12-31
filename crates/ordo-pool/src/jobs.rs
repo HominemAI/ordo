@@ -1,21 +1,21 @@
-//! F5's remainder: the job queue, the invalidation bus, and clock
+//! F5's remainder: the invalidation bus, the schedules, and clock
 //! leadership — every cross-pod concern riding Postgres, with no broker
 //! and no coordination service (implementation.md §deployment).
 //!
 //! # Why "fires only on commit" needs no machinery
 //!
-//! A trigger that fires before its write commits is a lie the rest of the
-//! system cannot recover from: subscribers refetch and see the old row, a
-//! job runs against state that never existed, and an aborted write leaves
-//! consequences behind. The usual fix is an outbox drained after commit,
-//! with its own delivery bookkeeping.
+//! A signal that goes out before its write commits is a lie the rest of the
+//! system cannot recover from: subscribers refetch and see the old row, and
+//! an aborted write leaves consequences behind. The usual fix is an outbox
+//! drained after commit, with its own delivery bookkeeping.
 //!
-//! Here the enqueue simply happens **inside the write transaction**. An
-//! aborted write enqueues nothing because the insert rolls back with
-//! everything else; a committed one publishes work and effect in the same
-//! instant. Postgres `NOTIFY` behaves identically — notifications are
-//! delivered at commit and discarded on rollback — so the two halves agree
-//! by construction rather than by protocol.
+//! Here the `NOTIFY` is sent **inside the write transaction**. Postgres
+//! delivers it at commit and discards it on rollback.
+//!
+//! # There is no general job queue
+//!
+//! Work that has to be done later has a table of its own, with attempts and
+//! a dead letter: `$triggerruns`, `$attestdeliveries`, the mail outbox.
 //!
 //! # Two properties that are not the same property
 //!
@@ -32,7 +32,7 @@
 
 use crate::{sql_lit, Pool, PoolError, TxConn};
 
-/// The queue and schedule tables.
+/// The schedule table.
 ///
 /// Applied once at startup by [`crate::Pool::ensure_platform_tables`], and
 /// deliberately NOT from inside the transactional methods: `CREATE TABLE
@@ -41,26 +41,12 @@ use crate::{sql_lit, Pool, PoolError, TxConn};
 /// runs the same guard. That is a deadlock the tests found immediately,
 /// and it is the reason schema setup belongs at the door rather than on
 /// the hot path. A deployment's migration story owns these for real.
-pub const JOBS_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS \"$jobs\" ( \
-  \"id\" bigserial PRIMARY KEY, \
-  \"kind\" text NOT NULL, \
-  \"payload\" text NOT NULL, \
-  \"claimed\" boolean NOT NULL DEFAULT false \
-); \
+pub const SCHEDULES_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$schedules\" ( \
   \"name\" text PRIMARY KEY, \
   \"next_due\" bigint NOT NULL, \
   \"fires\" bigint NOT NULL DEFAULT 0 \
 )";
-
-/// One unit of deferred work.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Job {
-    pub id: i64,
-    pub kind: String,
-    pub payload: String,
-}
 
 impl Pool {
     /// Give back a claim of `name` whose work was not done: it is due at
@@ -117,18 +103,6 @@ impl Pool {
 }
 
 impl TxConn {
-    /// Enqueue work **as part of this transaction**. It becomes visible to
-    /// workers when — and only when — the transaction commits.
-    pub async fn enqueue(&self, kind: &str, payload: &str) -> Result<(), PoolError> {
-        self.rows(&format!(
-            "INSERT INTO \"$jobs\" (\"kind\", \"payload\") VALUES ({}, {})",
-            sql_lit(kind),
-            sql_lit(payload)
-        ))
-        .await
-        .map(|_| ())
-    }
-
     /// Signal every replica that an op's results may be stale. Postgres
     /// holds the notification until commit, so this cannot outrun its own
     /// write either.
@@ -148,47 +122,6 @@ impl TxConn {
         ))
         .await
         .map(|_| ())
-    }
-
-    /// Claim up to `n` jobs. `FOR UPDATE SKIP LOCKED` is what lets
-    /// replicas compete without a broker: a row another worker already
-    /// holds is skipped rather than waited on, so throughput scales with
-    /// workers instead of serializing on the queue head.
-    pub async fn claim_jobs(&self, n: i64) -> Result<Vec<Job>, PoolError> {
-        let rows = self
-            .rows(&format!(
-                // The rows are chosen in a MATERIALIZED CTE, which runs
-                // once: as `IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)`
-                // a nested-loop plan ran the choice again per scanned row
-                // and claimed more than `n` (reported fix
-                // `outbox-claimed-not-sent`, `mail::claim_sql`).
-                "WITH \"next\" AS MATERIALIZED ( \
-                   SELECT \"id\" FROM \"$jobs\" WHERE NOT \"claimed\" \
-                   ORDER BY \"id\" LIMIT {n} FOR UPDATE SKIP LOCKED) \
-                 UPDATE \"$jobs\" AS j SET \"claimed\" = true FROM \"next\" \
-                 WHERE j.\"id\" = \"next\".\"id\" \
-                 RETURNING j.\"id\", j.\"kind\", j.\"payload\""
-            ))
-            .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                Some(Job {
-                    id: r.first()?.clone()?.parse().ok()?,
-                    kind: r.get(1)?.clone()?,
-                    payload: r.get(2)?.clone()?,
-                })
-            })
-            .collect())
-    }
-
-    /// Remove a finished job. Done in the worker's own transaction, so a
-    /// worker that dies mid-job releases its claim by aborting and the job
-    /// returns to the queue.
-    pub async fn finish_job(&self, id: i64) -> Result<(), PoolError> {
-        self.rows(&format!("DELETE FROM \"$jobs\" WHERE \"id\" = {id}"))
-            .await
-            .map(|_| ())
     }
 
     /// Claim a due schedule and advance it, in one step.
@@ -510,6 +443,17 @@ fn reopen_after(
     half + std::time::Duration::from_millis(draw % millis.saturating_add(1))
 }
 
+/// The wait before try `attempt` (from 0) to open a lost listener again, under
+/// [`crate::settings::LISTEN_CHECK`] and [`crate::settings::LISTEN_RETRY_MAX`].
+pub fn reopen_wait(attempt: u32) -> std::time::Duration {
+    reopen_after(
+        attempt,
+        crate::settings::LISTEN_CHECK.checked_duration(),
+        crate::settings::LISTEN_RETRY_MAX.checked_duration(),
+        crate::random_u64(),
+    )
+}
+
 /// [`listen`] for the life of the process: a session that ends is opened
 /// again, and one that would not open is tried until it does, at growing
 /// waits up to [`crate::settings::LISTEN_RETRY_MAX`]. It ends when the receiver
@@ -526,7 +470,6 @@ pub async fn keep_listening(
     channels: &'static [&'static str],
 ) -> tokio::sync::mpsc::UnboundedReceiver<Heard> {
     let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
-    let first = crate::settings::LISTEN_CHECK.checked_duration();
     let max = crate::settings::LISTEN_RETRY_MAX.checked_duration();
     let cfg = cfg.clone();
     let mut session = listen(&cfg, channels).await;
@@ -554,7 +497,7 @@ pub async fn keep_listening(
                 }
                 Err(e) => format!("not listening ({e})"),
             };
-            let wait = reopen_after(attempt, first, max, crate::random_u64());
+            let wait = reopen_wait(attempt);
             attempt = attempt.saturating_add(1);
             eprintln!(
                 "notices: {failed}; opened again in {:.1} s",

@@ -88,50 +88,22 @@ const FLOOR_FIELDS: [&str; 9] = [
     "evicted",
 ];
 
-/// The seven ops. [`LogOp::spec`] and `execute` match on it with no
-/// catch-all, and a test holds [`LogOp::ALL`] equal to the family's rows
-/// (`platform_ops::families`), so an op with no spec or no arm is caught.
-#[derive(Clone, Copy)]
-enum LogOp {
-    PruneFloor,
-    PruneLog,
-    LogConsumers,
-    RetireListener,
-    RoutineRun,
-    PlanRevert,
-    RevertGroup,
+ordo_api::op_enum! {
+    /// The seven ops. [`LogOp::spec`] and `execute` match on it with no
+    /// catch-all, and a test holds [`LogOp::ALL`] equal to the family's rows
+    /// (`platform_ops::families`), so an op with no spec or no arm is caught.
+    enum LogOp {
+        PruneFloor => PRUNE_FLOOR,
+        PruneLog => PRUNE_LOG,
+        LogConsumers => LOG_CONSUMERS,
+        RetireListener => RETIRE_LISTENER,
+        RoutineRun => ROUTINE_RUN,
+        PlanRevert => PLAN_REVERT,
+        RevertGroup => REVERT_GROUP,
+    }
 }
 
 impl LogOp {
-    const ALL: [LogOp; 7] = [
-        LogOp::PruneFloor,
-        LogOp::PruneLog,
-        LogOp::LogConsumers,
-        LogOp::RetireListener,
-        LogOp::RoutineRun,
-        LogOp::PlanRevert,
-        LogOp::RevertGroup,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            LogOp::PruneFloor => PRUNE_FLOOR,
-            LogOp::PruneLog => PRUNE_LOG,
-            LogOp::LogConsumers => LOG_CONSUMERS,
-            LogOp::RetireListener => RETIRE_LISTENER,
-            LogOp::RoutineRun => ROUTINE_RUN,
-            LogOp::PlanRevert => PLAN_REVERT,
-            LogOp::RevertGroup => REVERT_GROUP,
-        }
-    }
-
-    fn named(name: &str) -> Result<LogOp, ExecError> {
-        LogOp::ALL
-            .into_iter()
-            .find(|op| op.name() == name)
-            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a command log op")))
-    }
-
     fn spec(self) -> OpSpec {
         let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
             name: name.to_string(),
@@ -304,7 +276,8 @@ impl CommandLogOps {
                  deployment's own space",
             ));
         }
-        let op = LogOp::named(name)?;
+        let op = LogOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a command log op")))?;
         let tenant = SpaceId(given(bound, "tenant").to_string());
         let pool = match self.log_of(&tenant).await {
             Ok(pool) => pool,

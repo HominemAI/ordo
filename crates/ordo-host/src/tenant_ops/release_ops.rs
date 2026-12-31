@@ -59,7 +59,10 @@ use std::sync::Arc;
 
 use std::sync::Mutex;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::{sql_lit, PoolError, TxConn};
 use ordo_identity::grants::GrantRegistry;
 use ordo_identity::principal::{PrincipalId, SpaceId, Timestamp};
@@ -952,4 +955,28 @@ fn answer(member: &str, status: &str, rule: &str, effects: Value, door: &str) ->
         })],
         next_cursor: None,
     }
+}
+
+/// `std.space.leave` (27aq). No parameter: the seat is the caller's own, so
+/// nobody can name another person's seat to leave.
+pub fn specs() -> Vec<OpSpec> {
+    vec![OpSpec {
+        name: LEAVE.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params: Vec::new(),
+        output_fields: ["member", "status", "rule", "effects", "door"]
+            .iter()
+            .map(|f| FieldSpec::new(*f))
+            .collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    }]
 }

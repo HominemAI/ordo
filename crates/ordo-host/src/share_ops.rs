@@ -51,7 +51,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_exec::sql_lit;
 use ordo_identity::grants::{register_share, GrantRegistry, ShareError};
 use ordo_identity::principal::{GrantId, PrincipalId, SpaceId, Timestamp};
@@ -975,4 +978,103 @@ fn answer(seat: &str, principal: &str, c: &Closed, outcome: &str) -> ExecResult 
         })],
         next_cursor: None,
     }
+}
+
+/// `std.space.share` (`plan-sharing.md` G2). Text parameters carry the op
+/// list (comma-separated names) and the rows (a JSON array), because a
+/// platform op's parameters are scalars.
+pub fn specs() -> Vec<OpSpec> {
+    let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
+        name: name.to_string(),
+        ty,
+        required,
+        bounds: None,
+    };
+    let text = |name: &str, max: u32, required: bool| {
+        param(name, ParamTy::Text { max_len: Some(max) }, required)
+    };
+    let revoke = OpSpec {
+        name: REVOKE_SHARE.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params: vec![text("seat", 256, true)],
+        output_fields: [
+            "seat",
+            "principal",
+            "grants",
+            "aclRows",
+            "suspended",
+            "outcome",
+            "door",
+        ]
+        .iter()
+        .map(|f| FieldSpec::new(*f))
+        .collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    };
+    vec![OpSpec {
+        name: SHARE.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Write,
+        params: vec![
+            text("ops", 4096, true),
+            text("rows", 16384, true),
+            param("expires", ParamTy::Duration, true),
+            text("to", 256, false),
+            text("label", 256, false),
+        ],
+        output_fields: ["ticket", "expiresAt", "windowEndsAt", "ops", "outcome"]
+            .iter()
+            .map(|f| FieldSpec::new(*f))
+            .collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NotARead),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    }]
+    .into_iter()
+    .chain([revoke])
+    .chain([OpSpec {
+        // `std.space.shares` (owner ruling 2026-10-05). `Read`; the
+        // manager's and the owner's, as `revokeShare`, `links` and
+        // `invitations` are.
+        name: SHARES.to_string(),
+        version_hash: PLATFORM_VERSION.to_string(),
+        kind: OpKind::Read,
+        params: Vec::new(),
+        output_fields: [
+            "seat",
+            "displayName",
+            "guest",
+            "ops",
+            "grantedAt",
+            "expiresAt",
+        ]
+        .iter()
+        .map(|f| FieldSpec::new(*f))
+        .collect(),
+        live_capable: false,
+        reads_external: false,
+        sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
+        requires_idempotency_key: false,
+        public: Default::default(),
+        refinable: RefineTier::None,
+        aggregate_only: false,
+        mode_label: None,
+        cost: OpCost::default(),
+    }])
+    .collect()
 }

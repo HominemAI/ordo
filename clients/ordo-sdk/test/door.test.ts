@@ -116,9 +116,17 @@ describe('one error shape', () => {
 
 describe('the one reconnect backoff', () => {
   it('doubles from 250 ms to 30 s and never undercuts Retry-After', () => {
-    expect([0, 1, 2, 3].map((n) => reconnectDelayMs(n))).toEqual([0, 250, 500, 1000]);
-    expect(reconnectDelayMs(20)).toBe(30_000);
-    expect(reconnectDelayMs(1, 4000)).toBe(4000);
-    expect(reconnectDelayMs(1, 90_000)).toBe(30_000);
+    const plain = { jitter: false };
+    expect([0, 1, 2, 3].map((n) => reconnectDelayMs(n, null, plain))).toEqual([0, 250, 500, 1000]);
+    expect(reconnectDelayMs(20, null, plain)).toBe(30_000);
+    expect(reconnectDelayMs(1, 4000, plain)).toBe(4000);
+    expect(reconnectDelayMs(1, 90_000, plain)).toBe(30_000);
+  });
+
+  it('spreads clients refused together, and still never undercuts Retry-After', () => {
+    const at = (random: number, asked: number | null) => reconnectDelayMs(3, asked, {}, () => random);
+    expect([at(0, null), at(0.5, null), at(1, null)]).toEqual([500, 750, 1000]);
+    expect([at(0, 4000), at(0.5, 4000), at(1, 4000)]).toEqual([4000, 4400, 4800]);
+    expect(reconnectDelayMs(0)).toBe(0);
   });
 });

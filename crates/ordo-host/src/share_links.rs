@@ -313,53 +313,23 @@ fn mint_secret() -> String {
     format!("{SECRET_PREFIX}{}", ordo_identity::hashed_secret::mint())
 }
 
-/// This module's ops. [`LinkOp::spec`] and `execute` match on it with no
-/// catch-all, and a test holds [`LinkOp::ALL`] equal to the family's rows
-/// (`platform_ops::families`), so an op with no spec or no arm is caught.
-#[derive(Clone, Copy)]
-enum LinkOp {
-    Mint,
-    Revoke,
-    List,
-    SetLifetime,
-    SetPassword,
-    SetMaxOpens,
-    SetTenantLimits,
-    SetAppLimits,
+ordo_api::op_enum! {
+    /// This module's ops. [`LinkOp::spec`] and `execute` match on it with no
+    /// catch-all, and a test holds [`LinkOp::ALL`] equal to the family's rows
+    /// (`platform_ops::families`), so an op with no spec or no arm is caught.
+    enum LinkOp {
+        Mint => SHARE_LINK,
+        Revoke => REVOKE_LINK,
+        List => LINKS,
+        SetLifetime => SET_LINK_LIFETIME,
+        SetPassword => SET_LINK_PASSWORD,
+        SetMaxOpens => SET_LINK_MAX_OPENS,
+        SetTenantLimits => SET_PASSWORD_LIMITS,
+        SetAppLimits => SET_APP_PASSWORD_LIMITS,
+    }
 }
 
 impl LinkOp {
-    const ALL: [LinkOp; 8] = [
-        LinkOp::Mint,
-        LinkOp::Revoke,
-        LinkOp::List,
-        LinkOp::SetLifetime,
-        LinkOp::SetPassword,
-        LinkOp::SetMaxOpens,
-        LinkOp::SetTenantLimits,
-        LinkOp::SetAppLimits,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            LinkOp::Mint => SHARE_LINK,
-            LinkOp::Revoke => REVOKE_LINK,
-            LinkOp::List => LINKS,
-            LinkOp::SetLifetime => SET_LINK_LIFETIME,
-            LinkOp::SetPassword => SET_LINK_PASSWORD,
-            LinkOp::SetMaxOpens => SET_LINK_MAX_OPENS,
-            LinkOp::SetTenantLimits => SET_PASSWORD_LIMITS,
-            LinkOp::SetAppLimits => SET_APP_PASSWORD_LIMITS,
-        }
-    }
-
-    fn named(name: &str) -> Result<LinkOp, ExecError> {
-        LinkOp::ALL
-            .into_iter()
-            .find(|op| op.name() == name)
-            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a share link op")))
-    }
-
     fn spec(self) -> OpSpec {
         let param = |name: &str, ty: ParamTy, required: bool| ParamSpec {
             name: name.to_string(),
@@ -697,7 +667,9 @@ impl ShareLinks {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
-        match LinkOp::named(op)? {
+        let op = LinkOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a share link op")))?;
+        match op {
             LinkOp::Mint => self.mint(engine, space, bound, caller).await,
             LinkOp::Revoke => self.revoke(space, bound, caller).await,
             LinkOp::List => self.list(space).await,

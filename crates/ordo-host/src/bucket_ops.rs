@@ -86,7 +86,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_blob::{BlobError, BlobStore, S3Config, S3Store};
 use ordo_crypto::SpaceId;
 use ordo_exec::bucket::{self, AttachOutcome, Attachment, BucketCustody};
@@ -907,6 +910,156 @@ fn verb(o: AttachOutcome) -> &'static str {
         AttachOutcome::Replaced => "replaced",
         AttachOutcome::Unchanged => "unchanged",
     }
+}
+
+/// `std.space.attachBucket` and `std.space.detachBucket`.
+pub fn specs() -> Vec<OpSpec> {
+    vec![
+        // ── BYO bucket (`definition-language.md` §2, pin 1) ──
+        //
+        // `Write`, not `Read`, for the exit ops' reason one step further:
+        // `OpKind` fixes the HTTP verb, and this one changes storage
+        // custody and writes a record to the owner's security stream. A
+        // `GET` that did either would be a `GET` with side effects.
+        //
+        // Every parameter is a **name**, never a secret. `$credential` is
+        // a label the operator installed out of band; see
+        // `ordo_exec::bucket`'s module doc for why an access key here
+        // would be an access key in the plaintext command log.
+        OpSpec {
+            name: ATTACH_BUCKET.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![
+                ParamSpec {
+                    name: "endpoint".to_string(),
+                    ty: ParamTy::Uri,
+                    required: true,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "region".to_string(),
+                    ty: ParamTy::Text { max_len: Some(64) },
+                    required: true,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "bucket".to_string(),
+                    ty: ParamTy::Text { max_len: Some(63) },
+                    required: true,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "credential".to_string(),
+                    ty: ParamTy::Text { max_len: Some(128) },
+                    required: true,
+                    bounds: None,
+                },
+                // **A bool, and required.** `exit_ops`' `ciphertext`
+                // makes the same choice for the same stated reason: text
+                // with two legal spellings puts an enum check inside the
+                // handler, and an executor may not say `invalid_param` —
+                // so a typo would reach the caller as `internal`. A bool
+                // has no invalid value, and `bind_params` refuses a
+                // non-boolean at the door in the door's own vocabulary.
+                //
+                // Required with no default, because the two positions
+                // answer differently to "what does deleting this space do
+                // to these objects" — defaulting would be the platform
+                // deciding a disclosure on the owner's behalf. `true` is
+                // platform-sealed (their bucket holds ciphertext they
+                // cannot read alone); `false` is their own perimeter.
+                ParamSpec {
+                    name: "platformSealed".to_string(),
+                    ty: ParamTy::Bool,
+                    required: true,
+                    bounds: None,
+                },
+                // U1 (`docs/plan-tenant-storage.md` §2 B-C2), both optional
+                // and both `NULL`/absent meaning today's behaviour, so an
+                // attachment that never mentions either is indistinguishable
+                // from one made before these parameters existed.
+                //
+                // `pathStyle`: `S3Config::new`'s derivation is right for the
+                // deployment's own store and wrong for a self-hosted gateway
+                // behind TLS on a real hostname, which needs path style and
+                // gets virtual-host style instead — a DNS lookup for
+                // `<bucket>.<host>` that does not resolve. This is the
+                // tenant's only way to say which one their gateway needs.
+                ParamSpec {
+                    name: "pathStyle".to_string(),
+                    ty: ParamTy::Bool,
+                    required: false,
+                    bounds: None,
+                },
+                // `keyPrefix`: a prefix ahead of the space segment in every
+                // key this attachment's objects live under, for a tenant
+                // whose own bucket holds other things besides this
+                // platform's objects. Charset-checked in the handler on
+                // `ordo_blob::space_prefix`'s own rule — refused rather than
+                // sanitised — because no `ParamTy` expresses "usable as a
+                // bucket key segment".
+                ParamSpec {
+                    name: "keyPrefix".to_string(),
+                    ty: ParamTy::Text { max_len: Some(128) },
+                    required: false,
+                    bounds: None,
+                },
+            ],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("bucket"),
+                FieldSpec::new("endpoint"),
+                FieldSpec::new("region"),
+                // **Never `credential`.** It is a label the operator
+                // installed, not a secret, but it is deployment-side naming
+                // material a space owner has no use for — returnable to a
+                // deployment administrator, never to a tenant. See
+                // `docs/plan-tenant-storage.md` §10 B-X4.2.
+                FieldSpec::new("custody"),
+                FieldSpec::new("pathStyle"),
+                FieldSpec::new("keyPrefix"),
+                FieldSpec::new("outcome"),
+                FieldSpec::new("disclosure"),
+                FieldSpec::new("existingObjects"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+        // `std.space.detachBucket` (owner ruling 2026-10-05): the attach run
+        // back. `Write` for the attach's reason, and no parameter: the
+        // space it is bound to is the only thing it acts on.
+        OpSpec {
+            name: DETACH_BUCKET.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: Vec::new(),
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("bucket"),
+                FieldSpec::new("endpoint"),
+                FieldSpec::new("custody"),
+                FieldSpec::new("outcome"),
+                FieldSpec::new("disclosure"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+    ]
 }
 
 #[cfg(test)]

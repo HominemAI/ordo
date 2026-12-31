@@ -524,6 +524,62 @@ pub struct OpSpec {
     pub public: PublicMode,
 }
 
+/// Makes the enum a family of platform ops matches on: `ALL`, `NAMES`,
+/// `name()` and `named(&str) -> Option<Self>`, from one line per op. Names
+/// only: the specs and the handlers are the family's own `match`es.
+///
+/// ```
+/// const LOCK: &str = "std.door.lock";
+/// const DOORS: &str = "std.door.list";
+/// ordo_api::op_enum! {
+///     /// The family's ops. `pub(crate) enum` works too.
+///     enum DoorOp { Lock => LOCK, List => DOORS }
+/// }
+/// fn execute(name: &str) -> Result<&'static str, String> {
+///     let op = DoorOp::named(name).ok_or_else(|| format!("`{name}` is not a door op"))?;
+///     Ok(match op { DoorOp::Lock => "locked", DoorOp::List => "listed" }) // No `_` arm.
+/// }
+/// assert_eq!(execute(LOCK).unwrap(), "locked");
+/// assert_eq!(DoorOp::ALL.map(DoorOp::name), DoorOp::NAMES); // `specs()` maps `ALL` too.
+/// ```
+///
+/// It derives `Clone, Copy, Debug, PartialEq, Eq`, so the caller derives
+/// none of them. A name is a constant or a literal.
+#[macro_export]
+macro_rules! op_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $Op:ident {
+            $( $(#[$doc:meta])* $variant:ident => $name:expr ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $Op { $( $(#[$doc])* $variant ),+ }
+
+        impl $Op {
+            /// Every op, in declaration order.
+            $vis const ALL: [$Op; [$( stringify!($variant) ),+].len()] = [$( $Op::$variant ),+];
+
+            /// Every op's name, in the order of `ALL`.
+            #[allow(dead_code)] // Not every family lists its names.
+            $vis const NAMES: [&'static str; $Op::ALL.len()] = [$( $name ),+];
+
+            /// The op's name at the door.
+            $vis fn name(self) -> &'static str {
+                match self {
+                    $( $Op::$variant => $name ),+
+                }
+            }
+
+            /// The op `name` names, or `None` when it is not one of these.
+            $vis fn named(name: &str) -> Option<$Op> {
+                $Op::ALL.into_iter().find(|op| op.name() == name)
+            }
+        }
+    };
+}
+
 /// How a visitor with no token may reach an op (`design-public-path.md` §1).
 ///
 /// `None` is every op that is not declared `public`, and every platform op:
@@ -1460,20 +1516,18 @@ pub trait InvalidationBus: Send + Sync {
     /// Postgres bus, one per database) opens it here and lets it go when the
     /// last feed on that database has ended, so a tenant nobody is watching
     /// holds no listening connection. The default holds nothing.
+    ///
+    /// `Err` is a space whose database could not be found: a reader without
+    /// one would never be told anything, so it is refused and asks again.
     fn subscribe_in<'a>(&'a self, op_name: &'a str, _space: &'a str) -> Subscribing<'a> {
-        Box::pin(async move {
-            Subscription {
-                receiver: self.subscribe(op_name),
-                lease: None,
-                hearing: None,
-            }
-        })
+        Box::pin(async move { Ok(Subscription::new(self.subscribe(op_name), None, None)) })
     }
 }
 
 /// What [`InvalidationBus::subscribe_in`] returns.
-pub type Subscribing<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Subscription> + Send + 'a>>;
+pub type Subscribing<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Subscription, ExecError>> + Send + 'a>,
+>;
 
 /// A feed's subscription: the signals, and the lease that keeps the bus
 /// listening for them. The feed keeps the whole value for as long as it is
@@ -1488,6 +1542,115 @@ pub struct Subscription {
     /// loss drops every entry, and nothing is stored while deaf
     /// (`design-public-path.md` §3, "A lost listener").
     pub hearing: Option<tokio::sync::watch::Receiver<Hearing>>,
+    /// [`Hearing::losses`] when the bus was last known to hear, which is what
+    /// the reader's last read is good for. `None` while it has not heard yet.
+    heard_at: Option<u64>,
+    /// The window [`Subscription::spread_over`] set.
+    spread: std::time::Duration,
+    /// When the reader is told that the bus hears again.
+    due: Option<tokio::time::Instant>,
+}
+
+/// The bus is gone, and will say nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusClosed;
+
+impl Subscription {
+    /// Made before the reader's first read, so that nothing is missed between
+    /// the two.
+    pub fn new(
+        receiver: broadcast::Receiver<InvalidationEvent>,
+        lease: Option<Box<dyn std::any::Any + Send + Sync>>,
+        hearing: Option<tokio::sync::watch::Receiver<Hearing>>,
+    ) -> Subscription {
+        let now = hearing.as_ref().map(|h| *h.borrow());
+        Subscription {
+            receiver,
+            lease,
+            hearing,
+            heard_at: now.filter(|h| h.heard).map(|h| h.losses),
+            spread: std::time::Duration::ZERO,
+            due: None,
+        }
+    }
+
+    /// Tell this reader that the bus hears again at a random time within
+    /// `window`. Every reader of a database is told of it by one event, and
+    /// all of them reading at once would be a burst. The feeds use it
+    /// (`LiveSettings::spread`). The public cache does not: until it
+    /// is told, it could serve what it should drop.
+    #[must_use]
+    pub fn spread_over(mut self, window: std::time::Duration) -> Subscription {
+        self.spread = window;
+        self
+    }
+
+    /// Wait until what was read under this subscription may be stale: read it
+    /// again. The one wait of every reader (`?live=1`, the sync, `/live` and
+    /// the public cache).
+    ///
+    /// - **A signal arrived**, or some were dropped because the reader was
+    ///   slow. All that queued up are answered by this one return.
+    /// - **The bus hears again after it did not.** Postgres keeps no notice
+    ///   for a listener that is away, so any write in between was missed. It
+    ///   returns once the listener is back and not when it is lost: a read
+    ///   made while deaf could miss the write after it. With
+    ///   [`Subscription::spread_over`] it returns a little later, or with the
+    ///   next signal.
+    ///
+    /// Safe to drop and call again, as `tokio::select!` does.
+    pub async fn stale(&mut self) -> Result<(), BusClosed> {
+        use broadcast::error::{RecvError, TryRecvError};
+        loop {
+            let hears = async {
+                match &mut self.hearing {
+                    Some(h) => match h.changed().await {
+                        Ok(()) => Some(*h.borrow_and_update()),
+                        Err(_) => None,
+                    },
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                signal = self.receiver.recv() => {
+                    if signal == Err(RecvError::Closed) {
+                        return Err(BusClosed);
+                    }
+                    while let Ok(_) | Err(TryRecvError::Lagged(_)) = self.receiver.try_recv() {}
+                    self.due = None;
+                    return Ok(());
+                }
+                () = async {
+                    match self.due {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.due = None;
+                    return Ok(());
+                }
+                now = hears => match now {
+                    Some(now) if now.heard => {
+                        if self.heard_at.replace(now.losses) != Some(now.losses) {
+                            if self.spread.is_zero() {
+                                return Ok(());
+                            }
+                            let wait = crate::spread::part_of(self.spread);
+                            self.due = Some(tokio::time::Instant::now() + wait);
+                        }
+                    }
+                    // Lost, perhaps before the reader was told of the last
+                    // return: the next one tells it.
+                    Some(_) => {
+                        self.heard_at = None;
+                        self.due = None;
+                    }
+                    // Nobody says any more whether it hears.
+                    None => self.hearing = None,
+                },
+            }
+        }
+    }
 }
 
 /// What [`Subscription::hearing`] carries.
@@ -1498,4 +1661,35 @@ pub struct Hearing {
     /// How many times the listener has been lost. A change means writes may
     /// have gone unheard.
     pub losses: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    const LOCK: &str = "std.door.lock";
+
+    crate::op_enum! {
+        /// Two ops, one named by a constant and one by a literal.
+        enum DoorOp {
+            Lock => LOCK,
+            /// A variant carries its own doc.
+            List => "std.door.list",
+        }
+    }
+
+    #[test]
+    fn an_op_enum_names_every_op_and_finds_it_again() {
+        assert_eq!(DoorOp::ALL, [DoorOp::Lock, DoorOp::List]);
+        assert_eq!(DoorOp::NAMES, [LOCK, "std.door.list"]);
+        assert_eq!(DoorOp::ALL.map(DoorOp::name), DoorOp::NAMES);
+        for op in DoorOp::ALL {
+            assert_eq!(DoorOp::named(op.name()), Some(op));
+        }
+    }
+
+    #[test]
+    fn a_name_no_op_has_is_none() {
+        for name in ["", "std.door", "std.door.lock ", "STD.DOOR.LOCK"] {
+            assert_eq!(DoorOp::named(name), None, "{name:?}");
+        }
+    }
 }

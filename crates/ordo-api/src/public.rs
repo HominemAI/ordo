@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
 
-use crate::spec::{Hearing, InvalidationBus};
+use crate::spec::{BusClosed, Hearing, InvalidationBus};
 
 /// The settings of the public path (`design-public-path.md` §9). Every value
 /// is the app developer's or the deployment owner's to change; the defaults
@@ -172,6 +172,8 @@ struct State {
     generation: HashMap<String, u64>,
     /// Ops whose invalidations this cache is subscribed to.
     subscribed: HashSet<String>,
+    /// Ops whose subscription is being made.
+    subscribing: HashSet<String>,
     /// Misses per op in the current one-minute window: the window's start
     /// and the count so far.
     misses: HashMap<String, (std::time::Instant, u32)>,
@@ -235,6 +237,8 @@ pub struct Ticket {
     op: String,
     generation: u64,
     losses: u64,
+    /// Whether writes were heard when the fetch began.
+    heard: bool,
     /// How long the stored entry may be served, when it has a lifetime.
     lifetime: Option<std::time::Duration>,
 }
@@ -304,10 +308,13 @@ impl PublicPath {
     /// Subscribe to the op's invalidations, once per op, before its first
     /// fetch. Holds the bus subscription (and its listening lease) for the
     /// life of the process.
+    ///
+    /// Until the subscription is made, and when it could not be, nothing of
+    /// the op is stored: no write would drop it. The next request tries again.
     pub async fn ensure_subscribed(&self, bus: &Arc<dyn InvalidationBus>, op: &str, space: &str) {
         {
             let mut st = self.state();
-            if !st.subscribed.insert(op.to_string()) {
+            if st.subscribed.contains(op) || !st.subscribing.insert(op.to_string()) {
                 return;
             }
             let tags = std::iter::once(format!("op:{op}"))
@@ -319,24 +326,38 @@ impl PublicPath {
                 .collect();
             st.tags.insert(op.to_string(), tags);
         }
-        let sub = bus.subscribe_in(op, space).await;
-        if let Some(hearing) = sub.hearing.clone() {
-            self.watch(hearing);
-        }
+        // In a task of its own: a visitor who leaves drops the request, and
+        // must not leave the op half subscribed.
+        let (this, bus) = (self.clone(), bus.clone());
+        let (op, space) = (op.to_string(), space.to_string());
+        let made = tokio::spawn(async move {
+            let sub = bus.subscribe_in(&op, &space).await;
+            if let Some(hearing) = sub.as_ref().ok().and_then(|s| s.hearing.clone()) {
+                this.watch(hearing);
+            }
+            let mut st = this.state();
+            st.subscribing.remove(&op);
+            if let Ok(sub) = sub {
+                st.subscribed.insert(op.clone());
+                drop(st);
+                this.follow(op, sub);
+            }
+        });
+        let _ = made.await;
+    }
+
+    /// Drop the op's entries whenever its subscription says they may be stale.
+    fn follow(&self, op: String, mut sub: crate::spec::Subscription) {
         let this = self.clone();
-        let op = op.to_string();
         tokio::spawn(async move {
-            let mut sub = sub;
             loop {
-                match sub.receiver.recv().await {
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        this.drop_op(&op);
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                match sub.stale().await {
+                    Ok(()) => this.drop_op(&op),
+                    Err(BusClosed) => {
                         // The bus is gone: nothing will tell this op's
                         // entries they are stale, so none may stay.
-                        this.state().subscribed.remove(&op);
                         this.drop_all();
+                        this.state().subscribed.remove(&op);
                         break;
                     }
                 }
@@ -367,7 +388,13 @@ impl PublicPath {
         });
     }
 
-    /// Is the bus hearing the database now?
+    /// Whether a write to what `op` reads would be heard, so that its answer
+    /// may be kept, here or downstream.
+    fn hears(&self, op: &str) -> bool {
+        !self.deaf() && self.state().subscribed.contains(op)
+    }
+
+    /// Is the bus not hearing the database now?
     pub fn deaf(&self) -> bool {
         self.inner.deaf.load(Ordering::SeqCst)
     }
@@ -492,6 +519,7 @@ impl PublicPath {
             op: op.to_string(),
             generation,
             losses: self.inner.losses.load(Ordering::SeqCst),
+            heard: self.hears(op),
             lifetime: None,
         }
     }
@@ -513,7 +541,8 @@ impl PublicPath {
         let body = Arc::new(body);
         let cap = self.inner.settings.cache_bytes;
         let size = body.len() + ticket.key.len();
-        let fresh = !self.deaf()
+        let fresh = ticket.heard
+            && self.hears(&ticket.op)
             && self.inner.losses.load(Ordering::SeqCst) == ticket.losses
             && size <= cap;
         if !fresh {
@@ -655,7 +684,7 @@ impl PublicPath {
         // even beside max-age=0. A page reload would render old data while
         // its background fetch obtained the acknowledged edit. RFC 9213
         // targets the stale allowance at CDN caches instead.
-        let deaf = self.deaf();
+        let deaf = !self.hears(op);
         let ttl = if deaf {
             0
         } else {
@@ -715,6 +744,80 @@ mod tests {
         }
     }
 
+    /// A bus that cannot find the database once, when `failing`.
+    struct Unfound {
+        signals: MemoryBus,
+        failing: AtomicBool,
+    }
+
+    impl InvalidationBus for Unfound {
+        fn subscribe(
+            &self,
+            op: &str,
+        ) -> tokio::sync::broadcast::Receiver<crate::spec::InvalidationEvent> {
+            self.signals.subscribe(op)
+        }
+        fn subscribe_in<'a>(&'a self, op: &'a str, _: &'a str) -> crate::spec::Subscribing<'a> {
+            Box::pin(async move {
+                if self.failing.swap(false, Ordering::SeqCst) {
+                    return Err(crate::spec::ExecError::server_busy());
+                }
+                Ok(crate::spec::Subscription::new(
+                    self.subscribe(op),
+                    None,
+                    None,
+                ))
+            })
+        }
+    }
+
+    /// The cache subscribed once for an op, whatever came of it, and stored
+    /// answers that no write would ever drop (review of PR 313).
+    #[tokio::test]
+    async fn nothing_is_stored_until_the_op_is_subscribed() {
+        let cache = PublicPath::default();
+        let unfound = Arc::new(Unfound {
+            signals: MemoryBus::new(),
+            failing: AtomicBool::new(true),
+        });
+        let bus: Arc<dyn InvalidationBus> = unfound.clone();
+        cache.ensure_subscribed(&bus, "pricing", "system").await;
+        let early = cache.ticket("k".into(), "pricing");
+        let (_, etag) = cache.store(cache.ticket("k".into(), "pricing"), b"1".to_vec());
+        assert_eq!(cache.size().0, 0, "no write would drop it");
+        let headers = cache.headers("pricing", &etag);
+        assert!(
+            headers.cache_control.ends_with("s-maxage=0"),
+            "{}",
+            headers.cache_control
+        );
+
+        // The next request tries again.
+        cache.ensure_subscribed(&bus, "pricing", "system").await;
+        cache.store(early, b"1".to_vec());
+        assert_eq!(cache.size().0, 0, "it was read before anyone listened");
+        cache.store(cache.ticket("k".into(), "pricing"), b"2".to_vec());
+        assert!(cache.lookup("k").is_some());
+        unfound.signals.publish("pricing");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while cache.lookup("k").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a write drops it");
+    }
+
+    /// A cache whose ops are subscribed to, for tests of what it stores.
+    fn subscribed(settings: PublicSettings) -> PublicPath {
+        let cache = PublicPath::new(settings, None);
+        cache
+            .state()
+            .subscribed
+            .extend(["pricing", "catalog", "x"].map(String::from));
+        cache
+    }
+
     fn params(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         v.as_object().unwrap().clone()
     }
@@ -761,7 +864,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unset_hook_posts_nothing() {
-        let cache = PublicPath::default();
+        let cache = subscribed(PublicSettings::default());
         let t = cache.ticket("k".into(), "pricing");
         cache.store(t, b"{}".to_vec());
         cache.drop_op("pricing");
@@ -771,7 +874,7 @@ mod tests {
 
     #[test]
     fn an_invalidation_during_a_fetch_stops_the_store() {
-        let cache = PublicPath::default();
+        let cache = subscribed(PublicSettings::default());
         let t = cache.ticket("k".into(), "pricing");
         cache.drop_op("pricing");
         cache.store(t, b"stale".to_vec());
@@ -783,13 +886,10 @@ mod tests {
 
     #[test]
     fn an_entry_over_an_external_expires_after_the_cdn_lifetime() {
-        let cache = PublicPath::new(
-            PublicSettings {
-                s_maxage: 60,
-                ..PublicSettings::default()
-            },
-            None,
-        );
+        let cache = subscribed(PublicSettings {
+            s_maxage: 60,
+            ..PublicSettings::default()
+        });
         cache.store(
             cache.ticket_lived("ext".into(), "catalog"),
             b"rows".to_vec(),
@@ -812,13 +912,10 @@ mod tests {
 
     #[test]
     fn a_lived_hit_tells_the_cdn_the_time_left_and_no_swr() {
-        let cache = PublicPath::new(
-            PublicSettings {
-                s_maxage: 60,
-                ..PublicSettings::default()
-            },
-            None,
-        );
+        let cache = subscribed(PublicSettings {
+            s_maxage: 60,
+            ..PublicSettings::default()
+        });
         cache.store(
             cache.ticket_lived("ext".into(), "catalog"),
             b"rows".to_vec(),
@@ -844,13 +941,10 @@ mod tests {
 
     #[test]
     fn an_expired_entry_is_freed_by_the_next_store() {
-        let cache = PublicPath::new(
-            PublicSettings {
-                s_maxage: 0,
-                ..PublicSettings::default()
-            },
-            None,
-        );
+        let cache = subscribed(PublicSettings {
+            s_maxage: 0,
+            ..PublicSettings::default()
+        });
         cache.store(
             cache.ticket_lived("ext".into(), "catalog"),
             b"rows".to_vec(),
@@ -863,13 +957,10 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_entry_goes_first() {
-        let cache = PublicPath::new(
-            PublicSettings {
-                cache_bytes: 20,
-                ..PublicSettings::default()
-            },
-            None,
-        );
+        let cache = subscribed(PublicSettings {
+            cache_bytes: 20,
+            ..PublicSettings::default()
+        });
         cache.store(cache.ticket("a".into(), "x"), vec![0; 8]);
         cache.store(cache.ticket("b".into(), "x"), vec![0; 8]);
         assert!(cache.lookup("a").is_some());
@@ -881,13 +972,10 @@ mod tests {
 
     #[test]
     fn misses_over_the_per_minute_cap_are_refused_until_the_minute_turns() {
-        let cache = PublicPath::new(
-            PublicSettings {
-                misses_per_minute: 2,
-                ..PublicSettings::default()
-            },
-            None,
-        );
+        let cache = subscribed(PublicSettings {
+            misses_per_minute: 2,
+            ..PublicSettings::default()
+        });
         let t0 = std::time::Instant::now();
         assert!(cache.admit_miss_at("pricing", t0));
         assert!(cache.admit_miss_at("pricing", t0));
@@ -902,13 +990,10 @@ mod tests {
 
     #[test]
     fn writes_over_the_hourly_cap_are_refused_until_the_hour_turns() {
-        let p = PublicPath::new(
-            PublicSettings {
-                writes_per_hour: 2,
-                ..Default::default()
-            },
-            None,
-        );
+        let p = subscribed(PublicSettings {
+            writes_per_hour: 2,
+            ..Default::default()
+        });
         let t = std::time::Instant::now();
         // Looking does not use the hour.
         for _ in 0..5 {
@@ -925,13 +1010,10 @@ mod tests {
 
     #[test]
     fn a_zero_miss_cap_is_off() {
-        let cache = PublicPath::new(
-            PublicSettings {
-                misses_per_minute: 0,
-                ..PublicSettings::default()
-            },
-            None,
-        );
+        let cache = subscribed(PublicSettings {
+            misses_per_minute: 0,
+            ..PublicSettings::default()
+        });
         assert!((0..10_000).all(|_| cache.admit_miss("pricing")));
     }
 

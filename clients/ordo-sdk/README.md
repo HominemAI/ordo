@@ -612,7 +612,8 @@ the person's own download, links. It sets the deadline, names a call that
 got no answer (`OrdoNetworkError`), and sends the call again under the one
 retry policy above. The classes it retries are `RETRY_CLASSES`. A feed is
 opened once: the sync manager reconnects on the same classes, with the
-door's `Retry-After` as a floor under its backoff (`reconnectDelayMs`).
+door's `Retry-After` as a floor under its backoff (`reconnectDelayMs`). Each
+wait has a random part, so feeds refused together do not come back together.
 
 Every refusal is an `OrdoRefusal`:
 

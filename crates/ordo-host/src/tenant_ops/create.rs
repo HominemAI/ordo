@@ -59,7 +59,10 @@
 
 use std::sync::Arc;
 
-use ordo_api::{BoundParams, ErrorCode, ExecError, ExecResult};
+use ordo_api::{
+    BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
+    ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
+};
 use ordo_crypto::KeyProvider;
 use ordo_exec::Pool;
 use serde_json::json;
@@ -1817,6 +1820,169 @@ fn refusal_to_error(refusal: ProvisionRefusal) -> ExecError {
             )
         }
     }
+}
+
+/// `std.space.create`.
+pub fn specs() -> Vec<OpSpec> {
+    vec![
+        // `std.space.create` (17aa piece 3). Named for the space it
+        // creates and not for the deployment it is bound to, which is the
+        // opposite convention from `std.deployment.apply` and is
+        // `bootstrap.md` §1's name, kept because that document has
+        // specified this surface since before the code existed.
+        //
+        // `Write`, plainly: it mints custody, writes a founding member
+        // row, writes a registry row and wakes every replica's door.
+        OpSpec {
+            name: CREATE.to_string(),
+            version_hash: PLATFORM_VERSION.to_string(),
+            kind: OpKind::Write,
+            params: vec![
+                ParamSpec {
+                    // The human reference, and **not** an identity. There
+                    // is no uniqueness rule on it and there will not be
+                    // one: two tenants may be called the same thing, and
+                    // the id is what tells them apart.
+                    name: "name".to_string(),
+                    ty: ParamTy::Text {
+                        max_len: Some(MAX_NAME_LEN),
+                    },
+                    required: true,
+                    bounds: None,
+                },
+                ParamSpec {
+                    // The principal who will hold the space. Required and
+                    // not defaulted to the caller: a deployment owner
+                    // minting a tenant for a customer is the ordinary
+                    // case, and a default that made the operator the owner
+                    // of every tenant would be a default nobody notices
+                    // until they try to hand one over.
+                    name: "owner".to_string(),
+                    ty: ParamTy::Text { max_len: Some(256) },
+                    required: true,
+                    bounds: None,
+                },
+                // ── Which cluster the tenant's database goes in ─────────
+                //
+                // **Not whether it gets one.** Ruled 2026-09-25: every
+                // tenant has a database and its name is minted from the
+                // space id, so there is no `$db` and never was a choice
+                // about it. These five name a **cluster**, and `$dbHost` is
+                // what decides: absent, the deployment's default tenant
+                // cluster, which itself defaults to the deployment's own
+                // server; present, a cluster this deployment was not
+                // configured with, which has to be described in full.
+                //
+                // `TenantOps::target_for` refuses a half-stated address
+                // rather than completing it from this deployment's own
+                // connection, because a caller who named a user and forgot
+                // the host asked for somewhere else.
+                //
+                // **The system chooses, not the caller's customer.** Ruled
+                // 2026-09-13 (`db-attach-gate`): at provisioning there is
+                // no owner yet to consent and no space without a place to
+                // store it, so this is a parameter of creation rather than
+                // an owner-consented attach op. Changing it afterwards is a
+                // two-party act and is 18e.
+                //
+                // Every parameter is a **name**, never a secret.
+                // `$dbCredential` is a label the operator installed out of
+                // band, for `ordo_exec::spacedb`'s stated reason: the
+                // command log is plaintext by design and a password here
+                // would be a password in it.
+                ParamSpec {
+                    name: "dbHost".to_string(),
+                    ty: ParamTy::Text { max_len: Some(255) },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "dbPort".to_string(),
+                    ty: ParamTy::Int,
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "dbUser".to_string(),
+                    ty: ParamTy::Text { max_len: Some(63) },
+                    required: false,
+                    bounds: None,
+                },
+                ParamSpec {
+                    name: "dbCredential".to_string(),
+                    ty: ParamTy::Text { max_len: Some(128) },
+                    required: false,
+                    bounds: None,
+                },
+                // **A bool, for `platformSealed`'s reason.** Custody as
+                // text would put an enum check inside the executor, and an
+                // executor may not say `invalid_param` (§4.1) — so a typo
+                // would reach the caller as a 500. A bool has no invalid
+                // value. Optional only because `$db` is; given `$db` it is
+                // required, because the two positions disclose different
+                // things about what deleting the space does and defaulting
+                // would be the platform choosing that for the owner.
+                ParamSpec {
+                    name: "dbOwnPerimeter".to_string(),
+                    ty: ParamTy::Bool,
+                    required: false,
+                    bounds: None,
+                },
+                // **`dryRun`** (`bootstrap.md` §2 item 45). Runs phase 0 —
+                // every decidable check, including a dial of the target
+                // cluster — and returns the resolved plan without
+                // reserving an id or touching a resource. *"This is the
+                // surface agents and operators should call first."*
+                //
+                // A bool for `$dbOwnPerimeter`'s reason: an executor may
+                // not raise `invalid_param` (api-engine-design §4.1), so
+                // a parameter whose wrong values are the executor's
+                // problem is a parameter whose typos arrive as 500s. A
+                // bool has no wrong value.
+                //
+                // Optional and false by default, which is the only safe
+                // direction: a caller who forgets it gets the create they
+                // asked for, where a caller who forgets a default-true
+                // would get silence and no tenant.
+                ParamSpec {
+                    name: "dryRun".to_string(),
+                    ty: ParamTy::Bool,
+                    required: false,
+                    bounds: None,
+                },
+            ],
+            output_fields: vec![
+                FieldSpec::new("space"),
+                FieldSpec::new("name"),
+                FieldSpec::new("owner"),
+                FieldSpec::new("reachable"),
+                // Only on the `dryRun` answer, and null otherwise: a plan
+                // rendered beside a tenant that was actually created would
+                // read as a description of what is standing rather than of
+                // what was intended.
+                FieldSpec::new("plan"),
+            ],
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NotARead),
+            // **The one op where the header is required** (`bootstrap.md`
+            // §2 item 44). Every other write can be retried at worst into a
+            // duplicate row, which the row's key, a `rev` CAS or a
+            // `converge` mode bounds. This one mints a KMS key and creates
+            // a database *before* it activates the registry row, so a retry
+            // after a network failure makes a **second tenant** — a second
+            // database, a second master key — and answers with the second
+            // one's id. The caller never learns the first exists, both rows
+            // are `active` and correct, and nothing reconciles them: the
+            // orphan is visible only to somebody reading the cluster.
+            requires_idempotency_key: true,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        },
+    ]
 }
 
 #[cfg(test)]

@@ -387,6 +387,8 @@ fn a_money_parameter_that_can_never_land_does_not_register() {
         ("yen", "$a * 2", "money_places_mismatch", "money(2)"),
         // As a `money(2)` field there is.
         ("yen", "yen + $a", "money_places_mismatch", "money(2)"),
+        // Two moneys multiply to a plain number at 0 places too.
+        ("yen", "$y * $y", "implicit_rounding", "round(x, 0)"),
         // Refused before this, and still.
         ("price", "$a * 1.5", "implicit_rounding", "round(x, 2)"),
         ("price", "$a / 2", "implicit_rounding", "round(x, 2)"),
@@ -1004,6 +1006,14 @@ fn a_money_that_can_never_land_does_not_register() {
             "300",
         ),
         (
+            "yen",
+            "yen * yen",
+            "implicit_rounding",
+            "round(x, 0)",
+            "round(yen * yen, 0)",
+            "49",
+        ),
+        (
             "price",
             "yen",
             "money_places_mismatch",
@@ -1119,12 +1129,9 @@ fn a_refused_decimal_says_where_it_came_from() {
     let product = |n: u8| format!("a product keeps every place, here up to {n}");
     let twelve = "a division is a `decimal` with up to 12 places";
     for (value, why) in [
-        ("price * fee", product(4)),
-        ("$a * $a", product(4)),
         ("price * 1.5", product(3)),
         ("price * rate", product(6)),
         ("price * rate * rate", product(10)),
-        ("(price + 1) * fee", product(4)),
         ("rate", "`rate` is a `decimal(4)`".into()),
         ("price + rate", "`rate` is a `decimal(4)`".into()),
     ] {
@@ -1135,7 +1142,23 @@ fn a_refused_decimal_says_where_it_came_from() {
         assert_eq!(says("price", value), want, "{value}");
     }
     // A slot without places has only the whole number to round to.
-    assert_eq!(says("n", "price * fee"), product(4) + &to("int", 0));
+    for (field, value, slot, n) in [
+        ("price", "price * fee", "money(2)", 2),
+        ("price", "(price + 1) * fee", "money(2)", 2),
+        ("price", "$a * $a", "money(2)", 2),
+        ("price", "$y * fee", "money(2)", 2),
+        ("yen", "yen * yen * $n", "money", 0),
+        ("n", "price * fee", "int", 0),
+    ] {
+        assert_eq!(
+            says(field, value),
+            format!(
+                "a money times a money is a plain number, so it does not land in `{slot}` on \
+                 its own, whatever its places. Write `round(x, {n})` to store it"
+            ),
+            "{value}"
+        );
+    }
     assert_eq!(
         says("n", "round(price * fee, 2)"),
         format!("`round(x, 2)` is a `decimal(2)`{}", to("int", 0))

@@ -138,7 +138,7 @@ op addItem($price: money(2)) =
 - Neither the program nor a variable nor an `ordo revert` flag spells it. `ordo revert` uses the default, so it refuses.
 - Until it has one, write the amount you want with an ordinary command.
 
-A money times a count is a money. A money times a rate, or divided by anything, is a `decimal` in major units. It lands back in a money field as it is when its type has no more places than the field, and through an explicit rounding when it has more. `price * 0.08` has 4 places, and a division has 12.
+A money times a count is a money. A money times a rate, or divided by anything, is a `decimal` in major units. It lands back in a money field as it is when its type has no more places than the field, and through an explicit rounding when it has more. `price * 0.08` has 4 places, and a division has 12. A money times a money is a plain number: it always needs a `round` to land in a money or an `int`.
 
 ```ordo
 op addTax($i: id) =

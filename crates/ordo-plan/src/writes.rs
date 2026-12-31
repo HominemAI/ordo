@@ -941,10 +941,14 @@ fn check_money(
         Site::Range(cond) => ordo_schema::routine::visit_cond(cond, &mut visit),
     }
     // A decimal that fits a money or an `int` by its places meets the rest of
-    // the binder's rules here (money of other places in the same choice).
+    // the binder's rules here (money of other places in the same choice), and
+    // so does a money times a money.
     if let (Site::Value(f, value), Some(e)) = (site, schema.entity(entity)) {
         asks |= matches!(f.ty.value_ty(), ScalarTy::Money(_) | ScalarTy::Int)
-            && unconverted_decimal(value, &named_in(e, op)).is_some();
+            && (unconverted_decimal(value, &named_in(e, op)).is_some()
+                || rounding::money_degree(value, &|x| {
+                    matches!(named_in(e, op)(x), Some((_, ScalarTy::Money(_))))
+                }) >= 2);
     }
     // Without a money parameter only what every call refuses is refused here:
     // a value that reads a parameter may land for one call and not another

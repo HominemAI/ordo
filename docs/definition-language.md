@@ -209,9 +209,9 @@ duration comparability is ruled below.)
 > How money meets other numbers: an `int` or a literal beside a money is
 > in major units (`price > 30` is $30.00). A money times a count is a money.
 > A money times a money is a decimal at every places value, `money(0)`
-> included (ruled 2026-10-05): `yen * yen` is a `decimal(0)`, which fits a
-> money or an `int` as it is, and `price * price` is a `decimal(4)`, which
-> needs a `round` to land in a `money(2)`.
+> included, and it is a plain number, not an amount. It lands in no money or
+> `int` slot without a `round`, even where its places fit (ruled 2026-10-05):
+> `yen * yen` is a `decimal(0)` and needs one, as `price * price` does.
 > A money times a decimal, divided by anything, averaged, or passed to
 > `round`/`floor`/`ceil` is read in major units (`price * 0.01` at places
 > 2), so `round(price * 0.08, 2)` is a tax to the cent and lands in a
@@ -286,7 +286,9 @@ decimal in such a slot is a **compile error**, class `implicit_rounding`.
 decimal with no more places than the slot stores as it is: a `decimal(2)` lands
 in a `money(2)` or a `money(3)`, and a `decimal(0)` in an `int`. The types
 decide, not the value: a `decimal(4)` that holds 0.50 today does not land in a
-`money(2)`, because it may hold 0.0825 tomorrow.
+`money(2)`, because it may hold 0.0825 tomorrow. A money times a money is the
+exception: whatever its places, it needs a `round` to land in a money or an
+`int`.
 
 | Step | What happens to the places |
 |---|---|

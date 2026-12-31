@@ -1711,9 +1711,27 @@ fn write_value_as(
              aggregate over — DL §11 declines inter-row computation",
         ));
     }
+    let decimal_into_whole = matches!(bound.ty(), ScalarTy::Decimal(_))
+        && matches!(declared, ScalarTy::Money(_) | ScalarTy::Int);
+    // Two moneys multiply to a plain number, which no money or `int` takes on
+    // its own at any places (ruled 2026-10-05).
+    let is_money = |x: &Expr| match x {
+        Expr::Path { segments, .. } if segments.len() == 1 => schema
+            .entity(entity)
+            .and_then(|e| e.field(&segments[0].name))
+            .is_some_and(|f| matches!(f.ty.value_ty(), ScalarTy::Money(_))),
+        Expr::Param { name, .. } => money(name).is_some(),
+        _ => false,
+    };
+    if decimal_into_whole && rounding::money_degree(value, &is_money) >= 2 {
+        return Err(err(
+            "implicit_rounding",
+            span,
+            rounding::message(&rounding::DecimalFrom::Moneys, declared),
+        ));
+    }
     if as_numbers
-        && matches!(bound.ty(), ScalarTy::Decimal(_))
-        && matches!(declared, ScalarTy::Money(_) | ScalarTy::Int)
+        && decimal_into_whole
         && !matches!(&bound, BExpr::Fn { name, .. } if name == "round")
         && !is_numeric_lit(&bound)
     {

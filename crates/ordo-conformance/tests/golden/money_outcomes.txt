@@ -119,9 +119,9 @@ price | p0 - $y | register money_places_mismatch
 price | $a + p2 | 2000
 price | $a * $b | register implicit_rounding
 price | p2 * p2 | register implicit_rounding
-price | p0 * p0 | 4900
+price | p0 * p0 | register implicit_rounding
 price | p2 * $a | register implicit_rounding
-price | $y * p2 | 9000
+price | $y * p2 | register implicit_rounding
 price | $d * $a | register implicit_rounding
 price | p2 * rate | register implicit_rounding
 price | p0 * rate | register implicit_rounding
@@ -208,7 +208,7 @@ yen | p0 - $y | -2
 yen | $a + p2 | register money_places_mismatch
 yen | $a * $b | register implicit_rounding
 yen | p2 * p2 | register implicit_rounding
-yen | p0 * p0 | 49
+yen | p0 * p0 | register implicit_rounding
 yen | p2 * $a | register implicit_rounding
 yen | $y * p2 | register implicit_rounding
 yen | $d * $a | register implicit_rounding
@@ -386,7 +386,7 @@ n | p0 - $y | -2
 n | $a + p2 | register param_type_mismatch
 n | $a * $b | register implicit_rounding
 n | p2 * p2 | register implicit_rounding
-n | p0 * p0 | 49
+n | p0 * p0 | register implicit_rounding
 n | p2 * $a | register implicit_rounding
 n | $y * p2 | register implicit_rounding
 n | $d * $a | register implicit_rounding
@@ -558,14 +558,14 @@ price | $y + d2 | 1025
 yen | d2 | register implicit_rounding
 yen | $g | register implicit_rounding
 yen | d2 * 2 | register implicit_rounding
-yen | $y * $y | 81
+yen | $y * $y | register implicit_rounding
 yen | floor(d2) | 1
 yen | cond(q > 9 -> 1, d2) | register implicit_rounding
-yen | p0 * $y * 2 | 126
+yen | p0 * $y * 2 | register implicit_rounding
 n | d2 | register implicit_rounding
 n | $g | register implicit_rounding
 n | d2 * 2 | register implicit_rounding
-n | $y * $y | 81
+n | $y * $y | register implicit_rounding
 n | floor(d2) | 1
 n | cond(q > 9 -> 1, d2) | register implicit_rounding
 m3 | $g | 1250

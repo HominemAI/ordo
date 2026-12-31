@@ -191,9 +191,10 @@ fn a_parameter_bound_must_fit_its_places() {
 }
 
 /// Two moneys multiply to a decimal at every places value, bare `money`
-/// (`money(0)`) included (ruled 2026-10-05). The places decide what it lands
-/// in without a conversion the author writes (ruled 2026-12-31): 0 fit any
-/// money, and 4 do not fit a `money(2)`.
+/// (`money(0)`) included, and the product lands in no money or `int` slot
+/// without a conversion the author writes (ruled 2026-10-05), even where its
+/// places fit. Before, `yen * yen` typed `money(0)` while `price * price`
+/// typed a decimal.
 #[test]
 fn a_money_times_a_money_is_a_decimal_at_every_places_value() {
     let cents = q("items[t: price * price]");
@@ -203,8 +204,21 @@ fn a_money_times_a_money_is_a_decimal_at_every_places_value() {
 
     let e = rhs("price * price", ScalarTy::Money(2)).expect_err("cents squared");
     assert_eq!(e.code, "implicit_rounding");
-    rhs("price * price", ScalarTy::Money(4)).expect("4 places fit 4");
-    rhs("yen * yen", ScalarTy::Money(0)).expect("no places fit any");
-    rhs("yen * yen", ScalarTy::Int).expect("and an int");
+    for (value, slot) in [
+        ("price * price", ScalarTy::Money(4)),
+        ("yen * yen", ScalarTy::Money(0)),
+        ("yen * yen", ScalarTy::Int),
+        ("yen * price", ScalarTy::Money(2)),
+        ("-(yen * 2) * yen", ScalarTy::Money(0)),
+        ("yen * 0.5 * yen", ScalarTy::Money(2)),
+    ] {
+        let f = rhs(value, slot).expect_err(value);
+        assert_eq!(e.code, f.code, "one refusal for every places value");
+        assert!(f.message.contains("a money times a money is"), "{f:?}");
+    }
+    // The author's conversion lands it, as it does at places 2, and a
+    // `decimal` field takes the number it is.
+    rhs("round(yen * yen)", ScalarTy::Money(0)).expect("rounded");
+    rhs("yen * yen", ScalarTy::Decimal(0)).expect("a number");
     rhs("round(yen * yen)", ScalarTy::Money(0)).expect("rounded");
 }

@@ -12,6 +12,8 @@ pub enum DecimalFrom {
     Product(Option<u8>),
     Division,
     Average,
+    /// A money times a money ([`money_degree`]).
+    Moneys,
     /// A field or a parameter as written (`rate`, `$rate`), and its places.
     Named(String, u8),
     /// `round(x, n)`: still a decimal, of `n` places.
@@ -23,6 +25,15 @@ pub enum DecimalFrom {
 /// The refusal of a decimal in `slot`.
 pub fn message(from: &DecimalFrom, slot: ScalarTy) -> String {
     let why = match from {
+        // Its places may fit. What it counts is not money (ruled 2026-10-05).
+        DecimalFrom::Moneys => {
+            return format!(
+                "a money times a money is a plain number, so it does not land in `{}` on its \
+                 own, whatever its places. Write `round(x, {})` to store it",
+                slot.spelled(),
+                slot.places().unwrap_or(0),
+            )
+        }
         DecimalFrom::Product(Some(p @ 1..)) => {
             format!("a product keeps every place, here up to {p}")
         }
@@ -49,6 +60,30 @@ pub fn message(from: &DecimalFrom, slot: ScalarTy) -> String {
         slot.spelled(),
         slot.places().unwrap_or(0),
     )
+}
+
+/// How many moneys `e` multiplies together: 1 for an amount, 2 for the square
+/// of one, 0 for a number and for what the author converted (`round(x, 2)`).
+pub fn money_degree(e: &Expr, is_money: &dyn Fn(&Expr) -> bool) -> i32 {
+    let of = |x: &Expr| money_degree(x, is_money);
+    match e {
+        Expr::Neg { expr, .. } => of(expr),
+        Expr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::Mul => of(lhs).saturating_add(of(rhs)),
+            BinOp::Div => of(lhs).saturating_sub(of(rhs)),
+            BinOp::Add | BinOp::Sub => of(lhs).max(of(rhs)),
+        },
+        Expr::FnCall { name, args, .. } => match name.name.as_str() {
+            "least" | "greatest" | "coalesce" | "mod" | "abs" => {
+                args.iter().map(of).max().unwrap_or(0)
+            }
+            _ => 0,
+        },
+        Expr::Cond { arms, else_, .. } => {
+            arms.iter().map(|a| of(&a.value)).fold(of(else_), i32::max)
+        }
+        _ => i32::from(is_money(e)),
+    }
 }
 
 /// What made `e` a decimal. A division inside a product is the division: it

@@ -77,7 +77,11 @@ export interface UseOpPages<R = Row> {
   readonly stale: boolean;
   /** Fetch the next page. No-op once `hasMore` is false. */
   readonly more: () => void;
-  /** Drop the cursor and start again from page one. */
+  /**
+   * Drop the rows and the cursor, and start again from page one: `more()`
+   * reads it. A read in flight is let go, so no answer asked for before the
+   * restart is shown after it.
+   */
   readonly restart: () => void;
   /**
    * Page to exhaustion: stops only on a missing `next`. The rows so far show
@@ -121,21 +125,53 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
   const onDevice = answer.plan.use;
   const signal = useLive(op, params, enabled && !onDevice, options, refine);
 
-  const [state, setState] = useState<PageState<R>>(() => emptyPageState<R>());
+  const [state, setShown] = useState<PageState<R>>(() => emptyPageState<R>());
   const [loading, setLoading] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const [restarted, setRestarted] = useState<Refusal | null>(null);
   const [error, setError] = useState<OrdoNetworkError | null>(null);
 
   const key = useMemo(() => JSON.stringify([params ?? null, refine ?? null]), [params, refine]);
+  // The listing as last set, which a render may not have shown yet. A read
+  // that ends and starts the next one in the same turn needs this one.
   const stateRef = useRef(state);
-  stateRef.current = state;
-  const busy = useRef(false);
+  const setState = useCallback((next: PageState<R>) => {
+    stateRef.current = next;
+    setShown(next);
+  }, []);
+  /** The read in flight, or `null`. An answer to any other read is dropped. */
+  const reading = useRef<object | null>(null);
 
   const call = useMemo(() => ({ params: params ?? {}, refine }), [params, refine]);
 
   const dirty = useRef(false);
   const reloadRef = useRef<() => void>(() => undefined);
+
+  /** The read `mine` ended. A signal that arrived meanwhile is owed one more. */
+  const finish = useCallback((mine: object) => {
+    if (reading.current !== mine) return;
+    reading.current = null;
+    setLoading(false);
+    if (dirty.current) {
+      dirty.current = false;
+      reloadRef.current();
+    }
+  }, []);
+
+  /**
+   * Start the listing again from nothing. A read in flight was asked before
+   * this, so its answer may be older than the write that led here, or belong
+   * to other params: it is let go, and does not hold up the next read.
+   */
+  const startAgain = useCallback(() => {
+    reading.current = null;
+    dirty.current = false;
+    setState(emptyPageState<R>());
+    setLoading(false);
+    setRefusal(null);
+    setRestarted(null);
+    setError(null);
+  }, [setState]);
 
   /** A revoking refusal empties the listing and, on a synced op, the device. */
   const revoked = useCallback(
@@ -144,22 +180,23 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
       setState(emptyPageState<R>());
       if (deviceCopy && isSyncable(op)) void deviceCopy.revokeOp(op.op);
     },
-    [deviceCopy, op],
+    [deviceCopy, op, setState],
   );
 
   /** A read that got no answer is the hook's `error`; anything else is a bug and stays thrown. */
-  const failed = useCallback((e: unknown) => {
+  const failed = useCallback((e: unknown, mine: object) => {
     if (!(e instanceof OrdoNetworkError)) throw e;
-    setError(e);
+    if (reading.current === mine) setError(e);
   }, []);
 
   const more = useCallback(() => {
-    if (onDevice || busy.current || !stateRef.current.hasMore) return;
-    busy.current = true;
+    if (onDevice || reading.current || !stateRef.current.hasMore) return;
+    const mine = (reading.current = {});
     setLoading(true);
     void (async () => {
       try {
         const step = await nextPage<R>(client, opName, stateRef.current, call);
+        if (reading.current !== mine) return;
         setError(null);
         setState(step.state);
         if (step.status === 'restart') {
@@ -174,17 +211,12 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
           setRefusal(null);
         }
       } catch (e) {
-        failed(e);
+        failed(e, mine);
       } finally {
-        busy.current = false;
-        setLoading(false);
-        if (dirty.current) {
-          dirty.current = false;
-          reloadRef.current();
-        }
+        finish(mine);
       }
     })();
-  }, [client, opName, call, onDevice, revoked, failed]);
+  }, [client, opName, call, onDevice, revoked, failed, finish, setState]);
 
   /**
    * A live invalidation: read again what is already on screen. The same
@@ -194,22 +226,24 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
    */
   const reload = useCallback(() => {
     if (onDevice) return;
-    if (busy.current) {
+    if (reading.current) {
       // A fetch is in flight. One more pass after it covers every signal
       // that arrived meanwhile, however many there were.
       dirty.current = true;
       return;
     }
     if (stateRef.current.pagesFetched === 0) return;
-    busy.current = true;
+    const mine = (reading.current = {});
     void (async () => {
       try {
         const pages = Math.max(1, stateRef.current.pagesFetched);
         const step = await collectAll<R>(client, opName, { ...call, maxPages: pages });
+        if (reading.current !== mine) return;
         setError(null);
         if (step.status === 'page') {
           // The same rows keep the array on screen (L4).
-          setState((old) => (sameRows(old.rows, step.state.rows) ? { ...step.state, rows: old.rows } : step.state));
+          const old = stateRef.current.rows;
+          setState(sameRows(old, step.state.rows) ? { ...step.state, rows: old } : step.state);
           setRefusal(null);
         } else if (step.status === 'restart') {
           setState(step.state);
@@ -219,32 +253,23 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
           revoked(step.refusal);
         }
       } catch (e) {
-        failed(e);
+        failed(e, mine);
       } finally {
-        busy.current = false;
-        if (dirty.current) {
-          dirty.current = false;
-          reloadRef.current();
-        }
+        finish(mine);
       }
     })();
-  }, [client, opName, call, onDevice, revoked, failed]);
+  }, [client, opName, call, onDevice, revoked, failed, finish, setState]);
   reloadRef.current = reload;
 
-  const restart = useCallback(() => {
-    setState(emptyPageState<R>());
-    setRefusal(null);
-    setRestarted(null);
-    setError(null);
-  }, []);
+  const restart = startAgain;
 
   const exhaust = useCallback(
     (maxPages?: number, options: ExhaustOptions = {}) => {
       if (onDevice) return;
       // One walk at a time: a page or a reload in flight would interleave
       // with it and append rows twice (M4).
-      if (busy.current) return;
-      busy.current = true;
+      if (reading.current) return;
+      const mine = (reading.current = {});
       setLoading(true);
       void (async () => {
         try {
@@ -254,8 +279,11 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
             ...(options.signal ? { signal: options.signal } : {}),
             ...(options.publishEvery ? { publishEvery: options.publishEvery } : {}),
             // The rows so far show while the walk goes on.
-            onProgress: (so) => setState(so),
+            onProgress: (so) => {
+              if (reading.current === mine) setState(so);
+            },
           });
+          if (reading.current !== mine) return;
           setError(null);
           setState(step.state);
           if (step.status === 'restart') setRestarted(step.refusal);
@@ -264,24 +292,26 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
             revoked(step.refusal);
           } else setRefusal(null);
         } catch (e) {
-          failed(e);
+          failed(e, mine);
         } finally {
-          busy.current = false;
-          setLoading(false);
+          finish(mine);
         }
       })();
     },
-    [client, opName, call, onDevice, revoked, failed],
+    [client, opName, call, onDevice, revoked, failed, finish, setState],
   );
 
   // A parameter change is a different listing, so the cursor from the old one
   // is meaningless — carrying it over would seek into another result set.
+  // Only a change: strict mode runs effects twice on mount, and starting
+  // again then would let go of the first page with nothing to ask for it.
+  const listed = useRef(`${opName}:${key}`);
   useEffect(() => {
-    setState(emptyPageState<R>());
-    setRefusal(null);
-    setRestarted(null);
-    setError(null);
-  }, [key, opName]);
+    const id = `${opName}:${key}`;
+    if (listed.current === id) return;
+    listed.current = id;
+    startAgain();
+  }, [key, opName, startAgain]);
 
   const first = useRef('');
   const beforeOpen = useRef(false);

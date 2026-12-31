@@ -16,7 +16,7 @@
  */
 
 import { createElement, type ReactNode } from 'react';
-import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { act, create, type ReactTestRenderer, type TestRendererOptions } from 'react-test-renderer';
 import { DescriptorClient, type DescriptorClientOptions } from '../src/client.js';
 import { OrdoProvider, type OrdoProviderProps } from '../src/hooks/context.js';
 import { iface } from './harness.js';
@@ -277,7 +277,13 @@ export async function mount<T>(hook: () => T, props: Omit<OrdoProviderProps, 'ch
   }
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(createElement(OrdoProvider, props, createElement(Probe)));
+    // A concurrent root, as `createRoot` makes in a page: a state update is
+    // rendered later, not inside the call. The renderer's default root renders
+    // at once, which hides a hook that reads its state too early.
+    renderer = create(createElement(OrdoProvider, props, createElement(Probe)), {
+      createNodeMock: () => null,
+      unstable_isConcurrent: true,
+    } as TestRendererOptions);
   });
   return {
     result,

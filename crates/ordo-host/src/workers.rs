@@ -1512,7 +1512,7 @@ impl KeysReseal {
             pool: &ctx.pool,
             keys: ctx.keys.as_ref(),
             schema,
-            space: space,
+            space,
             chunk: self.chunk,
             stores: self.stores.as_deref(),
         };

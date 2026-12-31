@@ -627,66 +627,44 @@ through `keystore::write_sealed`, over the envelope that was read. The
 `keys.reseal` job takes the spaces with an open pass in turn, one chunk per
 tick. Before, it stepped the deployment's own space only.
 
-#### K4: a tenant with a database of its own (planned, not built)
+#### K4: a tenant with a database of its own (built 2026-12-31)
 
-Today `ordo keys destroy` refuses for such a tenant, and `ordo keys status`
-prints `?` for its rows. This is what lifts both. Size L.
+`ordo keys status`, `rotate`, `reseal` and `destroy` cover such a tenant, and so
+does the `keys.reseal` job.
 
-**What is true in the code now**
+**How it works**
 
-- The keys are in `$keycustody` in the control database. The rows are in the
-  tenant's database, which has no such table.
-- `key_stands` answers yes in a database with no custody table
-  (`keystore.rs`, `CUSTODY_HERE_SQL`). So nothing stops a stalled write from
-  landing under a destroyed key there. It is safe only because destroy refuses.
-- `Reseal` takes one pool, for the rows, the pass table and the values Ordo
-  keeps.
-- The CLI can already reach a tenant's database: `tenant_pool` in
-  `ordo-cli/src/deployment/connect.rs`, used by `restore`. The host reaches
-  each through `PoolResolver::targets()`, as the `blob.gc` job does.
-
-**Columns of a pinned or evolving version: confirmed, they were not counted**
-
-- `sealed_columns` reads one schema. The CLI gives it the active version's
-  (`keys.rs`, `deployed_schema`), and the job the version it serves.
-- A change that seals a field fills `<field>$seal` beside the plaintext while
-  the version before is still active (`schema_apply/seal.rs`, `seal_step`).
-  The active version calls the field plaintext, so its values were in no count.
-- A sealed column that a later version dropped stays as an orphan until its
-  drop date. It was in no count either.
-- A tenant pinned to another version has the same gap, by that version's
-  schema. Today destroy refuses for it, because it has its own database.
-- **Closed for destroy, 2026-12-30.** `reseal::undeclared` reads the database's
-  catalog and counts every `bytea` column of an entity table that the schema
-  does not declare. Destroy refuses and names the column. `status` shows it.
-- **Still open: moving them.** A pass needs the entity and field the value was
-  sealed at. `$seals` holds both for a change under way, and `$orphans` for a
-  column let go. To check first: what a value is bound to after an entity or
-  field rename.
-
-**Steps, in this order**
-
-1. **A fence in the tenant's database.** One row per space: the lowest epoch
-   that may still be written. Every write of a value sealed outside its
-   transaction reads it `FOR KEY SHARE` and refuses an older envelope as a
-   conflict. This is `key_stands` for a database with no custody table, in the
-   same function, so its callers do not change.
-2. **Two pools in the engine.** `Reseal` gets the tenant's pool for the rows
-   and the control pool for `own`. The pass rows of the 4 row populations are
-   in the tenant's database, because the cursor commits with its chunk.
-3. **The schema of the tenant's version.** Read the version the tenant's
-   database records (`spacedb::recorded_version`) and load that program from
-   the registry. If it cannot be read or loaded, the answer is "cannot count".
-4. **The job.** The leader walks the targets that have an open pass. One chunk
-   per tenant per turn, with the turns `keys.reseal` has now.
-5. **The CLI.** `status`, `rotate`, `reseal` and `destroy` open the tenant's
-   pool through `tenant_pool`.
-6. **Destroy, in this order.** Wait for every server to read the keys. Raise
+1. **A fence in the tenant's database** (`$keyfence`, `keystore::raise_fence`).
+   One row per space: the lowest epoch that may still be written. `key_stands`
+   reads it, in the same function that reads the key's row where the keys are.
+2. **Two pools in the engine** (`reseal::Databases`). The pass rows of the 4 row
+   populations are in the tenant's database, because the cursor commits with
+   its chunk. The control database has a row for each: `pending` is owed,
+   `running` was handed over, and the end is written back.
+3. **The schema of the tenant's version** (`reseal::Programs`): the version its
+   database records, loaded from the registry. If that fails the answer is
+   "cannot count".
+4. **The columns come from the database's catalog**, declared or not. So the
+   column a change fills and one a version let go are counted and moved. The
+   binding is the table, the field and the row: a sealed field and its entity
+   cannot be renamed. An envelope opens at no other place, so one that does not
+   open there is passed over and keeps the epoch.
+5. **Destroy, in this order.** Wait for every server to read the keys. Raise
    the fence in the tenant's database and commit. Wait for the transactions
-   open in the tenant's database and in the control database. Count in both.
-   Delete the key in the control database, with its row locked before the
-   count. A crash after the fence leaves the key: only writes under an epoch
-   already replaced are refused, and the command can run again.
+   open in both. Count in both. Delete the key in the control database, with
+   its row locked before the count. A crash after the fence leaves the key:
+   only writes under an epoch already replaced are refused, and the command can
+   run again. `reseal::destroy` refuses where the fence is not up.
+
+**What is not as this plan first said**
+
+- A write reads the fence without `FOR KEY SHARE`. Destroy waits, after the
+  fence is committed, for every transaction that was open. One that read the
+  row before is among them, and one that begins after sees it.
+- The columns are found by the catalog and by opening each value. `$seals` and
+  `$orphans` are not read, so a column neither names is found too.
+- The most rows per chunk is 10000 and the longest pause 1 hour. Both are on
+  the settings that were there.
 
 **Credentials**
 
@@ -721,21 +699,25 @@ prints `?` for its rows. This is what lifts both. Size L.
   of them counts a skip.
 - A pod that ends in the middle of a chunk leaves the cursor where it was.
 - An older version of Ordo in a rolling deploy does not know the fence. The
-  wait for servers already names a node of an older version. Destroy has to
-  refuse while one runs.
+  wait for servers names a node of any released version before this, and
+  destroy refuses while one runs.
 - A physical replica or a backup of the tenant's database keeps the old
   envelopes. The date destroy prints covers it, as for the control database.
 
-**Tests that say it is done**
+**Tests**
 
-- A tenant with its own database: rotate, let the job run, destroy, and every
-  value opens.
-- A write that stalled past the destroy lands nothing in the tenant's database.
-- With 1 of 2 tenants' databases away, the other's pass completes, and status
-  says "cannot count" for the first.
-- A tenant pinned to the version before: its sealed columns are counted by its
-  own version.
-- A field in the middle of being sealed: its values move.
+- `ordo-exec/tests/reseal.rs`:
+  `a_tenants_own_database_is_counted_by_epoch_and_version`,
+  `a_tenants_values_move_and_resume_and_the_old_epoch_goes`,
+  `a_value_set_during_a_tenants_pass_is_not_overwritten`,
+  `two_replicas_move_each_of_a_tenants_values_once`,
+  `sealed_columns_of_other_versions_are_moved`,
+  `a_tenants_database_with_no_known_version_is_not_counted`.
+- `ordo-host/tests/reseal.rs`:
+  `the_job_moves_a_tenants_own_rows_and_names_one_that_is_away`.
+- `ordo-cli/tests/keys.rs`:
+  `a_tenants_database_that_cannot_be_counted_keeps_every_epoch`,
+  `an_epoch_of_a_tenant_with_its_own_database_is_destroyed_once_it_is_empty`.
 
 ---
 

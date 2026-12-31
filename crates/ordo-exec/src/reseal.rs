@@ -566,8 +566,8 @@ async fn enqueue_one(
     now: u64,
 ) -> Result<bool, PoolError> {
     let rows = pool
-            .rows(&format!(
-                "INSERT INTO \"{RESEAL_TABLE}\" (\"space\", \"from_epoch\", \"to_epoch\", \
+        .rows(&format!(
+            "INSERT INTO \"{RESEAL_TABLE}\" (\"space\", \"from_epoch\", \"to_epoch\", \
                  \"population\", \"state\", \"reason\", \"started_at\", \"advanced_at\") \
                  VALUES ({s}, {from}, {to}, {p}, 'pending', {reason}, {now}, {now}) \
                  ON CONFLICT (\"space\", \"from_epoch\", \"population\") DO UPDATE SET \
@@ -576,11 +576,11 @@ async fn enqueue_one(
                    \"advanced_at\" = EXCLUDED.\"advanced_at\" \
                  WHERE \"{RESEAL_TABLE}\".\"state\" IN ('done', 'blocked') \
                  RETURNING \"population\"",
-                s = sql_lit(&space.0),
-                p = sql_lit(p.as_str()),
-                reason = sql_lit(reason),
-            ))
-            .await?;
+            s = sql_lit(&space.0),
+            p = sql_lit(p.as_str()),
+            reason = sql_lit(reason),
+        ))
+        .await?;
     Ok(!rows.is_empty())
 }
 

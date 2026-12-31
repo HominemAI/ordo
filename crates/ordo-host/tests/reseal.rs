@@ -960,6 +960,118 @@ async fn reseal_job_over(
     .expect("the supervisor starts")
 }
 
+/// The job reaches each tenant's own database. One whose database is away is
+/// set aside and named, with what Ordo keeps of it moved and its pass open. The
+/// other's rows move, and its pass ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_job_moves_a_tenants_own_rows_and_names_one_that_is_away() {
+    use ordo_exec::{migrate, registry, route, spacedb};
+    const DB: &str = "ordo_rt_reseal_tenants";
+    const THEIRS: &str = "ordo_rt_reseal_tenants_clean";
+    let own = own_values(DB).await;
+    let (pool, keys) = (&own.pool, &own.keys);
+    let tenant = deployment_ready(THEIRS).await;
+    spacedb::ensure_table(pool).await.expect("$spacedb");
+    let to = pg_cfg(DB);
+    for (space, db) in [(&own.clean, THEIRS), (&own.home, "ordo_rt_reseal_no_such")] {
+        let to = spacedb::DbAttachment {
+            host: to.host.clone(),
+            port: to.port,
+            user: to.user.clone(),
+            db: db.into(),
+            credential: "$deployment".into(),
+            custody: spacedb::DbCustody::PlatformManaged,
+            attached_at: 1,
+            attached_by: "user:ada".into(),
+        };
+        spacedb::attach(pool, space, &to).await.expect("attached");
+    }
+    // The version the tenant's database is at, stored by the deployment.
+    registry::ensure_tables(pool).await.expect("$artifacts");
+    let artifact = registry::Artifact {
+        version: "v_theirs".into(),
+        artifact: "{}".into(),
+        source: include_str!("../../ordo-conformance/fixtures/market.ordo").into(),
+        ddl: String::new(),
+        applied_at: ordo_commandlog::Timestamp(1),
+        actor: "dev:ada".into(),
+    };
+    registry::store(pool, &artifact).await.expect("stored");
+    tenant.rows(migrate::MIGRATIONS_DDL).await.expect("table");
+    tenant
+        .rows(
+            "INSERT INTO \"$migrations\" (\"kind\", \"to_version\", \"actor\", \"at\", \
+                   \"changes\", \"ddl\", \"phase\") \
+                 VALUES ('create', 'v_theirs', 'dev:ada', 1, '', '', 'applied')",
+        )
+        .await
+        .expect("a version");
+    let lease = keys.release(&own.clean, Purpose::Write, "seed").unwrap();
+    let handle = keys.mint_sealed_ref(&lease, 1).unwrap();
+    let sealed = keys
+        .seal_at(&lease, "orders", "memo", Anchor::Row("ord_1"), b"theirs")
+        .unwrap();
+    tenant
+        .rows(&ordo_crypto::sealed::insert_sql(
+            &own.clean,
+            &handle,
+            1,
+            "orders",
+            "memo",
+            "row:ord_1",
+            "cg_seed",
+            &sealed,
+        ))
+        .await
+        .expect("seeded");
+    for space in [&own.clean, &own.home] {
+        let new = reseal::enqueue_rotation(pool, keys.as_ref(), space, "test", now()).await;
+        assert_eq!(new.expect("rotates"), 2);
+    }
+
+    let pools = route::AttachedPools::new(
+        pool.clone(),
+        pool.clone(),
+        pg_cfg(DB),
+        Arc::new(route::Installed::new().as_configured("$deployment")),
+    );
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = reseal_job_over(DB, pool, keys.clone(), metrics, 8, Arc::new(pools)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let theirs = reseal::unfinished(pool, &own.clean).await.expect("passes");
+        let kept = reseal::own_left(pool, keys.as_ref(), &own.home, 1).await;
+        if theirs.is_empty() && kept.expect("counted").is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{theirs:?}: {}",
+            sup.health()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let health = sup.health()["keys.reseal"].to_string();
+    sup.shutdown(Duration::from_secs(5)).await;
+    assert!(health.contains(&format!("\"{SPACE}\"")), "{health}");
+    assert!(!health.contains("\"clean\""), "{health}");
+
+    let row = tenant
+        .rows(&ordo_crypto::sealed::lookup_sql(&own.clean, &handle))
+        .await
+        .unwrap();
+    let stored = ordo_crypto::sealed::payload_of(&row[0]).unwrap();
+    assert_eq!(stored.epoch, 2);
+    let mut open = reseal::unfinished(pool, &own.home).await.expect("passes");
+    open.retain(|r| r.population != reseal::Population::Own);
+    assert_eq!(open.len(), 4, "{open:?}");
+    let refused = reseal::destroy(pool, &own.schema, keys.as_ref(), &own.home, 1).await;
+    assert!(
+        matches!(refused, Err(reseal::ResealError::RowsElsewhere { .. })),
+        "{refused:?}"
+    );
+}
+
 /// A blocked pass is on the gauges whichever space it is of. Only the
 /// deployment's own was, so a tenant's showed nowhere but in that tenant's
 /// `ordo keys status`. Once the tenant is erased its pass rows go and its

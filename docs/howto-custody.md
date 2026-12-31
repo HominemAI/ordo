@@ -164,7 +164,7 @@ A destroyed epoch reaches the servers by the same notice and the same refresh.
 
 ### Watch the pass
 
-The `keys.reseal` worker runs on every deployment, leader-only, and moves one chunk per tick (`ORDO_RESEAL_CHUNK` rows, default 256; `ORDO_RESEAL_PAUSE_MS` between chunks, default 250). The spaces with an open pass take turns, so one whose pass fails does not hold up the others. It needs no write barrier: writes always seal under the newest epoch, and every update the pass makes is a compare-and-set on the old envelope bytes, so a row written while the pass runs is skipped rather than overwritten.
+The `keys.reseal` worker runs on every deployment, leader-only, and moves one chunk per tick (`ORDO_RESEAL_CHUNK` rows, default 256, from 1 to 10000; `ORDO_RESEAL_PAUSE_MS` between chunks, default 250, from 0 to 3600000). The spaces with an open pass take turns, so one whose pass fails does not hold up the others. It needs no write barrier: writes always seal under the newest epoch, and every update the pass makes is a compare-and-set on the old envelope bytes, so a row written while the pass runs is skipped rather than overwritten.
 
 ```
 ordo keys status --direct --space acme --as ops:ada ...
@@ -184,7 +184,7 @@ A pass is complete when every count for the old epoch is zero. The rows' own val
 ordo keys reseal --direct --space acme --as ops:ada ...
 ```
 
-enqueues a pass for every retired epoch that still holds anything and has no open pass, targeted at the current epoch. Run it after `rotate` if a pass was lost, after `blobgc` has retired old object pairs to give a `blocked` pass another sweep, or on a deployment where an epoch was minted before this worker existed. It is idempotent: a second run enqueues nothing.
+enqueues a pass for every retired epoch that still holds anything, or that could not be counted, and has no open pass, targeted at the current epoch. Run it after `rotate` if a pass was lost, after `blobgc` has retired old object pairs to give a `blocked` pass another sweep, or on a deployment where an epoch was minted before this worker existed. It is idempotent: a second run enqueues nothing.
 
 ### Destroy an epoch
 
@@ -208,22 +208,30 @@ It also refuses while a value Ordo keeps for itself is under the epoch, and name
 
 If no key opens such a value, it names the row and says how to replace it. In `$secrets`, `$rehearsal_key` and `$clone_key` no row says whose it is, so a damaged one there keeps the epoch of that number in every space.
 
-It refuses too while a column that the active version does not declare holds a value that begins with the epoch's number, as sealed values do, and names the column. A change that is still sealing a field makes such a column, and so does a sealed field that a version let go, until it is pruned. A let-go column of plain bytes can look the same. No pass moves these yet. Finish or cancel the change, or prune the column, and run it again.
+It refuses too while a column that the active version does not declare holds a value that begins with the epoch's number, as sealed values do, and names the column. A change that is still sealing a field makes such a column, and so does a sealed field that a version let go, until it is pruned. A let-go column of plain bytes can look the same. The pass moves the values that are sealed and passes over the rest, and then ends `blocked`. For what stays, finish or cancel the change, or prune the column, and run it again.
 
 The token names the space and the epoch, so a command copied from another space refuses. With the token, the wrapped DEK is deleted, and every envelope still sealed under it anywhere (a captured copy, an old backup) can never be opened again: this is the post-compromise recovery the envelope design exists for, and the same property that makes losing key material unrecoverable. The destruction is recorded in the space's security-event stream.
 
 ### A tenant with a database of its own
 
-Counting and re-sealing a tenant's own database is not built yet ([the plan](plan-production-ops.md), K4). The keys are in the control database and such a tenant's rows are not, so these commands cannot tell what is still under an old epoch. What Ordo keeps for the tenant, its sign-in connections, is in the control database, and is counted and moved. Each command says so and names the tenant's database:
+The keys are in the control database and such a tenant's rows are in its own. The commands and the `keys.reseal` worker open both:
 
-| Command | What it does for such a tenant |
+- **Counting.** The columns are those of the tenant's own database, read by the version that database says it is at. So a tenant pinned to another version is counted by its own.
+- **Moving.** The worker takes the tenants in turn, one chunk each. The progress is stored in the tenant's database, in the transaction of the chunk.
+- **Destroying.** Before it counts, `destroy` tells the tenant's database to refuse every write under the old epoch. Then it waits for the transactions open in both databases. A write that comes later stores nothing and can be sent again.
+
+The command needs the tenant's credential where it runs. A tenant attached under a label of its own needs `ORDO_TENANT_CREDENTIALS`, and the refusal names the label.
+
+**When the tenant's database cannot be read**, or the deployment does not store the version it is at, nothing in it is counted. That is never a 0:
+
+| Command | What it does then |
 |---|---|
-| `status` | lists the epochs, counts what Ordo keeps, prints `?` for the rows, and never says `destroyable` |
-| `reseal` | enqueues a pass for what Ordo keeps. Refuses when there is none |
-| `destroy` | refuses, and destroys nothing |
-| `rotate` | mints the next epoch, enqueues a pass for what Ordo keeps, and says it cannot count the rows |
+| `status` | prints `?` for the rows and why, and never says `destroyable` |
+| `rotate` | mints the next epoch and enqueues the pass. The worker moves the rows once the database answers |
+| `reseal` | enqueues a pass for every retired epoch |
+| `destroy` | refuses, names the database and destroys nothing. No flag goes past it |
 
-New writes seal under the epoch `rotate` minted. The pass does not move the tenant's rows. Keep every epoch: the old ones are still needed to read the rows.
+The worker sets that tenant aside, names it on `/health/deep`, and tries it again at least every `ORDO_WORKER_TENANT_RETRY_MAX_SECS`. The other tenants go on.
 
 ### What the pass never does
 

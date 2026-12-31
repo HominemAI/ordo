@@ -1579,9 +1579,8 @@ impl KeysReseal {
             nothing_left(ctx, space);
             return Ok(());
         };
-        let left =
-            reseal::left_to_move(rows.at(ctx), &rows.schema, ctx.keys.as_ref(), space, from)
-                .await?;
+        let left = reseal::left_to_move(rows.at(ctx), &rows.schema, ctx.keys.as_ref(), space, from)
+            .await?;
         for (p, n) in &left {
             ctx.metrics.gauge(
                 crate::metrics::RESEAL_REMAINING,

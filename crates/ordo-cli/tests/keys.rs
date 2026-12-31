@@ -534,6 +534,7 @@ fn rotate_status_and_destroy_walk_the_epoch_lifecycle() {
         .expect("an empty schema");
     let engine = ordo_exec::reseal::Reseal {
         pool: &pool,
+        tenant: None,
         keys: &p,
         schema: &schema,
         space: &space,
@@ -810,6 +811,8 @@ impl OwnDatabase {
                 "$artifacts",
                 "$activations",
                 "$nodes",
+                "$migrations",
+                "$keyfence",
             ] {
                 pg.exec(&format!(r#"DROP TABLE IF EXISTS "{table}""#)).ok();
             }
@@ -895,11 +898,56 @@ impl OwnDatabase {
         deployment::run("keys", &args(&v))
     }
 
-    /// The report names the tenant and its database, and says that the count
-    /// is not built and nothing changed.
+    /// Record in the tenant's database that it is at the program `source`, and
+    /// store that program in the control database.
+    fn at_version(&self, rt: &tokio::runtime::Runtime, source: &str) {
+        use ordo_exec::{migrate, registry, Pool};
+        rt.block_on(async {
+            let control = Pool::connect(Self::cfg(&self.control))
+                .await
+                .expect("control");
+            registry::ensure_tables(&control).await.expect("$artifacts");
+            let stored = registry::Artifact {
+                version: "v_theirs".into(),
+                artifact: "{}".into(),
+                source: source.into(),
+                ddl: String::new(),
+                applied_at: ordo_commandlog::Timestamp(1),
+                actor: "user:ada".into(),
+            };
+            registry::store(&control, &stored).await.expect("stored");
+            let tenant = Pool::connect(Self::cfg(&self.own)).await.expect("tenant");
+            for sql in [
+                migrate::MIGRATIONS_DDL,
+                "INSERT INTO \"$migrations\" (\"kind\", \"to_version\", \"actor\", \"at\", \
+                   \"changes\", \"ddl\", \"phase\") \
+                 VALUES ('create', 'v_theirs', 'user:ada', 1, '', '', 'applied')",
+            ] {
+                tenant.rows(sql).await.expect("a version");
+            }
+        });
+    }
+
+    /// Point the directory at a database that is not there.
+    fn is_away(&mut self, rt: &tokio::runtime::Runtime) {
+        let gone = format!("{}_gone", self.own);
+        rt.block_on(async {
+            let control = ordo_exec::Pool::connect(Self::cfg(&self.control)).await;
+            let sql = format!("UPDATE \"$spacedb\" SET \"db\" = '{gone}'");
+            control.expect("control").rows(&sql).await.expect("moved");
+        });
+        self.own = gone;
+    }
+
+    /// The report names the tenant and its database, and says that nothing in
+    /// it was counted.
     fn says_why(&self, report: &str) {
-        let (own, unbuilt) = (self.own.as_str(), "is not built yet");
-        for needle in ["`acme`", own, unbuilt, "Nothing was changed"] {
+        for needle in [
+            "`acme`",
+            &self.own,
+            "could not be counted",
+            "Keep every epoch",
+        ] {
             assert!(report.contains(needle), "{needle}: {report}");
         }
     }
@@ -911,80 +959,142 @@ impl Drop for OwnDatabase {
     }
 }
 
-/// `destroy` counted what is still sealed in the control database only, so
-/// for a tenant with its own it answered "nothing under it" over live data
-/// and destroyed the key. It refuses instead, and the value still opens.
+/// A tenant's own database that does not answer, or whose version is not
+/// known: every command names it and none counts 0 there. `status` calls no
+/// epoch destroyable, `rotate` and `reseal` enqueue the pass that is then owed,
+/// and `destroy` refuses. The value still opens.
 #[test]
-fn destroy_refuses_a_tenant_whose_rows_are_in_its_own_database() {
+fn a_tenants_database_that_cannot_be_counted_keeps_every_epoch() {
     use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
-    let t = OwnDatabase::new("own_destroy");
-    let refused = t.keys("destroy", &["--epoch", "1", "--confirm", "acme:1"]);
+    let mut t = OwnDatabase::new("own_away");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    for away in [false, true] {
+        if away {
+            t.is_away(&rt);
+        }
+        let status = t.keys("status", &[]);
+        assert_eq!(status.code, 0, "{}", status.report);
+        assert!(!status.report.contains("destroyable"), "{}", status.report);
+        for needle in ["epochs   1, 2", "?", "cannot count the tenant's rows"] {
+            assert!(status.report.contains(needle), "{}", status.report);
+        }
+        t.says_why(&status.report);
+        let refused = t.keys("destroy", &["--epoch", "1", "--confirm", "acme:1"]);
+        assert_eq!(refused.code, 1, "{}", refused.report);
+        assert!(
+            refused.report.contains("was not destroyed"),
+            "{}",
+            refused.report
+        );
+        t.says_why(&refused.report);
+    }
+    let rotated = t.keys("rotate", &["--reason", "again"]);
+    assert_eq!(rotated.code, 0, "{}", rotated.report);
+    assert!(
+        rotated.report.contains("rotated  2 -> 3"),
+        "{}",
+        rotated.report
+    );
+    assert!(!rotated.report.contains("payloads"), "{}", rotated.report);
+    t.says_why(&rotated.report);
+    let control = rt
+        .block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(&t.control)))
+        .expect("control");
+    rt.block_on(control.rows(r#"DELETE FROM "$reseal""#))
+        .expect("no pass");
+    let enqueued = t.keys("reseal", &[]);
+    assert_eq!(enqueued.code, 0, "{}", enqueued.report);
+    for needle in ["epoch 1: pass enqueued", "epoch 2: pass enqueued"] {
+        assert!(enqueued.report.contains(needle), "{}", enqueued.report);
+    }
+    t.says_why(&enqueued.report);
 
     let p = t.provider();
     let lease = p
         .release(&SpaceId("acme".into()), Purpose::Read, "check")
         .expect("lease");
-    assert_eq!(
-        p.open_at(&lease, "orders", "memo", Anchor::Row("ord_1"), &t.sealed)
-            .expect("the tenant's live value still opens"),
-        b"live",
-    );
-    assert_eq!(refused.code, 1, "{}", refused.report);
-    t.says_why(&refused.report);
+    let live = p.open_at(&lease, "orders", "memo", Anchor::Row("ord_1"), &t.sealed);
+    assert_eq!(live.expect("the tenant's live value still opens"), b"live");
 }
 
-/// `reseal` answered "nothing to re-seal" for the same tenant.
+/// Over a tenant's own database: `status` counts it, `destroy` refuses with the
+/// count, and once the pass has moved it, waits for a transaction open in that
+/// database and destroys the epoch.
 #[test]
-fn reseal_refuses_a_tenant_whose_rows_are_in_its_own_database() {
-    let t = OwnDatabase::new("own_reseal");
-    let refused = t.keys("reseal", &[]);
+fn an_epoch_of_a_tenant_with_its_own_database_is_destroyed_once_it_is_empty() {
+    use ordo_crypto::SpaceId;
+    let t = OwnDatabase::new("own_destroy");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    t.at_version(&rt, "");
+    let standing = |report: &str| {
+        let line = report.lines().find(|l| l.starts_with("  1 "));
+        line.unwrap_or_else(|| panic!("{report}")).to_string()
+    };
+    let status = t.keys("status", &[]);
+    let line = standing(&status.report);
+    assert_eq!(line.split_whitespace().nth(1), Some("1"), "{line}");
+    let destroy = |extra: &[&str]| {
+        let mut args = vec!["--epoch", "1", "--confirm", "acme:1"];
+        args.extend(extra);
+        t.keys("destroy", &args)
+    };
+    let refused = destroy(&[]);
+    assert_eq!(refused.code, 1, "{}", refused.report);
     assert!(
-        !refused.report.contains("nothing to re-seal"),
+        refused.report.contains("1 payloads still under epoch 1"),
         "{}",
         refused.report
     );
-    assert_eq!(refused.code, 1, "{}", refused.report);
-    t.says_why(&refused.report);
-}
 
-/// `status` called the same tenant's old epoch "destroyable". It still says
-/// which epochs there are, and that it cannot count what is under them.
-#[test]
-fn status_counts_nothing_for_a_tenant_whose_rows_are_in_its_own_database() {
-    let t = OwnDatabase::new("own_status");
+    let pool = |db: &str| {
+        rt.block_on(ordo_exec::Pool::connect(OwnDatabase::cfg(db)))
+            .expect("a pool")
+    };
+    let (control, own) = (pool(&t.control), pool(&t.own));
+    let schema = ordo_schema::build(&ordo_syntax::parse_program("").expect("parses"))
+        .expect("an empty schema");
+    let (keys, space) = (t.provider(), SpaceId("acme".into()));
+    let engine = ordo_exec::reseal::Reseal {
+        pool: &control,
+        tenant: Some(&own),
+        keys: &keys,
+        schema: &schema,
+        space: &space,
+        chunk: 8,
+        stores: None,
+    };
+    let mut steps = Vec::new();
+    while steps.last() != Some(&ordo_exec::reseal::Step::Idle) {
+        assert!(steps.len() < 20, "{steps:?}");
+        steps.push(rt.block_on(engine.step(1)).expect("a step"));
+    }
     let status = t.keys("status", &[]);
-    assert!(!status.report.contains("destroyable"), "{}", status.report);
-    assert_eq!(status.code, 0, "{}", status.report);
-    for needle in ["current  epoch 2", "epochs   1, 2"] {
-        assert!(
-            status.report.contains(needle),
-            "{needle}: {}",
-            status.report
-        );
-    }
-    t.says_why(&status.report);
-}
+    assert!(
+        standing(&status.report).contains("destroyable"),
+        "{}",
+        status.report
+    );
 
-/// `rotate` printed "payloads 0, columns 0" for the same tenant, over a live
-/// value. It rotates, and says that it cannot count there.
-#[test]
-fn rotate_says_it_cannot_count_a_tenant_whose_rows_are_in_its_own_database() {
-    let t = OwnDatabase::new("own_rotate");
-    let rotated = t.keys("rotate", &["--reason", "again"]);
-    assert_eq!(rotated.code, 0, "{}", rotated.report);
-    for needle in ["rotated  2 -> 3", "not counted", &t.own, "Keep every epoch"] {
-        assert!(
-            rotated.report.contains(needle),
-            "{needle}: {}",
-            rotated.report
-        );
-    }
-    assert!(!rotated.report.contains("payloads"), "{}", rotated.report);
+    let open = rt.block_on(own.begin()).expect("a transaction");
+    rt.block_on(open.rows("SELECT 1")).expect("open");
+    let held = destroy(&["--no-wait"]);
+    assert_eq!(held.code, 1, "{}", held.report);
+    assert!(
+        held.report.contains(&format!("in `{}`", t.own)),
+        "{}",
+        held.report
+    );
+    rt.block_on(open.rollback()).expect("over");
+
+    let gone = destroy(&[]);
+    assert_eq!(gone.code, 0, "{}", gone.report);
+    let left = rt.block_on(ordo_exec::keystore::epochs(&control, &space));
+    assert_eq!(left.expect("epochs"), [2]);
 }
 
 /// What Ordo keeps sealed for such a tenant is in the control database. `status`
-/// counts it by kind beside the rows it cannot count, `reseal` enqueues it, and
-/// neither ever calls the old epoch destroyable.
+/// counts it by kind beside rows it cannot count, `reseal` enqueues it, and
+/// neither calls the old epoch destroyable.
 #[test]
 fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed() {
     use ordo_crypto::{Anchor, KeyProvider, Purpose, SpaceId};
@@ -1034,6 +1144,7 @@ fn ordos_own_values_of_a_tenant_with_its_own_database_are_counted_and_resealed()
     let rotated = t.provider();
     let engine = ordo_exec::reseal::Reseal {
         pool: &control,
+        tenant: None,
         keys: &rotated,
         schema: &schema,
         space: &space,

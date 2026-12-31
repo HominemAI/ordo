@@ -1214,7 +1214,10 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         }
         Some(_) => {}
     }
-    let waited = match s.rt.block_on(nothing_seals_under(&s, rows.tenant.as_ref(), epoch, limit)) {
+    let waited = match s
+        .rt
+        .block_on(nothing_seals_under(&s, rows.tenant.as_ref(), epoch, limit))
+    {
         Ok(line) => line,
         Err(why) => return Outcome::failed(why),
     };

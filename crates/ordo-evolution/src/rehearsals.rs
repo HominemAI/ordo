@@ -572,13 +572,13 @@ pub async fn own_key(
         let sealed = keys
             .seal_at(&lease, KEY_ENTITY, KEY_FIELD, Anchor::Row("1"), &seed)
             .map_err(custody)?;
-        pool.rows(&format!(
+        let insert = format!(
             "INSERT INTO \"$rehearsal_key\" (\"id\", \"public\", \"sealed\", \"at\") \
              VALUES (1, {}, {}, {at}) ON CONFLICT DO NOTHING",
             sql_lit(&hex(fresh.verifying_key().as_bytes())),
             ordo_crypto::sealed::bytea_lit(&sealed)
-        ))
-        .await?;
+        );
+        ordo_exec::keystore::write_sealed(pool, &home_id, &sealed, &insert).await?;
     }
     // Read back: a replica that made one at the same moment may have won.
     let rows = read().await?;

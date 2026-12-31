@@ -151,26 +151,27 @@ impl SecurityKeyStore {
     }
 
     /// Keep `(key_id, sealed)` unless a row is already there.
-    async fn insert(&self, key_id: &str, sealed: &str, at: u64) -> Result<(), StoreFault> {
+    async fn insert(&self, key_id: &str, sealed: &[u8], at: u64) -> Result<(), StoreFault> {
         match self.0.as_ref() {
             Backend::Memory(m) => {
                 let mut m = m.lock().expect("security key memory");
                 if m.is_none() {
-                    *m = Some((key_id.to_string(), sealed.to_string()));
+                    *m = Some((key_id.to_string(), ordo_crypto::hex(sealed)));
                 }
                 Ok(())
             }
             Backend::Pg(pool) => {
-                pool.rows(&format!(
+                let insert = format!(
                     r#"INSERT INTO "$securitykey" ("name", "key_id", "sealed", "made_at")
                        VALUES ({n}, {k}, {s}, {at})
                        ON CONFLICT ("name") DO NOTHING"#,
                     n = sql_lit(ROW),
                     k = sql_lit(key_id),
-                    s = sql_lit(sealed),
-                ))
-                .await
-                .map_err(fault)?;
+                    s = sql_lit(&ordo_crypto::hex(sealed)),
+                );
+                ordo_exec::keystore::write_sealed(pool, &system(), sealed, &insert)
+                    .await
+                    .map_err(fault)?;
                 Ok(())
             }
         }
@@ -264,14 +265,12 @@ fn system() -> SpaceId {
     SpaceId(crate::provision::SYSTEM_SPACE.to_string())
 }
 
-fn seal(keys: &dyn KeyProvider, seed: &[u8; 32]) -> Result<String, SecurityKeyError> {
+fn seal(keys: &dyn KeyProvider, seed: &[u8; 32]) -> Result<Vec<u8>, SecurityKeyError> {
     let lease = keys
         .release(&system(), Purpose::Write, "security-checkpoint-key")
         .map_err(|_| SecurityKeyError::Custody("could not be sealed: no key was released"))?;
-    let sealed = keys
-        .seal_at(&lease, ENTITY, FIELD, Anchor::Row(ROW), seed)
-        .map_err(|_| SecurityKeyError::Custody("could not be sealed"))?;
-    Ok(sealed.iter().map(|b| format!("{b:02x}")).collect())
+    keys.seal_at(&lease, ENTITY, FIELD, Anchor::Row(ROW), seed)
+        .map_err(|_| SecurityKeyError::Custody("could not be sealed"))
 }
 
 fn open(

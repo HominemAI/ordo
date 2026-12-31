@@ -58,6 +58,7 @@
 
 use ordo_exec::SecurityLogTx;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ordo_crypto::master;
 use ordo_crypto::KeyProvider;
@@ -65,6 +66,7 @@ use ordo_exec::keystore::{self, PgKeyStore};
 use ordo_exec::reseal;
 use ordo_exec::{Pool, PoolConfig};
 
+use crate::deploy_wait;
 use crate::deployment::{Flags, Outcome};
 
 /// The loss table, printed by every command that creates or moves key
@@ -479,6 +481,8 @@ const LIFECYCLE_FLAGS: &[&str] = &[
     "--reason",
     "--epoch",
     "--confirm",
+    "--wait-secs",
+    "--no-wait",
 ];
 
 fn open_session(flags: &Flags, cfg: PoolConfig) -> Result<Session, Outcome> {
@@ -495,8 +499,13 @@ fn open_session(flags: &Flags, cfg: PoolConfig) -> Result<Session, Outcome> {
         .enable_all()
         .build()
         .map_err(|e| Outcome::failed(format!("runtime: {e}\n")))?;
+    // `destroy` counts on one connection while another holds the key's row.
+    let counting = PoolConfig {
+        size: cfg.size.max(2),
+        ..cfg.clone()
+    };
     let pool = rt
-        .block_on(Pool::connect(cfg.clone()))
+        .block_on(Pool::connect(counting))
         .map_err(|e| Outcome::failed(format!("database: {e}\n")))?;
     // The pass table and the payload tables: the counts read them, and a
     // deployment that has never booted has none of them yet. Both DDLs
@@ -733,11 +742,30 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         Err(e) => return Outcome::failed(format!("{e}\n")),
     };
     let old = new - 1;
-    let left = match s
-        .rt
-        .block_on(reseal::remaining(&s.pool, &schema, &s.space, old))
-    {
-        Ok(v) => v,
+    let pass = match s.rt.block_on(reseal::countable(&s.pool, &s.space)) {
+        Ok(()) => match s
+            .rt
+            .block_on(reseal::remaining(&s.pool, &schema, &s.space, old))
+        {
+            Ok(left) => format!(
+                "pass     enqueued: payloads {}, columns {}, blobrefs {}, objects {}\n{}\
+                 note     the deployment's keys.reseal worker moves them; \
+                 `ordo keys status --space {}` reports progress\n",
+                left.payloads,
+                left.columns,
+                left.blobrefs,
+                left.objects,
+                note.map(|n| format!("note     {n}\n")).unwrap_or_default(),
+                s.space.0,
+            ),
+            Err(e) => return Outcome::failed(format!("counting epoch {old}: {e}\n")),
+        },
+        Err(reseal::ResealError::RowsElsewhere { space, db }) => format!(
+            "pass     not counted: the rows of `{space}` are in its own database `{db}`, and \
+             this command reads only the database the keys are in\n\
+             note     re-sealing a tenant's own database is not built yet, so what is under \
+             epoch {old} stays there. Keep every epoch\n"
+        ),
         Err(e) => return Outcome::failed(format!("counting epoch {old}: {e}\n")),
     };
     let recorded = s.rt.block_on(record_custody(
@@ -748,18 +776,9 @@ fn rotate(flags: Flags, cfg: PoolConfig) -> Outcome {
         &format!("epoch_rotated {old}->{new} reason={reason}"),
     ));
     Outcome::ok(format!(
-        "space    {}\nrotated  {old} -> {new}\nreason   {reason}\npass     enqueued: \
-         payloads {}, columns {}, blobrefs {}, objects {}\n{}as       {}\naudit    {recorded}\n\
-         note     the deployment's keys.reseal worker moves them; \
-         `ordo keys status --space {}` reports progress\n",
-        s.space.0,
-        left.payloads,
-        left.columns,
-        left.blobrefs,
-        left.objects,
-        note.map(|n| format!("note     {n}\n")).unwrap_or_default(),
-        s.actor,
-        s.space.0,
+        "space    {}\nrotated  {old} -> {new}\nreason   {reason}\n{pass}as       {}\n\
+         audit    {recorded}\n",
+        s.space.0, s.actor,
     ))
 }
 
@@ -864,6 +883,10 @@ fn reseal_cmd(flags: Flags, cfg: PoolConfig) -> Outcome {
 ///
 /// The gate itself refuses a tenant whose rows are in a database of its own,
 /// which it cannot count.
+///
+/// Before the key goes it waits until nothing can still be written under it
+/// ([`nothing_seals_under`]), so that a script may run this right after the
+/// re-seal.
 fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
     if let Err(e) = flags.only(LIFECYCLE_FLAGS) {
         return Outcome::usage(e);
@@ -871,6 +894,11 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
     let epoch: ordo_crypto::Epoch = match flags.require("--epoch").map(str::parse) {
         Ok(Ok(n)) => n,
         Ok(Err(_)) => return Outcome::usage("`--epoch` must be a number from 1 to 255".into()),
+        Err(e) => return Outcome::usage(e),
+    };
+    // `--no-wait` looks once, and refuses if it would have to wait.
+    let limit = match deploy_wait::from_flags(&flags) {
+        Ok(limit) => limit.unwrap_or_default(),
         Err(e) => return Outcome::usage(e),
     };
     let s = match open_session(&flags, cfg) {
@@ -881,6 +909,7 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         Ok(v) => v,
         Err(o) => return o,
     };
+    let refusal = |gate: &reseal::Gate| gate_refusal(gate, &s, epoch, note.as_deref());
     let gate = match s.rt.block_on(reseal::destroy_gate(
         &s.pool,
         &schema,
@@ -892,24 +921,8 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         Err(e) => return Outcome::failed(format!("{e}\n")),
     };
     let resealed_at = match gate {
-        reseal::Gate::Current => {
-            return Outcome::failed(format!(
-                "refused: epoch {epoch} is the one new writes seal under in `{}`; \
-                 `ordo keys rotate` first\n",
-                s.space.0
-            ))
-        }
-        reseal::Gate::Refused { population, count } => {
-            return Outcome::failed(format!(
-                "refused: {count} {population} still under epoch {epoch} in `{}`\n  \
-                 run `ordo keys reseal --space {} --as {}` and watch `ordo keys status`\n{}",
-                s.space.0,
-                s.space.0,
-                s.actor,
-                note.map(|n| format!("note     {n}\n")).unwrap_or_default(),
-            ))
-        }
         reseal::Gate::Clear { resealed_at } => resealed_at,
+        held => return Outcome::failed(refusal(&held)),
     };
     let date = resealed_at.map(iso_date);
     let consequence = format!(
@@ -938,8 +951,21 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         }
         Some(_) => {}
     }
-    if let Err(e) = s.provider.destroy_epoch(&s.space, epoch) {
-        return Outcome::failed(format!("{e}\n"));
+    let waited = match s.rt.block_on(nothing_seals_under(&s, epoch, limit)) {
+        Ok(line) => line,
+        Err(why) => return Outcome::failed(why),
+    };
+    // Counted again, now that the count cannot grow.
+    match s.rt.block_on(reseal::destroy(
+        &s.pool,
+        &schema,
+        &s.provider,
+        &s.space,
+        epoch,
+    )) {
+        Ok(reseal::Gate::Clear { .. }) => {}
+        Ok(held) => return Outcome::failed(refusal(&held)),
+        Err(e) => return Outcome::failed(format!("{e}\n")),
     }
     let recorded = s.rt.block_on(record_custody(
         &s.pool,
@@ -949,8 +975,121 @@ fn destroy(flags: Flags, cfg: PoolConfig) -> Outcome {
         &format!("epoch_destroyed {epoch}"),
     ));
     Outcome::ok(format!(
-        "{consequence}destroyed epoch {epoch}\nas        {}\naudit     {recorded}\n",
+        "{consequence}{waited}destroyed epoch {epoch}\nas        {}\naudit     {recorded}\n",
         s.actor
+    ))
+}
+
+/// Why the gate is not clear, as the command says it.
+fn gate_refusal(
+    gate: &reseal::Gate,
+    s: &Session,
+    epoch: ordo_crypto::Epoch,
+    note: Option<&str>,
+) -> String {
+    let space = &s.space.0;
+    match gate {
+        reseal::Gate::Current => format!(
+            "refused: epoch {epoch} is the one new writes seal under in `{space}`; \
+             `ordo keys rotate` first\n"
+        ),
+        reseal::Gate::Refused { population, count } => format!(
+            "refused: {count} {population} still under epoch {epoch} in `{space}`\n  \
+             run `ordo keys reseal --space {space} --as {}` and watch `ordo keys status`\n{}",
+            s.actor,
+            note.map(|n| format!("note     {n}\n")).unwrap_or_default(),
+        ),
+        reseal::Gate::Kept { table, count } => format!(
+            "refused: {count} value(s) in `{table}` are under epoch {epoch} of `{space}`, and \
+             re-sealing does not move them yet. Destroying the epoch would lose them. Keep it\n"
+        ),
+        reseal::Gate::Unreadable { table, count } => format!(
+            "refused: {count} value(s) in `{table}` say epoch {epoch}, and no key of any space \
+             opens them. They may be under this one. Set them again or remove them first\n"
+        ),
+        reseal::Gate::Clear { .. } => String::new(),
+    }
+}
+
+/// Wait until nothing can still be written under `epoch`: every server has
+/// read the keys since the rotation, and every transaction that was open when
+/// the last one had is over ([`reseal::destroy`] says why in that order). The
+/// answer is the line to print; `Err` is the refusal.
+async fn nothing_seals_under(
+    s: &Session,
+    epoch: ordo_crypto::Epoch,
+    limit: Duration,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let refused = |held: Vec<String>, why: &str, fix: &str| {
+        format!(
+            "refused: nothing was destroyed. Waited {} s, and {why}:\n{}  {fix}\n",
+            started.elapsed().as_secs(),
+            held.iter().map(|h| format!("  {h}\n")).collect::<String>()
+        )
+    };
+    // Once, before the first look: a node of an older Ordo is then named.
+    ordo_exec::nodes::ensure_table(&s.pool)
+        .await
+        .map_err(|e| format!("$nodes: {e}\n"))?;
+    let since = keystore::ask_to_read_again(&s.pool, &s.space)
+        .await
+        .map_err(|e| format!("{e}\n"))?;
+    let look = || async {
+        ordo_exec::nodes::keys_behind(&s.pool, since)
+            .await
+            .map_err(|e| format!("the servers could not be read: {e}"))
+    };
+    if let Err(last) = deploy_wait::until(limit, look, Vec::is_empty).await {
+        let nodes = last.as_deref().unwrap_or_default();
+        let mut fix: Vec<String> = Vec::new();
+        if last.is_err() || nodes.iter().any(|n| n.ends_in.is_none()) {
+            fix.push(
+                "restart or stop the servers that answer, or wait longer with `--wait-secs \
+                 <n>`, and run this again"
+                    .into(),
+            );
+        }
+        if let Some(most) = nodes.iter().filter_map(|n| n.ends_in).max() {
+            fix.push(format!(
+                "nothing has to be done about a server that was killed: run this again with \
+                 `--wait-secs {most}`, or in {most} s"
+            ));
+        }
+        let held = match &last {
+            Ok(nodes) => nodes
+                .iter()
+                .map(|n| format!("{}: {}", n.node, n.why))
+                .collect(),
+            Err(e) => vec![e.clone()],
+        };
+        return Err(refused(
+            held,
+            &format!("these servers may still seal under epoch {epoch}"),
+            &fix.join("\n  "),
+        ));
+    }
+    let open = || async {
+        reseal::open_transactions(&s.pool)
+            .await
+            .map_err(|e| format!("the open transactions could not be read: {e}"))
+    };
+    let before = open().await.map_err(|e| format!("{e}\n"))?;
+    let look = || async {
+        let now = open().await?;
+        Ok(before.intersection(&now).cloned().collect::<Vec<_>>())
+    };
+    let left = limit.saturating_sub(started.elapsed());
+    if let Err(last) = deploy_wait::until(left, look, Vec::is_empty).await {
+        return Err(refused(
+            last.unwrap_or_else(|e| vec![e]),
+            &format!("these transactions were open and may have sealed under epoch {epoch}"),
+            "let them finish, or wait longer with `--wait-secs <n>`, and run this again",
+        ));
+    }
+    Ok(format!(
+        "waited    {:.1} s: every server has read the keys since the rotation\n",
+        started.elapsed().as_secs_f64()
     ))
 }
 

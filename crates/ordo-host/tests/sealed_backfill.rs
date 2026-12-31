@@ -324,6 +324,47 @@ async fn a_stored_step_seals_every_row_and_drops_the_plaintext() {
     assert!(releases(&metrics, "reseal").is_empty());
 }
 
+/// **A chunk sealed under a destroyed key is not kept.** `ordo apply --direct`
+/// is a process no server knows of, so `ordo keys destroy` does not wait for
+/// it, and it may hold the old key. The chunk is refused and sealed again
+/// under the key there is. It was stored, and no key opened it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_sealed_under_a_destroyed_key_is_sealed_again() {
+    let (_rpg, registry, tpg, tenant, plan) = setup("ordo_seal_key_gone", &v2()).await;
+    ordo_exec::keystore::ensure_tables(&tenant)
+        .await
+        .expect("custody in the same database");
+    let provider = || -> Arc<dyn KeyProvider> {
+        let store = ordo_exec::keystore::PgKeyStore::open(cfg(&tpg.db)).expect("store");
+        Arc::new(ordo_crypto::LocalKeyProvider::from_master(
+            [7; 32],
+            Box::new(store),
+        ))
+    };
+    let command = provider();
+    for s in SPACES {
+        command.create_space(&SpaceId(s.into())).expect("custody");
+    }
+    let stale = provider();
+    for s in SPACES {
+        let space = SpaceId(s.into());
+        command.rotate(&space, "test").expect("rotates");
+        command.destroy_epoch(&space, 1).expect("destroyed");
+        assert_eq!(stale.current_epoch(&space).expect("custody"), 1);
+    }
+
+    let step = ctx(Some(stale), 100, None);
+    evolve::run_step_with(&registry, &tenant, "tenant-db", &plan, OWNER, &step)
+        .await
+        .expect("the seal runs");
+    let under = "SELECT string_agg(DISTINCT get_byte(body, 0)::text, ',') FROM note";
+    assert_eq!(one(&tpg, under), "2");
+    let keys = provider();
+    for s in SPACES {
+        assert_eq!(open(&keys, &tpg, s, "n119"), format!("secret {s} 119"));
+    }
+}
+
 /// **A seal stopped midway resumes from its cursor**: the plaintext is
 /// kept and the database records the version before until it verifies.
 #[tokio::test(flavor = "multi_thread")]

@@ -445,6 +445,24 @@ A node can serve more than one version at once. The active version is the one an
 - **A stored problem never stops a boot.** If a stored setting no longer fits what is applied, boot logs it, naming the setting, and serves on (owner, 2026-11-02: an upgrade never stops a running deployment).
 - **Per-node health.** `/health/deploy`, read with the deployment owner's token, lists each node with `alsoServing` (versions served beside the active one), `newTenant` (`versions.new_tenant` as that node last read it), and `notLoaded`: each version a pin names that the node could not load, with why. Their tenants are closed on that node until it loads. `loading` lists the versions the node is loading now, apart from the ones it serves.
 
+## Rotating Keys
+
+`ordo keys rotate` and `ordo keys destroy` need no restart. [How to Use Sealed Fields and Key Custody](howto-custody.md#key-rotation-and-crypto-erasure) has the commands.
+
+- **How a server learns of it.** The change notifies every server as it commits. Each server also reads all wrapped keys again every `ORDO_KEYS_REFRESH_SECS` (30 s, from 1 to 3600), so a missed notice costs at most that long.
+- **Values from another server.** A server that meets a value under an epoch it does not hold reads the keys again once before it refuses the value.
+- **If the read fails.** The server goes on with the keys it holds, logs `keys: not read again`, and tries at the next refresh. Once its keys are older than `ORDO_KEYS_MAX_AGE_SECS` (300 s) it still opens what is stored, and refuses to seal with `server_busy` until a read works. Raise the setting, up to a day, to seal through a longer outage.
+- **If the notice connection is lost.** The server opens it again, logs `notices: listening again`, and reads everything it may have missed: keys, deploys, tenants, pins and members. No restart is needed. What it could not read is tried again until it can. `ORDO_LISTEN_CHECK_SECS` (5 s) sets how soon a silent, dead connection is found, and `ORDO_LISTEN_RETRY_MAX_SECS` (30 s) the longest wait between tries.
+- **`ordo keys destroy` is safe in a script.** It can run straight after a re-seal, with no pause of your own, because it makes these checks itself, in this order:
+  1. It asks every server to read the keys again, and waits until each one says it has. A server that is starting reads the keys once more before it seals anything.
+  2. It waits for every transaction that was open in the database at that moment to end.
+  3. It locks the key, counts what is still sealed under it, and deletes it only if that is nothing.
+- **When it refuses.** It exits 1, destroys nothing, and names the servers or the database processes in the way. It says what to do for each: restart or stop a server that answers, let a transaction finish, or give a longer wait with `--wait-secs <n>`. Then run it again. The wait is `ORDO_APPLY_WAIT_SECS` (300 s) unless you give one. `--no-wait` checks once.
+- **After a server was killed.** Its row stays, and a new pod has a name of its own, so a restart does not clear it. The command waits until the keys that server held are too old to seal with: `ORDO_KEYS_MAX_AGE_SECS` (300 s) after its last sign of life. The refusal says how many seconds are left. A server that stopped in the ordinary way removes its row and is not waited for.
+- **Values sealed earlier.** An upload, a stored secret, an authenticator enrolment or a chunk of `ordo apply --direct` checks as it is stored that its key still exists. If the key was destroyed it stores nothing, and the same request can be sent again.
+- **What Ordo keeps sealed for itself.** Stored secrets, authenticator secrets, tenants' sign-in connections and the deployment's own signing and clone keys are not moved by a re-seal yet. `ordo keys destroy` refuses an epoch any of them is under, even if `ordo keys status` calls it destroyable. Keep that epoch. It also refuses while one of those values opens under no key at all, because it cannot tell whose that value is. Set the value again, or remove it.
+- **After `ordo keys rewrap-master`.** Running servers keep working with the master key they started with, and still follow rotations. Give them the new master before their next restart. A tenant made after the re-wrap opens on them only after that restart.
+
 ## Health Endpoints
 
 **`/health/live`**: process liveness.

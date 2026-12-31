@@ -480,6 +480,9 @@ impl BlobPipeline {
         // the row commits (ruled 2026-10-05, `detach-upload-race` ask 2).
         let (store, store_name) = self.stores.current(up.space).await?;
 
+        // Keys too old to seal with refuse here, typed, before the upload
+        // costs an object and an intent.
+        self.keys.sealing()?;
         let lease = self
             .keys
             .release(up.space, Purpose::Write, up.correlation)?;
@@ -689,7 +692,9 @@ impl BlobPipeline {
                     Ok(ct) => Some((Ok(ct), s)),
                     Err(e) => {
                         s.done = true;
-                        Some((Err(BlobError::Refused(e.to_string())), s))
+                        let class = PipelineError::Custody(e.clone()).class();
+                        let failed = BlobError::caused_by("sealing the object", class, e);
+                        Some((Err(failed), s))
                     }
                 }
             }

@@ -6,7 +6,7 @@
 //! never changes silently."*
 //!
 //! Built by the recipe `platform_ops`'s module doc states: a spec in
-//! `specs()`, an arm in `PlatformOps::execute`, `owner_only`, and
+//! `specs()`, a row in `platform_ops/families.rs`, an arm in `execute`, and
 //! `engine.require_step_up` from the registration loop — which the loop
 //! already applies to every platform op, so this one inherits it rather
 //! than opting in. `require_step_up`'s own doc lists **custody

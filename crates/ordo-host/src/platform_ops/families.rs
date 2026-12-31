@@ -5,13 +5,15 @@
 //! # Adding an op to a family
 //!
 //! Add its row in [`Family::ops`]. From the row come whether the name is a
-//! platform op ([`is_platform_op`]), who may call it by default (`gates`), what it
-//! asks a person for ([`situation_of`]), whether it answers on a paused
-//! tenant (`crate::pause`), whether the door refuses an `Idempotency-Key`
-//! (`executor`) and that the binary registers it (`runtime::credentials`).
-//! Then write its spec and its arm where the family's others are. A row with
-//! no spec, a spec with no row, and a read declared as a write each fail a
-//! test.
+//! platform op ([`is_platform_op`]), who may call it by default (`gates`),
+//! what it asks a person for ([`situation_of`]) or that it never asks
+//! ([`never_asks`]), whether it answers on a paused tenant (`crate::pause`),
+//! whether the door refuses an `Idempotency-Key` (`executor`) and what the
+//! deployment must have set up for the binary to register it ([`Needs`],
+//! `runtime::credentials`). Then write its spec and its arm where the
+//! family's others are. A row with no spec, a spec with no row, and a read
+//! declared as a write each fail a test, and `gates.snapshot` holds what a
+//! door grants for each op.
 //!
 //! # Adding a family
 //!

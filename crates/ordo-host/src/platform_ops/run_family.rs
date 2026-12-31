@@ -585,40 +585,6 @@ mod tests {
         "ordo-signin",
     ];
 
-    /// The files that still answer an unknown name in a fallback, as found
-    /// on 2026-12-30. **It only shrinks**: never add a file. An entry whose
-    /// file is converted may stay until the last slice empties the list.
-    const FROZEN: [&str; 28] = [
-        "ordo-evolution/src/evolve.rs",
-        "ordo-evolution/src/orphan_ops.rs",
-        "ordo-evolution/src/rehearsals.rs",
-        "ordo-evolution/src/rollouts.rs",
-        "ordo-evolution/src/tenant_builds.rs",
-        "ordo-evolution/src/window_ops.rs",
-        "ordo-host/src/evolution_ops/branch_ops.rs",
-        "ordo-host/src/evolution_ops/clone_ops.rs",
-        "ordo-host/src/evolution_ops/deploy_ops.rs",
-        "ordo-host/src/fn_runs.rs",
-        "ordo-host/src/secrets.rs",
-        "ordo-host/src/share_ops.rs",
-        "ordo-host/src/signin_ops/admission_ops.rs",
-        "ordo-host/src/signin_ops/consent.rs",
-        "ordo-host/src/signin_ops/credential_ops.rs",
-        "ordo-host/src/signin_ops/identity_ops.rs",
-        "ordo-host/src/signin_ops/invite_ops.rs",
-        "ordo-host/src/signin_ops/member_ops.rs",
-        "ordo-host/src/signin_ops/people_ops.rs",
-        "ordo-host/src/signin_ops/profile_ops.rs",
-        "ordo-host/src/signin_ops/tenant_provider_ops.rs",
-        "ordo-host/src/tenant_ops/release_ops.rs",
-        "ordo-host/src/tenant_touches.rs",
-        "ordo-peer/src/space_grantees.rs",
-        "ordo-signin/src/contact_email.rs",
-        "ordo-signin/src/guess_limits.rs",
-        "ordo-signin/src/session_policy.rs",
-        "ordo-signin/src/tenant_origins.rs",
-    ];
-
     /// The refusals in `source` that say a name "is not a(n) ... op",
     /// "command" or "read" from anywhere but an `ok_or_else`, which is where
     /// the one lookup by name (`ordo_api::op_enum!`) refuses. Comments are
@@ -657,11 +623,10 @@ mod tests {
     /// at run time. With an op enum it does not compile.
     ///
     /// **What this cannot see.** It reads text. A bare `_ =>` that runs
-    /// another op's code says nothing, so it passes here (`quotas.rs` and
-    /// `peer_ops.rs` do that today). So does a refusal in other words
-    /// (`pause.rs`). Those are for the reader of a change.
+    /// another op's code says nothing, so it passes here, and so does a
+    /// refusal in other words. Those are for the reader of a change.
     #[test]
-    fn no_new_family_answers_an_unknown_op_in_a_fallback() {
+    fn no_family_answers_an_unknown_op_in_a_fallback() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = Vec::new();
         for name in CRATES {
@@ -671,9 +636,7 @@ mod tests {
                 let source = std::fs::read_to_string(&path).expect("a source file");
                 let file = path.strip_prefix(&crates).expect("under crates/");
                 let file = file.to_string_lossy().replace('\\', "/");
-                if !FROZEN.contains(&file.as_str()) {
-                    found.extend(fallbacks(&source).into_iter().map(|f| (file.clone(), f)));
-                }
+                found.extend(fallbacks(&source).into_iter().map(|f| (file.clone(), f)));
             }
         }
         assert!(

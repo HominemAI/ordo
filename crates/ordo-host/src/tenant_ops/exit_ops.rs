@@ -7,8 +7,8 @@
 //! only `Role::Owner` for these names.
 //!
 //! **Import is here rather than in a module of its own**, and the reason is
-//! that it is the same act read backwards. It is gated identically, by the
-//! same `owner_only` list. It resolves the same artifact. It is recorded in
+//! that it is the same act read backwards. It is gated identically, by
+//! rows of one op family (`platform_ops/families.rs`). It resolves the same artifact. It is recorded in
 //! the same stream, for the same reason. And it is the second leg of the one
 //! argument the first leg was built for: `licensing.md` says a customer must
 //! be able to get their data out, and a customer who cannot get it back in

@@ -2,7 +2,7 @@
 //! (layer 4) — the two platform ops attestation needs.
 //!
 //! Both follow 8r's recipe exactly: a spec in `ordo_host::platform_ops::specs`,
-//! a name constant here, a role in `owner_only`, a dispatch arm. Neither
+//! a name constant here, a row in the host's op families, an arm in `execute`. Neither
 //! mints a refusal class it did not have to; the two it does mint are
 //! argued below.
 //!

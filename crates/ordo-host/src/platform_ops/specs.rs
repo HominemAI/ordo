@@ -1710,3 +1710,32 @@ fn member_specs() -> Vec<OpSpec> {
         },
     ]
 }
+
+#[cfg(test)]
+mod snapshot_tests {
+    use sha2::{Digest, Sha256};
+
+    /// The whole served list, in order: one line per op with its name, kind,
+    /// parameter names and a hash of every field of the spec. A changed line
+    /// is a changed platform surface; copy the printed list into the fixture
+    /// when the change is meant.
+    #[test]
+    fn specs_match_the_snapshot() {
+        let got: String = super::specs()
+            .iter()
+            .map(|s| {
+                let params: Vec<&str> = s.params.iter().map(|p| p.name.as_str()).collect();
+                let hash: String = Sha256::digest(format!("{s:?}").as_bytes())
+                    .iter()
+                    .take(8)
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                format!("{} {:?} ({}) {hash}\n", s.name, s.kind, params.join(","))
+            })
+            .collect();
+        assert!(
+            got == include_str!("specs.snapshot"),
+            "specs() changed; it is now:\n{got}"
+        );
+    }
+}

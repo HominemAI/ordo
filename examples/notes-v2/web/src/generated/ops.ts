@@ -26,6 +26,7 @@ import {
   spec_notesTagged,
   spec_oneNote,
   spec_pinNote,
+  spec_publicNotes,
   spec_removeAttachment,
   spec_retitleNote,
   spec_revokeNotesAccess,
@@ -719,6 +720,56 @@ export type PinNoteRefusal = Extract<RefusalClass, 'access_denied' | 'access_gua
  */
 export function pinNote(client: OrdoClient, params: PinNoteParams): WriteCall<PinNoteRow, PinNoteRefusal> {
   return new WriteCall(client, spec_pinNote, params);
+}
+
+/**
+ * One row of `publicNotes`.
+ *
+ * Row identity: `notes`. `synthetic_rows` is false.
+ */
+export interface PublicNotesRow {
+  /** `id` */
+  readonly id: Ids.NotesId;
+  /** `text` */
+  readonly title: string;
+  /** `text` */
+  readonly body: string;
+  /** `datetime` */
+  readonly created: string;
+}
+
+/** `publicNotes` takes no parameters. */
+export type PublicNotesParams = Record<never, never>;
+
+/**
+ * The fields a `.where` on `publicNotes` may test.
+ *
+ * One per output in `refine.fields`, typed as the row types it. An open field takes all 8 operators; a sealed one takes `eq` and `in`, because a sealed condition rides the blind index. An output that is not here is not refinable, and naming it does not compile.
+ */
+export interface PublicNotesFields {
+  readonly id: OpenField<'id', Ids.NotesId>;
+  readonly title: OpenField<'title', string>;
+  readonly body: OpenField<'body', string>;
+  readonly created: OpenField<'created', string>;
+}
+
+/**
+ * The refusals `publicNotes` declares.
+ *
+ * The op's own set, not the whole table. The door has refusals that precede any op (`missing_space`, `caller_supplied`, `delegation_required`), so a caught refusal outside this union is not a bug — it is the door speaking before the op did, and `Refusal.declared` says which happened.
+ */
+export type PublicNotesRefusal = Extract<RefusalClass, 'access_denied' | 'invalid_cursor' | 'invalid_refinement' | 'method_mismatch' | 'refinement_unbounded' | 'unknown_param' | 'version_skew'>;
+
+/**
+ * `publicNotes` — read.
+ * Cost class `sql`, rows: <= 100.
+ * Terminates in `.fetch()` / `.live()` / `.pages()`.
+ * `.live()` is **not generated**: the descriptor carries no log position on the read path, so a subscription cannot be ordered against its own first frame. See the package README.
+ * **`unguarded`** — this op bypasses row guards.
+ * Narrow it with `.where(v => …)` and `.pick(…)` before the verb.
+ */
+export function publicNotes(client: OrdoClient): ReadCall<PublicNotesRow, PublicNotesRefusal, PublicNotesFields> {
+  return new ReadCall(client, spec_publicNotes, {});
 }
 
 /**
@@ -2014,8 +2065,8 @@ export type StdRemindersPutParams = {
   readonly note: Ids.NotesId;
   /** `datetime` · fills `reminders.due` */
   readonly due: string;
-  /** `datetime` · fills `reminders.fired` · always written: pass the current value to keep it, or null to write the default (null clears it when the default is null) */
-  readonly fired: string | null;
+  /** `datetime` · fills `reminders.fired` · leave it out to keep the stored value; a new row takes its default or is empty · send null to empty it */
+  readonly fired?: string | null;
 };
 
 /**
@@ -2169,6 +2220,7 @@ export const ops = {
   notesTagged: notesTagged,
   oneNote: oneNote,
   pinNote: pinNote,
+  publicNotes: publicNotes,
   removeAttachment: removeAttachment,
   retitleNote: retitleNote,
   revokeNotesAccess: revokeNotesAccess,

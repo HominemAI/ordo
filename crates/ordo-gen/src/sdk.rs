@@ -744,8 +744,24 @@ fn ops_file(ops: &[Value], entities: &[Value]) -> String {
                 // the default: the key is required, and the caller says
                 // the current value (keep) or `null` (clear) every time.
                 let empties = !required && fill.is_none() && fills_optional(p, entities);
-                let kept = empties && converges(op);
-                if kept {
+                let left = kept_when_left_out(op, p, entities);
+                let keyed = put_needs_value(op, p, entities);
+                let kept = empties && converges(op) && !left && !keyed;
+                if keyed {
+                    notes.push(
+                        "part of the row's key: a put needs a value and cannot empty it"
+                            .to_string(),
+                    );
+                } else if left {
+                    notes.push(
+                        "leave it out to keep the stored value; a new row takes its default \
+                         or is empty"
+                            .to_string(),
+                    );
+                    if empties {
+                        notes.push("send null to empty it".to_string());
+                    }
+                } else if kept {
                     notes.push(
                         "always written: pass the current value to keep it, or null to write \
                          the default (null clears it when the default is null)"
@@ -760,12 +776,12 @@ fn ops_file(ops: &[Value], entities: &[Value]) -> String {
                 s.push_str(&format!(
                     "  readonly {}{}: {t}{};\n",
                     ts::key(pname),
-                    if kept || (required && fill.is_none()) {
+                    if kept || keyed || (required && fill.is_none()) {
                         ""
                     } else {
                         "?"
                     },
-                    if empties { " | null" } else { "" }
+                    if empties && !keyed { " | null" } else { "" }
                 ));
             }
             s.push_str("};\n\n");
@@ -1028,6 +1044,45 @@ fn fills_optional(p: &Value, entities: &[Value]) -> bool {
         .and_then(|e| e["fields"].as_array())
         .and_then(|fs| fs.iter().find(|f| Some(&f["name"]) == fr.get("field")))
         .is_some_and(|f| f["optional"].as_bool().unwrap_or(false))
+}
+
+/// For an optional param of a derived `std.E.put` that fills a field: the
+/// field, and whether it is part of the unique key. `op` and `p` are the
+/// interface descriptor's.
+fn put_field<'a>(op: &Value, p: &Value, entities: &'a [Value]) -> Option<(&'a Value, bool)> {
+    let name = op["op"].as_str().unwrap_or("");
+    if !(name.starts_with("std.") && name.ends_with(".put"))
+        || p["required"].as_bool().unwrap_or(true)
+    {
+        return None;
+    }
+    let field = &p["field_ref"]["field"];
+    let e = entities
+        .iter()
+        .find(|e| e["entity"] == p["field_ref"]["entity"])?;
+    let f = e["fields"]
+        .as_array()?
+        .iter()
+        .find(|f| f["name"] == *field)?;
+    let in_key = e["unique_keys"].as_array().is_some_and(|keys| {
+        keys.iter()
+            .any(|k| k.as_array().is_some_and(|k| k.contains(field)))
+    });
+    Some((f, f["unique"] == true || in_key))
+}
+
+/// Whether leaving `p` out of a derived `put` keeps what a stored row holds
+/// (owner, 2026-12-30): every optional param of a `put`, except one that
+/// fills part of the unique key.
+pub fn kept_when_left_out(op: &Value, p: &Value, entities: &[Value]) -> bool {
+    matches!(put_field(op, p, entities), Some((_, false)))
+}
+
+/// Whether a derived `put` refuses `p` left out or `null`
+/// (`null_key_address`): it fills part of the key and the field has no
+/// default, so the key would be empty and address no row.
+pub fn put_needs_value(op: &Value, p: &Value, entities: &[Value]) -> bool {
+    matches!(put_field(op, p, entities), Some((f, true)) if f["default"].is_null())
 }
 
 /// Whether a write converges an existing row (`converges`,

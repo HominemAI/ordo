@@ -77,6 +77,14 @@ entity kepts (key: kpt) {
   hid:   text sealed = "h"
 }
 
+entity memos (key: mmo) {
+  name:   text unique
+  title:  text
+  memo:   text?
+  hush:   text? sealed
+  parent -> memos?
+}
+
 op keepEach($lines: list of { name: text, title: text }) =
   $lines each ->
     set kepts { name: $lines.name, title: $lines.title }
@@ -410,6 +418,52 @@ async fn a_derived_put_keeps_what_it_is_not_given() {
     // A revert seals a sealed value again, so it is compared opened.
     assert_eq!(e.row("kepts", &id, &KEPT)[..6], stored[..6]);
     assert_eq!(hid(&e, &id), "secret");
+}
+
+/// A put that leaves out an optional field with no default keeps what the
+/// row holds too (owner, 2026-12-30: "we don't overwrite values that
+/// exist"). The row it creates has the field empty, and a `null` given
+/// empties it.
+///
+/// A regression looks like a memo gone after a put that only retitled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_derived_put_keeps_an_optional_field_it_is_not_given() {
+    const COLS: [&str; 4] = ["memo", "hush", "parent", "title"];
+    let e = env("ordo_words_put_optional").await;
+    let g = e.write(r#"std.memos.put($name: "p", $title: "top")"#).await;
+    let parent = g.commands[0].row_id.clone();
+
+    // Nothing stored yet: the fields are empty.
+    let g = e.write(r#"std.memos.put($name: "a", $title: "one")"#).await;
+    let id = g.commands[0].row_id.clone();
+    assert_eq!(g.commands[0].kind, CommandKind::Create);
+    assert_eq!(e.row("memos", &id, &COLS), ["null", "null", "null", "one"]);
+
+    e.write(&format!(
+        r#"std.memos.put($name: "a", $title: "one", $memo: "m", $hush: "secret", $parent: "{parent}")"#
+    ))
+    .await;
+    let stored = e.row("memos", &id, &COLS);
+    assert_eq!(stored[0], "m");
+    assert_ne!(stored[1], "null");
+    assert_eq!(stored[2], parent);
+
+    let g = e.write(r#"std.memos.put($name: "a", $title: "two")"#).await;
+    let c = &g.commands[0];
+    assert_eq!(c.kind, CommandKind::Converge);
+    let now = e.row("memos", &id, &COLS);
+    assert_eq!(now[..3], stored[..3]);
+    assert_eq!(now[3], "two");
+    let before = c.before.as_ref().expect("a before-image");
+    let after = c.after.as_ref().expect("an after-image");
+    for field in ["memo", "parent"] {
+        assert_eq!(before.get(field), after.get(field), "{field}");
+    }
+
+    // A `null` given is a value given.
+    e.write(r#"std.memos.put($name: "a", $title: "two", $memo: null, $hush: null, $parent: null)"#)
+        .await;
+    assert_eq!(e.row("memos", &id, &COLS), ["null", "null", "null", "two"]);
 }
 
 /// The same inside `each`: the rows found keep theirs, the row made takes

@@ -490,6 +490,7 @@ pub fn routine_params(r: &RoutineDecl, now: u64) -> Vec<(String, Expr)> {
 pub(crate) fn now_literal(now: u64, span: ordo_syntax::Span) -> Expr {
     let (y, m, d, hh, mm, ss) = civil(now);
     Expr::DatetimeLit {
+        us: 0,
         y: y as i32,
         m: m as u8,
         d: d as u8,
@@ -515,9 +516,9 @@ pub(crate) fn today_literal(now: u64, span: ordo_syntax::Span) -> Expr {
 ///
 /// Money arrives in minor units and is written back in major units, which
 /// is what a money literal means (27ak), so it lands as the same number of
-/// minor units. A datetime with no fraction becomes a datetime literal; one
-/// with a fraction or an offset other than UTC is passed as the text the
-/// database wrote, which it reads back exactly.
+/// minor units. A datetime becomes a datetime literal, to the microsecond; one
+/// with an offset other than UTC is passed as the text the database wrote,
+/// which it reads back exactly.
 pub fn row_value(
     cell: Option<String>,
     ty: ScalarTy,
@@ -599,18 +600,9 @@ pub fn row_value(
                 _ => return Err(format!("`{s}` is not a date")),
             }
         }
-        ScalarTy::Datetime => match utc_datetime(&s) {
-            Some((y, m, d, hh, mm, ss)) => Expr::DatetimeLit {
-                y,
-                m,
-                d,
-                hh,
-                mm,
-                ss,
-                span,
-            },
-            None => Expr::StrLit { value: s, span },
-        },
+        ScalarTy::Datetime => {
+            Expr::parse_instant(&s, span).unwrap_or(Expr::StrLit { value: s, span })
+        }
         ScalarTy::Duration(unit) => {
             let n: i128 = s.parse().map_err(|_| format!("`{s}` is not a duration"))?;
             let lit = Expr::DurationLit {
@@ -631,29 +623,6 @@ pub fn row_value(
             ))
         }
     })
-}
-
-/// `2026-10-08 09:00:00+00` (or with `T` / `Z`) as its parts, when it is
-/// whole seconds in UTC.
-fn utc_datetime(s: &str) -> Option<(i32, u8, u8, u8, u8, u8)> {
-    let s = s
-        .strip_suffix("+00")
-        .or_else(|| s.strip_suffix("+00:00"))
-        .or_else(|| s.strip_suffix('Z'))?;
-    let (date, time) = s.split_once([' ', 'T'])?;
-    let d: Vec<&str> = date.split('-').collect();
-    let t: Vec<&str> = time.split(':').collect();
-    match (d.as_slice(), t.as_slice()) {
-        ([y, m, d], [hh, mm, ss]) if !ss.contains('.') => Some((
-            y.parse().ok()?,
-            m.parse().ok()?,
-            d.parse().ok()?,
-            hh.parse().ok()?,
-            mm.parse().ok()?,
-            ss.parse().ok()?,
-        )),
-        _ => None,
-    }
 }
 
 /// The call that runs a routine's op: its name, and the parameters the

@@ -891,15 +891,7 @@ pub fn render_default(e: &ordo_syntax::Expr) -> String {
         E::BoolLit { value, .. } => value.to_string(),
         E::NullLit { .. } => "null".into(),
         E::DateLit { y, m, d, .. } => format!("{y:04}-{m:02}-{d:02}"),
-        E::DatetimeLit {
-            y,
-            m,
-            d,
-            hh,
-            mm,
-            ss,
-            ..
-        } => format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"),
+        E::DatetimeLit { .. } => e.instant_text().expect("an instant"),
         E::DurationLit { n, unit, .. } => format!("{n}{}", unit.as_str()),
         E::Param { name, .. } => format!("${name}"),
         E::Path { segments, .. } => segments

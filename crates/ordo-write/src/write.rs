@@ -5650,16 +5650,8 @@ fn eval_expr(e: &Expr, params: &[(String, Expr)], caller: &str) -> Result<Evaled
             gate: CreateVal::Text(format!("{y:04}-{m:02}-{d:02}")),
             sql: format!("DATE '{y:04}-{m:02}-{d:02}'"),
         },
-        Expr::DatetimeLit {
-            y,
-            m,
-            d,
-            hh,
-            mm,
-            ss,
-            ..
-        } => {
-            let at = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z");
+        Expr::DatetimeLit { .. } => {
+            let at = e.instant_text().expect("an instant");
             EvaledVal {
                 sql: format!("TIMESTAMPTZ '{at}'"),
                 gate: CreateVal::Text(at),

@@ -7120,13 +7120,28 @@ fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<
     let outside = || {
         refuse(
             "the result is not a value a literal can write: a date or a datetime runs from the \
-             year 1 to 9999, in whole seconds",
+             year 1 to 9999",
         )
     };
     match from {
         Expr::DateLit { y, m, d, .. } => {
             let (y, m, d) = temporal::shift_date((*y, *m, *d), n, by).ok_or_else(outside)?;
             Ok(Expr::DateLit { y, m, d, span })
+/// A day and the microsecond in it, as a literal.
+fn instant(((y, m, d), us): ((i32, u8, u8), u64), span: Span) -> Expr {
+    let s = us / 1_000_000;
+    Expr::DatetimeLit {
+        y,
+        m,
+        d,
+        hh: (s / 3600) as u8,
+        mm: (s % 3600 / 60) as u8,
+        ss: (s % 60) as u8,
+        us: (us % 1_000_000) as u32,
+        span,
+    }
+}
+
         }
         Expr::DatetimeLit {
             y,
@@ -7137,18 +7152,10 @@ fn fold_shift(t: TimeOp, op: BinOp, l: &BExpr, r: &BExpr, span: Span) -> Result<
             ss,
             ..
         } => {
-            let second = u32::from(*hh) * 3600 + u32::from(*mm) * 60 + u32::from(*ss);
-            let ((y, m, d), s) =
-                temporal::shift_datetime((*y, *m, *d), second, n, by).ok_or_else(outside)?;
-            Ok(Expr::DatetimeLit {
-                y,
-                m,
-                d,
-                hh: (s / 3600) as u8,
-                mm: (s % 3600 / 60) as u8,
-                ss: (s % 60) as u8,
-                span,
-            })
+            let second = u64::from(*hh) * 3600 + u64::from(*mm) * 60 + u64::from(*ss);
+            let us = second * 1_000_000 + u64::from(*us);
+            let at = temporal::shift_datetime((*y, *m, *d), us, n, by).ok_or_else(outside)?;
+            Ok(instant(at, span))
         }
         _ => Err(refuse("this arithmetic does not fold to a constant")),
     }
@@ -7166,6 +7173,7 @@ fn check_prior_sort(q: &mut Query, step: &Step) -> Result<(), SemaError> {
         q.sort.clear();
         q.sort_inherited = false;
         return Ok(());
+            us,
     }
     for srt in &q.sort {
         if !q.outputs.iter().any(|o| o.expr == srt.expr) {
@@ -7983,14 +7991,19 @@ pub fn param_literal(e: &Expr, declared: ScalarTy) -> Result<Expr, SemaError> {
                     declared.spelled()
                 ),
             )
+                // `09:00:00.250Z`: a part of a second, which source does
+                // not write and a caller's clock does.
+                _ if declared == ScalarTy::Datetime => {
+                    Expr::parse_instant(value, span).unwrap_or_else(|| e.clone())
+                }
         })
 }
 
 /// An instant as the text a caller sends it in (`2026-01-31T09:00:00Z`).
 /// None for any other value.
 pub fn instant_text(e: &Expr) -> Option<Expr> {
-    matches!(e, Expr::DatetimeLit { .. }).then(|| Expr::StrLit {
-        value: ordo_schema::diff::render_default(e),
+    e.instant_text().map(|value| Expr::StrLit {
+        value,
         span: e.span(),
     })
 }

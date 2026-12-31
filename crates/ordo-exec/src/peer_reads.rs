@@ -1179,20 +1179,7 @@ fn literal(r: &ExternalRead, field: &str, lit: &Expr) -> Option<Value> {
         (ScalarTy::Date, Expr::DateLit { y, m, d, .. }) => {
             Some(Value::String(format!("{y:04}-{m:02}-{d:02}")))
         }
-        (
-            ScalarTy::Datetime,
-            Expr::DatetimeLit {
-                y,
-                m,
-                d,
-                hh,
-                mm,
-                ss,
-                ..
-            },
-        ) => Some(Value::String(format!(
-            "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"
-        ))),
+        (ScalarTy::Datetime, Expr::DatetimeLit { .. }) => e.instant_text().map(Value::String),
         _ => None,
     }
 }

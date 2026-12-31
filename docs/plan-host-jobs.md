@@ -300,7 +300,7 @@ Board task `seat-marking-is-tried-once`.
 
 - A seat that could not be marked when the account was deleted is written down as a row in `$schedules` (`account.seats:...`).
 - `accounts.seats` tries each after 1 minute, then 2, 4 and on, up to `ORDO_WORKER_RETRY_MAX_SECS`, on the leader, and removes the row once the seat is marked. After `ORDO_WORKER_QUARANTINE_AFTER` tries it writes 1 security event, health is no longer `degraded` for it, and the slow tries go on. The row counts the tries. It needs no account row, so it also works when the account was removed at once.
-- `$jobs` was not used: nothing consumes or removes the `invalidate` rows it already holds.
+- `$jobs` was not used: nothing consumed or removed the `invalidate` rows it held. Since 2026-12-30 no write adds one, and `jobs.sweep` deletes those left.
 - Test: `a_seat_the_delete_could_not_mark_is_marked_by_the_job` (`tests/member_release.rs`).
 
 ### Order

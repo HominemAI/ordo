@@ -555,6 +555,15 @@ Point a Kubernetes readiness probe at this endpoint (see
 - **A deleted tenant's database that cannot be dropped.** The deployment's security events have `deleted-tenant-database-not-dropped <tenant>` when it starts and `deleted-tenant-database-dropped <tenant>` when it is done. A change of leader meanwhile writes the first one again. The tenant is under `not_done` of `tenant.erased` meanwhile.
 - **A process that only runs jobs.** A stale replica leaves traffic when another replica is ready and holds the 4 lists fresh. It does not matter whether that one has had a request. So set `ORDO_TAKES_TRAFFIC=off` on a process that no request is routed to, unless its `ORDO_WORKERS` already leaves out one of the 4 refresh workers. Otherwise the only replica people reach may leave its traffic to it, and nobody is served. The replica that left names the one it left to in its log, in the security events (`left-traffic`) and in `/health/ready`.
 
+### The `$jobs` table
+
+- Up to 2026-12-30 every write left a row in `$jobs`, in the database it wrote to. Nothing read the rows.
+- Writes no longer add one. Live updates are not affected: they always came from Postgres notices.
+- The leader's `jobs.sweep` worker deletes the rows that are there, in every tenant's database, 1000 at a time. It runs when it first leads and then once a day.
+- During a rolling deploy a replica on the older version still adds rows. The next day's pass deletes them.
+- Postgres reuses the space for that table only. `VACUUM FULL "$jobs"` in the database gives it back to the disk. It locks the table, so run it once no replica on the older version is left.
+- If `ORDO_WORKERS` lists the workers by name, add `jobs.sweep` to that list. Without it the old rows stay, and no new ones are added.
+
 ### Scheduled runs that were missed
 
 - A scheduled run that no server started within 300 s of its time (`ORDO_TRIGGERS_CLOCK_LATE_SECS`, 0 to 86400) is recorded as skipped and is not run late. Within that time it still begins.

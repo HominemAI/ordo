@@ -370,7 +370,7 @@ pub async fn claim_deliveries(pool: &Pool, now: u64, n: i64) -> Result<Vec<Deliv
     let rows = pool
         .rows(&format!(
             // A MATERIALIZED CTE so at most `n` are claimed whatever the
-            // plan (`jobs::claim_jobs`).
+            // plan, as `ordo_pool::lease` says.
             "WITH \"next\" AS MATERIALIZED ( \
                SELECT \"space\", \"upto\", \"head\" FROM \"$attestdeliveries\" \
                WHERE NOT \"claimed\" AND \"next_attempt\" <= {now} \

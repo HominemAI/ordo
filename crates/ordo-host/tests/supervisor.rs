@@ -553,6 +553,8 @@ async fn without_a_run_handler_the_runner_does_not_start() {
             .contains("ORDO_BLOB_STORE"),
         "blob.gc is off and the census does not name the variable: {health}"
     );
+    // The rows older versions left in `$jobs` are swept on every deployment.
+    assert_eq!(health["jobs.sweep"]["enabled"], true, "{health}");
     // The checkpoint family is off with the variable named, not absent.
     for w in [
         "commandlog.checkpoint",
@@ -1029,6 +1031,94 @@ async fn leadership_fails_over_between_two_supervisors() {
     );
 
     b.shutdown(Duration::from_secs(5)).await;
+}
+
+// ── jobs.sweep ───────────────────────────────────────────────────────────
+
+/// The rows older versions left in `$jobs` go in one pass, more than one
+/// statement's worth, in the deployment's database and in a tenant's own. A
+/// tenant whose database is gone does not stop the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_left_in_the_jobs_table_are_swept_from_every_database() {
+    use ordo_exec::route::{AttachedPools, Installed};
+    use ordo_exec::spacedb::{self, DbAttachment, DbCustody};
+    use ordo_host::workers::JobsSweep;
+
+    const DB: &str = "ordo_rt_sup_jobs_sweep";
+    const TENANT_DB: &str = "ordo_rt_sup_jobs_sweep_tenant";
+    let (pool, metrics, keys, deployment) = bare(DB).await;
+    let (tenant, ..) = bare(TENANT_DB).await;
+    spacedb::ensure_table(&pool).await.expect("table");
+    let env = PoolConfig::from_env();
+    for (space, db) in [
+        ("a_gone", "ordo_rt_sup_jobs_sweep_gone"),
+        ("b_here", TENANT_DB),
+    ] {
+        let at = DbAttachment {
+            host: env.host.clone(),
+            port: env.port,
+            user: env.user.clone(),
+            db: db.into(),
+            credential: "local".into(),
+            custody: DbCustody::PlatformManaged,
+            attached_at: 1,
+            attached_by: "mem_owner".into(),
+        };
+        spacedb::attach(&pool, &ordo_crypto::SpaceId(space.into()), &at)
+            .await
+            .expect("attached");
+    }
+    let left = 2 * JobsSweep::BATCH + 1;
+    for p in [&pool, &tenant] {
+        p.rows(&format!(
+            "INSERT INTO \"$jobs\" (\"kind\", \"payload\") \
+             SELECT 'invalidate', 'tasks' FROM generate_series(1, {left})"
+        ))
+        .await
+        .expect("an older version's rows");
+    }
+    // One statement deletes no more than it is told to.
+    let first = tenant.empty_jobs(0, 10).await.expect("deletes");
+    assert_eq!(first.0, 10);
+
+    let spaces = ordo_host::spaces::Spaces::routed(
+        deployment.clone(),
+        Arc::new(AttachedPools::new(
+            pool.clone(),
+            pool.clone(),
+            pg_cfg(DB),
+            Arc::new(Installed::new().as_configured("local")),
+        )),
+        ordo_exec::witness::Witness::new(pool.clone()),
+    );
+    let sup = Supervisor::start(
+        pool.clone(),
+        keys,
+        deployment,
+        metrics,
+        ordo_crypto::SpaceId(SPACE.into()),
+        pg_cfg(DB),
+        Plan {
+            workers: vec![Arc::new(JobsSweep {
+                spaces,
+                period: Duration::from_secs(3600),
+            })],
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let ran = wait_for(Duration::from_secs(30), || {
+        sup.health()["jobs.sweep"]["runs"].as_u64() >= Some(1)
+    })
+    .await;
+    assert!(ran, "{}", sup.health());
+    for p in [&pool, &tenant] {
+        let rows = p.rows("SELECT count(*) FROM \"$jobs\"").await.unwrap();
+        assert_eq!(rows[0][0].as_deref(), Some("0"), "{}", sup.health());
+    }
+    assert_eq!(sup.health()["jobs.sweep"]["failures"], 0);
+    sup.shutdown(Duration::from_secs(5)).await;
 }
 
 // ── secevent.retain ──────────────────────────────────────────────────────

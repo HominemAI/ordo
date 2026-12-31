@@ -82,8 +82,18 @@ pub const ACCEPT: &str = "std.deployment.acceptRehearsal";
 /// `evolve.break_glass_secs`, with a recorded reason.
 pub const BREAK_GLASS: &str = "std.deployment.breakGlassRehearsal";
 
+ordo_api::op_enum! {
+    /// Every rehearsal op.
+    enum RehearsalOp {
+        Rehearse => REHEARSE,
+        List => REHEARSALS,
+        Accept => ACCEPT,
+        BreakGlass => BREAK_GLASS,
+    }
+}
+
 /// Every rehearsal op.
-pub const OPS: [&str; 4] = [REHEARSE, REHEARSALS, ACCEPT, BREAK_GLASS];
+pub const OPS: [&str; 4] = RehearsalOp::NAMES;
 
 /// How long a break-glass lets its step run, by default: 1 hour, short,
 /// as the plan names no length. The setting `evolve.break_glass_secs`
@@ -1476,78 +1486,81 @@ pub fn specs() -> Vec<ordo_api::OpSpec> {
         mode_label: None,
         cost: OpCost::default(),
     };
-    vec![
-        spec(
-            REHEARSE,
-            OpKind::Write,
-            vec![
-                param("from", 128, true),
-                param("to", 128, true),
-                // Clones by id or name, comma-separated.
-                param("tenants", 4096, true),
-                param("reason", 4096, true),
-            ],
-            &["rehearsal", "ran"],
-        ),
-        spec(
-            REHEARSALS,
-            OpKind::Read,
-            vec![param("from", 128, false), param("to", 128, false)],
-            &[
-                "env",
-                "key",
-                "readBy",
-                "rehearsals",
-                "accepted",
-                "brokenGlass",
-            ],
-        ),
-        spec(
-            ACCEPT,
-            OpKind::Write,
-            vec![
-                param("from", 128, true),
-                param("to", 128, true),
-                // The caller's own token for staging, from the same
-                // sign-in. Sent there once, never stored.
-                param("fromToken", 8 * 1024, true),
-                param("trustKey", 128, false),
-            ],
-            &[
-                "env",
-                "from",
-                "to",
-                "digest",
-                "key",
-                "keyRecorded",
-                "planStored",
-                "clones",
-                "notReproducible",
-                "release",
-                "rehearsedAt",
-                "warnings",
-            ],
-        ),
-        spec(
-            BREAK_GLASS,
-            OpKind::Write,
-            vec![
-                param("from", 128, true),
-                param("to", 128, true),
-                param("reason", 4096, true),
-            ],
-            &[
-                "env",
-                "from",
-                "to",
-                "digest",
-                "reason",
-                "stagingSaid",
-                "at",
-                "until",
-            ],
-        ),
-    ]
+    RehearsalOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            RehearsalOp::Rehearse => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("from", 128, true),
+                    param("to", 128, true),
+                    // Clones by id or name, comma-separated.
+                    param("tenants", 4096, true),
+                    param("reason", 4096, true),
+                ],
+                &["rehearsal", "ran"],
+            ),
+            RehearsalOp::List => spec(
+                op.name(),
+                OpKind::Read,
+                vec![param("from", 128, false), param("to", 128, false)],
+                &[
+                    "env",
+                    "key",
+                    "readBy",
+                    "rehearsals",
+                    "accepted",
+                    "brokenGlass",
+                ],
+            ),
+            RehearsalOp::Accept => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("from", 128, true),
+                    param("to", 128, true),
+                    // The caller's own token for staging, from the same
+                    // sign-in. Sent there once, never stored.
+                    param("fromToken", 8 * 1024, true),
+                    param("trustKey", 128, false),
+                ],
+                &[
+                    "env",
+                    "from",
+                    "to",
+                    "digest",
+                    "key",
+                    "keyRecorded",
+                    "planStored",
+                    "clones",
+                    "notReproducible",
+                    "release",
+                    "rehearsedAt",
+                    "warnings",
+                ],
+            ),
+            RehearsalOp::BreakGlass => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    param("from", 128, true),
+                    param("to", 128, true),
+                    param("reason", 4096, true),
+                ],
+                &[
+                    "env",
+                    "from",
+                    "to",
+                    "digest",
+                    "reason",
+                    "stagingSaid",
+                    "at",
+                    "until",
+                ],
+            ),
+        })
+        .collect()
 }
 
 /// Run one rehearsal op. Bound to the deployment's own space.
@@ -1562,8 +1575,10 @@ pub async fn execute(
     apply.home_only(space)?;
     let now = ordo_exec::clock::now_secs();
     let pool = &apply.pool;
-    let row = match name {
-        REHEARSE => {
+    let op = RehearsalOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not a rehearsal op")))?;
+    let row = match op {
+        RehearsalOp::Rehearse => {
             const WHAT: &str = "the plan was not rehearsed";
             let tenants: Vec<String> = text(bound, "tenants")
                 .unwrap_or_default()
@@ -1619,7 +1634,7 @@ pub async fn execute(
                 })).collect::<Vec<_>>(),
             })
         }
-        REHEARSALS => {
+        RehearsalOp::List => {
             const WHAT: &str = "the rehearsals could not be read";
             let v = Versions::on(pool);
             let named = |k: &str| text(bound, k).map(str::trim).filter(|s| !s.is_empty());
@@ -1656,7 +1671,7 @@ pub async fn execute(
                 "accepted": acc, "brokenGlass": glass,
             })
         }
-        BREAK_GLASS => {
+        RehearsalOp::BreakGlass => {
             const WHAT: &str = "the glass was not broken";
             let from = text(bound, "from").unwrap_or_default();
             let to = text(bound, "to").unwrap_or_default();
@@ -1695,7 +1710,7 @@ pub async fn execute(
             );
             done.to_json()
         }
-        ACCEPT => {
+        RehearsalOp::Accept => {
             const WHAT: &str = "the rehearsal was not accepted";
             let done = accept(
                 pool,
@@ -1727,11 +1742,6 @@ pub async fn execute(
                 ),
             );
             done.to_json()
-        }
-        other => {
-            return Err(ExecError::internal(format!(
-                "`{other}` is not a rehearsal op"
-            )))
         }
     };
     Ok(ExecResult {

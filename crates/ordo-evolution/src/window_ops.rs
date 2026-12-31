@@ -38,7 +38,18 @@ pub const SKIP_WINDOW: &str = "std.deployment.skipWindow";
 /// Delete a skip.
 pub const DELETE_SKIP: &str = "std.deployment.deleteSkip";
 
-pub const OPS: [&str; 5] = [WINDOWS, SET_WINDOW, DELETE_WINDOW, SKIP_WINDOW, DELETE_SKIP];
+ordo_api::op_enum! {
+    /// Every window op.
+    enum WindowOp {
+        List => WINDOWS,
+        Set => SET_WINDOW,
+        Delete => DELETE_WINDOW,
+        Skip => SKIP_WINDOW,
+        DeleteSkip => DELETE_SKIP,
+    }
+}
+
+pub const OPS: [&str; 5] = WindowOp::NAMES;
 
 pub fn specs() -> Vec<OpSpec> {
     let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
@@ -73,78 +84,81 @@ pub fn specs() -> Vec<OpSpec> {
         required,
         bounds: None,
     };
-    vec![
-        spec(
-            WINDOWS,
-            OpKind::Read,
-            vec![text("tenant", 128, false)],
-            &[
-                "from",
-                "to",
-                "tenant",
-                "windows",
-                "skips",
-                "occurrences",
-                "truncated",
-            ],
-        ),
-        spec(
-            SET_WINDOW,
-            OpKind::Write,
-            vec![
-                text("id", 64, false),
-                // `all`, `only` or `except`.
-                text("target", 16, true),
-                ParamSpec {
-                    // A JSON array of tenant ids, for `only` and `except`.
-                    name: "tenants".to_string(),
-                    ty: ParamTy::Json,
-                    required: false,
-                    bounds: None,
-                },
-                time("starts", false),
-                time("ends", false),
-                text("cron", 128, false),
-                ParamSpec {
-                    name: "lengthSecs".to_string(),
-                    ty: ParamTy::Int,
-                    required: false,
-                    bounds: Some(Bounds {
-                        min: Some("1".to_string()),
-                        max: None,
-                    }),
-                },
-                // At most 2,000 characters, which the `Windows` client
-                // checks and names; this bound is only a ceiling.
-                text("message", 8192, true),
-            ],
-            &["id", "target", "tenants", "message", "setBy", "setAt"],
-        ),
-        spec(
-            DELETE_WINDOW,
-            OpKind::Write,
-            vec![text("id", 64, true)],
-            &["id", "deleted"],
-        ),
-        spec(
-            SKIP_WINDOW,
-            OpKind::Write,
-            vec![
-                text("window", 64, true),
-                text("id", 64, false),
-                time("starts", true),
-                time("ends", true),
-                text("reason", 2048, false),
-            ],
-            &["id", "window", "starts", "ends", "reason", "setBy", "setAt"],
-        ),
-        spec(
-            DELETE_SKIP,
-            OpKind::Write,
-            vec![text("id", 64, true)],
-            &["id", "deleted"],
-        ),
-    ]
+    WindowOp::ALL
+        .into_iter()
+        .map(|op| match op {
+            WindowOp::List => spec(
+                op.name(),
+                OpKind::Read,
+                vec![text("tenant", 128, false)],
+                &[
+                    "from",
+                    "to",
+                    "tenant",
+                    "windows",
+                    "skips",
+                    "occurrences",
+                    "truncated",
+                ],
+            ),
+            WindowOp::Set => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    text("id", 64, false),
+                    // `all`, `only` or `except`.
+                    text("target", 16, true),
+                    ParamSpec {
+                        // A JSON array of tenant ids, for `only` and `except`.
+                        name: "tenants".to_string(),
+                        ty: ParamTy::Json,
+                        required: false,
+                        bounds: None,
+                    },
+                    time("starts", false),
+                    time("ends", false),
+                    text("cron", 128, false),
+                    ParamSpec {
+                        name: "lengthSecs".to_string(),
+                        ty: ParamTy::Int,
+                        required: false,
+                        bounds: Some(Bounds {
+                            min: Some("1".to_string()),
+                            max: None,
+                        }),
+                    },
+                    // At most 2,000 characters, which the `Windows` client
+                    // checks and names; this bound is only a ceiling.
+                    text("message", 8192, true),
+                ],
+                &["id", "target", "tenants", "message", "setBy", "setAt"],
+            ),
+            WindowOp::Delete => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("id", 64, true)],
+                &["id", "deleted"],
+            ),
+            WindowOp::Skip => spec(
+                op.name(),
+                OpKind::Write,
+                vec![
+                    text("window", 64, true),
+                    text("id", 64, false),
+                    time("starts", true),
+                    time("ends", true),
+                    text("reason", 2048, false),
+                ],
+                &["id", "window", "starts", "ends", "reason", "setBy", "setAt"],
+            ),
+            WindowOp::DeleteSkip => spec(
+                op.name(),
+                OpKind::Write,
+                vec![text("id", 64, true)],
+                &["id", "deleted"],
+            ),
+        })
+        .collect()
 }
 
 /// Run one of them. `caller` is the principal the door proved.
@@ -164,13 +178,15 @@ pub async fn execute(
             .transpose()
             .map_err(|e| e.to_exec_error(&format!("`{k}`")))
     };
-    let row = match name {
-        WINDOWS => w
+    let op = WindowOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not a window op")))?;
+    let row = match op {
+        WindowOp::List => w
             .list(text(bound, "tenant"), now)
             .await
             .map_err(|e| e.to_exec_error("the windows could not be listed"))?
             .to_json(),
-        SET_WINDOW => {
+        WindowOp::Set => {
             let refused = |e: windows::WindowRefusal| e.to_exec_error("the window was not set");
             let tenants: Vec<String> = match bound.0.get("tenants") {
                 None | Some(serde_json::Value::Null) => vec![],
@@ -234,7 +250,7 @@ pub async fn execute(
             );
             set.to_json()
         }
-        DELETE_WINDOW => {
+        WindowOp::Delete => {
             let id = text(bound, "id").unwrap_or_default();
             w.delete(id)
                 .await
@@ -247,7 +263,7 @@ pub async fn execute(
             );
             json!({ "id": id, "deleted": true })
         }
-        SKIP_WINDOW => {
+        WindowOp::Skip => {
             let refused = |e: windows::WindowRefusal| e.to_exec_error("the skip was not set");
             let (Some(start), Some(end)) = (time("starts")?, time("ends")?) else {
                 return Err(refused(windows::WindowRefusal::Input(
@@ -274,7 +290,7 @@ pub async fn execute(
             );
             skip.to_json()
         }
-        DELETE_SKIP => {
+        WindowOp::DeleteSkip => {
             let id = text(bound, "id").unwrap_or_default();
             w.delete_skip(id)
                 .await
@@ -287,7 +303,6 @@ pub async fn execute(
             );
             json!({ "id": id, "deleted": true })
         }
-        other => return Err(ExecError::internal(format!("`{other}` is not a window op"))),
     };
     Ok(ExecResult {
         position: None,

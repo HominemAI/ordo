@@ -626,6 +626,8 @@ impl TouchOps {
         caller: &str,
         rebuild: Option<&crate::member_ops::MemberOps>,
     ) -> Result<ExecResult, ExecError> {
+        let op = TouchOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a touch op")))?;
         self.run(op, space, bound, caller, rebuild)
             .await
             .map_err(|e| e.to_exec_error())
@@ -633,13 +635,16 @@ impl TouchOps {
 
     async fn run(
         &self,
-        op: &str,
+        op: TouchOp,
         space: &str,
         bound: &BoundParams,
         caller: &str,
         rebuild: Option<&crate::member_ops::MemberOps>,
     ) -> Result<ExecResult, TouchRefusal> {
-        let deployment = op == TOUCHES || op == EXPOSE;
+        let deployment = match op {
+            TouchOp::Exposed | TouchOp::Expose => true,
+            TouchOp::Chosen | TouchOp::Choose => false,
+        };
         if deployment && space != self.home {
             return Err(TouchRefusal::WrongSpace(
                 "which touches tenants may choose is the app developer's, for every tenant at \
@@ -653,7 +658,7 @@ impl TouchOps {
             ));
         }
         match op {
-            TOUCHES => {
+            TouchOp::Exposed => {
                 let limit = bound
                     .0
                     .get("limit")
@@ -661,7 +666,7 @@ impl TouchOps {
                     .unwrap_or(DEFAULT_HISTORY);
                 self.deployment_row(limit).await.map(one)
             }
-            EXPOSE => {
+            TouchOp::Expose => {
                 let word = text(bound, "situation").unwrap_or_default();
                 let situation = choosable(word)?;
                 let direction = Direction::parse(text(bound, "exposed").unwrap_or_default())
@@ -696,8 +701,8 @@ impl TouchOps {
                 row["door"] = door;
                 Ok(one(row))
             }
-            SPACE_TOUCHES => self.space_row(space).await.map(one),
-            SET_TOUCH => {
+            TouchOp::Chosen => self.space_row(space).await.map(one),
+            TouchOp::Choose => {
                 let word = text(bound, "situation").unwrap_or_default();
                 let situation = choosable(word)?;
                 let on = match text(bound, "touch").unwrap_or_default() {
@@ -734,9 +739,6 @@ impl TouchOps {
                 row["door"] = door;
                 Ok(one(row))
             }
-            other => Err(TouchRefusal::BadValue(format!(
-                "`{other}` is not a touch op"
-            ))),
         }
     }
 
@@ -826,79 +828,87 @@ impl TouchOps {
 
 // ── the specs ─────────────────────────────────────────────────────────────
 
+ordo_api::op_enum! {
+    /// The four ops. `specs` and `execute` match on it with no catch-all.
+    enum TouchOp {
+        Exposed => TOUCHES,
+        Expose => EXPOSE,
+        Chosen => SPACE_TOUCHES,
+        Choose => SET_TOUCH,
+    }
+}
+
+impl TouchOp {
+    fn spec(self) -> OpSpec {
+        let spec = |kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
+            name: self.name().to_string(),
+            version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+            kind,
+            params,
+            output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(if kind == OpKind::Read {
+                NotSyncable::NoAnchor
+            } else {
+                NotSyncable::NotARead
+            }),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        };
+        let text = |name: &str, max: u32, required: bool| ParamSpec {
+            name: name.to_string(),
+            ty: ParamTy::Text { max_len: Some(max) },
+            required,
+            bounds: None,
+        };
+        match self {
+            TouchOp::Exposed => spec(
+                OpKind::Read,
+                vec![ParamSpec {
+                    name: "limit".to_string(),
+                    ty: ParamTy::Int,
+                    required: false,
+                    bounds: Some(Bounds {
+                        min: Some("1".to_string()),
+                        max: Some(MAX_HISTORY.to_string()),
+                    }),
+                }],
+                &["level", "situations", "history"],
+            ),
+            TouchOp::Expose => spec(
+                OpKind::Write,
+                vec![
+                    text("situation", 64, true),
+                    text("exposed", 16, true),
+                    text("reason", 4096, true),
+                ],
+                &[
+                    "situation",
+                    "exposed",
+                    "changed",
+                    "door",
+                    "level",
+                    "situations",
+                    "history",
+                ],
+            ),
+            TouchOp::Chosen => spec(OpKind::Read, Vec::new(), &["level", "situations"]),
+            TouchOp::Choose => spec(
+                OpKind::Write,
+                vec![text("situation", 64, true), text("touch", 16, true)],
+                &["situation", "touch", "door", "level", "situations"],
+            ),
+        }
+    }
+}
+
 pub fn specs() -> Vec<OpSpec> {
-    let spec = |name: &str, kind: OpKind, params: Vec<ParamSpec>, fields: &[&str]| OpSpec {
-        name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
-        kind,
-        params,
-        output_fields: fields.iter().map(|f| FieldSpec::new(*f)).collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(if kind == OpKind::Read {
-            NotSyncable::NoAnchor
-        } else {
-            NotSyncable::NotARead
-        }),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    let text = |name: &str, max: u32, required: bool| ParamSpec {
-        name: name.to_string(),
-        ty: ParamTy::Text { max_len: Some(max) },
-        required,
-        bounds: None,
-    };
-    vec![
-        spec(
-            TOUCHES,
-            OpKind::Read,
-            vec![ParamSpec {
-                name: "limit".to_string(),
-                ty: ParamTy::Int,
-                required: false,
-                bounds: Some(Bounds {
-                    min: Some("1".to_string()),
-                    max: Some(MAX_HISTORY.to_string()),
-                }),
-            }],
-            &["level", "situations", "history"],
-        ),
-        spec(
-            EXPOSE,
-            OpKind::Write,
-            vec![
-                text("situation", 64, true),
-                text("exposed", 16, true),
-                text("reason", 4096, true),
-            ],
-            &[
-                "situation",
-                "exposed",
-                "changed",
-                "door",
-                "level",
-                "situations",
-                "history",
-            ],
-        ),
-        spec(
-            SPACE_TOUCHES,
-            OpKind::Read,
-            Vec::new(),
-            &["level", "situations"],
-        ),
-        spec(
-            SET_TOUCH,
-            OpKind::Write,
-            vec![text("situation", 64, true), text("touch", 16, true)],
-            &["situation", "touch", "door", "level", "situations"],
-        ),
-    ]
+    TouchOp::ALL.into_iter().map(TouchOp::spec).collect()
 }
 
 #[cfg(test)]

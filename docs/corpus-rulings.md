@@ -12926,3 +12926,37 @@ empty list; the caller gains no power and no check is skipped. A developer who
 wants a minimum can put a guard on a later step (submit), where the rows
 exist. No minimum-count syntax is built. Whether the language should ever
 offer one was not decided.
+
+## A decimal that fits a money field stores without `round` (2026-12-31)
+
+**Ruled by the owner in chat, 2026-12-31**, on the small defects task
+(`small-defects-confirmed-2026-12-30`, ask 2), after a conversation about
+what a product's places are and when a store is refused. The lead put a
+recommendation in 3 points and a 4th left alone. The owner asked "Will at
+compile time? That's the question.", was told yes, and answered:
+"alright make it so".
+
+What was recommended, and so ruled:
+
+1. **A decimal that fits exactly stores without a written `round`.** A
+   `decimal(2)` field into `money(2)` or `money(3)` drops no digit, so it is
+   accepted. Decided at registration from the types.
+2. **A value that does not fit stays refused** (`implicit_rounding`): a
+   product with more places than the field, any division. The developer
+   writes `round`, `floor` or `ceil`.
+3. **The refusal is at registration everywhere it can be**, a `decimal`
+   field as the target included. An op that could never store is refused
+   when the program is registered, a stored one too (ask 2).
+4. **Left alone:** money into money at other places
+   (`money_places_mismatch`).
+
+This narrows "No implicit rounding, anywhere" (definition-language §2): a
+conversion that rounds nothing is not a rounding. Still caught at the call,
+because the compiler cannot know: `round(x, $n)` with the places a
+parameter, and a value a caller sends with too many places.
+
+The lead's account, not the owner's words: the owner first asked whether the
+field could round by itself (half-up, unless `floor` or `ceil` is written).
+That was not ruled; the lead recommended against it because a wrong amount
+would be silent, and the owner took the narrower form. Pinned outcomes:
+`crates/ordo-conformance/tests/golden/money_outcomes.txt`.

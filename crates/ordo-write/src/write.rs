@@ -46,7 +46,7 @@ use ordo_schema::{Entity, FieldTy};
 use ordo_sema::ir::{BCond, BExpr, From as QFrom, Query};
 use ordo_sema::{
     bind_write_range, create_write_query, fold_neg_lit, guard_filter_query, instant_text,
-    param_literal, CreateGate, CreateVal,
+    param_literal, sealed_text, CreateGate, CreateVal,
 };
 use ordo_syntax::{
     parse_pipeline, Condition, DefaultWord, Expr, OpBody, ScalarTy, SourceArg, Span, WriteStmt,
@@ -666,6 +666,15 @@ impl WriteLog {
         let at = self.stamp();
         self.moment = Some(at);
         at
+    }
+
+    /// What `since` in a write's condition counts back from: [`Self::moment`].
+    /// A suite's log has no time, only a count, so it takes the suite's pin.
+    fn clock(&mut self) -> ordo_sema::Clock {
+        match (&self.minting, self.run_instant) {
+            (Minting::Counter, None) => ordo_sema::Clock::CORPUS,
+            _ => ordo_sema::Clock::from_unix(self.moment()),
+        }
     }
 
     /// The time a command is stamped with.
@@ -2323,14 +2332,14 @@ impl Fixture {
             let Some(v) = vals.get_mut(&f.name) else {
                 continue;
             };
-            let plain = match &v.gate {
-                CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
+            let plain = match sealed_plain(entity, f, &v.gate)? {
+                Some(t) => t,
                 // A null PAYLOAD is a null column — there is nothing to
                 // seal. Its blind INDEX is not null: it digests the
                 // reserved null sentinel, or `sealed indexed unique`
                 // constrains nothing (Postgres UNIQUE admits unlimited
                 // NULLs) and equality against a null matches nothing.
-                CreateVal::Null => {
+                None => {
                     if f.indexed {
                         let digest = self
                             .keys
@@ -2347,12 +2356,6 @@ impl Fixture {
                         );
                     }
                     continue;
-                }
-                other => {
-                    return Err(refuse!(
-                        "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
-                        f.name
-                    ))
                 }
             };
             let lease = self
@@ -3076,9 +3079,11 @@ impl Fixture {
             params,
             &|name| params.money(name),
             Some(caller),
-            ordo_sema::Clock::CORPUS,
+            log.clock(),
         )
         .map_err(|er| format!("bind: {er}"))?;
+        // A sealed key in the condition meets its digest, as it does in a read.
+        self.resolve_blind(&mut q, &[])?;
         db.serve_peers(&mut q, &self.plan_space())?;
         let sel_sql = plan(&q, &self.plan_space())
             .map_err(|er| format!("plan: {er}"))?
@@ -3998,8 +4003,8 @@ impl Fixture {
                 f.name
             ));
         }
-        let plain = match &v.gate {
-            CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
+        let plain = match sealed_plain(&e.name, f, &v.gate)? {
+            Some(t) => t,
             // Deliberately NOT the null sentinel, and no longer `= NULL`.
             // The sentinel makes null a comparable digest, so addressing
             // by it would now *work* — and DL (uniqueness) rules that a
@@ -4007,16 +4012,10 @@ impl Fixture {
             // rejection, never a create and never a converge. The old
             // `= NULL` literal reached the same place by accident and by
             // the worse route: it matched nothing and created a duplicate.
-            CreateVal::Null => {
+            None => {
                 return Err(refuse!(
                     "null_key_address: `{}.{}` is null, which addresses no row",
                     e.name,
-                    f.name
-                ))
-            }
-            other => {
-                return Err(refuse!(
-                    "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
                     f.name
                 ))
             }
@@ -4125,7 +4124,17 @@ impl Fixture {
                 .find(|(n, _)| n == name)
                 .map(|(_, x)| *x)
                 .expect("matched above");
-            let v = eval_expr(expr, params, caller)?;
+            // In the units the column stores, as the write that made the row
+            // put it there: `1.50` is 150 in a `money(2)`. An amount the
+            // column cannot hold is in no row.
+            let stored = match stored_operand(f, expr, params) {
+                Ok(stored) => stored,
+                Err(_) => {
+                    let sent = eval_expr(expr, params, caller)?;
+                    return Err(refuse!("not_found: `{}` ({entity})", sent.sql));
+                }
+            };
+            let v = eval_expr(stored.as_ref().unwrap_or(expr), params, caller)?;
             match &v.gate {
                 CreateVal::Null => {
                     return Err(refuse!(
@@ -4136,7 +4145,8 @@ impl Fixture {
                 // own input — a sealed key shows its plaintext argument,
                 // never the stored envelope.
                 CreateVal::Id(t) | CreateVal::Text(t) => shown.push(t.clone()),
-                other => shown.push(format!("{other:?}")),
+                // As the caller wrote it, not in the column's units.
+                _ => shown.push(eval_expr(expr, params, caller).map_or(v.sql.clone(), |s| s.sql)),
             }
             let (column, literal) = self.key_address(e, f, &v)?;
             columns.push(column);
@@ -4672,30 +4682,7 @@ impl Fixture {
             let Some(f) = e.field(&name.name) else {
                 continue;
             };
-            let ty = f.ty.value_ty();
-            if !matches!(
-                ty,
-                ScalarTy::Money(_) | ScalarTy::Decimal(_) | ScalarTy::Text
-            ) {
-                continue;
-            }
-            let resolved = match &*expr {
-                Expr::Param { name: p, .. } if p != "caller" => {
-                    match params.iter().find(|(n, _)| n == p) {
-                        Some((_, v)) => fold_neg_lit(v),
-                        None => continue,
-                    }
-                }
-                other => fold_neg_lit(other),
-            };
-            // `label: $now` on a text field stores the instant as sent.
-            if ty == ScalarTy::Text {
-                if let Some(text) = instant_text(&resolved) {
-                    *expr = text;
-                }
-                continue;
-            }
-            match ordo_schema::stored_numeric(ty, &resolved) {
+            match stored_operand(f, expr, params) {
                 Ok(Some(stored)) => *expr = stored,
                 Ok(None) => {}
                 // A registered op's own literals were checked at registration
@@ -4919,18 +4906,7 @@ impl Fixture {
             }
             let v = fit_json(&e.name, f, eval_expr(expr, params, caller)?)?;
             if f.sealed {
-                let plain = match &v.gate {
-                    CreateVal::Text(t) | CreateVal::Id(t) => Some(t.clone()),
-                    CreateVal::Null => None,
-                    other => {
-                        return Err(refuse!(
-                            "invalid_binding_expr: sealed `{}` takes text, got {other:?}",
-                            f.name
-                        ))
-                    }
-                };
-
-                match plain {
+                match sealed_plain(&e.name, f, &v.gate)? {
                     None => {
                         parts.push(format!("{} = NULL", q_ident(&f.column())));
                         if f.indexed {
@@ -5080,6 +5056,55 @@ fn fit_json(entity: &str, f: &ordo_schema::Field, v: EvaledVal) -> Result<Evaled
             f.name
         )),
     }
+}
+
+/// The text a sealed field seals and digests ([`sealed_text`]).
+/// A value that does not fit was refused at registration or at the door, as
+/// in `fit_scaled_literals`, so one that reaches here is a fault: internal.
+fn sealed_plain(
+    entity: &str,
+    f: &ordo_schema::Field,
+    v: &CreateVal,
+) -> Result<Option<String>, WriteFail> {
+    sealed_text(f.ty.value_ty(), v).map_err(|why| refuse!("internal: `{entity}.{}`: {why}", f.name))
+}
+
+/// A literal, or a parameter bound to one, in the units `f`'s column stores
+/// ([`ordo_schema::stored_numeric`]), and an instant beside a text as sent.
+/// A value and a key it is looked up by both go through here, so they meet.
+/// `None`: it is stored as it is. `Err`: the column cannot hold it.
+fn stored_operand(
+    f: &ordo_schema::Field,
+    expr: &Expr,
+    params: &[(String, Expr)],
+) -> Result<Option<Expr>, String> {
+    let ty = f.ty.value_ty();
+    if !matches!(
+        ty,
+        ScalarTy::Money(_) | ScalarTy::Decimal(_) | ScalarTy::Text | ScalarTy::Duration(_)
+    ) {
+        return Ok(None);
+    }
+    let value = match expr {
+        Expr::Param { name, .. } if name != "caller" => {
+            match params.iter().find(|(n, _)| n == name) {
+                Some((_, v)) => fold_neg_lit(v),
+                None => return Ok(None),
+            }
+        }
+        other => fold_neg_lit(other),
+    };
+    // `label: $now` on a text field stores the instant as sent.
+    if ty == ScalarTy::Text {
+        return Ok(instant_text(&value));
+    }
+    // A duration is its count in the field's unit. One with no exact count
+    // stays as written, and is refused as a value that does not fit.
+    if let (ScalarTy::Duration(to), Expr::DurationLit { n, unit, span }) = (ty, &value) {
+        let count = ordo_schema::ddl::convert_duration(i128::from(*n), *unit, to);
+        return Ok(count.map(|value| Expr::IntLit { value, span: *span }));
+    }
+    ordo_schema::stored_numeric(ty, &value)
 }
 
 /// `title: text(64)` — refuse a value longer than the field's declared
@@ -5650,16 +5675,8 @@ fn eval_expr(e: &Expr, params: &[(String, Expr)], caller: &str) -> Result<Evaled
             gate: CreateVal::Text(format!("{y:04}-{m:02}-{d:02}")),
             sql: format!("DATE '{y:04}-{m:02}-{d:02}'"),
         },
-        Expr::DatetimeLit {
-            y,
-            m,
-            d,
-            hh,
-            mm,
-            ss,
-            ..
-        } => {
-            let at = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z");
+        Expr::DatetimeLit { .. } => {
+            let at = e.instant_text().expect("an instant");
             EvaledVal {
                 sql: format!("TIMESTAMPTZ '{at}'"),
                 gate: CreateVal::Text(at),

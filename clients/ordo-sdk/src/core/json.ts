@@ -48,3 +48,39 @@ export function isJsonValue(v: unknown): v is JsonValue {
 export function queryText(v: unknown): string {
   return typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
 }
+
+/** Where a call's parameters go: after the path, and in the body. */
+export interface SentParams {
+  /** `?a=1`, or empty. */
+  readonly query: string;
+  readonly body?: string;
+}
+
+/**
+ * How a call sends its parameters. `POST` sends a JSON body and `GET` a query
+ * string. `DELETE` sends a query string, and a body as soon as one value is a
+ * list or a document: 100 ids do not fit in a URL, and a proxy logs it.
+ *
+ * `refine` is the `$refine` envelope as JSON, `null` for none.
+ */
+export function sentParams(
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+  refine: string | null = null,
+): SentParams {
+  const structured = Object.values(params).some((v) => typeof v === 'object' && v !== null);
+  if (method === 'POST' || (method === 'DELETE' && structured)) {
+    const sent = refine === null ? params : { ...params, $refine: JSON.parse(refine) as unknown };
+    return { query: '', body: JSON.stringify(sent) };
+  }
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === null || v === undefined) continue;
+    q.set(k, queryText(v));
+  }
+  // The router's GET form (`ordo-api/src/router.rs`): `$refine` is one query
+  // key whose value is the envelope as JSON, URL-encoded.
+  if (refine !== null) q.set('$refine', refine);
+  const text = q.toString();
+  return { query: text ? `?${text}` : '' };
+}

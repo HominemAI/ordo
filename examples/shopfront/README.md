@@ -97,6 +97,9 @@ The caller sends `lines` as an array:
   `check_violation` with `param` `lines[1]`. A quantity over 1000 answers
   `bound_violation` with `lines[1].quantity`. The shop page shows the message
   under that line.
+- **An order may have no lines.** `lines: []` is valid and creates an order
+  with none. An app that wants a minimum checks it on a later step: a guard on
+  a submit op, where the lines exist.
 - **Nobody sends an order id.** `o.id` is the order this call made. An `order`
   field in a line is `unknown_param`. The guard on `orderLines` also refuses a
   line on an order that is not the caller's, whichever op writes it.
@@ -411,9 +414,6 @@ The workflow is `.github/workflows/examples-e2e.yml`, job `shopfront e2e`.
    - Stock is taken when a line ships, not when the order is placed, because
      a customer may not write products. So an order for more than the shop
      holds is placed, and refused when staff ship it.
-   - `placeOrder` accepts an empty list and writes an order with no lines. A
-     list cannot say it needs at least one element yet. The shop page does not
-     send one.
 3. **`space` on every sign-in.** A single-tenant deployment still sends `space`
    with every sign-in. Defaulting it is planned
    (`docs/plan-auth-federated.md` §2.3).

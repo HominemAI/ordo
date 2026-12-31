@@ -117,7 +117,7 @@ fn a_folded_constant_is_what_postgres_answers() {
         (1900, 3, 1),
     ];
     // 23:30:00, near enough midnight for an hour to cross it.
-    let second = 84_600;
+    let from_us = 84_600_000_000;
     let mut cells = Vec::new();
     let mut want = Vec::new();
     for (y, m, d) in days {
@@ -149,8 +149,9 @@ fn a_folded_constant_is_what_postgres_answers() {
                     cells.push(format!(
                         "to_char({at} AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
                     ));
-                    let ((a, b, c), s) =
-                        shift_datetime((y, m, d), second, signed, unit).expect("whole seconds");
+                    let ((a, b, c), us) =
+                        shift_datetime((y, m, d), from_us, signed, unit).expect("in range");
+                    let s = us / 1_000_000;
                     want.push(format!(
                         "{a:04}-{b:02}-{c:02} {:02}:{:02}:{:02}",
                         s / 3600,
@@ -343,4 +344,99 @@ fn a_routine_moves_a_date_by_the_duration_its_row_holds() {
         .map(|r| r.iter().flatten().cloned().collect::<Vec<_>>().join(" "))
         .collect();
     assert_eq!(got, ["a 2026-02-28", "b 2026-03-05"]);
+}
+
+/// A stored instant with a part of a second moves like any other, to the
+/// microsecond, in a routine's `each` and from a caller's clock. It was
+/// refused when the routine ran: `at` arrived as a text and did not fold.
+#[test]
+fn an_instant_with_a_part_of_a_second_moves() {
+    let f = Fixture::from_source(
+        r#"domain clinic @ 1.0.0
+
+entity visits (key: vst) {
+  name: text unique
+  at:   datetime
+}
+
+entity calls (key: cll) {
+  key: text unique
+  at:  datetime
+}
+
+op book($name: text, $at: datetime) =
+  set visits { name: $name, at: $at }
+
+op callAfter($key: text, $at: datetime) =
+  set calls { key: $key, at: $at + 2h }
+
+op after($at: datetime) unbounded =
+  visits(at > $at - 7d)[name] sort name
+
+routine follow in clinic {
+  trigger every day 08:00Z
+  run:
+    visits[name, at]
+    each ->
+      set calls { key: name, at: at + 1mo }
+}
+"#,
+        "",
+    )
+    .expect("compiles");
+    let pg = db("ordo_datedur_part");
+    f.reset(&pg).expect("fresh");
+    let mut log = WriteLog::new();
+    for (name, at) in [
+        ("a", "2026-01-31T09:00:00Z"),
+        ("b", "2026-01-31T23:59:59.250Z"),
+        ("c", "2026-01-31T09:00:00.000001Z"),
+    ] {
+        let call = format!("book($name: \"{name}\", $at: \"{at}\")");
+        write(&f, &pg, &mut log, &call);
+    }
+    let routine = &f.schema.routines[0];
+    f.run_routine_on(
+        &pg,
+        &mut log,
+        routine,
+        "follow@v1",
+        &None,
+        1_791_450_000,
+        500,
+    )
+    .expect("runs");
+    write(
+        &f,
+        &pg,
+        &mut log,
+        "callAfter($key: \"d\", $at: \"2026-01-31T23:00:00.125Z\")",
+    );
+    let rows = pg
+        .query(
+            "SELECT \"key\", to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') \
+             FROM \"calls\" ORDER BY \"key\"",
+        )
+        .expect("reads back");
+    let got: Vec<String> = rows
+        .iter()
+        .map(|r| r.iter().flatten().cloned().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "a 2026-02-28 09:00:00.000000",
+            "b 2026-02-28 23:59:59.250000",
+            "c 2026-02-28 09:00:00.000001",
+            "d 2026-02-01 01:00:00.125000",
+        ]
+    );
+    let rows = f
+        .run_case(&pg, "after($at: \"2026-02-07T09:00:00.0000005Z\")")
+        .err();
+    assert!(rows.is_some(), "finer than a datetime holds");
+    let rows = f
+        .run_case(&pg, "after($at: \"2026-02-07T09:00:00.000001Z\")")
+        .expect("reads");
+    assert_eq!(rows, json!([{ "name": "b" }]));
 }

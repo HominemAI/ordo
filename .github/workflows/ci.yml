@@ -103,6 +103,7 @@ jobs:
       host: ${{ steps.affected.outputs.host }}
       s3: ${{ steps.affected.outputs.s3 }}
       upgrade: ${{ steps.affected.outputs.upgrade }}
+      generated: ${{ steps.affected.outputs.generated }}
       clients: ${{ steps.affected.outputs.clients }}
       examples: ${{ steps.affected.outputs.examples }}
       audit: ${{ steps.affected.outputs.audit }}
@@ -921,6 +922,36 @@ jobs:
         if: env.REACHED == 'true'
         working-directory: examples/${{ matrix.app }}/web
         run: npm run check
+
+  # The examples' generated clients are committed, and this writes each one
+  # again and fails on a difference (scripts/examples-generated.sh). It
+  # reaches what builds `ordo` and the examples themselves.
+  generated:
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ vars.ORDO_RUNNERS == 'k8s' && fromJSON('["self-hosted","ordo-k8s"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    name: examples (generated clients)
+    needs: changes
+    env:
+      REACHED: ${{ needs.changes.outputs.generated }}
+
+    steps:
+      - name: Not reached by this change
+        if: env.REACHED != 'true'
+        run: echo "Not reached by this change (scripts/ci-affected.mjs). Nothing ran." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.REACHED == 'true'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: env.REACHED == 'true'
+      # Reads the `test` job's cache and never saves: it builds less.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.REACHED == 'true'
+        with:
+          shared-key: rust-gates
+          save-if: false
+      - name: Write each client again
+        if: env.REACHED == 'true'
+        run: node --test scripts/examples-generated.test.mjs && bash scripts/examples-generated.sh
 
   # Supply-chain audit (audit F4, F5, F9). Rust advisories come from
   # RustSec through cargo-audit, with the ignores and their reasons in

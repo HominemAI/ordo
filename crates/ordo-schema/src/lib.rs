@@ -3993,15 +3993,7 @@ fn render_lit(e: &Expr) -> String {
         Expr::BoolLit { value, .. } => value.to_string(),
         Expr::DecimalLit { digits, .. } => digits.clone(),
         Expr::DateLit { y, m, d, .. } => format!("{y:04}-{m:02}-{d:02}"),
-        Expr::DatetimeLit {
-            y,
-            m,
-            d,
-            hh,
-            mm,
-            ss,
-            ..
-        } => format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"),
+        Expr::DatetimeLit { .. } => e.instant_text().expect("an instant"),
         Expr::DurationLit { n, unit, .. } => format!("{n}{}", unit.as_str()),
         Expr::NullLit { .. } => "null".into(),
         Expr::Param { name, .. } => format!("${name}"),

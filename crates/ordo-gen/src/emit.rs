@@ -1756,17 +1756,9 @@ impl Emitter {
             Expr::DateLit { y, m, d, span: _ } => {
                 format!("dateLit({})", ts::str_lit(&format!("{y:04}-{m:02}-{d:02}")))
             }
-            Expr::DatetimeLit {
-                y,
-                m,
-                d,
-                hh,
-                mm,
-                ss,
-                ..
-            } => format!(
+            Expr::DatetimeLit { .. } => format!(
                 "datetimeLit({})",
-                ts::str_lit(&format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
+                ts::str_lit(&e.instant_text().expect("an instant"))
             ),
             Expr::DurationLit { n, unit, span: _ } => format!(
                 "durationLit({n}, {})",

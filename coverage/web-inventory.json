@@ -582,6 +582,7 @@
     "crates/ordo-sema/src/ir.rs",
     "crates/ordo-sema/src/lib.rs",
     "crates/ordo-sema/src/prune.rs",
+    "crates/ordo-sema/src/rounding.rs",
     "crates/ordo-signin/src/access_template.rs",
     "crates/ordo-signin/src/admission.rs",
     "crates/ordo-signin/src/ceremonies.rs",

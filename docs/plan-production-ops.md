@@ -624,7 +624,8 @@ signing, rehearsal and clone keys (`KEPT` in `reseal.rs`). The values are in the
 control database, so a pass moves them for every space, also for a tenant with
 its own database. A sixth, `connections` (2026-12-31): tenants' sign-in
 connections. Their writer is handed the tenant's own pool, so they are with its
-rows and are counted and moved there. Each value is stored
+rows and are counted and moved there. A seventh, `answers` (2026-12-31): the
+stored answers in `$idempotency`, beside the rows. Each value of `KEPT` is stored
 through `keystore::write_sealed`, over the envelope that was read. The
 `keys.reseal` job takes the spaces with an open pass in turn, one chunk per
 tick. Before, it stepped the deployment's own space only.
@@ -655,13 +656,21 @@ does the `keys.reseal` job.
    recorded after its change, in another transaction.
 5. **Destroy, in this order.** Wait for every server to read the keys. Raise
    the fence in the tenant's database and commit. Wait for the transactions
-   open in both. Count in both. Delete the key in the control database, with
+   open in both. Count in both, each in one `REPEATABLE READ` transaction, so
+   that a write that copies an old value into its image while the count runs is
+   seen in one place or the other. Delete the key in the control database, with
    its row locked before the count. `reseal::destroy` refuses where the fence is
    not up, or was lowered since this command raised it.
 6. **The fence is lowered again** (`keystore::clear_fence`) by a destroy that
    ends without destroying, and by `ordo keys clear-fence`. Never below an epoch
    whose key is gone. It takes the locks destroy takes, and counts each time it
-   lowers, so a destroy that waited under an older fence does not go on.
+   lowers, so a destroy that waited under an older fence does not go on. The
+   fence counts the destroys that hold it (`keystore::release_fence`). One that
+   is refused does not lower it under another.
+7. **A server seals no longer than its row in `$nodes` says**
+   (`KeyProvider::seal_until`). Destroy waits for a silent server for that long.
+   Its last read of the keys is no bound: a server that cannot write its row may
+   go on reading them, and nobody knows when it did last.
 
 **Which writers ask the fence**
 
@@ -670,8 +679,14 @@ does the `keys.reseal` job.
 - An ordinary write and an undo do not. They seal inside their transaction,
   under the keys the server has then. The wait for the servers and then for the
   open transactions covers them.
-- A stored answer (`$idempotency`) does not either, and is not counted. One that
-  does not open is a request made again.
+- A stored answer (`$idempotency`) does not either. It is sealed inside the
+  transaction that stores it, and counted and moved like the rows. One that does
+  not open is not run again: the write was made, and the caller is told that it
+  is in flight for as long as the row is there. It is given again for 24 h. No
+  job deletes the row after that, so it still counts.
+- No command seals without one of the 2. `ordo keys` counts and enqueues,
+  `ordo verify` opens, `ordo dev` is a server with a row. `ordo apply --direct`
+  is given no keys to seal with, so a sealed backfill is refused there.
 
 **A control database restored to before a rotation**
 
@@ -742,14 +757,20 @@ does the `keys.reseal` job.
   `sealed_columns_of_other_versions_are_moved`,
   `a_tenants_database_with_no_known_version_is_not_counted`,
   `a_fence_is_lowered_to_the_keys_there_are_and_stops_a_destruction`,
-  `a_write_under_way_is_waited_for_and_counted`,
+  `a_write_that_moves_an_old_value_during_the_count_does_not_hide_it`,
+  `a_stored_answer_moves_and_one_that_does_not_open_blocks`,
+  `an_answer_is_sealed_inside_the_transaction_that_stores_it`,
+  `a_refused_destruction_leaves_the_fence_another_waits_under`,
   `a_sealed_value_in_a_column_called_plain_is_counted_and_moved`.
 - `ordo-host/tests/reseal.rs`:
   `the_job_moves_a_tenants_own_rows_and_names_one_that_is_away`,
-  `a_tenants_sign_in_connections_are_moved_in_its_own_database`.
+  `a_tenants_sign_in_connections_are_moved_in_its_own_database`,
+  `what_each_writer_seals_keeps_its_epoch`,
+  `a_server_that_cannot_write_its_row_stops_sealing`.
 - `ordo-cli/tests/keys.rs`:
   `a_tenants_database_that_cannot_be_counted_keeps_every_epoch`,
   `an_epoch_of_a_tenant_with_its_own_database_is_destroyed_once_it_is_empty`,
+  `destroy_waits_for_a_server_and_then_for_a_write_in_the_tenants_database`,
   `a_fence_is_shown_and_does_not_outlast_a_destroy_that_was_refused`.
 
 ---

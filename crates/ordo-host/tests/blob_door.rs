@@ -475,6 +475,10 @@ async fn an_upload_sealed_under_a_fenced_epoch_is_not_attached() {
     h.pool.rows(sql).await.expect("no fence");
     let (status, body) = put().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let keys = h.fixture.keys.as_ref();
+    let left = ordo_exec::reseal::remaining(&h.pool, &h.fixture.schema, keys, &space, 1).await;
+    let left = left.expect("counted");
+    assert_eq!((left.blobrefs, left.objects), (1, 1), "it keeps its epoch");
 }
 
 /// **U0 · a store error's text never reaches the caller.** `BlobError::

@@ -30,6 +30,8 @@ pub struct NodeStatus {
     fresh_until: Mutex<Option<Instant>>,
     /// Since when the stored row says that a list is stale.
     stale_since: Mutex<Option<Instant>>,
+    /// The row was written at least once.
+    said: AtomicBool,
     /// Asked on every write when it last read the wrapped keys.
     keys: OnceLock<Arc<dyn ordo_crypto::KeyProvider>>,
 }
@@ -47,6 +49,7 @@ impl NodeStatus {
             stopping: AtomicBool::new(false),
             fresh_until: Mutex::new(None),
             stale_since: Mutex::new(None),
+            said: AtomicBool::new(false),
             keys: OnceLock::new(),
         })
     }
@@ -188,6 +191,8 @@ impl NodeStatus {
         // By then the row is too old to count ([`Node::heard_now`]). A write on
         // a connection that is cut off would hold up every later one.
         let bound = Duration::from_secs(row.beat_secs.max(1) + 2);
+        // Before the row is sent, so not later than the row's own time.
+        let begun = Instant::now();
         let write = async {
             let out = nodes::beat(&self.pool, &row).await;
             if out.is_err() && nodes::ensure_table(&self.pool).await.is_ok() {
@@ -196,6 +201,7 @@ impl NodeStatus {
             out
         };
         let Ok(out) = tokio::time::timeout(bound, write).await else {
+            self.row_is_missing();
             eprintln!(
                 "node {}: its row in `$nodes` was not written in {} s",
                 row.node,
@@ -206,11 +212,26 @@ impl NodeStatus {
         if out.is_ok() && stale {
             since().get_or_insert_with(Instant::now);
         }
+        if let (Ok(()), Some(keys)) = (&out, self.keys.get()) {
+            // One that has not read the keys yet may not seal at all.
+            let most = Duration::from_secs(row.may_seal_for(0));
+            keys.seal_until(Some(begun + most));
+            self.said.store(true, Ordering::SeqCst);
+        }
         if let Err(e) = out {
+            self.row_is_missing();
             eprintln!(
                 "node {}: its row in `$nodes` was not written ({e})",
                 row.node
             );
+        }
+    }
+
+    /// A write that failed. With no row before it, nothing says that this node
+    /// is there, and it may not seal ([`ordo_crypto::KeyProvider::seal_until`]).
+    fn row_is_missing(&self) {
+        if let (false, Some(keys)) = (self.said.load(Ordering::SeqCst), self.keys.get()) {
+            keys.seal_until(None);
         }
     }
 
@@ -227,9 +248,13 @@ impl NodeStatus {
         })
     }
 
-    /// Remove the row, at shutdown.
+    /// Remove the row, at shutdown. Work that is not over seals nothing from
+    /// here on: nothing says any more that this node is there.
     pub async fn leave(&self) {
         let _one = self.writing.lock().await;
+        if let Some(keys) = self.keys.get() {
+            keys.seal_until(None);
+        }
         let _ = nodes::leave(&self.pool, &self.node()).await;
     }
 }

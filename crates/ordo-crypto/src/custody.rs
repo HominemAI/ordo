@@ -800,6 +800,13 @@ pub trait KeyProvider: Send + Sync {
         None
     }
 
+    /// `ordo keys destroy` finds this process by its row in `$nodes`, and
+    /// waits for it for as long as the row says it may seal. So this process
+    /// seals no longer than that: until `until`, or `None` while no row of it
+    /// was ever written. A process that never calls this has no row and no
+    /// such limit. Defaulted, and forwarded, as [`Self::forget`].
+    fn seal_until(&self, _until: Option<std::time::Instant>) {}
+
     /// Whether this process may seal now. A provider whose keys are too old
     /// refuses with a busy store fault: the epoch it would seal under may
     /// have been replaced and destroyed since. Opening is not affected.
@@ -871,6 +878,8 @@ pub trait WrappedKeyStore: Send + Sync {
     fn last_read(&self) -> Option<KeysRead> {
         None
     }
+    /// [`KeyProvider::seal_until`].
+    fn seal_until(&self, _until: Option<std::time::Instant>) {}
     /// [`KeyProvider::sealing`].
     fn sealing(&self) -> Result<(), KeyError> {
         Ok(())
@@ -1296,6 +1305,10 @@ impl KeyProvider for LocalKeyProvider {
 
     fn last_read(&self) -> Option<KeysRead> {
         self.store.last_read()
+    }
+
+    fn seal_until(&self, until: Option<std::time::Instant>) {
+        self.store.seal_until(until)
     }
 
     fn sealing(&self) -> Result<(), KeyError> {

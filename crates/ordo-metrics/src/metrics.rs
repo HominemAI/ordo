@@ -1571,6 +1571,10 @@ impl ordo_crypto::KeyProvider for MeteredKeys {
         self.inner.last_read()
     }
 
+    fn seal_until(&self, until: Option<std::time::Instant>) {
+        self.inner.seal_until(until)
+    }
+
     fn sealing(&self) -> Result<(), ordo_crypto::KeyError> {
         self.inner.sealing()
     }

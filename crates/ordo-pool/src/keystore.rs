@@ -259,6 +259,9 @@ pub struct PgKeyStore {
     asked: Arc<AtomicBool>,
     /// `None` for a command, which ends before its keys grow old.
     max_age: Option<Duration>,
+    /// [`KeyProvider::seal_until`](ordo_crypto::KeyProvider::seal_until), and
+    /// the outer `None` for a process that has no row.
+    until: Mutex<Option<Option<Instant>>>,
     /// [`crate::jobs::KEYS_CHANNEL`] as this deployment spells it.
     channel: String,
 }
@@ -296,9 +299,9 @@ impl PgKeyStore {
         PgKeyStore::start(Source::Dial(PoolConfig { size: 1, ..cfg }), None)
     }
 
-    /// [`PgKeyStore::open`] for a command that seals for as long as it runs: a
-    /// backfill by `ordo apply --direct`. It reads the keys again and stops
-    /// sealing when they are old, as a server does.
+    /// [`PgKeyStore::open`] for a command that may run for hours: `ordo apply
+    /// --direct`, which derives this deployment's own peer key and seals
+    /// nothing. It reads the keys again, as a server does.
     pub fn open_fresh(cfg: PoolConfig, fresh: Freshness) -> Result<PgKeyStore, KeyError> {
         PgKeyStore::start(Source::Dial(PoolConfig { size: 1, ..cfg }), Some(fresh))
     }
@@ -443,6 +446,7 @@ impl PgKeyStore {
             last,
             asked,
             max_age: fresh.map(|f| f.max_age),
+            until: Mutex::new(None),
             channel,
         };
         store.refresh()?;
@@ -851,7 +855,21 @@ impl WrappedKeyStore for PgKeyStore {
         })
     }
 
+    fn seal_until(&self, until: Option<Instant>) {
+        *self.until.lock().expect("key store") = Some(until);
+    }
+
     fn sealing(&self) -> Result<(), KeyError> {
+        let until = *self.until.lock().expect("key store");
+        if until.is_some_and(|until| until.is_none_or(|t| Instant::now() > t)) {
+            return Err(KeyError::of_class(
+                FaultClass::Busy,
+                "nothing is sealed until this server writes its row in `$nodes` again: `ordo keys \
+                 destroy` waits only for the servers it finds there, so a key this one seals \
+                 under may be destroyed. The log says why the row is not written. Values are \
+                 still read",
+            ));
+        }
         let Some(most) = self.max_age else {
             return Ok(());
         };
@@ -940,11 +958,13 @@ pub fn stands_sql(space: &SpaceId, epoch: Epoch) -> String {
 ///
 /// Its column is `$space`, so an erasure takes the row with the tenant's: a
 /// space made again under the same name begins at epoch 1. `cleared` counts how
-/// often the fence was lowered ([`Fence::cleared`]).
+/// often the fence was lowered ([`Fence::cleared`]), and `held` the destructions
+/// that raised it and have not let go of it ([`release_fence`]).
 pub const FENCE_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$keyfence" (
   "$space"  text   NOT NULL,
   "lowest"  int    NOT NULL,
   "cleared" bigint NOT NULL DEFAULT 0,
+  "held"    int    NOT NULL DEFAULT 0,
   PRIMARY KEY ("$space")
 )"#;
 
@@ -980,7 +1000,8 @@ impl Fence {
 }
 
 /// Refuse every epoch up to `epoch` of `space` in `rows`, the tenant's own
-/// database. Never lowers it ([`clear_fence`] does).
+/// database. Never lowers it. Each call is one destruction that needs the fence
+/// until it calls [`release_fence`].
 ///
 /// A transaction that was open when this commits may have asked before it. The
 /// caller waits for those to end and counts after, so what one of them stored
@@ -989,9 +1010,10 @@ impl Fence {
 pub async fn raise_fence(rows: &Pool, space: &SpaceId, epoch: Epoch) -> Result<Fence, PoolError> {
     rows.ensure_ddl(FENCE_DDL).await?;
     let sql = format!(
-        r#"INSERT INTO "$keyfence" ("$space", "lowest") VALUES ({}, {})
+        r#"INSERT INTO "$keyfence" ("$space", "lowest", "held") VALUES ({}, {}, 1)
            ON CONFLICT ("$space") DO UPDATE
-           SET "lowest" = greatest("$keyfence"."lowest", EXCLUDED."lowest")
+           SET "lowest" = greatest("$keyfence"."lowest", EXCLUDED."lowest"),
+               "held" = "$keyfence"."held" + 1
            RETURNING "lowest", "cleared""#,
         sql_lit(&space.0),
         u16::from(epoch) + 1
@@ -1023,10 +1045,25 @@ pub fn lowest_whole(epochs: &[Epoch]) -> Option<Epoch> {
     Some(lowest)
 }
 
+/// Let go of the fence that [`raise_fence`] answered `raised` for. The last
+/// destruction that holds it lowers it, as [`clear_fence`] does. So one that is
+/// refused does not lower it under another that still waits. `Ok(false)`:
+/// another holds it, or it was cleared since, and nothing was lowered.
+pub async fn release_fence(
+    control: &Pool,
+    rows: &Pool,
+    space: &SpaceId,
+    raised: Fence,
+) -> Result<bool, PoolError> {
+    Ok(lower_fence(control, rows, space, Some(raised))
+        .await?
+        .is_some())
+}
+
 /// Lower the fence of `space` in `rows` to where the keys in `control` let it
-/// be ([`lowest_whole`]): after a destruction that did not happen, or a control
-/// database restored to before one that did. The fence before and after, or
-/// `None` when it was not above that.
+/// be ([`lowest_whole`]), whoever holds it: after a destruction that was killed,
+/// or a control database restored to before one that did happen. The fence
+/// before and after, or `None` when it was not above that.
 ///
 /// The keys' rows are locked until the fence is lowered. A destruction locks
 /// the row of its epoch and then asks for the fence it raised
@@ -1036,6 +1073,15 @@ pub async fn clear_fence(
     control: &Pool,
     rows: &Pool,
     space: &SpaceId,
+) -> Result<Option<(Fence, Fence)>, PoolError> {
+    lower_fence(control, rows, space, None).await
+}
+
+async fn lower_fence(
+    control: &Pool,
+    rows: &Pool,
+    space: &SpaceId,
+    raised: Option<Fence>,
 ) -> Result<Option<(Fence, Fence)>, PoolError> {
     let Some(before) = fence_of(rows, space).await? else {
         return Ok(None);
@@ -1057,10 +1103,28 @@ pub async fn clear_fence(
         return Ok(None);
     };
     let tx = rows.begin().await?;
+    let of = sql_lit(&space.0);
+    let still_held = match raised {
+        Some(raised) => {
+            let sql = format!(
+                r#"UPDATE "$keyfence" SET "held" = greatest("held" - 1, 0)
+                   WHERE "$space" = {of} AND "cleared" = {} RETURNING "held""#,
+                raised.cleared
+            );
+            let held = tx.rows(&sql).await?;
+            // No row: it was cleared, and whoever holds it now raised it since.
+            held.first().and_then(|r| r.first()?.as_deref()) != Some("0")
+        }
+        None => false,
+    };
+    if still_held {
+        tx.commit().await?;
+        keys.rollback().await?;
+        return Ok(None);
+    }
     let sql = format!(
-        r#"UPDATE "$keyfence" SET "lowest" = {lowest}, "cleared" = "cleared" + 1
-           WHERE "$space" = {} AND "lowest" > {lowest} RETURNING "lowest", "cleared""#,
-        sql_lit(&space.0)
+        r#"UPDATE "$keyfence" SET "lowest" = {lowest}, "cleared" = "cleared" + 1, "held" = 0
+           WHERE "$space" = {of} AND "lowest" > {lowest} RETURNING "lowest", "cleared""#
     );
     let after = Fence::of(&tx.rows(&sql).await?)?;
     // The locks went if this connection did.

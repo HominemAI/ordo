@@ -36,6 +36,9 @@ async fn announce_keys(rt: &Runtime) {
     if let Err(e) = rt.keys.read_now() {
         eprintln!("keys: not read again before serving ({e}); the next refresh tries again");
     }
+    // The row says for how long this node may seal, and it had not read the
+    // keys when it was written.
+    rt.node_status.write().await;
 }
 
 /// Bind, serve, and shut down in the order the tree's own data loss

@@ -169,6 +169,10 @@ impl Env {
         self.rows(sql).await.first()?.first()?.clone()
     }
 
+    async fn one_as_text(&self, sql: &str) -> String {
+        self.one(sql).await.unwrap_or_default()
+    }
+
     /// The `orders.memo` envelope on a row, raw.
     async fn memo_envelope(&self, id: &str) -> Vec<u8> {
         let raw = self
@@ -305,11 +309,14 @@ impl KeyProvider for Interposed {
         a: Anchor<'_>,
         v: &[u8],
     ) -> Result<Vec<u8>, KeyError> {
-        if l.purpose == Purpose::Reseal {
+        // Outside a pass it names the table a writer seals for.
+        if l.purpose == Purpose::Reseal || e.starts_with('$') {
             let hook = {
                 let mut g = self.on_seal.lock().unwrap();
                 match g.take() {
-                    Some((pop, hook)) if l.correlation.ends_with(&format!(":{pop}")) => Some(hook),
+                    Some((of, hook)) if of == e || l.correlation.ends_with(&format!(":{of}")) => {
+                        Some(hook)
+                    }
                     other => {
                         *g = other;
                         None
@@ -513,7 +520,7 @@ async fn a_pass_moves_every_population_and_no_digest() {
 
     // The pass rows say so.
     let rows = reseal::passes(&e.pool, &space()).await.unwrap();
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), Population::ALL.len());
     for r in &rows {
         assert_eq!(r.state, PassState::Done, "{r:?}");
         assert!(r.finished_at.is_some());
@@ -1397,7 +1404,7 @@ async fn a_tenant_whose_database_is_away_has_only_ordos_values_moved() {
         .await
         .unwrap();
     let queued: Vec<_> = reseal::passes(&e.pool, &space()).await.unwrap();
-    assert_eq!(queued.len(), 6, "{queued:?}");
+    assert_eq!(queued.len(), Population::ALL.len(), "{queued:?}");
     let waiting = reseal::OpenSpace {
         space: space(),
         waiting: true,
@@ -1969,62 +1976,223 @@ async fn a_fence_is_lowered_to_the_keys_there_are_and_stops_a_destruction() {
     assert_eq!(after.lowest, 3);
 }
 
-/// An ordinary write seals inside its transaction and does not ask the fence.
-/// What holds the key for it is the wait: a write that was under way when the
-/// fence was raised is an open transaction of the tenant's database, and what it
-/// stored is in the count made once it is over.
+/// **The count is one moment of each database.** A write that begins after the
+/// waits seals nothing under the old epoch, and still copies the value it
+/// replaces into its image, as it is. Here it commits while the gate counts:
+/// after the images were counted, before the row it took the value from was.
+/// Counted one statement at a time, both were 0 and the key went.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_under_way_is_waited_for_and_counted() {
-    let t = tenant_env("under_way").await;
-    let e = &t.own;
-    let old = e.keys().current_epoch(&space()).unwrap();
-    for sql in [
-        "CREATE OR REPLACE FUNCTION stalls() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN PERFORM pg_advisory_xact_lock(322); RETURN NEW; END $$",
-        "DROP TRIGGER IF EXISTS stalls ON \"orders\"",
-        "CREATE TRIGGER stalls AFTER UPDATE ON \"orders\" FOR EACH ROW EXECUTE FUNCTION stalls()",
+async fn a_write_that_moves_an_old_value_during_the_count_does_not_hide_it() {
+    for (name, call) in [
+        (
+            "between_update",
+            r#"setMemo($order: "ord_1", $memo: "new")"#,
+        ),
+        ("between_delete", r#"dropOrder($order: "ord_1")"#),
     ] {
-        e.pool.rows(sql).await.expect("the trigger");
+        let mut t = tenant_env(name).await;
+        let deletes = format!(
+            "{}\nop dropOrder($order: id) =\n  del orders(id == $order)\n",
+            include_str!("../../ordo-conformance/fixtures/market.ordo")
+        );
+        let mut fixture = Fixture::from_source(&deletes, "").expect("compiles");
+        fixture.keys = t.own.fixture.keys.clone();
+        t.own.fixture = Arc::new(fixture);
+        let e = &t.own;
+        e.write(r#"setMemo($order: "ord_1", $memo: "old")"#).await;
+        let old = e.keys().current_epoch(&space()).unwrap();
+        let sealed = ordo_crypto::hex(&e.memo_envelope("ord_1").await);
+        t.rotate().await;
+        t.drain(e.keys(), 8).await;
+        assert_eq!(t.left(old).await.total(), 0);
+        let raised = t.raise(old).await;
+        // What a write that was under way at the rotation leaves.
+        e.pool
+            .rows(&format!(
+                "UPDATE \"orders\" SET \"memo\" = '\\x{sealed}'::bytea WHERE \"id\" = 'ord_1'"
+            ))
+            .await
+            .unwrap();
+
+        // The gate counts the images, then `customers`, then `orders`.
+        let holder = e.pool.begin().await.unwrap();
+        holder
+            .rows("LOCK TABLE \"customers\" IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let between = async {
+            let waits = "SELECT count(*) FROM pg_locks WHERE NOT granted \
+                         AND relation = '\"customers\"'::regclass";
+            while e.one_as_text(waits).await == "0" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            e.write(call).await;
+            holder.rollback().await.unwrap();
+        };
+        let (gate, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(t.destroy(old, Some(raised)), between)
+        })
+        .await
+        .expect("both end");
+        assert!(
+            matches!(gate, Ok(Gate::Refused { count: 1, .. })),
+            "{name}: {gate:?}"
+        );
+        assert_eq!(t.left(old).await.payloads, 1, "{name}: the image has it");
     }
-    let holder = e.pool.begin().await.unwrap();
-    holder
-        .rows("SELECT pg_advisory_xact_lock(322)")
+}
+
+/// An answer that does not open is passed over: the others move, the count
+/// keeps the epoch and the pass says that it is blocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
+    use ordo_exec::replay_cache::PgReplayCache;
+    let t = tenant_env("answers").await;
+    let e = &t.own;
+    PgReplayCache::new(e.pool.clone(), e.fixture.keys.clone())
+        .ensure_table()
         .await
         .unwrap();
-    let ours = reseal::open_transactions(&e.pool).await.unwrap();
-    let write = e.write(r#"setMemo($order: "ord_1", $memo: "late")"#);
-    let destroys = async {
-        let mut open = ours.clone();
-        while open == ours {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            open = reseal::open_transactions(&e.pool).await.unwrap();
+    e.pool.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let old = e.keys().current_epoch(&space()).unwrap();
+    // `z` is damaged. A page of 1 has to go on after each of them.
+    for (op, key) in [("a", "1"), ("a", "2"), ("z", "1"), ("zz", "it's")] {
+        let anchor = format!("ada\u{1f}{op}\u{1f}{key}");
+        let mut sealed = e
+            .keys()
+            .seal_at(
+                &e.lease(),
+                "$idempotency",
+                "response",
+                Anchor::Key(&anchor),
+                b"ok",
+            )
+            .unwrap();
+        if op == "z" {
+            *sealed.last_mut().unwrap() ^= 1;
         }
-        // It sealed under the old epoch by now, or will.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        t.rotate().await;
-        t.raise(old).await;
-        let before = reseal::open_transactions(&e.pool).await.unwrap();
-        let writer: Vec<_> = before.difference(&ours).cloned().collect();
-        assert!(!writer.is_empty(), "the write is under way");
-        holder.rollback().await.unwrap();
-        for _ in 0..500 {
-            let now = reseal::open_transactions(&e.pool).await.unwrap();
-            if writer.iter().all(|w| !now.contains(w)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("the write is not over");
+        let key = key.replace('\'', "''");
+        e.pool
+            .rows(&format!(
+                "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+                   \"fingerprint\", \"state\", \"response\", \"reserved_at\") VALUES \
+                 ('conformance', 'ada', '{op}', '{key}', 'f', 'done', '\\x{}'::bytea, now())",
+                ordo_crypto::hex(&sealed)
+            ))
+            .await
+            .unwrap();
+    }
+    t.rotate().await;
+    assert_eq!(t.left(old).await.answers, 4);
+    t.drain(e.keys(), 1).await;
+    assert_eq!(t.left(old).await.answers, 1, "the damaged one");
+    let pass = t.pass(Population::Answers).await;
+    assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 3));
+    let raised = t.raise(old).await;
+    let gate = t.destroy(old, Some(raised)).await;
+    assert!(
+        matches!(
+            gate,
+            Ok(Gate::Refused {
+                population: Population::Answers,
+                count: 1
+            })
+        ),
+        "{gate:?}"
+    );
+    e.pool
+        .rows("DELETE FROM \"$idempotency\" WHERE \"op\" = 'z'")
+        .await
+        .unwrap();
+    assert_eq!(t.left(old).await.total(), 0);
+}
+
+/// An answer is sealed inside the transaction that stores it, so a destruction
+/// that waits for the open transactions waits for it. Sealed before that, it
+/// was stored under a key that was gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
+    use ordo_api::idempotency::{
+        KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
     };
-    tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(write, destroys)
-    })
-    .await
-    .expect("both end");
-    let row = e.memo_envelope("ord_1").await;
-    assert_eq!(ordo_crypto::envelope_epoch(&row), Some(old));
-    let gate = t.destroy(old, Some(t.raise(old).await)).await;
-    assert!(matches!(gate, Ok(Gate::Refused { .. })), "{gate:?}");
+    use ordo_exec::replay_cache::PgReplayCache;
+    let t = tenant_env("answer_tx").await;
+    let e = &t.own;
+    let keys = Arc::new(Interposed::new(e.fixture.keys.clone()));
+    let cache = PgReplayCache::new(e.pool.clone(), keys.clone());
+    cache.ensure_table().await.unwrap();
+    e.pool.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let key = ReplayKey {
+        space: "conformance".into(),
+        principal: "ada".into(),
+        op: "placeOrder".into(),
+        key: "k".into(),
+    };
+    let of = RequestFingerprint([1; 32]);
+    let reserved = cache.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    assert_eq!(reserved, ReplayClaim::Reserved);
+    let ours = reseal::open_transactions(&e.pool).await.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (pool, runtime) = (e.pool.clone(), tokio::runtime::Handle::current());
+    *keys.on_seal.lock().unwrap() = Some((
+        "$idempotency".into(),
+        Box::new(move || {
+            let open =
+                tokio::task::block_in_place(|| runtime.block_on(reseal::open_transactions(&pool)));
+            tx.send(open.unwrap()).unwrap();
+        }),
+    ));
+    let answer = StoredResponse {
+        status: 201,
+        body: serde_json::json!({"id": "ord_1"}),
+    };
+    cache
+        .put(key.clone(), of, answer.clone(), KeyBinding::UntilExpiry)
+        .await;
+    let open = rx.try_recv().expect("it was sealed");
+    assert_eq!(open.difference(&ours).count(), 1, "{open:?}");
+
+    // It keeps its epoch, moves, and is then given again as it was.
+    let old = e.keys().current_epoch(&space()).unwrap();
+    t.rotate().await;
+    assert_eq!(t.left(old).await.answers, 1);
+    t.drain(e.keys(), 8).await;
+    assert_eq!(t.left(old).await.answers, 0);
+    let again = cache.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    assert_eq!(again, ReplayClaim::Hit(answer));
+}
+
+/// 2 destructions of one epoch at a time. The one that is refused leaves the
+/// fence the other still waits under, which then goes through. The last one to
+/// let go lowers it, and one whose fence was cleared under it lowers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_destruction_leaves_the_fence_another_waits_under() {
+    let t = tenant_env("two_fences").await;
+    let old = t.own.keys().current_epoch(&space()).unwrap();
+    let new = t.rotate().await;
+    t.drain(t.own.keys(), 8).await;
+    has_keys(&t.control, &[old, new]).await;
+    let release = |raised| {
+        let t = &t;
+        async move {
+            keystore::release_fence(&t.control, &t.own.pool, &space(), raised)
+                .await
+                .expect("asked")
+        }
+    };
+    let (first, second) = (t.raise(old).await, t.raise(old).await);
+    assert!(!release(first).await);
+    assert!(!t.takes(old).await, "the second still waits under it");
+    assert!(release(second).await);
+    assert!(t.takes(old).await);
+
+    let stale = t.raise(old).await;
+    t.clear().await.expect("cleared");
+    let fresh = t.raise(old).await;
+    assert!(!release(stale).await);
+    assert!(!t.takes(old).await);
+    let gone = t.destroy(old, Some(fresh)).await;
+    assert!(matches!(gone, Ok(Gate::Clear { .. })), "{gone:?}");
 }
 
 /// A role that may not read the fence stores nothing, and is told what to grant.
@@ -2224,12 +2392,12 @@ async fn a_tenants_database_with_no_known_version_is_not_counted() {
     assert!(said.contains("v_away"), "{said}");
 }
 
-/// **Every place in the source that seals a value, and what keeps its key from
-/// being destroyed under it.** A new one fails here until it says which: a
-/// population of the space's rows, a table of Ordo's own the pass moves, or why
-/// losing the value is nothing.
+/// A tripwire, and no proof: it reads the source for calls that seal, and a new
+/// one fails here until it says what keeps its key from being destroyed under
+/// it. What the writers store is counted in
+/// `what_each_writer_seals_keeps_its_epoch` of `ordo-host/tests/reseal.rs`.
 #[test]
-fn every_place_that_seals_is_counted_before_a_key_is_destroyed() {
+fn a_new_place_that_seals_has_to_be_listed() {
     enum By {
         /// One of the populations of the space's own rows, in the database
         /// they are in.
@@ -2287,11 +2455,7 @@ fn every_place_that_seals_is_counted_before_a_key_is_destroyed() {
             1,
             Kept("$tenantconnection", Population::Connections),
         ),
-        (
-            "ordo-exec/src/replay_cache.rs",
-            1,
-            Nothing("a stored answer that does not open is a request made again"),
-        ),
+        ("ordo-exec/src/replay_cache.rs", 1, Pass),
         (
             "ordo-metrics/src/metrics.rs",
             2,

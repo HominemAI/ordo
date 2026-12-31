@@ -8,7 +8,7 @@
 //!
 //! # What a pass moves, and what it never touches
 //!
-//! Four populations of the space's own rows, in this order
+//! Five populations of the space's own rows, in this order
 //! (`plan-production-ops.md` §1.3, §1.6), and 2 that are Ordo's:
 //!
 //! 1. **`$sealedpayload` rows** — the command images' payloads. Re-sealed
@@ -33,11 +33,14 @@
 //!    move now (unreferenced old pairs, or no store wired) reports
 //!    [`PassState::Blocked`] rather than re-opening; the gate still
 //!    refuses by name until the count is zero.
-//! 5. **A tenant's sign-in connections** ([`KEPT`]). Their client secrets are
+//! 5. **Stored answers** — `$idempotency.response`, beside the space's rows
+//!    ([`crate::replay_cache`]). An answer is given again for a day and its row
+//!    is not deleted after that, so every one of them counts.
+//! 6. **A tenant's sign-in connections** ([`KEPT`]). Their client secrets are
 //!    beside the tenant's rows, because their writer
 //!    (`tenant_providers::TenantProviderStore`) is handed the tenant's own
 //!    pool.
-//! 6. **What Ordo keeps sealed for itself** ([`KEPT`]): stored secrets,
+//! 7. **What Ordo keeps sealed for itself** ([`KEPT`]): stored secrets,
 //!    authenticator secrets, the signing, rehearsal and clone keys. Their
 //!    writers have the control database's pool, so this population is the one
 //!    a pass can move for a tenant whose own database is away.
@@ -109,6 +112,7 @@ use zeroize::Zeroizing;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::replay_cache::{anchor_of, ANCHOR_SEPARATOR, ANSWERS_FIELD, ANSWERS_TABLE};
 use crate::{sql_lit, OpClass, Pool, PoolError, TextRow, TxConn};
 
 /// The pass table. One row per `(space, from_epoch, population)`: it
@@ -156,6 +160,8 @@ pub enum Population {
     BlobRefs,
     /// Stored objects, by `$blobref."epoch"`.
     Objects,
+    /// The answers kept for a request that is sent again.
+    Answers,
     /// A tenant's sign-in connections: the tables of [`KEPT`] that are beside
     /// the space's rows.
     Connections,
@@ -165,11 +171,12 @@ pub enum Population {
 }
 
 impl Population {
-    pub const ALL: [Population; 6] = [
+    pub const ALL: [Population; 7] = [
         Population::Payloads,
         Population::Columns,
         Population::BlobRefs,
         Population::Objects,
+        Population::Answers,
         Population::Connections,
         Population::Own,
     ];
@@ -180,6 +187,7 @@ impl Population {
             Population::Columns => "columns",
             Population::BlobRefs => "blobrefs",
             Population::Objects => "objects",
+            Population::Answers => "answers",
             Population::Connections => "connections",
             Population::Own => "own",
         }
@@ -457,6 +465,47 @@ impl<'a> Databases<'a> {
     }
 }
 
+/// The databases of a space, each as it was at one moment: one `REPEATABLE READ`
+/// transaction in each. Every count of one database is of the same rows, so a
+/// value that a write moves from a table counted later to one counted already
+/// is found ([`destroy`]).
+struct Snapshot {
+    control: TxConn,
+    tenant: Option<TxConn>,
+}
+
+impl Snapshot {
+    async fn of(at: Databases<'_>) -> Result<Snapshot, PoolError> {
+        Ok(Snapshot {
+            control: at.control.begin_for(OpClass::SnapshotRead).await?,
+            tenant: match at.tenant {
+                Some(tenant) => Some(tenant.begin_for(OpClass::SnapshotRead).await?),
+                None => None,
+            },
+        })
+    }
+
+    /// [`Databases::of`].
+    fn has(&self, population: Population) -> &TxConn {
+        match population {
+            Population::Own => &self.control,
+            _ => self.rows(),
+        }
+    }
+
+    fn rows(&self) -> &TxConn {
+        self.tenant.as_ref().unwrap_or(&self.control)
+    }
+
+    /// Give the connections back. Nothing was written.
+    async fn end(self) -> Result<(), PoolError> {
+        if let Some(tenant) = self.tenant {
+            tenant.rollback().await?;
+        }
+        self.control.rollback().await
+    }
+}
+
 /// Where `control` says the rows of `space` are, or `None` for itself, also
 /// when the directory names it. A database with no directory has no tenant
 /// elsewhere.
@@ -719,6 +768,7 @@ pub struct Remaining {
     pub columns: i64,
     pub blobrefs: i64,
     pub objects: i64,
+    pub answers: i64,
     /// A tenant's sign-in connections. [`own_left`] has them by table.
     pub connections: i64,
     /// What Ordo keeps sealed for itself. [`own_left`] has it by table.
@@ -736,6 +786,7 @@ impl Remaining {
             Population::Columns => self.columns,
             Population::BlobRefs => self.blobrefs,
             Population::Objects => self.objects,
+            Population::Answers => self.answers,
             Population::Connections => self.connections,
             Population::Own => self.own,
         }
@@ -765,14 +816,16 @@ fn bytea(bytes: &[u8]) -> String {
     ordo_crypto::sealed::bytea_lit(bytes)
 }
 
-async fn count(pool: &Pool, sql: &str) -> Result<i64, PoolError> {
-    let rows = pool.rows(sql).await?;
-    Ok(rows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|c| c.as_deref())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0))
+/// The number `sql` answers. One that does not read is not 0: nothing was
+/// counted.
+async fn count(tx: &TxConn, sql: &str) -> Result<i64, PoolError> {
+    counted(&tx.rows(sql).await?)
+}
+
+fn counted(rows: &[TextRow]) -> Result<i64, PoolError> {
+    let n = rows.first().and_then(|r| r.first()?.as_deref());
+    n.and_then(|n| n.parse().ok())
+        .ok_or_else(|| PoolError::db("a count came back that is not a number: not counted"))
 }
 
 /// Count every population under `epoch`. For a space whose rows are in one of
@@ -785,8 +838,20 @@ pub async fn remaining<'a>(
     space: &SpaceId,
     epoch: Epoch,
 ) -> Result<Remaining, ResealError> {
-    let at = at.into();
-    let pool = at.rows();
+    let seen = Snapshot::of(at.into()).await?;
+    let left = remaining_in(&seen, schema, keys, space, epoch).await?;
+    seen.end().await?;
+    Ok(left)
+}
+
+async fn remaining_in(
+    seen: &Snapshot,
+    schema: &Schema,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Remaining, ResealError> {
+    let pool = seen.rows();
     let s = sql_lit(&space.0);
     let payloads = count(pool, &ordo_crypto::sealed::epoch_count_sql(space, epoch)).await?;
     let mut columns = 0;
@@ -813,15 +878,30 @@ pub async fn remaining<'a>(
         columns,
         blobrefs,
         objects,
-        connections: kept_count(at, Population::Connections, keys, space, epoch).await?,
-        own: kept_count(at, Population::Own, keys, space, epoch).await?,
+        answers: match pool.table_exists(ANSWERS_TABLE).await? {
+            true => count(pool, &answers_sql("count(*)", space, epoch)).await?,
+            false => 0,
+        },
+        connections: kept_count(seen, Population::Connections, keys, space, epoch).await?,
+        own: kept_count(seen, Population::Own, keys, space, epoch).await?,
     })
+}
+
+/// The stored answers of `space` under `epoch`. One that is not there yet has
+/// no bytes, and is not among them.
+fn answers_sql(what: &str, space: &SpaceId, epoch: Epoch) -> String {
+    format!(
+        "SELECT {what} FROM {} WHERE \"$space\" = {} AND {}",
+        q(ANSWERS_TABLE),
+        sql_lit(&space.0),
+        under("\"response\"", epoch)
+    )
 }
 
 /// How many values of the tables of `population` are under `epoch`, in the
 /// database that has them.
 async fn kept_count(
-    at: Databases<'_>,
+    seen: &Snapshot,
     population: Population,
     keys: &dyn KeyProvider,
     space: &SpaceId,
@@ -829,7 +909,7 @@ async fn kept_count(
 ) -> Result<i64, ResealError> {
     let mut n = 0;
     for kept in KEPT.iter().filter(|k| k.population == population) {
-        n += kept.count(at.of(population), keys, space, epoch).await?;
+        n += kept.count(seen.has(population), keys, space, epoch).await?;
     }
     Ok(n)
 }
@@ -844,12 +924,16 @@ pub async fn left_to_move<'a>(
     epoch: Epoch,
 ) -> Result<Vec<(Population, i64)>, ResealError> {
     let at = at.into();
-    if !rows_are_reached(at, space).await? {
-        let own = kept_count(at, Population::Own, keys, space, epoch).await?;
+    let reached = rows_are_reached(at, space).await?;
+    let seen = Snapshot::of(at).await?;
+    if !reached {
+        let own = kept_count(&seen, Population::Own, keys, space, epoch).await?;
+        seen.end().await?;
         return Ok(vec![(Population::Own, own)]);
     }
-    let mut left = remaining(at, schema, keys, space, epoch).await?;
-    let other = undeclared(at, schema, space, epoch).await?;
+    let mut left = remaining_in(&seen, schema, keys, space, epoch).await?;
+    let other = undeclared_in(&seen, schema, space, epoch).await?;
+    seen.end().await?;
     left.columns += other.iter().map(|u| u.count).sum::<i64>();
     Ok(Population::ALL.map(|p| (p, left.of(p))).to_vec())
 }
@@ -878,13 +962,26 @@ pub async fn own_left<'a>(
 ) -> Result<Vec<OwnLeft>, ResealError> {
     let at = at.into();
     let reached = rows_are_reached(at, space).await?;
+    let seen = Snapshot::of(at).await?;
+    let out = own_left_in(&seen, reached, keys, space, epoch).await?;
+    seen.end().await?;
+    Ok(out)
+}
+
+async fn own_left_in(
+    seen: &Snapshot,
+    reached: bool,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Vec<OwnLeft>, ResealError> {
     let mut out = Vec::new();
     for kept in KEPT.iter() {
         if kept.population != Population::Own && !reached {
             continue;
         }
         let left = kept
-            .left(at.of(kept.population), keys, space, epoch)
+            .left(seen.has(kept.population), keys, space, epoch)
             .await?;
         if left.kept + left.unreadable.len() > 0 {
             out.push(left);
@@ -996,7 +1093,19 @@ pub async fn undeclared<'a>(
     space: &SpaceId,
     epoch: Epoch,
 ) -> Result<Vec<Undeclared>, PoolError> {
-    let pool = at.into().rows();
+    let seen = Snapshot::of(at.into()).await?;
+    let out = undeclared_in(&seen, schema, space, epoch).await?;
+    seen.end().await?;
+    Ok(out)
+}
+
+async fn undeclared_in(
+    seen: &Snapshot,
+    schema: &Schema,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Vec<Undeclared>, PoolError> {
+    let pool = seen.rows();
     let mut out = Vec::new();
     for c in columns_of(schema, pool.rows(COLUMNS_SQL).await?) {
         if c.declared {
@@ -1110,10 +1219,9 @@ enum Whose {
     Home,
 }
 
-/// Every one of them. `$idempotency` is left out: a stored answer that no
-/// longer opens is a request made again, by its design. The test
-/// `every_place_that_seals_is_counted_before_a_key_is_destroyed` holds the
-/// source to this list, and to the database each is in.
+/// Every one of them. The test `a_new_place_that_seals_has_to_be_listed` holds
+/// the source to this list, and `what_each_writer_seals_keeps_its_epoch` of
+/// `ordo-host` holds it to what the writers store.
 const KEPT: [Kept; 6] = [
     Kept::new("$secrets", "name", "value", false, "value", Whose::Home),
     Kept::new("$rehearsal_key", "id", "sealed", false, "seed", Whose::Home),
@@ -1178,14 +1286,14 @@ impl Kept {
 
     /// The rows that can hold a value of `space`, as a condition. `None` when
     /// there are none: not its table, or no such table in this database.
-    async fn whose(&self, pool: &Pool, space: &SpaceId) -> Result<Option<String>, PoolError> {
+    async fn whose(&self, tx: &TxConn, space: &SpaceId) -> Result<Option<String>, PoolError> {
         let mine = match &self.whose {
             Whose::System { .. } if space.0 != crate::erase::SYSTEM_SPACE => return Ok(None),
             Whose::System { only } => only.to_string(),
             Whose::Column(c) => format!("{} = {}", q(c), sql_lit(&space.0)),
             Whose::Home => "true".into(),
         };
-        Ok(pool.table_exists(self.table).await?.then_some(mine))
+        Ok(tx.table_exists(self.table).await?.then_some(mine))
     }
 
     /// The sealed bytes of a row that `mine` picks. `CASE`, because the rows
@@ -1202,7 +1310,7 @@ impl Kept {
     /// all of them, or the first `most` after a place.
     async fn values(
         &self,
-        pool: &Pool,
+        tx: &TxConn,
         mine: &str,
         epoch: Epoch,
         page: Option<(&str, usize)>,
@@ -1215,7 +1323,7 @@ impl Kept {
             ),
             None => (String::new(), String::new()),
         };
-        let rows = pool
+        let rows = tx
             .rows(&format!(
                 "SELECT {row}, encode({value}, 'hex') FROM {} WHERE {mine} AND {} {after} \
                  ORDER BY {row} {limit}",
@@ -1240,16 +1348,16 @@ impl Kept {
     /// not say whose they are has its values opened, and those hold few.
     async fn count(
         &self,
-        pool: &Pool,
+        tx: &TxConn,
         keys: &dyn KeyProvider,
         space: &SpaceId,
         epoch: Epoch,
     ) -> Result<i64, ResealError> {
         if matches!(self.whose, Whose::Home) {
-            let left = self.left(pool, keys, space, epoch).await?;
+            let left = self.left(tx, keys, space, epoch).await?;
             return Ok((left.kept + left.unreadable.len()) as i64);
         }
-        let Some(mine) = self.whose(pool, space).await? else {
+        let Some(mine) = self.whose(tx, space).await? else {
             return Ok(0);
         };
         let sql = format!(
@@ -1257,7 +1365,7 @@ impl Kept {
             q(self.table),
             under(&self.bytes(&mine), epoch)
         );
-        Ok(count(pool, &sql).await?)
+        Ok(count(tx, &sql).await?)
     }
 
     /// The values under `epoch` that have to keep it, each opened.
@@ -1269,7 +1377,7 @@ impl Kept {
     /// or looked for at the wrong place), and is [`OwnLeft::unreadable`].
     async fn left(
         &self,
-        pool: &Pool,
+        tx: &TxConn,
         keys: &dyn KeyProvider,
         space: &SpaceId,
         epoch: Epoch,
@@ -1280,10 +1388,10 @@ impl Kept {
             kept: 0,
             unreadable: Vec::new(),
         };
-        let Some(mine) = self.whose(pool, space).await? else {
+        let Some(mine) = self.whose(tx, space).await? else {
             return Ok(left);
         };
-        let rows = self.values(pool, &mine, epoch, None).await?;
+        let rows = self.values(tx, &mine, epoch, None).await?;
         let mut others = None;
         for (at, sealed) in &rows {
             if self.opens(keys, space, at, sealed)? {
@@ -1293,7 +1401,7 @@ impl Kept {
             let mut anothers = false;
             if matches!(self.whose, Whose::Home) {
                 if others.is_none() {
-                    others = Some(others_with(pool, space, epoch).await?);
+                    others = Some(others_with(tx, space, epoch).await?);
                 }
                 for other in others.iter().flatten() {
                     anothers = anothers || self.opens(keys, other, at, sealed)?;
@@ -1328,11 +1436,11 @@ impl Kept {
 
 /// The other spaces that have a key of this number.
 async fn others_with(
-    pool: &Pool,
+    tx: &TxConn,
     space: &SpaceId,
     epoch: Epoch,
 ) -> Result<Vec<SpaceId>, PoolError> {
-    let rows = pool
+    let rows = tx
         .rows(&format!(
             r#"SELECT "space" FROM "$keycustody"
                WHERE "kind" = 'dek' AND "epoch" = {epoch} AND "space" <> {} ORDER BY "space""#,
@@ -1370,29 +1478,11 @@ pub async fn destroy_gate<'a>(
     }
     let at = at.into();
     countable(at, space).await?;
-    let left = remaining(at, schema, keys, space, epoch).await?;
-    match left.first_nonzero() {
-        // Said by table below.
-        None | Some((Population::Connections | Population::Own, _)) => {}
-        Some((population, count)) => return Ok(Gate::Refused { population, count }),
-    }
-    if let Some(found) = undeclared(at, schema, space, epoch)
-        .await?
-        .into_iter()
-        .next()
-    {
-        return Ok(Gate::Undeclared(found));
-    }
-    let own = own_left(at, keys, space, epoch).await?;
-    if let Some(own) = own.into_iter().next() {
-        let table = own.table;
-        return Ok(match own.kept {
-            0 => Gate::Unreadable {
-                table,
-                rows: own.unreadable,
-            },
-            count => Gate::Kept { table, count },
-        });
+    let seen = Snapshot::of(at).await?;
+    let gate = gate_in(&seen, schema, keys, space, epoch).await?;
+    seen.end().await?;
+    if let Some(held) = gate {
+        return Ok(held);
     }
     let resealed_at = passes(at, space)
         .await?
@@ -1401,6 +1491,40 @@ pub async fn destroy_gate<'a>(
         .filter_map(|r| r.finished_at)
         .max();
     Ok(Gate::Clear { resealed_at })
+}
+
+/// What holds `epoch` in one [`Snapshot`], or `None`.
+async fn gate_in(
+    seen: &Snapshot,
+    schema: &Schema,
+    keys: &dyn KeyProvider,
+    space: &SpaceId,
+    epoch: Epoch,
+) -> Result<Option<Gate>, ResealError> {
+    let left = remaining_in(seen, schema, keys, space, epoch).await?;
+    match left.first_nonzero() {
+        // Said by table below.
+        None | Some((Population::Connections | Population::Own, _)) => {}
+        Some((population, count)) => return Ok(Some(Gate::Refused { population, count })),
+    }
+    if let Some(found) = undeclared_in(seen, schema, space, epoch)
+        .await?
+        .into_iter()
+        .next()
+    {
+        return Ok(Some(Gate::Undeclared(found)));
+    }
+    let own = own_left_in(seen, true, keys, space, epoch).await?;
+    Ok(own.into_iter().next().map(|own| {
+        let table = own.table;
+        match own.kept {
+            0 => Gate::Unreadable {
+                table,
+                rows: own.unreadable,
+            },
+            count => Gate::Kept { table, count },
+        }
+    }))
 }
 
 /// **The gate, and the destruction if it is clear, as one act.** The answer
@@ -1419,6 +1543,22 @@ pub async fn destroy_gate<'a>(
 /// ([`crate::keystore::write_sealed`]), a backfill's chunk. So does anything a
 /// process seals that no server knows of.
 ///
+/// **The count after that is one snapshot of each database, and a snapshot with
+/// nothing under the epoch stays true.** A value under it can only come from a
+/// transaction that is open at the snapshot or begins later, and such a one
+///
+/// - does not seal it: by 1 and 2 no server has the key as its newest, and what
+///   was sealed before is stored by now, or is refused;
+/// - may copy it from a row, into the image of an update, a delete or an undo.
+///   It locks the row before it reads it (`SELECT ... FOR UPDATE`) and holds it
+///   to its end, so nobody moves that value meanwhile and the snapshot still has
+///   it in the row. With none in any row there is nothing to copy. Nothing
+///   copies one out of an image: an undo opens it and seals it again.
+///
+/// Counted table by table, each by a statement of its own, such a write was
+/// missed: it committed between 2 of them and took the value from the table
+/// counted last to the one counted first.
+///
 /// A lock the writer takes on the key's row is not enough by itself: a
 /// deletion that waited for the writer would still go on, on a count made
 /// before it. Here the row is locked first and the count made after.
@@ -1429,7 +1569,7 @@ pub async fn destroy_gate<'a>(
 /// destroyed unless that fence stands and was not lowered since, asked while the
 /// key's row is locked ([`crate::keystore::clear_fence`] locks it too).
 ///
-/// When this does not end in [`Gate::Clear`] the caller lowers the fence again.
+/// The caller lets go of the fence afterwards, whatever this answered.
 pub async fn destroy<'a>(
     at: impl Into<Databases<'a>>,
     schema: &Schema,
@@ -1880,6 +2020,12 @@ impl Reseal<'_> {
                         .await?
                 }
             },
+            Population::Answers => {
+                let after = row.cursor.as_deref().unwrap_or_default();
+                let items = self.read_answers(&tx, from, after).await?;
+                let lease = self.lease(&correlation)?;
+                self.move_answers(&tx, &lease, items).await?
+            }
             Population::Connections | Population::Own => return self.own_chunk(row, now).await,
         };
 
@@ -1962,11 +2108,14 @@ impl Reseal<'_> {
         let here = |k: &&Kept| k.population == row.population;
         for kept in KEPT[first..].iter().filter(here) {
             let after = std::mem::take(&mut after);
-            let Some(mine) = kept.whose(pool, self.space).await? else {
+            let read = pool.begin_for(OpClass::Read).await?;
+            let Some(mine) = kept.whose(&read, self.space).await? else {
+                read.rollback().await?;
                 continue;
             };
             let page = Some((after.as_str(), self.chunk));
-            let values = kept.values(pool, &mine, from, page).await?;
+            let values = kept.values(&read, &mine, from, page).await?;
+            read.rollback().await?;
             if values.is_empty() {
                 continue;
             }
@@ -2135,6 +2284,7 @@ impl Reseal<'_> {
                         .all(|own| own.population != population || own.kept == 0)
                 }
                 Population::Columns => !self.any_column_opens(from).await?,
+                Population::Answers => !self.any_answer_opens(from).await?,
                 _ => false,
             };
             let state = match (count > 0, stays) {
@@ -2368,6 +2518,134 @@ impl Reseal<'_> {
                     s = sql_lit(&self.space.0),
                     id = sql_lit(&item.at),
                     old = bytea(old),
+                ))
+                .await?;
+            tally(&mut chunk, &mut hasher, updated.len(), &item.at, &new);
+        }
+        chunk.digest = ordo_crypto::hex(&hasher.finalize());
+        Ok(chunk)
+    }
+
+    // ── stored answers ──
+
+    /// The page after `after`, which is what the last answer was sealed at. In
+    /// the order of the table's key, which begins with the space.
+    async fn read_answers(
+        &self,
+        tx: &TxConn,
+        from: Epoch,
+        after: &str,
+    ) -> Result<Vec<Item>, ResealError> {
+        if !tx.table_exists(ANSWERS_TABLE).await? {
+            return Ok(Vec::new());
+        }
+        let key = "\"principal\", \"op\", \"key\"";
+        let mut of = after.splitn(3, ANCHOR_SEPARATOR);
+        let after = match (of.next(), of.next(), of.next()) {
+            (Some(principal), Some(op), Some(k)) => format!(
+                "AND ({key}) > ({}, {}, {})",
+                sql_lit(principal),
+                sql_lit(op),
+                sql_lit(k)
+            ),
+            _ => String::new(),
+        };
+        let what = format!("{key}, encode(\"response\", 'hex')");
+        let rows = tx
+            .rows(&format!(
+                "{} {after} ORDER BY {key} LIMIT {}",
+                answers_sql(&what, self.space, from),
+                self.chunk.max(1)
+            ))
+            .await?;
+        rows.iter()
+            .map(|r| {
+                let cell = |i: usize| r.get(i).and_then(|c| c.as_deref()).unwrap_or("");
+                let at = anchor_of(cell(0), cell(1), cell(2));
+                Ok(Item {
+                    entity: ANSWERS_TABLE.into(),
+                    field: ANSWERS_FIELD.into(),
+                    anchor: ordo_crypto::Anchor::Key(&at).label(),
+                    at,
+                    envelopes: vec![Some(unhex(cell(3))?)],
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a sweep of the answers would move any of what is left.
+    async fn any_answer_opens(&self, from: Epoch) -> Result<bool, ResealError> {
+        let tx = self.at().rows().begin_for(OpClass::Read).await?;
+        let lease = self.lease(&format!("reseal:{}:{from}:count", self.space.0))?;
+        let mut after = String::new();
+        loop {
+            let items = self.read_answers(&tx, from, &after).await?;
+            let Some(last) = items.last() else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            after = last.at.clone();
+            for item in &items {
+                let old = item.envelopes[0].as_deref().unwrap_or_default();
+                match open_label(
+                    self.keys,
+                    &lease,
+                    &item.entity,
+                    &item.field,
+                    &item.anchor,
+                    old,
+                ) {
+                    Err(KeyError::Seal) => {}
+                    opened => return Ok(opened.map(|_| true)?),
+                }
+            }
+        }
+    }
+
+    /// An answer that does not open is passed over: the others still move, and
+    /// the count at the end keeps the key.
+    async fn move_answers(
+        &self,
+        tx: &TxConn,
+        lease: &KeyLease,
+        items: Vec<Item>,
+    ) -> Result<Chunk, ResealError> {
+        let mut chunk = Chunk {
+            done: 0,
+            skipped: 0,
+            last: None,
+            digest: String::new(),
+        };
+        let mut hasher = Sha256::new();
+        for item in items {
+            chunk.last = Some(item.at.clone());
+            let old = item.envelopes[0].as_deref().unwrap_or_default();
+            let new = match self.reseal_one(
+                lease,
+                Population::Answers,
+                &item.at,
+                &item.entity,
+                &item.field,
+                &item.anchor,
+                old,
+            ) {
+                Err(ResealError::Key(KeyError::Seal)) => {
+                    chunk.skipped += 1;
+                    continue;
+                }
+                new => new?,
+            };
+            let key: Vec<String> = item.at.splitn(3, ANCHOR_SEPARATOR).map(sql_lit).collect();
+            let updated = tx
+                .rows(&format!(
+                    "UPDATE {} SET \"response\" = {} WHERE \"$space\" = {} \
+                     AND (\"principal\", \"op\", \"key\") = ({}) AND \"response\" = {} \
+                     RETURNING 1",
+                    q(ANSWERS_TABLE),
+                    bytea(&new),
+                    sql_lit(&self.space.0),
+                    key.join(", "),
+                    bytea(old),
                 ))
                 .await?;
             tally(&mut chunk, &mut hasher, updated.len(), &item.at, &new);
@@ -2881,6 +3159,22 @@ fn unhex(hex: &str) -> Result<Vec<u8>, ResealError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read as 0, an answer that is no number would let a key be destroyed.
+    #[test]
+    fn a_count_that_is_not_a_number_is_not_0() {
+        let cell = |v: Option<&str>| vec![vec![v.map(String::from)]];
+        assert_eq!(counted(&cell(Some("0"))).expect("counted"), 0);
+        for rows in [
+            cell(None),
+            cell(Some("")),
+            cell(Some("x")),
+            vec![],
+            vec![vec![]],
+        ] {
+            assert!(counted(&rows).is_err(), "{rows:?}");
+        }
+    }
 
     #[test]
     fn the_column_cursor_round_trips() {

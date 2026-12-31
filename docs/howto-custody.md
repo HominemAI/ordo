@@ -138,7 +138,9 @@ ordo keys rotate --direct --space acme --reason "laptop lost 2026-09-19" --as op
   --master-key-file /etc/ordo/master.key --passphrase-file /run/secrets/master-pass
 ```
 
-This mints the next DEK (random, wrapped under the SMK, never derived from it) and enqueues a re-seal pass for the epoch it replaces. The output prints what the pass will move, as six counts: `payloads` (the command images' sealed payloads in `$sealedpayload`), `columns` (every live sealed column), `blobrefs` (the sealed `mime`, `size` and `integrity` envelopes on blob references), `objects` (stored blobs, which move to a new handle), `connections` (a tenant's sign-in connections), and `own` (what else Ordo keeps sealed for itself, both below). The decision is recorded as a `custody-action` in the space's security-event stream.
+This mints the next DEK (random, wrapped under the SMK, never derived from it) and enqueues a re-seal pass for the epoch it replaces. The output prints what the pass will move, as 7 counts: `payloads` (the command images' sealed payloads in `$sealedpayload`), `columns` (every live sealed column), `blobrefs` (the sealed `mime`, `size` and `integrity` envelopes on blob references), `objects` (stored blobs, which move to a new handle), `answers` (the answers kept in `$idempotency` for a request that is sent again), `connections` (a tenant's sign-in connections), and `own` (what else Ordo keeps sealed for itself, both below). The decision is recorded as a `custody-action` in the space's security-event stream.
+
+**Stored answers.** An answer is given again for 24 h. Its row stays after that, so it is still counted and moved. If no key opens one, the pass ends `blocked` and the epoch stays. The change it answers was made, so Ordo does not make it again. Delete the row once the client no longer sends that request.
 
 **What Ordo keeps sealed for itself** is counted by table, and it is under the keys of three kinds of space:
 
@@ -202,7 +204,7 @@ destroyed. Destroy only after a backup taken since the re-seal completed.
 to proceed: add `--confirm acme:3`
 ```
 
-With the token, `destroy` first makes sure nothing can still be written under the epoch. It asks every server to read the keys again and waits until each has. Then it waits for the transactions that were open at that moment. Only then does it lock the key and count again. You need no pause between a rotation and a destroy. If the wait runs out it refuses, destroys nothing, and names what is in the way. [Rotating Keys](howto-operating.md#rotating-keys) says what to do then.
+With the token, `destroy` first makes sure nothing can still be written under the epoch. It asks every server to read the keys again and waits until each has. Then it waits for the transactions that were open at that moment. Only then does it lock the key and count again. Each database is counted as it was at one moment, so a write that runs beside the count hides nothing. You need no pause between a rotation and a destroy. If the wait runs out it refuses, destroys nothing, and names what is in the way. [Rotating Keys](howto-operating.md#rotating-keys) says what to do then.
 
 It also refuses while a value Ordo keeps for itself is under the epoch, and names the table. Run `ordo keys reseal` and watch `status`.
 
@@ -220,7 +222,7 @@ The keys are in the control database. Such a tenant's rows and its sign-in conne
 - **Moving.** The worker takes the tenants in turn, one chunk each. The progress is stored in the tenant's database, in the transaction of the chunk.
 - **Destroying.** Before it counts, `destroy` tells the tenant's database to refuse every write under the old epoch. Then it waits for the transactions open in both databases. A write that comes later stores nothing and can be sent again.
 - **Servers of an older Ordo.** `destroy` refuses while a running server does not know that check, and names it. Upgrade it or stop it.
-- **A destroy that ends without destroying** takes that refusal back.
+- **A destroy that ends without destroying** takes that refusal back, unless another destroy still waits under it. Then the last one does.
 
 **The fence.** `ordo keys status` shows it: `the tenant's database refuses epochs below 2`. It stays when a `destroy` is killed. It is also too high when the control database is restored to before a rotation. Then uploads, backfills and sign-in connections of that tenant are refused, and `status` says so. This clears it:
 

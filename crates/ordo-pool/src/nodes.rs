@@ -152,10 +152,14 @@ impl Node {
     }
 
     /// How long after its last row this node may still seal under the keys it
-    /// has. It may have read them once more after that row, up to when the
-    /// next one was due, so their age counts from there. A node that does not
-    /// say its limit gets `unsaid`.
-    fn may_seal_for(&self, unsaid: u64) -> u64 {
+    /// has: up to when the next row was due, and their age from there. A node
+    /// that does not say its limit gets `unsaid`.
+    ///
+    /// Not from when it read the keys: that is not known. A node that cannot
+    /// write its row may go on reading them, and then the last read is later
+    /// than the row says. So the node keeps to this itself: past it, it seals
+    /// nothing, whatever it read ([`ordo_crypto::KeyProvider::seal_until`]).
+    pub fn may_seal_for(&self, unsaid: u64) -> u64 {
         self.beat_secs.max(1) + self.keys_read.map_or(unsaid, |k| k.max_age_secs)
     }
 

@@ -668,6 +668,15 @@ impl WriteLog {
         at
     }
 
+    /// What `since` in a write's condition counts back from: [`Self::moment`].
+    /// A suite's log has no time, only a count, so it takes the suite's pin.
+    fn clock(&mut self) -> ordo_sema::Clock {
+        match (&self.minting, self.run_instant) {
+            (Minting::Counter, None) => ordo_sema::Clock::CORPUS,
+            _ => ordo_sema::Clock::from_unix(self.moment()),
+        }
+    }
+
     /// The time a command is stamped with.
     pub(crate) fn stamp(&mut self) -> u64 {
         if let Some(at) = self.moment {
@@ -3070,7 +3079,7 @@ impl Fixture {
             params,
             &|name| params.money(name),
             Some(caller),
-            ordo_sema::Clock::CORPUS,
+            log.clock(),
         )
         .map_err(|er| format!("bind: {er}"))?;
         db.serve_peers(&mut q, &self.plan_space())?;

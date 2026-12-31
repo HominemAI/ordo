@@ -185,3 +185,53 @@ fn a_two_hour_window_answers_the_last_two_hours() {
     let rows = f.run_case(&pg, "visits(at since 2h)[name]").expect("reads");
     assert_eq!(rows, serde_json::json!([{ "name": "in" }]));
 }
+
+/// **A write's window follows the clock too.** A ranged `set` or `del` took
+/// the corpus's pinned date in every deployment, so `del visits(at since 1d)`
+/// reached back to 30 April 2026 whatever the day.
+#[test]
+fn a_ranged_writes_window_follows_the_execution_clock() {
+    let f = Fixture::from_source(
+        &format!(
+            "{VISITS}\nop dropDay unbounded =\n  del visits(at since 1d)\n\n\
+             op dropHours unbounded =\n  del visits(at since 2h)\n"
+        ),
+        "",
+    )
+    .expect("compiles");
+    let pg = ordo_conformance::Pg::named("ordo_clock_write_window");
+    f.reset(&pg).expect("fresh");
+    // 2026-05-05T10:30:15Z.
+    let mut log = ordo_conformance::WriteLog::serving(
+        "0123456789abcdef_",
+        std::sync::Arc::new(|| 1_777_977_015),
+    );
+    for (name, at) in [
+        ("may 1", "2026-05-01T12:00:00Z"),
+        ("before midnight", "2026-05-03T23:59:59Z"),
+        ("midnight", "2026-05-04T00:00:00Z"),
+        ("two hours", "2026-05-05T08:30:15Z"),
+    ] {
+        let call = format!("book($name: \"{name}\", $at: \"{at}\")");
+        f.run_write_as(&pg, &mut log, &call, Some("mem_1"))
+            .expect("written");
+    }
+    let mut left = |call: &str| {
+        f.run_write_as(&pg, &mut log, call, Some("mem_1"))
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+        f.run_case(&pg, "visits[name] sort name").expect("reads")
+    };
+    let rows = |names: &[&str]| {
+        serde_json::Value::from(
+            names
+                .iter()
+                .map(|n| serde_json::json!({ "name": n }))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        left("dropHours"),
+        rows(&["before midnight", "may 1", "midnight"])
+    );
+    assert_eq!(left("dropDay"), rows(&["before midnight", "may 1"]));
+}

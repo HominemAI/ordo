@@ -49,6 +49,7 @@ use ordo_schema::{FieldTy, Schema};
 
 pub mod ir;
 mod prune;
+pub mod rounding;
 
 pub use ir::{BCond, BExpr, Cte, From, Group, Join, OutField, Query, Sort, SourceJoin};
 
@@ -7613,15 +7614,11 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
         }
         (Decimal(p), Decimal(s) | Money(s)) if s <= p => return Ok(widen(value)),
         (Decimal(_), Int) => return Ok(value),
-        (Decimal(p), Decimal(s) | Money(s)) => {
+        (Decimal(_), Decimal(_) | Money(_)) => {
             return Err(err(
                 "implicit_rounding",
                 span,
-                format!(
-                    "a value with up to {s} places cannot land in a `decimal({p})` slot on \
-                     its own — say how it converts with `round(x, {p})`, `floor(x)` or \
-                     `ceil(x)`"
-                ),
+                rounding::message(&rounding::decimal_from(&value), declared),
             ))
         }
         _ => {}
@@ -7633,19 +7630,10 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
     // alternative is a compiler that silently drops digits exactly where
     // the cents are decided.
     if matches!(got, Decimal(_)) && matches!(declared, Money(_) | Int | Duration(_)) {
-        let places = match declared {
-            Money(p) if p > 0 => format!("`round(x, {p})`, "),
-            _ => String::new(),
-        };
         return Err(err(
             "implicit_rounding",
             span,
-            format!(
-                "a `decimal` cannot land in a `{}` slot on its own — division and \
-                 `avg` produce decimal at scale 12; write {places}`round(x, 0)`, \
-                 `floor(x)` or `ceil(x)` to say how it converts",
-                declared.spelled()
-            ),
+            rounding::message(&rounding::decimal_from(&value), declared),
         ));
     }
     let ok = got == declared

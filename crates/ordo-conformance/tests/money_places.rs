@@ -1108,6 +1108,52 @@ fn a_bare_money_lands_in_an_int() {
     }
 }
 
+/// **The refusal names what made the decimal**, and the slot's own places
+/// first. A product is not a division: it said "scale 12" for both.
+#[test]
+fn a_refused_decimal_says_where_it_came_from() {
+    let says = |field: &str, value: &str| {
+        let e = lands(field, value)
+            .err()
+            .unwrap_or_else(|| panic!("`{field}: {value}` registered"));
+        let (_, text) = e.split_once("no call could: ").expect("the refusal");
+        text.split(" at ").next().unwrap_or_default().to_string()
+    };
+    let to = |slot: &str, n: u8| {
+        format!(
+            ", so it does not land in `{slot}` on its own: nothing rounds implicitly. Say how \
+             it converts: `round(x, {n})`, `floor(x)` or `ceil(x)`"
+        )
+    };
+    let split = ". If the parts must sum back to a total, that is `allocate`, not division";
+    let product = |n: u8| format!("a product keeps every place, here up to {n}");
+    let twelve = "a division is a `decimal` with up to 12 places";
+    for (value, why) in [
+        ("price * fee", product(4)),
+        ("$a * $a", product(4)),
+        ("price * 1.5", product(3)),
+        ("price * rate", product(6)),
+        ("price * rate * rate", product(10)),
+        ("(price + 1) * fee", product(4)),
+        ("rate", "`rate` is a `decimal(4)`".into()),
+        ("price + rate", "`rate` is a `decimal(4)`".into()),
+    ] {
+        assert_eq!(says("price", value), why + &to("money(2)", 2), "{value}");
+    }
+    for value in ["price / 3", "price / 3 * rate", "fee * (price / fee)"] {
+        let want = format!("{twelve}{}{split}", to("money(2)", 2));
+        assert_eq!(says("price", value), want, "{value}");
+    }
+    // A slot without places has only the whole number to round to.
+    let two = "a product of two amounts is a `decimal`";
+    assert_eq!(says("yen", "yen * yen"), format!("{two}{}", to("money", 0)));
+    assert_eq!(says("n", "price * fee"), product(4) + &to("int", 0));
+    assert_eq!(
+        says("n", "round(price * fee, 2)"),
+        format!("`round(x, 2)` is a `decimal(2)`{}", to("int", 0))
+    );
+}
+
 /// An op `t` that writes `value` to `field` of one item.
 fn lands(field: &str, value: &str) -> Result<Fixture, String> {
     Fixture::from_source(

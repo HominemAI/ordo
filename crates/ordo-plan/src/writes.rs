@@ -25,6 +25,7 @@
 //! other condition ranges.
 
 use ordo_schema::{temporal, Schema};
+use ordo_sema::rounding::{self, DecimalFrom};
 use ordo_sema::{MoneyParam, Registry, SemaError};
 use ordo_syntax::decl::{OpBody, OpDecl, ScalarTy, WriteStmt};
 use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
@@ -50,27 +51,35 @@ use ordo_syntax::{BinOp, CmpOp, Condition, Expr, Ident, Span};
 ///
 /// Since 27ak a decimal has two more sources than `/`: a `decimal(p)`
 /// field or parameter, and a decimal literal multiplied in (`price *
-/// 0.08`). `is_decimal` answers for the first, from the schema and the
+/// 0.08`). `named` answers for the first, from the schema and the
 /// op's declarations; the second is structural. A decimal literal added to
 /// a money is not here: `price + 0.01` is a money, converted by the binder.
-fn unconverted_decimal(e: &Expr, is_decimal: &dyn Fn(&Expr) -> bool) -> Option<Span> {
-    if is_decimal(e) {
-        return Some(e.span());
+fn unconverted_decimal(
+    e: &Expr,
+    named: &dyn Fn(&Expr) -> Option<(String, ScalarTy)>,
+) -> Option<(Span, DecimalFrom)> {
+    if let Some((name, ScalarTy::Decimal(p))) = named(e) {
+        return Some((e.span(), DecimalFrom::Named(name, p)));
     }
+    let walk = |x: &Expr| unconverted_decimal(x, named);
     match e {
         Expr::Binary { op, lhs, rhs, span } => {
             if matches!(op, BinOp::Div) {
-                return Some(*span);
+                return Some((*span, DecimalFrom::Division));
             }
-            if matches!(op, BinOp::Mul)
-                && (matches!(**lhs, Expr::DecimalLit { .. })
-                    || matches!(**rhs, Expr::DecimalLit { .. }))
-            {
-                return Some(*span);
+            let inner = walk(lhs).or_else(|| walk(rhs));
+            let literal = |x: &Expr| matches!(x, Expr::DecimalLit { .. });
+            if matches!(op, BinOp::Mul) && (inner.is_some() || literal(lhs) || literal(rhs)) {
+                let divides = [walk(lhs), walk(rhs)]
+                    .into_iter()
+                    .flatten()
+                    .find(|(_, from)| *from == DecimalFrom::Division);
+                let product = || (*span, DecimalFrom::Product(places_of(e, named)));
+                return Some(divides.unwrap_or_else(product));
             }
-            unconverted_decimal(lhs, is_decimal).or_else(|| unconverted_decimal(rhs, is_decimal))
+            inner
         }
-        Expr::Neg { expr, .. } => unconverted_decimal(expr, is_decimal),
+        Expr::Neg { expr, .. } => walk(expr),
         // The three conversions stop the walk — that is what writing one
         // means. Their ARGUMENTS are not re-examined: `round(a / b, 2)` is
         // exactly the stated boundary the rule asks for.
@@ -78,13 +87,37 @@ fn unconverted_decimal(e: &Expr, is_decimal: &dyn Fn(&Expr) -> bool) -> Option<S
             if matches!(name.name.as_str(), "round" | "floor" | "ceil") {
                 return None;
             }
-            args.iter().find_map(|a| unconverted_decimal(a, is_decimal))
+            args.iter().find_map(walk)
         }
         Expr::Cond { arms, else_, .. } => arms
             .iter()
-            .find_map(|a| unconverted_decimal(&a.value, is_decimal))
-            .or_else(|| unconverted_decimal(else_, is_decimal)),
+            .find_map(|a| walk(&a.value))
+            .or_else(|| walk(else_)),
         _ => None,
+    }
+}
+
+/// The most places a sum or product of named values and literals can have.
+/// `None` where a part of it is anything else.
+fn places_of(e: &Expr, named: &dyn Fn(&Expr) -> Option<(String, ScalarTy)>) -> Option<u8> {
+    match e {
+        Expr::IntLit { .. } => Some(0),
+        Expr::DecimalLit { digits, .. } => {
+            u8::try_from(digits.split_once('.').map_or(0, |(_, d)| d.len())).ok()
+        }
+        Expr::Neg { expr, .. } => places_of(expr, named),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let (l, r) = (places_of(lhs, named)?, places_of(rhs, named)?);
+            match op {
+                BinOp::Mul => l.checked_add(r),
+                BinOp::Add | BinOp::Sub => Some(l.max(r)),
+                BinOp::Div => None,
+            }
+        }
+        _ => match named(e)?.1 {
+            ScalarTy::Int => Some(0),
+            ty => ty.places(),
+        },
     }
 }
 
@@ -999,31 +1032,28 @@ pub fn check_writes(schema: &Schema, registry: &Registry) -> Result<(), SemaErro
                 ) {
                     continue;
                 }
-                let is_decimal = |x: &Expr| match x {
-                    Expr::Path { segments, .. } if segments.len() == 1 => e
-                        .field(&segments[0].name)
-                        .is_some_and(|f| matches!(f.ty.value_ty(), ScalarTy::Decimal(_))),
+                let named = |x: &Expr| match x {
+                    Expr::Path { segments, .. } if segments.len() == 1 => {
+                        let name = &segments[0].name;
+                        e.field(name).map(|f| (name.clone(), f.ty.value_ty()))
+                    }
                     Expr::Param { name: p, .. } => op
                         .params
                         .iter()
-                        .any(|d| d.name.name == *p && matches!(d.ty, ScalarTy::Decimal(_))),
-                    _ => false,
+                        .find(|d| d.name.name == *p)
+                        .map(|d| (format!("${p}"), d.ty)),
+                    _ => None,
                 };
-                if let Some(sp) = unconverted_decimal(v, &is_decimal) {
+                if let Some((span, from)) = unconverted_decimal(v, &named) {
                     return Err(SemaError {
                         code: "implicit_rounding",
                         message: format!(
-                            "`{name}` writes a decimal into `{}.{}`, which is `{}` — `/`, `avg`, a \
-                             `decimal` field and a decimal rate all produce `decimal`, and nothing \
-                             rounds implicitly (DL §2). Say how it converts: `round(x, {})`, \
-                             `floor(x)` or `ceil(x)`. If the parts must sum back to a total, that is \
-                             `allocate`, not division.",
+                            "`{name}` writes `{}.{}`, and no call could: {}",
                             entity.name,
                             f.name,
-                            f.ty.value_ty().spelled(),
-                            f.ty.value_ty().places().unwrap_or(0),
+                            rounding::message(&from, f.ty.value_ty()),
                         ),
-                        span: sp,
+                        span,
                     });
                 }
             }

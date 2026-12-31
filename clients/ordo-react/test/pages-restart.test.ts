@@ -252,3 +252,68 @@ describe('a caller that follows loading and hasMore', () => {
     expect(titles(m)).toEqual(['p1', 'p2', 'p3', 'p4']);
   });
 });
+
+describe('asked for during a live reload', () => {
+  /** Page one of four on screen, and a live reload of it held at the door. */
+  async function reloading(door: HeldDoor): Promise<Mounted<UseOpPages>> {
+    door.hold = false;
+    const m = await shown(door);
+    door.invalidate(TASKS);
+    await until(() => door.held.length === 1, 'the reload');
+    return m;
+  }
+
+  for (const order of [
+    ['exhaust', 'more'],
+    ['more', 'exhaust'],
+  ] as const) {
+    it(`${order.join('() then ')}() reads to the last page`, async () => {
+      const door = paged();
+      const m = await reloading(door);
+      for (const ask of order) m.result.current[ask]();
+      door.hold = false;
+      door.held[0]!();
+      await settle(20);
+      expect(titles(m)).toEqual(['p1', 'p2', 'p3', 'p4']);
+      expect(m.result.current.loading).toBe(false);
+    });
+  }
+
+  it('a walk given up before it began leaves the page asked for', async () => {
+    const door = paged();
+    const m = await reloading(door);
+    const stop = new AbortController();
+    m.result.current.exhaust(undefined, { signal: stop.signal });
+    m.result.current.more();
+    stop.abort();
+    door.hold = false;
+    door.held[0]!();
+    await settle(20);
+    expect(titles(m)).toEqual(['p1', 'p2']);
+    expect(m.result.current.loading).toBe(false);
+  });
+
+  it('a refused reload drops the page asked for, and loading ends', async () => {
+    const door = paged();
+    door.hold = false;
+    const m = await shown(door);
+    // The reload is refused; a page read after it would be answered.
+    door.answer = null;
+    door.reply(
+      { status: 403, body: { error: { code: 'access_denied', message: 'no' } } },
+      { body: { rows: [{ id: 'task_2', title: 'p2' }] } },
+    );
+    door.invalidate(TASKS);
+    await until(() => door.held.length === 1, 'the reload');
+    const asked = door.calls.length;
+    m.result.current.more();
+    await settle();
+    expect(m.result.current.loading).toBe(true);
+    door.hold = false;
+    door.held[0]!();
+    await settle(20);
+    expect(m.result.current.refusal?.class).toBe('access_denied');
+    expect(m.result.current.loading).toBe(false);
+    expect(door.calls.length).toBe(asked);
+  });
+});

@@ -46,6 +46,12 @@ export interface ExhaustOptions {
   readonly publishEvery?: number;
 }
 
+/** What was asked for during a live reload, to run when it ends. */
+interface Owed {
+  readonly page?: true;
+  readonly walk?: { readonly maxPages: number | undefined; readonly options: ExhaustOptions };
+}
+
 export interface UseOpPages<R = Row> {
   readonly rows: readonly R[];
   /** Changes every time `rows` does, even when `rows` keeps its reference as `more()` appends. */
@@ -152,7 +158,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
    * caller that follows `loading` would never know to ask again.
    */
   const reloading = useRef(false);
-  const owed = useRef<(() => void) | null>(null);
+  const owed = useRef<Owed>({});
 
   const call = useMemo(() => ({ params: params ?? {}, refine }), [params, refine]);
 
@@ -169,9 +175,9 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
   }, []);
 
   /** Keep a page asked for during a live reload until the reload ends. */
-  const owe = useCallback((ask: () => void) => {
+  const owe = useCallback((ask: Owed) => {
     if (!reloading.current) return;
-    owed.current = ask;
+    owed.current = { ...owed.current, ...ask };
     setLoading(true);
   }, []);
 
@@ -185,9 +191,11 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
     reading.current = null;
     reloading.current = false;
     setLoading(false);
-    const ask = owed.current;
-    owed.current = null;
-    ask?.();
+    const { walk, page } = owed.current;
+    owed.current = {};
+    // A walk to the end covers a single page, whichever was asked for last.
+    if (walk && !walk.options.signal?.aborted) exhaustRef.current(walk.maxPages, walk.options);
+    else if (page) moreRef.current();
     if (dirty.current && !reading.current) {
       dirty.current = false;
       reloadRef.current();
@@ -203,7 +211,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
     const dropped = reading.current;
     reading.current = null;
     reloading.current = false;
-    owed.current = null;
+    owed.current = {};
     dropped?.abort();
     dirty.current = false;
     setState(emptyPageState<R>());
@@ -236,7 +244,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
   const more = useCallback(() => {
     if (onDevice || !stateRef.current.hasMore) return;
     const mine = begin(false);
-    if (!mine) return owe(() => moreRef.current());
+    if (!mine) return owe({ page: true });
     setLoading(true);
     void (async () => {
       try {
@@ -297,7 +305,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
           setRestarted(step.refusal);
         } else {
           // The page owed would meet the same refusal.
-          owed.current = null;
+          owed.current = {};
           setRefusal(step.refusal);
           revoked(step.refusal);
         }
@@ -318,11 +326,7 @@ function useOpPagesRows<R>(opName: string, options: UseOpPagesOptions<unknown, s
       // One walk at a time: a page or a reload in flight would interleave
       // with it and append rows twice (M4).
       const mine = begin(false);
-      if (!mine) {
-        return owe(() => {
-          if (!options.signal?.aborted) exhaustRef.current(maxPages, options);
-        });
-      }
+      if (!mine) return owe({ walk: { maxPages, options } });
       // Two ways to end the walk: the caller's signal, which keeps the rows
       // so far, and a restart, which drops them.
       const stop = () => mine.abort();

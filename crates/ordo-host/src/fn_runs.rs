@@ -173,41 +173,58 @@ const ONE_FIELDS: [&str; 11] = [
     "logLines",
 ];
 
+ordo_api::op_enum! {
+    /// The two ops. `specs` and `execute` match on it with no catch-all.
+    enum FnRunOp {
+        List => RUNS,
+        One => RUN,
+    }
+}
+
+impl FnRunOp {
+    fn spec(self) -> OpSpec {
+        let spec = |params: Vec<ParamSpec>, fields: Vec<&str>| OpSpec {
+            name: self.name().to_string(),
+            version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
+            kind: OpKind::Read,
+            params,
+            output_fields: fields.into_iter().map(FieldSpec::new).collect(),
+            live_capable: false,
+            reads_external: false,
+            sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
+            requires_idempotency_key: false,
+            public: Default::default(),
+            refinable: RefineTier::None,
+            aggregate_only: false,
+            mode_label: None,
+            cost: OpCost::default(),
+        };
+        let text = || ParamTy::Text { max_len: Some(128) };
+        match self {
+            FnRunOp::List => {
+                let mut list = LIST_FIELDS.to_vec();
+                list.push("logLines");
+                spec(
+                    vec![
+                        param("function", text(), false),
+                        param("tenant", text(), false),
+                        param("limit", ParamTy::Int, false),
+                    ],
+                    list,
+                )
+            }
+            FnRunOp::One => {
+                let mut one = LIST_FIELDS.to_vec();
+                one.extend(ONE_FIELDS);
+                spec(vec![param("seq", ParamTy::Int, true)], one)
+            }
+        }
+    }
+}
+
 /// The two ops' specs: reads, so `GET`.
 pub fn specs() -> Vec<OpSpec> {
-    let spec = |name: &str, params: Vec<ParamSpec>, fields: Vec<&str>| OpSpec {
-        name: name.to_string(),
-        version_hash: crate::platform_ops::PLATFORM_VERSION.to_string(),
-        kind: OpKind::Read,
-        params,
-        output_fields: fields.into_iter().map(FieldSpec::new).collect(),
-        live_capable: false,
-        reads_external: false,
-        sync: Syncability::NotSyncable(NotSyncable::NoAnchor),
-        requires_idempotency_key: false,
-        public: Default::default(),
-        refinable: RefineTier::None,
-        aggregate_only: false,
-        mode_label: None,
-        cost: OpCost::default(),
-    };
-    let text = || ParamTy::Text { max_len: Some(128) };
-    let mut list = LIST_FIELDS.to_vec();
-    list.push("logLines");
-    let mut one = LIST_FIELDS.to_vec();
-    one.extend(ONE_FIELDS);
-    vec![
-        spec(
-            RUNS,
-            vec![
-                param("function", text(), false),
-                param("tenant", text(), false),
-                param("limit", ParamTy::Int, false),
-            ],
-            list,
-        ),
-        spec(RUN, vec![param("seq", ParamTy::Int, true)], one),
-    ]
+    FnRunOp::ALL.into_iter().map(FnRunOp::spec).collect()
 }
 
 fn refused(msg: impl Into<String>) -> ExecError {
@@ -320,6 +337,8 @@ impl FnRunOps {
                  own space",
             ));
         }
+        let op = FnRunOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a function-run op")))?;
         let exists = self
             .control
             .table_exists("$fnruns")
@@ -334,7 +353,7 @@ impl FnRunOps {
                 .map_err(crate::op_store_unavailable)?;
         }
         let rows = match op {
-            RUNS => {
+            FnRunOp::List => {
                 let limit = match whole(bound, "limit")? {
                     None => PAGE_DEFAULT,
                     Some(0) => return Err(refused("`limit` is 1 or more")),
@@ -367,7 +386,7 @@ impl FnRunOps {
                         .collect()
                 }
             }
-            RUN => {
+            FnRunOp::One => {
                 let Some(seq) = whole(bound, "seq")? else {
                     return Err(refused("`seq` names the run, as functionRuns lists it"));
                 };
@@ -391,11 +410,6 @@ impl FnRunOps {
                     ));
                 };
                 vec![answer(r, true)]
-            }
-            other => {
-                return Err(ExecError::internal(format!(
-                    "`{other}` is not a function-run op"
-                )))
             }
         };
         Ok(ExecResult {

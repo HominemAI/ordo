@@ -479,24 +479,42 @@ fn spec(name: &str, kind: ordo_api::OpKind, params: Vec<ordo_api::ParamSpec>) ->
     }
 }
 
+ordo_api::op_enum! {
+    /// The two ops. `specs` and `execute` match on it with no catch-all.
+    enum QuotaOp {
+        List => QUOTAS,
+        Set => SET_QUOTA,
+    }
+}
+
+impl QuotaOp {
+    fn spec(self) -> OpSpec {
+        use ordo_api::{OpKind, ParamTy};
+        let text = || ParamTy::Text { max_len: Some(256) };
+        match self {
+            QuotaOp::List => spec(
+                self.name(),
+                OpKind::Read,
+                vec![param("space", text(), false)],
+            ),
+            QuotaOp::Set => spec(
+                self.name(),
+                OpKind::Write,
+                vec![
+                    param("space", text(), true),
+                    param("quantity", text(), true),
+                    param("limit", ParamTy::Int, true),
+                    param("grace", ParamTy::Int, true),
+                    param("periodSecs", ParamTy::Int, true),
+                ],
+            ),
+        }
+    }
+}
+
 /// The two ops' specs: a read with one optional filter, and a write.
 pub fn specs() -> Vec<OpSpec> {
-    use ordo_api::{OpKind, ParamTy};
-    let text = || ParamTy::Text { max_len: Some(256) };
-    vec![
-        spec(QUOTAS, OpKind::Read, vec![param("space", text(), false)]),
-        spec(
-            SET_QUOTA,
-            OpKind::Write,
-            vec![
-                param("space", text(), true),
-                param("quantity", text(), true),
-                param("limit", ParamTy::Int, true),
-                param("grace", ParamTy::Int, true),
-                param("periodSecs", ParamTy::Int, true),
-            ],
-        ),
-    ]
+    QuotaOp::ALL.into_iter().map(QuotaOp::spec).collect()
 }
 
 /// What the two ops need.
@@ -553,9 +571,11 @@ impl QuotaOps {
                  space",
             ));
         }
-        let rows = match name {
-            SET_QUOTA => vec![self.set(bound, caller).await?],
-            _ => self.read(bound).await?,
+        let op = QuotaOp::named(name)
+            .ok_or_else(|| ordo_api::ExecError::internal(format!("`{name}` is not a quota op")))?;
+        let rows = match op {
+            QuotaOp::List => self.read(bound).await?,
+            QuotaOp::Set => vec![self.set(bound, caller).await?],
         };
         Ok(ordo_api::ExecResult {
             position: None,

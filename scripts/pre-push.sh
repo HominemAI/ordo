@@ -95,7 +95,7 @@ bash scripts/dep-graph/check.sh || fail "host-cycle (scripts/dep-graph/check.sh;
 
 if [ "$(val generated)" = true ]; then
   step "The examples' generated clients are current"
-  bash scripts/examples-generated.sh || fail "examples-generated (scripts/examples-generated.sh; commit what it wrote)"
+  { node --test scripts/examples-generated.test.mjs >/dev/null && bash scripts/examples-generated.sh; } || fail "examples-generated (scripts/examples-generated.sh; commit what it wrote)"
 fi
 
 if [ "$crates" != "" ]; then

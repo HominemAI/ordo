@@ -523,7 +523,7 @@ function reach({ files, packages, readersOf = () => [], io = { read: () => null,
       flags.upgrade = true;
       continue;
     }
-    if (f === 'scripts/examples-generated.sh') {
+    if (f === 'scripts/examples-generated.sh' || f === 'scripts/examples-generated.test.mjs') {
       flags.generated = true;
       continue;
     }

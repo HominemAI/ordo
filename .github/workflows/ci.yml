@@ -951,7 +951,7 @@ jobs:
           save-if: false
       - name: Write each client again
         if: env.REACHED == 'true'
-        run: bash scripts/examples-generated.sh
+        run: node --test scripts/examples-generated.test.mjs && bash scripts/examples-generated.sh
 
   # Supply-chain audit (audit F4, F5, F9). Rust advisories come from
   # RustSec through cargo-audit, with the ignores and their reasons in

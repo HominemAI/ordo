@@ -807,6 +807,8 @@ fn check_money(
 ) -> Result<(), SemaError> {
     let money = |name: &str| money.iter().find(|(n, _)| n == name).map(|(_, m)| *m);
     let mut asks = false;
+    // Money of the row's own, and whether a call decides anything here.
+    let (mut row_money, mut by_call) = (false, false);
     let of_money = |field: &Ident| {
         schema
             .entity(entity)
@@ -815,8 +817,14 @@ fn check_money(
     };
     let mut visit = |x: &Expr| {
         asks |= match x {
-            Expr::Param { name, .. } => money(name).is_some(),
-            Expr::Path { segments, .. } => matches!(segments.as_slice(), [f] if of_money(f)),
+            Expr::Param { name, .. } => {
+                by_call |= name != "caller";
+                money(name).is_some()
+            }
+            Expr::Path { segments, .. } => {
+                row_money |= matches!(segments.as_slice(), [f] if of_money(f));
+                false
+            }
             // `int(price)` is refused of a field too.
             Expr::FnCall { name, .. } => name.name == "int",
             _ => false,
@@ -826,7 +834,10 @@ fn check_money(
         Site::Value(_, value) => ordo_schema::routine::visit_expr(value, &mut visit),
         Site::Range(cond) => ordo_schema::routine::visit_cond(cond, &mut visit),
     }
-    if !asks {
+    // Without a money parameter only what every call refuses is refused here:
+    // a value that reads a parameter may land for one call and not another
+    // (`round(price, $n)`), and the sample would speak for one of them.
+    if !(asks || row_money && !by_call) {
         return Ok(());
     }
     let bind = |whole_decimals: bool| {

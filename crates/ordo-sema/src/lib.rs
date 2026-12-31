@@ -1445,14 +1445,12 @@ type AsMoney<'a> = dyn Fn(&str) -> Option<MoneyParam> + 'a;
 /// condition: as money of their declared places, as a money field holding
 /// the amount is read.
 ///
-/// One case is wider than a field. Where it meets money of other places, the
+/// One case is wider than a field. Where that reading is refused, the
 /// parameter is read as the number it was written as, which is how bare
 /// `money` meets a `money(2)` field (`balance + $amount` adds whole
-/// dollars). Where neither reading binds, the refusal is the first's, which
-/// names the declared type.
-///
-/// A clause of a condition takes its reading on its own ([`NUMBER`]), so
-/// what stands beside it does not change it.
+/// dollars). A product of two moneys is not that case: it is a decimal at 0
+/// places too. Where neither reading binds, the refusal is the first's,
+/// which names the declared type.
 ///
 /// A money parameter arrives in its one spelling ([`param_literal`]), so
 /// which reading is taken depends on the program and never on how a caller
@@ -1464,21 +1462,66 @@ fn read_money<T>(
 ) -> Result<T, SemaError> {
     let declared = |name: &str| matches!(money(name), Some(MoneyParam::Declared(_)));
     match bind(money) {
-        Err(why)
-            if why.code == "money_places_mismatch" && params.iter().any(|(n, _)| declared(n)) =>
-        {
+        Err(why) if why.code != "implicit_rounding" && params.iter().any(|(n, _)| declared(n)) => {
             bind(&|name| money(name).filter(|_| !declared(name))).map_err(|_| why)
         }
         read => read,
     }
 }
 
+/// [`read_money`] of a condition. Where neither reading fits the whole of it,
+/// each clause takes its own: `mod($a, 3) == price and p2 > $y`.
+fn read_money_by_clause<T>(
+    params: &[(String, Expr)],
+    money: &AsMoney<'_>,
+    bind: &dyn Fn(&AsMoney<'_>) -> Result<T, SemaError>,
+) -> Result<T, SemaError> {
+    let by_clause = |name: &str| match money(name) {
+        Some(MoneyParam::Declared(p)) => Some(MoneyParam::ByClause(p)),
+        other => other,
+    };
+    read_money(params, money, bind).or_else(|why| bind(&by_clause).map_err(|_| why))
+}
+
+/// What a sealed field seals: the text Postgres prints for the value in an
+/// open column, so an opened value is decoded as an open one is. Money is its
+/// minor units and a duration its count, as their columns hold them. A
+/// decimal has the field's places. `None`: null, which seals nothing.
+///
+/// A sealed key's digest is taken over this text on every path: the write that
+/// stores it, and the condition that looks for it.
+pub fn sealed_text(ty: ScalarTy, v: &CreateVal) -> Option<String> {
+    Some(match v {
+        CreateVal::Null => return None,
+        CreateVal::Text(t) | CreateVal::Id(t) => t.clone(),
+        CreateVal::Bool(b) => b.to_string(),
+        CreateVal::Int(n) => match ty {
+            ScalarTy::Decimal(p) => at_places(&n.to_string(), p),
+            _ => n.to_string(),
+        },
+        CreateVal::Decimal(d) => match ty {
+            ScalarTy::Decimal(p) => at_places(d, p),
+            _ => d.clone(),
+        },
+    })
+}
+
+/// A decimal's digits with zeros up to `p` places, as `numeric(_, p)` prints
+/// them. It has no more: the slot refused one that would round.
+fn at_places(digits: &str, p: u8) -> String {
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    match p {
+        0 => whole.to_string(),
+        p => format!("{whole}.{part:0<width$}", width = usize::from(p)),
+    }
+}
+
 /// What the name of a parameter an author declared money is bound under a
-/// second time, as the number it was written as ([`read_money`]). No
+/// second time, as the number it was written as ([`read_money_by_clause`]). No
 /// parameter can be declared with a space in its name.
 const NUMBER: &str = " as a number";
 
-/// Bind one parameter as `money` says, and one an author declared money under
+/// Bind one parameter as `money` says, and a [`MoneyParam::ByClause`] under
 /// [`NUMBER`] too.
 fn bind_param(
     env: &mut ParamEnv,
@@ -1488,8 +1531,8 @@ fn bind_param(
     money: Option<MoneyParam>,
     span: Span,
 ) -> Result<(), SemaError> {
-    let places = money.map(|(MoneyParam::Part(p) | MoneyParam::Declared(p))| p);
-    if let Some(MoneyParam::Declared(_)) = money {
+    let places = money.map(MoneyParam::places);
+    if let Some(MoneyParam::ByClause(_)) = money {
         let number = param_lit(value.clone(), ty, None, span)?;
         env.insert(format!("{name}{NUMBER}"), number);
     }
@@ -1529,6 +1572,16 @@ pub enum MoneyParam {
     Part(u8),
     /// One an author declared `money(p)`.
     Declared(u8),
+    /// The same one while each clause of a condition is read on its own
+    /// ([`read_money_by_clause`]).
+    ByClause(u8),
+}
+
+impl MoneyParam {
+    fn places(self) -> u8 {
+        let (MoneyParam::Part(p) | MoneyParam::Declared(p) | MoneyParam::ByClause(p)) = self;
+        p
+    }
 }
 
 /// [`write_value_expr`] under one reading: `money` answers the places of a
@@ -2594,7 +2647,7 @@ pub fn bind_write_range(
         steps: Vec::new(),
         span,
     };
-    read_money(params, money, &|money| {
+    read_money_by_clause(params, money, &|money| {
         bind_source(schema, registry, &pl, params, money, caller, clock, true)
     })
 }
@@ -6915,9 +6968,8 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Bind a condition. A clause where a money parameter meets money of
-    /// other places reads it as a number, and that clause alone
-    /// ([`read_money`]).
+    /// Bind a condition. Under [`MoneyParam::ByClause`], a clause whose money
+    /// reading is refused reads its parameters as numbers, and no other does.
     fn cond(
         &mut self,
         c: &Condition,
@@ -6934,7 +6986,7 @@ impl<'a> Binder<'a> {
         };
         let before = q.clone();
         match self.cond_as(c, scope, q, env) {
-            Err(why) if why.code == "money_places_mismatch" => {
+            Err(why) if why.code != "implicit_rounding" => {
                 *q = before;
                 self.cond_as(c, scope, q, &numbers).map_err(|_| why)
             }
@@ -7546,6 +7598,9 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
         // above.
         (Money(p), Int | Decimal(_)) if is_numeric_lit(&value) => return money_lit(value, p, span),
         (Money(p), Int) => return Ok(scale_to_money(value, p)),
+        // Money without places is whole units and is stored as them, so the
+        // count is the amount. One with places does not say how the cents go.
+        (Int, Money(0)) if !may_be_fractional(&value) => return Ok(coerce(value, Int)),
         // An explicit `round(x, n)` with `n` no finer than the places is
         // the conversion the author wrote; scaling it by `10^p` is exact.
         (Money(p), Decimal(n)) if n <= p && is_round_call(&value) => {
@@ -7588,21 +7643,6 @@ fn fit_slot(value: BExpr, declared: ScalarTy, span: Span) -> Result<BExpr, SemaE
                  `avg` produce decimal at scale 12; write {places}`round(x, 0)`, \
                  `floor(x)` or `ceil(x)` to say how it converts",
                 declared.spelled()
-            ),
-        ));
-    }
-    if let (Int, Money(p)) = (declared, got) {
-        let write = match p {
-            0 => "`int(x)`",
-            _ => "`round(x, 0)`, `floor(x)` or `ceil(x)`",
-        };
-        return Err(err(
-            "param_type_mismatch",
-            span,
-            format!(
-                "a `{}` does not land in an `int` slot on its own: an amount is not a count. \
-                 Write {write} to say it is one",
-                got.spelled()
             ),
         ));
     }
@@ -7804,6 +7844,28 @@ fn lit_text(e: &Expr) -> String {
         Expr::IntLit { value, .. } => value.to_string(),
         Expr::DecimalLit { digits, .. } => digits.clone(),
         _ => String::new(),
+    }
+}
+
+/// Whether a value typed `money` may still hold a fraction of a unit:
+/// `least(yen, 2.25)` is money for its `yen` and answers 2.25.
+fn may_be_fractional(e: &BExpr) -> bool {
+    match e {
+        BExpr::Lit {
+            value: Expr::DecimalLit { digits, .. },
+            ..
+        } => ordo_syntax::numeric::significant_places(digits) != Some(0),
+        BExpr::Neg { expr, .. } => may_be_fractional(expr),
+        BExpr::Binary { lhs, rhs, .. } => may_be_fractional(lhs) || may_be_fractional(rhs),
+        // These say how the fraction goes.
+        BExpr::Fn { name, .. } if matches!(name.as_str(), "round" | "floor" | "ceil" | "int") => {
+            false
+        }
+        BExpr::Fn { args, .. } => args.iter().any(may_be_fractional),
+        BExpr::Cond { arms, else_, .. } => {
+            arms.iter().any(|(_, v)| may_be_fractional(v)) || may_be_fractional(else_)
+        }
+        _ => false,
     }
 }
 

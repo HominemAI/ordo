@@ -222,8 +222,9 @@ duration comparability is ruled below.)
 > whole dollars to a `money(2)` field (`balance + $amount`). A value of the wrong type is refused at
 > registration, over a field as over a parameter: `price: price * fee` and
 > `price: $a * $b` are `implicit_rounding`, and `yen + $a` with `$a: money(2)`
-> is `money_places_mismatch`. A money does not land in an `int` on its own
-> (`param_type_mismatch`): write `int(yen)`, or `round(price, 0)`.
+> is `money_places_mismatch`. Money without places lands in an `int` as its
+> whole units (`count: yen * 2`). Money with places does not
+> (`param_type_mismatch`): write `round(price, 0)`.
 > Each clause of a condition is read on its own, so what stands beside it
 > does not change it.
 > `mod(a, b)` of an `int` and a money is the remainder in major units,

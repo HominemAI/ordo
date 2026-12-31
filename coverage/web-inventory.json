@@ -20,6 +20,7 @@
     "crates/ordo-api/src/registry.rs",
     "crates/ordo-api/src/router.rs",
     "crates/ordo-api/src/spec.rs",
+    "crates/ordo-api/src/spread.rs",
     "crates/ordo-api/src/sync.rs",
     "crates/ordo-blob/src/contract.rs",
     "crates/ordo-blob/src/fs.rs",

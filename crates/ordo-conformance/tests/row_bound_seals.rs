@@ -322,3 +322,105 @@ fn a_sealed_number_is_a_key() {
         serde_json::json!([{ "label": "b", "code": 42 }, { "label": "c", "code": 41 }])
     );
 }
+
+/// **A key of any type is found by the value it was stored as**, by every
+/// path: a second put, a read, a `set` and a `del`, by a parameter and by a
+/// literal, sealed and open alike.
+///
+/// A regression is one spelling for the write and another for the lookup.
+/// `del pins(fee == $fee)` looked for `1.50` where the column holds 150: a
+/// sealed key answered `not_found`, and an open one, called with 2, found
+/// the row of 2 cents.
+#[test]
+fn a_key_is_found_by_the_value_it_was_stored_as() {
+    let mut fresh = 0;
+    // The type, the key as a call and as a condition write it, another
+    // spelling of the same key, and a key that no row holds.
+    for (ty, key, literal, same, other) in [
+        ("money(2)", "1.50", "1.50", "1.5", "150"),
+        ("money(2)", "2", "2", "2.00", "0.02"),
+        ("money", "7", "7", "7.00", "8"),
+        ("decimal(4)", "0.1", "0.1", "0.1000", "0.01"),
+        ("int", "-3", "-3", "-3", "3"),
+        ("duration(h)", "\"2d\"", "2d", "\"48h\"", "\"2h\""),
+        (
+            "date",
+            "\"2026-01-31\"",
+            "2026-01-31",
+            "2026-01-31",
+            "2026-02-01",
+        ),
+        (
+            "datetime",
+            "\"2026-01-31T09:00:00.250Z\"",
+            "",
+            "\"2026-01-31T09:00:00.250+00:00\"",
+            "\"2026-01-31T09:00:00Z\"",
+        ),
+    ] {
+        for words in ["sealed indexed unique", "unique"] {
+            let at = format!("`{ty} {words}` at {key}");
+            let by_literal = match literal {
+                "" => String::new(),
+                l => format!(
+                    "\nop readLit unbounded =\n  pins(k == {l})[label]\n\
+                     \nop editLit =\n  set pins(k == {l}) {{ label: \"literal\" }}\n\
+                     \nop dropLit =\n  del pins(k == {l})\n"
+                ),
+            };
+            let f = Fixture::from_source(
+                &format!(
+                    "domain v @ 1.0.0\n\nentity pins (key: pin) {{\n  k: {ty} {words}\n  \
+                     label: text\n}}\n\n\
+                     op put($k: {ty}, $label: text) =\n  set pins {{ k: $k, label: $label }}\n\n\
+                     op read($k: {ty}) unbounded =\n  pins(k == $k)[label]\n\n\
+                     op edit($k: {ty}, $label: text) =\n  \
+                     set pins(k == $k) {{ label: $label }}\n\n\
+                     op drop($k: {ty}) =\n  del pins(k == $k)\n\n\
+                     op all unbounded =\n  pins[label] sort label\n{by_literal}"
+                ),
+                "",
+            )
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+            fresh += 1;
+            let pg = db(&format!("ordo_seals_keys_{fresh}"));
+            f.reset(&pg).expect("fresh");
+            let mut log = WriteLog::new();
+            let mut write = |call: String| f.run_write_as(&pg, &mut log, &call, ANA);
+            let read = |call: String| {
+                f.run_case(&pg, &call)
+                    .unwrap_or_else(|e| panic!("{at}: {call}: {e}"))
+            };
+            let labels = |l: &[&str]| {
+                serde_json::Value::from(
+                    l.iter()
+                        .map(|l| serde_json::json!({ "label": l }))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let mut ok = |call: String| {
+                write(call.clone()).unwrap_or_else(|e| panic!("{at}: {call}: {e}"));
+            };
+            ok(format!("put($k: {key}, $label: \"a\")"));
+            ok(format!("put($k: {other}, $label: \"other\")"));
+            // The same key converges, however it is spelled.
+            ok(format!("put($k: {same}, $label: \"b\")"));
+            assert_eq!(read("all".into()), labels(&["b", "other"]), "{at}: put");
+            assert_eq!(read(format!("read($k: {same})")), labels(&["b"]), "{at}");
+            ok(format!("edit($k: {same}, $label: \"c\")"));
+            assert_eq!(read("all".into()), labels(&["c", "other"]), "{at}: set");
+            if !literal.is_empty() {
+                assert_eq!(read("readLit".into()), labels(&["c"]), "{at}: literal");
+                ok("editLit".into());
+                assert_eq!(read("all".into()), labels(&["literal", "other"]), "{at}");
+                ok("dropLit".into());
+                assert_eq!(read("all".into()), labels(&["other"]), "{at}: del literal");
+                ok(format!("put($k: {key}, $label: \"d\")"));
+            }
+            ok(format!("drop($k: {same})"));
+            assert_eq!(read("all".into()), labels(&["other"]), "{at}: del");
+            let e = write(format!("drop($k: {key})")).expect_err("the row is gone");
+            assert!(e.starts_with("not_found"), "{at}: {e}");
+        }
+    }
+}

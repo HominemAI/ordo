@@ -6310,6 +6310,53 @@ impl<'a> Binder<'a> {
 
     // ── expressions and conditions ───────────────────────────────────────
 
+    /// The text a literal beside the sealed `entity.field` was sealed as.
+    fn sealed_literal(
+        &self,
+        entity: &str,
+        field: &str,
+        value: BExpr,
+        span: Span,
+    ) -> Result<String, SemaError> {
+        let refused = || {
+            err(
+                "sealed_unsupported",
+                span,
+                "blind-index equality compares against a value or `null`",
+            )
+        };
+        let ty = self
+            .schema
+            .entity(entity)
+            .and_then(|e| e.field(field))
+            .map(|f| f.ty.value_ty())
+            .ok_or_else(refused)?;
+        if !matches!(value, BExpr::Lit { .. }) {
+            return Err(refused());
+        }
+        let BExpr::Lit { value, .. } = fit_slot(value, ty, span)? else {
+            return Err(refused());
+        };
+        let held = match fold_neg_lit(&value) {
+            Expr::IntLit { value, .. } => {
+                CreateVal::Int(i64::try_from(value).map_err(|_| refused())?)
+            }
+            Expr::DurationLit { n, unit, .. } => match ty {
+                ScalarTy::Duration(to) => CreateVal::Int(
+                    ordo_schema::ddl::convert_duration(i128::from(n), unit, to)
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or_else(refused)?,
+                ),
+                _ => return Err(refused()),
+            },
+            Expr::DecimalLit { digits, .. } => CreateVal::Decimal(digits),
+            Expr::BoolLit { value, .. } => CreateVal::Bool(value),
+            Expr::DateLit { y, m, d, .. } => CreateVal::Text(format!("{y:04}-{m:02}-{d:02}")),
+            at => CreateVal::Text(at.instant_text().ok_or_else(refused)?),
+        };
+        sealed_text(ty, &held).ok_or_else(refused)
+    }
+
     /// The blind-index path for a sealed-indexed field under `==`. Returns
     /// None when the condition is not that shape (and the ordinary path —
     /// including the sealed refusal — proceeds).
@@ -6408,16 +6455,13 @@ impl<'a> Binder<'a> {
                 },
             }));
         }
-        let BExpr::Lit {
-            value: Expr::StrLit { value, .. },
-            ..
-        } = r
-        else {
-            return Err(err(
-                "sealed_unsupported",
-                span,
-                "blind-index equality compares against a text value or `null`",
-            ));
+        let value = match r {
+            BExpr::Lit {
+                value: Expr::StrLit { value, .. },
+                ..
+            } => value,
+            // Any other value digests as the text a write sealed for it.
+            r => self.sealed_literal(&entity, &field, r, span)?,
         };
         // The SITE, not the digest. Normalization is a schema fact and
         // travels with it; the executor applies it and then HMACs, behind

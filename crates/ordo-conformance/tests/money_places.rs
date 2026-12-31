@@ -480,13 +480,13 @@ fn spelling_never_decides(field: &str) {
     let mut values = Vec::new();
     for x in ["$a", "$y"] {
         for op in ["+", "-", "*", "/"] {
-            for other in ["3", "0.5", "$n", "$b", "$y", "$d", "$a"] {
+            for other in ["3", "0.5", "$n", "$b", "$y", "$d", "$a", "rate"] {
                 values.push(format!("{x} {op} {other}"));
                 values.push(format!("{other} {op} {x}"));
             }
         }
         for f in ["mod", "least", "greatest", "coalesce"] {
-            for other in ["3", "$n", "$b", "$y", "$d"] {
+            for other in ["3", "$n", "$b", "$y", "$d", "rate"] {
                 values.push(format!("{f}({x}, {other})"));
                 values.push(format!("{f}({other}, {x})"));
             }
@@ -502,6 +502,8 @@ fn spelling_never_decides(field: &str) {
             "round({x}, 1)",
             "round({x} / 3, 2)",
             "cond($n > 1 -> {x}, 0)",
+            "cond($n > 1 -> {x}, rate)",
+            "cond($n > 9 -> {x}, {x} / 3)",
             "cond({x} > 5 -> 1, 0)",
             "cond({x} == 10 -> 1, 0)",
             "\"r\" + least({x}, 3)",
@@ -559,7 +561,7 @@ fn spelling_never_decides(field: &str) {
         let f = match Fixture::from_source(&src, "") {
             Ok(f) => f,
             // A create has no row to read `p0` from.
-            Err(_) if value.contains("p0") => continue,
+            Err(_) if value.contains("p0") || value.contains("rate") => continue,
             Err(e) => {
                 refused += 1;
                 // `$y` and `$b` are two moneys of different places, refused
@@ -1072,11 +1074,29 @@ fn a_bare_money_lands_in_an_int() {
         }
         assert_eq!(landed(&f, &pg, &mut log, "n"), want, "`n: {value}`");
     }
+    // A choice that says how its fraction goes is whole.
+    for (value, want) in [
+        ("floor(least(yen, rate))", "0"),
+        ("round(least(yen, rate), 0)", "0"),
+        ("least(yen, round(rate, 0))", "0"),
+        ("least(yen, 3)", "3"),
+    ] {
+        let f = lands("n", value).unwrap_or_else(|e| panic!("`n: {value}`: {e}"));
+        assert_eq!(landed(&f, &pg, &mut log, "n"), want, "`n: {value}`");
+    }
     // `least(yen, 2.50)` may be 2.50, and an `int` would round it.
     for value in [
         "least(yen, $a)",
         "least(yen, 2.5)",
         "cond(n > 1 -> yen, 2.5)",
+        "least(yen, rate)",
+        "greatest(rate, yen)",
+        "coalesce(yen, rate)",
+        "cond(n > 1 -> yen, yen / 3)",
+        "cond(n > 1 -> yen, rate)",
+        "least(yen, rate) * 2",
+        "round(least(yen, rate), 2)",
+        "least(yen, round(rate, 2))",
     ] {
         assert!(lands("n", value).is_err(), "`n: {value}` registered");
     }

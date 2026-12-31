@@ -1,0 +1,473 @@
+name | $a | register param_type_mismatch
+name | $y | register param_type_mismatch
+name | p2 | register param_type_mismatch
+name | p0 | register param_type_mismatch
+name | -$a | register param_type_mismatch
+name | -p0 | register param_type_mismatch
+name | $a + 3 | register param_type_mismatch
+name | p2 + 3 | register param_type_mismatch
+name | $y + 3 | register param_type_mismatch
+name | p0 + 3 | register param_type_mismatch
+name | $a * 2 | register param_type_mismatch
+name | p2 * 2 | register param_type_mismatch
+name | $y * 2 | register param_type_mismatch
+name | p0 * 2 | register param_type_mismatch
+name | p0 * q | register param_type_mismatch
+name | $n + $y | register param_type_mismatch
+name | $a + 0.5 | register param_type_mismatch
+name | p2 + 0.5 | register param_type_mismatch
+name | $y + 0.5 | register param_type_mismatch
+name | p0 * 0.5 | register param_type_mismatch
+name | $a / 3 | register param_type_mismatch
+name | p2 / 3 | register param_type_mismatch
+name | $y / 3 | register param_type_mismatch
+name | p0 / 3 | register param_type_mismatch
+name | $a + $b | register param_type_mismatch
+name | $a + $y | register money_places_mismatch
+name | p2 + p0 | register money_places_mismatch
+name | $y + p0 | register param_type_mismatch
+name | p0 - $y | register param_type_mismatch
+name | $a + p2 | register param_type_mismatch
+name | $a * $b | register param_type_mismatch
+name | p2 * p2 | register param_type_mismatch
+name | p0 * p0 | register param_type_mismatch
+name | p2 * $a | register param_type_mismatch
+name | $y * p2 | register param_type_mismatch
+name | $d * $a | register param_type_mismatch
+name | p2 * rate | register param_type_mismatch
+name | p0 * rate | register param_type_mismatch
+name | round(p2 * p2, 2) | register param_type_mismatch
+name | round(p2 * p2, 0) | register param_type_mismatch
+name | round($a * $d, 2) | register param_type_mismatch
+name | round(p0 * rate, 0) | register param_type_mismatch
+name | round(p2, 0) | register param_type_mismatch
+name | round($a, $n) | register param_type_mismatch
+name | floor(p2) | register param_type_mismatch
+name | ceil($b) | register param_type_mismatch
+name | int($y) | register param_type_mismatch
+name | int(p0 * 2) | register param_type_mismatch
+name | int($a) | register argument_type_mismatch
+name | mod($a, 3) | register param_type_mismatch
+name | mod(p2, 3) | register param_type_mismatch
+name | mod($y, 4) | register param_type_mismatch
+name | mod(p0, 4) | register param_type_mismatch
+name | mod(p0, $y) | register param_type_mismatch
+name | least($a, 3) | register param_type_mismatch
+name | least(p2, $b) | register param_type_mismatch
+name | least(p0, 3) | register param_type_mismatch
+name | least(p0, 2.5) | register param_type_mismatch
+name | least(p0, 2.0) | register param_type_mismatch
+name | least(p0, rate) | register param_type_mismatch
+name | least(rate, p0) | register param_type_mismatch
+name | least($y, rate) | register param_type_mismatch
+name | greatest(p0, $b) | register money_places_mismatch
+name | least($b, p0) | register money_places_mismatch
+name | least(p0, $a) | register money_places_mismatch
+name | least(p0, $n) | call param_type_mismatch
+name | least($y, $n) | register param_type_mismatch
+name | coalesce(p0, rate) | register param_type_mismatch
+name | coalesce(p2, $d) | call param_type_mismatch
+name | least(p0, rate) * 2 | register param_type_mismatch
+name | least(p0, round(rate, 2)) | register param_type_mismatch
+name | least(p0, round(rate, 0)) | register param_type_mismatch
+name | floor(least(p0, rate)) | register param_type_mismatch
+name | round(least(p0, rate), 2) | register param_type_mismatch
+name | round(least(p0, rate), 0) | register param_type_mismatch
+name | cond(q > 1 -> p0, 0) | register param_type_mismatch
+name | cond(q > 1 -> $y, 0) | register param_type_mismatch
+name | cond(q > 1 -> p0, p0 / 3) | register param_type_mismatch
+name | cond(q > 9 -> p0, rate) | register param_type_mismatch
+name | cond(q > 9 -> $y, $y / 3) | register param_type_mismatch
+name | cond(p2 > $d -> 1, 0) | call param_type_mismatch
+name | cond(p0 > 3 -> q, 0) | register param_type_mismatch
+name | "r" + $a | r10.00
+name | "r" + p2 | r10.00
+name | "r" + $y | r9
+name | "r" + $a * 2 | r20.00
+name | "r" + cond(q > 5 -> p0, 0) | r0
+name | text($a) | 10.00
+name | text(p2) | 10.00
+price | $a | 1000
+price | $y | 900
+price | p2 | 1000
+price | p0 | register money_places_mismatch
+price | -$a | -1000
+price | -p0 | register money_places_mismatch
+price | $a + 3 | 1300
+price | p2 + 3 | 1300
+price | $y + 3 | 1200
+price | p0 + 3 | register money_places_mismatch
+price | $a * 2 | 2000
+price | p2 * 2 | 2000
+price | $y * 2 | 1800
+price | p0 * 2 | register money_places_mismatch
+price | p0 * q | register money_places_mismatch
+price | $n + $y | 1200
+price | $a + 0.5 | 1050
+price | p2 + 0.5 | 1050
+price | $y + 0.5 | register implicit_rounding
+price | p0 * 0.5 | register implicit_rounding
+price | $a / 3 | register implicit_rounding
+price | p2 / 3 | register implicit_rounding
+price | $y / 3 | register implicit_rounding
+price | p0 / 3 | register implicit_rounding
+price | $a + $b | 1225
+price | $a + $y | register money_places_mismatch
+price | p2 + p0 | register money_places_mismatch
+price | $y + p0 | register money_places_mismatch
+price | p0 - $y | register money_places_mismatch
+price | $a + p2 | 2000
+price | $a * $b | register implicit_rounding
+price | p2 * p2 | register implicit_rounding
+price | p0 * p0 | register implicit_rounding
+price | p2 * $a | register implicit_rounding
+price | $y * p2 | register implicit_rounding
+price | $d * $a | register implicit_rounding
+price | p2 * rate | register implicit_rounding
+price | p0 * rate | register implicit_rounding
+price | round(p2 * p2, 2) | 10000
+price | round(p2 * p2, 0) | 10000
+price | round($a * $d, 2) | 500
+price | round(p0 * rate, 0) | 100
+price | round(p2, 0) | 1000
+price | round($a, $n) | call implicit_rounding
+price | floor(p2) | 1000
+price | ceil($b) | 300
+price | int($y) | 900
+price | int(p0 * 2) | 1400
+price | int($a) | register argument_type_mismatch
+price | mod($a, 3) | 100
+price | mod(p2, 3) | 100
+price | mod($y, 4) | 100
+price | mod(p0, 4) | register money_places_mismatch
+price | mod(p0, $y) | register money_places_mismatch
+price | least($a, 3) | 300
+price | least(p2, $b) | 225
+price | least(p0, 3) | register money_places_mismatch
+price | least(p0, 2.5) | register money_places_mismatch
+price | least(p0, 2.0) | register money_places_mismatch
+price | least(p0, rate) | register implicit_rounding
+price | least(rate, p0) | register implicit_rounding
+price | least($y, rate) | register implicit_rounding
+price | greatest(p0, $b) | register money_places_mismatch
+price | least($b, p0) | register money_places_mismatch
+price | least(p0, $a) | register money_places_mismatch
+price | least(p0, $n) | call money_places_mismatch
+price | least($y, $n) | 300
+price | coalesce(p0, rate) | register implicit_rounding
+price | coalesce(p2, $d) | register implicit_rounding
+price | least(p0, rate) * 2 | register implicit_rounding
+price | least(p0, round(rate, 2)) | register money_places_mismatch
+price | least(p0, round(rate, 0)) | register money_places_mismatch
+price | floor(least(p0, rate)) | register money_places_mismatch
+price | round(least(p0, rate), 2) | register money_places_mismatch
+price | round(least(p0, rate), 0) | register money_places_mismatch
+price | cond(q > 1 -> p0, 0) | register money_places_mismatch
+price | cond(q > 1 -> $y, 0) | 900
+price | cond(q > 1 -> p0, p0 / 3) | register implicit_rounding
+price | cond(q > 9 -> p0, rate) | register implicit_rounding
+price | cond(q > 9 -> $y, $y / 3) | register implicit_rounding
+price | cond(p2 > $d -> 1, 0) | 100
+price | cond(p0 > 3 -> q, 0) | 300
+price | "r" + $a | register param_type_mismatch
+price | "r" + p2 | register param_type_mismatch
+price | "r" + $y | register param_type_mismatch
+price | "r" + $a * 2 | register param_type_mismatch
+price | "r" + cond(q > 5 -> p0, 0) | register param_type_mismatch
+price | text($a) | register param_type_mismatch
+price | text(p2) | register param_type_mismatch
+yen | $a | register money_places_mismatch
+yen | $y | 9
+yen | p2 | register money_places_mismatch
+yen | p0 | 7
+yen | -$a | register money_places_mismatch
+yen | -p0 | -7
+yen | $a + 3 | register money_places_mismatch
+yen | p2 + 3 | register money_places_mismatch
+yen | $y + 3 | 12
+yen | p0 + 3 | 10
+yen | $a * 2 | register money_places_mismatch
+yen | p2 * 2 | register money_places_mismatch
+yen | $y * 2 | 18
+yen | p0 * 2 | 14
+yen | p0 * q | 21
+yen | $n + $y | 12
+yen | $a + 0.5 | register money_places_mismatch
+yen | p2 + 0.5 | register money_places_mismatch
+yen | $y + 0.5 | register implicit_rounding
+yen | p0 * 0.5 | register implicit_rounding
+yen | $a / 3 | register implicit_rounding
+yen | p2 / 3 | register implicit_rounding
+yen | $y / 3 | register implicit_rounding
+yen | p0 / 3 | register implicit_rounding
+yen | $a + $b | register money_places_mismatch
+yen | $a + $y | register money_places_mismatch
+yen | p2 + p0 | register money_places_mismatch
+yen | $y + p0 | 16
+yen | p0 - $y | -2
+yen | $a + p2 | register money_places_mismatch
+yen | $a * $b | register implicit_rounding
+yen | p2 * p2 | register implicit_rounding
+yen | p0 * p0 | register implicit_rounding
+yen | p2 * $a | register implicit_rounding
+yen | $y * p2 | register implicit_rounding
+yen | $d * $a | register implicit_rounding
+yen | p2 * rate | register implicit_rounding
+yen | p0 * rate | register implicit_rounding
+yen | round(p2 * p2, 2) | register implicit_rounding
+yen | round(p2 * p2, 0) | 100
+yen | round($a * $d, 2) | register implicit_rounding
+yen | round(p0 * rate, 0) | 1
+yen | round(p2, 0) | 10
+yen | round($a, $n) | register implicit_rounding
+yen | floor(p2) | 10
+yen | ceil($b) | 3
+yen | int($y) | 9
+yen | int(p0 * 2) | 14
+yen | int($a) | register argument_type_mismatch
+yen | mod($a, 3) | register money_places_mismatch
+yen | mod(p2, 3) | register money_places_mismatch
+yen | mod($y, 4) | 1
+yen | mod(p0, 4) | 3
+yen | mod(p0, $y) | 7
+yen | least($a, 3) | register money_places_mismatch
+yen | least(p2, $b) | register money_places_mismatch
+yen | least(p0, 3) | 3
+yen | least(p0, 2.5) | 3
+yen | least(p0, 2.0) | 2
+yen | least(p0, rate) | register implicit_rounding
+yen | least(rate, p0) | register implicit_rounding
+yen | least($y, rate) | register implicit_rounding
+yen | greatest(p0, $b) | 7
+yen | least($b, p0) | register money_places_mismatch
+yen | least(p0, $a) | 7
+yen | least(p0, $n) | 3
+yen | least($y, $n) | 3
+yen | coalesce(p0, rate) | register implicit_rounding
+yen | coalesce(p2, $d) | register implicit_rounding
+yen | least(p0, rate) * 2 | register implicit_rounding
+yen | least(p0, round(rate, 2)) | 0
+yen | least(p0, round(rate, 0)) | 0
+yen | floor(least(p0, rate)) | 0
+yen | round(least(p0, rate), 2) | 0
+yen | round(least(p0, rate), 0) | 0
+yen | cond(q > 1 -> p0, 0) | 7
+yen | cond(q > 1 -> $y, 0) | 9
+yen | cond(q > 1 -> p0, p0 / 3) | register implicit_rounding
+yen | cond(q > 9 -> p0, rate) | register implicit_rounding
+yen | cond(q > 9 -> $y, $y / 3) | register implicit_rounding
+yen | cond(p2 > $d -> 1, 0) | 1
+yen | cond(p0 > 3 -> q, 0) | 3
+yen | "r" + $a | register param_type_mismatch
+yen | "r" + p2 | register param_type_mismatch
+yen | "r" + $y | register param_type_mismatch
+yen | "r" + $a * 2 | register param_type_mismatch
+yen | "r" + cond(q > 5 -> p0, 0) | register param_type_mismatch
+yen | text($a) | register param_type_mismatch
+yen | text(p2) | register param_type_mismatch
+dec | $a | 10.0000
+dec | $y | 9.0000
+dec | p2 | 10.0000
+dec | p0 | 7.0000
+dec | -$a | -10.0000
+dec | -p0 | -7.0000
+dec | $a + 3 | 13.0000
+dec | p2 + 3 | 13.0000
+dec | $y + 3 | 12.0000
+dec | p0 + 3 | 10.0000
+dec | $a * 2 | 20.0000
+dec | p2 * 2 | 20.0000
+dec | $y * 2 | 18.0000
+dec | p0 * 2 | 14.0000
+dec | p0 * q | 21.0000
+dec | $n + $y | 12.0000
+dec | $a + 0.5 | 10.5000
+dec | p2 + 0.5 | 10.5000
+dec | $y + 0.5 | 9.5000
+dec | p0 * 0.5 | 3.5000
+dec | $a / 3 | register implicit_rounding
+dec | p2 / 3 | register implicit_rounding
+dec | $y / 3 | register implicit_rounding
+dec | p0 / 3 | register implicit_rounding
+dec | $a + $b | 12.2500
+dec | $a + $y | 19.0000
+dec | p2 + p0 | register money_places_mismatch
+dec | $y + p0 | 16.0000
+dec | p0 - $y | -2.0000
+dec | $a + p2 | 20.0000
+dec | $a * $b | 22.5000
+dec | p2 * p2 | 100.0000
+dec | p0 * p0 | 49.0000
+dec | p2 * $a | 100.0000
+dec | $y * p2 | 90.0000
+dec | $d * $a | 5.0000
+dec | p2 * rate | register implicit_rounding
+dec | p0 * rate | 0.5775
+dec | round(p2 * p2, 2) | 100.0000
+dec | round(p2 * p2, 0) | 100.0000
+dec | round($a * $d, 2) | 5.0000
+dec | round(p0 * rate, 0) | 1.0000
+dec | round(p2, 0) | 10.0000
+dec | round($a, $n) | 10.0000
+dec | floor(p2) | 10.0000
+dec | ceil($b) | 3.0000
+dec | int($y) | 9.0000
+dec | int(p0 * 2) | 14.0000
+dec | int($a) | register argument_type_mismatch
+dec | mod($a, 3) | 1.0000
+dec | mod(p2, 3) | 1.0000
+dec | mod($y, 4) | 1.0000
+dec | mod(p0, 4) | 3.0000
+dec | mod(p0, $y) | 7.0000
+dec | least($a, 3) | 3.0000
+dec | least(p2, $b) | 2.2500
+dec | least(p0, 3) | 3.0000
+dec | least(p0, 2.5) | 2.5000
+dec | least(p0, 2.0) | 2.0000
+dec | least(p0, rate) | 0.0825
+dec | least(rate, p0) | 0.0825
+dec | least($y, rate) | 0.0825
+dec | greatest(p0, $b) | 7.0000
+dec | least($b, p0) | 2.2500
+dec | least(p0, $a) | 7.0000
+dec | least(p0, $n) | 3.0000
+dec | least($y, $n) | 3.0000
+dec | coalesce(p0, rate) | 7.0000
+dec | coalesce(p2, $d) | 10.0000
+dec | least(p0, rate) * 2 | 0.1650
+dec | least(p0, round(rate, 2)) | 0.0800
+dec | least(p0, round(rate, 0)) | 0.0000
+dec | floor(least(p0, rate)) | 0.0000
+dec | round(least(p0, rate), 2) | 0.0000
+dec | round(least(p0, rate), 0) | 0.0000
+dec | cond(q > 1 -> p0, 0) | 7.0000
+dec | cond(q > 1 -> $y, 0) | 9.0000
+dec | cond(q > 1 -> p0, p0 / 3) | 7.0000
+dec | cond(q > 9 -> p0, rate) | 0.0825
+dec | cond(q > 9 -> $y, $y / 3) | 3.0000
+dec | cond(p2 > $d -> 1, 0) | 1.0000
+dec | cond(p0 > 3 -> q, 0) | 3.0000
+dec | "r" + $a | register param_type_mismatch
+dec | "r" + p2 | register param_type_mismatch
+dec | "r" + $y | register param_type_mismatch
+dec | "r" + $a * 2 | register param_type_mismatch
+dec | "r" + cond(q > 5 -> p0, 0) | register param_type_mismatch
+dec | text($a) | register param_type_mismatch
+dec | text(p2) | register param_type_mismatch
+n | $a | register param_type_mismatch
+n | $y | 9
+n | p2 | register param_type_mismatch
+n | p0 | 7
+n | -$a | register param_type_mismatch
+n | -p0 | -7
+n | $a + 3 | register param_type_mismatch
+n | p2 + 3 | register param_type_mismatch
+n | $y + 3 | 12
+n | p0 + 3 | 10
+n | $a * 2 | register param_type_mismatch
+n | p2 * 2 | register param_type_mismatch
+n | $y * 2 | 18
+n | p0 * 2 | 14
+n | p0 * q | 21
+n | $n + $y | 12
+n | $a + 0.5 | register param_type_mismatch
+n | p2 + 0.5 | register param_type_mismatch
+n | $y + 0.5 | register implicit_rounding
+n | p0 * 0.5 | register implicit_rounding
+n | $a / 3 | register implicit_rounding
+n | p2 / 3 | register implicit_rounding
+n | $y / 3 | register implicit_rounding
+n | p0 / 3 | register implicit_rounding
+n | $a + $b | register param_type_mismatch
+n | $a + $y | register money_places_mismatch
+n | p2 + p0 | register money_places_mismatch
+n | $y + p0 | 16
+n | p0 - $y | -2
+n | $a + p2 | register param_type_mismatch
+n | $a * $b | register implicit_rounding
+n | p2 * p2 | register implicit_rounding
+n | p0 * p0 | register implicit_rounding
+n | p2 * $a | register implicit_rounding
+n | $y * p2 | register implicit_rounding
+n | $d * $a | register implicit_rounding
+n | p2 * rate | register implicit_rounding
+n | p0 * rate | register implicit_rounding
+n | round(p2 * p2, 2) | register implicit_rounding
+n | round(p2 * p2, 0) | 100
+n | round($a * $d, 2) | register implicit_rounding
+n | round(p0 * rate, 0) | 1
+n | round(p2, 0) | 10
+n | round($a, $n) | register implicit_rounding
+n | floor(p2) | 10
+n | ceil($b) | 3
+n | int($y) | 9
+n | int(p0 * 2) | 14
+n | int($a) | register argument_type_mismatch
+n | mod($a, 3) | register param_type_mismatch
+n | mod(p2, 3) | register param_type_mismatch
+n | mod($y, 4) | 1
+n | mod(p0, 4) | 3
+n | mod(p0, $y) | 7
+n | least($a, 3) | register param_type_mismatch
+n | least(p2, $b) | register param_type_mismatch
+n | least(p0, 3) | 3
+n | least(p0, 2.5) | register param_type_mismatch
+n | least(p0, 2.0) | 2
+n | least(p0, rate) | register implicit_rounding
+n | least(rate, p0) | register implicit_rounding
+n | least($y, rate) | register implicit_rounding
+n | greatest(p0, $b) | register money_places_mismatch
+n | least($b, p0) | register money_places_mismatch
+n | least(p0, $a) | register money_places_mismatch
+n | least(p0, $n) | 3
+n | least($y, $n) | 3
+n | coalesce(p0, rate) | register implicit_rounding
+n | coalesce(p2, $d) | register implicit_rounding
+n | least(p0, rate) * 2 | register implicit_rounding
+n | least(p0, round(rate, 2)) | register param_type_mismatch
+n | least(p0, round(rate, 0)) | 0
+n | floor(least(p0, rate)) | 0
+n | round(least(p0, rate), 2) | register param_type_mismatch
+n | round(least(p0, rate), 0) | 0
+n | cond(q > 1 -> p0, 0) | 7
+n | cond(q > 1 -> $y, 0) | 9
+n | cond(q > 1 -> p0, p0 / 3) | register implicit_rounding
+n | cond(q > 9 -> p0, rate) | register implicit_rounding
+n | cond(q > 9 -> $y, $y / 3) | register implicit_rounding
+n | cond(p2 > $d -> 1, 0) | 1
+n | cond(p0 > 3 -> q, 0) | 3
+n | "r" + $a | register param_type_mismatch
+n | "r" + p2 | register param_type_mismatch
+n | "r" + $y | register param_type_mismatch
+n | "r" + $a * 2 | register param_type_mismatch
+n | "r" + cond(q > 5 -> p0, 0) | register param_type_mismatch
+n | text($a) | register param_type_mismatch
+n | text(p2) | register param_type_mismatch
+where | p2 > $y | meets
+where | p0 > $y | does not meet
+where | p2 > $a | does not meet
+where | p0 > $a | does not meet
+where | p2 == $a | meets
+where | p2 == 10 | meets
+where | p2 == 1000 | does not meet
+where | p0 == 7.0 | meets
+where | q == $y | does not meet
+where | n > $y * 2 | meets
+where | $y == n - 16 | meets
+where | mod($a, 3) == price | does not meet
+where | mod(p2, 3) == 1 | meets
+where | p0 > yen | meets
+where | p2 > yen | register money_places_mismatch
+where | price * p2 > 1 | meets
+where | p2 > p2 * p2 | does not meet
+where | $a * 2 > p2 | meets
+where | p2 in ($y, 10.00) | meets
+where | rate < $a | meets
+where | rate < $y | meets
+where | price == $d | does not meet
+where | p2 == p2 + $n | does not meet
+where | "s" + $y == "s9" | meets
+where | least(p0, rate) < 1 | meets
+where | mod($a, 3) == price and p2 > $y | does not meet
+where | p2 > $y and p2 == $a | meets
+where | p0 > $a and q == 3 | does not meet

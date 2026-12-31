@@ -7847,8 +7847,9 @@ fn lit_text(e: &Expr) -> String {
     }
 }
 
-/// Whether a value typed `money` may still hold a fraction of a unit:
-/// `least(yen, 2.25)` is money for its `yen` and answers 2.25.
+/// Whether a value typed `money` may still hold a fraction of a unit. A choice
+/// takes its first side's type, so `least(yen, rate)` and
+/// `cond(n > 1 -> yen, yen / 3)` are money and may answer a decimal.
 fn may_be_fractional(e: &BExpr) -> bool {
     match e {
         BExpr::Lit {
@@ -7856,16 +7857,24 @@ fn may_be_fractional(e: &BExpr) -> bool {
             ..
         } => ordo_syntax::numeric::significant_places(digits) != Some(0),
         BExpr::Neg { expr, .. } => may_be_fractional(expr),
-        BExpr::Binary { lhs, rhs, .. } => may_be_fractional(lhs) || may_be_fractional(rhs),
-        // These say how the fraction goes.
-        BExpr::Fn { name, .. } if matches!(name.as_str(), "round" | "floor" | "ceil" | "int") => {
-            false
+        BExpr::Binary { op, lhs, rhs, .. } => {
+            *op == BinOp::Div || may_be_fractional(lhs) || may_be_fractional(rhs)
         }
-        BExpr::Fn { args, .. } => args.iter().any(may_be_fractional),
+        BExpr::Fn { name, args, .. } => match name.as_str() {
+            "floor" | "ceil" | "int" | "length" | "hash" | "year" | "dow" => false,
+            "round" => {
+                !rounds_to_integral(name, args) && args.first().is_some_and(may_be_fractional)
+            }
+            _ => args.iter().any(may_be_fractional),
+        },
         BExpr::Cond { arms, else_, .. } => {
             arms.iter().any(|(_, v)| may_be_fractional(v)) || may_be_fractional(else_)
         }
-        _ => false,
+        BExpr::Col { ty, .. } | BExpr::Param { ty, .. } | BExpr::Lit { ty, .. } => {
+            !matches!(ty, ScalarTy::Int | ScalarTy::Money(0))
+        }
+        // An aggregate or a read of its own hides what it was made of.
+        other => other.ty() != ScalarTy::Int,
     }
 }
 

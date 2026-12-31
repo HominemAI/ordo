@@ -1811,6 +1811,123 @@ impl Worker for KeysReseal {
     }
 }
 
+/// The fault of a pass over every database that could sweep none of them:
+/// why each was not, and `notes` in words.
+fn none_swept(unswept: &[FaultClass], notes: &[String]) -> StoreFault {
+    let class = if unswept.iter().all(|c| c.is_busy()) {
+        FaultClass::Busy
+    } else {
+        FaultClass::Broken
+    };
+    let why = format!("no database could be swept: {}", notes.join("; "));
+    StoreFault::of_class(class, why)
+}
+
+// ── answers.sweep ────────────────────────────────────────────────────────
+
+/// How many stored answers one statement deletes.
+const ANSWERS_FORGET_BATCH: u64 = 1_000;
+
+/// Delete the stored answers that are past the window
+/// ([`ordo_exec::replay_cache::WINDOW`]), in every database: an answer is kept
+/// beside the rows of the tenant it was given in. Without it `$idempotency`
+/// only grows, every key rotation moves all of it, and one old answer that no
+/// key opens keeps an epoch.
+///
+/// Walks the databases as [`BlobGc`] does: one that cannot be reached is
+/// written to the log and tried again on the next pass, and the others are
+/// swept. The pass fails only when it could sweep none.
+///
+/// **Leader-only as an optimisation.** 2 servers at once delete different rows
+/// ([`ordo_exec::replay_cache::forget_expired`]). A paused tenant's go too: a
+/// pause is no reason to keep an answer nobody is given.
+pub struct AnswersSweep {
+    /// Every database that holds a tenant's rows.
+    pub pools: Arc<dyn route::PoolResolver>,
+    /// `ORDO_IDEMPOTENCY_WINDOW_SECS`: what the door answers by.
+    pub window: Duration,
+    /// `ORDO_IDEMPOTENCY_SWEEP_SECS`.
+    pub period: Duration,
+}
+
+impl AnswersSweep {
+    /// Both settings, checked at boot.
+    pub fn from_env(pools: Arc<dyn route::PoolResolver>) -> AnswersSweep {
+        AnswersSweep {
+            pools,
+            window: ordo_exec::replay_cache::WINDOW.checked_duration(),
+            period: settings_declared::IDEMPOTENCY_SWEEP.checked_duration(),
+        }
+    }
+}
+
+impl Worker for AnswersSweep {
+    fn name(&self) -> &'static str {
+        "answers.sweep"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Schedule {
+            name: "answers.sweep",
+            period: self.period,
+        }
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            let targets = self
+                .pools
+                .targets()
+                .await
+                .map_err(|e| ordo_exec::store_fault_in("the target list", e))?;
+            let mut units = 0u64;
+            let mut notes: Vec<String> = Vec::new();
+            let mut unswept: Vec<FaultClass> = Vec::new();
+            for t in &targets {
+                let pool = match &t.pool {
+                    Ok(pool) => pool,
+                    Err(e) => {
+                        unswept.push(FaultClass::Broken);
+                        notes.push(format!("{}: not reached: {e}", t.label));
+                        continue;
+                    }
+                };
+                while !ctx.cancel.is_cancelled() {
+                    let gone = ordo_exec::replay_cache::forget_expired(
+                        pool,
+                        self.window,
+                        ANSWERS_FORGET_BATCH,
+                    );
+                    match gone.await {
+                        Ok(gone) => {
+                            units += gone;
+                            if gone < ANSWERS_FORGET_BATCH {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            unswept.push(e.class());
+                            notes.push(format!("{}: {e}", t.label));
+                            break;
+                        }
+                    }
+                }
+            }
+            for n in &notes {
+                eprintln!("worker answers.sweep: {n}");
+            }
+            if unswept.len() == targets.len() && !targets.is_empty() {
+                return Err(none_swept(&unswept, &notes).into());
+            }
+            Ok(match units {
+                0 => Progress::idle(),
+                n => Progress::did(n),
+            })
+        })
+    }
+}
+
 // ── blob.gc ──────────────────────────────────────────────────────────────
 
 /// The storage sweep's runner (`plan-tenant-storage.md` U8): one pass over
@@ -2049,13 +2166,7 @@ impl Worker for BlobGc {
                 eprintln!("worker blob.gc: {n}");
             }
             if swept == 0 && !targets.is_empty() {
-                let class = if unswept.iter().all(|c| c.is_busy()) {
-                    FaultClass::Busy
-                } else {
-                    FaultClass::Broken
-                };
-                let why = format!("no database could be swept: {}", notes.join("; "));
-                return Err(StoreFault::of_class(class, why).into());
+                return Err(none_swept(&unswept, &notes).into());
             }
             Ok(if units == 0 {
                 Progress::idle()

@@ -18,14 +18,16 @@
 //! INSERT INTO "$idempotency" (…, state, reserved_at) VALUES (…, 'pending', now())
 //! ON CONFLICT ("$space", principal, op, key) DO UPDATE
 //!   SET reserved_at = now(), fingerprint = EXCLUDED.fingerprint
-//!   WHERE "$idempotency".state = 'pending'
-//!     AND "$idempotency".reserved_at < now() - interval '…'
-//! RETURNING (xmax = 0) AS inserted
+//!   WHERE ("$idempotency".state = 'pending'
+//!          AND "$idempotency".reserved_at < now() - interval '…')
+//!      OR coalesce("$idempotency".stored_at, "$idempotency".reserved_at)
+//!          < now() - interval '…'
+//! RETURNING 1
 //! ```
 //!
-//! A returned row means this caller holds the reservation — either it
-//! inserted, or it took over one whose holder had gone quiet past the
-//! timeout. **No row returned means somebody else holds the key**, and only
+//! A returned row means this caller holds the reservation: it inserted, or
+//! it took over one whose holder had gone quiet past the timeout, or it took
+//! a row whose answer is past the window ([`WINDOW`]). **No row returned means somebody else holds the key**, and only
 //! then does this read the row to answer `Hit` / `InFlight` / `Mismatch`.
 //!
 //! A `SELECT` followed by an `INSERT` would be the Z-012 race one layer
@@ -53,14 +55,22 @@
 //! **A response keeps the epoch it is sealed under.** A re-seal pass moves it
 //! and `ordo keys destroy` counts it ([`crate::reseal::Population::Answers`]),
 //! because one that does not open cannot be given again: the write was made, so
-//! it is not run again, and the caller is told `InFlight` for as long as the
-//! row is there. [`PgReplayCache::put`] seals inside its transaction, as an
-//! ordinary write does, so a destruction waits for it.
+//! it is not run again, and the caller is told `InFlight` until the window is
+//! over. [`PgReplayCache::put`] seals inside its transaction, as an ordinary
+//! write does, so a destruction waits for it.
 //!
-//! A response is given again for a day ([`DEFAULT_TTL_SECS`]). Nothing deletes
-//! its row after that.
+//! # The window
 //!
-//! [`DEFAULT_TTL_SECS`]: ordo_api::idempotency::DEFAULT_TTL_SECS
+//! A response is given again for [`WINDOW`]. After that its row is no answer:
+//! a request with its key reserves it as a key nobody sent, whether or not the
+//! row is still there or its response opens. [`forget_expired`] deletes such
+//! rows, and the host's `answers.sweep` job calls it for every database.
+//!
+//! **A write is still not made twice.** The `$replay` journal is not touched
+//! by either: a key whose effect committed there is answered
+//! `idempotency_applied`, or `idempotency_mismatch` for another payload,
+//! however old it is. What runs again is what keeps no journal: a function,
+//! and an op of the platform's own.
 //!
 //! # What this does NOT do, stated rather than discovered later
 //!
@@ -95,10 +105,9 @@
 //!   the section costs and on what the journal's own UPDATE would cost if
 //!   it were moved into it.
 //! - **`KeyBinding::Permanent` is not a column on the created row.** It is
-//!   stored here like any other binding, with the entry's own lifetime, so
-//!   the create-once guarantee lasts as long as the entry rather than as
-//!   long as the row. Pre-existing shape, not a regression; it is what the
-//!   checklist still records as owed under 8q.
+//!   stored here like any other binding, and goes with the entry after the
+//!   window. For an op that creates rows the `$replay` journal has the
+//!   payload's fingerprint too, and that stays.
 
 use std::time::Duration;
 
@@ -108,6 +117,7 @@ use ordo_api::idempotency::{
     KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
 };
 use ordo_crypto::custody::{KeyProvider, Purpose, SpaceId};
+use ordo_env::{Number, Unit};
 
 /// DDL for the store. A platform table, like `$commandlog` and
 /// `$sealedpayload`, so it is created at boot rather than generated.
@@ -125,6 +135,51 @@ CREATE TABLE IF NOT EXISTS "$idempotency" (
     "stored_at"   timestamptz,
     PRIMARY KEY ("$space", "principal", "op", "key")
 )"#;
+
+/// How long a stored answer is given to a request that is sent again.
+///
+/// The floor is 5 minutes: longer than a reservation may be held
+/// (`DEFAULT_RESERVATION_TIMEOUT_SECS`) and than a client goes on trying one
+/// call. The cap is 30 days: each answer is a sealed copy of a whole response,
+/// and every key rotation moves all of them.
+pub const WINDOW: Number = Number::new(
+    "ORDO_IDEMPOTENCY_WINDOW_SECS",
+    Unit::Secs,
+    ordo_api::idempotency::DEFAULT_TTL_SECS,
+)
+.at_least(300)
+.at_most(30 * 86_400);
+
+/// Whether a row is past `window`: its answer by when it was stored, a
+/// reservation nobody completed by when it was made.
+pub(crate) fn expired_sql(window: Duration) -> String {
+    format!(
+        "coalesce(\"$idempotency\".\"stored_at\", \"$idempotency\".\"reserved_at\") \
+         < now() - interval '{} seconds'",
+        window.as_secs()
+    )
+}
+
+/// Delete up to `most` rows of `pool`'s database that are past `window`, and
+/// answer how many went. 0 where no answer was ever stored.
+///
+/// Any number of servers may do it at a time: a row another one is deleting,
+/// or a request is taking, is passed over.
+pub async fn forget_expired(pool: &Pool, window: Duration, most: u64) -> Result<u64, PoolError> {
+    if !pool.table_exists(ANSWERS_TABLE).await? {
+        return Ok(0);
+    }
+    let gone = pool
+        .rows(&format!(
+            "DELETE FROM \"$idempotency\" WHERE ctid = ANY(ARRAY( \
+               SELECT ctid FROM \"$idempotency\" WHERE {} \
+               LIMIT {most} FOR UPDATE SKIP LOCKED)) \
+             RETURNING 1",
+            expired_sql(window)
+        ))
+        .await?;
+    Ok(gone.len() as u64)
+}
 
 /// What a stored response is sealed at, beside [`anchor_of`].
 pub(crate) const ANSWERS_TABLE: &str = "$idempotency";
@@ -166,7 +221,7 @@ impl PgReplayCache {
             pools,
             ensured: std::sync::Mutex::new(Vec::new()),
             keys,
-            ttl: Duration::from_secs(ordo_api::idempotency::DEFAULT_TTL_SECS),
+            ttl: WINDOW.checked_duration(),
             reservation_timeout: Duration::from_secs(
                 ordo_api::idempotency::DEFAULT_RESERVATION_TIMEOUT_SECS,
             ),
@@ -332,7 +387,9 @@ impl ReplayCache for PgReplayCache {
         };
         // One statement. The unique constraint decides who reserves, and the
         // stale-takeover test is a predicate on the conflicting row so the
-        // takeover is atomic too. `RETURNING` a row at all means this caller
+        // takeover is atomic too. So is the test for an answer past the
+        // window, which is no answer, whatever its payload was and whether or
+        // not it opens. `RETURNING` a row at all means this caller
         // now holds the key.
         let insert = format!(
             "INSERT INTO \"$idempotency\" \
@@ -340,9 +397,11 @@ impl ReplayCache for PgReplayCache {
              VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'pending', now()) \
              ON CONFLICT (\"$space\", \"principal\", \"op\", \"key\") DO UPDATE \
                SET \"reserved_at\" = now(), \"fingerprint\" = EXCLUDED.\"fingerprint\", \
-                   \"state\" = 'pending', \"response\" = NULL, \"status\" = NULL \
-               WHERE \"$idempotency\".\"state\" = 'pending' \
-                 AND \"$idempotency\".\"reserved_at\" < now() - interval '{to} seconds' \
+                   \"state\" = 'pending', \"response\" = NULL, \"status\" = NULL, \
+                   \"stored_at\" = NULL \
+               WHERE (\"$idempotency\".\"state\" = 'pending' \
+                 AND \"$idempotency\".\"reserved_at\" < now() - interval '{to} seconds') \
+                 OR {expired} \
              RETURNING 1",
             sp = lit(&key.space),
             pr = lit(&key.principal),
@@ -350,6 +409,7 @@ impl ReplayCache for PgReplayCache {
             k = lit(&key.key),
             fp = lit(&fp),
             to = self.reservation_timeout.as_secs(),
+            expired = expired_sql(self.ttl),
         );
         match pool.rows(&insert).await {
             Ok(rows) if !rows.is_empty() => return ReplayClaim::Reserved,
@@ -366,12 +426,10 @@ impl ReplayCache for PgReplayCache {
         // Somebody else holds it. Only now is a read correct, and it cannot
         // race: the row exists and its state only moves forward.
         let select = format!(
-            "SELECT \"state\", \"fingerprint\", \"status\", \"response\", \
-                    (\"stored_at\" < now() - interval '{ttl} seconds') AS expired \
+            "SELECT \"state\", \"fingerprint\", \"status\", \"response\" \
              FROM \"$idempotency\" \
              WHERE \"$space\" = {sp} AND \"principal\" = {pr} \
                AND \"op\" = {op} AND \"key\" = {k}",
-            ttl = self.ttl.as_secs(),
             sp = lit(&key.space),
             pr = lit(&key.principal),
             op = lit(&key.op),
@@ -382,8 +440,8 @@ impl ReplayCache for PgReplayCache {
             Err(e) => return ReplayClaim::Unavailable(e.class()),
         };
         let Some(row) = rows.first() else {
-            // It vanished between the two statements — an `abandon` landing
-            // in the gap. Nothing holds the key, and reporting in-flight
+            // It vanished between the two statements: an `abandon` or a sweep
+            // landing in the gap. Nothing holds the key, and reporting in-flight
             // costs one retry rather than an unenforced execution.
             return ReplayClaim::InFlight;
         };
@@ -401,12 +459,6 @@ impl ReplayCache for PgReplayCache {
         if state != "done" {
             return ReplayClaim::InFlight;
         }
-        if cell(4).as_deref() == Some("t") {
-            // Expired response, live row. The entry is no longer an
-            // authority, so this is a miss — but the row is here, so the
-            // reservation has to be retaken rather than inserted.
-            return ReplayClaim::InFlight;
-        }
         let (Some(status), Some(sealed)) = (cell(2), cell(3)) else {
             return ReplayClaim::InFlight;
         };
@@ -415,8 +467,8 @@ impl ReplayCache for PgReplayCache {
         };
         match self.open_body(key, &bytes) {
             // The write was made, so it is not run again, and its answer
-            // cannot be given. A pass keeps this from happening
-            // (`reseal::Population::Answers`).
+            // cannot be given until the window is over. A pass keeps this from
+            // happening (`reseal::Population::Answers`).
             None => ReplayClaim::InFlight,
             Some(body) => ReplayClaim::Hit(StoredResponse {
                 status: status.parse().unwrap_or(200),
@@ -450,11 +502,17 @@ impl ReplayCache for PgReplayCache {
             self.abandon(&key).await;
             return;
         };
+        // An insert where the reservation is gone: a call that ran for longer
+        // than the window has had its row swept, and its answer still counts.
         let sql = format!(
-            "UPDATE \"$idempotency\" SET \"state\" = 'done', \"status\" = {st}, \
-                    \"response\" = {resp}, \"stored_at\" = now(), \"fingerprint\" = {fp} \
-             WHERE \"$space\" = {sp} AND \"principal\" = {pr} \
-               AND \"op\" = {op} AND \"key\" = {k}",
+            "INSERT INTO \"$idempotency\" AS i \
+               (\"$space\", \"principal\", \"op\", \"key\", \"fingerprint\", \"state\", \
+                \"status\", \"response\", \"reserved_at\", \"stored_at\") \
+             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'done', {st}, {resp}, now(), now()) \
+             ON CONFLICT (\"$space\", \"principal\", \"op\", \"key\") DO UPDATE SET \
+               \"state\" = 'done', \"status\" = excluded.\"status\", \
+               \"response\" = excluded.\"response\", \"stored_at\" = now(), \
+               \"fingerprint\" = excluded.\"fingerprint\"",
             st = response.status,
             resp = hex_literal(&sealed),
             fp = lit(&fingerprint.hex()),

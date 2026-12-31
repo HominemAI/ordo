@@ -140,7 +140,7 @@ ordo keys rotate --direct --space acme --reason "laptop lost 2026-09-19" --as op
 
 This mints the next DEK (random, wrapped under the SMK, never derived from it) and enqueues a re-seal pass for the epoch it replaces. The output prints what the pass will move, as 7 counts: `payloads` (the command images' sealed payloads in `$sealedpayload`), `columns` (every live sealed column), `blobrefs` (the sealed `mime`, `size` and `integrity` envelopes on blob references), `objects` (stored blobs, which move to a new handle), `answers` (the answers kept in `$idempotency` for a request that is sent again), `connections` (a tenant's sign-in connections), and `own` (what else Ordo keeps sealed for itself, both below). The decision is recorded as a `custody-action` in the space's security-event stream.
 
-**Stored answers.** An answer is given again for 24 h. Its row stays after that, so it is still counted and moved. If no key opens one, the pass ends `blocked` and the epoch stays. The change it answers was made, so Ordo does not make it again. Delete the row once the client no longer sends that request.
+**Stored answers.** An answer is given again for 24 h (`ORDO_IDEMPOTENCY_WINDOW_SECS`). After that the `answers.sweep` worker deletes its row, once an hour (`ORDO_IDEMPOTENCY_SWEEP_SECS`), in every tenant's database. Until then it is counted and moved. If no key opens one, the pass ends `blocked` and the epoch stays until that row is deleted. There is nothing to delete by hand.
 
 **What Ordo keeps sealed for itself** is counted by table, and it is under the keys of three kinds of space:
 

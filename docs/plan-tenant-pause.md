@@ -142,6 +142,7 @@ settings {
 | `secevent.drain`, `secevent.checkpoint`, `secevent.retain` | run | the pause, every refusal and the resume are events |
 | `commandlog.prune` | runs | retention is a policy on time, and a pause is not a reason to keep more or less |
 | `keys.reseal` | runs | key hygiene does not wait |
+| `answers.sweep` | runs | an answer past its window is given to nobody, and it would keep a key epoch |
 | `usage.flush`, `usage.rollup` | run | storage is still held and still counted |
 | `provisioning.reconciler`, the catch-up (`tenant_forward.rs`) | run; a paused tenant's database is still brought forward on a program swap | a resume onto a stale schema would only hold the tenant closed again for a different reason |
 | `blob.gc` | skips the tenant | a sweep over a tenant nobody can write is safe but pointless; it waits |

@@ -773,6 +773,10 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
         rt.spaces.pools().clone(),
     )));
 
+    // Stored answers past the window, in every database. Always registered:
+    // every deployment keeps answers.
+    workers.push(Arc::new(AnswersSweep::from_env(rt.spaces.pools().clone())));
+
     // 18p U8: the storage sweep, on the one deployment-wide cadence the
     // owner ruled (D-S3, `ORDO_BLOB_GC_SECS`). It walks every database
     // `rt.spaces` can reach and resolves each space's store through the

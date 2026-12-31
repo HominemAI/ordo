@@ -205,22 +205,33 @@ async fn answer(
     op: &str,
     body: serde_json::Value,
 ) -> (u16, Option<String>, serde_json::Value) {
+    answer_keyed(rt, method, op, body, None).await
+}
+
+/// [`answer`] of a request with an `Idempotency-Key`.
+async fn answer_keyed(
+    rt: &runtime::Runtime,
+    method: &str,
+    op: &str,
+    body: serde_json::Value,
+    key: Option<&str>,
+) -> (u16, Option<String>, serde_json::Value) {
     use axum::body::Body;
     use axum::http::Request;
     use tower::util::ServiceExt;
 
     let token = token("mem_1");
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/op/{op}"))
+        .header("x-ordo-space", SPACE)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json");
+    if let Some(key) = key {
+        request = request.header("idempotency-key", key);
+    }
     let resp = ordo_api::router(rt.api.clone())
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(format!("/op/{op}"))
-                .header("x-ordo-space", SPACE)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
     let st = resp.status().as_u16();
@@ -1208,6 +1219,39 @@ async fn a_sealed_write_waits_for_the_row_and_no_other_write_does() {
     assert_eq!(status, 200, "{body}");
     let render = rt.metrics.render_prometheus();
     assert_eq!(gauge(&render, SEALING_STOPPED, ""), Some(0));
+}
+
+/// A stored answer that is deleted takes no write back: the same request is
+/// answered from it, then the row goes, and then the request is new to the
+/// cache and the `$replay` journal still says that its write was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_after_the_answer_is_deleted_writes_nothing_twice() {
+    const DB: &str = "ordo_rt_reseal_repeat";
+    let pool = deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let add = |name: &'static str, key: &'static str| {
+        let body = serde_json::json!({ "name": name });
+        answer_keyed(&rt, "POST", "addBoard", body, Some(key))
+    };
+    let (status, _, first) = add("a board", "k").await;
+    assert_eq!(status, 200, "{first}");
+    let (status, _, again) = add("a board", "k").await;
+    assert_eq!((status, &again), (200, &first), "given again");
+
+    let old = "UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '2 days' \
+               RETURNING 1";
+    assert_eq!(pool.rows(old).await.expect("aged").len(), 1);
+    let window = ordo_exec::replay_cache::WINDOW.checked_duration();
+    let gone = ordo_exec::replay_cache::forget_expired(&pool, window, 10).await;
+    assert_eq!(gone.expect("swept"), 1);
+
+    let (status, _, body) = add("a board", "k").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_applied", "{body}");
+    let (status, _, body) = add("a board", "k2").await;
+    assert_eq!(status, 200, "another key is another request: {body}");
+    let made = "SELECT 1 FROM \"boards\" WHERE \"name\" = 'a board'";
+    assert_eq!(pool.rows(made).await.expect("boards").len(), 2);
 }
 
 /// A supervisor that runs `keys.reseal` and nothing else.

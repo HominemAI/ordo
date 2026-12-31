@@ -18,7 +18,7 @@ use ordo_api::idempotency::{
 };
 use ordo_conformance::Pg;
 use ordo_crypto::custody::{KeyProvider, TestProvider};
-use ordo_exec::replay_cache::PgReplayCache;
+use ordo_exec::replay_cache::{forget_expired, PgReplayCache};
 use ordo_exec::{Pool, PoolConfig};
 use serde_json::json;
 
@@ -333,4 +333,137 @@ async fn a_claim_on_a_database_that_is_gone_is_unavailable_not_in_flight() {
         matches!(claim, ReplayClaim::Unavailable(_)),
         "a key nobody holds, on a database that cannot answer, is not in flight: {claim:?}"
     );
+}
+
+/// Every answer of `k` was stored `secs` ago.
+async fn age(p: &Pool, k: &str, secs: u64) {
+    p.rows(&format!(
+        "UPDATE \"$idempotency\" SET \"reserved_at\" = now() - interval '{secs} seconds', \
+           \"stored_at\" = \"stored_at\" - interval '{secs} seconds' WHERE \"key\" = '{k}'"
+    ))
+    .await
+    .expect("aged");
+}
+
+async fn stored(p: &Pool) -> Vec<String> {
+    let rows = p
+        .rows("SELECT \"key\" FROM \"$idempotency\" ORDER BY 1")
+        .await;
+    let rows = rows.expect("read");
+    rows.into_iter().filter_map(|r| r[0].clone()).collect()
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The sweep deletes what is past the window, an answer and a reservation
+/// nobody completed alike, and keeps the rest, which is still given again. A
+/// deleted key is one nobody sent, and is reserved for any payload.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_past_the_window_are_deleted_and_the_others_still_replay() {
+    let db = "ordo_idem_sweep";
+    let c = cache(db).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    for k in ["old", "crashed", "kept"] {
+        let claimed = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        assert_eq!(claimed, ReplayClaim::Reserved);
+        if k != "crashed" {
+            c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry).await;
+        }
+    }
+    age(&p, "old", 3700).await;
+    age(&p, "crashed", 3700).await;
+    age(&p, "kept", 3500).await;
+    assert_eq!(
+        forget_expired(&p, HOUR, 1).await.unwrap(),
+        1,
+        "a batch of 1"
+    );
+    assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 1);
+    assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 0);
+    assert_eq!(stored(&p).await, ["kept"]);
+
+    let kept = c.claim(&key("kept"), &fp(1), KeyBinding::UntilExpiry).await;
+    assert_eq!(kept, ReplayClaim::Hit(resp()));
+    let gone = c.claim(&key("old"), &fp(2), KeyBinding::UntilExpiry).await;
+    assert_eq!(gone, ReplayClaim::Reserved);
+}
+
+/// 2 servers that sweep at once delete each row once, and neither fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sweeps_at_once_are_harmless() {
+    let db = "ordo_idem_sweep_two";
+    let _ = cache(db).await;
+    let (a, b) = (pool(db).await, pool(db).await);
+    a.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    a.rows(
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"reserved_at\", \"stored_at\") \
+         SELECT 'conformance', 'usr_a', 'op', n::text, 'f', 'done', \
+           now() - interval '2 hours', now() - interval '2 hours' \
+         FROM generate_series(1, 500) n",
+    )
+    .await
+    .expect("stored");
+    let sweep = |p: Pool| async move {
+        let mut gone = 0;
+        // Bounded: a pass over rows the other holds deletes none of them.
+        for _ in 0..200 {
+            gone += forget_expired(&p, HOUR, 7).await.expect("swept");
+        }
+        gone
+    };
+    let (x, y) = tokio::join!(tokio::spawn(sweep(a.clone())), tokio::spawn(sweep(b)));
+    assert_eq!(x.unwrap() + y.unwrap(), 500);
+    assert_eq!(stored(&a).await, Vec::<String>::new());
+}
+
+/// An expired answer is none before the sweep has been, whether it opens or
+/// not. It was `idempotency_in_flight` for as long as the row was there. Inside
+/// the window one that does not open is still in flight: the write was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_answer_is_reserved_anew_whether_it_opens_or_not() {
+    let db = "ordo_idem_expired";
+    let c = cache(db).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    for k in ["opens", "shut"] {
+        c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry).await;
+    }
+    p.rows(
+        "UPDATE \"$idempotency\" SET \"response\" = decode('01' || repeat('00', 60), 'hex') \
+         WHERE \"key\" = 'shut'",
+    )
+    .await
+    .expect("damaged");
+    let shut = c.claim(&key("shut"), &fp(1), KeyBinding::UntilExpiry).await;
+    assert_eq!(shut, ReplayClaim::InFlight, "inside the window");
+    for k in ["opens", "shut"] {
+        age(&p, k, 3700).await;
+        let first = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        assert_eq!(first, ReplayClaim::Reserved, "{k}");
+        let second = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        assert_eq!(second, ReplayClaim::InFlight, "{k}: one caller has it");
+        c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry).await;
+        let third = c.claim(&key(k), &fp(1), KeyBinding::UntilExpiry).await;
+        assert_eq!(third, ReplayClaim::Hit(resp()), "{k}: a window of its own");
+    }
+}
+
+/// A call that ran for longer than the window keeps its answer, though the
+/// sweep took its reservation.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_stored_though_its_reservation_was_swept() {
+    let db = "ordo_idem_long_call";
+    let c = cache(db).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    c.claim(&key("k"), &fp(1), KeyBinding::UntilExpiry).await;
+    age(&p, "k", 3700).await;
+    assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 1);
+    c.put(key("k"), fp(1), resp(), KeyBinding::UntilExpiry)
+        .await;
+    let again = c.claim(&key("k"), &fp(1), KeyBinding::UntilExpiry).await;
+    assert_eq!(again, ReplayClaim::Hit(resp()));
 }

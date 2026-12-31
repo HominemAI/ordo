@@ -1419,6 +1419,7 @@ differences are listed under the table.
 | `secevent.retain` | `Tick(60s)` | yes | `ORDO_SECURITY_CHECKPOINT_KEY`, and the drain holds a retainer | `claim_retention_tick` + `retain_scope` |
 | `commandlog.prune` | `Schedule{"commandlog.prune", 1h}` | yes | **`ORDO_WORKER_PRUNE=1`, default off**, plus `ORDO_CHECKPOINT_KEY_ID` and `ORDO_CHECKPOINT_PUBKEY` | `prune::prune` (`prune.rs:812`) |
 | `keys.reseal` | `Tick(pause)` | yes | always; idles on one indexed read until `ordo keys rotate` enqueues a pass | K1's re-seal pass (`reseal.rs`) |
+| `answers.sweep` | `Schedule{"answers.sweep", ORDO_IDEMPOTENCY_SWEEP_SECS}` | yes | always | `replay_cache::forget_expired` in every database |
 | `usage.flush` | `Tick(ORDO_USAGE_FLUSH)` | no | `ORDO_USAGE_LEDGER` | M1's per-replica ledger flush; **has an `on_shutdown`** |
 | `usage.rollup` | `Schedule{"usage.rollup", ORDO_USAGE_ROLLUP}` | yes | `ORDO_USAGE_LEDGER` | M1's rollup, over every database `rt.spaces` reaches |
 | `provisioning.reconciler` | `Tick(60s)` | yes | always | `tenants::time_out_stale` (11-15) |

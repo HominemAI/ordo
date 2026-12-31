@@ -1162,6 +1162,18 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s("ORDO_DECRYPT_SEEN_SECS", "Custody and keys", r#"60"#, r#""#),
+    s(
+        "ORDO_IDEMPOTENCY_WINDOW_SECS",
+        "Workers and periods",
+        r#"86400 s"#,
+        r#"300 to 2592000"#,
+    ),
+    s(
+        "ORDO_IDEMPOTENCY_SWEEP_SECS",
+        "Workers and periods",
+        r#"3600 s"#,
+        r#"60 to 86400"#,
+    ),
     s("ORDO_SHARE_LINKS", "Sharing", r#"`on`"#, r#""#),
     s(
         "ORDO_SHARE_LINK_DEFAULT_SECS",

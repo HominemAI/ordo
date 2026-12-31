@@ -258,7 +258,9 @@ to run, but still a wasted round trip.
 case the requirement exists for. If a create dies in transport you cannot tell
 "the door never saw it" from "a tenant was built and the answer was lost", and
 those need opposite next steps. Re-send with the *same* key and the door
-replays the first answer instead of building a second tenant. `ordo space
+replays the first answer instead of building a second tenant. Do it within 24
+hours (`ORDO_IDEMPOTENCY_WINDOW_SECS`): after that the answer is deleted, and
+the same key builds a second tenant. `ordo space
 create` mints a key per invocation, prints it if the call fails in transport,
 and takes `--idempotency-key` so you can pin it:
 

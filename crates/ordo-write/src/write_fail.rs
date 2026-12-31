@@ -18,6 +18,19 @@
 /// protocol's `class: message`; `Store` the database's fault.
 pub type WriteFail = ordo_fault::Fail;
 
+/// The key provider failed under a write, at `what` ("seal").
+///
+/// Its store's fault (busy, broken) is a [`WriteFail::Store`] with the class
+/// and the [`KeyError`](ordo_crypto::KeyError) as its cause, so whoever
+/// answers it reads those. What the key or the envelope refused is words.
+pub(crate) fn keys_failed(what: &str, e: ordo_crypto::KeyError) -> WriteFail {
+    let said = format!("{what}: {e}");
+    match e.is_store_fault() {
+        true => ordo_fault::StoreFault::caused_by(e.class(), said, e).into(),
+        false => WriteFail::Refused(said),
+    }
+}
+
 /// `format!` for a protocol refusal: `Err(refuse!("not_found: …"))`.
 #[macro_export]
 macro_rules! refuse {
@@ -39,6 +52,22 @@ mod tests {
         let store = std::error::Error::source(&f).expect("the fault");
         let cause = store.source().expect("the client error");
         assert_eq!(cause.to_string(), "socket closed");
+    }
+
+    #[test]
+    fn a_key_stores_fault_keeps_its_class_and_cause_and_a_refusal_its_words() {
+        use ordo_crypto::KeyError;
+        for class in [FaultClass::Busy, FaultClass::Broken] {
+            let why = KeyError::of_class(class, "read the keys again");
+            let f = keys_failed("seal", why.clone());
+            assert_eq!(f.store_class(), Some(class));
+            assert_eq!(f.to_string(), format!("seal: {why}"));
+            let cause = std::error::Error::source(f.store().expect("the store's"));
+            let cause = cause.and_then(|c| c.downcast_ref::<KeyError>());
+            assert_eq!(cause, Some(&why));
+        }
+        let f = keys_failed("seal", KeyError::NotLeased);
+        assert_eq!(f, refuse!("seal: {}", KeyError::NotLeased));
     }
 
     #[test]

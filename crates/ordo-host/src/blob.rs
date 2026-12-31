@@ -341,19 +341,25 @@ fn storage_busy() -> ApiError {
 }
 
 /// The blob store's error, by its class ([`ordo_blob::BlobError::class`]).
+/// One whose cause is the key provider's is an upload that could not be sealed
+/// any further, and is answered as that: file storage did nothing wrong.
 fn from_blob(e: &ordo_blob::BlobError) -> ApiError {
+    let cause = std::error::Error::source(e);
+    if let Some(e) = cause.and_then(|c| c.downcast_ref::<ordo_crypto::KeyError>()) {
+        return from_custody(e);
+    }
     by_class(e.class(), storage_busy())
 }
 
-/// Custody's error: a busy key store is busy, every other custody failure
-/// stays the one opaque answer.
+/// Custody's error. A busy one is answered as a write that could not be sealed
+/// is ([`ordo_exec::busy_keys`]): `server_busy`, saying why nothing is sealed
+/// now and that the same request can be sent again. Every other custody
+/// failure stays the one opaque answer.
 fn from_custody(e: &ordo_crypto::KeyError) -> ApiError {
-    let class = if e.is_busy() {
-        FaultClass::Busy
-    } else {
-        FaultClass::Broken
-    };
-    by_class(class, ApiError::server_busy())
+    match ordo_exec::busy_keys(e.clone()) {
+        Some(busy) => from_protocol(ordo_exec::ExecFail::Pool(busy)),
+        None => internal("blob storage"),
+    }
 }
 
 /// The database's error, by its class (`PoolError::class`).

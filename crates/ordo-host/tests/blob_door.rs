@@ -468,6 +468,11 @@ async fn an_upload_sealed_under_a_fenced_epoch_is_not_attached() {
     let put = || put_blob(&h.app, "docs", "scan", "doc_1", OWNER, b"bytes".to_vec());
     let (status, body) = put().await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let text = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("the same request can be made again"),
+        "{body}"
+    );
     assert_eq!(scan_column(&h.pool, "doc_1").await, None);
     assert_eq!(blobref_count(&h.pool).await, 0);
 
@@ -3778,6 +3783,9 @@ async fn an_upload_that_may_not_be_sealed_yet_is_busy() {
     let (status, body) = put_blob(&app, "docs", "scan", "doc_1", OWNER, b"late".to_vec()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    // It says why, and what the caller can do, as a sealed write does.
+    let text = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(text.contains("same request can be sent again"), "{body}");
     assert_eq!(open_intents(&h.pool).await, Vec::<String>::new());
     assert_eq!(blobref_count(&h.pool).await, 0);
 }

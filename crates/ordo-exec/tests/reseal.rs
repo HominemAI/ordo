@@ -2125,11 +2125,14 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
         ),
         "{gate:?}"
     );
-    e.pool
-        .rows("DELETE FROM \"$idempotency\" WHERE \"op\" = 'z'")
-        .await
-        .unwrap();
+    // It is past the window, so the sweep takes it, and nothing keeps the epoch.
+    let day = std::time::Duration::from_secs(86_400);
+    let swept = ordo_exec::replay_cache::forget_expired(&e.pool, day, 1_000).await;
+    assert_eq!(swept.unwrap(), 6);
+    assert_eq!(shut().await, (0, 0));
     assert_eq!(t.left(old).await.total(), 0);
+    let gate = t.destroy(old, Some(raised)).await;
+    assert!(matches!(gate, Ok(Gate::Clear { .. })), "{gate:?}");
 }
 
 /// An answer is sealed inside the transaction that stores it, so a destruction

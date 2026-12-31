@@ -633,9 +633,13 @@ it (plumbing, not data identity, per the definition language). Behavior:
   (`duplicate` / `cas_miss` / `conflicting_identity`, because they are the op's
   result). Validation errors and `internal` are never cached, so a retry
   re-attempts those.
-- **TTL and size bound are mandatory**: 24h default TTL, bounded capacity with
-  eviction. An unbounded cache is a growing plaintext mirror of every write
-  response.
+- **Answers are kept for a window**: 24 h by default
+  (`ORDO_IDEMPOTENCY_WINDOW_SECS`, 5 minutes to 30 days). An answer past it is
+  none, whether or not it opens: its key is reserved as a new one. The
+  `answers.sweep` job deletes such rows in every tenant's database. The
+  `$replay` journal below is not deleted, so a write that committed is answered
+  `idempotency_applied` after the window, and is not made again. A function
+  call and a platform op keep no journal, and run again.
 - **Entries are sealed at rest under the space key.** A replay cache holds
   written rows post-defaults, including sealed values, so it lives inside the
   encryption boundary like every other copy.

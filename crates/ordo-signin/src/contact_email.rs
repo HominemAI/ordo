@@ -92,6 +92,12 @@ use ordo_mail::{Composer, MailAddress, MailError, MailJob, MailQueue, Message, Q
 pub const REQUIRED_ENV: &str = "ORDO_EMAIL_REQUIRED";
 /// The app developer's layer.
 pub const SET_POLICY: &str = "std.deployment.setEmailPolicy";
+
+ordo_api::op_enum! {
+    /// This module's one op. A second needs its arm in `execute`.
+    enum EmailPolicyOp { Set => SET_POLICY }
+}
+
 /// The output fields of [`SET_POLICY`].
 pub const FIELDS: [&str; 6] = [
     "required",
@@ -835,9 +841,7 @@ impl ContactEmails {
 
     // ── the app developer's op ─────────────────────────────────────────
 
-    /// Run [`SET_POLICY`]. `required` is `off`, `all`, a comma list of ops,
-    /// or `default` to fall back to the deployment's `ORDO_EMAIL_REQUIRED`.
-    /// Without it, the op reads what is in force.
+    /// Run this module's op, [`SET_POLICY`].
     pub async fn execute(
         &self,
         op: &str,
@@ -845,11 +849,22 @@ impl ContactEmails {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
-        if op != SET_POLICY {
-            return Err(ExecError::internal(format!(
-                "`{op}` is not an email policy op"
-            )));
+        let op = EmailPolicyOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not an email policy op")))?;
+        match op {
+            EmailPolicyOp::Set => self.set_policy_op(space, bound, caller).await,
         }
+    }
+
+    /// [`SET_POLICY`]. `required` is `off`, `all`, a comma list of ops, or
+    /// `default` to fall back to the deployment's `ORDO_EMAIL_REQUIRED`.
+    /// Without it, the op reads what is in force.
+    async fn set_policy_op(
+        &self,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
         if self.home.as_deref() != Some(space) {
             return Err(ExecError::new(
                 ErrorCode::NotFound,

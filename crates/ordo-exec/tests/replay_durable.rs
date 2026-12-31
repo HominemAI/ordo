@@ -467,3 +467,70 @@ async fn an_answer_is_stored_though_its_reservation_was_swept() {
     let again = c.claim(&key("k"), &fp(1), KeyBinding::UntilExpiry).await;
     assert_eq!(again, ReplayClaim::Hit(resp()));
 }
+
+/// The key of an op that creates is bound to its payload for good. Past the
+/// window it is never reserved, before the sweep and after it. The sweep takes
+/// the sealed answer and leaves the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creating_key_past_the_window_is_applied_and_never_reserved() {
+    let db = "ordo_idem_permanent";
+    let c = cache(db).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let claim = |k: &'static str, of: u8| {
+        let c = &c;
+        async move { c.claim(&key(k), &fp(of), KeyBinding::Permanent).await }
+    };
+    for k in ["made", "shut"] {
+        assert_eq!(claim(k, 1).await, ReplayClaim::Reserved);
+        c.put(key(k), fp(1), resp(), KeyBinding::Permanent).await;
+        assert_eq!(claim(k, 1).await, ReplayClaim::Hit(resp()));
+    }
+    p.rows(
+        "UPDATE \"$idempotency\" SET \"response\" = decode('01' || repeat('00', 60), 'hex') \
+         WHERE \"key\" = 'shut'",
+    )
+    .await
+    .expect("damaged");
+    assert_eq!(claim("shut", 1).await, ReplayClaim::InFlight, "as before");
+    for k in ["made", "shut"] {
+        age(&p, k, 3700).await;
+    }
+    for swept in [false, true] {
+        if swept {
+            assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 2);
+            assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 0, "once");
+        }
+        for k in ["made", "shut"] {
+            assert_eq!(claim(k, 1).await, ReplayClaim::Applied, "{k} {swept}");
+            assert_eq!(claim(k, 2).await, ReplayClaim::Mismatch, "{k} {swept}");
+        }
+    }
+    let sealed = "SELECT 1 FROM \"$idempotency\" \
+                  WHERE \"response\" IS NOT NULL OR \"status\" IS NOT NULL";
+    assert!(p.rows(sealed).await.unwrap().is_empty());
+    assert_eq!(stored(&p).await, ["made", "shut"]);
+
+    // A longer window set later brings no answer back, and frees no key.
+    let longer = PgReplayCache::new(p.clone(), keys()).with_bounds(HOUR * 24, HOUR);
+    let again = longer
+        .claim(&key("made"), &fp(1), KeyBinding::Permanent)
+        .await;
+    assert_eq!(again, ReplayClaim::Applied);
+}
+
+/// A creating call that died before it stored an answer frees its key after the
+/// reservation timeout, as any other does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creating_reservation_nobody_completed_is_taken_over() {
+    let db = "ordo_idem_permanent_crash";
+    let c = cache(db).await;
+    let p = pool(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let (k, of) = (key("k"), fp(1));
+    let claim = || c.claim(&k, &of, KeyBinding::Permanent);
+    assert_eq!(claim().await, ReplayClaim::Reserved);
+    assert_eq!(claim().await, ReplayClaim::InFlight);
+    age(&p, "k", 5).await;
+    assert_eq!(claim().await, ReplayClaim::Reserved);
+}

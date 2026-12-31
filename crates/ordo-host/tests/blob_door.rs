@@ -60,6 +60,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use futures::StreamExt;
 use ordo_api::blob::{BlobLimits, BlobPort, BlobState};
 use ordo_api::{router_with_blobs, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_blob::{BlobPipeline, BlobPolicy, BlobStore, FsStore, Upload};
@@ -3787,5 +3788,118 @@ async fn an_upload_that_may_not_be_sealed_yet_is_busy() {
     let text = body["error"]["message"].as_str().unwrap_or_default();
     assert!(text.contains("same request can be sent again"), "{body}");
     assert_eq!(open_intents(&h.pool).await, Vec::<String>::new());
+    assert_eq!(blobref_count(&h.pool).await, 0);
+}
+
+/// Wrapped keys that may be sealed with until `stopped` is set.
+struct Stops {
+    keys: ordo_crypto::custody::MemoryKeyStore,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ordo_crypto::custody::WrappedKeyStore for Stops {
+    fn smk(&self, s: &CryptoSpace) -> Result<Option<Vec<u8>>, ordo_crypto::KeyError> {
+        self.keys.smk(s)
+    }
+    fn mint(&self, s: &CryptoSpace, k: &[u8], d: &[u8]) -> Result<bool, ordo_crypto::KeyError> {
+        self.keys.mint(s, k, d)
+    }
+    fn deks(
+        &self,
+        s: &CryptoSpace,
+    ) -> Result<Vec<(ordo_crypto::Epoch, Vec<u8>)>, ordo_crypto::KeyError> {
+        self.keys.deks(s)
+    }
+    fn add_dek(
+        &self,
+        s: &CryptoSpace,
+        e: ordo_crypto::Epoch,
+        d: &[u8],
+    ) -> Result<bool, ordo_crypto::KeyError> {
+        self.keys.add_dek(s, e, d)
+    }
+    fn drop_dek(
+        &self,
+        s: &CryptoSpace,
+        e: ordo_crypto::Epoch,
+    ) -> Result<(), ordo_crypto::KeyError> {
+        self.keys.drop_dek(s, e)
+    }
+    fn drop_space(&self, s: &CryptoSpace) -> Result<(), ordo_crypto::KeyError> {
+        self.keys.drop_space(s)
+    }
+    fn sealing(&self) -> Result<(), ordo_crypto::KeyError> {
+        match self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            false => Ok(()),
+            true => Err(ordo_crypto::KeyError::of_class(
+                ordo_exec::FaultClass::Busy,
+                "the same request can be sent again",
+            )),
+        }
+    }
+}
+
+/// An upload whose server may not seal any more in the middle of the file is
+/// answered as one that could not begin: the keys' reason, not file storage's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_may_not_be_sealed_to_its_end_says_why() {
+    use ordo_crypto::KeyProvider;
+    let h = harness("ordo_blobdoor_stops_midway").await;
+    insert_doc(&h.pool, "doc_1", OWNER, "owner's file").await;
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keys = ordo_crypto::LocalKeyProvider::from_master(
+        [7; 32],
+        Box::new(Stops {
+            keys: Default::default(),
+            stopped: stopped.clone(),
+        }),
+    );
+    let space = CryptoSpace(ordo_host::DEFAULT_SPACE.into());
+    keys.create_space(&space).expect("keys");
+    let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
+        spaces: h.spaces.clone(),
+        pipeline: BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(
+                FsStore::shared(&h.dir).expect("store"),
+            )),
+            Arc::new(keys),
+            BlobPolicy::DEFAULT,
+        ),
+    });
+    let app = router_with_blobs(
+        h.state.clone(),
+        BlobState {
+            port,
+            limits: BlobLimits::DEFAULT,
+        },
+    );
+    // 2 halves. The keys stop when the second one is asked for.
+    const HALF: usize = 256 * 1024;
+    let halves = futures::stream::iter([false, true]).map(move |second| {
+        if second {
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok::<Vec<u8>, std::io::Error>(vec![1; HALF])
+    });
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/blob/docs/scan/doc_1")
+        .header("authorization", format!("Bearer {}", token(OWNER)))
+        .header("x-ordo-space", ordo_host::DEFAULT_SPACE)
+        .header("content-length", (2 * HALF).to_string())
+        .header("content-type", "application/pdf")
+        .body(Body::from_stream(halves))
+        .unwrap();
+    let resp = app.oneshot(request).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.headers().contains_key("retry-after"));
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+    let body: Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    let text = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("the same request can be sent again"),
+        "{body}"
+    );
     assert_eq!(blobref_count(&h.pool).await, 0);
 }

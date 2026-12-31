@@ -2110,7 +2110,9 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
     assert_eq!(t.left(old).await.answers, 1, "the damaged one");
     let pass = t.pass(Population::Answers).await;
     assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 5));
-    let ago = "UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '25 hours'";
+    // The damaged one is a creating op's: its key stays when its answer goes.
+    let ago = "UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '25 hours', \
+               \"permanent\" = \"op\" = 'z'";
     e.pool.rows(ago).await.unwrap();
     assert_eq!(shut().await, (1, 1));
     let raised = t.raise(old).await;
@@ -2129,6 +2131,8 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
     let day = std::time::Duration::from_secs(86_400);
     let swept = ordo_exec::replay_cache::forget_expired(&e.pool, day, 1_000).await;
     assert_eq!(swept.unwrap(), 6);
+    let kept = e.pool.rows("SELECT \"op\" FROM \"$idempotency\"").await;
+    assert_eq!(kept.unwrap(), [[Some("z".to_string())]]);
     assert_eq!(shut().await, (0, 0));
     assert_eq!(t.left(old).await.total(), 0);
     let gate = t.destroy(old, Some(raised)).await;

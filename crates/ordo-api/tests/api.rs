@@ -2043,8 +2043,8 @@ async fn an_unreachable_replay_cache_is_not_an_identical_request_in_flight() {
 }
 
 /// Z-018: a creating op's key stays bound to the payload that created the row
-/// even after the stored response expires. The other direction — same key,
-/// same payload — is still an ordinary retry.
+/// even after the stored response expires. The other direction, same key and
+/// same payload, is told that its effect was made, and runs nothing.
 #[tokio::test]
 async fn a_creating_key_never_converges_a_changed_payload_after_the_response_expires() {
     let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
@@ -2090,10 +2090,12 @@ async fn a_creating_key_never_converges_a_changed_payload_after_the_response_exp
         "the edited payload never ran"
     );
 
-    // The other direction: same key, same payload, is an honest retry and is
-    // free to run again once the promise has lapsed.
-    assert_eq!(send(&h.app, post("first")).await.0, StatusCode::OK);
-    assert_eq!(h.exec.calls.load(AtomicOrdering::SeqCst), 2);
+    // The other direction: same key, same payload. The row was made, and a
+    // second run could make a second one.
+    let (status, _, body) = send(&h.app, post("first")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), "idempotency_applied");
+    assert_eq!(h.exec.calls.load(AtomicOrdering::SeqCst), 1);
 }
 
 /// The complement: a non-creating op created no row, so nothing can be

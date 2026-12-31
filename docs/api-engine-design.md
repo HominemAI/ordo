@@ -596,8 +596,9 @@ rather than executing a second copy. A crashed winner's reservation ages out
 create, the key→payload fingerprint is stored *separately from the response*
 and does not lapse with it. So the same key with an edited payload is
 `idempotency_mismatch` **forever**, not only inside the response TTL.
+The same payload after expiry is `idempotency_applied`.
 Otherwise a replay after expiry would silently converge a changed payload onto
-an existing row. Non-creating ops keep the ordinary TTL-bound binding.
+an existing row, or make a second one. Non-creating ops keep the ordinary TTL-bound binding.
 
 **The Postgres contract** (the in-memory implementation is a test double):
 reservation is `INSERT … ON CONFLICT DO NOTHING RETURNING id`; stale takeover
@@ -634,12 +635,15 @@ it (plumbing, not data identity, per the definition language). Behavior:
   result). Validation errors and `internal` are never cached, so a retry
   re-attempts those.
 - **Answers are kept for a window**: 24 h by default
-  (`ORDO_IDEMPOTENCY_WINDOW_SECS`, 5 minutes to 30 days). An answer past it is
-  none, whether or not it opens: its key is reserved as a new one. The
-  `answers.sweep` job deletes such rows in every tenant's database. The
-  `$replay` journal below is not deleted, so a write that committed is answered
-  `idempotency_applied` after the window, and is not made again. A function
-  call and a platform op keep no journal, and run again.
+  (`ORDO_IDEMPOTENCY_WINDOW_SECS`, 5 minutes to 30 days). The
+  `answers.sweep` job drops older ones in every tenant's database. After the
+  window:
+  - The key of a creating op stays bound (§8). `std.space.create` is one. The
+    same payload is `idempotency_applied`, another is `idempotency_mismatch`.
+  - The key of any other op is a new one, whether or not its answer opened. A
+    write of the program that committed is still `idempotency_applied`, because
+    the `$replay` journal below is kept. A function, and a platform op that
+    does not require a key, runs again.
 - **Entries are sealed at rest under the space key.** A replay cache holds
   written rows post-defaults, including sealed values, so it lives inside the
   encryption boundary like every other copy.

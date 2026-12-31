@@ -1221,9 +1221,9 @@ async fn a_sealed_write_waits_for_the_row_and_no_other_write_does() {
     assert_eq!(gauge(&render, SEALING_STOPPED, ""), Some(0));
 }
 
-/// A stored answer that is deleted takes no write back: the same request is
-/// answered from it, then the row goes, and then the request is new to the
-/// cache and the `$replay` journal still says that its write was made.
+/// A creating key outlives its answer: the same request is answered from it,
+/// then the answer goes, and then the request is told that its write was made.
+/// The key with another payload is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeat_after_the_answer_is_deleted_writes_nothing_twice() {
     const DB: &str = "ordo_rt_reseal_repeat";
@@ -1248,10 +1248,20 @@ async fn a_repeat_after_the_answer_is_deleted_writes_nothing_twice() {
     let (status, _, body) = add("a board", "k").await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"]["code"], "idempotency_applied", "{body}");
+    let (status, _, body) = add("another board", "k").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_mismatch", "{body}");
     let (status, _, body) = add("a board", "k2").await;
     assert_eq!(status, 200, "another key is another request: {body}");
     let made = "SELECT 1 FROM \"boards\" WHERE \"name\" = 'a board'";
     assert_eq!(pool.rows(made).await.expect("boards").len(), 2);
+
+    // Without the cache's row the `$replay` journal says the same.
+    let gone = pool.rows("DELETE FROM \"$idempotency\"").await;
+    gone.expect("deleted");
+    let (status, _, body) = add("a board", "k").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_applied", "{body}");
 }
 
 /// A supervisor that runs `keys.reseal` and nothing else.

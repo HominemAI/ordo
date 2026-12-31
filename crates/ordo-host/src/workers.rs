@@ -1825,11 +1825,12 @@ fn none_swept(unswept: &[FaultClass], notes: &[String]) -> StoreFault {
 
 // ── answers.sweep ────────────────────────────────────────────────────────
 
-/// How many stored answers one statement deletes.
+/// How many stored answers one statement drops.
 const ANSWERS_FORGET_BATCH: u64 = 1_000;
 
-/// Delete the stored answers that are past the window
-/// ([`ordo_exec::replay_cache::WINDOW`]), in every database: an answer is kept
+/// Drop the stored answers that are past the window
+/// ([`ordo_exec::replay_cache::WINDOW`]), in every database. The key of an op
+/// that creates stays bound, without its answer: an answer is kept
 /// beside the rows of the tenant it was given in. Without it `$idempotency`
 /// only grows, every key rotation moves all of it, and one old answer that no
 /// key opens keeps an epoch.

@@ -120,8 +120,8 @@ Small, because the recommendation is mostly *stop and document*:
 ## 4 · What this plan does not cover
 
 - **`KeyBinding::Permanent` is still not a column on the created row** —
-  the create-once guarantee lasts as long as the cache entry, not the row.
-  Real, pre-existing, and a different item than the crash window.
+  it is one on the key's row in `$idempotency`, which is kept for good. Its
+  sealed answer is dropped after `ORDO_IDEMPOTENCY_WINDOW_SECS`.
 - **Multi-node takeover policy** (when a reservation may be seized) is the
   fencing generation's job and is built; *tuning* the reservation timeout
   is an operations question for the deployment guide.

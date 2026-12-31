@@ -694,7 +694,7 @@ does the `keys.reseal` job.
   transaction that stores it, and counted and moved like the rows. One that does
   not open is not run again: the write was made, and the caller is told that it
   is in flight until the window is over. An answer is given again for 24 h
-  (`ORDO_IDEMPOTENCY_WINDOW_SECS`). The `answers.sweep` job deletes the row
+  (`ORDO_IDEMPOTENCY_WINDOW_SECS`). The `answers.sweep` job drops it
   after that, and it counts no more. `ordo keys status` says how many no key
   opens, and how many of those are past the window.
 - No command seals without one of the 2. `ordo keys` counts and enqueues,

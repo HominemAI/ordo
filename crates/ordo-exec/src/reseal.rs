@@ -34,8 +34,8 @@
 //!    [`PassState::Blocked`] rather than re-opening; the gate still
 //!    refuses by name until the count is zero.
 //! 5. **Stored answers** — `$idempotency.response`, beside the space's rows
-//!    ([`crate::replay_cache`]). Every row counts until it is deleted, which
-//!    the `answers.sweep` job does once the answer is past
+//!    ([`crate::replay_cache`]). Every answer counts until it is dropped,
+//!    which the `answers.sweep` job does once it is past
 //!    [`WINDOW`](crate::replay_cache::WINDOW).
 //! 6. **A tenant's sign-in connections** ([`KEPT`]). Their client secrets are
 //!    beside the tenant's rows, because their writer

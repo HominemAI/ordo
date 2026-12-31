@@ -2333,11 +2333,7 @@ async fn run_call(
     // expires (Z-018): otherwise the same key with an edited payload misses a
     // lapsed cache, executes, and silently converges onto the created row —
     // with no `rev` in a creating form, no CAS exists to catch it.
-    let binding = if op.creates_rows() {
-        KeyBinding::Permanent
-    } else {
-        KeyBinding::UntilExpiry
-    };
+    let binding = op.key_binding();
     if let Some((replay_key, fingerprint)) = &slot {
         // Honoured across one switch: the same request under the op as the
         // tenant's previous version declared it (§1.9).
@@ -2422,8 +2418,8 @@ async fn run_call(
         // no longer have the body" is a different fact from "here is your
         // body again".
         //
-        // **This is `idempotency_applied`'s only producer**, and the class
-        // exists because the answer is TERMINAL. It wore
+        // **[`already_applied`] is `idempotency_applied`'s only producer**,
+        // here and for a creating key past its window. The class exists because the answer is TERMINAL. It wore
         // `idempotency_in_flight` for a while, with a message that said the
         // real thing — but the message is prose and the class is the field
         // machines switch on, and `in_flight` promises a caller that asking
@@ -2442,13 +2438,7 @@ async fn run_call(
             if let Some((replay_key, _)) = &slot {
                 state.replay.abandon(replay_key).await;
             }
-            Err(ApiError::for_op(
-                ErrorCode::IdempotencyApplied,
-                op,
-                "this key's effect already committed; its response was lost with the \
-                 process that ran it, so it cannot be replayed verbatim. Retrying will \
-                 not change this answer",
-            ))
+            Err(already_applied(op))
         }
         Err(exec_err) => {
             let err = ApiError::from_exec(op, exec_err);
@@ -2469,7 +2459,9 @@ async fn run_call(
                                 status: err.code.status().as_u16(),
                                 body: err.envelope(),
                             },
-                            binding,
+                            // Refused, so nothing was made that the key would
+                            // have to stay bound to.
+                            KeyBinding::UntilExpiry,
                         )
                         .await;
                 } else {
@@ -2535,6 +2527,7 @@ async fn reserve_or_replay(
                     "this Idempotency-Key was used with a different request payload",
                 ));
             }
+            ReplayClaim::Applied => return Err(already_applied(op)),
             ReplayClaim::InFlight => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ApiError::for_op(
@@ -2558,6 +2551,17 @@ async fn reserve_or_replay(
             }
         }
     }
+}
+
+/// The effect of this key was made, and its answer is not kept any more: the
+/// process that ran it died before it stored it, or its window is over.
+fn already_applied(op: &OpSpec) -> ApiError {
+    ApiError::for_op(
+        ErrorCode::IdempotencyApplied,
+        op,
+        "this key's effect already committed; its response is no longer kept, so it cannot be \
+         replayed verbatim. Retrying will not change this answer",
+    )
 }
 
 /// What a caller hears when the replay cache could not be asked for the

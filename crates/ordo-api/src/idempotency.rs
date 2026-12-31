@@ -113,11 +113,10 @@
 //!
 //! So [`KeyBinding::Permanent`] records the fingerprint separately from the
 //! response and never expires it: same key + different payload is
-//! [`ReplayClaim::Mismatch`] forever, whatever became of the cached response.
-//! In Postgres this binding is not a cache at all — it is a column on the
-//! created row (`created_by_idempotency_key` + `created_payload_fingerprint`,
-//! unique per `(space, principal, op, key)`), so it lives and dies with the
-//! row it created. The in-memory map is bounded by the entry cap like
+//! [`ReplayClaim::Mismatch`] forever, whatever became of the cached response,
+//! and same key + same payload is [`ReplayClaim::Applied`]. In Postgres the
+//! row of the key says that it is permanent, and stays when its response is
+//! dropped (`ordo_exec::replay_cache`). The in-memory map is bounded by the entry cap like
 //! everything else here, and eviction is exactly where this implementation
 //! stops being able to keep the promise — stated, not hidden.
 
@@ -218,8 +217,8 @@ pub enum KeyBinding {
     /// stored response does.
     UntilExpiry,
     /// A creating op: the key is bound to its payload for good. Same key,
-    /// different payload is a mismatch even after the response expired —
-    /// never a re-execution that silently converges the created row.
+    /// different payload is a mismatch even after the response expired, and
+    /// the same payload is [`ReplayClaim::Applied`]: never a re-execution.
     Permanent,
 }
 
@@ -233,7 +232,7 @@ pub struct StoredResponse {
     pub body: Value,
 }
 
-/// What a claim found. The four outcomes are distinct on purpose: a mismatch
+/// What a claim found. The outcomes are distinct on purpose: a mismatch
 /// must never degrade into a reservation (that re-executes a request the
 /// caller believed was idempotent) nor into a hit (that answers the wrong
 /// question with a 200), and an in-flight reservation must never degrade into
@@ -251,6 +250,10 @@ pub enum ReplayClaim {
     InFlight,
     /// Same key, different payload — `idempotency_mismatch` (409).
     Mismatch,
+    /// Same key, same payload, a [`KeyBinding::Permanent`] key whose response
+    /// is past its window: the effect was made and there is no answer to give
+    /// again. `idempotency_applied` (409), as the `$replay` journal answers.
+    Applied,
     /// **The cache could not be asked**: its database failed the claim's
     /// statement (down, restarting, full). Nothing was reserved and nobody
     /// else holds the key, so it must not execute (no idempotency would be
@@ -454,13 +457,15 @@ impl ReplayCache for MemoryReplayCache {
 
         // Z-018 first: the permanent binding outranks the (possibly expired)
         // response. A creating op's key is bound to its payload for good, so a
-        // changed payload is a mismatch even when there is nothing to replay.
-        if inner
-            .bindings
-            .get(key)
-            .is_some_and(|bound| bound != fingerprint)
-        {
-            return ReplayClaim::Mismatch;
+        // changed payload is a mismatch even when there is nothing to replay,
+        // and the same one is not run again.
+        if let Some(bound) = inner.bindings.get(key) {
+            if bound != fingerprint {
+                return ReplayClaim::Mismatch;
+            }
+            if !inner.slots.contains_key(key) {
+                return ReplayClaim::Applied;
+            }
         }
 
         match inner.slots.get(key) {
@@ -895,15 +900,13 @@ mod tests {
 
         // Response expired: nothing left to replay.
         now.store(2_000, Ordering::SeqCst);
-        // Same key, same payload — an honest retry, free to run again (the
-        // create converges onto its own row, which is what it already did).
+        // Same key, same payload: made already, and not made again.
         assert_eq!(
             cache
                 .claim(&key("usr_a"), &fp(1), KeyBinding::Permanent)
                 .await,
-            ReplayClaim::Reserved
+            ReplayClaim::Applied
         );
-        cache.abandon(&key("usr_a")).await;
         // Same key, **edited** payload — a silent converge onto the created
         // row. Refused, permanently, with no CAS available to catch it.
         assert_eq!(

@@ -127,6 +127,8 @@ The normalization is applied *on write*. When you store an email, Ordo normalize
 
 ## Key Rotation and Crypto-Erasure
 
+To rotate any other credential, or after a breach, see [Rotating credentials](howto-rotating-credentials.md).
+
 Every space has a space master key (SMK) and a series of data encryption keys (DEKs), one per epoch. New writes seal under the current DEK; a value written earlier stays sealed under the epoch that wrote it until the re-seal pass moves it. Rotation is three operator acts, in this order: mint the next epoch and enqueue the pass (`rotate`), let the deployment's `keys.reseal` worker move every ciphertext off the old epoch, then destroy the old epoch's key once nothing is under it (`destroy`). A fourth act, `reseal`, is the forced re-encrypt you run after an exposure when the rotation already happened.
 
 All four take the same custody flags as `ordo keys init`: `--direct`, `--space`, `--as`, `--db`, and `--master-key-file` with `--passphrase-file`. Without them the commands read `ORDO_MASTER_KEY`, and refuse to unless `ORDO_DEV_UNSAFE_TEST_KEYS=1` is set, because that key is stretched with one HMAC and is for development only.

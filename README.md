@@ -282,7 +282,8 @@ decided what the language omits. They are in
 
 Running your own deployment? [`docs/first-deployment.md`](docs/first-deployment.md)
 is the path from the secrets script to a signed-in console and a deployed
-program.
+program. After a breach, [`docs/howto-rotating-credentials.md`](docs/howto-rotating-credentials.md)
+has a runbook for each credential.
 
 To run something before you read anything, [`docs/quickstart.md`](docs/quickstart.md)
 goes from an empty directory to a deployed app with one

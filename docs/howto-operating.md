@@ -447,6 +447,8 @@ A node can serve more than one version at once. The active version is the one an
 
 ## Rotating Keys
 
+Every credential has a runbook in [Rotating credentials](howto-rotating-credentials.md).
+
 `ordo keys rotate` and `ordo keys destroy` need no restart. [How to Use Sealed Fields and Key Custody](howto-custody.md#key-rotation-and-crypto-erasure) has the commands.
 
 - **How a server learns of it.** The change notifies every server as it commits. Each server also reads all wrapped keys again every `ORDO_KEYS_REFRESH_SECS` (30 s, from 1 to 3600), so a missed notice costs at most that long.

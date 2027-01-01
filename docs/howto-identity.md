@@ -243,6 +243,8 @@ works with no token once you have signed in.
 
 ## 8. Break-glass and recovery
 
+To rotate a key or end access after a breach, see [Rotating credentials](howto-rotating-credentials.md).
+
 ### One lost passkey
 
 Sign in on the service's page with "Lost your passkey? Use a recovery

@@ -13,7 +13,7 @@
 //! | `member add <handle> <person>`, `member end <handle> <person>`, `member list <handle>` | who may hold a deployment's tokens |
 //! | `people` | every account, with its id, for `member add` |
 //! | `break-glass-token [--minutes <1..60>]` | one admin token for `ordo --token`, default 15 minutes |
-//! | `rotate-keys [--now]` | a new token key; `--now` signs with it at once and retires the old |
+//! | `rotate-keys [--now]` | a new token key; `--now` signs with it at once and retires the old. Every running replica takes it up with no restart (`crate::keys`) |
 //! | `audit verify [--key <kid>:<x>]...` | check the audit chain and its checkpoints |
 //!
 //! Each is recorded in the audit log under `unix:<user>`. None adds
@@ -23,9 +23,10 @@ use ordo_commandlog::CheckpointVerifier;
 use ordo_identity::webauthn::b64url_decode;
 
 use crate::audit;
+use crate::config::KEY_REREAD_SECS_ENV;
 use crate::deployments::KeyGuard;
 use crate::people::Actor;
-use crate::server::Service;
+use crate::server::{Service, JWKS_MAX_AGE_SECS};
 
 /// The first words that name a command, so `main` knows to run one.
 pub const COMMANDS: &[&str] = &[
@@ -424,22 +425,33 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                 .rotate(svc.store().pool(), svc.now(), now_flag, &actor_id)
                 .await
                 .map_err(|e| e.to_string())?;
+            let reread = svc.config().key_reread_secs;
             Ok(if now_flag {
                 format!(
-                    "New token key {} signs now. Retired: {}. Every older token dies within {} \
-                     seconds.\n",
+                    "New token key {} signs now. Retired: {}.\n\
+                     Nothing needs a restart. Every running replica of the identity service \
+                     is told now, and one that missed the notice reads the keys again within \
+                     {reread} seconds ({KEY_REREAD_SECS_ENV}).\n\
+                     A door or a console stops accepting the retired keys when it next reads \
+                     the key set, every {JWKS_MAX_AGE_SECS} seconds unless \
+                     ORDO_IDENTITY_REFRESH_SECS (door) or ORDO_CONSOLE_IDENTITY_REFRESH_SECS \
+                     (console) says otherwise. With those defaults no retired key is accepted \
+                     {} seconds from now.\n\
+                     A replica that cannot reach the database, or a door that cannot reach the \
+                     identity service, keeps the keys it holds until it can. Its log says so.\n",
                     r.kid,
                     if r.retired.is_empty() {
                         "none".to_string()
                     } else {
                         r.retired.join(", ")
                     },
-                    svc.config().token_secs
+                    reread + JWKS_MAX_AGE_SECS
                 )
             } else {
                 format!(
-                    "New token key {} is published and signs from {} (unix seconds). The old \
-                     key retires a day after its last token expires.\n",
+                    "New token key {} is published by every running replica within {reread} \
+                     seconds and signs from {} (unix seconds). The old key retires a day after \
+                     its last token expires. Nothing needs a restart.\n",
                     r.kid, r.active_from
                 )
             })

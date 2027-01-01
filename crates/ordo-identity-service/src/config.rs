@@ -70,6 +70,8 @@ pub const AUTHORIZE_PER_SESSION_ENV: &str = "ORDO_IDENTITY_AUTHORIZE_PER_SESSION
 pub const PROXY_HEADER_ENV: &str = "ORDO_PROXY_HEADER";
 pub const PROXY_TRUSTED_ENV: &str = "ORDO_PROXY_TRUSTED";
 pub const KEY_ROTATE_DAYS_ENV: &str = "ORDO_IDENTITY_KEY_ROTATE_DAYS";
+/// Env name of [`KEY_REREAD_SECS`].
+pub const KEY_REREAD_SECS_ENV: &str = "ORDO_IDENTITY_KEY_REREAD_SECS";
 
 /// The console's own database setting: boot refuses to share it, and
 /// [`DATABASE_BESIDE_CONSOLE_ENV`] makes the service's own on its server.
@@ -219,6 +221,23 @@ pub const KEY_ROTATE_DAYS: Range = Range {
     unit: "days",
 };
 
+/// How often a running service reads its signing keys from the database
+/// again, whatever it was told. Floor 1: it is a query. Cap 5 minutes: for as
+/// long as this, a replica that missed the notice goes on signing with a key
+/// `rotate-keys --now` retired, and a scheduled key must be published by every
+/// replica well before it signs.
+pub const KEY_REREAD_SECS: Range = Range {
+    default: 30,
+    min: 1,
+    max: 300,
+    unit: "seconds",
+};
+// The slowest replica publishes a scheduled key, and the slowest verifier
+// reads it there, before the key signs.
+const _: () = assert!(
+    KEY_REREAD_SECS.max + crate::server::JWKS_MAX_AGE_SECS < crate::keys::ACTIVATE_AFTER_SECS
+);
+
 /// Everything the service reads at boot.
 #[derive(Clone, Debug)]
 pub struct IdentityConfig {
@@ -256,6 +275,8 @@ pub struct IdentityConfig {
     pub session_idle_hours: u64,
     pub session_max_hours: u64,
     pub key_rotate_days: u64,
+    /// [`KEY_REREAD_SECS_ENV`].
+    pub key_reread_secs: u64,
     pub limits: Limits,
     /// Proxy mode; `None` is off and the socket's address is the visitor's.
     pub proxy: Option<Proxy>,
@@ -520,6 +541,7 @@ impl IdentityConfig {
             session_idle_hours,
             session_max_hours,
             key_rotate_days: whole(get, KEY_ROTATE_DAYS_ENV, KEY_ROTATE_DAYS)?,
+            key_reread_secs: whole(get, KEY_REREAD_SECS_ENV, KEY_REREAD_SECS)?,
             limits: Limits {
                 per_address,
                 shared,
@@ -866,6 +888,7 @@ mod tests {
         assert_eq!(c.client_assertion_secs, 120);
         assert_eq!(c.clock_leeway_secs, 30);
         assert_eq!(c.key_rotate_days, 90);
+        assert_eq!(c.key_reread_secs, 30);
         assert_eq!(c.deployment, "main");
         assert_eq!(c.audience(), "ordo-deployment:main");
         assert_eq!(c.listen.to_string(), "127.0.0.1:8082");
@@ -893,6 +916,8 @@ mod tests {
             (CLOCK_LEEWAY_SECS_ENV, "301"),
             (CLOCK_LEEWAY_SECS_ENV, "soon"),
             (KEY_ROTATE_DAYS_ENV, "soon"),
+            (KEY_REREAD_SECS_ENV, "0"),
+            (KEY_REREAD_SECS_ENV, "301"),
             (LISTEN_ENV, "nowhere"),
             (DEPLOYMENT_ENV, "Main"),
             (PROVISIONER_KEY_ENV, "abc"),

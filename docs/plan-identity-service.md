@@ -134,6 +134,7 @@ service (`plan-console.md` 11):
 | `ORDO_IDENTITY_SESSION_IDLE_HOURS` | browser and CLI sessions end after this long unused. Default 168 (7 days), 1 to 720 (Q9). The owner expects 24 or 12 to be common, so the unit is hours |
 | `ORDO_IDENTITY_SESSION_MAX_HOURS` | a session's absolute end, measured from sign-in. Default 720 (30 days), 1 to 2160, never below the idle value (Q9) |
 | `ORDO_IDENTITY_KEY_ROTATE_DAYS` | signing key rotation, default 90, 0 off |
+| `ORDO_IDENTITY_KEY_REREAD_SECS` | how often a running replica reads the signing keys again, default 30, 1 to 300 |
 | `ORDO_IDENTITY_GUESSES_PER_ADDRESS` | tries of one kind of guessable secret (invite, recovery code, CLI code, machine sign-in) one source address may make per minute. Default 30, 1 to 100000 (owner, 2026-10-27) |
 | `ORDO_IDENTITY_GUESSES_SHARED` | the ceiling for one kind over everyone together per minute. Default 600 (20 times the per-address default), 1 to 10000000, never below the per-address value; the boot refusal names this setting. It only stops a flood: the secrets are long random codes, and one stranger must not shut a kind of sign-in for everyone. A try refused for its address is not counted here |
 | `ORDO_PROXY_HEADER`, `ORDO_PROXY_TRUSTED` | the door's proxy-mode settings, read the same way: the header naming the visitor, and the proxies trusted to set it (addresses or CIDR blocks). Both or neither; a boot refusal names the one missing. Unset, the socket's address is the visitor's, so behind a proxy all visitors share one address count. The header is believed only from a trusted peer; the visitor is its right-most address that is not a trusted proxy |
@@ -285,8 +286,12 @@ space.
   cache has it. The old pair stays published 24 hours after its last token
   expired, then is retired. A retired key verifies nothing.
 - Compromise: `rotate-keys --now` signs with the new key at once and
-  retires the old one; every token dies within 10 minutes. It is written to
-  the audit log.
+  retires the old one. It is written to the audit log. Every running
+  replica takes it up when notified, or within
+  `ORDO_IDENTITY_KEY_REREAD_SECS`; a door or a console within its next
+  fetch of the set. With the defaults that is 630 s in all.
+- The database decides which keys are live. A replica re-reads them under
+  the keys' lock before it rotates or retires, so N replicas make 1 key.
 
 ### 4.3 The realm boundary at the door
 

@@ -1106,6 +1106,24 @@ pub(crate) fn driver_error(e: tokio_postgres::Error) -> PoolError {
     PoolError::from_driver(e, text)
 }
 
+/// The quoted table whose plain rows `stmt` hashes ([`stored_key`]), when it is
+/// such a statement.
+fn converted_table(stmt: &str) -> Option<String> {
+    let rest = stmt.strip_prefix("WITH \"plain\" AS (DELETE FROM \"")?;
+    rest.split('"').next().map(ordo_schema::ddl::q)
+}
+
+/// Whether this role may do what a conversion of `table` does.
+fn may_convert_sql(table: &str) -> String {
+    let may = ["SELECT", "INSERT", "DELETE"].map(|right| {
+        format!(
+            "has_table_privilege(to_regclass({})::oid, '{right}')",
+            sql_lit(table)
+        )
+    });
+    format!("SELECT {}", may.join(" AND "))
+}
+
 /// A query answering `t` when the guarded statement `stmt` would change
 /// nothing, or `None` when its shape is not one of the platform's guards.
 fn already_in_place(stmt: &str) -> Option<String> {
@@ -1157,8 +1175,7 @@ fn already_in_place(stmt: &str) -> Option<String> {
             .join(" AND ");
         return Some(format!("SELECT CASE WHEN {all} THEN 't' ELSE 'f' END"));
     }
-    if upper.starts_with("WITH \"PLAIN\" AS (DELETE FROM ") {
-        let table = ordo_schema::ddl::q(names.get(1)?);
+    if let Some(table) = converted_table(&words) {
         return Some(format!(
             "SELECT CASE WHEN EXISTS (SELECT 1 FROM {table} WHERE \"key_version\" = 0) \
              THEN 'f' ELSE 't' END"
@@ -1369,6 +1386,15 @@ impl Pool {
         let mut pending = Vec::new();
         for stmt in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if pending.is_empty() {
+                // The probe of a conversion reads the table itself. A role
+                // that may not change its rows, such as a reader's, leaves
+                // them to one that may, and still connects.
+                if let Some(table) = converted_table(stmt) {
+                    let may = self.rows(&may_convert_sql(&table)).await?;
+                    if !first_is_true(&may) {
+                        continue;
+                    }
+                }
                 if let Some(probe) = already_in_place(stmt) {
                     let rows = self.rows(&probe).await?;
                     let done = rows

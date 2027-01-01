@@ -176,6 +176,11 @@ pub const TRIGGERS_MAX_ROUNDS: Number = Number::new(
 )
 .at_least(0)
 .at_most(1000);
+/// The most dead letters one call replays. Each has a record of its own in
+/// the security streams, and all of them are queued in one transaction.
+pub const TRIGGERS_REPLAY_ROWS: Number = Number::new("ORDO_TRIGGERS_REPLAY_ROWS", Unit::Count, 100)
+    .at_least(1)
+    .at_most(1000);
 pub const TRIGGERS_BACKOFF_MAX: Number = Number::new(
     "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
     Unit::Secs,
@@ -426,6 +431,7 @@ pub static NUMBERS: &[Number] = &[
     TRIGGERS_CLAIM_ROWS,
     TRIGGERS_MAX_ATTEMPTS,
     TRIGGERS_MAX_ROUNDS,
+    TRIGGERS_REPLAY_ROWS,
     TRIGGERS_BACKOFF_MAX,
     TRIGGERS_BUSY_WAIT,
     TRIGGERS_TURN_WAIT,

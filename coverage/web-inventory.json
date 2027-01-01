@@ -343,8 +343,10 @@
     "crates/ordo-host/src/grant_key_browsers.rs",
     "crates/ordo-host/src/grant_key_ops.rs",
     "crates/ordo-host/src/grants.rs",
+    "crates/ordo-host/src/job_words.rs",
     "crates/ordo-host/src/lib.rs",
     "crates/ordo-host/src/link_password.rs",
+    "crates/ordo-host/src/listener_keys.rs",
     "crates/ordo-host/src/mail.rs",
     "crates/ordo-host/src/main.rs",
     "crates/ordo-host/src/member_access.rs",
@@ -2747,6 +2749,13 @@
       "expression": "std.deployment.revertGroup",
       "symbol": "REVERT_GROUP",
       "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.revertGroup"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.replayDeadLetters",
+      "symbol": "REPLAY_DEAD_LETTERS",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.replayDeadLetters"
     },
     {
       "kind": "operation-candidate",

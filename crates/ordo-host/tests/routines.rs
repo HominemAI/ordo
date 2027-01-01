@@ -1317,12 +1317,22 @@ async fn tick(pool: &Pool, after: &[ordo_host::routines::Skip]) {
 /// The registry row and the hold on this replica, as a pause through the
 /// door leaves them.
 async fn pause_tenant(pool: &Pool, rt: &runtime::Runtime, at: u64) {
+    register_tenant(pool).await;
+    pause_registered(pool, rt, at).await;
+}
+
+/// The registry lists the tenant, as it does each one a deployment made.
+async fn register_tenant(pool: &Pool) {
     use ordo_host::tenants;
     tenants::ensure_table(pool).await.expect("registry");
     tenants::reserve(pool, SPACE, "acme", "operator:routines", 1, None)
         .await
         .expect("reserve");
     tenants::activate(pool, SPACE, 2).await.expect("activate");
+}
+
+async fn pause_registered(pool: &Pool, rt: &runtime::Runtime, at: u64) {
+    use ordo_host::tenants;
     tenants::pause(
         pool,
         SPACE,
@@ -1735,10 +1745,7 @@ async fn execute(
         mail,
         functions: Default::default(),
     };
-    let active = rt.deployment.current().version.clone();
-    runner
-        .run(run, &rt.pool, &active, &|| 1_800_000_000, None)
-        .await
+    runner.run(run, &rt.pool, &|| 1_800_000_000, None).await
 }
 
 fn repeats_refused(rt: &runtime::Runtime) -> u64 {
@@ -5290,7 +5297,7 @@ async fn run_function_on(
         events: Vec::new(),
     };
     runner
-        .run(&run, &rt.pool, &live.version, &|| 1_800_000_000, None)
+        .run(&run, &rt.pool, &|| 1_800_000_000, None)
         .await
         .map(|_| ())
 }
@@ -5541,4 +5548,222 @@ async fn a_triggered_function_with_no_room_or_not_loaded_is_not_a_failed_run() {
         "the refusal names the setting and its value: {busy}"
     );
     assert!(fn_runs(&pool, "nightly").await.is_empty());
+}
+
+// ── replaying a dead letter (`plan-host-jobs.md`, C8) ────────────────────
+
+const DEPLOYMENT_OWNER: &str = "usr_owner";
+
+/// The deployment owner's op, as the door of `rt` answers it. Each value is a
+/// replica's: 2 of them share nothing but the database.
+fn replays(
+    rt: &runtime::Runtime,
+) -> (
+    ordo_host::command_log_ops::CommandLogOps,
+    Arc<ordo_secevent::Recorder>,
+) {
+    let stream = Arc::new(ordo_secevent::Recorder::default());
+    let ops = ordo_host::command_log_ops::CommandLogOps {
+        control: rt.pool.clone(),
+        pools: rt.spaces.pools().clone(),
+        home: "home".into(),
+        served: Arc::new(|_: &str| None),
+        spaces: rt.spaces.clone(),
+        pipeline: None,
+        verifier: None,
+        stream: Some(stream.clone()),
+        now: Arc::new(|| 1_800_000_000),
+    };
+    (ops, stream)
+}
+
+async fn replay(
+    ops: &ordo_host::command_log_ops::CommandLogOps,
+    mut ask: serde_json::Value,
+) -> Result<serde_json::Value, ordo_api::ExecError> {
+    if ask["tenant"].is_null() {
+        ask["tenant"] = serde_json::json!(SPACE);
+    }
+    let bound = ordo_api::BoundParams(ask.as_object().expect("an object").clone());
+    let op = ordo_host::command_log_ops::REPLAY_DEAD_LETTERS;
+    let out = ops.execute(op, "home", &bound, DEPLOYMENT_OWNER).await?;
+    Ok(out.rows[0].clone())
+}
+
+async fn bury(pool: &Pool, listener: &str, key: &str) {
+    pool.rows(&format!(
+        "INSERT INTO \"$deadletters\" (\"space\", \"run_key\", \"listener\", \"payload\", \
+           \"attempts\", \"at\", \"reason\") \
+         VALUES ('{SPACE}', '{key}', '{listener}', 'clock-1', 5, 1700000000, 'the reason')"
+    ))
+    .await
+    .expect("a dead letter");
+}
+
+async fn buried(pool: &Pool) -> Vec<String> {
+    column(
+        pool,
+        "SELECT \"run_key\" FROM \"$deadletters\" ORDER BY \"run_key\"",
+    )
+    .await
+}
+
+/// 2 replicas are asked to replay one dead letter at the same moment. One
+/// does. The run commits once, the record says who replayed it and when, and
+/// a letter that is replayed is not there to replay again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_letter_replayed_by_2_callers_runs_once_and_is_recorded() {
+    const DB: &str = "ordo_rt_replay_once";
+    const KEY: &str = "clock-9:tick@v";
+    let pool = deploy(DB, APPENDS).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    call(&rt, "addCounter($n: 7, $d: 7)").await;
+    register_tenant(&pool).await;
+    bury(&pool, "routine:tick", KEY).await;
+
+    let ((a, heard), (b, _)) = (replays(&rt), replays(&rt));
+    let ask = serde_json::json!({ "run": KEY });
+    let (one, two) = tokio::join!(replay(&a, ask.clone()), replay(&b, ask.clone()));
+    let (done, refused) = match (one, two) {
+        (Ok(done), Err(e)) | (Err(e), Ok(done)) => (done, e),
+        both => panic!("one of 2 replays it: {both:?}"),
+    };
+    assert_eq!(refused.code, ordo_api::ErrorCode::NotFound, "{refused:?}");
+    assert_eq!(done["replayed"][0]["run"], KEY, "{done}");
+    assert_eq!(done["replayed"][0]["reason"], "the reason", "{done}");
+    assert!(buried(&pool).await.is_empty());
+
+    let sup = rt.start_workers().await.expect("starts");
+    assert!(drained(&pool).await, "the run finishes");
+    assert_eq!(routine_groups(&pool, "tick").await.len(), 1);
+    // A letter of a run that had committed after all changes nothing.
+    bury(&pool, "routine:tick", KEY).await;
+    replay(&a, ask).await.expect("replayed");
+    assert!(drained(&pool).await, "the repeat finishes");
+    assert_eq!(routine_groups(&pool, "tick").await.len(), 1);
+    assert!(buried(&pool).await.is_empty());
+    stop(sup).await;
+
+    // The deployment's record committed with the replay.
+    let stored =
+        ordo_exec::secevent::PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current())
+            .try_entries(&ordo_secevent::Scope::Deployment, 0, 1000)
+            .await
+            .expect("the stream reads");
+    let stored = format!("{stored:?}");
+    for part in [
+        "dead-letter-replayed",
+        DEPLOYMENT_OWNER,
+        "attempts=5 dead_since=1700000000 reason=the_reason",
+    ] {
+        assert!(stored.contains(part), "{part}: {stored}");
+    }
+    // The tenant's own goes through the recorder of the door that replayed.
+    let heard = format!(
+        "{:?}",
+        heard.drain_all(ordo_commandlog::Timestamp(1_900_000_000))
+    );
+    assert!(heard.contains("dead-letter-replayed"), "{heard}");
+}
+
+/// What a replay would only skip stays a dead letter: a run whose routine the
+/// tenant's version does not declare, or declares under another trigger, and
+/// any run of a paused tenant. The refusal says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_letter_that_would_be_skipped_is_refused_and_stays() {
+    const DB: &str = "ordo_rt_replay_refused";
+    let anyway = "routine tickAnyway {
+  trigger every 1h
+  run nopause:
+    set counters { n: 2, d: 2 }
+}";
+    let pool = deploy(DB, &format!("{APPENDS}\n\n{anyway}")).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    call(&rt, "addCounter($n: 7, $d: 7)").await;
+    register_tenant(&pool).await;
+    bury(&pool, "routine:gone", "clock-1:gone@v").await;
+    bury(&pool, "routine:tick", "clock-2:tick@v").await;
+    bury(&pool, "tick:*.orders.created", "b-3:tick@v").await;
+    let all = buried(&pool).await;
+    let (ops, heard) = replays(&rt);
+    let version = rt.deployment.current().version.clone();
+    for (ask, names) in [
+        (
+            serde_json::json!({ "run": "clock-1:gone@v" }),
+            "routine:gone",
+        ),
+        (serde_json::json!({ "routine": "gone" }), "`gone`"),
+        (
+            serde_json::json!({ "run": "b-3:tick@v" }),
+            "tick:*.orders.created",
+        ),
+    ] {
+        let e = replay(&ops, ask).await.expect_err("it would run nothing");
+        assert_eq!(e.code, ordo_api::ErrorCode::TenantRefused, "{e:?}");
+        assert!(e.message.contains(names), "{}", e.message);
+        assert!(e.message.contains(&version), "{}", e.message);
+    }
+    for ask in [
+        serde_json::json!({}),
+        serde_json::json!({ "run": "clock-2:tick@v", "routine": "tick" }),
+    ] {
+        let e = replay(&ops, ask).await.expect_err("one of the 2");
+        assert_eq!(e.code, ordo_api::ErrorCode::InvalidParam, "{e:?}");
+    }
+
+    // Paused in the registry, which this replica has not heard of yet.
+    pause_registered(&pool, &rt, 3).await;
+    rt.spaces.replace_paused(Vec::new());
+    for ask in [
+        serde_json::json!({ "run": "clock-2:tick@v" }),
+        serde_json::json!({ "routine": "tick" }),
+    ] {
+        let e = replay(&ops, ask).await.expect_err("the tenant is paused");
+        assert!(format!("{e:?}").to_lowercase().contains("paused"), "{e:?}");
+    }
+    assert_eq!(buried(&pool).await, all, "nothing was replayed");
+    // A name that is no tenant's is refused before all that, and recorded.
+    let nobody = serde_json::json!({ "tenant": "nobody", "run": "clock-2:tick@v" });
+    let e = replay(&ops, nobody).await.expect_err("no such tenant");
+    assert_eq!(e.code, ordo_api::ErrorCode::NotFound, "{e:?}");
+    let heard = format!(
+        "{:?}",
+        heard.drain_all(ordo_commandlog::Timestamp(1_900_000_000))
+    );
+    for part in [
+        "space=nobody run=clock-2:tick@v result=refused",
+        "routine=tick result=refused",
+    ] {
+        assert!(heard.contains(part), "{part}: {heard}");
+    }
+
+    // A `nopause` routine runs in the paused tenant, so its letters are
+    // replayed there, and the run is not skipped.
+    bury(&pool, "routine:tickAnyway", "clock-4:tickAnyway@v").await;
+    bury(&pool, "routine:tickAnyway", "clock-5:tickAnyway@v").await;
+    for ask in [
+        serde_json::json!({ "run": "clock-4:tickAnyway@v" }),
+        serde_json::json!({ "routine": "tickAnyway" }),
+    ] {
+        let done = replay(&ops, ask).await.expect("it says nopause");
+        assert_eq!(done["replayed"].as_array().map(Vec::len), Some(1), "{done}");
+    }
+    assert_eq!(buried(&pool).await, all);
+    let sup = rt.start_workers().await.expect("starts");
+    assert!(drained(&pool).await, "the runs finish");
+    stop(sup).await;
+    assert_eq!(routine_groups(&pool, "tickAnyway").await.len(), 2);
+
+    // Once it is resumed the routine's own letter goes. The one of a trigger
+    // it had before stays, and the answer counts it.
+    resume_tenant(&pool, &rt, 4).await;
+    let done = replay(&ops, serde_json::json!({ "routine": "tick" }))
+        .await
+        .expect("replayed");
+    assert_eq!(done["replayed"].as_array().map(Vec::len), Some(1), "{done}");
+    assert_eq!(
+        (&done["left"], &done["otherTrigger"]),
+        (&0.into(), &1.into())
+    );
+    assert_eq!(buried(&pool).await, ["b-3:tick@v", "clock-1:gone@v"]);
 }

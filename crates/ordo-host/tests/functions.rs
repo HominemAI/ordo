@@ -1501,7 +1501,7 @@ async fn a_triggered_functions_blocked_call_lands_on_its_run_and_in_the_security
         events: Vec::new(),
     };
     runner
-        .run(&run, &d.pool, "fn-test", &|| 1_000, None)
+        .run(&run, &d.pool, &|| 1_000, None)
         .await
         .expect("the run finishes");
     let runs = functions::runs(&d.pool, "acme").await.unwrap();

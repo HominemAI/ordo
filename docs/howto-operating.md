@@ -548,7 +548,7 @@ Point a Kubernetes readiness probe at this endpoint (see
     - A worker is failing once it is `quarantined`, and for `ORDO_WORKER_SETTLE_SECS` (300 s by default) after it works again.
     - It is also failing while a tenant it set aside was refused more than once. One it has `given_up` on does not count: that is in the security events, and it is still tried slowly.
     - None of these takes a replica out of traffic.
-  - `replicas`: each live replica, with `node`, `seen_secs_ago` and `jobs`. `jobs.leader` says which one leads, and `jobs.can_lead` which of the leader's workers each runs. `jobs.holds_off` is a replica that left the lead to the others, and `jobs.gave_away` the workers it did so over. `jobs.failing` lists its failing workers with `job`, `failing_since_secs`, `tenants` and `reason`. So any replica tells you about all of them. `jobs` is `null` for a replica on an older version.
+  - `replicas`: each live replica, with `node`, `seen_secs_ago` and `jobs`. `jobs.leader` says which one leads, and `jobs.can_lead` which of the leader's workers each runs. `jobs.holds_off` is a replica that left the lead to the others, and `jobs.gave_away` the workers it did so over. `jobs.failing` lists its failing workers with `job`, `failing_since_secs`, `tenants` and `reason`. `jobs.all` has every worker it runs, as of its last beat: `state` (`running`, `waiting`, `standby` for a leader's worker on another replica, `retrying`, `quarantined` or `stopped`), `owed` when a pass that was due is still to be done, `last_success_secs`, `last_failure_secs`, `last_error`, `failed_in_a_row`, what the worker `does` and what stops `while_down`. So any replica tells you about all of them. `jobs` is `null` for a replica on an older version.
   - Each worker's own counts under `workers`. `busy` is how many of its passes a busy database turned away. Those are tried again, are not in `failures`, and never quarantine the worker. A pass that failed while the database was away or read-only is in `failures`, and does not count toward quarantine either.
     - `quarantined` is `true` for a worker that failed `ORDO_WORKER_QUARANTINE_AFTER` times in a row (10 by default). It keeps trying, each wait twice the one before, up to `ORDO_WORKER_RETRY_MAX_SECS` (900 s by default). `reason` is the last error, `failing_since_secs` when the failures began and `next_try_secs` when it tries next, both in Unix seconds. One pass that works clears all of it. The service log has a line for each slow try and one when it works again. **You need no restart.** Mend the cause and wait for the next try. With `ORDO_WORKER_RETRY_MAX_SECS=0` the worker stops instead, `enabled` is `false`, and only a restart starts it. The 4 workers that re-read the lists the door answers from never stop.
     - `not_done` lists the tenants a worker set aside because their own work fails: `space`, `since_secs`, `next_try_secs`, `reason` and `given_up`. The other tenants are served. Each is tried again up to every `ORDO_WORKER_TENANT_RETRY_MAX_SECS` (60 s by default). It is absent when there are none. A fault of the deployment's own database is not a tenant's: the worker itself fails, with the reason.
@@ -558,6 +558,7 @@ Point a Kubernetes readiness probe at this endpoint (see
 
 ### A worker that keeps failing
 
+- **On the console.** The Health page has a section "Background jobs". It lists first each job that keeps failing: on which replica, the cause, what has stopped, when it tries next and what to do. Below it is a table of every job for each replica. The jobs this deployment does not run are at the end, with the setting that turns each off.
 - **On the leader.** Some workers run on one replica only, the leader. When such a worker is quarantined there, the leader gives the lead to another replica that runs the same workers, and stays out for up to `ORDO_LEADER_STEP_DOWN_SECS` (60 s by default). If no other replica takes the lead, it takes it back sooner. It does so once for each worker, and only a replica that really took the lead uses that up. When another replica is in the way, `supervisor.leadership.kept_because` in `/health/deep` names it: it does not run all of the leader's workers, or it is of an older version. The deployment's security events have `leadership-given-away to <replica> over <worker>`, or `leadership-not-taken over <worker>`. If the worker fails on every replica, the lead moves once from each and then stays. The worker then has `gave_lead_away` and `quarantined` on the leader, and is tried slowly until it works.
 - **A pass on a schedule.** A daily or hourly pass that fails is tried again after a short wait, and not a period later. A replica that stops, or loses the lead, leaves the pass due for the next one.
 - **A deleted tenant's database that cannot be dropped.** The deployment's security events have `deleted-tenant-database-not-dropped <tenant>` when it starts and `deleted-tenant-database-dropped <tenant>` when it is done. A change of leader meanwhile writes the first one again. The tenant is under `not_done` of `tenant.erased` meanwhile. A deleted tenant's attestation destination that is left is removed the same way, and is then in the events as `deleted-tenant-destination-removed <tenant>`.
@@ -1563,3 +1564,36 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - A key an older version made, `b-<listener>-<second>:...` with no uuid, can name 2 runs. Its entry does not carry it, and the answer is `CANNOT TELL`.
 - The server finds the space's database, and the one its runs are queued in.
 - The command reads only.
+
+## Running a Dead-lettered Run Again
+
+A run that gave up is a dead letter. It is not tried again by itself. Fix the cause, then replay it.
+
+One run, by its key:
+```
+ordo triggers replay --space myspace --run 'clock-1766700000:sweep@4f1c2a' \
+  --home system --host https://ordo.example.com
+```
+
+Every dead letter of one routine:
+```
+ordo triggers replay --space myspace --routine sweep \
+  --home system --host https://ordo.example.com
+```
+
+- The run is queued at once and has all its attempts again. `ordo triggers show` says how it ended.
+- It runs once, also when 2 people replay it at the same time. The second is told that there is no such dead letter.
+- A run that gives up again is a dead letter again. Its count has the attempts from before the replay too. Its reason is the new one. The first reason is in the security record of the replay.
+- **A replayed run can still be skipped.** If the space is paused, or moved to a version without the routine, after the run was queued and before it begins, the run is finished and not run. The dead letter and what the run carried are gone. `$routineskips` keeps its key.
+- **A backend function is at least once.** What it did before it gave up is not taken back, and a replay does it again.
+- One call queues at most `ORDO_TRIGGERS_REPLAY_ROWS` runs, 100 by default, the oldest first. The answer says how many are left. Run it again for those.
+
+It is refused, and the dead letter stays, in these cases:
+
+- The space is paused. Resume it first. A routine or function marked `nopause` runs in a paused space, so its dead letters are replayed there.
+- The space's version does not declare the routine. The message names the version. Apply a version that has it, or leave the dead letter.
+- The routine is there and its trigger has changed since. Nothing would wake it the old way.
+
+**The record.** Each replay is `dead-letter-replayed` in the space's security stream and in the deployment's: who asked, when, the run's key and the reason it had given up. A refused one is recorded too, with `result=refused`, or `result=failed` when a database did not answer. When the space is unknown or its database cannot be found, only the deployment's stream has it. Not recorded: a call the door refused, and one that names neither a run nor a routine, or both. Whether the run then committed is in the command log.
+
+It needs the deployment owner and a reauth, as retiring a listener does. `/health/deep` has the newest dead letters of the deployment's own space under `supervisor.dead_letters`. A tenant's are in the service log, by key.

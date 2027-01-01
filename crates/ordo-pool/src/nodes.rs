@@ -51,6 +51,10 @@
 //!   (2026-12-30). Null for a node that does not say.
 //!   - `leader`: whether it leads, and `failing`: one entry for each job that
 //!     keeps failing here.
+//!   - `all`: one entry for every job it runs: its `state` (`running`,
+//!     `waiting`, `standby`, `retrying`, `quarantined` or `stopped`), whether
+//!     a pass is `owed`, when it last worked and last failed, and the last
+//!     error. As of the last beat (2026-12-31).
 //!   - `can_lead`: the leader's jobs it runs when it leads.
 //!   - `holds_off`: it gave the lead away and does not take it now.
 //!   - `gave_away`: the jobs it gave the lead away over, that have not worked

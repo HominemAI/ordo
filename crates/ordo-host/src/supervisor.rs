@@ -167,6 +167,14 @@ pub struct WorkerStatus {
     /// backoff and nothing else.
     pub away: AtomicU64,
     pub last_success_secs: AtomicU64,
+    /// Unix seconds of the last pass that failed, or 0, and its error. Both
+    /// stay when it works again.
+    pub last_failure_secs: AtomicU64,
+    pub last_error: std::sync::Mutex<String>,
+    /// A pass is under way.
+    pub running: AtomicBool,
+    /// A pass of its schedule is still to be done: it was due and failed.
+    pub owed: AtomicBool,
     /// The same moment by the clock that only goes forward.
     last_success: std::sync::Mutex<Option<std::time::Instant>>,
     pub leader: AtomicBool,
@@ -208,6 +216,66 @@ impl WorkerStatus {
 
     pub(crate) fn last_success(&self) -> Option<std::time::Instant> {
         *self.last_success.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A pass failed at `now` with `what`.
+    fn failed(&self, now: u64, what: &str) {
+        self.last_failure_secs.store(now, Ordering::Relaxed);
+        let mut last = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+        *last = what.to_string();
+    }
+
+    /// What it does now, in 1 word. `standby`: only the leader runs it, and
+    /// this replica does not lead. `stopped`: until the next restart.
+    fn state(&self, leader_only: bool) -> &'static str {
+        let on = |b: &AtomicBool| b.load(Ordering::Relaxed);
+        let some = |n: &AtomicU64| n.load(Ordering::Relaxed) > 0;
+        if !on(&self.enabled) {
+            "stopped"
+        } else if leader_only && !on(&self.leader) {
+            "standby"
+        } else if on(&self.quarantined) {
+            "quarantined"
+        } else if some(&self.failing_since_secs) || some(&self.away) {
+            "retrying"
+        } else if on(&self.running) {
+            "running"
+        } else {
+            "waiting"
+        }
+    }
+
+    /// This job in a replica's `$nodes` row ([`ordo_exec::nodes`]'s `all`).
+    fn row(&self, leader_only: bool) -> serde_json::Value {
+        let state = self.state(leader_only);
+        let mut o = serde_json::json!({ "job": self.name, "state": state });
+        if leader_only {
+            o["leader_only"] = serde_json::json!(true);
+        }
+        if self.owed.load(Ordering::Relaxed) {
+            o["owed"] = serde_json::json!(true);
+        }
+        let n = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let tries = match state {
+            "quarantined" | "retrying" | "stopped" => n(&self.consecutive) + n(&self.away),
+            _ => 0,
+        };
+        for (field, n) in [
+            ("failed_in_a_row", tries),
+            ("last_success_secs", n(&self.last_success_secs)),
+            ("last_failure_secs", n(&self.last_failure_secs)),
+            ("next_try_secs", n(&self.next_try_secs)),
+            ("settles_at_secs", n(&self.settles_at_secs)),
+        ] {
+            if n > 0 {
+                o[field] = serde_json::json!(n);
+            }
+        }
+        let last = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+        if !last.is_empty() {
+            o["last_error"] = serde_json::json!(shown(&last));
+        }
+        o
     }
 
     fn set_reason(&self, why: String) {
@@ -375,6 +443,10 @@ const DEAD_LETTERS_SHOWN: usize = 10;
 /// How much of a failing job's last error a replica's `$nodes` row keeps, in
 /// characters. The whole of it is on that replica's own `/health/deep`.
 const REASON_SHOWN: usize = 200;
+
+fn shown(why: &str) -> String {
+    why.chars().take(REASON_SHOWN).collect()
+}
 
 /// The host of a webhook destination, and nothing after it.
 fn destination_host(url: &str) -> String {
@@ -751,10 +823,9 @@ impl Supervisor {
                 })).collect::<Vec<_>>(),
             },
             // Attestation deliveries that gave up, every tenant's, newest
-            // first. Read only, as the trigger ones are: there is no retry
-            // yet. The destination is shown as its host alone, because a
-            // webhook URL often carries a token in its path, and that is
-            // the tenant owner's to read (`std.space.attestationDeadLetters`)
+            // first. Read only: there is no retry for these yet. The
+            // destination is shown as its host alone, because a webhook URL
+            // often carries a token in its path, and that is the tenant owner's to read (`std.space.attestationDeadLetters`)
             // rather than every reader of this page's.
             "attestation_dead_letters": {
                 "total": dead.attest_total,
@@ -1298,9 +1369,15 @@ impl Overseer {
     /// replica's `$nodes` row, where every other replica reads it.
     async fn report(&self) {
         let now = self.ctx.now();
-        let mut all = Vec::new();
+        let (mut all, mut every) = (Vec::new(), Vec::new());
         for (worker, s) in &self.every {
             let (failing, tenants) = (s.failing(now), tenants_failing(worker));
+            let mut row = s.row(worker.requires_leadership());
+            if let Some((space, why)) = worker.set_aside().and_then(|a| a.worst()) {
+                row["tenants"] = serde_json::json!(tenants);
+                row["tenant_error"] = serde_json::json!(shown(&format!("{space}: {why}")));
+            }
+            every.push(row);
             self.ctx.metrics.gauge(
                 WORKER_FAILING,
                 &[("worker", s.name)],
@@ -1317,7 +1394,7 @@ impl Overseer {
             if tenants > 0 {
                 o["tenants"] = serde_json::json!(tenants);
             }
-            let reason: String = s.reason().chars().take(REASON_SHOWN).collect();
+            let reason = shown(&s.reason());
             if !reason.is_empty() {
                 o["reason"] = serde_json::json!(reason);
             }
@@ -1333,6 +1410,7 @@ impl Overseer {
         let jobs = serde_json::json!({
             "leader": leads,
             "failing": all,
+            "all": every,
             "can_lead": named(&|_| true),
             "holds_off": self.away().since.is_some(),
             "gave_away": named(&|s| s.gave_away.load(Ordering::Relaxed)),
@@ -1472,6 +1550,7 @@ async fn worker_loop(
         if worker.requires_leadership() && !status.leader.load(Ordering::Relaxed) {
             // The replica that leads now runs it, and says how it does.
             give_back(&ctx, owed.take()).await;
+            status.owed.store(false, Ordering::Relaxed);
             status.leave_quarantine();
             status.settles_at_secs.store(0, Ordering::Relaxed);
             status.consecutive.store(0, Ordering::Relaxed);
@@ -1521,14 +1600,17 @@ async fn worker_loop(
         let started = std::time::Instant::now();
         // Obligation 6. `futures` is already a dependency and the workspace
         // sets no `panic = "abort"`, so unwinding is available.
+        status.running.store(true, Ordering::Relaxed);
         let outcome = std::panic::AssertUnwindSafe(worker.run(&ctx))
             .catch_unwind()
             .await;
+        status.running.store(false, Ordering::Relaxed);
 
         let busy = matches!(&outcome, Ok(Err(e)) if e.is_busy());
         if matches!(outcome, Ok(Ok(_))) {
             owed = None;
         }
+        status.owed.store(owed.is_some(), Ordering::Relaxed);
         if !busy {
             not_busy(&ctx, name);
         }
@@ -1729,6 +1811,7 @@ impl Job<'_> {
         } = self;
         status.runs.fetch_add(1, Ordering::Relaxed);
         status.failures.fetch_add(1, Ordering::Relaxed);
+        status.failed(ctx.now(), what);
         ctx.metrics
             .incr(WORKER_RUNS, &[("worker", name), ("outcome", outcome)]);
         ctx.metrics

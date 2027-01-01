@@ -2238,6 +2238,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"0 to 1000"#,
     ),
     s(
+        "ORDO_TRIGGERS_REPLAY_ROWS",
+        "Workers and periods",
+        r#"100"#,
+        r#"1 to 1000"#,
+    ),
+    s(
         "ORDO_TRIGGERS_BACKOFF_MAX_SECS",
         "Workers and periods",
         r#"64 s"#,

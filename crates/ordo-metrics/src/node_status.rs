@@ -142,12 +142,19 @@ impl NodeStatus {
     }
 
     /// What this node's background jobs do ([`Node::jobs`]). True when it
-    /// changed, so the caller writes the row now.
+    /// changed, so the caller writes the row now. But for `all`, which
+    /// changes with every pass: the next beat is soon enough.
     pub fn jobs(&self, jobs: serde_json::Value) -> bool {
+        let apart = |jobs: &serde_json::Value| {
+            let mut jobs = jobs.clone();
+            if let Some(o) = jobs.as_object_mut() {
+                o.remove("all");
+            }
+            jobs
+        };
         let mut row = self.row.lock().expect("node row lock");
-        let jobs = Some(jobs);
-        let changed = row.jobs != jobs;
-        row.jobs = jobs;
+        let changed = row.jobs.as_ref().map(apart) != Some(apart(&jobs));
+        row.jobs = Some(jobs);
         changed
     }
 

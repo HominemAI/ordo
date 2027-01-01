@@ -201,7 +201,7 @@ jobs:
         working-directory: clients/ordo-console-web/e2e
         run: npx playwright test
 
-      - name: Run the sign-in flows in Firefox, on a fresh stack
+      - name: Run the sign-in flows and the jobs on Health in Firefox, on a fresh stack
         if: ${{ !cancelled() && env.REACHED == 'true' }}
         working-directory: clients/ordo-console-web/e2e
         env:

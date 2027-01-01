@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { ConsoleCallError, explain, get, ready, SIGNED_OUT, type DoorOnly, type Ready, type Runtime } from '../api';
+import { Jobs, type JobsHealth } from './Jobs';
 import { LogLines, StatusFacts } from './runtimeParts';
 
 /** Health from the deployment's door (docs/plan-console.md 4.1). */
 interface DoorHealth {
   ready: { status?: string; error?: string; message?: string };
-  deep: {
+  deep: JobsHealth & {
     status?: string;
     boot?: { revision?: string | null; applied_by?: string | null };
     /** Settings an upgrade tightened that this running deployment still sets (owner, 2026-11-02). */
@@ -153,6 +154,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
           )}
         </>
       )}
+      {door && <Jobs health={door.deep} />}
       {console_ && (
         <>
           <h2>The console</h2>

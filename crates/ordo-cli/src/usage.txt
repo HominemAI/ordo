@@ -483,6 +483,15 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       the entry's index, time and actor, and its revert if it had one.
       Exit 0 when it committed, 1 when it is queued, dead-lettered or not
       found, 5 when that cannot be told.
+  ordo triggers replay --space <spc> (--run <key> | --routine <name>)
+                          --host <h> --home <s>
+      queue a run that gave up (a dead letter) again, or every one of a
+      routine, with all its attempts. It keeps its key, so it commits once
+      whoever else replays it. Refused while the space is paused, unless
+      the routine says nopause, and when
+      its version does not declare the routine: the dead letter stays. Who
+      replayed it is recorded in the space's and the deployment's security
+      streams. The deployment caps one call at ORDO_TRIGGERS_REPLAY_ROWS.
   ordo restore   --direct --record --space <spc> --as <who>
                   (--source pitr --at <secs> | --source bundle --digest <hex>)
                   [--pre-restore-head <idx>:<hex> | --unattested] [--again]

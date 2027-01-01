@@ -571,3 +571,26 @@ dialog::backdrop {
 .progress progress {
   width: 100%;
 }
+
+/* The background jobs on Health (screens/Jobs.tsx). */
+.jobs-trouble {
+  display: grid;
+  gap: 12px;
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jobs-trouble .state {
+  margin-block-start: 0;
+}
+
+.jobs-more {
+  display: block;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.jobs-off {
+  display: contents;
+}

@@ -350,6 +350,8 @@
     "crates/ordo-host/src/sinks.rs": "all",
     "crates/ordo-host/src/stale_grace.rs": "all",
     "crates/ordo-host/src/door_lists.rs": "all",
+    "crates/ordo-host/src/job_words.rs": "all",
+    "crates/ordo-host/src/listener_keys.rs": "all",
     "crates/ordo-host/src/set_aside.rs": "all",
     "crates/ordo-host/src/supervisor.rs": "all",
     "crates/ordo-host/src/tenant_erased_ops.rs": [

@@ -3,8 +3,8 @@ import { defineConfig, devices } from '@playwright/test';
 // People sign in at the real identity service. The throwaway stack (stack.sh) is Playwright's web
 // server. Locally a stack already running on the same port is reused.
 //
-// Chromium runs every project. Firefox runs the sign-in flows, on fresh
-// stacks: `E2E_BROWSER=firefox npx playwright test`. Every console screen
+// Chromium runs every project. Firefox runs the sign-in flows and the jobs on
+// Health, on fresh stacks: `E2E_BROWSER=firefox npx playwright test`. Every console screen
 // needs a passkey (examples/e2e-shared/passkeys.ts).
 //
 // Playwright 1.64 or later: docs/howto-e2e.md, "The Playwright version".
@@ -38,6 +38,8 @@ const chain = [
   'runtime',
   // The same console as a Pixel 7: no page scrolls sideways.
   'phone',
+  // The background jobs on Health: every replica's, and one that fails.
+  'health',
   // The Deploys screen: preview, apply, roll the app back.
   'deploys',
   // A tenant's own actions, offered to an admin who is no member of it.
@@ -87,7 +89,7 @@ export default defineConfig({
   },
   projects: [
     ...(firefox
-      ? [{ name: 'firefox', testMatch: /tests\/(signin|identity)\.spec\.ts/, use: { ...devices['Desktop Firefox'] } }]
+      ? [{ name: 'firefox', testMatch: /tests\/(signin|identity|health)\.spec\.ts/, use: { ...devices['Desktop Firefox'] } }]
       : [
           ...chain,
           // The console against a door with an 8 second touch window

@@ -219,6 +219,15 @@ impl SetAside {
         all.values().filter(|a| a.tries > 1 && !a.given_up).count()
     }
 
+    /// Of those [`SetAside::failing`] counts, the tenant whose work has failed
+    /// the longest, and its error.
+    pub fn worst(&self) -> Option<(String, String)> {
+        let all = self.all();
+        let failing = all.iter().filter(|(_, a)| a.tries > 1 && !a.given_up);
+        let (space, a) = failing.min_by_key(|(_, a)| a.since)?;
+        Some((space.clone(), a.reason.clone()))
+    }
+
     /// `space` is tried next at `next_at`, for a worker that paces its own
     /// tries. `given_up`: it wrote that down, and goes on trying slowly.
     pub(crate) fn paced(&self, space: &str, next_at: u64, given_up: bool) {
@@ -346,6 +355,7 @@ mod tests {
             now = due;
         }
         assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(a.worst(), Some(("t1".into(), "broken".into())));
         assert_eq!(a.json()[0]["since_secs"], 100);
         assert!(!a.rests("t2", now), "another tenant is not held up");
         a.works("t1");

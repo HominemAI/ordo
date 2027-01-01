@@ -251,10 +251,7 @@ impl Reader {
             ids: ids.iter().map(|s| s.to_string()).collect(),
             events: Vec::new(),
         };
-        let ran = self
-            .runner
-            .run(&run, &self.pool, &active, &*self.now, None)
-            .await?;
+        let ran = self.runner.run(&run, &self.pool, &*self.now, None).await?;
         assert_eq!(ran, ordo_host::routines::Ran::Ended);
         Ok(())
     }
@@ -749,7 +746,7 @@ async fn a_full_pool_under_a_run_is_busy() {
     };
     let e = reader
         .runner
-        .run(&run, &full, &active, &*reader.now, None)
+        .run(&run, &full, &*reader.now, None)
         .await
         .expect_err("no connection to record the skip on");
     assert_eq!(e.store_class(), Some(ordo_fault::FaultClass::Busy), "{e}");

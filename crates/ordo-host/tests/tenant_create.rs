@@ -2164,7 +2164,7 @@ async fn a_deleted_tenants_destination_left_behind_is_removed_by_the_sweep() {
     assert_eq!(swept.destinations_left[0].0, id);
     assert_eq!(
         swept.dropped,
-        [id.clone()],
+        std::slice::from_ref(&id),
         "it stopped the database's drop"
     );
 
@@ -2173,7 +2173,7 @@ async fn a_deleted_tenants_destination_left_behind_is_removed_by_the_sweep() {
         .await
         .unwrap();
     let swept = f.sweep(LATER).await.expect("swept");
-    assert_eq!(swept.destinations, [id.clone()]);
+    assert_eq!(swept.destinations, std::slice::from_ref(&id));
     let left = ordo_exec::webhook::known_spaces(&h.pool).await.unwrap();
     assert_eq!(left, [ordo_commandlog::SpaceId(live)]);
     let swept = f.sweep(LATER).await.expect("swept");

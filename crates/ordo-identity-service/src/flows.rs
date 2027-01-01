@@ -335,7 +335,7 @@ impl Service {
     /// The caller a bearer token names: one this service issued for this
     /// deployment, unexpired, from a session still live.
     pub async fn caller(&self, bearer: &str) -> Result<Caller, IdentityError> {
-        let jwks = Jwks::parse(self.0.keys.jwks().to_string().as_bytes())
+        let jwks = Jwks::parse(self.0.keys.jwks()?.to_string().as_bytes())
             .map_err(|e| IdentityError::Internal(format!("the service's own JWKS: {}", e.0)))?;
         // The audience the token names, read before it is verified only to
         // choose what to verify it against: the service's own, or a live

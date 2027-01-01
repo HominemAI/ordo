@@ -31,7 +31,9 @@
 //! takes one lock, reads the keys as they are, and announces the change on
 //! [`CHANGED_CHANNEL`] as it commits. Every replica reads them again on that,
 //! and every `ORDO_IDENTITY_KEY_REREAD_SECS` whatever it heard
-//! ([`KeyRing::follow`]).
+//! ([`KeyRing::follow`]). One that could not read them for
+//! `ORDO_IDENTITY_KEY_MAX_AGE_SECS` stops publishing and signing until it
+//! can: a key it holds may be retired ([`KeyRing::fresh`]).
 //!
 //! A key's id is its RFC 7638 thumbprint
 //! (`ordo_identity::deployment_token::key_id`).
@@ -41,6 +43,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use ordo_commandlog::Ed25519Signer;
+use ordo_crypto::Moment;
 use ordo_identity::deployment_token::{key_id, public_jwk};
 use ordo_identity::sealing::SealingKey;
 use ordo_identity::webauthn::b64url_encode;
@@ -63,6 +66,12 @@ pub const RETIRE_AFTER_SECS: u64 = 24 * 3600;
 /// The notice that a deployment's signing keys changed. The payload is the
 /// deployment's handle.
 pub const CHANGED_CHANNEL: &str = "ordo.identity_keys";
+
+/// The least time between two re-reads that notices cause. Anyone who can
+/// connect to the database can send one. It is the floor of
+/// `ORDO_IDENTITY_KEY_REREAD_SECS`: no faster than a replica may be set to
+/// read anyway.
+const NOTICE_GAP: Duration = Duration::from_secs(crate::config::KEY_REREAD_SECS.min);
 
 /// What a pair is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +108,12 @@ struct Pair {
     active_from: u64,
 }
 
+/// The live keys as last read, and when that read began.
+struct Held {
+    pairs: Vec<Pair>,
+    read: Moment,
+}
+
 /// The deployment's live signing keys: held in memory, decided in the
 /// database, and followed there while the service runs ([`KeyRing::follow`]).
 pub struct KeyRing {
@@ -106,8 +121,10 @@ pub struct KeyRing {
     sealing: SealingKey,
     rotate_days: u64,
     token_secs: u64,
-    pairs: RwLock<Vec<Pair>>,
-    /// One read or change of `pairs` at a time. Taken before a connection,
+    /// `ORDO_IDENTITY_KEY_MAX_AGE_SECS`; `None` is no limit.
+    max_age: Option<Duration>,
+    held: RwLock<Held>,
+    /// One read or change of `held` at a time. Taken before a connection,
     /// never while holding one.
     changing: tokio::sync::Mutex<()>,
 }
@@ -131,6 +148,7 @@ impl KeyRing {
         sealing: SealingKey,
         rotate_days: u64,
         token_secs: u64,
+        max_age: Option<Duration>,
         now: u64,
     ) -> Result<KeyRing, IdentityError> {
         let ring = KeyRing {
@@ -138,7 +156,11 @@ impl KeyRing {
             sealing,
             rotate_days,
             token_secs,
-            pairs: RwLock::new(Vec::new()),
+            max_age,
+            held: RwLock::new(Held {
+                pairs: Vec::new(),
+                read: Moment::now(),
+            }),
             changing: tokio::sync::Mutex::new(()),
         };
         ring.reload(pool).await?;
@@ -153,12 +175,12 @@ impl KeyRing {
         let lacks = |held: &[Pair], purpose| !held.iter().any(|p| p.purpose == purpose);
         // The audit key first: the rows below may reach a checkpoint.
         let both = [Purpose::Audit, Purpose::Token];
-        let held = self.held();
+        let held = self.pairs();
         if !both.iter().any(|p| lacks(&held, *p)) {
             return Ok(());
         }
         let _one = self.changing.lock().await;
-        let (tx, mut live) = self.begin(pool).await?;
+        let (tx, mut live, read) = self.begin(pool).await?;
         let mut made = false;
         for purpose in both {
             if !lacks(&live, purpose) {
@@ -168,7 +190,7 @@ impl KeyRing {
             live.push(pair.clone());
             // Before the commit: the row below may sign a checkpoint. A
             // failure here fails the boot, and this ring with it.
-            *self.pairs_mut() = live.clone();
+            self.hold(live.clone(), read);
             audit::append(
                 &tx,
                 &self.handle,
@@ -190,33 +212,66 @@ impl KeyRing {
             tx.notify(CHANGED_CHANNEL, &self.handle).await?;
         }
         tx.commit().await?;
-        *self.pairs_mut() = live;
+        self.hold(live, read);
         Ok(())
     }
 
-    fn held(&self) -> Vec<Pair> {
-        self.pairs.read().map(|g| g.clone()).unwrap_or_default()
-    }
-
-    fn pairs_mut(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Pair>> {
+    /// The keys held, however old: to look at, never to publish or sign by.
+    fn pairs(&self) -> Vec<Pair> {
         // A poisoned lock means a panic mid-write; the list is still a
         // list, so take it.
-        self.pairs.write().unwrap_or_else(|e| e.into_inner())
+        let held = self.held.read().unwrap_or_else(|e| e.into_inner());
+        held.pairs.clone()
+    }
+
+    /// Hold `pairs`, as a read that began at `read` found them.
+    fn hold(&self, pairs: Vec<Pair>, read: Moment) {
+        *self.held.write().unwrap_or_else(|e| e.into_inner()) = Held { pairs, read };
+    }
+
+    /// Refuses once the last read that worked is older than
+    /// `ORDO_IDENTITY_KEY_MAX_AGE_SECS`: a key held here may have been retired
+    /// since, by `rotate-keys --now` after a breach, and publishing it would
+    /// keep every verifier that asks this replica accepting it.
+    pub fn fresh(&self) -> Result<(), IdentityError> {
+        let Some(limit) = self.max_age else {
+            return Ok(());
+        };
+        let age = {
+            let held = self.held.read().unwrap_or_else(|e| e.into_inner());
+            held.read.elapsed()
+        };
+        if age <= limit {
+            return Ok(());
+        }
+        Err(IdentityError::KeysNotRead {
+            age_secs: age.as_secs(),
+            limit_secs: limit.as_secs(),
+        })
+    }
+
+    /// The live token keys, while they are [`KeyRing::fresh`].
+    fn tokens(&self) -> Result<Vec<Pair>, IdentityError> {
+        self.fresh()?;
+        let mut pairs = self.pairs();
+        pairs.retain(|p| p.purpose == Purpose::Token);
+        Ok(pairs)
     }
 
     /// Begin a change: the keys' lock, then the live keys as they are under
     /// it. A change is decided from these, never from what is held: another
     /// replica or a host command may have changed them since. The caller
     /// holds `changing`.
-    async fn begin(&self, pool: &Pool) -> Result<(TxConn, Vec<Pair>), IdentityError> {
+    async fn begin(&self, pool: &Pool) -> Result<(TxConn, Vec<Pair>, Moment), IdentityError> {
         let tx = pool.begin().await?;
         tx.rows(&format!(
             "SELECT pg_advisory_xact_lock(hashtext({}))",
             sql_lit(&format!("ordo-identity-keys:{}", self.handle))
         ))
         .await?;
+        let read = Moment::now();
         let live = self.opened(&tx.rows(&self.live_sql()).await?)?;
-        Ok((tx, live))
+        Ok((tx, live, read))
     }
 
     fn anchor(&self, kid: &str) -> String {
@@ -229,8 +284,9 @@ impl KeyRing {
         // Held across the read: one that began before a change here must not
         // land after it.
         let _one = self.changing.lock().await;
+        let read = Moment::now();
         let live = self.opened(&pool.rows(&self.live_sql()).await?)?;
-        *self.pairs_mut() = live;
+        self.hold(live, read);
         Ok(())
     }
 
@@ -319,11 +375,7 @@ impl KeyRing {
     /// With none started, the first that will: after `rotate-keys --now` on a
     /// host whose clock is ahead, the one live key starts later than now here.
     pub fn token_signer(&self, now: u64) -> Result<(String, SigningKey), IdentityError> {
-        let tokens: Vec<Pair> = self
-            .held()
-            .into_iter()
-            .filter(|p| p.purpose == Purpose::Token)
-            .collect();
+        let tokens = self.tokens()?;
         let started = tokens
             .iter()
             .filter(|p| p.active_from <= now)
@@ -336,7 +388,7 @@ impl KeyRing {
 
     /// The audit key, as `ordo_commandlog`'s signer.
     pub fn audit_signer(&self) -> Result<Ed25519Signer, IdentityError> {
-        self.held()
+        self.pairs()
             .into_iter()
             .filter(|p| p.purpose == Purpose::Audit)
             .max_by_key(|p| (p.active_from, p.created_at))
@@ -345,20 +397,19 @@ impl KeyRing {
     }
 
     /// The JWKS: every live token key, oldest first.
-    pub fn jwks(&self) -> Value {
+    pub fn jwks(&self) -> Result<Value, IdentityError> {
         let keys: Vec<Value> = self
-            .held()
+            .tokens()?
             .iter()
-            .filter(|p| p.purpose == Purpose::Token)
             .map(|p| public_jwk(&p.kid, &p.signing.verifying_key()))
             .collect();
-        json!({ "keys": keys })
+        Ok(json!({ "keys": keys }))
     }
 
     /// The audit keys' public halves, for `audit verify` elsewhere.
     pub fn audit_keys(&self) -> Value {
         let keys: Vec<Value> = self
-            .held()
+            .pairs()
             .iter()
             .filter(|p| p.purpose == Purpose::Audit)
             .map(|p| {
@@ -405,12 +456,12 @@ impl KeyRing {
     /// of the replicas that reach the day together one makes the key and the
     /// others take it up.
     pub async fn tick(&self, pool: &Pool, now: u64) -> Result<(), IdentityError> {
-        let held = self.held();
+        let held = self.pairs();
         if !self.rotation_due(&held, now) && self.replaced(&held, now).is_empty() {
             return Ok(());
         }
         let _one = self.changing.lock().await;
-        let (tx, mut live) = self.begin(pool).await?;
+        let (tx, mut live, read) = self.begin(pool).await?;
         let rotate = self.rotation_due(&live, now);
         if rotate {
             live.push(self.add_token_key(&tx, now, false, "service").await?);
@@ -424,7 +475,7 @@ impl KeyRing {
         }
         tx.commit().await?;
         live.retain(|p| !retired.contains(&p.kid));
-        *self.pairs_mut() = live;
+        self.hold(live, read);
         Ok(())
     }
 
@@ -435,7 +486,9 @@ impl KeyRing {
     ///
     /// The pattern of the tenants' data keys (`ordo_pool::keystore`), on the
     /// same listener. A read that fails keeps what is held, is logged, and is
-    /// tried again at the listener's own pace.
+    /// tried again at the listener's own pace; what is held may be used only
+    /// while it is [`KeyRing::fresh`]. Notices that arrive together are one
+    /// read, and [`NOTICE_GAP`] spaces the reads they cause.
     pub async fn follow(&self, pool: &Pool, every: Duration) {
         let retry = every.min(ordo_pool::settings::LISTEN_CHECK.checked_duration());
         let mut heard = keep_listening(&pool.config(), &[CHANGED_CHANNEL]).await;
@@ -444,12 +497,19 @@ impl KeyRing {
         // and the first moment of listening.
         let mut next = tokio::time::interval(every);
         next.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 h = heard.recv(), if listening => match h {
                     // Another deployment's keys in the same database.
                     Some(Heard::Notice(n)) if n.payload != self.handle => continue,
-                    Some(_) => {}
+                    Some(_) => {
+                        if let Some(last) = last {
+                            tokio::time::sleep_until(last + NOTICE_GAP).await;
+                        }
+                        // This read answers every notice sent before it.
+                        while heard.try_recv().is_ok() {}
+                    }
                     None => {
                         listening = false;
                         continue;
@@ -457,6 +517,7 @@ impl KeyRing {
                 },
                 _ = next.tick() => {}
             }
+            last = Some(tokio::time::Instant::now());
             // A read that hangs (a peer that vanished) must not end the
             // following: it is given up after the time between two reads.
             let failed = match tokio::time::timeout(every, self.reload(pool)).await {
@@ -464,10 +525,15 @@ impl KeyRing {
                 Ok(Err(e)) => e.to_string(),
                 Err(_) => format!("no answer in {} s", every.as_secs()),
             };
+            let state = match self.fresh() {
+                Ok(()) => "The ones held stay in use, a retired one among them if a rotation \
+                           was missed"
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
             eprintln!(
-                "ordo-identity-service: the signing keys were not read again ({failed}). The \
-                 ones held stay in use, a retired one among them if a rotation was missed; \
-                 tried again in {} s",
+                "ordo-identity-service: the signing keys were not read again ({failed}). \
+                 {state}. Tried again in {} s",
                 retry.as_secs()
             );
             next.reset_after(retry);
@@ -551,7 +617,7 @@ impl KeyRing {
         actor: &str,
     ) -> Result<Rotated, IdentityError> {
         let _one = self.changing.lock().await;
-        let (tx, mut live) = self.begin(pool).await?;
+        let (tx, mut live, read) = self.begin(pool).await?;
         // Every token key the database has, a replica's newest among them.
         let retired: Vec<String> = live
             .iter()
@@ -571,7 +637,7 @@ impl KeyRing {
         };
         live.retain(|p| !rotated.retired.contains(&p.kid));
         live.push(pair);
-        *self.pairs_mut() = live;
+        self.hold(live, read);
         Ok(rotated)
     }
 }

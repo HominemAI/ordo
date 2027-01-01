@@ -49,7 +49,7 @@ async fn boot_migrates_makes_one_key_of_each_kind_and_keeps_them_across_restarts
 
     // A restart reads the same keys.
     let again = reboot(&h.vars, &h.clock).await.expect("reboot");
-    assert_eq!(again.keys().jwks()["keys"][0]["kid"], kid.as_str());
+    assert_eq!(again.keys().jwks().unwrap()["keys"][0]["kid"], kid.as_str());
     assert_eq!(
         all_token_kids(again.store().pool(), "main")
             .await
@@ -87,7 +87,7 @@ async fn the_token_carries_exactly_the_claims_of_the_plan() {
     assert_eq!(headers["access-control-allow-credentials"], "true");
     let token = v["token"].as_str().unwrap();
     let (header, payload) = segments(token);
-    let kid = h.svc.keys().jwks()["keys"][0]["kid"]
+    let kid = h.svc.keys().jwks().unwrap()["keys"][0]["kid"]
         .as_str()
         .unwrap()
         .to_string();
@@ -169,7 +169,7 @@ async fn rotation_publishes_first_signs_an_hour_later_and_keeps_the_old_key_unti
 ) {
     let h = boot_with("rotation", &[]).await;
     let (_, s) = h.person("Dana").await;
-    let old_kid = h.svc.keys().jwks()["keys"][0]["kid"]
+    let old_kid = h.svc.keys().jwks().unwrap()["keys"][0]["kid"]
         .as_str()
         .unwrap()
         .to_string();

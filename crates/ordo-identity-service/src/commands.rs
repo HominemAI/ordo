@@ -23,10 +23,15 @@ use ordo_commandlog::CheckpointVerifier;
 use ordo_identity::webauthn::b64url_decode;
 
 use crate::audit;
-use crate::config::KEY_REREAD_SECS_ENV;
+use crate::config::{KEY_MAX_AGE_SECS_ENV, KEY_REREAD_SECS_ENV};
 use crate::deployments::KeyGuard;
 use crate::people::Actor;
 use crate::server::{Service, JWKS_MAX_AGE_SECS};
+
+/// How long a door's or a console's fetch of the key set may take, by their
+/// defaults (`ORDO_IDENTITY_FETCH_TIMEOUT_SECS`,
+/// `ORDO_CONSOLE_IDENTITY_CALL_TIMEOUT_SECS`).
+const VERIFIER_FETCH_SECS: u64 = 5;
 
 /// The first words that name a command, so `main` knows to run one.
 pub const COMMANDS: &[&str] = &[
@@ -426,30 +431,50 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                 .await
                 .map_err(|e| e.to_string())?;
             let reread = svc.config().key_reread_secs;
+            // One period until the read, and as long again for a slow one.
+            let heard = 2 * reread;
+            let (cut_off, replicas) = match svc.config().key_max_age_secs {
+                0 => (
+                    format!(
+                        "One that cannot read them goes on with the retired keys, because \
+                         {KEY_MAX_AGE_SECS_ENV} is 0."
+                    ),
+                    heard,
+                ),
+                limit => (
+                    format!(
+                        "One that cannot read them stops signing and publishing within {limit} \
+                         seconds ({KEY_MAX_AGE_SECS_ENV})."
+                    ),
+                    limit,
+                ),
+            };
             Ok(if now_flag {
                 format!(
                     "New token key {} signs now. Retired: {}.\n\
-                     Nothing needs a restart. Every running replica of the identity service \
-                     is told now, and one that missed the notice reads the keys again within \
-                     {reread} seconds ({KEY_REREAD_SECS_ENV}).\n\
-                     A door or a console stops accepting the retired keys when it next reads \
-                     the key set, every {JWKS_MAX_AGE_SECS} seconds unless \
-                     ORDO_IDENTITY_REFRESH_SECS (door) or ORDO_CONSOLE_IDENTITY_REFRESH_SECS \
-                     (console) says otherwise. With those defaults no retired key is accepted \
-                     {} seconds from now.\n\
-                     A replica that cannot reach the database, or a door that cannot reach the \
-                     identity service, keeps the keys it holds until it can. Its log says so.\n",
+                     Nothing needs a restart. Every running replica of the identity service is \
+                     told now and follows within a second or 2. One that missed the notice reads \
+                     the keys again within {heard} seconds ({KEY_REREAD_SECS_ENV} is {reread}, \
+                     and a read may take as long). {cut_off}\n\
+                     A door or a console accepts the retired keys until it next fetches the key \
+                     set: every {JWKS_MAX_AGE_SECS} seconds by default \
+                     (ORDO_IDENTITY_REFRESH_SECS on the door, \
+                     ORDO_CONSOLE_IDENTITY_REFRESH_SECS on the console), and a fetch may take {VERIFIER_FETCH_SECS}.\n\
+                     So no retired key is accepted {} seconds from now, if every replica runs \
+                     with the settings this command has, and every door and console with those \
+                     defaults and reaches the service. A caching proxy in front of the service \
+                     adds up to {JWKS_MAX_AGE_SECS}.\n",
                     r.kid,
                     if r.retired.is_empty() {
                         "none".to_string()
                     } else {
                         r.retired.join(", ")
                     },
-                    reread + JWKS_MAX_AGE_SECS
+                    replicas + JWKS_MAX_AGE_SECS + VERIFIER_FETCH_SECS
                 )
             } else {
                 format!(
-                    "New token key {} is published by every running replica within {reread} \
+                    "New token key {} is published by every running replica within {heard} \
                      seconds and signs from {} (unix seconds). The old key retires a day after \
                      its last token expires. Nothing needs a restart.\n",
                     r.kid, r.active_from

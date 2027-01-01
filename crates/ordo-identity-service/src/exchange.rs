@@ -470,7 +470,7 @@ impl Service {
         token: &str,
         now: u64,
     ) -> Result<Result<(String, u64), (String, &'static str)>, IdentityError> {
-        let jwks = Jwks::parse(self.keys().jwks().to_string().as_bytes())
+        let jwks = Jwks::parse(self.keys().jwks()?.to_string().as_bytes())
             .map_err(|e| IdentityError::Internal(format!("the service's own key set: {e:?}")))?;
         let Ok(verified) = jose::verify_with_jwks(token, &jwks, &[Alg::EdDSA]) else {
             return Ok(Err((String::new(), "not signed by this service")));

@@ -73,6 +73,10 @@ pub const KEY_ROTATE_DAYS_ENV: &str = "ORDO_IDENTITY_KEY_ROTATE_DAYS";
 /// Env name of [`KEY_REREAD_SECS`].
 pub const KEY_REREAD_SECS_ENV: &str = "ORDO_IDENTITY_KEY_REREAD_SECS";
 
+/// How old a running service's last good read of its signing keys may be
+/// before it stops publishing and signing ([`KEY_MAX_AGE_SECS`]).
+pub const KEY_MAX_AGE_SECS_ENV: &str = "ORDO_IDENTITY_KEY_MAX_AGE_SECS";
+
 /// The console's own database setting: boot refuses to share it, and
 /// [`DATABASE_BESIDE_CONSOLE_ENV`] makes the service's own on its server.
 pub const CONSOLE_DATABASE_URL_ENV: &str = "ORDO_CONSOLE_DATABASE_URL";
@@ -232,6 +236,19 @@ pub const KEY_REREAD_SECS: Range = Range {
     max: 300,
     unit: "seconds",
 };
+/// How old the last good read of the signing keys may be before the service
+/// stops publishing them and signing with them. 0 is no limit. Unset, 3 times
+/// [`KEY_REREAD_SECS`] and at least 10. Otherwise at least twice that, checked
+/// at boot, so that one failed read stops nothing. Cap an hour: for as long as
+/// this, a replica cut off from the database publishes a key that
+/// `rotate-keys --now` retired.
+pub const KEY_MAX_AGE_SECS: Range = Range {
+    default: 90,
+    min: 0,
+    max: 3600,
+    unit: "seconds",
+};
+
 // The slowest replica publishes a scheduled key, and the slowest verifier
 // reads it there, before the key signs.
 const _: () = assert!(
@@ -277,6 +294,8 @@ pub struct IdentityConfig {
     pub key_rotate_days: u64,
     /// [`KEY_REREAD_SECS_ENV`].
     pub key_reread_secs: u64,
+    /// [`KEY_MAX_AGE_SECS_ENV`]; 0 is no limit.
+    pub key_max_age_secs: u64,
     pub limits: Limits,
     /// Proxy mode; `None` is off and the socket's address is the visitor's.
     pub proxy: Option<Proxy>,
@@ -493,6 +512,25 @@ impl IdentityConfig {
                 ),
             ));
         }
+        let key_reread_secs = whole(get, KEY_REREAD_SECS_ENV, KEY_REREAD_SECS)?;
+        let key_max_age_secs = match get(KEY_MAX_AGE_SECS_ENV) {
+            None => (3 * key_reread_secs).max(10),
+            Some(_) => whole(get, KEY_MAX_AGE_SECS_ENV, KEY_MAX_AGE_SECS)?,
+        };
+        if key_max_age_secs != 0 && key_max_age_secs < 2 * key_reread_secs {
+            return Err(IdentityError::setting(
+                KEY_MAX_AGE_SECS_ENV,
+                format!(
+                    "is {key_max_age_secs}, which is below twice {KEY_REREAD_SECS_ENV} \
+                     ({key_reread_secs}), and one failed read would stop sign-in"
+                ),
+                format!(
+                    "Set {KEY_MAX_AGE_SECS_ENV} to {} or more, or to 0 for no limit, or lower \
+                     {KEY_REREAD_SECS_ENV}",
+                    2 * key_reread_secs
+                ),
+            ));
+        }
         let proxy = proxy(get)?;
         Ok(IdentityConfig {
             database,
@@ -541,7 +579,8 @@ impl IdentityConfig {
             session_idle_hours,
             session_max_hours,
             key_rotate_days: whole(get, KEY_ROTATE_DAYS_ENV, KEY_ROTATE_DAYS)?,
-            key_reread_secs: whole(get, KEY_REREAD_SECS_ENV, KEY_REREAD_SECS)?,
+            key_reread_secs,
+            key_max_age_secs,
             limits: Limits {
                 per_address,
                 shared,
@@ -889,6 +928,12 @@ mod tests {
         assert_eq!(c.clock_leeway_secs, 30);
         assert_eq!(c.key_rotate_days, 90);
         assert_eq!(c.key_reread_secs, 30);
+        assert_eq!(c.key_max_age_secs, KEY_MAX_AGE_SECS.default);
+        let age = |vars: &[(&str, &str)]| with(vars).unwrap().key_max_age_secs;
+        assert_eq!(age(&[(KEY_REREAD_SECS_ENV, "300")]), 900);
+        assert_eq!(age(&[(KEY_REREAD_SECS_ENV, "1")]), 10);
+        assert_eq!(age(&[(KEY_MAX_AGE_SECS_ENV, "0")]), 0, "no limit");
+        assert_eq!(age(&[(KEY_MAX_AGE_SECS_ENV, "60")]), 60);
         assert_eq!(c.deployment, "main");
         assert_eq!(c.audience(), "ordo-deployment:main");
         assert_eq!(c.listen.to_string(), "127.0.0.1:8082");
@@ -918,6 +963,8 @@ mod tests {
             (KEY_ROTATE_DAYS_ENV, "soon"),
             (KEY_REREAD_SECS_ENV, "0"),
             (KEY_REREAD_SECS_ENV, "301"),
+            (KEY_MAX_AGE_SECS_ENV, "59"),
+            (KEY_MAX_AGE_SECS_ENV, "3601"),
             (LISTEN_ENV, "nowhere"),
             (DEPLOYMENT_ENV, "Main"),
             (PROVISIONER_KEY_ENV, "abc"),

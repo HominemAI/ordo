@@ -836,7 +836,7 @@ impl CommandLogOps {
             .map_err(crate::executor::space_refusal)?;
         let (version, schema) = (&at.live.version, &at.live.fixture.schema);
         let listener = if run.is_empty() {
-            match crate::routines::keys_of_name(schema, routine).as_slice() {
+            match crate::listener_keys::keys_of_name(schema, routine).as_slice() {
                 [] => return Err(refused(undeclared(tenant, version, routine))),
                 [key, ..] => key.clone(),
             }
@@ -845,7 +845,7 @@ impl CommandLogOps {
                 .await
                 .map_err(crate::op_store_unavailable)?
                 .ok_or_else(|| not_dead(tenant, run))?;
-            if crate::routines::woken_by(schema, &letter.listener).is_none() {
+            if crate::listener_keys::woken_by(schema, &letter.listener).is_none() {
                 return Err(refused(undeclared(tenant, version, &letter.listener)));
             }
             letter.listener

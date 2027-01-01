@@ -346,6 +346,7 @@
     "crates/ordo-host/src/job_words.rs",
     "crates/ordo-host/src/lib.rs",
     "crates/ordo-host/src/link_password.rs",
+    "crates/ordo-host/src/listener_keys.rs",
     "crates/ordo-host/src/mail.rs",
     "crates/ordo-host/src/main.rs",
     "crates/ordo-host/src/member_access.rs",

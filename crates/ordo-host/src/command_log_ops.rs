@@ -11,15 +11,24 @@
 //! | [`ROUTINE_RUN`] | says whether one routine run committed | `ordo triggers show` |
 //! | [`PLAN_REVERT`] | shows what undoing one group would write | `ordo revert --dry-run` |
 //! | [`REVERT_GROUP`] | undoes one group, as new history | `ordo revert` |
+//! | [`REPLAY_DEAD_LETTERS`] | queues runs that gave up again | `ordo triggers replay` |
 //!
-//! All seven answer in the deployment's own space alone and name the tenant
+//! All eight answer in the deployment's own space alone and name the tenant
 //! in `$tenant`. The rules about the log are `ordo_exec`'s (`prune`,
 //! `triggers`, `undo`), which the workers call too.
 //!
 //! A prune destroys audit evidence for good, so it asks a reauth where
 //! deleting a tenant does (`platform_ops::families`). So do the revert and
 //! its plan: they change a tenant's data and show its values. Retiring a
-//! listener asks where a deploy does.
+//! listener asks where a deploy does, and so does a replay.
+//!
+//! **A replay** makes runs of a tenant's dead letters. A run keeps its key, so
+//! whatever happens it commits once, and a letter two callers replay is
+//! replayed by one of them. The letter goes, the run is queued and the
+//! deployment's record of who did it is stored in one transaction. The
+//! tenant's own stream has the record too. A letter whose routine the tenant's
+//! version does not declare stays, and so do a paused tenant's: their runs
+//! would be skipped, and the letters lost.
 //!
 //! **A revert** runs on the version and keys the tenant is served with
 //! (owner, 2026-12-29). Its plan is the same revert, rolled back, so a plan
@@ -66,6 +75,9 @@ pub const PLAN_REVERT: &str = "std.deployment.planRevert";
 /// `std.deployment.revertGroup($tenant, $group, $as?)`.
 pub const REVERT_GROUP: &str = "std.deployment.revertGroup";
 
+/// `std.deployment.replayDeadLetters($tenant, $run?, $routine?)`.
+pub const REPLAY_DEAD_LETTERS: &str = "std.deployment.replayDeadLetters";
+
 /// The op name on the record of a listener a person retired. Alerting keys
 /// off it, so it stays what it was when `ordo triggers` wrote it.
 pub const RETIRE_RECORD: &str = "ordo.triggers.deregister";
@@ -75,6 +87,9 @@ pub const PRUNE_ACT: &str = "command-log-pruned";
 pub const PLAN_REVERT_ACT: &str = "command-group-revert-shown";
 /// The act on the record of a revert.
 pub const REVERT_ACT: &str = "command-group-reverted";
+
+/// The act on the record of a dead letter that was replayed.
+pub const REPLAY_ACT: &str = "dead-letter-replayed";
 
 const FLOOR_FIELDS: [&str; 9] = [
     "tenant",
@@ -89,7 +104,7 @@ const FLOOR_FIELDS: [&str; 9] = [
 ];
 
 ordo_api::op_enum! {
-    /// The seven ops. [`LogOp::spec`] and `execute` match on it with no
+    /// The eight ops. [`LogOp::spec`] and `execute` match on it with no
     /// catch-all, and a test holds [`LogOp::ALL`] equal to the family's rows
     /// (`platform_ops::families`), so an op with no spec or no arm is caught.
     enum LogOp {
@@ -100,6 +115,7 @@ ordo_api::op_enum! {
         RoutineRun => ROUTINE_RUN,
         PlanRevert => PLAN_REVERT,
         RevertGroup => REVERT_GROUP,
+        ReplayDeadLetters => REPLAY_DEAD_LETTERS,
     }
 }
 
@@ -167,6 +183,12 @@ impl LogOp {
                 fields.extend(["entry", "hash", "by", "as", "unverified"]);
                 OpKind::Write
             }
+            LogOp::ReplayDeadLetters => {
+                params.push(param("run", text(512), false));
+                params.push(param("routine", text(128), false));
+                fields.extend(["tenant", "replayed", "left", "otherTrigger", "by"]);
+                OpKind::Write
+            }
         };
         OpSpec {
             name: self.name().to_string(),
@@ -191,7 +213,7 @@ impl LogOp {
     }
 }
 
-/// The seven ops' specs.
+/// The eight ops' specs.
 pub fn specs() -> Vec<OpSpec> {
     LogOp::ALL.into_iter().map(LogOp::spec).collect()
 }
@@ -220,7 +242,7 @@ impl Standing {
     }
 }
 
-/// What the seven ops need.
+/// What the eight ops need.
 pub struct CommandLogOps {
     /// The deployment's own database: the tenants, and the queued runs.
     pub control: Pool,
@@ -260,7 +282,7 @@ fn invalid(message: impl Into<String>) -> ExecError {
 }
 
 impl CommandLogOps {
-    /// Run one of the seven for `caller`, the principal the door proved.
+    /// Run one of the eight for `caller`, the principal the door proved.
     pub async fn execute(
         &self,
         name: &str,
@@ -302,6 +324,7 @@ impl CommandLogOps {
             LogOp::RoutineRun => vec![self.run(&pool, &tenant, bound).await?],
             LogOp::PlanRevert => vec![self.plan_revert(&pool, &tenant, bound, caller).await?],
             LogOp::RevertGroup => vec![self.revert(&tenant, bound, caller).await?],
+            LogOp::ReplayDeadLetters => vec![self.replay(&tenant, bound, caller).await?],
         };
         Ok(ExecResult {
             position: None,
@@ -451,20 +474,9 @@ impl CommandLogOps {
 
     /// One act, on the deployment's own security stream alone.
     fn record_here(&self, act: &'static str, caller: &str, detail: String, at: u64) {
-        let Some(stream) = self.stream.as_deref() else {
-            return;
-        };
-        crate::enrolment::record(
-            stream,
-            &crate::enrolment::Act {
-                act,
-                detail,
-                by: Some(caller),
-                tenant: None,
-                deployment: true,
-                at,
-            },
-        );
+        if let Some(stream) = self.stream.as_deref() {
+            observe_here(stream, act, caller, detail, at);
+        }
     }
 
     /// The version `tenant` is served with, for a revert or its plan. A
@@ -775,6 +787,175 @@ impl CommandLogOps {
     }
 }
 
+impl CommandLogOps {
+    /// Queue `$run`, or every dead letter of `$routine`, again.
+    async fn replay(
+        &self,
+        tenant: &SpaceId,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<Value, ExecError> {
+        use crate::direct_uses::clean;
+        let (run, routine) = (given(bound, "run"), given(bound, "routine"));
+        if run.is_empty() == routine.is_empty() {
+            return Err(invalid(
+                "give `$run`, the key of one run, or `$routine`, the name of a routine or a \
+                 triggered function whose dead letters are all replayed, and not both",
+            ));
+        }
+        let now = (self.now)();
+        let done = self.replay_letters(tenant, run, routine, caller, now).await;
+        if let Err(e) = &done {
+            let result = match e.code {
+                ErrorCode::SpaceUnavailable => "failed",
+                _ => "refused",
+            };
+            let asked = match run {
+                "" => format!("routine={}", clean(routine)),
+                _ => format!("run={}", clean(run)),
+            };
+            let words = format!("space={} {asked} result={result}", clean(&tenant.0));
+            self.record(REPLAY_ACT, tenant, caller, words, now);
+        }
+        done
+    }
+
+    async fn replay_letters(
+        &self,
+        tenant: &SpaceId,
+        run: &str,
+        routine: &str,
+        caller: &str,
+        now: u64,
+    ) -> Result<Value, ExecError> {
+        self.not_paused(tenant).await?;
+        let at = self
+            .spaces
+            .resolve_waking(&tenant.0)
+            .await
+            .map_err(crate::executor::space_refusal)?;
+        let (version, schema) = (&at.live.version, &at.live.fixture.schema);
+        let listener = if run.is_empty() {
+            match crate::routines::keys_of_name(schema, routine).as_slice() {
+                [] => return Err(refused(undeclared(tenant, version, routine))),
+                [key, ..] => key.clone(),
+            }
+        } else {
+            let letter = triggers::dead_letter_of(&self.control, tenant, run)
+                .await
+                .map_err(crate::op_store_unavailable)?
+                .ok_or_else(|| not_dead(tenant, run))?;
+            if crate::routines::woken_by(schema, &letter.listener).is_none() {
+                return Err(refused(undeclared(tenant, version, &letter.listener)));
+            }
+            letter.listener
+        };
+        let which = match run {
+            "" => triggers::Letters::Listener(&listener),
+            _ => triggers::Letters::Run(run),
+        };
+        let words = |d: &triggers::DeadLetter| {
+            use crate::direct_uses::clean;
+            format!(
+                "space={} run={} listener={} attempts={} dead_since={} result=queued",
+                clean(&tenant.0),
+                clean(&d.run_key),
+                clean(&d.listener),
+                d.attempts,
+                d.at
+            )
+        };
+        // The deployment's record is in the database the letters are in, so
+        // it commits with the replay.
+        let entries = |all: &Vec<triggers::DeadLetter>| {
+            let recorder = ordo_secevent::Recorder::default();
+            for d in all {
+                observe_here(&recorder, REPLAY_ACT, caller, words(d), now);
+            }
+            recorder.drain_all(Timestamp(now))
+        };
+        let limit = crate::settings_declared::TRIGGERS_REPLAY_ROWS.checked();
+        let done = triggers::replay_dead_letters(&self.control, tenant, which, limit, &entries)
+            .await
+            .map_err(crate::op_store_unavailable)?;
+        if done.letters.is_empty() && !run.is_empty() {
+            // Another caller was first.
+            return Err(not_dead(tenant, run));
+        }
+        if let Some(stream) = self.stream.as_deref().filter(|_| tenant.0 != self.home) {
+            for d in &done.letters {
+                crate::enrolment::record(
+                    stream,
+                    &crate::enrolment::Act {
+                        act: REPLAY_ACT,
+                        detail: words(d),
+                        by: Some(caller),
+                        tenant: Some(&tenant.0),
+                        deployment: false,
+                        at: now,
+                    },
+                );
+            }
+        }
+        // Letters of a trigger the routine had before are not replayed, and
+        // the answer says that there are some.
+        let other = match run {
+            "" => triggers::dead_letters(&self.control, tenant)
+                .await
+                .map_err(crate::op_store_unavailable)?
+                .iter()
+                .filter(|d| d.listener != listener && triggers::name_in_key(&d.listener) == routine)
+                .count(),
+            _ => 0,
+        };
+        Ok(json!({
+            "tenant": tenant.0,
+            "replayed": done.letters.iter().map(|d| json!({
+                "run": d.run_key,
+                "attempts": d.attempts,
+                "at": d.at,
+                "reason": d.reason,
+            })).collect::<Vec<_>>(),
+            "left": done.left,
+            "otherTrigger": other,
+            "by": caller,
+        }))
+    }
+
+    /// The pause gate, asked of the registry too: this replica may not have
+    /// heard of a pause yet, and a run queued for a paused tenant is skipped.
+    async fn not_paused(&self, tenant: &SpaceId) -> Result<(), ExecError> {
+        let row = crate::tenants::present(&self.control, &tenant.0)
+            .await
+            .map_err(crate::op_store_unavailable)?;
+        if let Some(t) = row.filter(|t| t.state == crate::tenants::State::Paused) {
+            self.spaces
+                .hold_paused(crate::pause_state::PauseRecord::from(&t));
+        }
+        crate::pause::held(&self.spaces, &tenant.0)
+    }
+}
+
+fn not_dead(tenant: &SpaceId, run: &str) -> ExecError {
+    ExecError::new(
+        ErrorCode::NotFound,
+        format!(
+            "run `{run}` of `{tenant}` is not in the dead letters. It was never there, or it was \
+             replayed already. Nothing was changed. std.deployment.routineRun (`ordo triggers \
+             show`) says where the run is"
+        ),
+    )
+}
+
+fn undeclared(tenant: &SpaceId, version: &str, what: &str) -> String {
+    format!(
+        "`{tenant}` is served version {version}, which declares no routine and no triggered \
+         function for `{what}`. It was removed or renamed, or its trigger changed, so a replay \
+         would run nothing. Nothing was changed. Deploy a version that declares it, or leave the \
+         dead letter as the record"
+    )
+}
+
 /// The policy a prune follows, with the deployment's undo horizon. The boot
 /// has already refused a horizon that does not read.
 fn policy() -> Result<LogPolicy, ExecError> {
@@ -833,6 +1014,27 @@ enum RevertStop {
     /// The tenant is paused, or this node cannot serve it.
     Space(ExecError),
     Revert(RevertFailure),
+}
+
+/// One act for the deployment's stream, into `stream`.
+fn observe_here(
+    stream: &ordo_secevent::Recorder,
+    act: &'static str,
+    caller: &str,
+    detail: String,
+    at: u64,
+) {
+    crate::enrolment::record(
+        stream,
+        &crate::enrolment::Act {
+            act,
+            detail,
+            by: Some(caller),
+            tenant: None,
+            deployment: true,
+            at,
+        },
+    );
 }
 
 /// One act on `tenant`'s log, as the entries of the tenant's own security

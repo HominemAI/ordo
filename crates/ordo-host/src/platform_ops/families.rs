@@ -668,6 +668,10 @@ impl Family {
                     read(command_log_ops::ROUTINE_RUN, Owner),
                     write(command_log_ops::PLAN_REVERT, Owner, DeletingTenant),
                     write(command_log_ops::REVERT_GROUP, Owner, DeletingTenant),
+                    // The deployed routine runs again, as it would have:
+                    // no value is shown and nothing is destroyed, so it
+                    // asks where retiring a listener does.
+                    write(command_log_ops::REPLAY_DEAD_LETTERS, Owner, Deploying),
                 ];
                 OPS
             }

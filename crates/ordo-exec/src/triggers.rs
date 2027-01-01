@@ -814,13 +814,16 @@ pub async fn runs_losing(pool: &Pool) -> Result<u64, PoolError> {
     Ok(n.unwrap_or(0))
 }
 
-/// Move the run to the dead letters, saying how many attempts it had.
+/// Move the run to the dead letters, saying how many attempts it had: these,
+/// and those before it was last replayed.
 pub fn dead_letter(attempts: i32, reason: &str) -> Settle {
     Settle::Take {
         insert: format!(
             "INSERT INTO \"$deadletters\" \
-               (\"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", \"at\", \"reason\") \
-             SELECT \"space\", \"run_key\", \"listener\", \"payload\", {attempts}, {DB_NOW}, {} \
+               (\"space\", \"run_key\", \"listener\", \"payload\", \"attempts\", \"claims\", \
+                \"at\", \"reason\") \
+             SELECT \"space\", \"run_key\", \"listener\", \"payload\", \
+                    {attempts} + \"before_replay\", \"attempts\", {DB_NOW}, {} \
              FROM \"gone\" ON CONFLICT (\"space\", \"run_key\") DO NOTHING",
             sql_lit(reason)
         ),
@@ -968,8 +971,12 @@ async fn dead_letters_where(
              FROM \"$deadletters\" WHERE {condition} ORDER BY \"at\", \"run_key\""
         ))
         .await?;
-    Ok(rows
-        .iter()
+    Ok(letters_of(space, &rows))
+}
+
+/// Rows of run key, listener, attempts, time and reason.
+fn letters_of(space: &SpaceId, rows: &[Vec<Option<String>>]) -> Vec<DeadLetter> {
+    rows.iter()
         .filter_map(|r| {
             Some(DeadLetter {
                 space: space.clone(),
@@ -980,7 +987,118 @@ async fn dead_letters_where(
                 reason: r.get(4)?.clone()?,
             })
         })
-        .collect())
+        .collect()
+}
+
+/// Which dead letters of a tenant a replay takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Letters<'a> {
+    /// The one of this run.
+    Run(&'a str),
+    /// Every one under this listener key, the oldest first.
+    Listener(&'a str),
+}
+
+impl Letters<'_> {
+    fn condition(&self, space: &SpaceId) -> String {
+        let (column, value) = match self {
+            Letters::Run(key) => ("run_key", key),
+            Letters::Listener(key) => ("listener", key),
+        };
+        format!(
+            "\"space\" = {} AND \"{column}\" = {}",
+            sql_lit(&space.0),
+            sql_lit(value)
+        )
+    }
+}
+
+/// The dead letter of one run, if it has one.
+pub async fn dead_letter_of(
+    pool: &Pool,
+    space: &SpaceId,
+    run_key: &str,
+) -> Result<Option<DeadLetter>, PoolError> {
+    let which = Letters::Run(run_key).condition(space);
+    Ok(dead_letters_where(pool, space, &which)
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// What [`replay_dead_letters`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replayed {
+    /// The letters that are runs again, as they were.
+    pub letters: Vec<DeadLetter>,
+    /// How many that were asked for are still dead letters: past `limit`.
+    pub left: u64,
+}
+
+/// **Queue dead-lettered runs again**, up to `limit` of them, due at once.
+///
+/// The letter goes and the run comes in one transaction, which locks the
+/// letter, so of 2 callers one replays it and the other finds nothing. The
+/// run keeps its key, and so its correlation ([`run_correlation`]): if an
+/// execution of it ever commits, no other can.
+///
+/// It gets all its attempts and rounds again. What it had is kept in
+/// `before_replay`, which the next dead letter adds ([`dead_letter`]).
+///
+/// `record` makes the security entries of the act from the letters taken.
+/// They commit with it, in `pool`'s database.
+pub async fn replay_dead_letters(
+    pool: &Pool,
+    space: &SpaceId,
+    which: Letters<'_>,
+    limit: u64,
+    record: crate::undo::RecordOf<'_, Vec<DeadLetter>>,
+) -> Result<Replayed, PoolError> {
+    let condition = which.condition(space);
+    let tx = pool.begin().await?;
+    let rows = tx
+        .rows(&format!(
+            "WITH \"picked\" AS MATERIALIZED ( \
+               SELECT \"space\", \"run_key\" FROM \"$deadletters\" WHERE {condition} \
+               ORDER BY \"at\", \"run_key\" LIMIT {limit} FOR UPDATE), \
+             \"gone\" AS ( \
+               DELETE FROM \"$deadletters\" AS d USING \"picked\" AS p \
+               WHERE d.\"space\" = p.\"space\" AND d.\"run_key\" = p.\"run_key\" \
+               RETURNING d.*), \
+             \"queued\" AS ( \
+               INSERT INTO \"$triggerruns\" \
+                 (\"space\", \"run_key\", \"listener\", \"payload\", \"next_attempt\", \
+                  \"attempts\", \"spared\", \"before_replay\") \
+               SELECT \"space\", \"run_key\", \"listener\", \"payload\", {DB_NOW}, \
+                      greatest(\"claims\", \"attempts\"), greatest(\"claims\", \"attempts\"), \
+                      \"attempts\" \
+               FROM \"gone\" ON CONFLICT (\"space\", \"run_key\") DO NOTHING) \
+             SELECT \"run_key\", \"listener\", \"attempts\", \"at\", \"reason\" \
+             FROM \"gone\" ORDER BY \"at\", \"run_key\""
+        ))
+        .await?;
+    let letters = letters_of(space, &rows);
+    if letters.is_empty() {
+        return Ok(Replayed { letters, left: 0 });
+    }
+    let left = tx
+        .rows(&format!(
+            "SELECT count(*) FROM \"$deadletters\" WHERE {condition}"
+        ))
+        .await?;
+    let left = left
+        .first()
+        .and_then(|r| r.first()?.as_deref()?.parse().ok())
+        .unwrap_or(0);
+    tx.append_security_entries(&record(&letters))
+        .await
+        .map_err(|e| {
+            PoolError::db(format!(
+                "the record could not be written, so nothing was replayed: {e}"
+            ))
+        })?;
+    tx.commit().await?;
+    Ok(Replayed { letters, left })
 }
 
 // ── the listener cursor: reading history forward ─────────────────────────
@@ -1373,6 +1491,15 @@ impl ClockRoutine {
     /// schedule.
     pub fn key(&self) -> String {
         format!("routine:{}", self.routine)
+    }
+}
+
+/// The name of the routine or function in a listener key: of
+/// [`ClockRoutine::key`], or else of [`Listener::key`].
+pub fn name_in_key(key: &str) -> &str {
+    match key.strip_prefix("routine:") {
+        Some(name) if !name.contains('.') => name,
+        _ => key.split(':').next().unwrap_or_default(),
     }
 }
 

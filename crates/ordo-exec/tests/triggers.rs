@@ -1074,3 +1074,107 @@ async fn a_cursor_that_counted_rows_is_read_as_one() {
     let b = batches(&pool).await;
     assert!(!b[0].1.contains("task_4"), "{b:?}");
 }
+
+/// Give up on the one queued run, at its first attempt here.
+async fn give_up(pool: &Pool) -> i32 {
+    let once = Retries {
+        max_attempts: 1,
+        ..Retries::default()
+    };
+    let runs = triggers::claim_runs(&replica(), pool, 10, &[])
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    let (run, lease) = &runs[0];
+    assert!(triggers::past_last_attempt(lease.claim(), &once).is_none());
+    let how = triggers::settle_failed(lease.claim(), "it blew up", &once);
+    assert_eq!(lease.settle(pool, &how).await.unwrap(), Settled::Done);
+    run.attempts
+}
+
+/// A replayed run is the same run: its key and payload stay, its attempts
+/// begin again, and its next dead letter counts the ones before. The fence of
+/// its claims never goes down, so a claim from before the replay settles
+/// nothing after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_run_begins_again_and_its_dead_letters_add_up() {
+    let pool = pool("ordo_trig_replay").await;
+    pool.rows(&format!(
+        "INSERT INTO \"$triggerruns\" (\"space\", \"run_key\", \"listener\", \"payload\") \
+         VALUES ({}, 'clock-1:tally@v1', 'routine:tally', 'the payload')",
+        ordo_exec::sql_lit(&space().0)
+    ))
+    .await
+    .unwrap();
+    let none = |_: &Vec<triggers::DeadLetter>| Vec::new();
+    for given_up in 1..=3 {
+        assert_eq!(give_up(&pool).await, 1, "each replay begins at attempt 1");
+        let dead = triggers::dead_letters(&pool, &space()).await.unwrap();
+        assert_eq!((dead.len(), dead[0].attempts), (1, given_up));
+        let which = triggers::Letters::Run("clock-1:tally@v1");
+        let space = space();
+        let (a, b) = tokio::join!(
+            triggers::replay_dead_letters(&pool, &space, which, 10, &none),
+            triggers::replay_dead_letters(&pool, &space, which, 10, &none),
+        );
+        let taken = a.unwrap().letters.len() + b.unwrap().letters.len();
+        assert_eq!(taken, 1, "one of 2 callers replays it");
+        let row = pool
+            .rows("SELECT \"payload\", \"attempts\", \"spared\" FROM \"$triggerruns\"")
+            .await
+            .unwrap();
+        let claims = Some(given_up.to_string());
+        assert_eq!(
+            row,
+            [vec![Some("the payload".into()), claims.clone(), claims]]
+        );
+        let dead = triggers::dead_letters(&pool, &space).await.unwrap();
+        assert!(dead.is_empty(), "{dead:?}");
+    }
+}
+
+/// Every dead letter of one routine, the oldest first, up to the limit. Those
+/// of other routines and other tenants stay, and a record that cannot be
+/// written keeps them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_takes_one_routines_letters_up_to_its_limit() {
+    let pool = pool("ordo_trig_replay_many").await;
+    let home = ordo_exec::sql_lit(&space().0);
+    for (space, key, listener, at) in [
+        (&*home, "c", "routine:tally", 3),
+        (&*home, "a", "routine:tally", 1),
+        (&*home, "b", "routine:tally", 2),
+        (&*home, "d", "routine:other", 0),
+        ("'elsewhere'", "a", "routine:tally", 0),
+    ] {
+        pool.rows(&format!(
+            "INSERT INTO \"$deadletters\" (\"space\", \"run_key\", \"listener\", \"payload\", \
+               \"attempts\", \"at\", \"reason\") \
+             VALUES ({space}, '{key}', '{listener}', 'p', 5, {at}, 'why')"
+        ))
+        .await
+        .unwrap();
+    }
+    let which = triggers::Letters::Listener("routine:tally");
+    let none = |_: &Vec<triggers::DeadLetter>| Vec::new();
+    let keys = |r: &triggers::Replayed| -> Vec<String> {
+        r.letters.iter().map(|d| d.run_key.clone()).collect()
+    };
+    let first = triggers::replay_dead_letters(&pool, &space(), which, 2, &none)
+        .await
+        .unwrap();
+    assert_eq!(
+        (keys(&first), first.left),
+        (vec!["a".into(), "b".into()], 1)
+    );
+    let rest = triggers::replay_dead_letters(&pool, &space(), which, 2, &none)
+        .await
+        .unwrap();
+    assert_eq!((keys(&rest), rest.left), (vec!["c".into()], 0));
+    assert_eq!(run_count(&pool).await, 3);
+    let left = pool
+        .rows("SELECT \"space\", \"run_key\" FROM \"$deadletters\"")
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 2, "{left:?}");
+}

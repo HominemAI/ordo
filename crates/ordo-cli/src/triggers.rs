@@ -1,13 +1,14 @@
-//! `ordo triggers` — see the listener cursors a space holds, retire one, and
-//! look a run up by its key.
+//! `ordo triggers` — see the listener cursors a space holds, retire one, look
+//! a run up by its key, and replay the runs that gave up.
 //!
 //! ```text
 //! ordo triggers ls          --space <spc> --host <h> --home <s>
 //! ordo triggers deregister  --space <spc> --listener <name> [--force] --host <h> --home <s>
 //! ordo triggers show        --space <spc> --run <key> --host <h> --home <s>
+//! ordo triggers replay      --space <spc> (--run <key> | --routine <name>) --host <h> --home <s>
 //! ```
 //!
-//! All three go through the door, to `ordo_host::command_log_ops`: the
+//! All four go through the door, to `ordo_host::command_log_ops`: the
 //! server finds the space's database and knows what it serves. `--space`
 //! names the tenant and `--home` (or `ORDO_SPACE`) the deployment's own
 //! space.
@@ -49,7 +50,9 @@
 //! subject is the person signed in at the door.
 
 use ordo_exec::triggers::DEREGISTERED_ACTION;
-use ordo_host::command_log_ops::{LOG_CONSUMERS, RETIRE_LISTENER, ROUTINE_RUN};
+use ordo_host::command_log_ops::{
+    LOG_CONSUMERS, REPLAY_ACT, REPLAY_DEAD_LETTERS, RETIRE_LISTENER, ROUTINE_RUN,
+};
 use serde_json::{json, Value};
 
 use crate::deployment::{tenant_door, Flags, Outcome};
@@ -58,9 +61,11 @@ use crate::signin::utc;
 const USAGE: &str = "ordo triggers ls --space <spc> --host <h> --home <s>\n\
                      ordo triggers deregister --space <spc> --listener <name> [--force] \
                      --host <h> --home <s>\n\
-                     ordo triggers show --space <spc> --run <key> --host <h> --home <s>\n";
+                     ordo triggers show --space <spc> --run <key> --host <h> --home <s>\n\
+                     ordo triggers replay --space <spc> (--run <key> | --routine <name>) \
+                     --host <h> --home <s>\n";
 
-/// `ordo triggers <ls | deregister | show>`. The subcommand is `flags.positional[0]`.
+/// `ordo triggers <ls | deregister | show | replay>`. The subcommand is `flags.positional[0]`.
 pub async fn run(flags: Flags) -> Outcome {
     let Some(sub) = flags.positional.first().cloned() else {
         return Outcome::usage(USAGE.into());
@@ -71,6 +76,7 @@ pub async fn run(flags: Flags) -> Outcome {
         "ls" => ls(flags).await,
         "deregister" => deregister(flags).await,
         "show" => show(flags).await,
+        "replay" => replay(flags).await,
         other => Err(Outcome::usage(format!(
             "unknown `ordo triggers` subcommand `{other}`\n{USAGE}"
         ))),
@@ -78,7 +84,7 @@ pub async fn run(flags: Flags) -> Outcome {
     done.unwrap_or_else(|refused| refused)
 }
 
-/// The rows of one of the three ops, for the tenant `--space` names, whose
+/// The rows of one of the four ops, for the tenant `--space` names, whose
 /// name goes in beside `params`.
 async fn ask(
     flags: &Flags,
@@ -208,6 +214,70 @@ async fn show(flags: Flags) -> Result<Outcome, Outcome> {
     })
 }
 
+/// `ordo triggers replay`: queue dead-lettered runs again. Exit 0 when they
+/// are queued, and when the routine has none.
+async fn replay(flags: Flags) -> Result<Outcome, Outcome> {
+    only(&flags, &["--run", "--routine"])?;
+    let (run, routine) = (flags.named_value("--run"), flags.named_value("--routine"));
+    let params = match (run, routine) {
+        (Some(run), None) => json!({ "run": run }),
+        (None, Some(routine)) => json!({ "routine": routine }),
+        _ => {
+            return Err(Outcome::usage(format!(
+                "give `--run <key>` for one run, or `--routine <name>` for every dead letter of \
+                 a routine, and not both\n{USAGE}"
+            )))
+        }
+    };
+    let rows = ask(&flags, REPLAY_DEAD_LETTERS, params, true).await?;
+    Ok(Outcome::ok(replayed(
+        &rows.first().cloned().unwrap_or_default(),
+    )))
+}
+
+/// What `ordo triggers replay` prints for the op's answer.
+fn replayed(row: &Value) -> String {
+    let letters = row["replayed"].as_array().cloned().unwrap_or_default();
+    let mut out = format!("space     {}\n", text(&row["tenant"]));
+    if letters.is_empty() {
+        out.push_str("replayed  none: the routine has no dead letters\n");
+    }
+    for d in &letters {
+        out.push_str(&format!(
+            "REPLAYED  {}. It gave up after {} attempt(s), {}: {}\n",
+            text(&d["run"]),
+            number(&d["attempts"]),
+            utc(number(&d["at"])),
+            text(&d["reason"])
+        ));
+    }
+    if number(&row["left"]) > 0 {
+        out.push_str(&format!(
+            "LEFT      {} more. One call replays at most {} (set on the deployment). Run this \
+             again\n",
+            number(&row["left"]),
+            ordo_host::settings_declared::TRIGGERS_REPLAY_ROWS.name,
+        ));
+    }
+    if number(&row["otherTrigger"]) > 0 {
+        out.push_str(&format!(
+            "NOT RUN   {} of a trigger the routine had before. The version the space is served \
+             does not declare it, so they stay dead letters\n",
+            number(&row["otherTrigger"])
+        ));
+    }
+    if !letters.is_empty() {
+        out.push_str(&format!(
+            "as        {}\naudit     recorded in the security streams of the space and of the \
+             deployment as `{REPLAY_ACT}`\n\
+             Each run is queued and has all its attempts again. `ordo triggers show` says \
+             whether it committed\n",
+            text(&row["by"])
+        ));
+    }
+    out
+}
+
 async fn ls(flags: Flags) -> Result<Outcome, Outcome> {
     only(&flags, &[])?;
     let all = ask(&flags, LOG_CONSUMERS, json!({}), false).await?;
@@ -262,4 +332,37 @@ async fn deregister(flags: Flags) -> Result<Outcome, Outcome> {
         },
         text(&row["by"]),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replay_names_each_run_and_what_is_left() {
+        let out = replayed(&json!({
+            "tenant": "acme", "left": 3, "otherTrigger": 1, "by": "usr_ada",
+            "replayed": [{
+                "run": "clock-3:tally@v1", "attempts": 5, "at": 1_800_000_000,
+                "reason": "division by zero",
+            }],
+        }));
+        for part in [
+            "space     acme",
+            "REPLAYED  clock-3:tally@v1. It gave up after 5 attempt(s), 2027-01-15 08:00:00Z: \
+             division by zero",
+            "LEFT      3 more",
+            "ORDO_TRIGGERS_REPLAY_ROWS",
+            "NOT RUN   1 of a trigger the routine had before",
+            "as        usr_ada",
+            REPLAY_ACT,
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+        let none = json!({ "tenant": "acme", "left": 0, "otherTrigger": 0, "replayed": [] });
+        assert_eq!(
+            replayed(&none),
+            "space     acme\nreplayed  none: the routine has no dead letters\n"
+        );
+    }
 }

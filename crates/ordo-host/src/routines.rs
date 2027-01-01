@@ -800,19 +800,56 @@ pub fn trigger_key(name: &str, trigger: &RoutineTrigger, domain: &str, version: 
     }
 }
 
+/// What a queued run is for, in the version its tenant is served.
+#[derive(Debug, Clone, Copy)]
+pub enum Woken<'a> {
+    Routine(&'a RoutineDecl),
+    Function(&'a ordo_syntax::FunctionDecl),
+}
+
+impl<'a> Woken<'a> {
+    pub fn name(&self) -> &'a str {
+        match self {
+            Woken::Routine(r) => &r.name.name,
+            Woken::Function(f) => &f.name.name,
+        }
+    }
+}
+
+/// The routine, or else the triggered function, of `schema` that runs for
+/// the listener key `listener`. `None`: it declares none, so such a run is
+/// not executed. No key has a version in it ([`trigger_key`]).
+pub fn woken_by<'a>(schema: &'a ordo_schema::Schema, listener: &str) -> Option<Woken<'a>> {
+    woken(schema)
+        .find(|(w, trigger)| key_in(schema, w.name(), trigger) == listener)
+        .map(|(w, _)| w)
+}
+
+/// The listener keys that wake the routine or function `name` of `schema`.
+pub fn keys_of_name(schema: &ordo_schema::Schema, name: &str) -> Vec<String> {
+    woken(schema)
+        .filter(|(w, _)| w.name() == name)
+        .map(|(_, trigger)| key_in(schema, name, trigger))
+        .collect()
+}
+
+fn key_in(schema: &ordo_schema::Schema, name: &str, trigger: &RoutineTrigger) -> String {
+    let domain = schema.domain.as_deref().unwrap_or_default();
+    trigger_key(name, trigger, domain, "")
+}
+
+fn woken(schema: &ordo_schema::Schema) -> impl Iterator<Item = (Woken<'_>, &RoutineTrigger)> {
+    let routines = schema.routines.iter();
+    let functions = schema.functions.iter();
+    routines
+        .map(|r| (Woken::Routine(r), &r.trigger))
+        .chain(functions.filter_map(|f| Some((Woken::Function(f), &f.trigger.as_ref()?.0))))
+}
+
 /// Everything a trigger wakes in `schema`, by name: its routines, then its
 /// triggered functions (increment 5).
 fn triggered(schema: &ordo_schema::Schema) -> impl Iterator<Item = (&str, &RoutineTrigger)> {
-    schema
-        .routines
-        .iter()
-        .map(|r| (r.name.name.as_str(), &r.trigger))
-        .chain(
-            schema
-                .functions
-                .iter()
-                .filter_map(|f| f.trigger.as_ref().map(|(t, _)| (f.name.name.as_str(), t))),
-        )
+    woken(schema).map(|(w, trigger)| (w.name(), trigger))
 }
 
 /// The function runner a triggered function's run goes to. Set once the
@@ -1502,24 +1539,20 @@ impl RoutineRunner {
     }
 
     /// One run of a routine in its tenant: what the supervisor's worker
-    /// does with each run it takes ([`RunHandler::handle`]). `active` is
-    /// the version the door serves; `pool` is the deployment's database,
-    /// where skips are recorded and notices queued. `start` is told when the
+    /// does with each run it takes ([`RunHandler::handle`]). `pool` is the
+    /// deployment's database, where skips are recorded and notices queued. `start` is told when the
     /// write has its connection and the body is next: a run still waiting for
     /// one has not begun.
     pub async fn run(
         &self,
         run: &Run,
         pool: &Pool,
-        active: &str,
         clock: &(dyn Fn() -> u64 + Send + Sync),
         start: Option<&Start>,
     ) -> Result<Ran, ordo_fault::Fail> {
         // **The tenant's own version** (`plan-versions.md` §1.10): the
         // run executes under the version its tenant is pinned to, and
-        // runs a routine only that version declares the same way. The
-        // listener key was made with the active version's name, so the
-        // pinned version's routines are keyed with it too.
+        // runs a routine only that version declares the same way.
         // A run queued before its tenant was deleted is dropped, not
         // retried: there is nothing left for it to run in (PR 59
         // finding).
@@ -1551,27 +1584,10 @@ impl RoutineRunner {
         })?;
         let live = bound.live.clone();
         let schema = &live.fixture.schema;
-        let domain = schema.domain.clone().unwrap_or_default();
-        let found = schema
-            .routines
-            .iter()
-            .find(|r| {
-                run_keys(r, &domain, active) == run.listener
-                    || run_keys(r, &domain, &live.version) == run.listener
-            })
-            .cloned();
         let now = clock();
+        let woken = woken_by(schema, &run.listener);
         // A triggered function (increment 5): the same gate, then its run.
-        let function = match &found {
-            Some(_) => None,
-            None => schema.functions.iter().find(|f| {
-                f.trigger.as_ref().is_some_and(|(t, _)| {
-                    trigger_key(&f.name.name, t, &domain, active) == run.listener
-                        || trigger_key(&f.name.name, t, &domain, &live.version) == run.listener
-                })
-            }),
-        };
-        if let Some(f) = function {
+        if let Some(Woken::Function(f)) = woken {
             let name = f.name.name.clone();
             if let Some(ran) = self.skip_paused(run, pool, &name, f.nopause, now).await? {
                 return Ok(ran);
@@ -1589,7 +1605,7 @@ impl RoutineRunner {
                 .await?;
             return Ok(Ran::Ended);
         }
-        let Some(routine) = found else {
+        let Some(Woken::Routine(routine)) = woken else {
             eprintln!(
                 "routine run {} in {}: the tenant's version {} declares no routine for \
                  `{}`; not run",
@@ -1599,6 +1615,7 @@ impl RoutineRunner {
                 .skip(run, pool, &run.listener, SKIP_UNDECLARED, now)
                 .await;
         };
+        let routine = routine.clone();
         let name = routine.name.name.clone();
         if let Some(ran) = self
             .skip_paused(run, pool, &name, routine.flags.nopause, now)
@@ -1824,10 +1841,7 @@ impl RunHandler for RoutineRunner {
         ctx: &'a WorkerCtx,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
-            let active = ctx.deployment.current().version.clone();
-            let ran = self
-                .run(run, &ctx.pool, &active, &|| ctx.now(), None)
-                .await?;
+            let ran = self.run(run, &ctx.pool, &|| ctx.now(), None).await?;
             ended(run, ctx, ran)
         })
     }
@@ -1840,10 +1854,7 @@ impl RunHandler for RoutineRunner {
         start: &'a Start,
     ) -> BoxFut<'a, Result<(), ordo_fault::Fail>> {
         Box::pin(async move {
-            let active = ctx.deployment.current().version.clone();
-            let ran = self
-                .run(run, &ctx.pool, &active, &|| ctx.now(), Some(start))
-                .await?;
+            let ran = self.run(run, &ctx.pool, &|| ctx.now(), Some(start)).await?;
             ended(run, ctx, ran)
         })
     }

@@ -656,3 +656,49 @@ fn show_finds_an_entry_a_newer_ordo_wrote() {
     );
     assert!(!out.report.contains("no time"), "{}", out.report);
 }
+
+/// A replay that would run nothing leaves the dead letter where it is, and
+/// says why. The program this door serves declares no routine.
+#[test]
+fn replay_refuses_what_would_run_nothing_and_keeps_the_dead_letter() {
+    let db = "ordo_triggers_replay_refused";
+    let pool = seed_runs(db);
+    let door = open(db);
+    sql(
+        &pool,
+        &format!(
+            "INSERT INTO \"$deadletters\" (\"space\", \"run_key\", \"listener\", \"payload\", \
+               \"attempts\", \"at\", \"reason\") \
+             VALUES ('{SPACE}', 'clock-3:tally@v1', 'routine:tally', 'b', 5, 1800000000, \
+               'division by zero')"
+        ),
+    );
+    for both_or_neither in [
+        &[][..],
+        &["--run", "clock-3:tally@v1", "--routine", "tally"][..],
+    ] {
+        let out = door.run("replay", both_or_neither);
+        assert_eq!(out.code, 2, "{}", out.report);
+        assert!(out.report.contains("--routine <name>"), "{}", out.report);
+    }
+    for named in [["--run", "clock-3:tally@v1"], ["--routine", "tally"]] {
+        let out = door.run("replay", &named);
+        assert_ne!(out.code, 0, "{}", out.report);
+        assert!(
+            out.report.contains("declares no routine"),
+            "{named:?}: {}",
+            out.report
+        );
+    }
+    let out = door.run("replay", &["--run", "clock-4:tally@v1"]);
+    assert_ne!(out.code, 0, "{}", out.report);
+    assert!(
+        out.report.contains("not in the dead letters"),
+        "{}",
+        out.report
+    );
+    let out = door.run_as(DEP_MANAGER, "replay", &["--run", "clock-3:tally@v1"]);
+    assert_ne!(out.code, 0, "a manager replays nothing: {}", out.report);
+    let out = door.show("clock-3:tally@v1");
+    assert!(out.report.contains("DEAD-LETTERED"), "{}", out.report);
+}

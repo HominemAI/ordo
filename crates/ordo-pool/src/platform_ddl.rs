@@ -140,6 +140,11 @@ CREATE TABLE IF NOT EXISTS \"$seccheckpoints\" ( \
 /// `$triggerruns_old_claims` finds the rows they claimed. It is empty once
 /// every replica claims by lease, and goes with `lease::adopt`.
 ///
+/// A replay moves a row of `$deadletters` back to `$triggerruns`. `claims` is
+/// how often the run had been claimed, which a replay goes on from, because
+/// the fence of a claim never goes down. `before_replay` is how many attempts
+/// it had, which its next dead letter adds.
+///
 /// `$triggerdrains` is how far each listener's batches have read its
 /// tenant's log. It is written in the batch's own transaction, and it stays
 /// when the batch fires, so a drain that starts from an older position adds
@@ -177,6 +182,7 @@ ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"claim_attempt\" int; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"spared\" int NOT NULL DEFAULT 0; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"lost\" int NOT NULL DEFAULT 0; \
 ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"rounds\" int NOT NULL DEFAULT 0; \
+ALTER TABLE \"$triggerruns\" ADD COLUMN IF NOT EXISTS \"before_replay\" int NOT NULL DEFAULT 0; \
 CREATE INDEX IF NOT EXISTS \"$triggerruns_rounds\" \
   ON \"$triggerruns\" (\"rounds\") WHERE \"rounds\" > 0; \
 CREATE INDEX IF NOT EXISTS \"$triggerruns_due\" \
@@ -193,7 +199,8 @@ CREATE TABLE IF NOT EXISTS \"$deadletters\" ( \
   \"at\" bigint NOT NULL, \
   \"reason\" text NOT NULL, \
   PRIMARY KEY (\"space\", \"run_key\") \
-)";
+); \
+ALTER TABLE \"$deadletters\" ADD COLUMN IF NOT EXISTS \"claims\" int NOT NULL DEFAULT 0";
 
 // From `ordo_exec::import`.
 /// The old-id to new-id mapping `migration.md` §3 requires.

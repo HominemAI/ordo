@@ -1778,7 +1778,7 @@ async fn a_recovering_target_lifts_its_own_quarantine() {
         events: Vec::new(),
     };
     let why = runner
-        .run(&run, &h.pool, "v", &|| 1, None)
+        .run(&run, &h.pool, &|| 1, None)
         .await
         .expect_err("the database is down");
     assert!(why.store_class().is_some(), "{why}");

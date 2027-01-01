@@ -170,7 +170,7 @@ pub(super) fn default_tenant_credential_is_answerable(provider: bool) -> Result<
 /// and refused naming `ORDO_TENANT_CREDENTIALS` when there is not.
 pub fn tenant_credentials(
     dir: Option<Arc<ordo_exec::creds::Dir>>,
-    own: Option<String>,
+    own: Option<ordo_exec::Password>,
 ) -> Arc<dyn ordo_exec::route::DbCredentials> {
     let inner: Arc<dyn ordo_exec::route::DbCredentials> = match dir {
         Some(dir) => dir,

@@ -18,7 +18,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tokio_postgres::{NoTls, SimpleQueryMessage};
+use tokio_postgres::SimpleQueryMessage;
 
 use crate::holders::{redact_sql, STATEMENT_HEAD};
 use crate::{sql_lit, PoolConfig};
@@ -179,10 +179,9 @@ async fn take(cfg: &PoolConfig, pool_app: Option<&str>) -> Result<String, String
         ..cfg.clone()
     };
     let (client, conn) = bounded
-        .pg_named(Some(Duration::from_secs(2)), Some("ordo: pool incident"))
-        .connect(NoTls)
+        .open(bounded.pg_named(Some(Duration::from_secs(2)), Some("ordo: pool incident")))
         .await
-        .map_err(|e| crate::driver_error(e).to_string())?;
+        .map_err(|e| e.to_string())?;
     let driver = tokio::spawn(async move {
         let _ = conn.await;
     });

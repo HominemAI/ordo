@@ -2276,7 +2276,7 @@ struct Switched(
 );
 
 impl ordo_exec::route::DbCredentials for Switched {
-    fn password(&self, label: &str) -> Result<Option<String>, String> {
+    fn password(&self, label: &str) -> Result<Option<ordo_exec::Password>, String> {
         match self.0.load(std::sync::atomic::Ordering::SeqCst) {
             true => self.1.password(label),
             false => Err(format!("no credential `{label}`")),

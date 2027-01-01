@@ -50,6 +50,7 @@ pub mod lease;
 pub mod metrics;
 pub mod nfc;
 pub mod nodes;
+mod password;
 pub mod platform_ddl;
 mod pool_error;
 mod replay;
@@ -59,6 +60,7 @@ pub mod stored_key;
 pub mod sync_pg;
 pub mod usage;
 
+pub use password::Password;
 pub use pool_error::{
     invalid_input_text, Cause, DbDetail, FaultClass, PoolError, SATURATED_MESSAGE,
 };
@@ -95,7 +97,10 @@ pub struct PoolConfig {
     /// cannot be a refusal. See `ORDO_PG_PASSWORD` in
     /// `ordo_host::runtime` for the posture and for why a connect failure
     /// that names authentication prints the variable's name.
-    pub password: Option<String>,
+    ///
+    /// One kept in a file is read again when the server refuses it, so a
+    /// rotated password needs no restart ([`Password`]).
+    pub password: Option<Password>,
     /// The DB-side concurrency bound. See the module doc for why this is
     /// a deliberate number and not "as many as ask".
     pub size: usize,
@@ -206,7 +211,7 @@ impl std::fmt::Debug for PoolConfig {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("db", &self.db)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password", &self.password)
             .field("size", &self.size)
             .field("acquire_timeout", &self.acquire_timeout)
             .field("schema", &self.schema)
@@ -231,7 +236,16 @@ impl PoolConfig {
             // `docker inspect`. Read through `ordo_env::secret`, the one reader of a secret
             // setting. A server refuses an unreadable file or both forms
             // at boot (`ordo_host::runtime`); here either reads as none.
-            password: ordo_env::secret("ORDO_PG_PASSWORD").ok().flatten(),
+            password: ordo_env::secret("ORDO_PG_PASSWORD")
+                .ok()
+                .flatten()
+                .map(|p| {
+                    Password::from_setting(
+                        "ORDO_PG_PASSWORD",
+                        &p,
+                        ordo_env::secret_again("ORDO_PG_PASSWORD"),
+                    )
+                }),
             // `ORDO_PG_POOL_SIZE` when it is set, and `min(cores, 8)`
             // otherwise.
             //
@@ -259,15 +273,12 @@ impl PoolConfig {
         }
     }
 
-    /// The dialer, for a caller that needs a connection the pool does not
-    /// own — [`crate::jobs::listen`]'s LISTEN socket, and the supervisor's
-    /// leadership lock. Both hold **session** state, and a session-scoped
-    /// thing on a pooled connection is a leak: `TxConn::commit` returns its
-    /// client to the idle list the moment a query finishes.
-    pub fn connect_config(&self) -> tokio_postgres::Config {
-        self.pg()
-    }
-
+    /// The options of a connection the pool does not own, for
+    /// [`PoolConfig::open`]: [`crate::jobs::listen`]'s LISTEN socket, and the
+    /// supervisor's leadership lock. Both hold **session** state, and a
+    /// session-scoped thing on a pooled connection is a leak:
+    /// `TxConn::commit` returns its client to the idle list the moment a
+    /// query finishes. No password is in them: `open` adds it.
     fn pg(&self) -> tokio_postgres::Config {
         self.pg_bounded(None)
     }
@@ -327,9 +338,6 @@ impl PoolConfig {
         if let Some(name) = application_name {
             c.application_name(name);
         }
-        if let Some(p) = &self.password {
-            c.password(p);
-        }
         c.host(&self.host)
             .port(self.port)
             .user(&self.user)
@@ -365,9 +373,6 @@ impl PoolConfig {
             // connection, so a slower dial would outlast the wait the caller
             // was promised anyway.
             .connect_timeout(self.acquire_timeout);
-        if let Some(p) = &self.password {
-            c.password(p);
-        }
         c
     }
 }
@@ -395,7 +400,7 @@ pub struct PoolLimits {
     /// Set as a session GUC in the dial options, so every pooled connection
     /// carries it from the moment it exists and no checkout can forget to
     /// apply it. `None` is no bound, which is what a session-scoped
-    /// connection outside the pool gets ([`PoolConfig::connect_config`]) and
+    /// connection outside the pool gets ([`PoolConfig::open`]) and
     /// what an operator sets for a migration window.
     ///
     /// The bound reaches everything that runs on a pooled connection,
@@ -908,10 +913,8 @@ async fn dial_named(
     application_name: Option<&str>,
 ) -> Result<Client, PoolError> {
     let (client, conn) = cfg
-        .pg_named(statement_timeout, application_name)
-        .connect(NoTls)
-        .await
-        .map_err(driver_error)?;
+        .open(cfg.pg_named(statement_timeout, application_name))
+        .await?;
     // The socket driver: one lightweight task per connection on the
     // shared runtime. It ends when the client drops.
     tokio::spawn(async move {

@@ -88,7 +88,7 @@ connection slot from a healthy one.
 | `ORDO_PG_USER` | **refuse** | |
 | `ORDO_PG_DB` | **refuse** | `ordo_conformance` is a test database's name |
 | `ORDO_PG_PORT` | default `5432` | |
-| `ORDO_PG_PASSWORD`, `ORDO_PG_PASSWORD_FILE` | optional | **the pool does not read `PGPASSWORD`**: `tokio-postgres` reads no environment at all. Prefer the `_FILE` form. Unset is legitimate (peer auth, a socket, an IAM sidecar). |
+| `ORDO_PG_PASSWORD`, `ORDO_PG_PASSWORD_FILE` | optional | **the pool does not read `PGPASSWORD`**: `tokio-postgres` reads no environment at all. Prefer the `_FILE` form: a changed password is then picked up with no restart (§2e). Unset is legitimate (peer auth, a socket, an IAM sidecar). |
 | `ORDO_PG_POOL_SIZE` | computed | `available_parallelism().clamp(2, 8)` |
 | `ORDO_PG_QUEUE_POOL_SIZE` | default `2`, `1` to `32` | connections each replica keeps apart to claim, renew and settle routine runs. They are on top of `ORDO_PG_POOL_SIZE`, so count them against the server's `max_connections`. Dialled when needed and closed when idle |
 | `ORDO_PG_ACQUIRE_TIMEOUT_MS` | default `2000` | `Saturated` is retryable by design, and a caller sees it as `503 server_busy` (§2a) |
@@ -477,6 +477,56 @@ binary itself speaks HTTP/1.1, so this is a setting on the proxy or ingress
 that terminates TLS: turn HTTP/2 on toward the browser. The SDK also keeps
 one set of sync feeds per person across tabs (a leader tab runs them), which
 helps on HTTP/1.1 but does not remove the limit.
+
+### §2e · Changing the database password without a restart
+
+Keep the password in a file, and do these in order:
+
+1. **Put the new password in the file** that `ORDO_PG_PASSWORD_FILE` names.
+   Nothing happens yet. Running servers use the old password until Postgres
+   refuses it.
+2. **Wait until every server sees the new file.** A Kubernetes secret mount
+   can take a minute or two.
+3. **Change it in Postgres**: `ALTER ROLE ordo PASSWORD '...'`. The old
+   password stops working at once, so there is nothing to remove later.
+
+When Postgres refuses the password, Ordo reads the file again. If it changed,
+Ordo tries that connection once more with the new password and keeps it. The
+request waits for one extra connection and does not fail. Each server logs
+one line saying it picked up the new password, and never the password.
+
+- **Open connections stay open.** Postgres checks a password only when a
+  connection is made.
+- **After a leak, close them too.** The old password may have been used to
+  open some. As a superuser, after step 3:
+  `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'ordo';`
+  Ordo connects again. Statements running at that moment fail.
+- **If step 3 comes first**, new connections fail until the file changes. No
+  restart is needed then either.
+- **A server that starts between steps 1 and 3** reads the new password, is
+  refused and does not boot. Start it again after step 3.
+- **A wrong password is not tried in a loop.** Connections refused together
+  cause one read of the file, and each is tried at most once more. If the
+  file cannot be read, Ordo keeps the password it has and logs that once.
+
+**A password in `ORDO_PG_PASSWORD` cannot change without a restart.** A
+process's variables are fixed when it starts. At the first refusal the log
+says so and names `ORDO_PG_PASSWORD_FILE`. Moving to the file form takes one
+restart.
+
+**How the file is mounted matters.** Mount the directory, not the one file. A
+Kubernetes `subPath` mount never updates, and a single file mounted into a
+container keeps showing the old file when it is replaced rather than
+written in place.
+
+| Password | No restart needed |
+|---|---|
+| The deployment's own database, and every tenant database under `$deployment` | yes, with `ORDO_PG_PASSWORD_FILE` |
+| A tenant database under its own label | yes: change the label's file in `ORDO_TENANT_CREDENTIALS_DIR`. A file that was empty at boot needs a restart |
+| The console's database, when you run the console yourself | yes, with `ORDO_CONSOLE_DATABASE_URL_FILE`. Only the password is read again |
+| The console's database, in the one image | no: the console gets a copy of the file when it starts |
+| The identity service's database | no |
+| A bucket's key pair | no |
 
 ### Images, and pulling by digest
 
@@ -1064,7 +1114,7 @@ password of its own. The answer is for the deployment's own cluster: point
 `ORDO_PG_TENANT_HOST` at another server and name a credential of its own in
 `ORDO_PG_TENANT_CREDENTIAL`, or that server is sent this deployment's
 password. A directory with wider modes than `0600`/`0700` still refuses the
-boot. If a tenant's database cannot be read, the door prints one `door:` line
+boot. A label's password file can be changed with no restart (§2e). If a tenant's database cannot be read, the door prints one `door:` line
 naming it and, for an authentication failure, the variable to set.
 Live updates reach a tenant's own database because the server listens on that
 database. A listener is one server connection, and Postgres cannot listen to two databases on one, so the server

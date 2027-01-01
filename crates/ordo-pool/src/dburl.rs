@@ -10,7 +10,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::PoolConfig;
+use crate::{Password, PoolConfig};
 
 /// What is wrong with a connection string.
 #[derive(Debug)]
@@ -67,7 +67,7 @@ pub fn parse_database_url(url: &str, size: usize) -> Result<PoolConfig, Database
         db,
         password: parsed
             .get_password()
-            .map(|p| String::from_utf8_lossy(p).into_owned()),
+            .map(|p| Password::from(String::from_utf8_lossy(p).into_owned())),
         size,
         acquire_timeout: Duration::from_secs(2),
         // A connection string names a database of a service's own (the
@@ -75,6 +75,32 @@ pub fn parse_database_url(url: &str, size: usize) -> Result<PoolConfig, Database
         // deployment's schema setting does not reach it.
         schema: crate::DEFAULT_SCHEMA.to_string(),
     })
+}
+
+/// `cfg`, read from the connection string in the secret setting `name`, with
+/// its password read from the setting's file again when the server refuses
+/// it. Only the password follows the file: another host, database or user in
+/// it waits for a restart. Unchanged when the setting is not in the file form.
+pub fn follow_password(
+    cfg: PoolConfig,
+    name: &'static str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> PoolConfig {
+    let read = ordo_env::secret_again_from(name, get).map(|read| {
+        move || {
+            parse_database_url(&read().map_err(|e| e.to_string())?, 1)
+                .map_err(|e| format!("what it holds {e}"))?
+                .password
+                .map(|p| p.to_string())
+                .ok_or_else(|| "the connection string in it has no password".to_string())
+        }
+    });
+    PoolConfig {
+        password: cfg
+            .password
+            .map(|p| p.followed(format!("{name}_FILE"), read)),
+        ..cfg
+    }
 }
 
 /// Whether two settings name the same database: the same name, on the same
@@ -105,7 +131,7 @@ mod tests {
             (a.host.as_str(), a.port, a.user.as_str(), a.db.as_str()),
             ("db", 5433, "svc", "ordo_x")
         );
-        assert_eq!(a.password.as_deref(), Some("pw"));
+        assert_eq!(a.password, Some("pw".into()));
         let b = parse_database_url("host=/tmp user=svc dbname=x", 3).unwrap();
         assert_eq!((b.host.as_str(), b.port), ("/tmp", 5432));
         assert!(matches!(

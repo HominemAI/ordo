@@ -6,6 +6,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use ordo_identity::clock::Clock;
 use ordo_identity::deployment_token::{self, Expect};
 use ordo_identity_service::audit;
@@ -13,6 +14,7 @@ use ordo_identity_service::commands;
 use ordo_identity_service::config::*;
 use ordo_identity_service::keys::{all_token_kids, ACTIVATE_AFTER_SECS, RETIRE_AFTER_SECS};
 use ordo_identity_service::Service;
+use serde_json::Value;
 use support::*;
 
 /// Far over a notice, and far under [`RARELY`]: what arrives in it was heard.
@@ -23,7 +25,7 @@ const RARELY: (&str, &str) = (KEY_REREAD_SECS_ENV, "300");
 
 /// The key ids a service publishes now, sorted.
 fn published(svc: &Service) -> Vec<String> {
-    let mut kids: Vec<String> = svc.keys().jwks()["keys"]
+    let mut kids: Vec<String> = svc.keys().jwks().unwrap()["keys"]
         .as_array()
         .unwrap()
         .iter()
@@ -98,10 +100,11 @@ async fn rotate_now_from_a_host_command_reaches_the_running_service() {
     let command = reboot(&h.vars, &h.clock).await.expect("the command boots");
     let (code, out) = commands::run(&command, &args(&["rotate-keys", "--now"]), "tester").await;
     assert_eq!(code, 0, "{out}");
-    // What it says is what the settings make true: 300 and the 600 of the
-    // key set's `max-age`.
-    assert!(out.contains("within 300 seconds"), "{out}");
-    assert!(out.contains("accepted 900 seconds from now"), "{out}");
+    // What it says is what the settings make true: a limit of 3 times 300,
+    // the 600 between 2 fetches of a door, and the 5 one may take.
+    assert!(out.contains("again within 600 seconds"), "{out}");
+    assert!(out.contains("publishing within 900 seconds"), "{out}");
+    assert!(out.contains("accepted 1505 seconds from now"), "{out}");
 
     caught_up(&h.svc).await;
     let after = h.svc.token(&s.secret, AUD).await.unwrap();
@@ -309,4 +312,77 @@ async fn a_rotated_database_password_reaches_the_service_and_its_listener() {
         .rows("SELECT 1")
         .await
         .expect("its pool follows too");
+}
+
+#[tokio::test]
+async fn a_replica_that_cannot_read_its_keys_stops_publishing_a_retired_one_and_comes_back() {
+    let h = boot_with(
+        "rotate-cut-off",
+        &[(KEY_REREAD_SECS_ENV, "1"), (KEY_MAX_AGE_SECS_ENV, "2")],
+    )
+    .await;
+    let (_, s) = h.person("Dana").await;
+    let _following = follow(&h.svc);
+    let pool = h.svc.store().pool();
+    let stolen = published(&h.svc);
+    let command = reboot(&h.vars, &h.clock).await.expect("boots");
+
+    // The replica cannot read its keys, and the stolen one is retired.
+    pool.rows("ALTER TABLE signing_keys RENAME TO away")
+        .await
+        .unwrap();
+    pool.rows("UPDATE away SET retired_at = 1 WHERE purpose = 'token'")
+        .await
+        .unwrap();
+    let begun = Instant::now();
+    while h.svc.keys().fresh().is_ok() {
+        assert!(begun.elapsed() < SOON, "it goes on with the retired key");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for path in ["/.well-known/jwks.json", "/health/ready"] {
+        let (status, v, _) = h.call("GET", path, &[], Value::Null).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {v}");
+        assert_eq!(v["setting"], KEY_MAX_AGE_SECS_ENV);
+        assert_eq!(v["retry"], true);
+    }
+    let e = h.svc.token(&s.secret, AUD).await.unwrap_err();
+    assert_eq!(e.code(), "signing_keys_not_read", "{e}");
+
+    // It can again.
+    pool.rows("ALTER TABLE away RENAME TO signing_keys")
+        .await
+        .unwrap();
+    let r = command
+        .keys()
+        .rotate(pool, h.now(), true, "tester")
+        .await
+        .unwrap();
+    let begun = Instant::now();
+    while h.svc.keys().fresh().is_err() || published(&h.svc) != vec![r.kid.clone()] {
+        assert!(begun.elapsed() < SOON, "it does not come back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!h.jwks().await.has(&stolen[0]));
+    let (status, _, _) = h.call("GET", "/health/ready", &[], Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.svc.token(&s.secret, AUD).await.unwrap().kid, r.kid);
+}
+
+#[tokio::test]
+async fn rotate_now_racing_the_scheduled_rotation_leaves_one_key() {
+    let a = boot_with("rotate-race", &[(KEY_ROTATE_DAYS_ENV, "5")]).await;
+    let b = reboot(&a.vars, &a.clock).await.expect("a second replica");
+    a.clock.advance(5 * 86_400);
+    let (r, t) = tokio::join!(
+        a.svc
+            .keys()
+            .rotate(a.svc.store().pool(), a.now(), true, "a"),
+        b.tick()
+    );
+    let r = r.unwrap();
+    t.unwrap();
+    // Whoever was first, the day's key is not left beside the new one.
+    assert_eq!(live(&b).await, vec![r.kid.clone()]);
+    b.keys().reload(b.store().pool()).await.unwrap();
+    assert_eq!(published(&b), vec![r.kid]);
 }

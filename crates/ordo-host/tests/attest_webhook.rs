@@ -1614,7 +1614,8 @@ async fn attest_heads(pool: &Pool, space: &SpaceId, n: u64) {
     }
 }
 
-/// Run one pass until `seen` is done, then end it.
+/// Run one pass until `seen` is done, then end it. A pass that ends by itself
+/// first is the failure, and says what it did.
 async fn pass_until<T>(
     control: &Pool,
     cfg: &DeliveryConfig,
@@ -1625,13 +1626,18 @@ async fn pass_until<T>(
     let done = AtomicBool::new(false);
     let stop = || done.load(Ordering::SeqCst);
     let pass = run_pass_until(control, &metrics, cfg, &health, 1_757_100_000, &stop);
-    let seen = async {
-        let seen = seen.await;
-        done.store(true, Ordering::SeqCst);
-        seen
+    tokio::pin!(pass);
+    let seen = tokio::select! {
+        seen = seen => seen,
+        ended = &mut pass => {
+            let left = control
+                .rows("SELECT \"space\", \"attempts\", \"waits\", \"next_attempt\" FROM \"$attestdeliveries\"")
+                .await;
+            panic!("the pass ended first: {ended:?}, and left {left:?}");
+        }
     };
-    let (pass, seen) = tokio::join!(pass, seen);
-    pass.expect("the pass");
+    done.store(true, Ordering::SeqCst);
+    pass.await.expect("the pass");
     seen
 }
 

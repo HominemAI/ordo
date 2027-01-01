@@ -613,22 +613,22 @@ pub async fn claim_deliveries(
         Whose::Only(s) => format!("\"space\" = {}", sql_lit(&s.0)),
         Whose::AllBut(s) => format!("\"space\" <> {}", sql_lit(&s.0)),
     };
-    let (n, per_space) = (room.n, room.per_space);
+    let n = room.n;
     let claimed_by = ReservedBy::unique();
     let ends = Instant::now() + room.held_for;
     let rows = pool
         .rows(&format!(
             // A MATERIALIZED CTE so at most `n` are claimed whatever the
-            // plan, as `ordo_pool::lease` says. The ranking is a CTE of its
-            // own, because a window takes no row lock; whether a row is free
+            // plan, as `ordo_pool::lease` says. Which rows are the
+            // oldest is read apart, without a lock; whether a row is free
             // is asked where the rows are locked. The end is rounded up by a
             // second, because the clock is rounded down.
-            "WITH \"t\" AS MATERIALIZED (SELECT {DB_NOW} AS \"now\"), \
-             \"ranked\" AS ({ranked}), \
+            "WITH RECURSIVE \"t\" AS MATERIALIZED (SELECT {DB_NOW} AS \"now\"), \
+             {oldest}, \
              \"next\" AS MATERIALIZED ( \
                SELECT q.\"space\", q.\"upto\", q.\"head\" FROM \"$attestdeliveries\" AS q \
-               JOIN \"ranked\" AS r ON q.\"space\" = r.\"space\" AND q.\"seq\" = r.\"seq\" \
-               WHERE r.\"nth\" <= {per_space} AND q.\"next_attempt\" <= {now} \
+               JOIN \"oldest\" AS r ON q.\"space\" = r.\"space\" AND q.\"seq\" = r.\"seq\" \
+               WHERE q.\"next_attempt\" <= {now} \
                  AND (q.\"claimed_until\" IS NULL \
                    OR q.\"claimed_until\" <= (SELECT \"now\" FROM \"t\")) \
                ORDER BY q.\"attempts\" + q.\"waits\", q.\"next_attempt\", q.\"space\", q.\"seq\" \
@@ -640,7 +640,7 @@ pub async fn claim_deliveries(
                AND d.\"head\" = \"next\".\"head\" \
              RETURNING d.\"space\", d.\"upto\", d.\"attempts\", d.\"head\", d.\"waits\", \
                d.\"away_since\", d.\"away_kind\"",
-            ranked = ranked_sql(&whose),
+            oldest = oldest_sql(&whose, room.per_space),
             by = sql_lit(&claimed_by.0),
             held = room.held_for.as_secs(),
         ))
@@ -685,15 +685,24 @@ pub async fn claim_deliveries(
     Ok(out)
 }
 
-/// Each row's place in its space, of the rows `whose` names. It reads
-/// `$attestdeliveries_order` and nothing else, in its order, so a look at a
-/// long outbox sorts nothing.
+/// The CTEs that end in `oldest`: the oldest `per_space` rows of each space
+/// `whose` names. It steps from one space to the next through
+/// `$attestdeliveries_order` and reads only those rows, so a look costs by how
+/// many spaces wait and not by how many rows do.
 #[doc(hidden)]
-pub fn ranked_sql(whose: &str) -> String {
+pub fn oldest_sql(whose: &str, per_space: usize) -> String {
     format!(
-        "SELECT \"space\", \"seq\", \
-           row_number() OVER (PARTITION BY \"space\" ORDER BY \"seq\") AS \"nth\" \
-         FROM \"$attestdeliveries\" WHERE {whose}"
+        "\"spaces\" AS ( \
+           (SELECT \"space\" FROM \"$attestdeliveries\" ORDER BY \"space\" LIMIT 1) \
+           UNION ALL \
+           SELECT (SELECT o.\"space\" FROM \"$attestdeliveries\" AS o \
+             WHERE o.\"space\" > s.\"space\" ORDER BY o.\"space\" LIMIT 1) \
+           FROM \"spaces\" AS s WHERE s.\"space\" IS NOT NULL), \
+         \"oldest\" AS ( \
+           SELECT s.\"space\", o.\"seq\" \
+           FROM (SELECT \"space\" FROM \"spaces\" WHERE {whose}) AS s \
+           CROSS JOIN LATERAL (SELECT \"seq\" FROM \"$attestdeliveries\" \
+             WHERE \"space\" = s.\"space\" ORDER BY \"seq\" LIMIT {per_space}) AS o)"
     )
 }
 

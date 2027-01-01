@@ -2025,7 +2025,8 @@ async fn a_delivery_whose_every_try_overran_is_a_dead_letter() {
     assert_eq!(dead[0].destination, url);
 }
 
-/// A look at a long outbox reads its index and sorts nothing.
+/// A look at a long outbox reads the oldest rows of each space by index, and
+/// not the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_order_of_the_outbox_is_read_from_its_index() {
     let control = fresh("ordo_att_order_index").await;
@@ -2037,15 +2038,14 @@ async fn the_order_of_the_outbox_is_read_from_its_index() {
         )
         .await
         .unwrap();
-    control
-        .rows("VACUUM ANALYZE \"$attestdeliveries\"")
-        .await
-        .unwrap();
-    let ranked = webhook::ranked_sql("\"space\" <> 'spc_own'");
-    let plan = control.rows(&format!("EXPLAIN {ranked}")).await.unwrap();
+    control.rows("ANALYZE \"$attestdeliveries\"").await.unwrap();
+    let oldest = webhook::oldest_sql("\"space\" <> 'spc_7'", 1);
+    let sql = format!("WITH RECURSIVE {oldest} SELECT * FROM \"oldest\"");
+    assert_eq!(control.rows(&sql).await.unwrap().len(), 49);
+    let plan = control.rows(&format!("EXPLAIN {sql}")).await.unwrap();
     let plan = format!("{plan:?}");
     assert!(plan.contains("$attestdeliveries_order"), "{plan}");
-    assert!(!plan.contains("Sort"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
 }
 
 /// Every tenant has a database, and the control database does not say where:

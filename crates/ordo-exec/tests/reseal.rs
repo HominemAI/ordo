@@ -2110,7 +2110,9 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
     assert_eq!(t.left(old).await.answers, 1, "the damaged one");
     let pass = t.pass(Population::Answers).await;
     assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 5));
-    let ago = "UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '25 hours'";
+    // The damaged one is a creating op's: its key stays when its answer goes.
+    let ago = "UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '25 hours', \
+               \"permanent\" = \"op\" = 'z'";
     e.pool.rows(ago).await.unwrap();
     assert_eq!(shut().await, (1, 1));
     let raised = t.raise(old).await;
@@ -2125,11 +2127,16 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
         ),
         "{gate:?}"
     );
-    e.pool
-        .rows("DELETE FROM \"$idempotency\" WHERE \"op\" = 'z'")
-        .await
-        .unwrap();
+    // It is past the window, so the sweep takes it, and nothing keeps the epoch.
+    let day = std::time::Duration::from_secs(86_400);
+    let swept = ordo_exec::replay_cache::forget_expired(&e.pool, day, 1_000).await;
+    assert_eq!(swept.unwrap(), 6);
+    let kept = e.pool.rows("SELECT \"op\" FROM \"$idempotency\"").await;
+    assert_eq!(kept.unwrap(), [[Some("z".to_string())]]);
+    assert_eq!(shut().await, (0, 0));
     assert_eq!(t.left(old).await.total(), 0);
+    let gate = t.destroy(old, Some(raised)).await;
+    assert!(matches!(gate, Ok(Gate::Clear { .. })), "{gate:?}");
 }
 
 /// An answer is sealed inside the transaction that stores it, so a destruction
@@ -2138,7 +2145,8 @@ async fn a_stored_answer_moves_and_one_that_does_not_open_blocks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
     use ordo_api::idempotency::{
-        KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, StoredResponse,
+        KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy,
+        StoredResponse,
     };
     use ordo_exec::replay_cache::PgReplayCache;
     let t = tenant_env("answer_tx").await;
@@ -2154,7 +2162,9 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
         key: "k".into(),
     };
     let of = RequestFingerprint([1; 32]);
-    let reserved = cache.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    let reserved = cache
+        .claim(&key, &of, KeyBinding::UntilExpiry, &ReservedBy("me".into()))
+        .await;
     assert_eq!(reserved, ReplayClaim::Reserved);
     let ours = reseal::open_transactions(&e.pool).await.unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2172,7 +2182,13 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
         body: serde_json::json!({"id": "ord_1"}),
     };
     cache
-        .put(key.clone(), of, answer.clone(), KeyBinding::UntilExpiry)
+        .put(
+            key.clone(),
+            of,
+            answer.clone(),
+            KeyBinding::UntilExpiry,
+            &ReservedBy("me".into()),
+        )
         .await;
     let open = rx.try_recv().expect("it was sealed");
     assert_eq!(open.difference(&ours).count(), 1, "{open:?}");
@@ -2183,7 +2199,9 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
     assert_eq!(t.left(old).await.answers, 1);
     t.drain(e.keys(), 8).await;
     assert_eq!(t.left(old).await.answers, 0);
-    let again = cache.claim(&key, &of, KeyBinding::UntilExpiry).await;
+    let again = cache
+        .claim(&key, &of, KeyBinding::UntilExpiry, &ReservedBy("me".into()))
+        .await;
     assert_eq!(again, ReplayClaim::Hit(answer));
 }
 

@@ -484,6 +484,51 @@ async fn a_share_link_takes_no_idempotency_key() {
     assert_eq!(h.count(r#"SELECT count(*) FROM "$sharelink""#).await, 1);
 }
 
+/// An old key of `std.space.share`, which makes a grant and does not require a
+/// key, makes no second one. It is told that the first was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_key_does_not_share_twice() {
+    use ordo_exec::replay_cache::{forget_expired, PgReplayCache, WINDOW};
+    let _serial = SERIAL.lock().await;
+    let h = harness("ordo_lnk_old_key", on()).await;
+    let keys = h.fixture.keys.clone();
+    let cache = PgReplayCache::new(h.pool.clone(), keys);
+    cache.ensure_table().await.expect("$idempotency");
+    let rows = |sql: &'static str| h.pool.rows(sql);
+    rows("DELETE FROM \"$idempotency\"").await.expect("clean");
+    let mut state = h.state_over(h.engine.clone());
+    state.replay = Arc::new(cache);
+    let share = || async {
+        let body = json!({ "ops": "boardList", "rows": ROWS, "expires": "1h" });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/op/std.space.share")
+            .header("x-ordo-space", DEFAULT_SPACE)
+            .header("content-type", "application/json")
+            .header("idempotency-key", "one-share")
+            .header("authorization", format!("Bearer {}", person(ANA)))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        let body: Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+        (status, body)
+    };
+    let (status, body) = share().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let made = h.footprint().await;
+    rows("UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '40 days'")
+        .await
+        .expect("aged");
+    let gone = forget_expired(&h.pool, WINDOW.checked_duration(), 10).await;
+    assert_eq!(gone.expect("swept"), 1);
+    let (status, body) = share().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_applied", "{body}");
+    assert_eq!(h.footprint().await, made);
+}
+
 /// What a link may list. Every refusal leaves nothing: no seat, no acl row,
 /// no grant, no link.
 #[tokio::test(flavor = "multi_thread")]

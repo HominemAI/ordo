@@ -597,15 +597,27 @@ async fn force_failed(pool: &ordo_exec::Pool, id: &str) {
 
 /// `std.space.reap` through the door.
 async fn reap(state: &ApiState, bearer: &str, tenant: &str) -> (StatusCode, Value) {
+    reap_keyed(state, bearer, tenant, None).await
+}
+
+/// [`reap`] with an `Idempotency-Key`.
+async fn reap_keyed(
+    state: &ApiState,
+    bearer: &str,
+    tenant: &str,
+    key: Option<&str>,
+) -> (StatusCode, Value) {
     let body = json!({ "$space": HOME, "tenant": tenant });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method(Method::POST)
         .uri("/op/std.space.reap")
         .header("x-ordo-space", HOME)
         .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {bearer}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
+        .header("authorization", format!("Bearer {bearer}"));
+    if let Some(key) = key {
+        req = req.header("idempotency-key", key);
+    }
+    let req = req.body(Body::from(body.to_string())).unwrap();
     let resp = router(state.clone()).oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
@@ -1876,6 +1888,79 @@ async fn the_requirement_is_this_ops_and_not_every_writes() {
         "missing_param",
         "a write that does not require the header was refused for want of one: {status} {body}"
     );
+}
+
+/// **A key makes one tenant, however old it is.** Past the window the answer is
+/// gone and the key is not: the same request is told that its tenant was made,
+/// and another one is refused. It built a second tenant.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_key_does_not_build_a_second_tenant() {
+    use ordo_exec::replay_cache::{forget_expired, PgReplayCache, WINDOW};
+    let mut h = harness("ordo_tcreate_old_key").await;
+    let cache = PgReplayCache::new(h.pool.clone(), h.fixture.keys.clone());
+    cache.ensure_table().await.expect("$idempotency");
+    h.pool
+        .rows("DELETE FROM \"$idempotency\"")
+        .await
+        .expect("clean");
+    h.state.replay = Arc::new(cache);
+    let create = |name: &'static str| {
+        let state = h.state.clone();
+        async move {
+            let bearer = token(DEP_OWNER);
+            let key = Some("one-tenant");
+            call_keyed(&state, HOME, &bearer, name, CUSTOMER, json!({}), key).await
+        }
+    };
+    let (status, first) = create("Acme").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(create("Acme").await, (status, first), "given again");
+
+    let old = "UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '40 days'";
+    h.pool.rows(old).await.expect("aged");
+    for swept in [false, true] {
+        if swept {
+            let gone = forget_expired(&h.pool, WINDOW.checked_duration(), 10).await;
+            assert_eq!(gone.expect("swept"), 1);
+        }
+        for (name, says) in [
+            ("Acme", "idempotency_applied"),
+            ("Other", "idempotency_mismatch"),
+        ] {
+            let (status, body) = create(name).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(code(&body), says, "swept: {swept}: {body}");
+        }
+    }
+    let made = tenants::all(&h.pool).await.expect("$spaces");
+    assert_eq!(made.len(), 1);
+
+    // A platform op that makes nothing keeps its key the same way.
+    let id = made[0].id.clone();
+    force_failed(&h.pool, &id).await;
+    let bearer = token(DEP_OWNER);
+    let reap_again = || reap_keyed(&h.state, &bearer, &id, Some("one-reap"));
+    let (status, body) = reap_again().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.pool.rows(old).await.expect("aged");
+    let (status, body) = reap_again().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "idempotency_applied", "{body}");
+}
+
+/// Every platform write binds its key for good, by its spec: none of them says
+/// whether it creates, and none is in the `$replay` journal.
+#[test]
+fn every_platform_writes_key_is_bound_for_good() {
+    use ordo_api::idempotency::KeyBinding;
+    let specs = platform_ops::specs();
+    let writes = specs.iter().filter(|s| s.kind != ordo_api::OpKind::Read);
+    let mut seen = 0;
+    for op in writes {
+        assert_eq!(KeyBinding::of(op), KeyBinding::Permanent, "{}", op.name);
+        seen += 1;
+    }
+    assert!(seen > 20, "{seen}");
 }
 
 // ── bootstrap.md §2 item 22: an unhealthy provider is refused in preflight ──

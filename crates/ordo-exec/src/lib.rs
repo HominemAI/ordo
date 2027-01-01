@@ -163,37 +163,21 @@ impl ExecFail {
     }
 }
 
-/// The write stopped at sealing a value because the keys here are too old to
-/// seal with ([`PoolError::KeysTooOld`]): that is the provider's own typed
-/// answer, kept as the cause.
-///
-/// That it stopped at a seal is still read from the protocol's `seal:` class,
-/// because `ordo_write` makes a string of the provider's error. It goes when
-/// that crate hands the error on (`WriteFail::Store`).
-fn keys_too_old(
-    e: &ordo_write::write::WriteFail,
-    keys: &dyn ordo_crypto::KeyProvider,
-) -> Option<PoolError> {
-    if !refused_to_seal(e) {
+/// The key provider's busy answer, as the refusal every caller already tries
+/// again: the keys here are too old to seal with ([`PoolError::KeysTooOld`]),
+/// or the database that holds them was full, which is that database's own
+/// error. `None` for any other.
+pub fn busy_keys(why: ordo_crypto::KeyError) -> Option<PoolError> {
+    if !why.is_busy() {
         return None;
     }
-    keys.sealing().err().and_then(busy_keys)
-}
-
-/// The provider's answer that the keys here are too old to seal with, as the
-/// refusal every caller already tries again. `None` for any other.
-fn busy_keys(why: ordo_crypto::KeyError) -> Option<PoolError> {
-    why.is_busy()
-        .then(|| PoolError::KeysTooOld(DbDetail::caused_by(why.to_string(), why)))
-}
-
-/// Did the write protocol stop at sealing a value (its `seal:` class).
-fn refused_to_seal(e: &ordo_write::write::WriteFail) -> bool {
-    match e {
-        ordo_write::write::WriteFail::Refused(m) => m.starts_with("seal: "),
-        ordo_write::write::WriteFail::At { fail, .. } => refused_to_seal(fail),
-        ordo_write::write::WriteFail::Store(_) => false,
+    if let ordo_crypto::KeyError::Store(f) = &why {
+        if let Some(e) = pool_cause(f) {
+            return Some(e.clone());
+        }
     }
+    let said = why.to_string();
+    Some(PoolError::KeysTooOld(DbDetail::caused_by(said, why)))
 }
 
 /// [`keystore::key_stands`] for a write's own transaction.
@@ -248,13 +232,17 @@ pub fn store_fault_in(context: &str, e: PoolError) -> ordo_fault::StoreFault {
     e.into_fault().within(context)
 }
 
-/// The pool error a store fault was made from ([`pool_cause`]), owned. A
-/// fault no pool made is unclassed, its words and itself kept as the cause.
+/// The pool error a store fault was made from ([`pool_cause`]), owned. One the
+/// key provider made while it was busy is [`busy_keys`]. Any other fault no
+/// pool made is unclassed, its words and itself kept as the cause.
 pub fn pool_of(f: &ordo_fault::StoreFault) -> PoolError {
-    match pool_cause(f) {
-        Some(p) => p.clone(),
-        None => PoolError::Db(DbDetail::caused_by(f.reason(), f.clone())),
+    if let Some(p) = pool_cause(f) {
+        return p.clone();
     }
+    std::error::Error::source(f)
+        .and_then(|e| e.downcast_ref::<ordo_crypto::KeyError>())
+        .and_then(|e| busy_keys(e.clone()))
+        .unwrap_or_else(|| PoolError::Db(DbDetail::caused_by(f.reason(), f.clone())))
 }
 
 /// The pool error a store fault was made from ([`store_fault`]), read by
@@ -1543,10 +1531,6 @@ impl Executor {
         // difference between a retryable conflict and a caller being told
         // their perfectly good write is malformed.
         if let Err(e) = &result {
-            if let Some(e) = keys_too_old(e, self.keys.as_ref()) {
-                let _ = tx.rollback().await;
-                return Err(ExecFail::Pool(e));
-            }
             if conflict_seen.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = tx.rollback().await;
                 // The conflict itself, when it reached here whole; else a

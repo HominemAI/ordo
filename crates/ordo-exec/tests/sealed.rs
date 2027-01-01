@@ -865,6 +865,55 @@ async fn a_write_that_may_not_be_sealed_yet_is_busy() {
     assert!(groups.expect("the log").is_empty());
 }
 
+/// A refusal is busy by what made it, not by its words: a key that is not
+/// there for good is a refusal, and a broken key store is not a busy one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_cannot_be_sealed_for_another_reason_is_not_busy() {
+    let e = env("ordo_seal_not_busy").await;
+    for (fault, stored) in [
+        (ordo_crypto::KeyError::NotLeased, false),
+        (
+            ordo_crypto::KeyError::of_class(ordo_fault::FaultClass::Broken, "no key row"),
+            true,
+        ),
+    ] {
+        let mut planned = Fixture::load().expect("fixture");
+        planned.keys = Arc::new(FailingKeys {
+            inner: e.fixture.keys.clone(),
+            fault,
+            opens: false,
+        });
+        // The executor's own provider is busy, and is not asked.
+        let busy = ordo_crypto::KeyError::of_class(ordo_fault::FaultClass::Busy, "too old");
+        let executor = LoggedExecutor::new(
+            Executor {
+                pool: e.pool.clone(),
+                schema: e.fixture.schema.clone(),
+                registry: e.fixture.registry.clone(),
+                keys: Arc::new(FailingKeys {
+                    inner: e.fixture.keys.clone(),
+                    fault: busy,
+                    opens: false,
+                }),
+                space: ordo_conformance::fixture_space(),
+            },
+            "conformance",
+        );
+        let refused = executor
+            .write_as(
+                Arc::new(planned),
+                e.log.clone(),
+                r#"setMemo($order: "ord_1", $memo: "late")"#.to_string(),
+                "mem_1".to_string(),
+            )
+            .await
+            .expect_err("nothing seals");
+        assert!(!refused.is_busy(), "{refused:?}");
+        assert_eq!(refused.pool_error().is_some(), stored, "{refused:?}");
+        assert!(refused.to_string().contains("seal: "), "{refused}");
+    }
+}
+
 /// The same server undoes a write: busy, so that it is sent again. It was
 /// refused for good.
 #[tokio::test(flavor = "multi_thread")]

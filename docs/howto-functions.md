@@ -562,8 +562,10 @@ The call runs as the signed-in person. The run record names both:
 writes go through ops ([Calling ops](#calling-ops)).
 
 With an `Idempotency-Key`, a repeated call with the same body gets the
-first answer back and the function does not run again. The same key with a
-different body is refused `idempotency_mismatch`. A failed call frees the
+first answer back and the function does not run again. That holds for 24 hours
+(`ORDO_IDEMPOTENCY_WINDOW_SECS`). After that the key is new, and the function
+runs. Within it, the same key with a different body is refused
+`idempotency_mismatch`. A failed call frees the
 key, so a retry runs again.
 
 ### Refusals

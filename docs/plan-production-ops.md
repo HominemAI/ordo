@@ -693,9 +693,10 @@ does the `keys.reseal` job.
 - A stored answer (`$idempotency`) does not either. It is sealed inside the
   transaction that stores it, and counted and moved like the rows. One that does
   not open is not run again: the write was made, and the caller is told that it
-  is in flight for as long as the row is there. It is given again for 24 h. No
-  job deletes the row after that, so it still counts. `ordo keys status` says
-  how many no key opens, and how many of those are past the 24 h.
+  is in flight until the window is over. An answer is given again for 24 h
+  (`ORDO_IDEMPOTENCY_WINDOW_SECS`). The `answers.sweep` job drops it
+  after that, and it counts no more. `ordo keys status` says how many no key
+  opens, and how many of those are past the window.
 - No command seals without one of the 2. `ordo keys` counts and enqueues,
   `ordo verify` opens, `ordo dev` is a server with a row. `ordo apply --direct`
   is given no keys to seal with, so a sealed backfill is refused there.

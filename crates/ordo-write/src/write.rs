@@ -56,6 +56,7 @@ use serde_json::{json, Value};
 use crate::creator_access::{members_sql, CreatorAccess};
 use crate::each_list::Params;
 use crate::refuse;
+use crate::write_fail::keys_failed;
 pub use crate::write_fail::WriteFail;
 use crate::Fixture;
 
@@ -2349,7 +2350,7 @@ impl Fixture {
                                 &f.name,
                                 ordo_crypto::BlindValue::Null,
                             )
-                            .map_err(|e| format!("blind index: {e}"))?;
+                            .map_err(|e| keys_failed("blind index", e))?;
                         bidx.insert(
                             f.index_column(),
                             format!("'\\x{}'", ordo_crypto::hex(&digest)),
@@ -2361,7 +2362,7 @@ impl Fixture {
             let lease = self
                 .keys
                 .release(self.space(), ordo_crypto::Purpose::Write, "write")
-                .map_err(|e| format!("key release: {e}"))?;
+                .map_err(|e| keys_failed("key release", e))?;
             let sealed = self
                 .keys
                 .seal_at(
@@ -2371,7 +2372,7 @@ impl Fixture {
                     ordo_crypto::Anchor::Row(&id),
                     plain.as_bytes(),
                 )
-                .map_err(|e| format!("seal: {e}"))?;
+                .map_err(|e| keys_failed("seal", e))?;
             if f.indexed {
                 let normalized = match f.normalize.as_deref() {
                     Some("lower") => plain.to_lowercase(),
@@ -2385,7 +2386,7 @@ impl Fixture {
                         &f.name,
                         ordo_crypto::BlindValue::Text(&normalized),
                     )
-                    .map_err(|e| format!("blind index: {e}"))?;
+                    .map_err(|e| keys_failed("blind index", e))?;
                 bidx.insert(
                     f.index_column(),
                     format!("'\\x{}'", ordo_crypto::hex(&digest)),
@@ -4032,7 +4033,7 @@ impl Fixture {
                 &f.name,
                 ordo_crypto::BlindValue::Text(&normalized),
             )
-            .map_err(|er| format!("blind index: {er}"))?;
+            .map_err(|e| keys_failed("blind index", e))?;
         Ok((
             f.index_column(),
             format!("'\\x{}'", ordo_crypto::hex(&digest)),
@@ -4276,17 +4277,17 @@ impl Fixture {
         field: &str,
         anchor: &str,
         sealed: &[u8],
-    ) -> Result<LogValue, String> {
+    ) -> Result<LogValue, WriteFail> {
         let epoch = ordo_crypto::envelope_epoch(sealed)
-            .ok_or_else(|| format!("internal: `{entity}.{field}` holds no sealed envelope"))?;
+            .ok_or_else(|| refuse!("internal: `{entity}.{field}` holds no sealed envelope"))?;
         let lease = self
             .keys
             .release(self.space(), ordo_crypto::Purpose::Write, "image")
-            .map_err(|e| format!("key release: {e}"))?;
+            .map_err(|e| keys_failed("key release", e))?;
         let handle = self
             .keys
             .mint_sealed_ref(&lease, epoch)
-            .map_err(|e| format!("sealed ref: {e}"))?;
+            .map_err(|e| keys_failed("sealed ref", e))?;
         log.payloads.push(PendingPayload {
             handle,
             epoch,
@@ -4925,7 +4926,7 @@ impl Fixture {
                                     &f.name,
                                     ordo_crypto::BlindValue::Null,
                                 )
-                                .map_err(|er| format!("blind index: {er}"))?;
+                                .map_err(|e| keys_failed("blind index", e))?;
                             parts.push(format!(
                                 "{} = '\\x{}'",
                                 q_ident(&f.index_column()),
@@ -4937,7 +4938,7 @@ impl Fixture {
                         let lease = self
                             .keys
                             .release(self.space(), ordo_crypto::Purpose::Write, "write")
-                            .map_err(|er| format!("key release: {er}"))?;
+                            .map_err(|e| keys_failed("key release", e))?;
                         let sealed = self
                             .keys
                             .seal_at(
@@ -4947,7 +4948,7 @@ impl Fixture {
                                 ordo_crypto::Anchor::Row(row),
                                 t.as_bytes(),
                             )
-                            .map_err(|er| format!("seal: {er}"))?;
+                            .map_err(|e| keys_failed("seal", e))?;
                         parts.push(format!(
                             "{} = '\\x{}'",
                             q_ident(&f.column()),
@@ -4966,7 +4967,7 @@ impl Fixture {
                                     &f.name,
                                     ordo_crypto::BlindValue::Text(&normalized),
                                 )
-                                .map_err(|er| format!("blind index: {er}"))?;
+                                .map_err(|e| keys_failed("blind index", e))?;
                             parts.push(format!(
                                 "{} = '\\x{}'",
                                 q_ident(&f.index_column()),
@@ -5005,7 +5006,7 @@ impl ordo_schema::image::SealSink for StagedSealSink<'_> {
     ) -> Result<LogValue, ordo_schema::image::ImageError> {
         self.fixture
             .seal_image_ref(self.log, entity, field, anchor, envelope)
-            .map_err(ordo_schema::image::ImageError::Sink)
+            .map_err(|e| ordo_schema::image::ImageError::Sink(e.to_string()))
     }
 }
 

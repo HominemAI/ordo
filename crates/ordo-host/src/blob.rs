@@ -341,12 +341,37 @@ fn storage_busy() -> ApiError {
 }
 
 /// The blob store's error, by its class ([`ordo_blob::BlobError::class`]).
+/// One whose cause is the key provider's is answered as custody's: file
+/// storage did nothing wrong.
 fn from_blob(e: &ordo_blob::BlobError) -> ApiError {
-    by_class(e.class(), storage_busy())
+    match key_cause(e) {
+        Some(e) => from_custody(e),
+        None => by_class(e.class(), storage_busy()),
+    }
 }
 
-/// Custody's error: a busy key store is busy, every other custody failure
-/// stays the one opaque answer.
+/// The key provider's error under a blob store's, if that is its cause.
+fn key_cause(e: &ordo_blob::BlobError) -> Option<&ordo_crypto::KeyError> {
+    std::error::Error::source(e)?.downcast_ref()
+}
+
+/// [`from_pipeline`] for an upload, whose caller may be told why nothing is
+/// sealed now: before the first byte, or in the middle of the file.
+fn from_upload(e: PipelineError) -> ApiError {
+    let keys = match &e {
+        PipelineError::Custody(e) => Some(e),
+        PipelineError::Store(e) => key_cause(e),
+        _ => None,
+    };
+    match keys {
+        Some(e) => not_sealed(e),
+        None => from_pipeline(e),
+    }
+}
+
+/// Custody's error on a read: a busy key store is busy, in the general words,
+/// and every other custody failure stays the one opaque answer. A visitor with
+/// no token reads through here too, and hears nothing of the keys.
 fn from_custody(e: &ordo_crypto::KeyError) -> ApiError {
     let class = if e.is_busy() {
         FaultClass::Busy
@@ -354,6 +379,17 @@ fn from_custody(e: &ordo_crypto::KeyError) -> ApiError {
         FaultClass::Broken
     };
     by_class(class, ApiError::server_busy())
+}
+
+/// Custody's error on an upload. A busy one is answered as a write that could
+/// not be sealed is ([`ordo_exec::busy_keys`]): `server_busy`, saying why
+/// nothing is sealed now and that the same request can be sent again. Every
+/// other one stays the opaque answer.
+fn not_sealed(e: &ordo_crypto::KeyError) -> ApiError {
+    match ordo_exec::busy_keys(e.clone()) {
+        Some(busy) => from_protocol(ordo_exec::ExecFail::Pool(busy)),
+        None => internal("blob storage"),
+    }
 }
 
 /// The database's error, by its class (`PoolError::class`).
@@ -644,7 +680,7 @@ impl BlobPort for PlatformBlobs {
                 })),
             )
             .await
-            .map_err(from_pipeline)?;
+            .map_err(from_upload)?;
 
         // The bytes are written. Binding them to a row is a converge, and
         // the token is what the write protocol converges with. The door's

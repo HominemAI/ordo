@@ -667,15 +667,29 @@ impl Under {
         }
         let reseal::ShutAnswers { count, expired } = self.shut;
         if count > 0 {
+            // For the reader only. The window is this command's own setting, and
+            // the server drops an answer by its. Nothing is decided by it: an
+            // epoch is kept by every answer still under it, expired or not.
+            let window = &ordo_exec::replay_cache::WINDOW;
             out.push(format!(
                 "{count} answer(s) in `$idempotency` that no key opens, so no pass moves them. \
-                 {expired} of them past the {} h in which a request that is sent again is \
-                 answered from them. To fix it: delete the row once the client no longer sends \
-                 that request",
-                reseal::ANSWERED_FOR.as_secs() / 3_600
+                 {expired} of them past the {} in which a request that is sent again is \
+                 answered from them ({} as this command is set; the server goes by its own). To \
+                 fix it: wait. The server's `answers.sweep` job drops each of them once it is \
+                 past that",
+                hours(window.checked()),
+                window.name
             ));
         }
         out
+    }
+}
+
+/// `secs` in hours, where it is whole hours.
+fn hours(secs: u64) -> String {
+    match secs % 3_600 {
+        0 => format!("{} h", secs / 3_600),
+        _ => format!("{secs} s"),
     }
 }
 
@@ -1449,8 +1463,9 @@ fn gate_refusal(
             match population {
                 reseal::Population::Answers => {
                     "  these are the answers in `$idempotency`, kept for a request that is sent \
-                     again. A pass that ends blocked found one that no key opens: delete its row \
-                     once the client no longer sends that request\n"
+                     again. A pass that ends blocked found one that no key opens. The server's \
+                     `answers.sweep` job deletes it once it is past \
+                     `ORDO_IDEMPOTENCY_WINDOW_SECS`: wait for that\n"
                 }
                 _ => "",
             },

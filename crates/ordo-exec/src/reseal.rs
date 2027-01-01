@@ -34,8 +34,9 @@
 //!    [`PassState::Blocked`] rather than re-opening; the gate still
 //!    refuses by name until the count is zero.
 //! 5. **Stored answers** — `$idempotency.response`, beside the space's rows
-//!    ([`crate::replay_cache`]). An answer is given again for a day and its row
-//!    is not deleted after that, so every one of them counts.
+//!    ([`crate::replay_cache`]). Every answer counts until it is dropped,
+//!    which the `answers.sweep` job does once it is past
+//!    [`WINDOW`](crate::replay_cache::WINDOW).
 //! 6. **A tenant's sign-in connections** ([`KEPT`]). Their client secrets are
 //!    beside the tenant's rows, because their writer
 //!    (`tenant_providers::TenantProviderStore`) is handed the tenant's own
@@ -112,12 +113,11 @@ use zeroize::Zeroizing;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::replay_cache::{anchor_of, ANSWERS_FIELD, ANSWERS_TABLE};
+use crate::replay_cache::{anchor_of, expired_sql, ANSWERS_FIELD, ANSWERS_TABLE, WINDOW};
 use crate::{sql_lit, OpClass, Pool, PoolError, TextRow, TxConn};
 
-/// The pass table. One row per `(space, from_epoch, population)`: it
-/// carries the cursor, the attempt count and the state that `$jobs` does
-/// not.
+/// The pass table. One row per `(space, from_epoch, population)`, with the
+/// cursor, the attempt count and the state.
 pub const RESEAL_TABLE: &str = "$reseal";
 
 pub const RESEAL_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$reseal" (
@@ -898,10 +898,6 @@ fn answers_sql(what: &str, space: &SpaceId, epoch: Epoch) -> String {
     )
 }
 
-/// How long a stored answer is given to a request that is sent again.
-pub const ANSWERED_FOR: std::time::Duration =
-    std::time::Duration::from_secs(ordo_api::idempotency::DEFAULT_TTL_SECS);
-
 /// The columns of the table's key after the space, in its order.
 const ANSWERS_KEY: &str = "\"principal\", \"op\", \"key\"";
 
@@ -937,7 +933,7 @@ impl AnswerKey {
 struct Answer {
     key: AnswerKey,
     sealed: Vec<u8>,
-    /// Stored longer ago than [`ANSWERED_FOR`].
+    /// Past [`WINDOW`].
     expired: bool,
 }
 
@@ -969,8 +965,8 @@ async fn answers_page(
     });
     let what = format!(
         "{ANSWERS_KEY}, encode(\"response\", 'hex'), \
-         coalesce(\"stored_at\" < now() - interval '{} seconds', false)::text",
-        ANSWERED_FOR.as_secs()
+         ({})::text",
+        expired_sql(WINDOW.checked_duration())
     );
     let page = tx
         .rows(&format!(
@@ -996,7 +992,7 @@ async fn answers_page(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShutAnswers {
     pub count: usize,
-    /// Those that no request is answered from any more ([`ANSWERED_FOR`]).
+    /// Those that no request is answered from any more ([`WINDOW`]).
     pub expired: usize,
 }
 

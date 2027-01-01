@@ -60,6 +60,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use futures::StreamExt;
 use ordo_api::blob::{BlobLimits, BlobPort, BlobState};
 use ordo_api::{router_with_blobs, ApiState, MemoryBus, MemoryReplayCache, PageKey};
 use ordo_blob::{BlobPipeline, BlobPolicy, BlobStore, FsStore, Upload};
@@ -468,6 +469,11 @@ async fn an_upload_sealed_under_a_fenced_epoch_is_not_attached() {
     let put = || put_blob(&h.app, "docs", "scan", "doc_1", OWNER, b"bytes".to_vec());
     let (status, body) = put().await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let text = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("the same request can be made again"),
+        "{body}"
+    );
     assert_eq!(scan_column(&h.pool, "doc_1").await, None);
     assert_eq!(blobref_count(&h.pool).await, 0);
 
@@ -3778,6 +3784,184 @@ async fn an_upload_that_may_not_be_sealed_yet_is_busy() {
     let (status, body) = put_blob(&app, "docs", "scan", "doc_1", OWNER, b"late".to_vec()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    // It says why, and what the caller can do, as a sealed write does.
+    let text = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(text.contains("same request can be sent again"), "{body}");
     assert_eq!(open_intents(&h.pool).await, Vec::<String>::new());
     assert_eq!(blobref_count(&h.pool).await, 0);
+}
+
+/// Wrapped keys that are busy, with words about the keys, once `stopped` is set.
+struct Stops {
+    keys: ordo_crypto::custody::MemoryKeyStore,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ordo_crypto::custody::WrappedKeyStore for Stops {
+    fn smk(&self, s: &CryptoSpace) -> Result<Option<Vec<u8>>, ordo_crypto::KeyError> {
+        self.sealing()?;
+        self.keys.smk(s)
+    }
+    fn mint(&self, s: &CryptoSpace, k: &[u8], d: &[u8]) -> Result<bool, ordo_crypto::KeyError> {
+        self.keys.mint(s, k, d)
+    }
+    fn deks(
+        &self,
+        s: &CryptoSpace,
+    ) -> Result<Vec<(ordo_crypto::Epoch, Vec<u8>)>, ordo_crypto::KeyError> {
+        self.sealing()?;
+        self.keys.deks(s)
+    }
+    fn add_dek(
+        &self,
+        s: &CryptoSpace,
+        e: ordo_crypto::Epoch,
+        d: &[u8],
+    ) -> Result<bool, ordo_crypto::KeyError> {
+        self.keys.add_dek(s, e, d)
+    }
+    fn drop_dek(
+        &self,
+        s: &CryptoSpace,
+        e: ordo_crypto::Epoch,
+    ) -> Result<(), ordo_crypto::KeyError> {
+        self.keys.drop_dek(s, e)
+    }
+    fn drop_space(&self, s: &CryptoSpace) -> Result<(), ordo_crypto::KeyError> {
+        self.keys.drop_space(s)
+    }
+    fn sealing(&self) -> Result<(), ordo_crypto::KeyError> {
+        match self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            false => Ok(()),
+            true => Err(ordo_crypto::KeyError::of_class(
+                ordo_exec::FaultClass::Busy,
+                "key epoch 7: the same request can be sent again",
+            )),
+        }
+    }
+}
+
+/// An upload whose server may not seal any more in the middle of the file is
+/// answered as one that could not begin: the keys' reason, not file storage's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_may_not_be_sealed_to_its_end_says_why() {
+    use ordo_crypto::KeyProvider;
+    let h = harness("ordo_blobdoor_stops_midway").await;
+    insert_doc(&h.pool, "doc_1", OWNER, "owner's file").await;
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keys = ordo_crypto::LocalKeyProvider::from_master(
+        [7; 32],
+        Box::new(Stops {
+            keys: Default::default(),
+            stopped: stopped.clone(),
+        }),
+    );
+    let space = CryptoSpace(ordo_host::DEFAULT_SPACE.into());
+    keys.create_space(&space).expect("keys");
+    let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
+        spaces: h.spaces.clone(),
+        pipeline: BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(
+                FsStore::shared(&h.dir).expect("store"),
+            )),
+            Arc::new(keys),
+            BlobPolicy::DEFAULT,
+        ),
+    });
+    let app = router_with_blobs(
+        h.state.clone(),
+        BlobState {
+            port,
+            limits: BlobLimits::DEFAULT,
+        },
+    );
+    // 2 halves. The keys stop when the second one is asked for.
+    const HALF: usize = 256 * 1024;
+    let halves = futures::stream::iter([false, true]).map(move |second| {
+        if second {
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok::<Vec<u8>, std::io::Error>(vec![1; HALF])
+    });
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/blob/docs/scan/doc_1")
+        .header("authorization", format!("Bearer {}", token(OWNER)))
+        .header("x-ordo-space", ordo_host::DEFAULT_SPACE)
+        .header("content-length", (2 * HALF).to_string())
+        .header("content-type", "application/pdf")
+        .body(Body::from_stream(halves))
+        .unwrap();
+    let resp = app.oneshot(request).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.headers().contains_key("retry-after"));
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+    let body: Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "server_busy", "{body}");
+    let text = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("the same request can be sent again"),
+        "{body}"
+    );
+    assert_eq!(blobref_count(&h.pool).await, 0);
+}
+
+/// A visitor with no token who reads a file while the keys are busy hears the
+/// general busy answer and nothing of the keys, whether the key store says so
+/// itself or the error comes up through file storage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_while_the_keys_are_busy_says_nothing_of_the_keys() {
+    let h = harness("ordo_blobdoor_busy_read").await;
+    let public = mint_file(&h, "system", "posters", "art", "post_1").await;
+    let keys = ordo_crypto::LocalKeyProvider::from_master(
+        [7; 32],
+        Box::new(Stops {
+            keys: Default::default(),
+            stopped: Arc::new(true.into()),
+        }),
+    );
+    let under_storage = Failing(ordo_blob::BlobError::Caused {
+        context: "reading".into(),
+        class: ordo_exec::FaultClass::Busy,
+        source: Arc::new(ordo_crypto::KeyError::of_class(
+            ordo_exec::FaultClass::Busy,
+            "key epoch 7: the same request can be sent again",
+        )),
+    });
+    let files = FsStore::shared(&h.dir).expect("store");
+    let pipelines = [
+        BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(files)),
+            Arc::new(keys),
+            BlobPolicy::DEFAULT,
+        ),
+        BlobPipeline::new(
+            Arc::new(ordo_blob::SingleStore::new(Arc::new(under_storage))),
+            h.fixture.keys.clone(),
+            BlobPolicy::DEFAULT,
+        ),
+    ];
+    for pipeline in pipelines {
+        let port: Arc<dyn BlobPort> = Arc::new(PlatformBlobs {
+            spaces: h.spaces.clone(),
+            pipeline,
+        });
+        let app = router_with_blobs(
+            h.state.clone(),
+            BlobState {
+                port,
+                limits: BlobLimits::DEFAULT,
+            },
+        );
+        let (status, body, _) = get_anonymous(&app, &public, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = serde_json::from_slice(&body).expect("an error");
+        assert_eq!(body["error"]["code"], "server_busy", "{body}");
+        let general = ordo_api::ApiError::server_busy();
+        assert_eq!(body["error"]["message"], general.message.as_str(), "{body}");
+        let text = body.to_string().to_lowercase();
+        for word in ["key", "epoch", "seal"] {
+            assert!(!text.contains(word), "{word}: {body}");
+        }
+    }
 }

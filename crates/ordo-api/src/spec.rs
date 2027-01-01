@@ -489,6 +489,8 @@ pub struct OpSpec {
     /// (`std-library.md` §2.1 rule 3).
     pub aggregate_only: bool,
     /// The compiler's static write-mode label (`creates` / `converges` / …).
+    /// Every write of a program has one. A read and an op of the platform's
+    /// own have none.
     pub mode_label: Option<String>,
     /// The registered cost facts the request-time gate joins against
     /// (§7.1). See [`OpCost`].

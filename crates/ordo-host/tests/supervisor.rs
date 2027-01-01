@@ -594,6 +594,12 @@ async fn without_a_run_handler_the_runner_does_not_start() {
         serde_json::json!(false),
         "{health}"
     );
+    // Every deployment keeps answers, so every one deletes the old ones.
+    assert_eq!(
+        health["answers.sweep"]["enabled"],
+        serde_json::json!(true),
+        "{health}"
+    );
     // `keys.reseal` (K1) is always registered and is leader-only, so this
     // replica contends even with every optional worker off. It is alone
     // here, so it leads.

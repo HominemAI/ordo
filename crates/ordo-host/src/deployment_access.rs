@@ -118,10 +118,9 @@ const PLATFORM_SURFACES: [&str; 5] = [
 ];
 
 /// Is `op` one of this build's platform ops, or a platform surface the door
-/// checks by name? The ops are read from the op-name list
-/// (`platform_ops/all_names.rs`), held equal to the catalogue by its test.
+/// checks by name?
 pub fn is_platform_op(op: &str) -> bool {
-    crate::platform_ops::all_names::is_platform_op(op) || PLATFORM_SURFACES.contains(&op)
+    crate::platform_ops::is_platform_op(op) || PLATFORM_SURFACES.contains(&op)
 }
 
 /// Is `op` an act on the deployment itself, bound to its own space? Only a

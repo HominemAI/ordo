@@ -100,14 +100,8 @@ use crate::schema_apply::{self as sa, Program, SchemaState};
 use crate::versions::{self, Versions};
 use ordo_fault::Faulty;
 
-/// `std.deployment.apply` — apply a program to this deployment.
-///
-/// `std.deployment.*` rather than `std.space.*`, and the namespace is the
-/// gate restated in the name. Every other platform op acts on the space it
-/// is bound to; this one acts on the deployment that holds every space, and
-/// a name that read as a space's would invite exactly the reading check 3
-/// above exists to refuse.
-pub const APPLY: &str = "std.deployment.apply";
+pub(crate) mod op_names;
+pub use op_names::APPLY;
 
 /// The op string recorded in `$migrations` and on the security stream for
 /// an apply that came through this door.

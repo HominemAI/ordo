@@ -172,7 +172,7 @@ impl Door {
             tenant_builds::BUILDS,
         ];
         for op in versioned() {
-            if !reads.contains(op) && !ordo_host::deploy_ops::NO_PRESENCE.contains(op) {
+            if !reads.contains(op) && ordo_host::platform_ops::never_asks(op).is_none() {
                 engine.require_step_up(op);
             }
         }

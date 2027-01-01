@@ -7,8 +7,8 @@
 //! only `Role::Owner` for these names.
 //!
 //! **Import is here rather than in a module of its own**, and the reason is
-//! that it is the same act read backwards. It is gated identically, by the
-//! same `owner_only` list. It resolves the same artifact. It is recorded in
+//! that it is the same act read backwards. It is gated identically, by
+//! rows of one op family (`platform_ops/families.rs`). It resolves the same artifact. It is recorded in
 //! the same stream, for the same reason. And it is the second leg of the one
 //! argument the first leg was built for: `licensing.md` says a customer must
 //! be able to get their data out, and a customer who cannot get it back in
@@ -90,6 +90,15 @@ pub const DELETE: &str = "std.space.delete";
 /// holds custody, so the act belongs on this side of the wire, which is
 /// also the 2026-09-20 ruling for every operator act.
 pub const IMPORT: &str = "std.space.import";
+
+ordo_api::op_enum! {
+    /// Every exit op.
+    enum ExitOp {
+        Export => EXPORT,
+        Import => IMPORT,
+        Delete => DELETE,
+    }
+}
 
 /// Everything the exit ops need that the access engine does not have.
 ///
@@ -563,6 +572,23 @@ impl ExitOps {
             // of who reaches these ops at all.
             ordo_secevent::Relationship::Member,
         );
+    }
+
+    /// Run one of this module's ops.
+    pub async fn execute(
+        &self,
+        name: &str,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        let op = ExitOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not an exit op")))?;
+        match op {
+            ExitOp::Export => self.export(space, bound, caller).await,
+            ExitOp::Import => self.import(space, bound, caller).await,
+            ExitOp::Delete => self.delete(space, bound, caller).await,
+        }
     }
 
     /// `std.space.export`.

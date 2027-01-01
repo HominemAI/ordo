@@ -30,8 +30,7 @@
 use std::sync::OnceLock;
 
 use ordo_api::{
-    BoundParams, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec, RefineTier,
-    Syncability,
+    ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec, RefineTier, Syncability,
 };
 use ordo_exec::Pool;
 use ordo_identity::principal::Role;
@@ -51,7 +50,15 @@ pub const MOVE_SELF: &str = "std.space.moveOffRevoked";
 /// owner, as the other tenant settings are.
 pub const VERSION_SELF: &str = "std.space.version";
 
-pub const OPS: [&str; 2] = [MOVE_SELF, VERSION_SELF];
+ordo_api::op_enum! {
+    /// The tenant's own version ops.
+    enum MoveOp {
+        MoveSelf => MOVE_SELF,
+        VersionSelf => VERSION_SELF,
+    }
+}
+
+pub const OPS: [&str; 2] = MoveOp::NAMES;
 
 /// The setting naming the tenant roles that may move their own tenant off
 /// a revoked version.
@@ -380,10 +387,25 @@ fn version_spec() -> OpSpec {
     }
 }
 
+/// Run one of [`OPS`] for the tenant `space` the call is bound to.
+pub async fn execute(
+    ops: &DeploymentOps,
+    name: &str,
+    space: &str,
+    caller: &str,
+) -> Result<ExecResult, ExecError> {
+    let op = MoveOp::named(name)
+        .ok_or_else(|| ExecError::internal(format!("`{name}` is not a tenant version op")))?;
+    match op {
+        MoveOp::MoveSelf => move_self(ops, space, caller).await,
+        MoveOp::VersionSelf => version(ops, space).await,
+    }
+}
+
 /// Answer [`VERSION_SELF`] for the tenant `space` the call is bound to: its
 /// version as pinned, the order number, the label, and whether it is
 /// revoked. Nothing about other versions or tenants.
-pub async fn version(ops: &DeploymentOps, space: &str) -> Result<ExecResult, ExecError> {
+async fn version(ops: &DeploymentOps, space: &str) -> Result<ExecResult, ExecError> {
     let v = Versions::on(&ops.pool);
     let read = |e: VersionRefusal| e.to_exec_error("the tenant's version could not be read");
     let pinned = v.pin_of(space).await.map_err(read)?.and_then(|p| p.version);
@@ -436,10 +458,9 @@ fn move_spec() -> OpSpec {
 
 /// Run [`MOVE_SELF`] for the tenant `space` the call is bound to. The door
 /// has granted it only to the roles [`ROLES_ENV`] names.
-pub async fn execute(
+async fn move_self(
     ops: &DeploymentOps,
     space: &str,
-    _bound: &BoundParams,
     caller: &str,
 ) -> Result<ExecResult, ExecError> {
     let moved = Versions::on(&ops.pool)

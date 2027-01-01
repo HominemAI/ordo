@@ -51,6 +51,15 @@ use serde_json::{json, Value};
 pub(crate) mod op_names;
 pub use op_names::{LIST, REMOVE, SET};
 
+ordo_api::op_enum! {
+    /// Every secret op.
+    enum SecretOp {
+        Set => SET,
+        List => LIST,
+        Remove => REMOVE,
+    }
+}
+
 /// The longest secret name.
 pub const MAX_NAME: usize = 64;
 /// The largest value: 64 KiB. A key, a token or a PEM fits many times over.
@@ -595,9 +604,11 @@ impl SecretOps {
                  deployment's own space",
             ));
         }
+        let op = SecretOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a secret op")))?;
         let now = (self.now)();
         let rows = match op {
-            SET => {
+            SecretOp::Set => {
                 let name = param(bound, "name");
                 let meta = self
                     .store
@@ -608,14 +619,14 @@ impl SecretOps {
                 }
                 vec![self.row(&meta)]
             }
-            LIST => self
+            SecretOp::List => self
                 .store
                 .list()
                 .await?
                 .iter()
                 .map(|m| self.row(m))
                 .collect(),
-            REMOVE => {
+            SecretOp::Remove => {
                 let name = param(bound, "name");
                 let Some(meta) = self.store.remove(name).await? else {
                     return Err(ExecError::new(
@@ -628,7 +639,6 @@ impl SecretOps {
                 }
                 vec![self.row(&meta)]
             }
-            other => return Err(ExecError::internal(format!("`{other}` is not a secret op"))),
         };
         Ok(ExecResult {
             rows,

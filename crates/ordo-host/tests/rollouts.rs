@@ -1122,7 +1122,7 @@ async fn the_door_starts_reads_and_controls_a_rollout() {
     use ordo_host::security_level::SecurityLevel;
     let presence = ordo_host::presence::PresencePolicy::standard();
     for op in rollouts::OPS.into_iter().filter(|o| *o != rollouts::STATUS) {
-        assert!(deploy_ops::NO_PRESENCE.contains(&op), "{op}");
+        assert!(ordo_host::platform_ops::never_asks(op).is_some(), "{op}");
         assert!(
             !presence
                 .clone()

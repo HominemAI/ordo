@@ -75,8 +75,8 @@ use sha2::{Digest, Sha256};
 
 // ── the ops ──────────────────────────────────────────────────────────────
 
-mod op_names;
-pub use op_names::{any_member, asks_presence, APPROVE, DECLINE, MINE, OPS, REVIEW, REVOKE};
+pub(crate) mod op_names;
+pub use op_names::{APPROVE, DECLINE, MINE, OPS, REVIEW, REVOKE};
 
 ordo_api::op_enum! {
     /// The five ops, in the order of their specs.
@@ -1748,7 +1748,7 @@ mod tests {
             .into_iter()
             .filter(|s| s.kind != ordo_api::OpKind::Read)
             .filter(|s| crate::security_level::situation_of(&s.name).is_none())
-            .filter(|s| !any_member(&s.name) || asks_presence(&s.name))
+            .filter(|s| crate::platform_ops::never_asks(&s.name).is_none())
             .map(|s| s.name)
             .collect();
         assert!(unplaced.is_empty(), "place these: {unplaced:?}");
@@ -1800,9 +1800,11 @@ mod tests {
 
     #[test]
     fn approval_alone_asks_for_presence() {
-        assert!(asks_presence(APPROVE));
+        use crate::platform_ops::{any_member, never_asks};
+        assert!(any_member(APPROVE));
+        assert_eq!(never_asks(APPROVE), None);
         for op in [REVIEW, DECLINE, MINE, REVOKE] {
-            assert!(!asks_presence(op));
+            assert!(never_asks(op).is_some());
             assert!(any_member(op));
         }
     }

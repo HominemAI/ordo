@@ -23,8 +23,9 @@
 //!
 //! A rollout's controls are moves, and a move asks no touch at the
 //! deployment (owner, 2026-11-05): they are sent with the plain call, as
-//! the door's `NO_PRESENCE` list has them. The moves themselves are read from
-//! `std.deployment.tenants` (`move`), on the Tenants route.
+//! the op's row at the door has them (`NeverAsks::VersionMove`). The moves
+//! themselves are read from `std.deployment.tenants` (`move`), on the
+//! Tenants route.
 //!
 //! The console checks only the shape of a body. What a rollout, a hold or
 //! a soak may be is the door's to say, and the screen shows its refusal as

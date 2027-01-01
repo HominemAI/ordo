@@ -73,20 +73,17 @@ pub use crate::pause_state::{
 };
 use crate::tenants::{self, Paused, Resumed, PAUSED_BY_DEPLOYMENT, PAUSED_BY_TENANT, PAUSE_NOTES};
 
-mod op_names;
-pub use op_names::{PAUSE, PAUSE_TENANT, RESUME, RESUME_TENANT};
+pub(crate) mod op_names;
+pub use op_names::{PAUSE, PAUSE_ROLES_ENV, PAUSE_TENANT, RESUME, RESUME_ROLES_ENV, RESUME_TENANT};
 
-pub const OPS: [&str; 4] = [PAUSE, RESUME, PAUSE_TENANT, RESUME_TENANT];
-
-/// The ops a tenant role may be granted. The other two are the deployment
-/// owner's and stay so.
-pub fn tenant_scoped(name: &str) -> bool {
-    name == PAUSE || name == RESUME
-}
-
-/// The deployment owner's two, answered only in the deployment's own space.
-pub fn deployment_scoped(name: &str) -> bool {
-    name == PAUSE_TENANT || name == RESUME_TENANT
+ordo_api::op_enum! {
+    /// Every pause op.
+    enum PauseOp {
+        Pause => PAUSE,
+        Resume => RESUME,
+        PauseTenant => PAUSE_TENANT,
+        ResumeTenant => RESUME_TENANT,
+    }
 }
 
 /// The four specs.
@@ -138,19 +135,8 @@ pub fn specs() -> Vec<OpSpec> {
 /// reach it. A new member, a share, a bucket, an attestation destination
 /// and a leave are all something new happening, and are refused.
 pub fn answers_while_paused(name: &str) -> bool {
-    use crate::{attest_ops, exit_ops};
-    // A declared family says so on the op's row (`platform_ops::families`).
-    if let Some((_, op)) = crate::platform_ops::families::declared(name) {
-        return op.while_paused;
-    }
-    OPS.contains(&name)
-        || name == exit_ops::EXPORT
-        || name == exit_ops::DELETE
-        || name == attest_ops::CHAIN_PROOF
-        || name == attest_ops::ATTESTATION
-        || name == attest_ops::ATTESTATION_DEAD_LETTERS
-        || name == crate::platform_ops::CALLERS_OF
-        || name == crate::platform_ops::MY_TENANTS
+    // The op's row says so (`platform_ops::families`).
+    crate::platform_ops::families::declared(name).is_some_and(|(_, op)| op.while_paused)
 }
 
 /// Is `op` an app op the serving program marks `nopause`?
@@ -207,11 +193,6 @@ pub async fn reload(spaces: &Spaces, control: &Pool) -> Result<usize, ordo_fault
 }
 
 // ── who may, inside a tenant ─────────────────────────────────────────────
-
-/// The tenant roles that hold `std.space.pause`. Unset or empty: none.
-pub const PAUSE_ROLES_ENV: &str = "ORDO_TENANT_PAUSE_ROLES";
-/// The tenant roles that hold `std.space.resume`. Unset: the pause roles.
-pub const RESUME_ROLES_ENV: &str = "ORDO_TENANT_RESUME_ROLES";
 
 /// **Which tenant roles may pause and resume their own tenant.** The app
 /// developer's setting; the default is nobody, which leaves pausing to the
@@ -375,26 +356,25 @@ impl PauseOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
-        match name {
-            PAUSE => {
+        let op = PauseOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not a pause op")))?;
+        match op {
+            PauseOp::Pause => {
                 let note = note_of(bound, "owner")?;
                 self.pause(space, PAUSED_BY_TENANT, note, caller).await
             }
-            RESUME => self.resume(space, false, caller).await,
-            PAUSE_TENANT => {
+            PauseOp::Resume => self.resume(space, false, caller).await,
+            PauseOp::PauseTenant => {
                 self.in_home(space)?;
                 let target = self.target(bound)?;
                 let note = note_of(bound, "other")?;
                 self.pause(target, PAUSED_BY_DEPLOYMENT, note, caller).await
             }
-            RESUME_TENANT => {
+            PauseOp::ResumeTenant => {
                 self.in_home(space)?;
                 let target = self.target(bound)?;
                 self.resume(target, true, caller).await
             }
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not one of the pause ops"
-            ))),
         }
     }
 

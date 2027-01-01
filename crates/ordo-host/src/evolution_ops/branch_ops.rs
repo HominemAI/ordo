@@ -19,12 +19,8 @@ use ordo_evolution::branches::{
     IDLE_SETTING, MAX_BRANCH_CHARS,
 };
 
-/// The branches this deployment holds, with which are idle.
-pub const BRANCHES: &str = "std.deployment.branches";
-/// Remove one branch's tenant: its database and its keys.
-pub const DELETE_BRANCH: &str = "std.deployment.deleteBranch";
-/// Set `branch.idle_list_after`, with a reason.
-pub const SET_SETTING: &str = "std.deployment.setBranchSetting";
+pub(crate) mod op_names;
+pub use op_names::{BRANCHES, DELETE_BRANCH, SET_SETTING};
 
 ordo_api::op_enum! {
     /// Every branch op.

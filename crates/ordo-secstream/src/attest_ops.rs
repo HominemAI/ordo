@@ -2,7 +2,7 @@
 //! (layer 4) — the two platform ops attestation needs.
 //!
 //! Both follow 8r's recipe exactly: a spec in `ordo_host::platform_ops::specs`,
-//! a name constant here, a role in `owner_only`, a dispatch arm. Neither
+//! a name constant here, a row in the host's op families, an arm in `execute`. Neither
 //! mints a refusal class it did not have to; the two it does mint are
 //! argued below.
 //!
@@ -88,13 +88,15 @@ pub const ATTESTATION: &str = "std.space.attestation";
 /// no retry yet.
 pub const ATTESTATION_DEAD_LETTERS: &str = "std.space.attestationDeadLetters";
 
-/// Every op of this module.
-pub const OPS: [&str; 4] = [
-    ATTEST_TO,
-    CHAIN_PROOF,
-    ATTESTATION,
-    ATTESTATION_DEAD_LETTERS,
-];
+ordo_api::op_enum! {
+    /// Every attestation op.
+    enum AttestOp {
+        AttestTo => ATTEST_TO,
+        ChainProof => CHAIN_PROOF,
+        Attestation => ATTESTATION,
+        DeadLetters => ATTESTATION_DEAD_LETTERS,
+    }
+}
 
 /// The published proof schema. Versioned and inside the document, so a third
 /// party writes a verifier against a name rather than against a sample.
@@ -137,6 +139,24 @@ pub struct AttestOps {
 }
 
 impl AttestOps {
+    /// Run one of this module's ops.
+    pub async fn execute(
+        &self,
+        name: &str,
+        space: &str,
+        bound: &BoundParams,
+        caller: &str,
+    ) -> Result<ExecResult, ExecError> {
+        let op = AttestOp::named(name)
+            .ok_or_else(|| ExecError::internal(format!("`{name}` is not an attestation op")))?;
+        match op {
+            AttestOp::AttestTo => self.attest_to(space, bound, caller).await,
+            AttestOp::ChainProof => self.chain_proof(space, bound, caller).await,
+            AttestOp::Attestation => self.attestation(space).await,
+            AttestOp::DeadLetters => self.dead_letters(space).await,
+        }
+    }
+
     fn record(&self, space: &str, caller: &str, op: &str, action: &str, correlation: &str) {
         let Some(stream) = &self.stream else {
             return;

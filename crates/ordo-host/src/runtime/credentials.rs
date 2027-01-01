@@ -253,37 +253,16 @@ pub(super) fn platform_specs(
     attest: bool,
     buckets: bool,
 ) -> Vec<ordo_api::OpSpec> {
-    use crate::{attest_ops, bucket_ops, exit_ops, platform_ops};
-    platform_ops::specs()
+    use crate::platform_ops::families::{declared, Needs};
+    crate::platform_ops::specs()
         .into_iter()
-        .filter(|s| match s.name.as_str() {
-            // A declared family is served wherever platform ops are: its
-            // state is in the control database or the process every assembly
-            // has, and one a setting switches off answers with that setting.
-            name if platform_ops::families::declared(name).is_some() => true,
-            platform_ops::CALLERS_OF => true,
-            // A person's own tenants (owner, 2026-09-29): wired by nothing
-            // beyond the engine, so it is served wherever platform ops are.
-            platform_ops::MY_TENANTS => true,
-            // G1 to G3, wired with the apply op's state.
-            name if crate::deploy_ops::OPS.contains(&name) => true,
-            // The tenant's own move off a revoked version, wired with the
-            // apply op's state.
-            crate::revoked_moves::MOVE_SELF => true,
-            crate::revoked_moves::VERSION_SELF => true,
-            exit_ops::EXPORT | exit_ops::DELETE => exit,
-            exit_ops::IMPORT => imports,
-            name if attest_ops::OPS.contains(&name) => attest,
-            bucket_ops::ATTACH_BUCKET | bucket_ops::DETACH_BUCKET => buckets,
-            // 27aq: leaving a tenant, wired beside the membership commands.
-            name if crate::release_ops::OPS.contains(&name) => true,
-            // 27ar: pausing a tenant, wired unconditionally beside reap.
-            name if crate::pause::OPS.contains(&name) => true,
-            // 11-4b: the consent ceremony. Always registered: with no agent
-            // named in `ORDO_DELEGATION_AGENTS` no request is accepted, so
-            // there is nothing for the five ops to find.
-            name if crate::consent::OPS.contains(&name) => true,
-            _ => false,
+        .filter(|s| match declared(&s.name).map(|(_, op)| op.needs) {
+            Some(Needs::Nothing) => true,
+            Some(Needs::ExitBundles) => exit,
+            Some(Needs::ImportBundles) => imports,
+            Some(Needs::CheckpointSigner) => attest,
+            Some(Needs::AttachedBuckets) => buckets,
+            None => false,
         })
         .collect()
 }
@@ -390,6 +369,40 @@ mod registration {
         ] {
             assert!(off.iter().any(|n| n == other), "{other}");
         }
+    }
+
+    /// Each switch decides exactly these ops, and with all four off every
+    /// other op is still served.
+    #[test]
+    fn each_switch_registers_its_own_ops_and_no_others() {
+        let names = |[exit, imports, attest, buckets]: [bool; 4]| -> Vec<String> {
+            platform_specs(exit, imports, attest, buckets)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        let all = names([true; 4]);
+        let missing = |on: [bool; 4]| -> Vec<&str> {
+            let served = names(on);
+            all.iter()
+                .filter(|n| !served.contains(n))
+                .map(String::as_str)
+                .collect()
+        };
+        let exit = ["std.space.export", "std.space.delete"];
+        let imports = ["std.space.import"];
+        let attest = [
+            "std.space.attestTo",
+            "std.space.attestation",
+            "std.space.attestationDeadLetters",
+            "std.space.chainProof",
+        ];
+        let buckets = ["std.space.attachBucket", "std.space.detachBucket"];
+        assert_eq!(missing([false, true, true, true]), exit);
+        assert_eq!(missing([true, false, true, true]), imports);
+        assert_eq!(missing([true, true, false, true]), attest);
+        assert_eq!(missing([true, true, true, false]), buckets);
+        assert_eq!(missing([false; 4]).len(), 9);
     }
 
     /// Enrolment E3 to E5: every membership and admission op the platform

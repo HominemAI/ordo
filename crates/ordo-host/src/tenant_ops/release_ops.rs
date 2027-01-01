@@ -76,7 +76,14 @@ use crate::member_ops::MemberOps;
 /// `std.space.leave`: the caller releases their own seat in the bound tenant.
 pub const LEAVE: &str = "std.space.leave";
 
-pub const OPS: [&str; 1] = [LEAVE];
+ordo_api::op_enum! {
+    /// Every release op.
+    enum ReleaseOp {
+        Leave => LEAVE,
+    }
+}
+
+pub const OPS: [&str; 1] = ReleaseOp::NAMES;
 
 /// The app developer's setting for the name a left seat reads as.
 ///
@@ -124,12 +131,6 @@ pub fn describe_left_name(left_name: Option<&str>) -> String {
 /// person then deleted their account?
 pub fn is_gone(status: &str) -> bool {
     status == "left" || status == "deleted"
-}
-
-/// Which platform ops every member may call, with any role. The door grants
-/// them to all four roles; a guest (no role) keeps `/auth/share/leave`.
-pub fn any_member(name: &str) -> bool {
-    OPS.contains(&name)
 }
 
 pub struct ReleaseOps {
@@ -602,11 +603,10 @@ impl ReleaseOps {
         _bound: &BoundParams,
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
+        let op = ReleaseOp::named(op)
+            .ok_or_else(|| ExecError::internal(format!("`{op}` is not a release op")))?;
         match op {
-            LEAVE => self.leave(space, caller).await,
-            other => Err(ExecError::internal(format!(
-                "`{other}` is not a release command"
-            ))),
+            ReleaseOp::Leave => self.leave(space, caller).await,
         }
     }
 

@@ -896,19 +896,14 @@ fn guard_platform_op(
     // Presence, unless the app developer said this op does not need it
     // (`ORDO_STEP_UP_EXEMPT_OPS`, owner 2026-09-29). The default is that
     // every platform op does, so an op nobody named still asks.
-    // The consent ceremony asks for presence at the approval alone:
-    // reading a request, declining it, listing and revoking take
-    // nothing from anyone but the agent (11-4b).
-    let consent_free =
-        crate::consent::any_member(&spec.name) && !crate::consent::asks_presence(&spec.name);
-    if policy.requires(&spec.name, spec.kind) && !consent_free {
+    // A version move and a step of the consent ceremony never ask, and the
+    // policy answers so (`platform_ops::NeverAsks`).
+    if policy.requires(&spec.name, spec.kind) {
         engine.require_step_up(&spec.name);
     }
     // A tenant's own touch, where the app developer exposed it (owner,
     // 2026-11-05): after the per-op settings, before the level.
-    if !consent_free {
-        tenant_touches::install(engine, &spec.name, spec.kind, policy, &tenant.touches);
-    }
+    tenant_touches::install(engine, &spec.name, spec.kind, policy, &tenant.touches);
     // **Signed in means authenticated** (owner, 2026-10-22): a read asks
     // for no touch unless the deployment is strict
     // (`ORDO_PRESENCE_ON_READS`). The touch was also what kept a
@@ -942,4 +937,99 @@ fn guard_platform_op(
             contract: false,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security_level::SecurityLevel;
+    use ordo_identity::principal::{AccessProfile, Role};
+
+    const ROLES: [Role; 4] = [Role::Viewer, Role::Editor, Role::Manager, Role::Owner];
+
+    /// The platform ops as a door built under `policy` grants them, with
+    /// nothing else set: no template, no tenant role that pauses or moves.
+    fn door(policy: &presence::PresencePolicy) -> (ordo_identity::AccessEngine, AccessProfile) {
+        let mut engine = ordo_identity::AccessEngine::new();
+        let profile = grant_platform_ops(
+            &mut engine,
+            AccessProfile::new(),
+            &profile_ops::TenantAccess::default(),
+            policy,
+            &pause::PausePolicy::deployment_only(),
+            &access_template::AccessTemplate::none(),
+        );
+        let delegable = delegable::DelegablePolicy::closed();
+        delegable::close(&mut engine, &[], &platform_ops::specs(), &delegable);
+        (engine, profile)
+    }
+
+    fn words(roles: impl IntoIterator<Item = Role>) -> String {
+        let words: Vec<&str> = roles.into_iter().map(Role::as_str).collect();
+        match words.is_empty() {
+            true => "nobody".into(),
+            false => words.join("+"),
+        }
+    }
+
+    /// Every platform op's gates, one line each, in the served order: the
+    /// default roles and the roles the door grants, the situation a write
+    /// falls in, the levels at which the door asks for a touch (`strict` is
+    /// `ORDO_PRESENCE_ON_READS=on` at high), whether an agent may be lent it,
+    /// and whether it answers on a paused tenant.
+    ///
+    /// A changed line is an op somebody may now call, or may no longer: copy
+    /// the printed list into the fixture only when that is the ruling.
+    #[test]
+    fn every_platform_ops_gates_match_the_snapshot() {
+        let doors = [
+            ("low", SecurityLevel::Low),
+            ("standard", SecurityLevel::Standard),
+            ("high", SecurityLevel::High),
+        ]
+        .map(|(word, level)| {
+            let policy = presence::PresencePolicy::standard().with_level(level);
+            (word, door(&policy).0)
+        });
+        let strict = door(&presence::PresencePolicy::everything_required()).0;
+        let (engine, profile) = door(&presence::PresencePolicy::standard());
+        let asks = |e: &ordo_identity::AccessEngine, op: &str| {
+            e.step_up_for(op, None) != ordo_identity::StepUpRequirement::None
+        };
+        let got: String = platform_ops::specs()
+            .iter()
+            .map(|s| {
+                let op = s.name.as_str();
+                let mut touch: Vec<&str> = doors
+                    .iter()
+                    .filter(|(_, e)| asks(e, op))
+                    .map(|(word, _)| *word)
+                    .collect();
+                if asks(&strict, op) {
+                    touch.push("strict");
+                }
+                let situation = match (s.kind, crate::security_level::situation_of(op)) {
+                    (OpKind::Read, _) => "read",
+                    (_, Some(s)) => s.word(),
+                    (_, None) => "unplaced",
+                };
+                format!(
+                    "{op} default={} door={} {situation} touch={} lent={} paused={}\n",
+                    words(platform_ops::default_roles(op).iter().copied()),
+                    words(ROLES.into_iter().filter(|r| profile.allows(*r, op))),
+                    if touch.is_empty() {
+                        "never".into()
+                    } else {
+                        touch.join("+")
+                    },
+                    engine.delegable(op),
+                    pause::answers_while_paused(op),
+                )
+            })
+            .collect();
+        assert!(
+            got == include_str!("platform_ops/gates.snapshot"),
+            "the platform ops' gates changed; they are now:\n{got}"
+        );
+    }
 }

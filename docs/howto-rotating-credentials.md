@@ -85,7 +85,7 @@ docker compose -f docker/compose.one.yml restart ordo
 - Use `--now` after a breach. Without it the old key retires on schedule.
 - Restart every identity service replica. Each one holds its keys in memory.
 - **Side by side.** With `--now`, no. The deployment and the console read the new keys on their own schedule. The deployment reads every 10 minutes, and sooner when a token names a key it does not hold. So an old token can still be accepted for up to 10 minutes. The console's interval is `ORDO_CONSOLE_IDENTITY_REFRESH_SECS`.
-- **Stops working.** Every token signed by the old key. The command's own message says this happens within a few minutes. It starts only after the restart.
+- **Stops working.** Every token signed by the old key. The command's own message says they die within the token life. That is true only after the restart.
 - **Keeps working.** Sign-in sessions at the identity service. See [CLI and console sessions](#cli-and-console-sessions).
 - **Confirm.** `<identity address>/.well-known/jwks.json` lists only the new key.
 - **Scheduled rotation** (`ORDO_IDENTITY_KEY_ROTATE_DAYS`, 90). With 2 or more identity service replicas, each can make its own key. Restart all of them after that day.
@@ -221,6 +221,7 @@ Stop every replica, rewrap, then start them with the new key.
 - **Steps.**
 
 ```
+umask 077
 mkdir docker/secrets/new
 openssl rand -hex 32 > docker/secrets/new/master-passphrase
 ordo keys seal-master --out docker/secrets/new/master.key \
@@ -263,13 +264,16 @@ No restart. Old and new work side by side until you destroy the old one.
 - **Steps.** Do this for `system`, your `ORDO_SPACE`, and every tenant (`std.deployment.tenants` lists them).
 
 ```
-K="docker compose -f docker/compose.one.yml exec -u 65533:65533 ordo ordo keys"
-F="--direct --space <spc> --as ops:you --master-key-file /run/secrets/master-key --passphrase-file /run/secrets/master-passphrase"
+K() {
+  docker compose -f docker/compose.one.yml exec -u 65533:65533 ordo ordo keys "$@" \
+    --direct --as ops:you \
+    --master-key-file /run/secrets/master-key --passphrase-file /run/secrets/master-passphrase
+}
 
-$K rotate $F --reason "breach <date>"
-$K status $F
+K rotate --space <spc> --reason "breach <date>"
+K status --space <spc>
 # when status says the old epoch is destroyable:
-$K destroy $F --epoch <n>
+K destroy --space <spc> --epoch <n>
 # read the warning, then run it again with --confirm <spc>:<n>
 ```
 

@@ -1159,8 +1159,19 @@ async fn deleting_a_tenant_settles_the_people_it_made_and_says_so() {
 
 /// A GET naming `space`, for the refusal comparisons below.
 async fn get_in(state: &ApiState, path: &str, space: &str, bearer: &str) -> (StatusCode, Value) {
+    call_in(state, Method::GET, path, space, bearer).await
+}
+
+/// A call with no parameters naming `space`.
+async fn call_in(
+    state: &ApiState,
+    method: Method,
+    path: &str,
+    space: &str,
+    bearer: &str,
+) -> (StatusCode, Value) {
     let req = Request::builder()
-        .method(Method::GET)
+        .method(method)
         .uri(path)
         .header("x-ordo-space", space)
         .header("authorization", format!("Bearer {bearer}"))
@@ -1285,6 +1296,57 @@ async fn a_deletion_that_stopped_halfway_is_finished_by_sending_it_again() {
     let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(left_of_the_space(&h).await, (0, false));
+}
+
+/// The attestation destination of a space the registry does not list cannot be
+/// removed as the space is deleted. The answer says what is true: the space is
+/// erased, the server goes on trying, and the id is not to be used until then.
+/// It named `std.space.attestTo`, which the door answers for an erased space
+/// as for one that never was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_a_deletion_could_not_remove_is_said_as_it_is() {
+    let h = harness("ordo_exp_door_delete_sink").await;
+    ordo_exec::webhook::ensure_tables(&h.pool).await.unwrap();
+    // This space is in the control database, so the erasure of its rows
+    // (`WITH d0 AS`) reaches the table too and is let through. The busy
+    // answer would say to send the call again.
+    h.pool
+        .rows(&format!(
+            "DROP TRIGGER IF EXISTS no_delete ON \"$attestsinks\"; \
+             DELETE FROM \"$attestsinks\"; \
+             INSERT INTO \"$attestsinks\" (\"space\", \"destination\", \"owner_key_id\", \
+             \"owner_key\", \"destination_sig\", \"secret\", \"created_at\") \
+             VALUES ('{DEFAULT_SPACE}', 'https://hooks.example.invalid/', 'k', 'k', '\\x00', 's', 1); \
+             CREATE OR REPLACE FUNCTION no_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN IF current_query() NOT LIKE 'WITH d0 AS%' THEN \
+             RAISE EXCEPTION 'not now' USING ERRCODE = '53300'; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER no_delete BEFORE DELETE ON \"$attestsinks\" \
+             FOR EACH STATEMENT EXECUTE FUNCTION no_delete()"
+        ))
+        .await
+        .unwrap();
+    let t = token(OWNER, Some(NOW));
+    let attest_to = |space: &'static str| {
+        let (state, t, path) = (&h.state, &t, "/op/std.space.attestTo");
+        async move { call_in(state, Method::POST, path, space, t).await }
+    };
+    let unknown = attest_to("nosuchspace").await;
+    assert_ne!(attest_to(DEFAULT_SPACE).await, unknown, "before");
+
+    let (status, body) = delete(&h.state, DEFAULT_SPACE, Some(&t)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let said = body.to_string();
+    for says in [
+        "the space is erased",
+        "ORDO_ERASED_FINISH_SECS",
+        "deleted-tenant-destination-removed",
+    ] {
+        assert!(said.contains(says), "{says}: {said}");
+    }
+    assert!(!said.contains("attestTo"), "{said}");
+    assert_eq!(left_of_the_space(&h).await, (0, false));
+
+    assert_eq!(attest_to(DEFAULT_SPACE).await, unknown);
 }
 
 /// The space requires a second step. The owner who finishes a deletion that

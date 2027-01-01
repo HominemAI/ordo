@@ -39,18 +39,19 @@
 //! Naming the slot now is what makes that a configuration change later
 //! instead of a refactor. `deploying.md` carries the obligation.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use ordo_commandlog::SpaceId;
-use ordo_egress::{deliver, Allowlist, Delivery, DenyList, HttpsUrl, SinkSecret, TlsRoots};
+use ordo_egress::{
+    deliver, Allowlist, Delivery, DenyList, HttpsUrl, Refusal, SinkSecret, TlsRoots,
+};
 use ordo_env::{Number, Unit};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::route::PoolResolver;
-use ordo_exec::webhook::{self, AttestSink, AwayWait, Failed, Room, Whose, DELIVER_SLOT};
+use ordo_exec::webhook::{self, AttestSink, Away, AwayWait, Failed, Room, Whose, DELIVER_SLOT};
 use ordo_exec::{Pool, PoolError};
 
 use ordo_metrics::metrics::Metrics;
@@ -78,19 +79,21 @@ pub const DEFAULT_TICK: Duration = Duration::from_secs(1);
 pub const AT_ONCE: Number = Number::new("ORDO_ATTEST_DELIVER_AT_ONCE", Unit::Count, 16)
     .at_least(2)
     .at_most(128);
-/// How many of those one tenant may have. One fewer than [`AT_ONCE`] whatever
-/// this says, so a tenant never has them all.
+/// How many of one tenant's deliveries may be under way at once, on all
+/// replicas together: its oldest ones. With 1 they arrive in order. One fewer
+/// than [`AT_ONCE`] whatever this says, so a tenant never has them all.
 pub const PER_SPACE: Number = Number::new("ORDO_ATTEST_DELIVER_PER_TENANT", Unit::Count, 1)
     .at_least(1)
     .at_most(16);
 /// How long one tenant's own database may take, to sign for the tenant or to
-/// read what a delivery carries, before it counts as away. A host that accepts
-/// a connection and says nothing would otherwise hold the worker for ever.
+/// read what a delivery carries, before it counts as away. So may the control
+/// database, for where a delivery goes. A host that accepts a connection and
+/// says nothing would otherwise hold the worker for ever.
 pub const DATABASE_WAIT: Number = Number::new("ORDO_ATTEST_DATABASE_WAIT_SECS", Unit::Secs, 20)
     .at_least(2)
     .at_most(600);
-/// The longest wait between two tries of a delivery whose tenant's database
-/// does not answer.
+/// The longest wait between two tries of a delivery that needs a database
+/// which does not answer.
 pub const AWAY_RETRY_MAX: Number =
     Number::new("ORDO_ATTEST_DATABASE_RETRY_MAX_SECS", Unit::Secs, 900)
         .at_least(2)
@@ -198,7 +201,7 @@ impl DeliveryHealth {
 /// How the loop is configured.
 pub struct DeliveryConfig {
     pub tick: Duration,
-    /// The whole per-delivery bound: connect, handshake, write, read.
+    /// The whole of one send: the name lookup, connect, handshake, write, read.
     pub timeout: Duration,
     /// [`DATABASE_WAIT`].
     pub database_wait: Duration,
@@ -225,6 +228,13 @@ pub struct DeliveryConfig {
 }
 
 impl DeliveryConfig {
+    /// How long a claim lasts: the most one delivery takes. It reads the
+    /// control database, then the tenant's, sends, and writes what became of
+    /// it in the control database again.
+    fn held_for(&self) -> Duration {
+        self.database_wait * 3 + self.timeout
+    }
+
     /// The defaults, plus the deny list and trust anchors from the
     /// environment.
     ///
@@ -356,8 +366,14 @@ pub async fn run_pass(
 /// **A slow destination holds up no other.** Deliveries run beside one
 /// another, [`DeliveryConfig::at_once`] of them, and while any is under way
 /// the outbox is looked at again each tick, so a slot that is free is used.
-/// One space has at most [`DeliveryConfig::per_space`] of them. The
-/// deployment's own are outside that number: they never wait for a tenant's.
+/// The deployment's own are outside that number: they never wait for a
+/// tenant's.
+///
+/// **Every replica runs this over one outbox.** What one space may have under
+/// way, [`DeliveryConfig::per_space`], is counted in the outbox and holds for
+/// all of them ([`webhook::claim_deliveries`]), so its heads arrive in order
+/// whichever replica sends each. [`DeliveryConfig::at_once`] is this
+/// replica's own.
 pub async fn run_pass_until(
     pool: &Pool,
     metrics: &Metrics,
@@ -370,7 +386,8 @@ pub async fn run_pass_until(
     let clock = || now + began.elapsed().as_secs();
     let mut out = Pass::default();
     let mut fault = None;
-    let mut in_hand: BTreeMap<String, usize> = BTreeMap::new();
+    // The tenants' deliveries under way here.
+    let mut tenants = 0;
     let mut under_way = FuturesUnordered::new();
     // The look runs beside the deliveries and is never waited for alone: one
     // of them may hold the connection it waits for.
@@ -378,7 +395,7 @@ pub async fn run_pass_until(
     let mut look = true;
     loop {
         if look && looking.is_none() && fault.is_none() && !stop() {
-            looking = Some(Box::pin(take_due(pool, cfg, in_hand.clone(), clock())));
+            looking = Some(Box::pin(take_due(pool, cfg, tenants, clock())));
             look = false;
         }
         if looking.is_none() && under_way.is_empty() {
@@ -389,11 +406,18 @@ pub async fn run_pass_until(
                 looking = None;
                 match taken {
                     Ok(claimed) => for d in claimed {
-                        *in_hand.entry(d.space.0.clone()).or_default() += 1;
+                        let a_tenants = d.space != cfg.space;
+                        tenants += usize::from(a_tenants);
                         under_way.push(async move {
-                            let done = deliver_one(pool, cfg, &d.space, d.upto, &d.head).await;
-                            let what = settle(pool, metrics, cfg, health, &d, done, clock()).await;
-                            (d.space.0, what)
+                            let sent = deliver_one(pool, cfg, &d.space, d.upto, &d.head);
+                            // Past its end the delivery is another's to send.
+                            let what = match tokio::time::timeout_at(d.ends.into(), sent).await {
+                                Ok(done) => {
+                                    settle(pool, metrics, cfg, health, &d, done, clock()).await
+                                }
+                                Err(_) => Ok(Settled::Withdrawn),
+                            };
+                            (a_tenants, what)
                         });
                     },
                     Err(e) => {
@@ -401,14 +425,9 @@ pub async fn run_pass_until(
                     }
                 }
             }
-            Some((space, what)) = under_way.next() => {
+            Some((a_tenants, what)) = under_way.next() => {
                 look = true;
-                if let Some(n) = in_hand.get_mut(&space) {
-                    *n -= 1;
-                    if *n == 0 {
-                        in_hand.remove(&space);
-                    }
-                }
+                tenants -= usize::from(a_tenants);
                 match what {
                     Ok(Settled::Sent) => out.sent += 1,
                     Ok(Settled::Retrying) => out.retrying += 1,
@@ -434,25 +453,21 @@ pub async fn run_pass_until(
 }
 
 /// Put the deployment's own new attestations in the outbox, and claim what is
-/// due and has a slot: the deployment's own first, then the tenants'.
+/// due and has a slot: the deployment's own first, then the tenants', of which
+/// `tenants` are under way here.
 async fn take_due(
     pool: &Pool,
     cfg: &DeliveryConfig,
-    in_hand: BTreeMap<String, usize>,
+    tenants: usize,
     now: u64,
 ) -> Result<Vec<webhook::Delivery>, PoolError> {
     webhook::enqueue_due(pool, pool, &cfg.space, now).await?;
     let per_space = cfg.per_space.min(cfg.at_once.saturating_sub(1)).max(1);
-    let own = in_hand.get(&cfg.space.0).copied().unwrap_or(0);
-    let tenants = in_hand.values().sum::<usize>() - own;
     let room = |whose, n| Room {
         whose,
         n,
         per_space,
-        in_hand: &in_hand,
-        // A delivery opens the space's database, looks a name up and has one
-        // timeout for the rest, so this is well past any that still runs.
-        held_for: cfg.database_wait.as_secs() + cfg.timeout.as_secs() * 3 + 60,
+        held_for: cfg.held_for(),
     };
     let mut claimed =
         webhook::claim_deliveries(pool, now, &room(Whose::Only(&cfg.space), per_space)).await?;
@@ -472,7 +487,8 @@ enum Settled {
     Sent,
     Retrying,
     DeadLettered,
-    /// The destination was removed, or the space erased, while it ran.
+    /// It is not this claim's any more: the destination was removed, the
+    /// space erased, or the claim ended, while it ran.
     Withdrawn,
 }
 
@@ -495,10 +511,9 @@ async fn settle(
     health.refused.fetch_add(1, Ordering::Relaxed);
     metrics.incr(REFUSALS, &[("kind", fault.kind)]);
     let (to, why) = (&fault.destination, &fault.reason);
-    let what = if fault.not_tried {
-        webhook::postpone_delivery(pool, d, to, why, cfg.away, now).await?
-    } else {
-        webhook::fail_delivery(pool, d, to, why, fault.retryable, now).await?
+    let what = match fault.away {
+        Some(which) => webhook::postpone_delivery(pool, d, which, to, why, cfg.away, now).await?,
+        None => webhook::fail_delivery(pool, d, to, why, fault.retryable, now).await?,
     };
     Ok(match what {
         Failed::Retrying { .. } => {
@@ -525,10 +540,10 @@ pub struct Fault {
     pub reason: String,
     pub destination: String,
     pub retryable: bool,
-    /// The space's own database did not answer, so the destination was not
+    /// The database that did not answer, so that the destination was not
     /// tried. The delivery waits ([`DeliveryConfig::away`]), and this costs it
     /// no attempt.
-    pub not_tried: bool,
+    pub away: Option<Away>,
 }
 
 /// Deliver one attestation. **This is where the pins are applied**, in order,
@@ -550,7 +565,18 @@ async fn deliver_one(
     upto: u64,
     head: &ordo_commandlog::ChainHash,
 ) -> Result<(), Fault> {
-    let sink = read_sink_or_fault(pool, space).await?;
+    let own = *space == cfg.space;
+    let id = ordo_crypto::SpaceId(space.0.clone());
+    let sink = in_time(cfg, webhook::read_sink(pool, space))
+        .await
+        .map_err(|e| away(Away::Control, e, ""))?
+        .ok_or_else(|| Fault {
+            kind: "sink",
+            reason: "the space has no attestation destination".into(),
+            destination: String::new(),
+            retryable: false,
+            away: None,
+        })?;
 
     // Step 2. Every delivery, not only at setup: this is what makes an edit
     // of the `destination` column a refused delivery rather than a
@@ -563,23 +589,21 @@ async fn deliver_one(
         // sixty-four seconds, and retrying it is how a redirect attempt gets
         // five more chances.
         retryable: false,
-        not_tried: false,
+        away: None,
     })?;
 
-    // The record is where the chain is. A database that does not answer is
-    // the tenant's outage, so the delivery waits for it.
-    let away = |e: PoolError| Fault {
-        kind: webhook::DATABASE_AWAY,
-        reason: e.to_string(),
-        destination: sink.destination.clone(),
-        retryable: true,
-        not_tried: true,
-    };
+    // Where the chain is, which the control database says. Asked apart, so
+    // that its fault is not taken for the tenant's.
+    let apart = !own
+        && in_time(cfg, cfg.pools.locate(&id))
+            .await
+            .map_err(|e| away(Away::Control, e, &sink.destination))?;
+    // The record is there too. A database that does not answer is an outage
+    // of its own, so the delivery waits for it.
     let read = async {
-        let chain = if *space == cfg.space {
+        let chain = if own {
             pool.clone()
         } else {
-            let id = ordo_crypto::SpaceId(space.0.clone());
             cfg.pools.resolve_to_sweep(&id).await?
         };
         // By position **and head**: a position can carry a pre-restore
@@ -590,19 +614,16 @@ async fn deliver_one(
         let from = ordo_exec::cadence::verifiable_from(&chain, space).await;
         Ok((record, from.unwrap_or(0)))
     };
-    let (record, verifiable_from) = match tokio::time::timeout(cfg.database_wait, read).await {
-        Ok(read) => read.map_err(away)?,
-        Err(_) => {
-            let secs = cfg.database_wait.as_secs();
-            return Err(away(PoolError::db(format!("no answer within {secs} s"))));
-        }
-    };
+    let whose = if apart { Away::Tenant } else { Away::Control };
+    let (record, verifiable_from) = in_time(cfg, read)
+        .await
+        .map_err(|e| away(whose, e, &sink.destination))?;
     let record = record.ok_or_else(|| Fault {
         kind: "record",
         reason: format!("no attestation at position {upto} with that head"),
         destination: sink.destination.clone(),
         retryable: false,
-        not_tried: false,
+        away: None,
     })?;
     let body = webhook::payload(&record, &sink, &cfg.policy, verifiable_from);
 
@@ -611,17 +632,13 @@ async fn deliver_one(
     // destination. Not a table lookup — the consent and the allowlist are one
     // artifact, so they cannot drift.
     let allow = Allowlist::exactly(url.host());
-    let dest = ordo_egress::resolve_and_pin(&url, &allow, &cfg.deny)
-        .await
-        .map_err(|e| fault_of(&e, &sink))?;
-
     let Some(secret) = SinkSecret::from_hex(&sink.secret) else {
         return Err(Fault {
             kind: "sink",
             reason: "the sink secret is not hex".into(),
             destination: sink.destination.clone(),
             retryable: false,
-            not_tried: false,
+            away: None,
         });
     };
     let headers = [
@@ -629,21 +646,47 @@ async fn deliver_one(
         ("x-ordo-position", upto.to_string()),
         ("x-ordo-schema", webhook::PAYLOAD_SCHEMA.to_string()),
     ];
-    deliver(
-        dest,
-        &cfg.roots,
-        Delivery {
-            body: &body,
-            content_type: "application/json",
-            timestamp: now_secs(),
-            headers: &headers,
-            secret: &secret,
-        },
-        cfg.timeout,
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| fault_of(&e, &sink))
+    let delivery = Delivery {
+        body: &body,
+        content_type: "application/json",
+        timestamp: now_secs(),
+        headers: &headers,
+        secret: &secret,
+    };
+    // One bound for the name lookup and the send: a resolver that does not
+    // answer has none of its own.
+    let send = async {
+        let dest = ordo_egress::resolve_and_pin(&url, &allow, &cfg.deny).await?;
+        deliver(dest, &cfg.roots, delivery, cfg.timeout).await
+    };
+    let after_ms = cfg.timeout.as_millis() as u64;
+    tokio::time::timeout(cfg.timeout, send)
+        .await
+        .unwrap_or(Err(Refusal::TimedOut { after_ms }))
+        .map(|_| ())
+        .map_err(|e| fault_of(&e, &sink))
+}
+
+/// What a database answers within [`DATABASE_WAIT`].
+async fn in_time<T>(
+    cfg: &DeliveryConfig,
+    asked: impl std::future::Future<Output = Result<T, PoolError>>,
+) -> Result<T, PoolError> {
+    let secs = cfg.database_wait.as_secs();
+    tokio::time::timeout(cfg.database_wait, asked)
+        .await
+        .unwrap_or_else(|_| Err(PoolError::db(format!("no answer within {secs} s"))))
+}
+
+/// The database `which` did not answer.
+fn away(which: Away, e: PoolError, destination: &str) -> Fault {
+    Fault {
+        kind: which.kind(),
+        reason: e.to_string(),
+        destination: destination.to_string(),
+        retryable: true,
+        away: Some(which),
+    }
 }
 
 fn fault_of(e: &ordo_egress::Refusal, sink: &AttestSink) -> Fault {
@@ -652,27 +695,7 @@ fn fault_of(e: &ordo_egress::Refusal, sink: &AttestSink) -> Fault {
         reason: e.operational(),
         destination: sink.destination.clone(),
         retryable: e.retryable(),
-        not_tried: false,
-    }
-}
-
-async fn read_sink_or_fault(pool: &Pool, space: &SpaceId) -> Result<AttestSink, Fault> {
-    match webhook::read_sink(pool, space).await {
-        Ok(Some(s)) => Ok(s),
-        Ok(None) => Err(Fault {
-            kind: "sink",
-            reason: "the space has no attestation destination".into(),
-            destination: String::new(),
-            retryable: false,
-            not_tried: false,
-        }),
-        Err(e) => Err(Fault {
-            kind: "sink",
-            reason: e.to_string(),
-            destination: String::new(),
-            retryable: true,
-            not_tried: false,
-        }),
+        away: None,
     }
 }
 

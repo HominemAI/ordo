@@ -171,7 +171,7 @@ async fn the_attestation_schedule_does_not_inherit_the_checkpoint_period() {
         "a month has not passed, so the checkpoint schedule is not due"
     );
     assert!(
-        cadence::claim_attest_tick(&pool, &policy, hour)
+        cadence::claim_attest_tick(&pool, &policy, &space(), hour)
             .await
             .unwrap(),
         "an hour has passed, so the attestation schedule is due"

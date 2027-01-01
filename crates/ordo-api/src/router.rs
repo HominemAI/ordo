@@ -38,7 +38,8 @@ use serde_json::{Map, Value};
 use crate::bind;
 use crate::error::{ApiError, ErrorCode};
 use crate::idempotency::{
-    KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy, StoredResponse,
+    key_sent, KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy,
+    StoredResponse,
 };
 use crate::page::{self, PageCursor, PageKey};
 use crate::refine::{self, Refinement};
@@ -372,10 +373,7 @@ async fn run_function(
     {
         fn_blob_access(state, headers, &space).map_err(|e| e.with_op(&spec.name))?;
     }
-    let idem_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let idem_key = key_sent(headers, spec)?;
     // The replay fingerprint covers the peer spaces too, so a retry naming
     // another space is not served the first one's answer. The function's
     // own arguments do not carry them.
@@ -2296,10 +2294,10 @@ async fn run_call(
     // fingerprint (SH-17): a cache keyed on `(op, header value)` hands one
     // principal's stored response — sealed values included — to anyone who
     // guesses the key, with the executor's row guards never running.
-    let idem_key = matches!(op.kind, OpKind::Write | OpKind::Delete)
-        .then(|| headers.get("idempotency-key").and_then(|v| v.to_str().ok()))
-        .flatten()
-        .map(str::to_string);
+    let idem_key = match op.kind {
+        OpKind::Write | OpKind::Delete => key_sent(headers, op)?,
+        _ => None,
+    };
 
     // **An op may declare the header mandatory** (`bootstrap.md` §2 item 44,
     // [`OpSpec::requires_idempotency_key`]). Refused here, before anything is

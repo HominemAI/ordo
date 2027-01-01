@@ -1711,6 +1711,30 @@ async fn idempotent_write_replays_without_reexecution() {
     assert_eq!(h.exec.calls.load(AtomicOrdering::SeqCst), 2);
 }
 
+/// A key that is too long is refused before anything runs, and the refusal
+/// names the setting. The longest one that is taken works.
+#[tokio::test]
+async fn an_idempotency_key_past_its_setting_is_refused_by_name() {
+    let h = harness();
+    let max = ordo_api::idempotency::KEY_MAX.default() as usize;
+    for (len, runs) in [(max + 1, 0), (max, 1)] {
+        let mut request = post_op("addNote", json!({"txn": "txn_01J8ZK", "body": "once"}));
+        let key = "k".repeat(len).parse().unwrap();
+        request.headers_mut().insert("idempotency-key", key);
+        let (status, _, body) = send(&h.app, request).await;
+        if runs == 0 {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(error_code(&body), "invalid_param");
+            let said = body["error"]["message"].as_str().unwrap();
+            assert!(said.contains("ORDO_IDEMPOTENCY_KEY_MAX_BYTES"), "{said}");
+            assert!(said.contains("at most 255"), "{said}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(h.exec.calls.load(AtomicOrdering::SeqCst), runs);
+    }
+}
+
 /// The crash window, named on the wire: an effect that **already
 /// committed** whose response body died with the process that stored it.
 ///

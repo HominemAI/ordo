@@ -714,11 +714,11 @@ fn watching_from(sink: &webhook::AttestSink) -> Option<u64> {
 /// The stable word for why a delivery failed, from a stored reason.
 ///
 /// An egress refusal is stored as `<kind>: <detail>`, and the kind is one
-/// of `ordo_egress::Refusal::kind`'s fixed words. So is a tenant's database
-/// that did not answer for too long. Anything else is the
+/// of `ordo_egress::Refusal::kind`'s fixed words. So is a database that did
+/// not answer for too long ([`webhook::Away`]). Anything else is the
 /// drain's own fault (`attestdrain::Fault`) and is answered as one word.
 pub fn failure_kind(reason: &str) -> &'static str {
-    const KINDS: [&str; 12] = [
+    const KINDS: [&str; 13] = [
         "not_https",
         "malformed_url",
         "not_allowlisted",
@@ -730,7 +730,8 @@ pub fn failure_kind(reason: &str) -> &'static str {
         "timed_out",
         "rejected",
         "malformed_response",
-        webhook::DATABASE_AWAY,
+        webhook::Away::Tenant.kind(),
+        webhook::Away::Control.kind(),
     ];
     let head = reason.split(':').next().unwrap_or("").trim();
     KINDS

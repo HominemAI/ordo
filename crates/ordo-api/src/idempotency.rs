@@ -137,9 +137,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::http::HeaderMap;
+use ordo_env::{Number, Unit};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::error::{ApiError, ErrorCode};
 use crate::page::PageCursor;
 use crate::refine::Refinement;
 use crate::spec::{BoundParams, OpSpec};
@@ -150,6 +153,37 @@ pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 /// How long a reservation stands without a refresh before another caller may
 /// take it over. A crashed winner holds its key for this long.
 pub const DEFAULT_RESERVATION_TIMEOUT_SECS: u64 = 60;
+
+/// `ORDO_IDEMPOTENCY_KEY_MAX_BYTES`, declared: how long an `Idempotency-Key`
+/// may be. It is stored with each answer and kept for good with some, and it
+/// is part of an index, whose rows Postgres bounds at about 2700 bytes. Ordo's
+/// own clients send a UUID.
+pub const KEY_MAX: Number = Number::new("ORDO_IDEMPOTENCY_KEY_MAX_BYTES", Unit::Bytes, 255)
+    .at_least(64)
+    .at_most(1024);
+
+/// The `Idempotency-Key` of a call to `op`, if it sent one. One that is too
+/// long is refused before anything is reserved or run.
+pub fn key_sent(headers: &HeaderMap, op: &OpSpec) -> Result<Option<String>, ApiError> {
+    let Some(key) = headers.get("idempotency-key").and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    let (sent, max) = (key.len() as u64, KEY_MAX.checked());
+    if sent > max {
+        return Err(ApiError::for_op(
+            ErrorCode::InvalidParam,
+            op,
+            format!(
+                "the `Idempotency-Key` header is {sent} bytes long, and at most {max} are taken \
+                 here. Send a shorter key, such as a UUID, or raise the deployment setting `{}` \
+                 (default {}). Nothing was run",
+                KEY_MAX.name,
+                KEY_MAX.default()
+            ),
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
 
 /// Default entry cap. Eviction is oldest-first; a dropped entry costs a
 /// re-execution, never a wrong answer.

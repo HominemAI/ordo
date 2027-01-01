@@ -650,6 +650,8 @@ it (plumbing, not data identity, per the definition language). Behavior:
   them. The principal and space dimensions are what make a hit *the same
   caller's own* prior result. (The space dimension is the same one the access
   check needs; see §12.)
+- **The key is at most 255 bytes long** (`ORDO_IDEMPOTENCY_KEY_MAX_BYTES`). A
+  longer one is `invalid_param` (400), and nothing is run.
 - **Plus a stored request fingerprint**: a hash of the bound params and the
   validated `$refine`. A hit whose fingerprint differs is
   `idempotency_mismatch` (409), **never** a replay. Without it, a retry loop

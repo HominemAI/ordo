@@ -51,6 +51,9 @@ use crate::{Pool, PoolConfig, PoolError};
 /// What [`PoolResolver::resolve`] returns.
 pub type Resolving<'a> = Pin<Box<dyn Future<Output = Result<Pool, PoolError>> + Send + 'a>>;
 
+/// What [`PoolResolver::locate`] returns.
+pub type Locating<'a> = Pin<Box<dyn Future<Output = Result<bool, PoolError>> + Send + 'a>>;
+
 /// One database the deployment's spaces live in, as
 /// [`PoolResolver::targets`] reports it.
 /// The label meaning **this deployment's own credential** (18d
@@ -158,6 +161,14 @@ pub trait PoolResolver: Send + Sync {
         self.resolve(space)
     }
 
+    /// Learn where `space` is, dialling nothing, and answer whether that is a
+    /// database other than the default. What fails here is the control
+    /// database, which says where, and never the space's own. A resolve that
+    /// follows need not ask it again.
+    fn locate<'a>(&'a self, _space: &'a SpaceId) -> Locating<'a> {
+        Box::pin(async { Ok(true) })
+    }
+
     /// Every database this resolver can route a space to, each once.
     ///
     /// For the work that walks every database rather than one space's:
@@ -210,6 +221,10 @@ impl PoolResolver for SinglePool {
     fn resolve<'a>(&'a self, _space: &'a SpaceId) -> Resolving<'a> {
         let pool = self.0.clone();
         Box::pin(async move { Ok(pool) })
+    }
+
+    fn locate<'a>(&'a self, _space: &'a SpaceId) -> Locating<'a> {
+        Box::pin(async { Ok(false) })
     }
 
     fn targets<'a>(&'a self) -> Targets<'a> {
@@ -693,6 +708,10 @@ impl PoolResolver for AttachedPools {
                 None => Ok(self.default.clone()),
             }
         })
+    }
+
+    fn locate<'a>(&'a self, space: &'a SpaceId) -> Locating<'a> {
+        Box::pin(async move { Ok(self.route(space).await?.is_some()) })
     }
 
     /// The default, then each distinct attached target in the order its

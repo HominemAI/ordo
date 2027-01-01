@@ -392,10 +392,20 @@ nothing is signed and `std.space.attestTo` is not offered.
   seconds and on, up to 15 minutes (`ORDO_ATTEST_DATABASE_RETRY_MAX_SECS`).
   This uses up none of its attempts. After 1 day
   (`ORDO_ATTEST_DATABASE_GIVE_UP_SECS`) it is a dead letter of the kind
-  `tenant_database_away`.
+  `tenant_database_away`. When the control database is the one that does not
+  answer, the waits are the same and the kind is `control_database_away`.
+- A tenant's heads are delivered in order, oldest first. A head that waits
+  for its next try holds the newer ones of that tenant back, and no other
+  tenant's. A head that became a dead letter holds nothing back.
+- The same head can arrive twice, for example when a replica is killed before
+  it has written down your answer. Treat a `(upto, head)` you already have as
+  done. You can always order heads by `upto`, which is signed. After a restore
+  of the tenant, `upto` goes back.
+- A replica that is killed while it signs leaves the tenants it had not
+  reached to the next one, which signs them at once.
 - A destination that is slow or never answers delays no other tenant's.
   Deliveries run 16 at a time on each replica
-  (`ORDO_ATTEST_DELIVER_AT_ONCE`), 1 for each tenant
+  (`ORDO_ATTEST_DELIVER_AT_ONCE`), 1 for each tenant on all replicas together
   (`ORDO_ATTEST_DELIVER_PER_TENANT`), and the deployment's own run beside
   them.
 - Deleting the tenant deletes its destination, its waiting deliveries and its
@@ -414,7 +424,8 @@ Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.
   answer is `unchanged` and nothing is recorded.
 - `std.space.attestationDeadLetters` lists the deliveries that ran out of
   attempts: the position, the destination, the attempts, when, and a `kind`
-  such as `timed_out`, `denied_address` or `tenant_database_away`. The detailed reason describes the
+  such as `timed_out`, `denied_address`, `tenant_database_away` or
+  `control_database_away`. The detailed reason describes the
   deployment's network, so it is shown to the deployment owner only, on
   `/health/deep` under `supervisor.attestation_dead_letters`, with each
   destination cut to its host. Nothing retries a dead letter yet.

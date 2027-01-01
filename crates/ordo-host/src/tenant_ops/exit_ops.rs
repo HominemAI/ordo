@@ -64,6 +64,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::settings_declared::ERASED_FINISH;
 use crate::versions::{self as registry, RestorePin as registry_pin, Versions};
 use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
@@ -991,17 +992,26 @@ impl ExitOps {
             );
         }
 
-        // A space the registry does not list as deleted is one the finisher
-        // never visits, and its id can be used again.
+        // The finisher removes it, and a space the registry does not list as
+        // deleted can meanwhile be made again under the same id. The caller
+        // can send nothing more about this one: its keys and its members are
+        // gone, so the door answers them as for a space that never was. That
+        // is why a busy database is not answered as one here: it would say to
+        // send the call again.
         match left {
-            Some(e) if !marked => Err(ExecError::of_fault(
-                e.class(),
+            Some(_) if !marked => Err(ExecError::new(
                 ErrorCode::Internal,
-                "the space is erased, and its attestation destination could not be removed. \
-                 Before this id is used again, remove it: `std.space.attestTo` with no \
-                 destination; the server log has the cause"
-                    .to_string(),
-            )),
+                format!(
+                    "the space is erased, and there is nothing to send again. Its attestation \
+                     destination could not be removed yet, and this server tries again every \
+                     {} s ({}). Before you use this id for a new space, wait for \
+                     `deleted-tenant-destination-removed {space}` in the deployment's security \
+                     events. The server log has the cause",
+                    ERASED_FINISH.checked(),
+                    ERASED_FINISH.name
+                ),
+            )
+            .with_words(ordo_fault::Words::Own)),
             _ => Ok(deleted_answer(erased, database)),
         }
     }

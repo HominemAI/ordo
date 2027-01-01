@@ -263,8 +263,46 @@ with the unix user and the time.
 | `ordo-identity-service invite [--label <text>]` | a new admin's invite link, valid `ORDO_IDENTITY_INVITE_DAYS` days. This is the recovery when every passkey is lost |
 | `ordo-identity-service break-glass-token [--minutes <1..60>]` | one admin token, 15 minutes by default, for `ordo --token` when the page cannot be reached |
 
-Two more: `ordo-identity-service rotate-keys [--now]` makes a new signing
-key, and `ordo-identity-service audit verify` checks the audit chain.
+One more: `ordo-identity-service audit verify` checks the audit chain.
+
+### Replace the signing key
+
+The service signs every token with one key. It makes a new one every
+`ORDO_IDENTITY_KEY_ROTATE_DAYS` days by itself. Two host commands do it
+when you choose. Nothing needs a restart, and nobody has to sign in again:
+sessions stay, and the next token each one gets has the new key.
+
+| When | Command | What it does |
+|---|---|---|
+| A routine change | `ordo-identity-service rotate-keys` | The new key is published at once and signs 1 hour later. The old one is accepted until a day after its last token expires |
+| A breach: someone may have the key | `ordo-identity-service rotate-keys --now` | The new key signs at once. Every other key is retired at once |
+
+In the one image, use the full command of the next part, with
+`rotate-keys --now` in place of `invite --label "recovery"`.
+
+How long `--now` takes to reach everything:
+
+- **Every running replica of the service: at once.** The command notifies
+  each replica through the database. One that missed the notice reads the
+  keys again within `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s).
+- **Every door and console: up to 600 s more.** They keep the key set they
+  last read and read it again every `ORDO_IDENTITY_REFRESH_SECS` (door) and
+  `ORDO_CONSOLE_IDENTITY_REFRESH_SECS` (console), and sooner when they see a
+  token of the new key. Until then they accept a token of the old key.
+- **An app that signs people in through this service: up to 600 s as well.**
+  The key set says it may be kept that long.
+- **So with the defaults, no retired key is accepted after 630 s.** The
+  command prints this sum. Lower the 2 refresh settings for a shorter one.
+- **What is cut off is not reached.** A replica that cannot reach the
+  database, and a door that cannot reach the service, keep the keys they
+  hold until they can. Their logs say so.
+
+With 2 or more replicas, the scheduled change makes 1 new key, and every
+replica publishes it. Each replica holds 1 database connection beside its
+pool to hear the notice. Behind a connection pooler that does not pass
+`LISTEN` on, the periodic read does the work, within the same 30 s.
+
+### Run a host command in the one image
 
 In the one image the service's settings are filled in by the supervisor,
 so a host command needs them given again. Run it as the service's unix
@@ -375,6 +413,7 @@ naming the setting.
 | `ORDO_IDENTITY_SESSION_IDLE_HOURS` | 168 | A session ends after this long unused, 1 to 720 |
 | `ORDO_IDENTITY_SESSION_MAX_HOURS` | 720 | A session's absolute end, 1 to 2160, never below the idle value |
 | `ORDO_IDENTITY_KEY_ROTATE_DAYS` | 90 | Signing key rotation, 0 to 365; 0 turns it off |
+| `ORDO_IDENTITY_KEY_REREAD_SECS` | 30 | How often each replica reads the signing keys again, 1 to 300; the longest a missed notice of a rotation costs (section 8) |
 | `ORDO_IDENTITY_GUESSES_PER_ADDRESS` | 30 | Tries per minute of one kind of code from one address |
 | `ORDO_IDENTITY_GUESSES_SHARED` | 600 | Tries per minute of one kind from everyone together |
 | `ORDO_IDENTITY_SIGN_UPS_PER_ADDRESS` | 10 | Open sign-up calls per minute from one address; 2 per new account |

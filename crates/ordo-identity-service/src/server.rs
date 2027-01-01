@@ -362,6 +362,13 @@ impl Service {
         Ok(())
     }
 
+    /// Follow the signing keys in the database for as long as the service
+    /// runs ([`KeyRing::follow`]).
+    pub async fn follow_keys(&self) {
+        let every = Duration::from_secs(self.0.cfg.key_reread_secs);
+        self.0.keys.follow(self.0.store.pool(), every).await
+    }
+
     /// The routes, inside CORS and strict headers: at the root, and under
     /// the base path too when one is set (`ORDO_IDENTITY_BASE_PATH`), so
     /// the console can pass browsers through on its own origin while the
@@ -382,7 +389,7 @@ impl Service {
     }
 
     /// Run the first start, then listen and serve until interrupted,
-    /// ticking every minute.
+    /// ticking every minute and following the signing keys.
     pub async fn serve(self) -> Result<(), IdentityError> {
         self.first_start().await?;
         let addr = self.0.cfg.listen;
@@ -433,6 +440,8 @@ impl Service {
                 }
             }
         });
+        let follower = self.clone();
+        let follow = tokio::spawn(async move { follower.follow_keys().await });
         let served = axum::serve(
             listener,
             self.router()
@@ -442,6 +451,7 @@ impl Service {
         .await
         .map_err(|e| IdentityError::Internal(format!("the server stopped: {e}")));
         tick.abort();
+        follow.abort();
         served
     }
 

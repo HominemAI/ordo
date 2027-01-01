@@ -954,6 +954,15 @@ impl ExitOps {
         if let Err(e) = crate::space_grantees::forget(&self.pool, space).await {
             eprintln!("space {space}: erased, and its grantee list was not deleted ({e})");
         }
+        // Where its attestations went, and what waited to go there. The same
+        // holds: a destination left behind has no chain to send from.
+        if let Err(e) =
+            ordo_exec::webhook::forget(&self.pool, &ordo_commandlog::SpaceId(space.into())).await
+        {
+            eprintln!(
+                "space {space}: erased, and its attestation destination was not deleted ({e})"
+            );
+        }
 
         self.record(
             space,

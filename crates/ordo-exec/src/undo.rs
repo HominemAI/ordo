@@ -1859,7 +1859,8 @@ pub async fn record_restore(
     // fan-out has reached, and after a restore the honest reading is the
     // position history resumed at: left where it was, an operator would read
     // a number describing history this chain no longer has.
-    let cursor_reset = crate::webhook::reset_cursor(pool, space, restored_from.0 + 1)
+    // The sinks are in the control database, whichever one the chain is in.
+    let cursor_reset = crate::webhook::reset_cursor(witness.pool(), space, restored_from.0 + 1)
         .await
         .unwrap_or(false);
 

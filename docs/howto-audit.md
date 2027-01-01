@@ -367,6 +367,26 @@ series starts at. A new sink starts at the *current* attestation, never at
 genesis, because signed heads for a window you were not watching anchor
 nothing.
 
+### What a tenant's destination receives
+
+A tenant's destination receives signed heads of that tenant's own command
+log, and no other's. The deployment signs them with its one key
+(`ORDO_CHECKPOINT_KEY`), on the same cadence as its own. Without that key
+nothing is signed and `std.space.attestTo` is not offered.
+
+- The first delivery comes at the next hourly signing after the destination
+  is set, if the tenant has any history.
+- A tenant with no destination is not signed for and its database is not
+  opened.
+- While a tenant is paused, nothing new is signed for it. A delivery already
+  waiting still goes out. Signing starts again at the first hourly signing
+  after it resumes.
+- A tenant whose database does not answer is set aside and tried again, and
+  the other tenants go on. `/health/deep` names it under `commandlog.attest`,
+  in `not_done`. The outage uses up none of a delivery's attempts.
+- Deleting the tenant deletes its destination, its waiting deliveries and its
+  dead letters.
+
 ### Reading it back, and switching it off
 
 Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.

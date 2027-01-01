@@ -47,6 +47,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ordo_commandlog::SpaceId;
 use ordo_egress::{deliver, Allowlist, Delivery, DenyList, HttpsUrl, SinkSecret, TlsRoots};
 use ordo_exec::cadence::LogPolicy;
+use ordo_exec::route::PoolResolver;
 use ordo_exec::webhook::{self, AttestSink, DELIVER_SLOT};
 use ordo_exec::{Pool, PoolError};
 
@@ -172,9 +173,15 @@ pub struct DeliveryConfig {
     pub tick: Duration,
     /// The whole per-delivery bound: connect, handshake, write, read.
     pub timeout: Duration,
-    /// The space this deployment serves. Single-space today, as everywhere
-    /// else in `ordo-host`; the loop reads its sink and nobody else's.
+    /// The deployment's own space, whose chain is in the control database.
+    /// The loop fans out its attestations. A tenant's are fanned out where
+    /// they are signed (`commandlog.attest`, in the host), so a tick opens
+    /// no tenant's database that has nothing due. The outbox is one, and the
+    /// loop delivers what it holds for every space.
     pub space: SpaceId,
+    /// Which database a tenant's chain is in, for the attestation a
+    /// delivery carries (`plan-space-routing.md` S6b).
+    pub pools: Arc<dyn PoolResolver>,
     pub policy: LogPolicy,
     /// The categories are compiled in; this is the deployment's own pod and
     /// service CIDRs, from `ORDO_EGRESS_DENY_CIDRS`.
@@ -189,7 +196,10 @@ impl DeliveryConfig {
     /// A malformed `ORDO_EGRESS_DENY_CIDRS` is an **error**, not a warning:
     /// the failure mode of a silently-dropped pod CIDR is that a sink can
     /// reach the cluster's own service network, which is the whole of §7b.
-    pub fn from_env(space: SpaceId) -> Result<DeliveryConfig, String> {
+    pub fn from_env(
+        space: SpaceId,
+        pools: Arc<dyn PoolResolver>,
+    ) -> Result<DeliveryConfig, String> {
         let cidrs = match std::env::var("ORDO_EGRESS_DENY_CIDRS") {
             Ok(s) => DenyList::parse_cidrs(&s)?,
             Err(_) => Vec::new(),
@@ -198,6 +208,7 @@ impl DeliveryConfig {
             tick: DEFAULT_TICK,
             timeout: ordo_egress::DEFAULT_TIMEOUT,
             space,
+            pools,
             policy: LogPolicy::DEFAULT,
             deny: DenyList::categories_only().with_deployment_cidrs(&cidrs),
             roots: TlsRoots::webpki(),
@@ -294,7 +305,7 @@ pub async fn run_pass(
     health: &DeliveryHealth,
     now: u64,
 ) -> Result<Pass, PoolError> {
-    webhook::enqueue_due(pool, &cfg.space, now).await?;
+    webhook::enqueue_due(pool, pool, &cfg.space, now).await?;
 
     let claimed = webhook::claim_deliveries(pool, now, CLAIM_BATCH).await?;
     let mut out = Pass {
@@ -312,6 +323,12 @@ pub async fn run_pass(
             Err(fault) => {
                 health.refused.fetch_add(1, Ordering::Relaxed);
                 metrics.incr(REFUSALS, &[("kind", fault.kind)]);
+                if fault.not_tried {
+                    webhook::postpone_delivery(pool, d, now).await?;
+                    metrics.incr(DELIVERIES, &[("outcome", "retrying")]);
+                    out.retrying += 1;
+                    continue;
+                }
                 let what = webhook::fail_delivery(
                     pool,
                     d,
@@ -354,6 +371,9 @@ pub struct Fault {
     pub reason: String,
     pub destination: String,
     pub retryable: bool,
+    /// The space's own database did not answer, so the destination was not
+    /// tried. The delivery waits, and this costs it no attempt.
+    pub not_tried: bool,
 }
 
 /// Deliver one attestation. **This is where the pins are applied**, in order,
@@ -388,16 +408,29 @@ async fn deliver_one(
         // sixty-four seconds, and retrying it is how a redirect attempt gets
         // five more chances.
         retryable: false,
+        not_tried: false,
     })?;
 
-    let record = ordo_exec::cadence::attestations(pool, space)
+    // The record is where the chain is. A database that does not answer is
+    // the tenant's outage, so the delivery waits for it.
+    let away = |e: PoolError| Fault {
+        kind: "record",
+        reason: e.to_string(),
+        destination: sink.destination.clone(),
+        retryable: true,
+        not_tried: true,
+    };
+    let chain = if *space == cfg.space {
+        pool.clone()
+    } else {
+        cfg.pools
+            .resolve_to_sweep(&ordo_crypto::SpaceId(space.0.clone()))
+            .await
+            .map_err(away)?
+    };
+    let record = ordo_exec::cadence::attestations(&chain, space)
         .await
-        .map_err(|e| Fault {
-            kind: "record",
-            reason: e.to_string(),
-            destination: sink.destination.clone(),
-            retryable: true,
-        })?
+        .map_err(away)?
         .into_iter()
         // By position **and head**: a position can carry a pre-restore
         // attestation and a post-restore one since R2e, and delivering the
@@ -409,9 +442,10 @@ async fn deliver_one(
             reason: format!("no attestation at position {upto} with that head"),
             destination: sink.destination.clone(),
             retryable: false,
+            not_tried: false,
         })?;
 
-    let verifiable_from = ordo_exec::cadence::verifiable_from(pool, space)
+    let verifiable_from = ordo_exec::cadence::verifiable_from(&chain, space)
         .await
         .unwrap_or(0);
     let body = webhook::payload(&record, &sink, &cfg.policy, verifiable_from);
@@ -431,6 +465,7 @@ async fn deliver_one(
             reason: "the sink secret is not hex".into(),
             destination: sink.destination.clone(),
             retryable: false,
+            not_tried: false,
         });
     };
     let headers = [
@@ -461,6 +496,7 @@ fn fault_of(e: &ordo_egress::Refusal, sink: &AttestSink) -> Fault {
         reason: e.operational(),
         destination: sink.destination.clone(),
         retryable: e.retryable(),
+        not_tried: false,
     }
 }
 
@@ -472,12 +508,14 @@ async fn read_sink_or_fault(pool: &Pool, space: &SpaceId) -> Result<AttestSink, 
             reason: "the space has no attestation destination".into(),
             destination: String::new(),
             retryable: false,
+            not_tried: false,
         }),
         Err(e) => Err(Fault {
             kind: "sink",
             reason: e.to_string(),
             destination: String::new(),
             retryable: true,
+            not_tried: false,
         }),
     }
 }

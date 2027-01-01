@@ -999,7 +999,7 @@ async fn checkpoint_attest_prune_and_reseal_still_run() {
                     policy,
                     witness: witness.clone(),
                 }),
-                Arc::new(CommandlogAttest { signer, policy }),
+                Arc::new(CommandlogAttest::new(signer, policy, h.spaces.clone())),
                 Arc::new(CommandlogPrune {
                     verifier,
                     policy,

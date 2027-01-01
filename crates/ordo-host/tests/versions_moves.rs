@@ -477,6 +477,50 @@ async fn the_door_moves_a_tenant_on_demand() {
     assert_eq!(acts, ["move-target", "moved-off-revoked"]);
 }
 
+/// **A pin says which open move it ended.** The move's row goes, as it did;
+/// the answer names the move, and is null for a tenant that had none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_names_the_open_move_it_drops() {
+    let pool = deployment("ordo_vmove_dropped", None).await;
+    pool.rows(
+        "INSERT INTO \"$moves\" (\"space\", \"from\", \"to\", \"phase\", \"reason\", \
+         \"started_at\") VALUES ('spc_c', '0.2.0', '0.3.0', 'waiting', 'away', 300)",
+    )
+    .await
+    .expect("an open move");
+    let ops = apply_op::DeploymentOps::recording(
+        pool.clone(),
+        std::sync::Arc::new(SinglePool::new(pool.clone())),
+        "home",
+        None,
+    );
+    let pin = |version: &'static str| {
+        let b = serde_json::json!({"tenant": "spc_c", "version": version});
+        let b = BoundParams(b.as_object().unwrap().clone());
+        let ops = &ops;
+        async move {
+            let r = deploy_ops::execute(ops, None, deploy_ops::PIN, "home", &b, OWNER);
+            r.await.expect("pinned").rows[0].clone()
+        }
+    };
+
+    let first = pin("0.2.0").await;
+    assert_eq!(first["to"], "0.2.0");
+    assert_eq!(
+        first["droppedMove"],
+        serde_json::json!({"from": "0.2.0", "to": "0.3.0", "phase": "waiting"})
+    );
+    assert!(Versions::on(&pool)
+        .moves()
+        .await
+        .expect("read")
+        .iter()
+        .all(|m| m.space != "spc_c"));
+
+    let second = pin("0.3.0").await;
+    assert_eq!(second["droppedMove"], serde_json::Value::Null);
+}
+
 /// **The tenant's own move** (`std.space.moveOffRevoked`): granted to no
 /// tenant role by default; the body moves the tenant it is bound to, cause
 /// `tenant`.

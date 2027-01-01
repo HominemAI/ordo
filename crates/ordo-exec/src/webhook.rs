@@ -167,9 +167,14 @@ pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
 /// cursor is **preserved** across a re-point, because the deliveries already
 /// made were made, and resetting it would replay the whole series at a new
 /// receiver as though it had been watching.
+///
+/// The sink is in the control database, `pool`. `chain` is the database the
+/// space's own chain and its `$attestations` are in, which for a tenant is
+/// its own.
 #[allow(clippy::too_many_arguments)]
 pub async fn register_sink(
     pool: &Pool,
+    chain: &Pool,
     space: &SpaceId,
     canonical_url: &str,
     owner_key_id: &str,
@@ -195,7 +200,7 @@ pub async fn register_sink(
 
     // Start watching from now. See the module doc: backfilling would hand a
     // receiver signed heads for a window it was not watching.
-    let cursor = crate::cadence::latest_attestation(pool, space)
+    let cursor = crate::cadence::latest_attestation(chain, space)
         .await
         .map_err(|e| SinkRefusal::Egress(e.to_string()))?
         .map(|a| a.upto)
@@ -251,6 +256,44 @@ pub async fn deregister_sink(pool: &Pool, space: &SpaceId) -> Result<bool, PoolE
     Ok(!rows.is_empty())
 }
 
+/// Every space that has a sink, in order. The attestation writer signs the
+/// tenants this names and visits no other.
+pub async fn sink_spaces(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {
+    let rows = match pool
+        .rows("SELECT \"space\" FROM \"$attestsinks\" ORDER BY \"space\"")
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) if e.is_missing_table() => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .map(SpaceId)
+        .collect())
+}
+
+/// Forget an erased space: its sink, its waiting deliveries and its dead
+/// letters. They are in the control database, which erasing a tenant's own
+/// database does not reach.
+pub async fn forget(pool: &Pool, space: &SpaceId) -> Result<(), PoolError> {
+    for table in ["$attestsinks", "$attestdeliveries", "$attestdeadletters"] {
+        match pool
+            .rows(&format!(
+                "DELETE FROM \"{table}\" WHERE \"space\" = {}",
+                sql_lit(&space.0)
+            ))
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.is_missing_table() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Fan attestations at or after the sink's cursor into the outbox, then
 /// advance the cursor.
 ///
@@ -260,7 +303,15 @@ pub async fn deregister_sink(pool: &Pool, space: &SpaceId) -> Result<bool, PoolE
 /// `triggers.rs`'s sentence and is repeated here because this is the second
 /// place in the platform where getting it backwards would look like it
 /// worked.
-pub async fn enqueue_due(pool: &Pool, space: &SpaceId, now: u64) -> Result<usize, PoolError> {
+///
+/// The sink and the outbox are in the control database, `pool`; the
+/// attestations are read from `chain`, the database the space's chain is in.
+pub async fn enqueue_due(
+    pool: &Pool,
+    chain: &Pool,
+    space: &SpaceId,
+    now: u64,
+) -> Result<usize, PoolError> {
     let Some(sink) = read_sink(pool, space).await? else {
         return Ok(0);
     };
@@ -282,11 +333,11 @@ pub async fn enqueue_due(pool: &Pool, space: &SpaceId, now: u64) -> Result<usize
     // heads there are fanned out beside the old rows rather than instead of
     // them. That is why the outbox is keyed `(space, upto, head)`.
     let mut pending = Vec::new();
-    for a in crate::cadence::attestations(pool, space).await? {
+    for a in crate::cadence::attestations(chain, space).await? {
         if a.upto <= sink.cursor {
             continue;
         }
-        if crate::undo::agreement(crate::undo::Db::Pool(pool), space, a.upto, a.head).await?
+        if crate::undo::agreement(crate::undo::Db::Pool(chain), space, a.upto, a.head).await?
             != crate::undo::Agreement::Current
         {
             continue;
@@ -476,6 +527,24 @@ pub async fn fail_delivery(
     ))
     .await?;
     Ok(Failed::Retrying { at })
+}
+
+/// A claimed delivery was never tried, because the space's own database did
+/// not answer. It waits the longest backoff and the attempt its claim
+/// counted is given back: a tenant's outage is not the destination's, and
+/// must not use up the tries that end in a dead letter.
+pub async fn postpone_delivery(pool: &Pool, d: &Delivery, now: u64) -> Result<(), PoolError> {
+    pool.rows(&format!(
+        "UPDATE \"$attestdeliveries\" SET \"claimed\" = false, \"next_attempt\" = {}, \
+         \"attempts\" = GREATEST(\"attempts\" - 1, 0) \
+         WHERE \"space\" = {} AND \"upto\" = {} AND \"head\" = {}",
+        now + BACKOFF_MAX_SECS,
+        sql_lit(&d.space.0),
+        d.upto,
+        bytea_lit(&d.head.0)
+    ))
+    .await
+    .map(|_| ())
 }
 
 /// A delivery that ran out of attempts. The ops surface reads these.

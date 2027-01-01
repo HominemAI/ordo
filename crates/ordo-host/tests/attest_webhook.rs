@@ -29,6 +29,7 @@ use ordo_commandlog::{
 };
 use ordo_egress::{DenyList, TlsRoots};
 use ordo_exec::cadence::{self, Attested, LogPolicy};
+use ordo_exec::route::{AttachedPools, Installed, PoolResolver, Resolving, Targets};
 use ordo_exec::webhook::{self, AttestSink};
 use ordo_exec::{Pool, PoolConfig};
 use ordo_host::attestdrain::{run_pass, DeliveryConfig, DeliveryHealth};
@@ -93,6 +94,10 @@ fn owner() -> Ed25519Signer {
 }
 
 fn group_at(n: usize, at: u64) -> CommandGroup {
+    group_of(&space(), n, at)
+}
+
+fn group_of(space: &SpaceId, n: usize, at: u64) -> CommandGroup {
     let mut after: Image = Image::new();
     after.insert("title".into(), Value::Text(format!("t{n}")));
     CommandGroup {
@@ -100,7 +105,7 @@ fn group_at(n: usize, at: u64) -> CommandGroup {
         actor: Actor::User(format!("usr_{n}")),
         commands: vec![Command {
             id: CommandId(format!("cmd_{n}")),
-            space: space(),
+            space: space.clone(),
             entity: "task".into(),
             row_id: format!("tsk_{n}"),
             kind: CommandKind::Create,
@@ -236,6 +241,20 @@ where
 
 // ── wiring ────────────────────────────────────────────────────────────────
 
+/// For a deployment of one space: a delivery that looked for a tenant's
+/// database would be a fault.
+struct NoTenants;
+
+impl PoolResolver for NoTenants {
+    fn resolve<'a>(&'a self, space: &'a ordo_crypto::SpaceId) -> Resolving<'a> {
+        let space = space.0.clone();
+        Box::pin(async move { Err(ordo_exec::PoolError::db(format!("no tenant {space}"))) })
+    }
+    fn targets<'a>(&'a self) -> Targets<'a> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 /// The worker's configuration: a real trust anchor, a real timeout, and a
 /// deny list that permits loopback and nothing else.
 fn config(space: SpaceId) -> DeliveryConfig {
@@ -243,6 +262,8 @@ fn config(space: SpaceId) -> DeliveryConfig {
         tick: Duration::from_millis(10),
         timeout: Duration::from_secs(5),
         space,
+        // Every space these tests name but a tenant's is in the one database.
+        pools: Arc::new(NoTenants),
         policy: LogPolicy::DEFAULT,
         deny: DenyList::categories_only().permitting_loopback_for_tests(),
         roots: TlsRoots::custom(&[CA.to_vec()]).expect("anchor"),
@@ -255,14 +276,20 @@ fn secret_hex() -> String {
 
 /// Register a sink the owner really signed, pointing at `url`.
 async fn register(pool: &Pool, url: &str) -> AttestSink {
+    register_for(pool, pool, &space(), url).await
+}
+
+/// [`register`] for `space`, whose chain is in `chain`.
+async fn register_for(pool: &Pool, chain: &Pool, space: &SpaceId, url: &str) -> AttestSink {
     let canonical = ordo_egress::HttpsUrl::parse(url)
         .expect("https")
         .canonical();
     let o = owner();
-    let sig = o.sign(&webhook::consent_bytes(&space(), &canonical));
+    let sig = o.sign(&webhook::consent_bytes(space, &canonical));
     webhook::register_sink(
         pool,
-        &space(),
+        chain,
+        space,
         &canonical,
         o.key_id(),
         &o.verifier().public_hex(),
@@ -481,7 +508,7 @@ async fn the_cursor_is_at_least_once_and_never_re_delivers_a_landed_position() {
     // A second fan-out must not duplicate it: the primary key absorbs the
     // replay, which is what makes a crash between the insert and the cursor
     // advance harmless.
-    webhook::enqueue_due(&pool, &space(), 1_757_003_602)
+    webhook::enqueue_due(&pool, &pool, &space(), 1_757_003_602)
         .await
         .unwrap();
     let (pending, _) = webhook::outbox_depth(&pool).await.unwrap();
@@ -533,7 +560,7 @@ async fn a_delivery_backs_off_and_then_dead_letters() {
 async fn deregistering_stops_delivery_and_clears_the_outbox() {
     let pool = fresh("ordo_att_dereg").await;
     arm(&pool, "https://hooks.example.invalid/attest").await;
-    webhook::enqueue_due(&pool, &space(), 1_757_003_601)
+    webhook::enqueue_due(&pool, &pool, &space(), 1_757_003_601)
         .await
         .unwrap();
     assert_eq!(webhook::outbox_depth(&pool).await.unwrap().0, 1);
@@ -1149,4 +1176,344 @@ fn a_failure_kind_is_a_fixed_word_and_never_the_detail() {
         "delivery_failed"
     );
     assert_eq!(failure_kind(""), "delivery_failed");
+}
+
+// ── a tenant's destination (`plan-space-routing.md` S6b) ─────────────────
+
+fn tenant_space(s: &str) -> SpaceId {
+    SpaceId(s.into())
+}
+
+/// Say that `space` is in the database `db`, which need not exist.
+async fn attach(control: &Pool, space: &SpaceId, db: &str) {
+    let pg = PoolConfig::from_env();
+    ordo_exec::spacedb::attach(
+        control,
+        &ordo_crypto::SpaceId(space.0.clone()),
+        &ordo_exec::spacedb::DbAttachment {
+            host: pg.host,
+            port: pg.port,
+            user: pg.user,
+            db: db.into(),
+            credential: "local".into(),
+            custody: ordo_exec::spacedb::DbCustody::PlatformManaged,
+            attached_at: 1,
+            attached_by: "mem_owner".into(),
+        },
+    )
+    .await
+    .expect("attached");
+}
+
+fn attached(control: &Pool) -> Arc<dyn PoolResolver> {
+    Arc::new(AttachedPools::new(
+        control.clone(),
+        control.clone(),
+        PoolConfig {
+            size: 2,
+            ..PoolConfig::from_env()
+        },
+        Arc::new(Installed::new().as_configured("local")),
+    ))
+}
+
+/// A tenant in a database of its own, with 4 entries of history.
+async fn tenant_with_history(control: &Pool, space: &SpaceId, db: &str) -> Pool {
+    let chain = fresh(db).await;
+    attach(control, space, db).await;
+    append_for(&chain, space, 4).await;
+    chain
+}
+
+async fn append_for(pool: &Pool, space: &SpaceId, n: usize) {
+    for i in 0..n {
+        let tx = pool.begin().await.unwrap();
+        tx.append_group(&group_of(space, i, 1_757_000_000 + i as u64))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+}
+
+/// The host's two attestation workers, with the schedule due now.
+async fn attestation_workers(
+    control: &Pool,
+    db: &str,
+    pools: Arc<dyn PoolResolver>,
+    cfg: DeliveryConfig,
+    paused: Option<&SpaceId>,
+) -> ordo_host::supervisor::Supervisor {
+    use ordo_host::supervisor::{Plan, Supervisor};
+    use ordo_host::workers::{AttestDeliver, CommandlogAttest};
+    let own = ordo_crypto::SpaceId(space().0);
+    let keys: Arc<dyn ordo_crypto::KeyProvider> =
+        Arc::new(ordo_crypto::TestProvider::with_space(&own.0));
+    let deployment =
+        ordo_host::deploy::Deployment::empty(own.clone(), control.clone(), keys.clone())
+            .expect("empty");
+    let spaces = ordo_host::spaces::Spaces::routed(
+        deployment.clone(),
+        pools,
+        ordo_exec::witness::Witness::new(control.clone()),
+    );
+    if let Some(space) = paused {
+        spaces.hold_paused(ordo_host::pause_state::PauseRecord {
+            space: space.0.clone(),
+            at: 1,
+            by: "deployment".into(),
+            note: "billing".into(),
+        });
+    }
+    let tx = control.begin().await.unwrap();
+    tx.schedule(cadence::ATTEST_SCHEDULE, 0).await.unwrap();
+    tx.commit().await.unwrap();
+    Supervisor::start(
+        control.clone(),
+        keys,
+        deployment,
+        Arc::new(Metrics::new()),
+        own,
+        PoolConfig {
+            db: db.into(),
+            ..PoolConfig::from_env()
+        },
+        Plan {
+            workers: vec![
+                Arc::new(CommandlogAttest::new(
+                    Arc::new(chain_signer()),
+                    LogPolicy::DEFAULT,
+                    spaces,
+                )),
+                Arc::new(AttestDeliver {
+                    cfg,
+                    health: Arc::new(DeliveryHealth::default()),
+                }),
+            ],
+            ticks: [("commandlog.attest".to_string(), Duration::from_millis(100))].into(),
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("the supervisor starts")
+}
+
+async fn receives(rx: &mut mpsc::Receiver<Seen>, whose: &str) -> Seen {
+    tokio::time::timeout(Duration::from_secs(40), rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{whose}'s destination received nothing"))
+        .expect("the listener is up")
+}
+
+/// The delivery is `space`'s, at its head, signed by the deployment's key.
+fn assert_attests(seen: &Seen, space: &SpaceId) {
+    assert_eq!(
+        seen.header("x-ordo-space").as_deref(),
+        Some(space.0.as_str())
+    );
+    let doc = String::from_utf8(seen.body.clone()).expect("json");
+    let v = ordo_verify_proof::verify_attestation(&doc, Some(&chain_signer().verifier()))
+        .expect("readable");
+    assert!(v.ok(), "{:?}", v.findings);
+    assert_eq!(v.upto, 4);
+    let doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    assert_eq!(doc["space"], serde_json::json!(space.0));
+}
+
+/// **A tenant's destination receives the tenant's attestations.** Each tenant
+/// has a database of its own, and each destination gets its own tenant's and
+/// no other's. The deployment's own is delivered as before. A tenant with no
+/// destination is not signed for, a paused one is left, and one whose
+/// database is not there stops nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_tenants_destination_receives_its_own_attestations_and_no_others() {
+    const CONTROL: &str = "ordo_att_tenants_control";
+    const OK: &str = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
+    let control = fresh(CONTROL).await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    // Its name sorts first, so the walk meets it before the others.
+    let gone = tenant_space("spc_a_gone");
+    let (ada, bea) = (tenant_space("spc_b_ada"), tenant_space("spc_c_bea"));
+    let (none, held) = (tenant_space("spc_d_none"), tenant_space("spc_e_held"));
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_tenants_ada").await;
+    let bea_db = tenant_with_history(&control, &bea, "ordo_att_tenants_bea").await;
+    let none_db = tenant_with_history(&control, &none, "ordo_att_tenants_none").await;
+    let held_db = tenant_with_history(&control, &held, "ordo_att_tenants_held").await;
+    attach(&control, &gone, "ordo_att_tenants_no_such_db").await;
+    append_for(&control, &space(), 4).await;
+
+    let (own_at, mut own_rx) = listener(OK).await;
+    let (ada_at, mut ada_rx) = listener(OK).await;
+    let (bea_at, mut bea_rx) = listener(OK).await;
+    let (held_at, mut held_rx) = listener(OK).await;
+    let url = |at: SocketAddr| format!("https://localhost:{}/attest", at.port());
+    register(&control, &url(own_at)).await;
+    register_for(&control, &ada_db, &ada, &url(ada_at)).await;
+    register_for(&control, &bea_db, &bea, &url(bea_at)).await;
+    register_for(&control, &held_db, &held, &url(held_at)).await;
+    register_for(&control, &control, &gone, &url(ada_at)).await;
+
+    let pools = attached(&control);
+    let cfg = DeliveryConfig {
+        pools: pools.clone(),
+        ..config(space())
+    };
+    let sup = attestation_workers(&control, CONTROL, pools, cfg, Some(&held)).await;
+
+    assert_attests(&receives(&mut own_rx, "the deployment").await, &space());
+    assert_attests(&receives(&mut ada_rx, "ada").await, &ada);
+    assert_attests(&receives(&mut bea_rx, "bea").await, &bea);
+
+    // The walk is in order of name and each delivery is a second behind at
+    // most, so what should not arrive would have by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (rx, whose) in [
+        (&mut own_rx, "the deployment"),
+        (&mut ada_rx, "ada"),
+        (&mut bea_rx, "bea"),
+        (&mut held_rx, "the paused tenant"),
+    ] {
+        assert!(rx.try_recv().is_err(), "{whose} received one too many");
+    }
+    for (db, space) in [(&none_db, &none), (&held_db, &held)] {
+        assert!(
+            cadence::attestations(db, space).await.unwrap().is_empty(),
+            "{} was signed for",
+            space.0
+        );
+    }
+    let health = sup.health()["commandlog.attest"].clone();
+    assert_eq!(health["failures"], serde_json::json!(0), "{health}");
+    assert_eq!(
+        health["not_done"][0]["space"],
+        serde_json::json!(gone.0),
+        "the tenant that was not reached is named: {health}"
+    );
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// **A tenant's failed delivery is in that tenant's dead letters**, read as
+/// the tenant's owner reads them, and in no other tenant's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_failed_delivery_is_its_own_dead_letter() {
+    const CONTROL: &str = "ordo_att_dead_control";
+    let control = fresh(CONTROL).await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let (ada, bea) = (tenant_space("spc_b_ada"), tenant_space("spc_c_bea"));
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_dead_ada").await;
+    tenant_with_history(&control, &bea, "ordo_att_dead_bea").await;
+    register_for(&control, &ada_db, &ada, "https://localhost:1/attest").await;
+
+    let pools = attached(&control);
+    // Loopback is refused here, as in production, and is not tried again.
+    let cfg = DeliveryConfig {
+        pools: pools.clone(),
+        deny: DenyList::categories_only(),
+        ..config(space())
+    };
+    let sup = attestation_workers(&control, CONTROL, pools.clone(), cfg, None).await;
+    let start = std::time::Instant::now();
+    while webhook::dead_letters(&control, &ada)
+        .await
+        .unwrap()
+        .is_empty()
+        && start.elapsed() < Duration::from_secs(40)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    sup.shutdown(Duration::from_secs(5)).await;
+
+    let ops = ordo_host::attest_ops::AttestOps {
+        pools,
+        ..attest_ops(&control, Arc::new(ordo_secevent::Recorder::default()))
+    };
+    let dead = ops.dead_letters(&ada.0).await.expect("read").rows;
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!(dead[0]["upto"], serde_json::json!(4));
+    assert_eq!(dead[0]["kind"], serde_json::json!("denied_address"));
+    assert!(ops.dead_letters(&bea.0).await.unwrap().rows.is_empty());
+
+    // Erasing the tenant leaves nothing of it in the control database.
+    webhook::forget(&control, &ada).await.expect("forgotten");
+    assert!(webhook::sink_spaces(&control).await.unwrap().is_empty());
+    assert!(webhook::dead_letters(&control, &ada)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// **A tenant's database that is away costs its deliveries no attempt.** The
+/// destination was not tried, so the outage ends in no dead letter, however
+/// long it lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_waits_for_a_tenants_database_and_spends_no_attempt() {
+    let control = fresh("ordo_att_away_control").await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let gone = tenant_space("spc_a_gone");
+    attach(&control, &gone, "ordo_att_away_no_such_db").await;
+    register_for(&control, &control, &gone, "https://localhost:1/attest").await;
+    control
+        .rows(
+            "INSERT INTO \"$attestdeliveries\" (\"space\", \"upto\", \"head\") \
+             VALUES ('spc_a_gone', 4, decode(repeat('ab', 32), 'hex'))",
+        )
+        .await
+        .expect("a delivery waits");
+    let cfg = DeliveryConfig {
+        pools: attached(&control),
+        ..config(space())
+    };
+    let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
+    let mut now = 1_757_003_601;
+    for _ in 0..2 * ordo_exec::triggers::MAX_ATTEMPTS {
+        let p = run_pass(&control, &metrics, &cfg, &health, now)
+            .await
+            .expect("pass");
+        assert_eq!((p.sent, p.retrying, p.dead_lettered), (0, 1, 0));
+        now += 128;
+    }
+    assert_eq!(webhook::outbox_depth(&control).await.unwrap(), (1, 0));
+}
+
+/// **A restore of a tenant reopens its destination's window.** The chain is
+/// in the tenant's database and the sink in the control database, and the
+/// new heads at the positions restored must reach the receiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_of_a_tenant_moves_the_cursor_of_its_sink() {
+    use ordo_exec::undo::{self, RestoreRecord};
+    let control = fresh("ordo_att_restore_control").await;
+    let chain = fresh("ordo_att_restore_tenant").await;
+    let ada = tenant_space("spc_b_ada");
+    append_for(&chain, &ada, 4).await;
+    register_for(&control, &chain, &ada, "https://localhost:1/attest").await;
+    control
+        .rows("UPDATE \"$attestsinks\" SET \"cursor\" = 99")
+        .await
+        .unwrap();
+    let witness = ordo_exec::witness::Witness::new(control.clone());
+    witness.ensure_table().await.expect("$chainwitness");
+    let r = undo::record_restore(
+        &chain,
+        &witness,
+        &ada,
+        RestoreRecord {
+            operator: "ops@example.test".into(),
+            source: ordo_commandlog::RestoreSource::Pitr {
+                at: Timestamp(1_757_000_100),
+            },
+            pre_restore_head: None,
+            again: false,
+            restored_from: None,
+        },
+    )
+    .await
+    .expect("recorded");
+    assert!(r.cursor_reset, "the sink was not found");
+    let sink = webhook::read_sink(&control, &ada).await.unwrap().unwrap();
+    assert_eq!(sink.cursor, r.restored_from.0 + 1);
 }

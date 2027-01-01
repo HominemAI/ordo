@@ -119,13 +119,12 @@ pub const MAX_LINKS: u64 = 10_000;
 /// doc gives about the grant registry: a deployment either wires this **and**
 /// registers the specs, or wires neither.
 pub struct AttestOps {
-    /// Where attestation sinks are registered. Which database the sink
-    /// table belongs in once spaces can live elsewhere is the platform
-    /// table split's to decide (`plan-space-routing.md` S4); until then it
-    /// is the control database.
+    /// Where attestation sinks are registered, with their outbox and dead
+    /// letters: the control database, for every space
+    /// (`plan-space-routing.md` S6b).
     pub pool: Pool,
     /// Which database a space's chain is in. A proof reads the chain, and
-    /// the chain lives with the space's rows.
+    /// the chain and its attestations live with the space's rows.
     pub pools: Arc<dyn PoolResolver>,
     pub policy: LogPolicy,
     /// The security-event stream `attestTo` records into. `None` in an
@@ -155,6 +154,20 @@ impl AttestOps {
             AttestOp::Attestation => self.attestation(space).await,
             AttestOp::DeadLetters => self.dead_letters(space).await,
         }
+    }
+
+    /// The database the space's chain is in.
+    async fn chain_pool(&self, space: &str) -> Result<Pool, ExecError> {
+        self.pools
+            .resolve(&ordo_crypto::SpaceId(space.to_string()))
+            .await
+            .map_err(|e| {
+                ExecError::of_fault(
+                    e.class(),
+                    ErrorCode::Internal,
+                    format!("the space's database: {e}"),
+                )
+            })
     }
 
     fn record(&self, space: &str, caller: &str, op: &str, action: &str, correlation: &str) {
@@ -282,8 +295,13 @@ impl AttestOps {
         let sid = LogSpaceId(space.to_string());
         let now = (self.now)();
 
+        let chain = self.chain_pool(space).await?;
+        ordo_exec::cadence::ensure_tables(&chain)
+            .await
+            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
         let sink = webhook::register_sink(
             &self.pool,
+            &chain,
             &sid,
             &canonical,
             owner_key_id,
@@ -529,17 +547,7 @@ impl AttestOps {
         }
 
         let sid = LogSpaceId(space.to_string());
-        let pool = self
-            .pools
-            .resolve(&ordo_crypto::SpaceId(space.to_string()))
-            .await
-            .map_err(|e| {
-                ExecError::of_fault(
-                    e.class(),
-                    ErrorCode::Internal,
-                    format!("the space's database: {e}"),
-                )
-            })?;
+        let pool = self.chain_pool(space).await?;
         let doc = build_proof(&pool, &sid, from, to).await?;
         // Serialised **here**, and the string is what the caller receives.
         // A structured value would be re-serialised by whatever renders the

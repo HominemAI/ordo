@@ -207,6 +207,21 @@ pub(super) async fn dual_move_in(
     Ok(rows.first().and_then(|r| move_row(r)))
 }
 
+/// End the tenant's open move inside `tx`, and answer the move that ended.
+/// `None`: it had none.
+pub(super) async fn end_move_in(
+    tx: &ordo_exec::TxConn,
+    space: &str,
+) -> Result<Option<Move>, PoolError> {
+    let rows = tx
+        .rows(&format!(
+            "DELETE FROM \"$moves\" WHERE \"space\" = {} RETURNING {MOVE_COLUMNS}",
+            sql_lit(space)
+        ))
+        .await?;
+    Ok(rows.first().and_then(|r| move_row(r)))
+}
+
 pub(super) fn sql_list(items: &[String]) -> String {
     items
         .iter()
@@ -615,6 +630,7 @@ impl<'a> Versions<'a> {
             actor: actor.to_string(),
             cause: cause.as_str().to_string(),
             at,
+            dropped: None,
         })
     }
 
@@ -921,6 +937,7 @@ impl<'a> Versions<'a> {
                 actor: actor.to_string(),
                 cause: cause.as_str().to_string(),
                 at,
+                dropped: None,
             },
             source: target.source,
         })

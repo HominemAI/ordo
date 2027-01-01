@@ -472,14 +472,141 @@ impl Worker for CommandlogCheckpoint {
 }
 
 /// Publish an attestation: **volume or time, whichever lands first.**
+///
+/// The deployment's own space, and every tenant that set a destination
+/// (`std.space.attestTo`), on one schedule. The destination is in the control
+/// database; the tenant's chain and its attestations are in its own. A tenant
+/// with no destination is not read at all.
+///
+/// A tenant's attestation is put in the outbox here, in the pass that signs
+/// it, so `attest.deliver` need not open every tenant's database each tick.
+/// A pass that stops between the two loses nothing: the next one puts in the
+/// outbox whatever the sink's cursor has not passed.
+///
+/// A paused tenant is left until it resumes. One that cannot be reached is
+/// [set aside](SetAside) and tried again before the next period.
 pub struct CommandlogAttest {
-    pub signer: Arc<Ed25519Signer>,
-    pub policy: ordo_exec::cadence::LogPolicy,
+    signer: Arc<Ed25519Signer>,
+    policy: ordo_exec::cadence::LogPolicy,
+    /// Which database each tenant is in, and which tenants are paused.
+    spaces: Arc<crate::spaces::Spaces>,
+    aside: Arc<SetAside>,
+}
+
+impl CommandlogAttest {
+    pub fn new(
+        signer: Arc<Ed25519Signer>,
+        policy: ordo_exec::cadence::LogPolicy,
+        spaces: Arc<crate::spaces::Spaces>,
+    ) -> CommandlogAttest {
+        CommandlogAttest {
+            signer,
+            policy,
+            spaces,
+            aside: Arc::new(SetAside::new("commandlog.attest")),
+        }
+    }
+
+    /// Sign `space`'s head in `chain` if it is due. How many were signed.
+    async fn sign(
+        &self,
+        chain: &ordo_exec::Pool,
+        space: &LogSpace,
+        now: u64,
+    ) -> Result<u64, ordo_exec::PoolError> {
+        let done = ordo_exec::cadence::attest_due(
+            chain,
+            space,
+            &self.signer,
+            &self.policy,
+            Timestamp(now),
+        );
+        Ok(match done.await? {
+            ordo_exec::cadence::Attested::Signed(_) => 1,
+            _ => 0,
+        })
+    }
+
+    /// One tenant: sign what is due, and put it in the outbox.
+    async fn tenant(
+        &self,
+        ctx: &WorkerCtx,
+        chain: &ordo_exec::Pool,
+        space: &LogSpace,
+        now: u64,
+    ) -> Result<u64, ordo_exec::PoolError> {
+        ordo_exec::cadence::ensure_tables(chain).await?;
+        let signed = self.sign(chain, space, now).await?;
+        ordo_exec::webhook::enqueue_due(&ctx.pool, chain, space, now).await?;
+        Ok(signed)
+    }
+
+    /// The tenants with a destination: all of them in a pass that `claimed`
+    /// the period, and otherwise those set aside whose next try is due.
+    async fn tenants(
+        &self,
+        ctx: &WorkerCtx,
+        now: u64,
+        claimed: bool,
+    ) -> Result<u64, ordo_exec::PoolError> {
+        let (_, retried) = self.aside.split(now);
+        if !claimed && retried.is_empty() {
+            return Ok(0);
+        }
+        let mut sinks = ordo_exec::webhook::sink_spaces(&ctx.pool).await?;
+        // The deployment's own is signed apart, and `attest.deliver` puts it
+        // in the outbox.
+        sinks.retain(|s| s.0 != ctx.space.0);
+        self.aside.keep(sinks.iter().map(|s| s.0.as_str()));
+        let mut signed = 0;
+        let mut fault = None;
+        for space in &sinks {
+            if ctx.cancel.is_cancelled() {
+                break;
+            }
+            if self.spaces.paused_record(&space.0).is_some()
+                || self.aside.rests(&space.0, now)
+                || !(claimed || retried.contains(&space.0))
+            {
+                continue;
+            }
+            let id = ordo_crypto::SpaceId(space.0.clone());
+            let chain = match self.spaces.pools().resolve_to_sweep(&id).await {
+                Ok(chain) => chain,
+                Err(e) => {
+                    self.aside.unreached(&space.0, e.to_string(), now);
+                    continue;
+                }
+            };
+            match self.tenant(ctx, &chain, space, now).await {
+                Ok(n) => {
+                    signed += n;
+                    self.aside.works(&space.0);
+                    if n > 0 {
+                        self.aside.did();
+                    }
+                }
+                Err(e) => {
+                    let taken = self.aside.take(&ctx.pool, &chain, &space.0, e, now).await;
+                    if let Err(e) = taken {
+                        fault.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        // `SetAside::holds_all` is not asked: the deployment's own space is
+        // served by this worker too, and a fault of its own is answered as
+        // one.
+        fault.map_or(Ok(signed), Err)
+    }
 }
 
 impl Worker for CommandlogAttest {
     fn name(&self) -> &'static str {
         "commandlog.attest"
+    }
+    fn set_aside(&self) -> Option<Arc<SetAside>> {
+        Some(self.aside.clone())
     }
     fn cadence(&self) -> Cadence {
         Cadence::Tick(Duration::from_secs(5))
@@ -490,24 +617,24 @@ impl Worker for CommandlogAttest {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let now = ctx.now();
-            if !ordo_exec::cadence::claim_attest_tick(&ctx.pool, &self.policy, now as i64).await? {
-                return Ok(Progress::idle());
-            }
-            let space = LogSpace(ctx.space.0.clone());
-            match ordo_exec::cadence::attest_due(
-                &ctx.pool,
-                &space,
-                &self.signer,
-                &self.policy,
-                Timestamp(now),
-            )
-            .await
-            {
-                Ok(ordo_exec::cadence::Attested::Signed(_)) => Ok(Progress::did(1)),
-                Ok(_) => Ok(Progress::idle()),
-                Err(e) => {
-                    let claimed = now + self.policy.attest_or.as_secs();
-                    ctx.give_back(ATTEST_SCHEDULE, claimed as i64).await;
+            let claimed =
+                ordo_exec::cadence::claim_attest_tick(&ctx.pool, &self.policy, now as i64).await?;
+            let own = if claimed {
+                let space = LogSpace(ctx.space.0.clone());
+                self.sign(&ctx.pool, &space, now).await
+            } else {
+                Ok(0)
+            };
+            // A fault of the deployment's own chain stops no tenant's.
+            let tenants = self.tenants(ctx, now, claimed).await;
+            match (own, tenants) {
+                (Ok(0), Ok(0)) => Ok(Progress::idle()),
+                (Ok(own), Ok(tenants)) => Ok(Progress::did(own + tenants)),
+                (Err(e), _) | (_, Err(e)) => {
+                    if claimed {
+                        let claimed = now + self.policy.attest_or.as_secs();
+                        ctx.give_back(ATTEST_SCHEDULE, claimed as i64).await;
+                    }
                     Err(e.into())
                 }
             }

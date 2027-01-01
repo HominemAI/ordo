@@ -1240,11 +1240,22 @@ async fn pin(
         PIN,
         "pinned",
         format!(
-            "tenant={tenant} version={} was={} by={caller}",
+            "tenant={tenant} version={} was={} dropped_move={} by={caller}",
             moved.to,
-            moved.from.as_deref().unwrap_or("none")
+            moved.from.as_deref().unwrap_or("none"),
+            moved.dropped.as_ref().map_or_else(
+                || "none".to_string(),
+                |m| format!("{}->{}({})", m.from, m.to, m.phase.as_str())
+            )
         ),
     );
+    let dropped = moved.dropped.as_ref().map(|m| {
+        json!({
+            "from": m.from,
+            "to": m.to,
+            "phase": m.phase.as_str(),
+        })
+    });
     let ordinal = read_ordinal(&v, &moved.to).await?;
     Ok(json!({
         "tenant": moved.space,
@@ -1252,6 +1263,8 @@ async fn pin(
         "to": moved.to,
         "epoch": moved.epoch,
         "ordinal": ordinal,
+        // The open move this pin ended, or null.
+        "droppedMove": dropped,
     }))
 }
 

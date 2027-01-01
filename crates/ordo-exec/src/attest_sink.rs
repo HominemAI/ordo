@@ -9,7 +9,9 @@
 use ordo_commandlog::{CheckpointVerifier, SpaceId};
 
 use crate::commandlog::bytea_of;
-use crate::{sql_lit, Pool, PoolError};
+use crate::{sql_lit, Pool, PoolError, TxConn};
+
+pub(crate) const SINKS: &str = "$attestsinks";
 
 /// The domain tag inside the owner's consent signature. Distinct from every
 /// other signed material in the platform, so an owner signature minted for
@@ -189,4 +191,31 @@ pub async fn read_sink(pool: &Pool, space: &SpaceId) -> Result<Option<AttestSink
         cursor: num(6)?,
         start_known: text(7)? == "t",
     }))
+}
+
+const SINK_SPACES: &str = "SELECT \"space\" FROM \"$attestsinks\" ORDER BY \"space\"";
+
+/// Every space that has a sink, in order. The attestation writer signs the
+/// tenants this names and visits no other.
+pub async fn sink_spaces(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {
+    match pool.rows(SINK_SPACES).await {
+        Ok(rows) => Ok(spaces_of(rows)),
+        Err(e) if e.is_missing_table() => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`sink_spaces`], in a transaction, which a missing table would end.
+pub(crate) async fn sink_spaces_in(tx: &TxConn) -> Result<Vec<SpaceId>, PoolError> {
+    if !tx.table_exists(SINKS).await? {
+        return Ok(Vec::new());
+    }
+    Ok(spaces_of(tx.rows(SINK_SPACES).await?))
+}
+
+fn spaces_of(rows: Vec<crate::TextRow>) -> Vec<SpaceId> {
+    rows.into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .map(SpaceId)
+        .collect()
 }

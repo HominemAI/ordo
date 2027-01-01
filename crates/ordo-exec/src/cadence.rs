@@ -307,7 +307,7 @@ pub async fn claim_attest_tick(
     if claimed {
         let mut owed = vec![owed_name(own)];
         owed.extend(
-            crate::webhook::sink_spaces_in(&tx)
+            crate::attest_sink::sink_spaces_in(&tx)
                 .await?
                 .iter()
                 .filter(|s| *s != own)

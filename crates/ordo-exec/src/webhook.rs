@@ -80,13 +80,14 @@ use ordo_api::idempotency::ReservedBy;
 use ordo_commandlog::{ChainHash, SpaceId};
 use ordo_pool::clock::DB_NOW;
 
+use crate::attest_sink::SINKS;
 pub use crate::attest_sink::{
-    consent_bytes, read_sink, reset_cursor, AttestSink, SinkRefusal, CONSENT_DOMAIN,
+    consent_bytes, read_sink, reset_cursor, sink_spaces, AttestSink, SinkRefusal, CONSENT_DOMAIN,
 };
 use crate::cadence::{Attestation, LogPolicy};
 use crate::commandlog::{bytea_lit, chain_hash_of};
 use crate::triggers::{backoff_secs, BACKOFF_MAX_SECS, MAX_ATTEMPTS};
-use crate::{sql_lit, OpClass, Pool, PoolError, TxConn};
+use crate::{sql_lit, OpClass, Pool, PoolError};
 
 /// The published payload schema. Versioned, and in the payload, so a receiver
 /// writes a verifier against a name rather than against a sample.
@@ -292,7 +293,6 @@ pub async fn settle_start(pool: &Pool, chain: &Pool, space: &SpaceId) -> Result<
     .map(|_| ())
 }
 
-const SINKS: &str = "$attestsinks";
 const DELIVERIES: &str = "$attestdeliveries";
 const DEAD_LETTERS: &str = "$attestdeadletters";
 
@@ -328,33 +328,6 @@ async fn clear(pool: &Pool, space: &SpaceId, tables: &[&str]) -> Result<bool, Po
     }
     tx.commit().await?;
     Ok(first.unwrap_or(false))
-}
-
-const SINK_SPACES: &str = "SELECT \"space\" FROM \"$attestsinks\" ORDER BY \"space\"";
-
-/// Every space that has a sink, in order. The attestation writer signs the
-/// tenants this names and visits no other.
-pub async fn sink_spaces(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {
-    match pool.rows(SINK_SPACES).await {
-        Ok(rows) => Ok(spaces_of(rows)),
-        Err(e) if e.is_missing_table() => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
-}
-
-/// [`sink_spaces`], in a transaction, which a missing table would end.
-pub(crate) async fn sink_spaces_in(tx: &TxConn) -> Result<Vec<SpaceId>, PoolError> {
-    if !tx.table_exists(SINKS).await? {
-        return Ok(Vec::new());
-    }
-    Ok(spaces_of(tx.rows(SINK_SPACES).await?))
-}
-
-fn spaces_of(rows: Vec<crate::TextRow>) -> Vec<SpaceId> {
-    rows.into_iter()
-        .filter_map(|r| r.into_iter().next().flatten())
-        .map(SpaceId)
-        .collect()
 }
 
 /// Forget an erased space: its sink, its waiting deliveries and its dead

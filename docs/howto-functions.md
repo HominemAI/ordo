@@ -566,7 +566,9 @@ first answer back and the function does not run again. That holds for 24 hours
 (`ORDO_IDEMPOTENCY_WINDOW_SECS`). After that the key is new, and the function
 runs. Within it, the same key with a different body is refused
 `idempotency_mismatch`. A failed call frees the
-key, so a retry runs again.
+key, so a retry runs again. Ordo stores a hash of the key to recognise the
+repeat. Your function is given its text, as `ctx.runId`, so put nothing secret
+in a key.
 
 ### Refusals
 

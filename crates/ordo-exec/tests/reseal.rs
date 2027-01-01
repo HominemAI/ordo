@@ -2252,9 +2252,6 @@ async fn an_answer_sealed_at_the_text_of_its_key_waits_for_the_window() {
     assert_eq!(t.left(old).await.answers, 1);
     let pass = t.pass(Population::Answers).await;
     assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 0));
-    assert!(pass.cursor.is_some(), "where it ended");
-    reseal::ensure_tables(&e.pool).await.unwrap();
-    assert_eq!(t.pass(Population::Answers).await.cursor, None);
     let stays = || async {
         reseal::shut_answers(&e.pool, e.keys(), &space(), old, 1)
             .await
@@ -2294,6 +2291,55 @@ async fn an_answer_sealed_at_the_text_of_its_key_waits_for_the_window() {
     assert_eq!(claim().await, ReplayClaim::Applied, "its key stays");
     let gate = t.destroy(old, Some(raised)).await;
     assert!(matches!(gate, Ok(Gate::Clear { .. })), "{gate:?}");
+}
+
+/// A pass that was part way through the answers when their keys were hashed
+/// begins again: its place was the text of a key, which is not kept and is in no
+/// order with the hashes. None is missed, and no pass that is over keeps one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_over_the_answers_begins_again_when_their_keys_are_hashed() {
+    use ordo_exec::replay_cache::PgReplayCache;
+    let t = tenant_env("answer_cursor").await;
+    let e = &t.own;
+    let boot = || PgReplayCache::new(e.pool.clone(), e.fixture.keys.clone());
+    boot().ensure_table().await.unwrap();
+    e.rows("DELETE FROM \"$idempotency\"").await;
+    let old = e.keys().current_epoch(&space()).unwrap();
+    // Sealed at the hash, and their place is before the one of the text below.
+    for key in ["a", "b"] {
+        let hash = ordo_exec::stored_key::stored_key(key).text;
+        let anchor = format!("ada\u{1f}op\u{1f}{hash}");
+        let at = Anchor::Key(&anchor);
+        let sealed = e
+            .keys()
+            .seal_at(&e.lease(), "$idempotency", "response", at, b"1")
+            .unwrap();
+        e.rows(&format!(
+            "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+               \"fingerprint\", \"state\", \"response\", \"reserved_at\", \"key_version\", \
+               \"sealed_version\") \
+             VALUES ('conformance', 'ada', 'op', '{hash}', 'f', 'done', '\\x{}', now(), 1, 1)",
+            ordo_crypto::hex(&sealed)
+        ))
+        .await;
+    }
+    t.rotate().await;
+    t.engine(e.keys(), 1).step(now()).await.expect("it is told");
+    let place = "UPDATE \"$reseal\" SET \"cursor\" = '[\"ada\",\"op\",\"zz-text\"]', \
+                   \"state\" = 'running' WHERE \"population\" = 'answers' RETURNING 1";
+    assert_eq!(e.rows(place).await.len(), 1);
+    boot().ensure_table().await.unwrap();
+    let pass = t.pass(Population::Answers).await;
+    assert_eq!((pass.state, pass.cursor), (PassState::Running, None));
+    t.drain(e.keys(), 1).await;
+    assert_eq!(t.left(old).await.answers, 0);
+    let pass = t.pass(Population::Answers).await;
+    assert_eq!((pass.state, pass.rows_done), (PassState::Done, 2));
+
+    e.rows(place).await;
+    e.rows("UPDATE \"$reseal\" SET \"state\" = 'done'").await;
+    boot().ensure_table().await.unwrap();
+    assert_eq!(t.pass(Population::Answers).await.cursor, None);
 }
 
 /// 2 destructions of one epoch at a time. The one that is refused leaves the

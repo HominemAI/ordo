@@ -23,8 +23,8 @@
 //!   [`ReplayClaim::Mismatch`] → `idempotency_mismatch` (409), never the
 //!   first payload's response.
 //!
-//! The database never has the client's text: a durable store keeps a hash of it
-//! and the version of that hash (owner, 2027-01-01).
+//! A durable store keeps a hash of the client's text and not the text, with the
+//! version of that hash (owner, 2027-01-01).
 //!
 //! # Why the key is *reserved*, not merely looked up (Z-012 / SH2-15)
 //!

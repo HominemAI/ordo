@@ -144,19 +144,27 @@ pub const RESEAL_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$reseal" (
 /// Create `$reseal`. Idempotent, retried once for the reason
 /// `Pool::ensure_platform_tables` gives: `CREATE TABLE IF NOT EXISTS` is
 /// not race-free between two processes.
-///
-/// A pass over the answers that is over forgets its place. An earlier Ordo left
-/// the text of a client's `Idempotency-Key` in it.
 pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
     if pool.rows(RESEAL_DDL).await.is_err() {
         pool.rows(RESEAL_DDL).await?;
     }
-    pool.rows(&format!(
-        "UPDATE \"{RESEAL_TABLE}\" SET \"cursor\" = NULL WHERE \"population\" = {} \
-         AND \"state\" IN ('done', 'blocked') AND \"cursor\" IS NOT NULL",
-        sql_lit(Population::Answers.as_str())
-    ))
-    .await?;
+    Ok(())
+}
+
+/// Every pass over the answers of `pool`'s database forgets its place, and one
+/// that is running begins again: what it moved is no longer under the epoch. For
+/// [`crate::replay_cache`], once it has hashed the keys there. The place is a
+/// key, and an earlier Ordo left the text of one, which is in no order with the
+/// hashes.
+pub(crate) async fn restart_answers(pool: &Pool) -> Result<(), PoolError> {
+    if pool.table_exists(RESEAL_TABLE).await? {
+        pool.rows(&format!(
+            "UPDATE \"{RESEAL_TABLE}\" SET \"cursor\" = NULL \
+             WHERE \"population\" = {} AND \"cursor\" IS NOT NULL",
+            sql_lit(Population::Answers.as_str())
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -991,7 +999,8 @@ async fn answers_page(
         .await?;
     let at_text = match versions.is_empty() {
         true => "false",
-        false => "\"sealed_version\" <> \"key_version\"",
+        // A row that is not converted has the text, and a pass can open it.
+        false => "\"sealed_version\" = 0 AND \"key_version\" <> 0",
     };
     let what = format!(
         "{ANSWERS_KEY}, encode(\"response\", 'hex'), \

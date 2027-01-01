@@ -892,3 +892,83 @@ async fn rows_with_the_text_of_their_key_are_hashed_once_and_found() {
     kept.sort();
     assert_eq!(stored(&p).await, kept);
 }
+
+/// An earlier row of `k`, with its text.
+async fn plain(p: &Pool, k: &str, of: u8, state: &str, ago: &str) {
+    p.rows(&format!(
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"reserved_at\", \"stored_at\", \"reserved_by\") \
+         VALUES ('conformance', 'usr_a', 'placeOrder', '{k}', '{}', '{state}', \
+           now() - interval '{ago}', \
+           CASE WHEN '{state}' = 'done' THEN now() - interval '{ago}' END, 'me')",
+        fp(of).hex()
+    ))
+    .await
+    .expect("an earlier row");
+}
+
+/// A converted row is as any other: an expired answer and a reservation nobody
+/// kept are reserved anew. Where the key has a hashed row already, that one
+/// stays. 2 servers that convert at once lose no row.
+#[tokio::test(flavor = "multi_thread")]
+async fn converted_rows_expire_go_stale_and_give_way_to_a_hashed_one() {
+    let db = "ordo_idem_converted";
+    let p = pool(db).await;
+    let c = cache(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let until = KeyBinding::UntilExpiry;
+    c.claim(&key("both"), &fp(1), until, &me()).await;
+    c.put(key("both"), fp(1), resp(), until, &me()).await;
+    plain(&p, "both", 2, "done", "0").await;
+    plain(&p, "expired", 1, "done", "2 hours").await;
+    plain(&p, "stale", 1, "pending", "1 minute").await;
+    for n in 0..500 {
+        plain(&p, &format!("n{n}"), 1, "pending", "0").await;
+    }
+
+    let (q, r) = (pool(db).await, pool(db).await);
+    let boot = |p: Pool| async move {
+        let c = PgReplayCache::new(p, keys()).with_bounds(HOUR, Duration::from_secs(1));
+        c.ensure_table().await.expect("converted");
+    };
+    tokio::join!(boot(q), boot(r));
+    let left = "SELECT count(*), count(*) FILTER (WHERE \"key_version\" = 1) FROM \"$idempotency\"";
+    let all = || Some("503".to_string());
+    assert_eq!(p.rows(left).await.unwrap(), [[all(), all()]]);
+
+    let both = c.claim(&key("both"), &fp(1), until, &me()).await;
+    assert!(
+        matches!(both, ReplayClaim::InFlight | ReplayClaim::Hit(_)),
+        "the hashed row stays: {both:?}"
+    );
+    let other = c.claim(&key("both"), &fp(2), until, &me()).await;
+    assert_eq!(other, ReplayClaim::Mismatch);
+    for k in ["expired", "stale"] {
+        let again = c.claim(&key(k), &fp(2), until, &me()).await;
+        assert_eq!(again, ReplayClaim::Reserved, "{k}");
+        c.put(key(k), fp(2), resp(), until, &me()).await;
+    }
+}
+
+/// An earlier Ordo beside this one may leave a row whose text is the hash of
+/// another key. The call that takes that row over, or completes it, makes it its
+/// own, so the next conversion does not hash the hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_row_in_the_place_of_a_hash_is_taken_over_as_hashed() {
+    let db = "ordo_idem_plain_beside";
+    let p = pool(db).await;
+    let c = cache(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    plain(&p, &h("taken"), 1, "pending", "2 hours").await;
+    plain(&p, &h("put"), 1, "pending", "0").await;
+    let until = KeyBinding::UntilExpiry;
+    let taken = c.claim(&key("taken"), &fp(1), until, &me()).await;
+    assert_eq!(taken, ReplayClaim::Reserved);
+    c.put(key("put"), fp(1), resp(), until, &me()).await;
+    cache(db).await;
+    let mut want = ["taken", "put"].map(h);
+    want.sort();
+    assert_eq!(stored(&p).await, want);
+    let plain = "SELECT 1 FROM \"$idempotency\" WHERE \"key_version\" <> 1";
+    assert!(p.rows(plain).await.unwrap().is_empty());
+}

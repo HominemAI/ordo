@@ -384,6 +384,7 @@ impl PgReplayCache {
             return Ok(());
         }
         pool.ensure_ddl(IDEMPOTENCY_DDL).await?;
+        crate::reseal::restart_answers(pool).await?;
         self.ensured
             .lock()
             .expect("ensured databases are not poisoned")
@@ -541,6 +542,7 @@ impl ReplayCache for PgReplayCache {
                    \"state\" = 'pending', \"response\" = NULL, \"status\" = NULL, \
                    \"stored_at\" = NULL, \"permanent\" = EXCLUDED.\"permanent\", \
                    \"reserved_by\" = EXCLUDED.\"reserved_by\", \
+                   \"key_version\" = EXCLUDED.\"key_version\", \
                    \"sealed_version\" = EXCLUDED.\"sealed_version\" \
                WHERE (\"$idempotency\".\"state\" = 'pending' \
                  AND \"$idempotency\".\"reserved_at\" < now() - interval '{to} seconds') \
@@ -672,6 +674,7 @@ impl ReplayCache for PgReplayCache {
                \"response\" = excluded.\"response\", \"stored_at\" = now(), \
                \"fingerprint\" = excluded.\"fingerprint\", \
                \"permanent\" = excluded.\"permanent\", \
+               \"key_version\" = excluded.\"key_version\", \
                \"sealed_version\" = excluded.\"sealed_version\" \
              WHERE i.\"state\" = 'pending' AND i.\"reserved_by\" = excluded.\"reserved_by\" \
              RETURNING 1",

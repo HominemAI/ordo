@@ -1113,17 +1113,6 @@ fn converted_table(stmt: &str) -> Option<String> {
     rest.split('"').next().map(ordo_schema::ddl::q)
 }
 
-/// Whether this role may do what a conversion of `table` does.
-fn may_convert_sql(table: &str) -> String {
-    let may = ["SELECT", "INSERT", "DELETE"].map(|right| {
-        format!(
-            "has_table_privilege(to_regclass({})::oid, '{right}')",
-            sql_lit(table)
-        )
-    });
-    format!("SELECT {}", may.join(" AND "))
-}
-
 /// A query answering `t` when the guarded statement `stmt` would change
 /// nothing, or `None` when its shape is not one of the platform's guards.
 fn already_in_place(stmt: &str) -> Option<String> {
@@ -1387,11 +1376,11 @@ impl Pool {
         for stmt in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if pending.is_empty() {
                 // The probe of a conversion reads the table itself. A role
-                // that may not change its rows, such as a reader's, leaves
-                // them to one that may, and still connects.
-                if let Some(table) = converted_table(stmt) {
-                    let may = self.rows(&may_convert_sql(&table)).await?;
-                    if !first_is_true(&may) {
+                // that cannot write rows there never claims a key, so it
+                // leaves them to one that can, and still connects.
+                let converted = converted_table(stmt);
+                if let Some(table) = &converted {
+                    if !self.may(table, &["SELECT", "INSERT"]).await? {
                         continue;
                     }
                 }
@@ -1406,10 +1395,38 @@ impl Pool {
                         continue;
                     }
                 }
+                // One that writes rows and cannot convert would miss the ones
+                // that are left, and run their requests again.
+                if let Some(table) = converted {
+                    if !self.may(&table, &["DELETE"]).await? {
+                        return Err(PoolError::db(format!(
+                            "{table} has rows with the text of their key, which an earlier Ordo \
+                             wrote, and the database role `{}` may not replace them by their \
+                             hash: it has no DELETE on {table}. Without that, a request sent \
+                             before the upgrade and sent again would run twice. Run `GRANT DELETE \
+                             ON {table} TO {}`, or start this Ordo once as the role that owns \
+                             the table",
+                            self.shared.cfg.user,
+                            ordo_schema::ddl::q(&self.shared.cfg.user)
+                        )));
+                    }
+                }
             }
             pending.push(stmt.to_string());
         }
         Ok(pending)
+    }
+
+    /// Whether this role has all of `rights` on the quoted `table`.
+    async fn may(&self, table: &str, rights: &[&str]) -> Result<bool, PoolError> {
+        let has = |right: &&str| {
+            format!(
+                "has_table_privilege(to_regclass({})::oid, '{right}')",
+                sql_lit(table)
+            )
+        };
+        let all = rights.iter().map(has).collect::<Vec<_>>().join(" AND ");
+        Ok(first_is_true(&self.rows(&format!("SELECT {all}")).await?))
     }
 
     /// Dial one connection now, so a bad config fails at boot, and the rest

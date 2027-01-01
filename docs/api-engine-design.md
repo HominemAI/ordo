@@ -652,7 +652,8 @@ it (plumbing, not data identity, per the definition language). Behavior:
   check needs; see §12.)
 - **The key is stored as its SHA-256** (owner, 2027-01-01), with no salt and no
   secret, in `$idempotency` and in `$replay`. Every key takes the same place in
-  their indexes, its text is not kept, and no key rotation strands a row. A
+  their indexes, these tables do not keep its text, and no key rotation strands a
+  row. (A function is still given its text, as `ctx.runId`.) A
   `key_version` beside it says which hash it is (1 is SHA-256), so the hash can
   be changed later and a request sent before the change still finds its row.
 - **A key longer than `ORDO_IDEMPOTENCY_KEY_MAX_BYTES` is `invalid_param`

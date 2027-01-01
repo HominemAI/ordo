@@ -3,7 +3,8 @@
 //!
 //! `$idempotency` and `$replay` both store it, in `"key"` and `"key_version"`.
 //! Every key takes the same 64 characters of their indexes, whatever its
-//! length, and its text is not kept. The hash has no salt and no secret, so no
+//! length, and the database's replay tables do not keep its text. (A function
+//! is still given the text of its call's key, as `ctx.runId`.) The hash has no salt and no secret, so no
 //! key rotation strands a row. The version is there so that the hash can be
 //! changed later and a request sent before the change still finds its row.
 

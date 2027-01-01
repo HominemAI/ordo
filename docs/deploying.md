@@ -434,10 +434,20 @@ stop the old replicas first.
 **Upgrading from a version that stored request keys as text.** The first boot
 replaces each stored `Idempotency-Key` by its SHA-256, in every database.
 
-- Stop the old replicas before the first new one starts. An old replica looks a
-  key up by its text and does not find it any more, and a new one looks for the
-  hash. A request that is sent to one and sent again to the other runs twice.
-- The same holds for going back to the old version after the upgrade.
+- **Stop the old replicas before the first new one starts.** From the moment a
+  new one has started, every stored key is a hash, and an old replica looks for
+  the text. It finds none of them. So it runs again any repeat of any request
+  from before the upgrade: a write that was made, and the key of an op that
+  creates, which is otherwise bound for good. It does not matter which replica
+  took the request first.
+- What an old replica writes after that stays text until a new process starts
+  and converts it. Until then the new replicas do not find it either, and run a
+  repeat of it again.
+- Going back to the old version after the upgrade does the same.
+- The server's database role needs DELETE on `$replay` and `$idempotency`. The
+  role that made the tables has it. One that may write there and not delete is
+  refused at the start while rows to convert are left, and the refusal names the
+  table and the `GRANT`.
 - A request first sent before the upgrade and sent again after it is answered
   as before.
 - A key epoch may have to wait once before it can be destroyed

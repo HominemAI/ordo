@@ -659,6 +659,167 @@ async fn a_fenced_holder_cannot_complete_its_lease() {
     c.rollback().await.unwrap();
 }
 
+/// The journal as an earlier Ordo left it: the text each row was claimed under.
+/// The first pool hashes it and the second changes nothing. Each text finds its
+/// row, the batch of an import like the write of a program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_with_the_text_of_its_keys_is_hashed_once_and_found() {
+    use ordo_exec::{stored_key::stored_key, LeaseState};
+
+    const DB: &str = "ordo_exec_plain_journal";
+    let _ = ordo_conformance::Pg::named(DB);
+    let boot = || async {
+        let cfg = PoolConfig {
+            db: DB.into(),
+            ..cfg(4)
+        };
+        Pool::connect(cfg).await.expect("boot")
+    };
+    let pool = boot().await;
+    pool.rows(
+        "DROP TABLE \"$replay\"; \
+         CREATE TABLE \"$replay\" (\"key\" text PRIMARY KEY, \"fingerprint\" text NOT NULL, \
+           \"generation\" bigint NOT NULL DEFAULT 1, \"done\" boolean NOT NULL DEFAULT false)",
+    )
+    .await
+    .expect("the earlier table");
+    let write = "spc\u{1f}usr_a\u{1f}addNote\u{1f}it's \u{e9}\u{4e2d}\u{1f511}";
+    let hash_of_write = stored_key(write).text;
+    let done = [write, "import/spc/restore/orders/0", &hash_of_write];
+    let running = "spc\u{1f}usr_a\u{1f}addNote\u{1f}k2";
+    for (key, done) in done
+        .map(|k| (k, true))
+        .into_iter()
+        .chain([(running, false)])
+    {
+        pool.rows(&format!(
+            "INSERT INTO \"$replay\" VALUES ('{}', 'fp', 3, {done})",
+            key.replace('\'', "''")
+        ))
+        .await
+        .expect("an earlier row");
+    }
+
+    let mut want: Vec<_> = done
+        .iter()
+        .chain([&running])
+        .map(|k| vec![Some(stored_key(k).text), Some("1".to_string())])
+        .collect();
+    want.sort();
+    for run in 1..=2 {
+        let pool = boot().await;
+        let rows = "SELECT \"key\", \"key_version\" FROM \"$replay\" ORDER BY 1";
+        assert_eq!(pool.rows(rows).await.unwrap(), want, "run {run}");
+        let tx = pool.begin().await.unwrap();
+        for key in done {
+            let (state, _) = tx.claim_lease(key, "fp").await.unwrap();
+            assert_eq!(state, LeaseState::Applied, "run {run}: {key}");
+            let (state, _) = tx.claim_lease(key, "other").await.unwrap();
+            assert_eq!(state, LeaseState::Mismatch, "run {run}: {key}");
+        }
+        let claimed = tx.claim_lease(running, "fp").await.unwrap();
+        assert_eq!(claimed, (LeaseState::Fresh, 4), "run {run}");
+        assert!(!tx.complete_lease(running, 3).await.unwrap(), "fenced");
+        assert!(tx.complete_lease(running, 4).await.unwrap());
+        tx.rollback().await.unwrap();
+    }
+}
+
+/// 2 servers that start at once hash the journal once and lose no row, and a key
+/// that has a hashed row already keeps that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_pools_that_start_at_once_hash_the_journal_once() {
+    use ordo_exec::{stored_key::stored_key, LeaseState};
+
+    const DB: &str = "ordo_exec_journal_twice";
+    let _ = ordo_conformance::Pg::named(DB);
+    let boot = || async {
+        let cfg = PoolConfig {
+            db: DB.into(),
+            acquire_timeout: Duration::from_secs(5),
+            ..cfg(4)
+        };
+        Pool::connect(cfg).await.expect("boot")
+    };
+    let pool = boot().await;
+    pool.rows(&format!(
+        "DELETE FROM \"$replay\"; \
+         INSERT INTO \"$replay\" (\"key\", \"fingerprint\", \"done\") \
+           SELECT 'k' || n, 'earlier', true FROM generate_series(1, 2000) n; \
+         INSERT INTO \"$replay\" (\"key\", \"fingerprint\", \"done\", \"key_version\") \
+           VALUES ('{}', 'hashed', true, 1)",
+        stored_key("k1").text
+    ))
+    .await
+    .expect("rows");
+    let (a, b) = tokio::join!(boot(), boot());
+    let left = "SELECT count(*), count(*) FILTER (WHERE \"key_version\" = 1) FROM \"$replay\"";
+    let all = || Some("2000".to_string());
+    assert_eq!(a.rows(left).await.unwrap(), [[all(), all()]]);
+    let tx = b.begin().await.unwrap();
+    for (key, fp) in [("k1", "hashed"), ("k2", "earlier")] {
+        let (state, _) = tx.claim_lease(key, fp).await.unwrap();
+        assert_eq!(state, LeaseState::Applied, "{key}");
+    }
+    tx.rollback().await.unwrap();
+}
+
+/// A role that may write the journal and not delete from it cannot hash the rows
+/// of an earlier Ordo, and would run their requests again. It does not start
+/// while there are any, and is told the right it needs. One that only reads
+/// starts. Once a role that may has hashed them, all do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_that_cannot_hash_the_journal_does_not_serve_over_it() {
+    use ordo_exec::LeaseState;
+
+    const DB: &str = "ordo_exec_journal_role";
+    let pg = ordo_conformance::Pg::named(DB);
+    let connect = |user: Option<&str>| {
+        let mut cfg = PoolConfig {
+            db: DB.into(),
+            ..cfg(2)
+        };
+        if let Some(user) = user {
+            cfg.user = user.into();
+            cfg.password = Some("journal".into());
+        }
+        Pool::connect(cfg)
+    };
+    let owner = connect(None).await.expect("boot");
+    let (writer, reader) = ("ordo_journal_writer", "ordo_journal_reader");
+    for (role, rights) in [(writer, "SELECT, INSERT, UPDATE"), (reader, "SELECT")] {
+        pg.exec(&format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN \
+               CREATE ROLE {role} LOGIN PASSWORD 'journal'; END IF; END $$; \
+             REVOKE ALL ON \"$replay\" FROM {role}; \
+             GRANT {rights} ON \"$replay\" TO {role};"
+        ))
+        .expect("a role");
+    }
+    owner
+        .rows(
+            "DELETE FROM \"$replay\"; \
+             INSERT INTO \"$replay\" (\"key\", \"fingerprint\", \"done\") VALUES ('k', 'fp', true)",
+        )
+        .await
+        .expect("an earlier row");
+
+    let refused = match connect(Some(writer)).await {
+        Ok(_) => panic!("it would not find the row"),
+        Err(e) => e.to_string(),
+    };
+    for needle in [writer, "no DELETE", "GRANT DELETE ON \"$replay\" TO"] {
+        assert!(refused.contains(needle), "{needle}: {refused}");
+    }
+    connect(Some(reader)).await.expect("a reader starts");
+    connect(None).await.expect("the owner hashes it");
+    let pool = connect(Some(writer)).await.expect("nothing is left to do");
+    let tx = pool.begin().await.unwrap();
+    let (state, _) = tx.claim_lease("k", "fp").await.unwrap();
+    assert_eq!(state, LeaseState::Applied);
+    tx.rollback().await.unwrap();
+}
+
 /// The fence, end to end: a write whose lease was taken over rolls back,
 /// so the effect never lands under a key someone else now owns.
 #[tokio::test(flavor = "multi_thread")]

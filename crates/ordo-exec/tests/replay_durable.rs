@@ -19,6 +19,7 @@ use ordo_api::idempotency::{
 use ordo_conformance::Pg;
 use ordo_crypto::custody::{KeyProvider, TestProvider};
 use ordo_exec::replay_cache::{forget_expired, PgReplayCache};
+use ordo_exec::stored_key::stored_key;
 use ordo_exec::{Pool, PoolConfig};
 use serde_json::json;
 
@@ -64,7 +65,8 @@ async fn reset(db: &str, k: &str) {
     let p = pool(db).await;
     let _ = p
         .rows(&format!(
-            "DELETE FROM \"$idempotency\" WHERE \"key\" = '{k}'"
+            "DELETE FROM \"$idempotency\" WHERE \"key\" = '{}'",
+            h(k)
         ))
         .await;
 }
@@ -76,6 +78,11 @@ fn key(k: &str) -> ReplayKey {
         op: "placeOrder".into(),
         key: k.into(),
     }
+}
+
+/// `k` as its row has it.
+fn h(k: &str) -> String {
+    stored_key(k).text
 }
 
 /// The one caller of a test with no second one.
@@ -226,7 +233,10 @@ async fn the_stored_response_is_not_readable_from_the_table() {
 
     let p = pool(db).await;
     let rows = p
-        .rows("SELECT encode(\"response\", 'escape') FROM \"$idempotency\" WHERE \"key\" = 'k5'")
+        .rows(&format!(
+            "SELECT encode(\"response\", 'escape') FROM \"$idempotency\" WHERE \"key\" = '{}'",
+            h("k5")
+        ))
         .await
         .unwrap();
     let stored = rows[0][0].clone().unwrap_or_default();
@@ -298,11 +308,13 @@ async fn a_response_moved_to_another_record_does_not_replay() {
     }
 
     let p = pool(db).await;
-    p.rows(
+    p.rows(&format!(
         "UPDATE \"$idempotency\" SET \"response\" = \
-           (SELECT \"response\" FROM \"$idempotency\" WHERE \"key\" = 'k7a') \
-         WHERE \"key\" = 'k7b'",
-    )
+           (SELECT \"response\" FROM \"$idempotency\" WHERE \"key\" = '{}') \
+         WHERE \"key\" = '{}'",
+        h("k7a"),
+        h("k7b")
+    ))
     .await
     .expect("the operator's UPDATE");
 
@@ -358,47 +370,55 @@ async fn a_claim_on_a_database_that_is_gone_is_unavailable_not_in_flight() {
     );
 }
 
-/// **The longest key is the index's, and depends on the text.** These are the
-/// numbers `ORDO_IDEMPOTENCY_KEY_MAX_BYTES` has its default from: a setting
-/// below them would refuse a key that worked. One that does not fit is said
-/// to be too long, and not that the cache is away.
-#[tokio::test]
-async fn a_key_the_index_cannot_take_is_too_long_and_not_an_outage() {
-    let pg = Pg::named("ordo_rt_replay_longkey");
-    let c = cache(&pg.db).await;
+/// `n` characters of a key that Postgres cannot compress.
+fn no_repeats(n: usize) -> String {
     let mut x = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut no_repeats = |n: usize| -> String {
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            char::from(b'!' + ((x >> 20) % 94) as u8)
-        };
-        (0..n).map(|_| next()).collect()
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        char::from(b'!' + ((x >> 20) % 94) as u8)
     };
+    (0..n).map(|_| next()).collect()
+}
+
+/// **A key of any length the setting takes is stored, and its text is not.** An
+/// index row has 2704 bytes, so a key with no repeats failed past 2684 while
+/// its text was in the index. 2 keys that differ in their last character are 2
+/// keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_of_any_length_is_stored_as_its_hash() {
+    let db = "ordo_rt_replay_longkey";
+    let c = cache(db).await;
+    let p = pool(db).await;
     let most = ordo_api::idempotency::KEY_MAX.default() as usize;
-    for (key, fits) in [
-        (no_repeats(2_684), true),
-        (no_repeats(2_685), false),
-        (no_repeats(20_000), false),
-        ("k".repeat(most), true),
-        ("k".repeat(most + 1), false),
-    ] {
-        let len = key.len();
-        let key = ReplayKey {
-            space: "s".into(),
-            principal: "u".into(),
-            op: "o".into(),
-            key,
+    for len in [1, 2_685, most] {
+        p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+        let text = no_repeats(len);
+        let k = key(&text);
+        let claim = |of: u8| {
+            let (c, k) = (&c, &k);
+            async move { c.claim(k, &fp(of), KeyBinding::UntilExpiry, &me()).await }
         };
-        c.abandon(&key, &me()).await;
-        let claim = c.claim(&key, &fp(1), KeyBinding::UntilExpiry, &me()).await;
-        let want = if fits {
-            ReplayClaim::Reserved
-        } else {
-            ReplayClaim::KeyTooLong
-        };
-        assert_eq!(claim, want, "{len}");
+        assert_eq!(claim(1).await, ReplayClaim::Reserved, "{len}");
+        assert_eq!(claim(1).await, ReplayClaim::InFlight, "{len}");
+        assert_eq!(c.keep(&k, &me()).await, Ok(true), "{len}");
+        c.put(k.clone(), fp(1), resp(), KeyBinding::UntilExpiry, &me())
+            .await;
+        assert_eq!(claim(1).await, ReplayClaim::Hit(resp()), "{len}");
+        assert_eq!(claim(2).await, ReplayClaim::Mismatch, "{len}");
+        let row = "SELECT \"key\", \"key_version\", \"sealed_version\" FROM \"$idempotency\"";
+        let one = || Some("1".to_string());
+        assert_eq!(p.rows(row).await.unwrap(), [[Some(h(&text)), one(), one()]]);
+        assert_eq!(h(&text).len(), 64);
+
+        let other = key(&format!("{}~~", &text[..len - 1]));
+        let claimed = c
+            .claim(&other, &fp(1), KeyBinding::UntilExpiry, &me())
+            .await;
+        assert_eq!(claimed, ReplayClaim::Reserved, "{len}: another key");
+        c.abandon(&other, &me()).await;
+        assert_eq!(stored(&p).await, [h(&text)], "{len}: and it is freed");
     }
 }
 
@@ -406,7 +426,8 @@ async fn a_key_the_index_cannot_take_is_too_long_and_not_an_outage() {
 async fn age(p: &Pool, k: &str, secs: u64) {
     p.rows(&format!(
         "UPDATE \"$idempotency\" SET \"reserved_at\" = now() - interval '{secs} seconds', \
-           \"stored_at\" = \"stored_at\" - interval '{secs} seconds' WHERE \"key\" = '{k}'"
+           \"stored_at\" = \"stored_at\" - interval '{secs} seconds' WHERE \"key\" = '{}'",
+        h(k)
     ))
     .await
     .expect("aged");
@@ -451,7 +472,7 @@ async fn answers_past_the_window_are_deleted_and_the_others_still_replay() {
     );
     assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 1);
     assert_eq!(forget_expired(&p, HOUR, 10).await.unwrap(), 0);
-    assert_eq!(stored(&p).await, ["kept"]);
+    assert_eq!(stored(&p).await, [h("kept")]);
 
     let kept = c
         .claim(&key("kept"), &fp(1), KeyBinding::UntilExpiry, &me())
@@ -507,10 +528,11 @@ async fn an_expired_answer_is_reserved_anew_whether_it_opens_or_not() {
         c.put(key(k), fp(1), resp(), KeyBinding::UntilExpiry, &me())
             .await;
     }
-    p.rows(
+    p.rows(&format!(
         "UPDATE \"$idempotency\" SET \"response\" = decode('01' || repeat('00', 60), 'hex') \
-         WHERE \"key\" = 'shut'",
-    )
+         WHERE \"key\" = '{}'",
+        h("shut")
+    ))
     .await
     .expect("damaged");
     let shut = c
@@ -580,10 +602,11 @@ async fn a_creating_key_past_the_window_is_applied_and_never_reserved() {
             .await;
         assert_eq!(claim(k, 1).await, ReplayClaim::Hit(resp()));
     }
-    p.rows(
+    p.rows(&format!(
         "UPDATE \"$idempotency\" SET \"response\" = decode('01' || repeat('00', 60), 'hex') \
-         WHERE \"key\" = 'shut'",
-    )
+         WHERE \"key\" = '{}'",
+        h("shut")
+    ))
     .await
     .expect("damaged");
     assert_eq!(claim("shut", 1).await, ReplayClaim::InFlight, "as before");
@@ -603,7 +626,9 @@ async fn a_creating_key_past_the_window_is_applied_and_never_reserved() {
     let sealed = "SELECT 1 FROM \"$idempotency\" \
                   WHERE \"response\" IS NOT NULL OR \"status\" IS NOT NULL";
     assert!(p.rows(sealed).await.unwrap().is_empty());
-    assert_eq!(stored(&p).await, ["made", "shut"]);
+    let mut both = ["made", "shut"].map(h);
+    both.sort();
+    assert_eq!(stored(&p).await, both);
 
     // A longer window set later brings no answer back, and frees no key.
     let longer = PgReplayCache::new(p.clone(), keys()).with_bounds(HOUR * 24, HOUR);
@@ -734,7 +759,8 @@ async fn a_table_of_an_earlier_ordo_gains_the_new_columns() {
     let p = pool(db).await;
     p.rows(
         "DELETE FROM \"$idempotency\"; \
-         ALTER TABLE \"$idempotency\" DROP COLUMN \"permanent\", DROP COLUMN \"reserved_by\"; \
+         ALTER TABLE \"$idempotency\" DROP COLUMN \"permanent\", DROP COLUMN \"reserved_by\", \
+           DROP COLUMN \"key_version\", DROP COLUMN \"sealed_version\"; \
          INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
            \"fingerprint\", \"state\", \"reserved_at\") \
          VALUES ('conformance', 'usr_a', 'op', 'old', 'f', 'pending', now())",
@@ -748,4 +774,201 @@ async fn a_table_of_an_earlier_ordo_gains_the_new_columns() {
     assert_eq!(claimed, ReplayClaim::Reserved);
     let kept = p.rows("SELECT 1 FROM \"$idempotency\"").await.unwrap();
     assert_eq!(kept.len(), 2);
+}
+
+/// The table as the Ordo before the hash made it.
+const PLAIN_TABLE: &str = r#"
+DROP TABLE IF EXISTS "$idempotency";
+CREATE TABLE "$idempotency" (
+    "$space" text NOT NULL, "principal" text NOT NULL, "op" text NOT NULL, "key" text NOT NULL,
+    "fingerprint" text NOT NULL, "state" text NOT NULL, "status" int, "response" bytea,
+    "reserved_at" timestamptz NOT NULL, "stored_at" timestamptz,
+    "permanent" boolean NOT NULL DEFAULT false, "reserved_by" text,
+    PRIMARY KEY ("$space", "principal", "op", "key")
+)"#;
+
+/// **A key sent before the upgrade still finds its row after it**, whatever the
+/// row says, and a second run changes nothing. The database and Rust make the
+/// same hash of every text, and a client that sent the hash of its other key as
+/// a key has 2 rows still.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_with_the_text_of_their_key_are_hashed_once_and_found() {
+    let db = "ordo_idem_plain_rows";
+    let p = pool(db).await;
+    p.rows(PLAIN_TABLE).await.expect("the earlier table");
+    let custody = keys();
+    let space = ordo_crypto::SpaceId("conformance".into());
+    let lease = custody
+        .release(&space, ordo_crypto::Purpose::Write, "test")
+        .expect("a lease");
+    let hash_of_done = h("done");
+    let odd = "it's \u{e9}\u{4e2d}\u{1f511}\u{1f}\\x";
+    let long = "k".repeat(230_000);
+    let all = [
+        // Key, has an answer, permanent, state.
+        ("pending", false, false, "pending"),
+        ("done", true, false, "done"),
+        (hash_of_done.as_str(), true, false, "done"),
+        ("made", true, true, "done"),
+        ("stripped", false, true, "done"),
+        (odd, true, false, "done"),
+        (long.as_str(), true, false, "done"),
+    ];
+    for (k, answered, permanent, state) in all {
+        let body = json!({ "of": h(k) }).to_string();
+        let anchor = format!("usr_a\u{1f}placeOrder\u{1f}{k}");
+        let at = ordo_crypto::Anchor::Key(&anchor);
+        let sealed = custody
+            .seal_at(&lease, "$idempotency", "response", at, body.as_bytes())
+            .expect("sealed");
+        let (status, response) = match answered {
+            true => ("201".into(), format!("'\\x{}'", ordo_crypto::hex(&sealed))),
+            false => ("NULL".to_string(), "NULL".to_string()),
+        };
+        let at = if state == "done" { "now()" } else { "NULL" };
+        p.rows(&format!(
+            "INSERT INTO \"$idempotency\" VALUES ('conformance', 'usr_a', 'placeOrder', '{}', \
+               '{}', '{state}', {status}, {response}, now(), {at}, {permanent}, 'me')",
+            k.replace('\'', "''"),
+            fp(1).hex(),
+        ))
+        .await
+        .expect("an earlier row");
+    }
+
+    let mut want = all.map(|(k, ..)| h(k));
+    want.sort();
+    let whole = "SELECT * FROM \"$idempotency\" ORDER BY \"key\"";
+    let mut before = None;
+    for run in 1..=2 {
+        // A cache of its own each time, as a server that starts has.
+        let c = PgReplayCache::new(p.clone(), custody.clone()).with_bounds(HOUR, HOUR);
+        c.ensure_table().await.expect("converted");
+        assert_eq!(stored(&p).await, want, "run {run}");
+        let rows = p.rows(whole).await.unwrap();
+        assert_eq!(*before.get_or_insert(rows.clone()), rows, "run {run}");
+        for (k, answered, permanent, state) in all {
+            let binding = match permanent {
+                true => KeyBinding::Permanent,
+                false => KeyBinding::UntilExpiry,
+            };
+            let claimed = c.claim(&key(k), &fp(1), binding, &me()).await;
+            let expected = match (answered, state) {
+                (true, _) => ReplayClaim::Hit(StoredResponse {
+                    status: 201,
+                    body: json!({ "of": h(k) }),
+                }),
+                (false, "pending") => ReplayClaim::InFlight,
+                (false, _) => ReplayClaim::Applied,
+            };
+            let name = &k[..k.len().min(12).min(k.find('\u{e9}').unwrap_or(12))];
+            assert_eq!(claimed, expected, "run {run}: {name}");
+            let other = c.claim(&key(k), &fp(2), binding, &me()).await;
+            assert_eq!(other, ReplayClaim::Mismatch, "run {run}: {name}");
+        }
+    }
+
+    // The call that was running completes its row, and its answer is sealed
+    // at the hash.
+    let c = cache_with(db, custody.clone()).await;
+    let k = key("pending");
+    c.put(k.clone(), fp(1), resp(), KeyBinding::UntilExpiry, &me())
+        .await;
+    let again = c.claim(&k, &fp(1), KeyBinding::UntilExpiry, &me()).await;
+    assert_eq!(again, ReplayClaim::Hit(resp()));
+
+    // Past the window no answer that was sealed at the text is left, the one of
+    // a key that stays included.
+    p.rows(
+        "UPDATE \"$idempotency\" SET \"reserved_at\" = now() - interval '2 hours', \
+           \"stored_at\" = now() - interval '2 hours'",
+    )
+    .await
+    .expect("aged");
+    forget_expired(&p, HOUR, 100).await.expect("swept");
+    let answers = "SELECT 1 FROM \"$idempotency\" WHERE \"response\" IS NOT NULL";
+    assert!(p.rows(answers).await.unwrap().is_empty());
+    let mut kept = ["made", "stripped"].map(h);
+    kept.sort();
+    assert_eq!(stored(&p).await, kept);
+}
+
+/// An earlier row of `k`, with its text.
+async fn plain(p: &Pool, k: &str, of: u8, state: &str, ago: &str) {
+    p.rows(&format!(
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"reserved_at\", \"stored_at\", \"reserved_by\") \
+         VALUES ('conformance', 'usr_a', 'placeOrder', '{k}', '{}', '{state}', \
+           now() - interval '{ago}', \
+           CASE WHEN '{state}' = 'done' THEN now() - interval '{ago}' END, 'me')",
+        fp(of).hex()
+    ))
+    .await
+    .expect("an earlier row");
+}
+
+/// A converted row is as any other: an expired answer and a reservation nobody
+/// kept are reserved anew. Where the key has a hashed row already, that one
+/// stays. 2 servers that convert at once lose no row.
+#[tokio::test(flavor = "multi_thread")]
+async fn converted_rows_expire_go_stale_and_give_way_to_a_hashed_one() {
+    let db = "ordo_idem_converted";
+    let p = pool(db).await;
+    let c = cache(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let until = KeyBinding::UntilExpiry;
+    c.claim(&key("both"), &fp(1), until, &me()).await;
+    c.put(key("both"), fp(1), resp(), until, &me()).await;
+    plain(&p, "both", 2, "done", "0").await;
+    plain(&p, "expired", 1, "done", "2 hours").await;
+    plain(&p, "stale", 1, "pending", "1 minute").await;
+    for n in 0..500 {
+        plain(&p, &format!("n{n}"), 1, "pending", "0").await;
+    }
+
+    let (q, r) = (pool(db).await, pool(db).await);
+    let boot = |p: Pool| async move {
+        let c = PgReplayCache::new(p, keys()).with_bounds(HOUR, Duration::from_secs(1));
+        c.ensure_table().await.expect("converted");
+    };
+    tokio::join!(boot(q), boot(r));
+    let left = "SELECT count(*), count(*) FILTER (WHERE \"key_version\" = 1) FROM \"$idempotency\"";
+    let all = || Some("503".to_string());
+    assert_eq!(p.rows(left).await.unwrap(), [[all(), all()]]);
+
+    let both = c.claim(&key("both"), &fp(1), until, &me()).await;
+    assert!(
+        matches!(both, ReplayClaim::InFlight | ReplayClaim::Hit(_)),
+        "the hashed row stays: {both:?}"
+    );
+    let other = c.claim(&key("both"), &fp(2), until, &me()).await;
+    assert_eq!(other, ReplayClaim::Mismatch);
+    for k in ["expired", "stale"] {
+        let again = c.claim(&key(k), &fp(2), until, &me()).await;
+        assert_eq!(again, ReplayClaim::Reserved, "{k}");
+        c.put(key(k), fp(2), resp(), until, &me()).await;
+    }
+}
+
+/// An earlier Ordo beside this one may leave a row whose text is the hash of
+/// another key. The call that takes that row over, or completes it, makes it its
+/// own, so the next conversion does not hash the hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_row_in_the_place_of_a_hash_is_taken_over_as_hashed() {
+    let db = "ordo_idem_plain_beside";
+    let p = pool(db).await;
+    let c = cache(db).await;
+    p.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    plain(&p, &h("taken"), 1, "pending", "2 hours").await;
+    plain(&p, &h("put"), 1, "pending", "0").await;
+    let until = KeyBinding::UntilExpiry;
+    let taken = c.claim(&key("taken"), &fp(1), until, &me()).await;
+    assert_eq!(taken, ReplayClaim::Reserved);
+    c.put(key("put"), fp(1), resp(), until, &me()).await;
+    cache(db).await;
+    let mut want = ["taken", "put"].map(h);
+    want.sort();
+    assert_eq!(stored(&p).await, want);
+    let plain = "SELECT 1 FROM \"$idempotency\" WHERE \"key_version\" <> 1";
+    assert!(p.rows(plain).await.unwrap().is_empty());
 }

@@ -2205,6 +2205,143 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
     assert_eq!(again, ReplayClaim::Hit(answer));
 }
 
+/// An answer of an earlier Ordo is sealed at the text of its key, and its row
+/// has the hash. No pass moves it, it is not counted as one that no key opens,
+/// the client is still answered from it after the rotation, and it keeps the
+/// epoch until the window is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_sealed_at_the_text_of_its_key_waits_for_the_window() {
+    use ordo_api::idempotency::{
+        KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy,
+        StoredResponse,
+    };
+    use ordo_exec::replay_cache::PgReplayCache;
+    let t = tenant_env("answer_at_text").await;
+    let e = &t.own;
+    let boot = || PgReplayCache::new(e.pool.clone(), e.fixture.keys.clone());
+    boot().ensure_table().await.unwrap();
+    e.pool.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let key = ReplayKey {
+        space: "conformance".into(),
+        principal: "ada".into(),
+        op: "placeOrder".into(),
+        key: "k".into(),
+    };
+    let of = RequestFingerprint([1; 32]);
+    let at = Anchor::Key("ada\u{1f}placeOrder\u{1f}k");
+    let sealed = e
+        .keys()
+        .seal_at(&e.lease(), "$idempotency", "response", at, b"\"ok\"")
+        .unwrap();
+    e.rows(&format!(
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"status\", \"response\", \"reserved_at\", \"stored_at\", \
+           \"permanent\") \
+         VALUES ('conformance', 'ada', 'placeOrder', 'k', '{}', 'done', 200, '\\x{}', now(), \
+           now(), true)",
+        of.hex(),
+        ordo_crypto::hex(&sealed)
+    ))
+    .await;
+    let cache = boot();
+    cache.ensure_table().await.unwrap();
+
+    let old = e.keys().current_epoch(&space()).unwrap();
+    t.rotate().await;
+    t.drain(e.keys(), 8).await;
+    assert_eq!(t.left(old).await.answers, 1);
+    let pass = t.pass(Population::Answers).await;
+    assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 0));
+    let stays = || async {
+        reseal::shut_answers(&e.pool, e.keys(), &space(), old, 1)
+            .await
+            .unwrap()
+    };
+    let one = reseal::ShutAnswers {
+        at_text: 1,
+        ..Default::default()
+    };
+    assert_eq!(stays().await, one);
+    let me = ReservedBy("me".into());
+    let claim = || cache.claim(&key, &of, KeyBinding::Permanent, &me);
+    let answer = StoredResponse {
+        status: 200,
+        body: serde_json::json!("ok"),
+    };
+    assert_eq!(claim().await, ReplayClaim::Hit(answer));
+    let raised = t.raise(old).await;
+    let gate = t.destroy(old, Some(raised)).await;
+    assert!(
+        matches!(
+            gate,
+            Ok(Gate::Refused {
+                population: Population::Answers,
+                count: 1
+            })
+        ),
+        "{gate:?}"
+    );
+
+    e.rows("UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '25 hours'")
+        .await;
+    let day = std::time::Duration::from_secs(86_400);
+    let swept = ordo_exec::replay_cache::forget_expired(&e.pool, day, 10).await;
+    assert_eq!(swept.unwrap(), 1);
+    assert_eq!(stays().await, Default::default());
+    assert_eq!(claim().await, ReplayClaim::Applied, "its key stays");
+    let gate = t.destroy(old, Some(raised)).await;
+    assert!(matches!(gate, Ok(Gate::Clear { .. })), "{gate:?}");
+}
+
+/// A pass that was part way through the answers when their keys were hashed
+/// begins again: its place was the text of a key, which is not kept and is in no
+/// order with the hashes. None is missed, and no pass that is over keeps one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_over_the_answers_begins_again_when_their_keys_are_hashed() {
+    use ordo_exec::replay_cache::PgReplayCache;
+    let t = tenant_env("answer_cursor").await;
+    let e = &t.own;
+    let boot = || PgReplayCache::new(e.pool.clone(), e.fixture.keys.clone());
+    boot().ensure_table().await.unwrap();
+    e.rows("DELETE FROM \"$idempotency\"").await;
+    let old = e.keys().current_epoch(&space()).unwrap();
+    // Sealed at the hash, and their place is before the one of the text below.
+    for key in ["a", "b"] {
+        let hash = ordo_exec::stored_key::stored_key(key).text;
+        let anchor = format!("ada\u{1f}op\u{1f}{hash}");
+        let at = Anchor::Key(&anchor);
+        let sealed = e
+            .keys()
+            .seal_at(&e.lease(), "$idempotency", "response", at, b"1")
+            .unwrap();
+        e.rows(&format!(
+            "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+               \"fingerprint\", \"state\", \"response\", \"reserved_at\", \"key_version\", \
+               \"sealed_version\") \
+             VALUES ('conformance', 'ada', 'op', '{hash}', 'f', 'done', '\\x{}', now(), 1, 1)",
+            ordo_crypto::hex(&sealed)
+        ))
+        .await;
+    }
+    t.rotate().await;
+    t.engine(e.keys(), 1).step(now()).await.expect("it is told");
+    let place = "UPDATE \"$reseal\" SET \"cursor\" = '[\"ada\",\"op\",\"zz-text\"]', \
+                   \"state\" = 'running' WHERE \"population\" = 'answers' RETURNING 1";
+    assert_eq!(e.rows(place).await.len(), 1);
+    boot().ensure_table().await.unwrap();
+    let pass = t.pass(Population::Answers).await;
+    assert_eq!((pass.state, pass.cursor), (PassState::Running, None));
+    t.drain(e.keys(), 1).await;
+    assert_eq!(t.left(old).await.answers, 0);
+    let pass = t.pass(Population::Answers).await;
+    assert_eq!((pass.state, pass.rows_done), (PassState::Done, 2));
+
+    e.rows(place).await;
+    e.rows("UPDATE \"$reseal\" SET \"state\" = 'done'").await;
+    boot().ensure_table().await.unwrap();
+    assert_eq!(t.pass(Population::Answers).await.cursor, None);
+}
+
 /// 2 destructions of one epoch at a time. The one that is refused leaves the
 /// fence the other still waits under, which then goes through. The last one to
 /// let go lowers it, and one whose fence was cleared under it lowers nothing.

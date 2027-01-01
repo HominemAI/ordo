@@ -2,17 +2,40 @@
 //! have a committed effect, read and written inside the caller's
 //! transaction.
 
+use crate::stored_key::{matches_sql, stored_key};
 use crate::{sql_lit, PoolError, TxConn};
 
 /// The table recording which idempotency keys have a committed effect.
 /// Created on demand; a deployment's migration story owns it for real.
+///
+/// `"key"` is the hash of the whole text a caller claims under
+/// ([`crate::stored_key`]): for a write of a program its space, principal, op
+/// and `Idempotency-Key`, and for a batch of an import the import's name and
+/// place. Nothing reads a part of it.
+///
+/// The last statement converts the rows of an earlier Ordo, which have the
+/// text. `"key_version"` is 0 on those alone, so a second run finds none. It
+/// deletes and inserts, and does not update, because one key's text may be the
+/// hash of another's: the sort reads every deleted row before the first insert,
+/// so the 2 never meet in the primary key. Where an earlier Ordo still wrote a
+/// key beside this one, the row that is hashed already stays.
 pub const REPLAY_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$replay\" (\
   \"key\" text PRIMARY KEY, \
   \"fingerprint\" text NOT NULL, \
   \"generation\" bigint NOT NULL DEFAULT 1, \
-  \"done\" boolean NOT NULL DEFAULT false\
-)";
+  \"done\" boolean NOT NULL DEFAULT false, \
+  \"key_version\" smallint NOT NULL DEFAULT 0\
+); \
+ALTER TABLE \"$replay\" ADD COLUMN IF NOT EXISTS \"key_version\" smallint NOT NULL DEFAULT 0; \
+CREATE INDEX IF NOT EXISTS \"$replay_plain\" ON \"$replay\" (\"key_version\") \
+  WHERE \"key_version\" = 0; \
+WITH \"plain\" AS (DELETE FROM \"$replay\" WHERE \"key_version\" = 0 RETURNING *) \
+INSERT INTO \"$replay\" (\"key\", \"fingerprint\", \"generation\", \"done\", \"key_version\") \
+SELECT encode(sha256(convert_to(\"key\", 'UTF8')), 'hex'), \
+  \"fingerprint\", \"generation\", \"done\", 1 \
+FROM \"plain\" ORDER BY \"key\" \
+ON CONFLICT DO NOTHING";
 
 /// What the journal knew about a key, read inside the caller's transaction.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,8 +71,8 @@ impl TxConn {
         let rows = self
             .rows(&format!(
                 "SELECT \"fingerprint\", \"generation\", \"done\" FROM \"$replay\" \
-                 WHERE \"key\" = {} FOR UPDATE",
-                sql_lit(key)
+                 WHERE {} FOR UPDATE",
+                matches_sql(key)
             ))
             .await?;
         let existing = rows.first().map(|r| {
@@ -76,18 +99,21 @@ impl TxConn {
                 let next = gen + 1;
                 self.rows(&format!(
                     "UPDATE \"$replay\" SET \"generation\" = {next}, \"fingerprint\" = {} \
-                     WHERE \"key\" = {}",
+                     WHERE {}",
                     sql_lit(fingerprint),
-                    sql_lit(key)
+                    matches_sql(key)
                 ))
                 .await?;
                 Ok((LeaseState::Fresh, next))
             }
             None => {
+                let stored = stored_key(key);
                 self.rows(&format!(
-                    "INSERT INTO \"$replay\" (\"key\", \"fingerprint\", \"generation\", \"done\") \
-                     VALUES ({}, {}, 1, false)",
-                    sql_lit(key),
+                    "INSERT INTO \"$replay\" \
+                       (\"key\", \"key_version\", \"fingerprint\", \"generation\", \"done\") \
+                     VALUES ({}, {}, {}, 1, false)",
+                    sql_lit(&stored.text),
+                    stored.version,
                     sql_lit(fingerprint)
                 ))
                 .await?;
@@ -107,9 +133,9 @@ impl TxConn {
     pub async fn complete_lease(&self, key: &str, generation: i64) -> Result<bool, PoolError> {
         let rows = self
             .rows(&format!(
-                "UPDATE \"$replay\" SET \"done\" = true WHERE \"key\" = {} \
-                 AND \"generation\" = {generation} RETURNING \"key\"",
-                sql_lit(key)
+                "UPDATE \"$replay\" SET \"done\" = true WHERE {} \
+                 AND \"generation\" = {generation} RETURNING 1",
+                matches_sql(key)
             ))
             .await?;
         Ok(!rows.is_empty())

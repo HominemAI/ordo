@@ -696,7 +696,10 @@ does the `keys.reseal` job.
   is in flight until the window is over. An answer is given again for 24 h
   (`ORDO_IDEMPOTENCY_WINDOW_SECS`). The `answers.sweep` job drops it
   after that, and it counts no more. `ordo keys status` says how many no key
-  opens, and how many of those are past the window.
+  opens, and how many of those are past the window. An answer from before keys
+  were stored as hashes (2027-01-01) is sealed at the key's text, which only the
+  client has. No pass moves it, `status` counts it apart, and it goes with the
+  window.
 - No command seals without one of the 2. `ordo keys` counts and enqueues,
   `ordo verify` opens, `ordo dev` is a server with a row. `ordo apply --direct`
   is given no keys to seal with, so a sealed backfill is refused there.

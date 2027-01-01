@@ -55,6 +55,7 @@ mod pool_error;
 mod replay;
 pub mod settings;
 pub mod shape;
+pub mod stored_key;
 pub mod sync_pg;
 pub mod usage;
 
@@ -1105,6 +1106,13 @@ pub(crate) fn driver_error(e: tokio_postgres::Error) -> PoolError {
     PoolError::from_driver(e, text)
 }
 
+/// The quoted table whose plain rows `stmt` hashes ([`stored_key`]), when it is
+/// such a statement.
+fn converted_table(stmt: &str) -> Option<String> {
+    let rest = stmt.strip_prefix("WITH \"plain\" AS (DELETE FROM \"")?;
+    rest.split('"').next().map(ordo_schema::ddl::q)
+}
+
 /// A query answering `t` when the guarded statement `stmt` would change
 /// nothing, or `None` when its shape is not one of the platform's guards.
 fn already_in_place(stmt: &str) -> Option<String> {
@@ -1155,6 +1163,12 @@ fn already_in_place(stmt: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" AND ");
         return Some(format!("SELECT CASE WHEN {all} THEN 't' ELSE 'f' END"));
+    }
+    if let Some(table) = converted_table(&words) {
+        return Some(format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {table} WHERE \"key_version\" = 0) \
+             THEN 'f' ELSE 't' END"
+        ));
     }
     if upper.starts_with("ALTER TABLE ") && upper.contains(" DROP CONSTRAINT IF EXISTS ") {
         let constraint = *names.get(1)?;
@@ -1353,7 +1367,7 @@ impl Pool {
     ///
     /// Each statement of a platform DDL list is a `CREATE TABLE`, `CREATE
     /// INDEX`, `ADD COLUMN` or `DROP CONSTRAINT` with an `IF [NOT] EXISTS`
-    /// guard; this asks the catalog, with reads that lock nothing, whether
+    /// guard, or the conversion of the plain rows of [`stored_key`]; this asks the catalog, with reads that lock nothing, whether
     /// the guard would be a no-op. A statement it does not recognise is
     /// kept. Once one statement is pending, every later one is too, because
     /// it may act on what the earlier one makes.
@@ -1361,6 +1375,15 @@ impl Pool {
         let mut pending = Vec::new();
         for stmt in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if pending.is_empty() {
+                // The probe of a conversion reads the table itself. A role
+                // that cannot write rows there never claims a key, so it
+                // leaves them to one that can, and still connects.
+                let converted = converted_table(stmt);
+                if let Some(table) = &converted {
+                    if !self.may(table, &["SELECT", "INSERT"]).await? {
+                        continue;
+                    }
+                }
                 if let Some(probe) = already_in_place(stmt) {
                     let rows = self.rows(&probe).await?;
                     let done = rows
@@ -1372,10 +1395,38 @@ impl Pool {
                         continue;
                     }
                 }
+                // One that writes rows and cannot convert would miss the ones
+                // that are left, and run their requests again.
+                if let Some(table) = converted {
+                    if !self.may(&table, &["DELETE"]).await? {
+                        return Err(PoolError::db(format!(
+                            "{table} has rows with the text of their key, which an earlier Ordo \
+                             wrote, and the database role `{}` may not replace them by their \
+                             hash: it has no DELETE on {table}. Without that, a request sent \
+                             before the upgrade and sent again would run twice. Run `GRANT DELETE \
+                             ON {table} TO {}`, or start this Ordo once as the role that owns \
+                             the table",
+                            self.shared.cfg.user,
+                            ordo_schema::ddl::q(&self.shared.cfg.user)
+                        )));
+                    }
+                }
             }
             pending.push(stmt.to_string());
         }
         Ok(pending)
+    }
+
+    /// Whether this role has all of `rights` on the quoted `table`.
+    async fn may(&self, table: &str, rights: &[&str]) -> Result<bool, PoolError> {
+        let has = |right: &&str| {
+            format!(
+                "has_table_privilege(to_regclass({})::oid, '{right}')",
+                sql_lit(table)
+            )
+        };
+        let all = rights.iter().map(has).collect::<Vec<_>>().join(" AND ");
+        Ok(first_is_true(&self.rows(&format!("SELECT {all}")).await?))
     }
 
     /// Dial one connection now, so a bad config fails at boot, and the rest

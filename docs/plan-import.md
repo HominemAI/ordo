@@ -255,6 +255,8 @@ v1 gives every batch a **deterministic** key:
 import/<import-name>/<entity>/<batch-index>
 ```
 
+The journal stores the SHA-256 of it, as of every key.
+
 with the fingerprint `sha256` of the batch's source ids in order. Batch
 `k` is rows `[k·N, (k+1)·N)` of that entity's JSONL **in file order**,
 and file order is deterministic because the bundle is

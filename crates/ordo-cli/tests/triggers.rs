@@ -658,7 +658,8 @@ fn show_finds_an_entry_a_newer_ordo_wrote() {
 }
 
 /// A replay that would run nothing leaves the dead letter where it is, and
-/// says why. The program this door serves declares no routine.
+/// says why: here the tenant is paused. `ordo-host`'s
+/// `a_dead_letter_that_would_be_skipped_is_refused_and_stays` has the others.
 #[test]
 fn replay_refuses_what_would_run_nothing_and_keeps_the_dead_letter() {
     let db = "ordo_triggers_replay_refused";
@@ -681,22 +682,23 @@ fn replay_refuses_what_would_run_nothing_and_keeps_the_dead_letter() {
         assert_eq!(out.code, 2, "{}", out.report);
         assert!(out.report.contains("--routine <name>"), "{}", out.report);
     }
+    runtime().block_on(async {
+        use ordo_host::tenants;
+        tenants::activate(&pool, SPACE, 2).await.unwrap();
+        let by = tenants::PAUSED_BY_DEPLOYMENT;
+        tenants::pause(&pool, SPACE, by, "maintenance", 3)
+            .await
+            .unwrap();
+    });
     for named in [["--run", "clock-3:tally@v1"], ["--routine", "tally"]] {
         let out = door.run("replay", &named);
         assert_ne!(out.code, 0, "{}", out.report);
         assert!(
-            out.report.contains("declares no routine"),
+            out.report.to_lowercase().contains("paused"),
             "{named:?}: {}",
             out.report
         );
     }
-    let out = door.run("replay", &["--run", "clock-4:tally@v1"]);
-    assert_ne!(out.code, 0, "{}", out.report);
-    assert!(
-        out.report.contains("not in the dead letters"),
-        "{}",
-        out.report
-    );
     let out = door.run_as(DEP_MANAGER, "replay", &["--run", "clock-3:tally@v1"]);
     assert_ne!(out.code, 0, "a manager replays nothing: {}", out.report);
     let out = door.show("clock-3:tally@v1");

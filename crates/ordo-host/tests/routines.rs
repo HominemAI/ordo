@@ -1317,12 +1317,22 @@ async fn tick(pool: &Pool, after: &[ordo_host::routines::Skip]) {
 /// The registry row and the hold on this replica, as a pause through the
 /// door leaves them.
 async fn pause_tenant(pool: &Pool, rt: &runtime::Runtime, at: u64) {
+    register_tenant(pool).await;
+    pause_registered(pool, rt, at).await;
+}
+
+/// The registry lists the tenant, as it does each one a deployment made.
+async fn register_tenant(pool: &Pool) {
     use ordo_host::tenants;
     tenants::ensure_table(pool).await.expect("registry");
     tenants::reserve(pool, SPACE, "acme", "operator:routines", 1, None)
         .await
         .expect("reserve");
     tenants::activate(pool, SPACE, 2).await.expect("activate");
+}
+
+async fn pause_registered(pool: &Pool, rt: &runtime::Runtime, at: u64) {
+    use ordo_host::tenants;
     tenants::pause(
         pool,
         SPACE,
@@ -5606,6 +5616,7 @@ async fn a_dead_letter_replayed_by_2_callers_runs_once_and_is_recorded() {
     let pool = deploy(DB, APPENDS).await;
     let rt = runtime::assemble(config(DB)).await.expect("assembles");
     call(&rt, "addCounter($n: 7, $d: 7)").await;
+    register_tenant(&pool).await;
     bury(&pool, "routine:tick", KEY).await;
 
     let ((a, heard), (b, _)) = (replays(&rt), replays(&rt));
@@ -5662,6 +5673,7 @@ async fn a_dead_letter_that_would_be_skipped_is_refused_and_stays() {
     let pool = deploy(DB, APPENDS).await;
     let rt = runtime::assemble(config(DB)).await.expect("assembles");
     call(&rt, "addCounter($n: 7, $d: 7)").await;
+    register_tenant(&pool).await;
     bury(&pool, "routine:gone", "clock-1:gone@v").await;
     bury(&pool, "routine:tick", "clock-2:tick@v").await;
     bury(&pool, "tick:*.orders.created", "b-3:tick@v").await;
@@ -5693,7 +5705,7 @@ async fn a_dead_letter_that_would_be_skipped_is_refused_and_stays() {
     }
 
     // Paused in the registry, which this replica has not heard of yet.
-    pause_tenant(&pool, &rt, 3).await;
+    pause_registered(&pool, &rt, 3).await;
     rt.spaces.replace_paused(Vec::new());
     for ask in [
         serde_json::json!({ "run": "clock-2:tick@v" }),

@@ -142,6 +142,10 @@ pub fn of(job: &str) -> Option<Words> {
             "Deletes passkeys an account recovery replaced",
             "Replaced passkeys stay stored.",
         ),
+        "accounts.seats" => (
+            "Marks deleted accounts in each tenant they were in",
+            "Some tenants show a deleted account as one that left.",
+        ),
         "accounts.removal" => (
             "Deletes accounts people asked to remove",
             "Accounts people asked to remove stay stored.",

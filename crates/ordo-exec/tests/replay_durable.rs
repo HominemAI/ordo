@@ -358,6 +358,50 @@ async fn a_claim_on_a_database_that_is_gone_is_unavailable_not_in_flight() {
     );
 }
 
+/// **The longest key is the index's, and depends on the text.** These are the
+/// numbers `ORDO_IDEMPOTENCY_KEY_MAX_BYTES` has its default from: a setting
+/// below them would refuse a key that worked. One that does not fit is said
+/// to be too long, and not that the cache is away.
+#[tokio::test]
+async fn a_key_the_index_cannot_take_is_too_long_and_not_an_outage() {
+    let pg = Pg::named("ordo_rt_replay_longkey");
+    let c = cache(&pg.db).await;
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut no_repeats = |n: usize| -> String {
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b'!' + ((x >> 20) % 94) as u8)
+        };
+        (0..n).map(|_| next()).collect()
+    };
+    let most = ordo_api::idempotency::KEY_MAX.default() as usize;
+    for (key, fits) in [
+        (no_repeats(2_684), true),
+        (no_repeats(2_685), false),
+        (no_repeats(20_000), false),
+        ("k".repeat(most), true),
+        ("k".repeat(most + 1), false),
+    ] {
+        let len = key.len();
+        let key = ReplayKey {
+            space: "s".into(),
+            principal: "u".into(),
+            op: "o".into(),
+            key,
+        };
+        c.abandon(&key, &me()).await;
+        let claim = c.claim(&key, &fp(1), KeyBinding::UntilExpiry, &me()).await;
+        let want = if fits {
+            ReplayClaim::Reserved
+        } else {
+            ReplayClaim::KeyTooLong
+        };
+        assert_eq!(claim, want, "{len}");
+    }
+}
+
 /// Every answer of `k` was stored `secs` ago.
 async fn age(p: &Pool, k: &str, secs: u64) {
     p.rows(&format!(

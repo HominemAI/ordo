@@ -1186,6 +1186,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"60 s"#,
         r#"15 to 300"#,
     ),
+    s(
+        "ORDO_IDEMPOTENCY_KEY_MAX_BYTES",
+        "CORS and the door",
+        r#"233962"#,
+        r#"64 to 233962"#,
+    ),
     s("ORDO_SHARE_LINKS", "Sharing", r#"`on`"#, r#""#),
     s(
         "ORDO_SHARE_LINK_DEFAULT_SECS",

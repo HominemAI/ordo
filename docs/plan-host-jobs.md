@@ -235,7 +235,9 @@ As built.
 
 - `owed` covers any failed pass of a scheduled job, not only a busy one. The retry follows C2's wait.
 - A replica that stops, or loses the lead, gives an owed claim back: the schedule is due again for the next one.
-- `commandlog.checkpoint` and `commandlog.attest` claim their own tick. They put it back when the work fails. `secevent.*` passes report per-stream notes and do not fail.
+- `commandlog.checkpoint` claims its own tick and puts it back when the work fails.
+- `commandlog.attest` claims its own tick and, in the same transaction, writes 1 owed row in `$schedules` for each space (`commandlog.attest:<space>`), as account removal does. A space's row goes when its head is signed. A killed leader loses no space: the next leader signs the rows that are left, without waiting for the next period.
+- `secevent.*` passes report per-stream notes and do not fail.
 - Fold in the first bullet of `workers-4-gaps-found-2026-12-27`.
 - Tests (`tests/supervisor.rs`): `a_failed_scheduled_pass_is_tried_again_and_not_a_period_later`, `a_pass_still_owed_at_shutdown_is_due_for_another_replica`.
 - Removes F7.

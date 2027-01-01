@@ -32,9 +32,20 @@ fn passfile(d: &std::path::Path, name: &str, text: &str) -> String {
 #[test]
 fn the_env_master_is_refused_by_ordo_keys_outside_development() {
     std::env::remove_var("ORDO_DEV_UNSAFE_TEST_KEYS");
+    // A database of its own. The default one is what other tests left in it,
+    // and one that looks like a tenant's is refused before the master is.
+    let pg = ordo_conformance::Pg::named("ordo_rt_keys_env_master");
     let out = deployment::run(
         "keys",
-        &args(&["init", "--space", "acme", "--as", "adam@example.com"]),
+        &args(&[
+            "init",
+            "--space",
+            "acme",
+            "--as",
+            "adam@example.com",
+            "--db",
+            &pg.db,
+        ]),
     );
     assert_ne!(out.code, 0, "{}", out.report);
     for needle in ["ORDO_MASTER_KEY", "sealed-master", "seal-master"] {

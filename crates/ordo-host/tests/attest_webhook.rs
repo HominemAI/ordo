@@ -165,7 +165,25 @@ impl Seen {
     }
 }
 
+const OK: &str = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
+
 async fn listener(response: &'static str) -> (SocketAddr, mpsc::Receiver<Seen>) {
+    let (at, rx, _) = listener_answering(move |_| response, Duration::ZERO).await;
+    (at, rx)
+}
+
+/// A receiver that takes `takes` over each request and answers the one
+/// numbered `n`, from 0, with `answer(n)`. Answers too how many were open
+/// together at most.
+async fn listener_answering(
+    answer: impl Fn(usize) -> &'static str + Send + Sync + 'static,
+    takes: Duration,
+) -> (
+    SocketAddr,
+    mpsc::Receiver<Seen>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let cert = rustls::pki_types::CertificateDer::from(LEAF.to_vec());
     let key = rustls::pki_types::PrivateKeyDer::try_from(LEAF_KEY.to_vec()).expect("key");
     let cfg = rustls::ServerConfig::builder()
@@ -186,24 +204,34 @@ async fn listener(response: &'static str) -> (SocketAddr, mpsc::Receiver<Seen>) 
     let tcp = TcpListener::bind((first.ip(), 0)).await.expect("bind");
     let addr = tcp.local_addr().unwrap();
     let (tx, rx) = mpsc::channel(8);
+    let most = Arc::new(AtomicUsize::new(0));
+    let (seen_most, open) = (most.clone(), Arc::new(AtomicUsize::new(0)));
+    let (answer, asked) = (Arc::new(answer), Arc::new(AtomicUsize::new(0)));
     tokio::spawn(async move {
         while let Ok((sock, _)) = tcp.accept().await {
             let acceptor = acceptor.clone();
             let tx = tx.clone();
+            let (answer, asked) = (answer.clone(), asked.clone());
+            let (most, open) = (seen_most.clone(), open.clone());
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(sock).await else {
                     return;
                 };
+                most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let mut n = 0;
                 if let Ok(seen) = read_request(&mut tls).await {
+                    n = asked.fetch_add(1, Ordering::SeqCst);
                     let _ = tx.send(seen).await;
                 }
-                let _ = tls.write_all(response.as_bytes()).await;
+                tokio::time::sleep(takes).await;
+                open.fetch_sub(1, Ordering::SeqCst);
+                let _ = tls.write_all(answer(n).as_bytes()).await;
                 let _ = tls.flush().await;
                 let _ = tls.shutdown().await;
             });
         }
     });
-    (addr, rx)
+    (addr, rx, most)
 }
 
 async fn read_request<S>(s: &mut S) -> io::Result<Seen>
@@ -1344,7 +1372,6 @@ fn assert_attests(seen: &Seen, space: &SpaceId) {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_tenants_destination_receives_its_own_attestations_and_no_others() {
     const CONTROL: &str = "ordo_att_tenants_control";
-    const OK: &str = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
     let control = fresh(CONTROL).await;
     ordo_exec::spacedb::ensure_table(&control)
         .await
@@ -1646,7 +1673,6 @@ async fn pass_until<T>(
 /// here, and the deployment's own needs neither.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_destination_that_hangs_delays_no_other_spaces_delivery() {
-    const OK: &str = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
     let pool = fresh("ordo_att_hang").await;
     // Its name sorts first, and it has the most to send.
     let (hangs, ada) = (tenant_space("spc_a_hangs"), tenant_space("spc_b_ada"));
@@ -1775,31 +1801,11 @@ async fn an_erased_space_takes_no_new_rows() {
     webhook::enqueue_due(&control, &control, &ada, 1)
         .await
         .unwrap();
-    let in_hand = std::collections::BTreeMap::new();
-    let room = webhook::Room {
-        whose: webhook::Whose::AllBut(&space()),
-        n: 8,
-        per_space: 1,
-        in_hand: &in_hand,
-        held_for: 60,
-    };
-    let claimed = webhook::claim_deliveries(&control, 10, &room)
-        .await
-        .unwrap();
+    let claimed = claim(&control, 10).await;
     assert_eq!(claimed.len(), 1);
-    // A claim is its worker's until it is held for too long: a worker that
-    // died loses no delivery.
-    let again = webhook::claim_deliveries(&control, 69, &room)
-        .await
-        .unwrap();
-    assert!(again.is_empty());
-    let again = webhook::claim_deliveries(&control, 70, &room)
-        .await
-        .unwrap();
-    assert_eq!(again[0].attempts, 2);
 
     webhook::forget(&control, &ada).await.expect("forgotten");
-    let (d, to) = (&again[0], "https://localhost:1/attest");
+    let (d, to) = (&claimed[0], "https://localhost:1/attest");
     for retryable in [true, false] {
         assert_eq!(
             webhook::fail_delivery(&control, d, to, "timed_out: x", retryable, 80)
@@ -1814,7 +1820,7 @@ async fn an_erased_space_takes_no_new_rows() {
             give_up_after,
         };
         assert_eq!(
-            webhook::postpone_delivery(&control, d, to, "x", wait, 80)
+            webhook::postpone_delivery(&control, d, webhook::Away::Tenant, to, "x", wait, 80)
                 .await
                 .unwrap(),
             webhook::Failed::Withdrawn
@@ -1839,9 +1845,348 @@ async fn an_erased_space_takes_no_new_rows() {
     assert!(webhook::known_spaces(&control).await.unwrap().is_empty());
 }
 
-/// **A shutdown part way through the tenants loses none of them.** The pass
-/// gives its period back, so the next leader signs the ones not reached now
-/// and not an hour later.
+/// What a replica claims of the tenants' deliveries at `now`, one of each.
+async fn claim(pool: &Pool, now: u64) -> Vec<webhook::Delivery> {
+    let room = webhook::Room {
+        whose: webhook::Whose::AllBut(&space()),
+        n: 8,
+        per_space: 1,
+        held_for: Duration::from_secs(60),
+    };
+    webhook::claim_deliveries(pool, now, &room).await.unwrap()
+}
+
+/// The claims of `control` end now, as when their process died long ago.
+async fn claims_end(control: &Pool) {
+    control
+        .rows("UPDATE \"$attestdeliveries\" SET \"claimed_until\" = 0")
+        .await
+        .unwrap();
+}
+
+/// **One tenant's heads go out one at a time and in order, whichever replica
+/// sends each.** The claim of one replica holds the tenant's next head back
+/// from the other, and so does a head that waits for its next try. Another
+/// tenant's is held back by neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenants_next_head_waits_for_the_one_before_it_on_every_replica() {
+    let a = fresh("ordo_att_inorder").await;
+    let b = Pool::connect(a.config().clone()).await.expect("replica b");
+    let (ada, bea) = (tenant_space("spc_b_ada"), tenant_space("spc_c_bea"));
+    for (s, heads) in [(&ada, 2), (&bea, 1)] {
+        register_for(&a, &a, s, "https://localhost:1/attest").await;
+        attest_heads(&a, s, heads).await;
+        webhook::enqueue_due(&a, &a, s, 1).await.unwrap();
+    }
+    let what = |claimed: &[webhook::Delivery]| -> Vec<(String, u64)> {
+        let mut what: Vec<_> = claimed
+            .iter()
+            .map(|d| (d.space.0.clone(), d.upto))
+            .collect();
+        what.sort();
+        what
+    };
+    let (ada1, ada2) = ((ada.0.clone(), 1), (ada.0.clone(), 2));
+    // At the same moment, as 2 replicas do.
+    let (on_a, on_b) = tokio::join!(claim(&a, 10), claim(&b, 10));
+    let both = [on_a, on_b].concat();
+    assert_eq!(what(&both), [ada1.clone(), (bea.0.clone(), 1)]);
+    assert!(claim(&b, 10).await.is_empty(), "ada's second went beside");
+
+    let d = both.iter().find(|d| d.space == ada).unwrap();
+    let failed = webhook::fail_delivery(&a, d, "x", "timed_out: x", true, 10).await;
+    assert_eq!(failed.unwrap(), webhook::Failed::Retrying { at: 12 });
+    assert!(claim(&b, 11).await.is_empty(), "ada's second went before");
+    let again = claim(&b, 12).await;
+    assert_eq!(what(&again), [ada1]);
+    assert!(webhook::finish_delivery(&b, &again[0]).await.unwrap());
+    let next = claim(&a, 12).await;
+    assert_eq!(what(&next), [ada2]);
+
+    // A head that is given up on holds nothing back either.
+    let gone = webhook::fail_delivery(&a, &next[0], "x", "timed_out: x", false, 12).await;
+    assert_eq!(gone.unwrap(), webhook::Failed::DeadLettered);
+}
+
+/// **2 replicas that deliver at once send one tenant's heads in order, and
+/// never 2 together.** The receiver refuses the first one once.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_deliver_one_tenants_heads_in_order() {
+    const BUSY: &str = "HTTP/1.1 503 Busy\r\ncontent-length: 0\r\n\r\n";
+    let a = fresh("ordo_att_replicas").await;
+    let b = Pool::connect(a.config().clone()).await.expect("replica b");
+    let ada = tenant_space("spc_b_ada");
+    let takes = Duration::from_millis(50);
+    let (at, mut rx, most) = listener_answering(|n| if n == 0 { BUSY } else { OK }, takes).await;
+    let url = format!("https://localhost:{}/attest", at.port());
+    register_for(&a, &a, &ada, &url).await;
+    attest_heads(&a, &ada, 5).await;
+    webhook::enqueue_due(&a, &a, &ada, 1).await.unwrap();
+    let replica = |pool: Pool| {
+        let cfg = DeliveryConfig {
+            pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
+            ..config(space())
+        };
+        tokio::spawn(async move {
+            let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
+            loop {
+                let now = pool.now_secs().await.expect("the time");
+                run_pass(&pool, &metrics, &cfg, &health, now)
+                    .await
+                    .expect("a pass");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let running = [replica(a.clone()), replica(b)];
+    let mut got = Vec::new();
+    for _ in 0..6 {
+        let seen = receives(&mut rx, "ada").await;
+        got.push(seen.header("x-ordo-position").unwrap());
+    }
+    assert_eq!(got, ["1", "1", "2", "3", "4", "5"]);
+    assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    for r in running {
+        r.abort();
+    }
+}
+
+/// **A sender whose claim ended and was taken again changes nothing.** The
+/// delivery is the second replica's: the first one's late answer, whichever it
+/// is, neither removes the row, nor opens it under the second, nor writes a
+/// dead letter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_sender_changes_nothing_of_a_claim_taken_again() {
+    let a = fresh("ordo_att_fence").await;
+    let b = Pool::connect(a.config().clone()).await.expect("replica b");
+    let ada = tenant_space("spc_b_ada");
+    register_for(&a, &a, &ada, "https://localhost:1/attest").await;
+    attest_heads(&a, &ada, 1).await;
+    webhook::enqueue_due(&a, &a, &ada, 1).await.unwrap();
+
+    let late = claim(&a, 10).await.remove(0);
+    // Whatever a replica's own clock says, the claim stands.
+    assert!(claim(&b, 1_000_000_000_000).await.is_empty());
+    claims_end(&a).await;
+    let second = claim(&b, 10).await.remove(0);
+    assert_eq!((late.attempts, second.attempts), (1, 2));
+
+    let wait = webhook::AwayWait {
+        retry_max: 900,
+        give_up_after: 0,
+    };
+    for retryable in [true, false] {
+        let done = webhook::fail_delivery(&a, &late, "x", "timed_out: x", retryable, 10).await;
+        assert_eq!(done.unwrap(), webhook::Failed::Withdrawn);
+    }
+    let done = webhook::postpone_delivery(&a, &late, webhook::Away::Tenant, "x", "x", wait, 10);
+    assert_eq!(done.await.unwrap(), webhook::Failed::Withdrawn);
+    assert!(!webhook::finish_delivery(&a, &late).await.unwrap());
+    assert_eq!(webhook::outbox_depth(&a).await.unwrap(), (1, 0));
+    assert!(claim(&a, 10).await.is_empty(), "opened under the second");
+    assert!(webhook::finish_delivery(&b, &second).await.unwrap());
+}
+
+/// **A delivery none of whose tries ended in time is given up.** It was
+/// taken again for ever, and held the tenant's newer heads back with no dead
+/// letter. It is not sent a 6th time, and the next head goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_whose_every_try_overran_is_a_dead_letter() {
+    let control = fresh("ordo_att_overrun").await;
+    let ada = tenant_space("spc_b_ada");
+    let (at, mut rx) = listener(OK).await;
+    let url = format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &control, &ada, &url).await;
+    attest_heads(&control, &ada, 2).await;
+    webhook::enqueue_due(&control, &control, &ada, 1)
+        .await
+        .unwrap();
+    for tried in 1..=5 {
+        let claimed = claim(&control, 10).await;
+        assert_eq!((claimed[0].upto, claimed[0].attempts), (1, tried));
+        claims_end(&control).await;
+    }
+    let cfg = DeliveryConfig {
+        pools: Arc::new(ordo_exec::route::SinglePool::new(control.clone())),
+        ..config(space())
+    };
+    let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
+    let pass = run_pass(&control, &metrics, &cfg, &health, 10).await;
+    let pass = pass.expect("a pass");
+    assert_eq!((pass.dead_lettered, pass.sent), (1, 1));
+    let seen = receives(&mut rx, "ada").await;
+    assert_eq!(seen.header("x-ordo-position").as_deref(), Some("2"));
+    let dead = webhook::dead_letters(&control, &ada).await.unwrap();
+    assert_eq!((dead.len(), dead[0].upto, dead[0].attempts), (1, 1, 5));
+    assert_eq!(
+        ordo_host::attest_ops::failure_kind(&dead[0].reason),
+        "out_of_time"
+    );
+    assert_eq!(dead[0].destination, url);
+}
+
+/// A look at a long outbox reads the oldest rows of each space by index, and
+/// not the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_order_of_the_outbox_is_read_from_its_index() {
+    let control = fresh("ordo_att_order_index").await;
+    control
+        .rows(
+            "INSERT INTO \"$attestdeliveries\" (\"space\", \"upto\", \"head\") \
+             SELECT 'spc_' || n % 50, n, decode(repeat('ab', 32), 'hex') \
+             FROM generate_series(1, 5000) n",
+        )
+        .await
+        .unwrap();
+    control.rows("ANALYZE \"$attestdeliveries\"").await.unwrap();
+    let oldest = webhook::oldest_sql("\"space\" <> 'spc_7'", 1);
+    let sql = format!("WITH RECURSIVE {oldest} SELECT * FROM \"oldest\"");
+    assert_eq!(control.rows(&sql).await.unwrap().len(), 49);
+    let plan = control.rows(&format!("EXPLAIN {sql}")).await.unwrap();
+    let plan = format!("{plan:?}");
+    assert!(plan.contains("$attestdeliveries_order"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+}
+
+/// Every tenant has a database, and the control database does not say where:
+/// it fails at once, or `hangs`.
+struct ControlAway {
+    hangs: bool,
+}
+
+impl PoolResolver for ControlAway {
+    fn resolve<'a>(&'a self, space: &'a ordo_crypto::SpaceId) -> Resolving<'a> {
+        NoTenants.resolve(space)
+    }
+    fn locate<'a>(&'a self, _: &'a ordo_crypto::SpaceId) -> ordo_exec::route::Locating<'a> {
+        Box::pin(async move {
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Err(ordo_exec::PoolError::db("the control database is away"))
+        })
+    }
+    fn targets<'a>(&'a self) -> Targets<'a> {
+        NoTenants.targets()
+    }
+}
+
+/// **A fault of the control database is its own kind, and never a tenant's.**
+/// It costs a delivery no attempt. Time that one database was away does not
+/// count toward giving up on the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_database_that_is_away_is_not_called_the_tenants() {
+    let control = fresh("ordo_att_ctlaway").await;
+    let ada = tenant_space("spc_b_ada");
+    register_for(&control, &control, &ada, "https://localhost:1/attest").await;
+    waits_in_outbox(&control, &ada, 0).await;
+    let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
+    let with = |pools: Arc<dyn PoolResolver>| DeliveryConfig {
+        pools,
+        ..config(space())
+    };
+    let row = || async {
+        let sql = "SELECT \"away_kind\", \"away_since\", \"attempts\" FROM \"$attestdeliveries\"";
+        control.rows(sql).await.unwrap().remove(0)
+    };
+    let t = 1_757_003_601u64;
+    for (i, hangs) in [false, true].into_iter().enumerate() {
+        let cfg = with(Arc::new(ControlAway { hangs }));
+        let p = run_pass(&control, &metrics, &cfg, &health, t + 100 * i as u64).await;
+        assert_eq!(p.expect("a pass").retrying, 1);
+        let row = row().await;
+        assert_eq!(row[0].as_deref(), Some("control_database_away"));
+        assert_eq!(row[2].as_deref(), Some("0"), "an attempt was used up");
+    }
+    // The tenant's own goes away as the other comes back, long after.
+    let late = t + 3600 * 2;
+    let p = run_pass(
+        &control,
+        &metrics,
+        &with(Arc::new(NoTenants)),
+        &health,
+        late,
+    )
+    .await;
+    assert_eq!(p.expect("a pass").retrying, 1, "given up at once");
+    let now = row().await;
+    assert_eq!(now[0].as_deref(), Some("tenant_database_away"));
+    let since: u64 = now[1].as_deref().unwrap().parse().unwrap();
+    assert!(since >= late, "{since}");
+
+    let cfg = DeliveryConfig {
+        away: webhook::AwayWait {
+            retry_max: 900,
+            give_up_after: 0,
+        },
+        ..with(Arc::new(ControlAway { hangs: false }))
+    };
+    let p = run_pass(&control, &metrics, &cfg, &health, late + 3600).await;
+    assert_eq!(p.expect("a pass").dead_lettered, 1);
+    let ops = attest_ops(&control, Arc::new(ordo_secevent::Recorder::default()));
+    let dead = ops.dead_letters(&ada.0).await.expect("read").rows;
+    assert_eq!(dead[0]["kind"], serde_json::json!("control_database_away"));
+}
+
+/// **A leader that is killed part way through a period loses it for no
+/// space.** What it had not signed for is written down, so the next leader
+/// does those now, and not the ones that were done. The period is not due
+/// again for an hour here, and a second replica that asks for it gets nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_period_a_killed_leader_left_is_finished_by_the_next_one() {
+    const CONTROL: &str = "ordo_att_killed_control";
+    let control = fresh(CONTROL).await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let (ada, bea) = (tenant_space("spc_b_ada"), tenant_space("spc_c_bea"));
+    let gone = tenant_space("spc_d_gone");
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_killed_ada").await;
+    let bea_db = tenant_with_history(&control, &bea, "ordo_att_killed_bea").await;
+    let (at, mut rx) = listener(OK).await;
+    let url = format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &ada_db, &ada, &url).await;
+    register_for(&control, &bea_db, &bea, &url).await;
+    register_for(&control, &control, &gone, &url).await;
+    let now = control.now_secs().await.unwrap() as i64;
+    let tx = control.begin().await.unwrap();
+    tx.schedule(cadence::ATTEST_SCHEDULE, 0).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // The leader claims the period, does the deployment's own and bea, and
+    // is killed. Meanwhile a third one's destination is removed.
+    let (policy, own) = (LogPolicy::DEFAULT, space());
+    let claims = || cadence::claim_attest_tick(&control, &policy, &own, now);
+    let (one, two) = tokio::join!(claims(), claims());
+    assert!(one.unwrap() ^ two.unwrap(), "2 replicas have one period");
+    let owed = cadence::attest_owed(&control).await.unwrap();
+    assert_eq!(owed.len(), 4, "{owed:?}");
+    for done in [&space(), &bea] {
+        cadence::attest_settled(&control, done).await.unwrap();
+    }
+    webhook::deregister_sink(&control, &gone).await.unwrap();
+    assert!(!claims().await.unwrap());
+
+    let pools = attached(&control);
+    let cfg = DeliveryConfig {
+        pools: pools.clone(),
+        ..config(space())
+    };
+    let sup = workers_as_scheduled(&control, CONTROL, pools, cfg).await;
+    assert_attests(&receives(&mut rx, "ada").await, &ada);
+    let start = std::time::Instant::now();
+    while !cadence::attest_owed(&control).await.unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still owed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sup.shutdown(Duration::from_secs(5)).await;
+    let bea_signed = cadence::attestations(&bea_db, &bea).await.unwrap();
+    assert!(bea_signed.is_empty(), "one that was done was done again");
+}
+
+/// **A shutdown part way through the tenants loses none of them.** The ones
+/// not reached stay owed, so the next leader signs them now and not an hour
+/// later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_a_shutdown_stopped_is_finished_by_the_next_leader() {
     const CONTROL: &str = "ordo_att_resume_control";

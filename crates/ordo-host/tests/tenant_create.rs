@@ -2138,16 +2138,18 @@ async fn a_deleted_tenants_destination_left_behind_is_removed_by_the_sweep() {
     let (id, _) = made(&h, "Acme").await;
     let (live, live_db) = made(&h, "Bolt").await;
     ordo_exec::webhook::ensure_tables(&h.pool).await.unwrap();
-    for s in [&id, &live] {
-        h.pool
-            .rows(&format!(
-                "INSERT INTO \"$attestsinks\" (\"space\", \"destination\", \"owner_key_id\", \
-                 \"owner_key\", \"destination_sig\", \"secret\", \"created_at\") \
-                 VALUES ('{s}', 'https://hooks.example.invalid/', 'k', 'k', '\\x00', 's', 1)"
-            ))
-            .await
-            .unwrap();
-    }
+    let pool = h.pool.clone();
+    let destination = |s: &String| {
+        let sql = format!(
+            "INSERT INTO \"$attestsinks\" (\"space\", \"destination\", \"owner_key_id\", \
+             \"owner_key\", \"destination_sig\", \"secret\", \"created_at\") \
+             VALUES ('{s}', 'https://hooks.example.invalid/', 'k', 'k', '\\x00', 's', 1)"
+        );
+        let pool = pool.clone();
+        async move { pool.rows(&sql).await.unwrap() }
+    };
+    destination(&id).await;
+    destination(&live).await;
     delete_row(&h, &id).await;
     h.pool
         .rows(
@@ -2178,6 +2180,14 @@ async fn a_deleted_tenants_destination_left_behind_is_removed_by_the_sweep() {
     assert_eq!(left, [ordo_commandlog::SpaceId(live)]);
     let swept = f.sweep(LATER).await.expect("swept");
     assert!(swept.destinations.is_empty() && swept.destinations_left.is_empty());
+
+    // One the registry does not list, and whose keys are gone.
+    destination(&"named_here".to_string()).await;
+    let f = f.asking(Arc::new(|s: &str| s == "named_here"));
+    let swept = f.sweep(LATER).await.expect("swept");
+    assert_eq!(swept.destinations, ["named_here"]);
+    let left = ordo_exec::webhook::known_spaces(&h.pool).await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
     drop_database(&live_db);
 }
 

@@ -505,6 +505,8 @@ impl ReplayCache for PgReplayCache {
         match pool.rows(&insert).await {
             Ok(rows) if !rows.is_empty() => return ReplayClaim::Reserved,
             Ok(_) => {}
+            // The only value of a caller's in the index is the key.
+            Err(e) if e.is_program_limit() => return ReplayClaim::KeyTooLong,
             // A cache that cannot be reached must not silently become no
             // cache at all: falling through to `Reserved` would execute a
             // request whose idempotency nothing is enforcing. It is not

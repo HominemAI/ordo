@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use ordo_identity::origin::Origin;
-use ordo_pool::dburl::{parse_database_url, same_database, DatabaseUrlError};
+use ordo_pool::dburl::{follow_password, parse_database_url, same_database, DatabaseUrlError};
 use ordo_pool::PoolConfig;
 
 use crate::error::IdentityError;
@@ -599,7 +599,8 @@ fn pool_size(get: &dyn Fn(&str) -> Option<String>) -> Result<usize, IdentityErro
     }
 }
 
-/// A database setting in either form, `None` when unset.
+/// A database setting in either form, `None` when unset. In the file form its
+/// password follows the file, for every connection made with it.
 fn database_setting(
     get: &dyn Fn(&str) -> Option<String>,
     var: &'static str,
@@ -623,7 +624,7 @@ fn database_setting(
     let Some(url) = url else {
         return Ok(None);
     };
-    parse_database_url(&url, size).map(Some).map_err(|e| {
+    let parsed = parse_database_url(&url, size).map_err(|e| {
         let fix = match &e {
             DatabaseUrlError::NotAConnectionString(_) => format!(
                 "Set {var} to a URL such as {example}, or to key=value pairs (host=... \
@@ -634,7 +635,8 @@ fn database_setting(
             DatabaseUrlError::NoUser => format!("Add the database role to {var}"),
         };
         IdentityError::setting_caused(var, e.to_string(), fix, e)
-    })
+    })?;
+    Ok(Some(follow_password(parsed, var, get)))
 }
 
 /// Boot refuses a database that is the deployment's or the console's own

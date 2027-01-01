@@ -56,7 +56,7 @@ async fn world_at(name: &str, base: &str) -> World {
         c.host, c.port, c.user
     );
     if let Some(p) = &c.password {
-        url.push_str(&format!(" password={p}"));
+        url.push_str(&format!(" password={}", p.reveal()));
     }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await

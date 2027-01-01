@@ -238,3 +238,75 @@ async fn a_replica_whose_clock_is_behind_signs_with_the_only_key_left() {
     assert_eq!(vec![issued.kid.clone()], published(&h.svc));
     assert!(deployment_token::verify(&issued.token, &h.jwks().await, &h.expect()).is_ok());
 }
+
+/// The database password is changed in its file and then in Postgres, and
+/// every connection is closed. The running service opens its listener again
+/// with the new one, so a rotation by another process still reaches it. The
+/// server has to ask for passwords to prove it: CI's does, and a local
+/// `trust` socket admits every connection.
+#[tokio::test]
+async fn a_rotated_database_password_reaches_the_service_and_its_listener() {
+    const ROLE: &str = "ordo_identity_t_rotated";
+    let url = fresh_db("password-rotated").await;
+    let db = "ordo_identity_t_password_rotated";
+    let admin = ordo_pool::Pool::connect_own(cluster(), ordo_pool::PoolLimits::default())
+        .await
+        .expect("the cluster");
+    let _ = admin.rows(&format!("CREATE ROLE {ROLE} LOGIN")).await;
+    let set = |p: &'static str| {
+        let admin = admin.clone();
+        async move {
+            admin
+                .rows(&format!("ALTER ROLE {ROLE} PASSWORD '{p}'"))
+                .await
+                .expect("the role's password");
+        }
+    };
+    admin
+        .rows(&format!("ALTER DATABASE {db} OWNER TO {ROLE}"))
+        .await
+        .expect("the role owns its database");
+    let host = url.split(" user=").next().unwrap();
+    let dir = temp("password-rotated");
+    let file = dir.join("url");
+    let put = |p: &str| {
+        let text = format!("{host} user={ROLE} dbname={db} password={p}");
+        std::fs::write(&file, text).expect("write");
+    };
+    set("first").await;
+    put("first");
+    let vars = [
+        (DATABASE_URL_FILE_ENV, file.display().to_string()),
+        (ORIGIN_ENV, ORIGIN.to_string()),
+        (DATA_DIR_ENV, dir.display().to_string()),
+        (RARELY.0, RARELY.1.to_string()),
+    ]
+    .map(|(k, v)| (k.to_string(), v))
+    .into();
+    let clock = Clock::manual(START);
+    let svc = reboot(&vars, &clock).await.expect("boots");
+    let _following = follow(&svc);
+
+    put("second");
+    set("second").await;
+    admin
+        .rows(&format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{ROLE}'"
+        ))
+        .await
+        .expect("closes them");
+
+    let command = reboot(&vars, &clock).await.expect("the command boots");
+    let (code, out) = commands::run(&command, &args(&["rotate-keys", "--now"]), "tester").await;
+    assert_eq!(code, 0, "{out}");
+    let begun = Instant::now();
+    while published(&svc) != live(&command).await {
+        assert!(begun.elapsed() < SOON, "the running service never heard");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    svc.store()
+        .pool()
+        .rows("SELECT 1")
+        .await
+        .expect("its pool follows too");
+}

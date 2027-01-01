@@ -5,20 +5,33 @@
 //! [`PoolConfig::open`] is the only opener in this crate, so every
 //! connection (the pools', a listener's, a leadership lock's, a tenant's)
 //! follows a rotation the same way: when Postgres refuses the password, it
-//! is read again from where it came from, and if it changed the connection
-//! is tried once more with the new one. Never more than once.
+//! is read again from where it came from, and if the file holds another the
+//! connection is tried once more with that one. Never more than once.
 //!
-//! **Asked only on a refusal.** A connection the server takes reads no
-//! file. A file written before the role is changed in Postgres therefore
-//! changes nothing until the old password stops working.
+//! **Kept only once it has worked.** The new password replaces the one held
+//! after a connection has opened with it. A file changed before Postgres is
+//! therefore harmless: one refusal (a tenant database with a fault of its
+//! own, say) costs that connection a second try, and every other connection
+//! goes on with the password that works.
+//!
+//! **Asked only on a refusal.** A connection the server takes reads no file.
 //!
 //! **Many refusals, one read.** Clones of a [`Password`] share what they
 //! hold. Connections refused together wait for one read and all use its
-//! answer. A read that fails keeps the password held, and is logged once
-//! until a read succeeds again.
+//! answer. A read is waited for at most [`crate::settings::PASSWORD_READ`];
+//! one that fails or is late leaves the refusal as it was, and is logged
+//! once until a read succeeds again.
+//!
+//! **Which refusals.** SQLSTATE 28P01 and 28000
+//! ([`PoolError::is_auth_failure`]). Postgres answers 28P01 for a password it
+//! checks itself, and 28000 when PAM, LDAP or RADIUS refused it. It sends
+//! 28000 for other reasons too (no `pg_hba.conf` entry, a role that may not
+//! log in); those cost one read and change nothing.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use tokio::sync::oneshot;
 use tokio_postgres::tls::NoTlsStream;
 use tokio_postgres::{Client, Connection, NoTls, Socket};
 
@@ -26,7 +39,9 @@ use crate::{driver_error, PoolConfig, PoolError};
 
 /// Reads the password again, or says why it could not. The reason is
 /// logged, so it never holds the password.
-type Reader = dyn Fn() -> Result<String, String> + Send + Sync;
+type Reader = dyn Fn() -> Answer + Send + Sync;
+
+type Answer = Result<String, String>;
 
 /// A database password. A clone is the same password: one that was read
 /// again is read again for every clone.
@@ -37,8 +52,9 @@ struct Inner {
     origin: Origin,
     held: Mutex<Held>,
     /// Held while the password is read again, so refusals that come
-    /// together cause one read.
-    reading: tokio::sync::Mutex<()>,
+    /// together cause one read. Holds a read that was late, so that a mount
+    /// that hangs keeps one thread and not one for each refusal.
+    reading: tokio::sync::Mutex<Option<oneshot::Receiver<Answer>>>,
 }
 
 enum Origin {
@@ -50,12 +66,20 @@ enum Origin {
 }
 
 struct Held {
+    /// The password in use: the first one, or the last that opened a
+    /// connection.
     value: Arc<str>,
+    /// What the last read found, whether or not it has worked. `None` before
+    /// the first read and after one that failed.
+    found: Option<Arc<str>>,
     /// How many times it has been read again.
     reads: u64,
     /// Whether the log already has the present trouble.
     told: bool,
 }
+
+/// An open connection, and the task that drives it.
+type Opened = (Client, Connection<Socket, NoTlsStream>);
 
 /// What one connection was tried with.
 struct Tried {
@@ -69,10 +93,11 @@ impl Password {
             origin,
             held: Mutex::new(Held {
                 value: Arc::from(value),
+                found: None,
                 reads: 0,
                 told: false,
             }),
-            reading: tokio::sync::Mutex::new(()),
+            reading: tokio::sync::Mutex::new(None),
         }))
     }
 
@@ -125,12 +150,14 @@ impl Password {
         read: Option<impl Fn() -> Result<String, String> + Send + Sync + 'static>,
     ) -> Password {
         match read {
-            Some(read) => Password::kept_in(name, &self.value(), read),
+            Some(read) => Password::kept_in(name, &self.reveal(), read),
             None => self,
         }
     }
 
-    fn value(&self) -> Arc<str> {
+    /// The password itself, in plain text. Only for building a URL or a
+    /// connection string for another client; never for a log or an error.
+    pub fn reveal(&self) -> Arc<str> {
         self.held().value.clone()
     }
 
@@ -146,59 +173,116 @@ impl Password {
         }
     }
 
+    /// Whether this is the first trouble since a read succeeded, for a log
+    /// line said once.
+    fn first_trouble(&self) -> bool {
+        !std::mem::replace(&mut self.held().told, true)
+    }
+
     /// The server refused `tried`. The password to try once more, or `None`
     /// when there is no other.
-    async fn after_refusal(&self, tried: &Tried) -> Option<Arc<str>> {
+    async fn after_refusal(&self, tried: &Tried, within: Duration) -> Option<Arc<str>> {
         let (name, read) = match &self.0.origin {
-            Origin::File { name, read } => (name, read.clone()),
+            Origin::File { name, read } => (name, read),
             Origin::Value { hint } => {
-                let first = !std::mem::replace(&mut self.held().told, true);
-                if let (true, Some(hint)) = (first, hint) {
+                if let (true, Some(hint)) = (self.first_trouble(), hint) {
                     eprintln!("database: the server refused the password. {hint}");
                 }
                 return None;
             }
         };
-        let _one = self.0.reading.lock().await;
+        let mut reading = self.0.reading.lock().await;
         {
             let held = self.held();
             if held.value != tried.value {
                 return Some(held.value.clone());
             }
-            // Read again since this connection was begun, and the same.
+            // Read again since this connection was begun: that answer.
             if held.reads != tried.reads {
-                return None;
+                return held.found.clone().filter(|f| *f != tried.value);
             }
         }
-        // Off the runtime's threads: a mount can be slow.
-        let answer = match tokio::task::spawn_blocking(move || read()).await {
-            Ok(answer) => answer,
-            Err(_) => Err("the read did not finish".to_string()),
+        let answer = read_within(&mut reading, read, within).await;
+        let (found, failed) = match answer {
+            Ok(text) => (Some(Arc::<str>::from(text)), None),
+            Err(why) => (None, Some(why)),
         };
-        let mut held = self.held();
-        held.reads += 1;
-        match answer {
-            Ok(new) => {
+        {
+            let mut held = self.held();
+            held.reads += 1;
+            held.found = found.clone();
+            if failed.is_none() {
                 held.told = false;
-                if *new == *held.value {
-                    return None;
-                }
-                held.value = Arc::from(new);
-                eprintln!(
-                    "database: the server refused the password, and {name} holds a new one. \
-                     Connecting with it"
-                );
-                Some(held.value.clone())
             }
-            Err(why) => {
-                if !std::mem::replace(&mut held.told, true) {
-                    eprintln!(
-                        "database: the server refused the password, and {name} could not be read \
-                         again, so the password held is kept: {why}"
-                    );
-                }
-                None
+        }
+        if let Some(why) = failed.filter(|_| self.first_trouble()) {
+            eprintln!(
+                "database: the server refused the password, and {name} could not be read again, \
+                 so the password held is kept: {why}"
+            );
+        }
+        found.filter(|f| *f != tried.value)
+    }
+
+    /// A connection opened with `new` after `tried` was refused: keep it.
+    fn worked(&self, tried: &Tried, new: Arc<str>) {
+        let kept = {
+            let mut held = self.held();
+            // Unless another connection moved it on meanwhile.
+            let ours = held.value == tried.value;
+            if ours {
+                held.value = new;
             }
+            ours
+        };
+        if let (true, Origin::File { name, .. }) = (kept, &self.0.origin) {
+            eprintln!(
+                "database: the server refused the password held and took the new one in {name}, \
+                 which is used from now on"
+            );
+        }
+    }
+}
+
+/// `read`'s answer, waited for at most `within`. On a thread of its own,
+/// since a mount can hang, and a runtime waits for its own threads when it
+/// shuts down. A late read stays in `reading` and is waited for again before
+/// another is begun.
+async fn read_within(
+    reading: &mut Option<oneshot::Receiver<Answer>>,
+    read: &Arc<Reader>,
+    within: Duration,
+) -> Answer {
+    // One that finished after its wait was given up is old: begin again.
+    if let Some(Ok(_) | Err(oneshot::error::TryRecvError::Closed)) =
+        reading.as_mut().map(oneshot::Receiver::try_recv)
+    {
+        *reading = None;
+    }
+    let mut answer = match reading.take() {
+        Some(late) => late,
+        None => {
+            let (tx, rx) = oneshot::channel();
+            let read = read.clone();
+            std::thread::Builder::new()
+                .name("password-read".into())
+                .spawn(move || {
+                    let _ = tx.send(read());
+                })
+                .map_err(|e| format!("no thread to read it on: {e}"))?;
+            rx
+        }
+    };
+    match tokio::time::timeout(within, &mut answer).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => Err("the read did not finish".to_string()),
+        Err(_) => {
+            *reading = Some(answer);
+            Err(format!(
+                "no answer in {} ms ({})",
+                within.as_millis(),
+                crate::settings::PASSWORD_READ.name
+            ))
         }
     }
 }
@@ -216,11 +300,10 @@ impl From<String> for Password {
     }
 }
 
-/// The password itself, for a connection string handed to another client.
-/// `{:?}` is the form for a log, and never shows it.
+/// Never the password: [`Password::reveal`] is the one way to it.
 impl std::fmt::Display for Password {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.value())
+        f.write_str("<redacted>")
     }
 }
 
@@ -234,7 +317,7 @@ impl std::fmt::Debug for Password {
 /// The same password now, wherever each came from.
 impl PartialEq for Password {
     fn eq(&self, other: &Password) -> bool {
-        self.value() == other.value()
+        self.reveal() == other.reveal()
     }
 }
 
@@ -244,10 +327,18 @@ impl PoolConfig {
     /// Open a connection with `dial`'s options and this config's password.
     /// The one opener: see the module doc for what it does when the server
     /// refuses the password.
-    pub(crate) async fn open(
+    pub(crate) async fn open(&self, dial: tokio_postgres::Config) -> Result<Opened, PoolError> {
+        self.open_reading(dial, || crate::settings::PASSWORD_READ.checked_duration())
+            .await
+    }
+
+    /// [`PoolConfig::open`], waiting at most `within` for the password to be
+    /// read again. Asked only after a refusal.
+    async fn open_reading(
         &self,
         mut dial: tokio_postgres::Config,
-    ) -> Result<(Client, Connection<Socket, NoTlsStream>), PoolError> {
+        within: impl Fn() -> Duration,
+    ) -> Result<Opened, PoolError> {
         let Some(password) = &self.password else {
             return dial.connect(NoTls).await.map_err(driver_error);
         };
@@ -260,13 +351,13 @@ impl PoolConfig {
         if !refused.is_auth_failure() {
             return Err(refused);
         }
-        match password.after_refusal(&tried).await {
-            Some(new) => {
-                dial.password(&*new);
-                dial.connect(NoTls).await.map_err(driver_error)
-            }
-            None => Err(refused),
-        }
+        let Some(new) = password.after_refusal(&tried, within()).await else {
+            return Err(refused);
+        };
+        dial.password(&*new);
+        let open = dial.connect(NoTls).await.map_err(driver_error)?;
+        password.worked(&tried, new);
+        Ok(open)
     }
 }
 
@@ -284,9 +375,15 @@ mod tests {
         port: u16,
         takes: Arc<Mutex<String>>,
         asked: Arc<AtomicUsize>,
+        faults: Arc<AtomicUsize>,
     }
 
     impl Server {
+        /// Refuse the next connection with 28000, whatever it gives.
+        fn refuse_one(&self) {
+            self.faults.store(1, Ordering::SeqCst);
+        }
+
         /// `together`: no connection is answered until this many have sent
         /// their password. Only the first that many wait.
         async fn start(takes: &str, together: usize) -> Server {
@@ -295,13 +392,26 @@ mod tests {
             let takes = Arc::new(Mutex::new(takes.to_string()));
             let asked = Arc::new(AtomicUsize::new(0));
             let gate = Arc::new(tokio::sync::Barrier::new(together));
-            let (t, a) = (takes.clone(), asked.clone());
+            let faults = Arc::new(AtomicUsize::new(0));
+            let (t, a, f) = (takes.clone(), asked.clone(), faults.clone());
             tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
-                    tokio::spawn(answer(socket, t.clone(), a.clone(), gate.clone(), together));
+                    tokio::spawn(answer(
+                        socket,
+                        t.clone(),
+                        a.clone(),
+                        f.clone(),
+                        gate.clone(),
+                        together,
+                    ));
                 }
             });
-            Server { port, takes, asked }
+            Server {
+                port,
+                takes,
+                asked,
+                faults,
+            }
         }
 
         fn now_takes(&self, password: &str) {
@@ -337,6 +447,7 @@ mod tests {
         mut socket: TcpStream,
         takes: Arc<Mutex<String>>,
         asked: Arc<AtomicUsize>,
+        faults: Arc<AtomicUsize>,
         gate: Arc<tokio::sync::Barrier>,
         together: usize,
     ) {
@@ -352,15 +463,17 @@ mod tests {
         if asked.fetch_add(1, Ordering::SeqCst) < together {
             gate.wait().await;
         }
-        let good = given == takes.lock().unwrap().as_bytes();
+        let fault = faults.swap(0, Ordering::SeqCst) > 0;
+        let good = !fault && given == takes.lock().unwrap().as_bytes();
         let reply: Vec<u8> = if good {
             // AuthenticationOk, ReadyForQuery.
             vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']
         } else {
-            let fields = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed\0\0";
+            let code = if fault { "28000" } else { "28P01" };
+            let fields = format!("SFATAL\0VFATAL\0C{code}\0Mrefused\0\0").into_bytes();
             let mut m = vec![b'E'];
             m.extend((fields.len() as i32 + 4).to_be_bytes());
-            m.extend(fields);
+            m.extend(&fields);
             m
         };
         socket.write_all(&reply).await.expect("reply");
@@ -507,8 +620,97 @@ mod tests {
         assert_eq!(refused_together("old").await, (0, 1, 20));
     }
 
+    /// The file is changed first, and one connection is refused for a reason
+    /// of its own. The others go on with the password that works.
+    #[tokio::test]
+    async fn a_new_password_is_kept_only_once_it_has_worked() {
+        let server = Server::start("old", 1).await;
+        let file = File::holding("early", "old");
+        let cfg = server.config(file.password());
+        std::fs::write(&file.0, "new").expect("write");
+        server.refuse_one();
+        assert!(open(&cfg).await.unwrap_err().is_auth_failure());
+        assert_eq!(server.asked(), 2, "the new one was tried");
+
+        open(&cfg).await.expect("the old password still works");
+        assert_eq!(server.asked(), 3, "at the first try");
+
+        server.now_takes("new");
+        open(&cfg).await.expect("the new password");
+        open(&cfg).await.expect("and it is kept");
+        assert_eq!(server.asked(), 6);
+    }
+
+    /// 28000 is how a server that asks PAM, LDAP or RADIUS refuses one.
+    #[tokio::test]
+    async fn a_28000_refusal_reads_the_password_again() {
+        let server = Server::start("new", 1).await;
+        let file = File::holding("28000", "old");
+        let cfg = server.config(file.password());
+        std::fs::write(&file.0, "new").expect("write");
+        server.refuse_one();
+        open(&cfg).await.expect("the new password");
+        assert_eq!(server.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_half_written_or_empty_file_is_passed_over() {
+        let server = Server::start("new", 1).await;
+        let file = File::holding("half", "old");
+        let cfg = server.config(file.password());
+        for text in ["ne", ""] {
+            std::fs::write(&file.0, text).expect("write");
+            assert!(open(&cfg).await.unwrap_err().is_auth_failure());
+        }
+        assert_eq!(server.asked(), 3, "the empty one was not tried");
+        std::fs::write(&file.0, "new").expect("write");
+        open(&cfg).await.expect("the whole password");
+    }
+
+    #[tokio::test]
+    async fn a_read_that_hangs_is_given_up_and_not_begun_twice() {
+        let server = Server::start("new", 1).await;
+        let begun = Arc::new(AtomicUsize::new(0));
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        let (counted, hang) = (begun.clone(), Mutex::new(hang));
+        let cfg = server.config(Password::kept_in("a test", "old", move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = hang.lock().unwrap().recv();
+            Ok("new".to_string())
+        }));
+        let short = || Duration::from_millis(20);
+        for _ in 0..2 {
+            let e = cfg
+                .open_reading(cfg.pg(), short)
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert!(e.is_auth_failure(), "{e}");
+        }
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+        assert_eq!(server.asked(), 2);
+        // Every later read answers at once.
+        drop(release);
+        open(&cfg).await.expect("the mount is back");
+    }
+
+    #[tokio::test]
+    async fn a_value_says_once_that_it_needs_a_restart() {
+        let none = None::<fn() -> Result<String, ordo_env::SecretError>>;
+        let p = Password::from_setting("ORDO_PG_PASSWORD", "x", none);
+        let Origin::Value { hint: Some(hint) } = &p.0.origin else {
+            panic!("a value has a hint");
+        };
+        assert!(hint.contains("ORDO_PG_PASSWORD_FILE"), "{hint}");
+        let within = Duration::from_secs(1);
+        assert!(p.after_refusal(&p.tried(), within).await.is_none());
+        assert!(!p.first_trouble(), "said at the first refusal");
+    }
+
     #[test]
     fn a_password_is_never_shown() {
-        assert_eq!(format!("{:?}", Password::from("hunter2")), "<redacted>");
+        let p = Password::from("hunter2");
+        assert_eq!(format!("{p:?} {p}"), "<redacted> <redacted>");
+        assert_eq!(&*p.reveal(), "hunter2");
     }
 }

@@ -542,6 +542,28 @@ mod tests {
         );
     }
 
+    /// A file read again after a refusal meets the checks it met at boot.
+    #[test]
+    fn a_password_file_read_again_is_checked_again() {
+        let (tmp, outside) = (tempdir(), tempdir());
+        let file = tmp.path().join("db1");
+        write_mode(&file, "first\n", 0o600);
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let again = || read_password(&root, "db1");
+        assert_eq!(again(), Ok(Some("first".to_string())));
+
+        write_mode(&file, "second\n", 0o644);
+        let e = again().unwrap_err();
+        assert!(e.contains("mode 0644") && !e.contains("second"), "{e}");
+
+        let elsewhere = outside.path().join("secret");
+        write_mode(&elsewhere, "third\n", 0o600);
+        fs::remove_file(&file).unwrap();
+        symlink(&elsewhere, &file).unwrap();
+        let e = again().unwrap_err();
+        assert!(e.contains("outside") && !e.contains("third"), "{e}");
+    }
+
     /// A bucket label, a directory holding the two halves, resolves to a
     /// key pair through `BucketCredentials::key_pair`.
     #[test]

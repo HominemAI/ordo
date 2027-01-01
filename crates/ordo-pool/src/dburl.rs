@@ -91,7 +91,7 @@ pub fn follow_password(
             parse_database_url(&read().map_err(|e| e.to_string())?, 1)
                 .map_err(|e| format!("what it holds {e}"))?
                 .password
-                .map(|p| p.to_string())
+                .map(|p| p.reveal().to_string())
                 .ok_or_else(|| "the connection string in it has no password".to_string())
         }
     });

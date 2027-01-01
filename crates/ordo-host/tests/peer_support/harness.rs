@@ -145,7 +145,7 @@ impl Ids {
             c.host, c.port, c.user
         );
         if let Some(p) = &c.password {
-            url.push_str(&format!(" password={p}"));
+            url.push_str(&format!(" password={}", p.reveal()));
         }
         let dir = std::env::temp_dir().join(format!("ordo-peerc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

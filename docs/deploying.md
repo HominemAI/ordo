@@ -483,18 +483,31 @@ helps on HTTP/1.1 but does not remove the limit.
 Keep the password in a file, and do these in order:
 
 1. **Put the new password in the file** that `ORDO_PG_PASSWORD_FILE` names.
-   Nothing happens yet. Running servers use the old password until Postgres
-   refuses it.
-2. **Wait until every server sees the new file.** A Kubernetes secret mount
-   can take a minute or two.
+   Running servers go on with the old password. Ordo keeps a new one only
+   after Postgres has taken it.
+2. **Wait until every server sees the new file.** Ordo gives no signal for
+   this. Kubernetes usually updates a secret mount within 2 minutes, so wait
+   5. To be sure, compare the file inside each container.
 3. **Change it in Postgres**: `ALTER ROLE ordo PASSWORD '...'`. The old
-   password stops working at once, so there is nothing to remove later.
+   password stops working at once, so there is nothing to remove later. If
+   tenant databases on another server use the same password, change it there
+   at the same time.
 
-When Postgres refuses the password, Ordo reads the file again. If it changed,
-Ordo tries that connection once more with the new password and keeps it. The
-request waits for one extra connection and does not fail. Each server logs
-one line saying it picked up the new password, and never the password.
+When Postgres refuses the password, Ordo reads the file again. If the file
+holds another one, Ordo tries that connection once more with it, and keeps it
+if Postgres takes it. The log says so, in one line for each place that holds
+the password, and never shows it.
 
+- **The first requests after step 3 are slower.** Each waits for a second
+  connection and one read of the file. On a slow network that can pass
+  `ORDO_PG_ACQUIRE_TIMEOUT_MS`, and the request then fails and can be sent
+  again.
+- **Keep the time between steps 1 and 3 short, and start nothing in it.** A
+  server that starts then reads the new password, is refused and does not
+  boot. On Kubernetes a pod that is moved then restarts over and over, and
+  comes up after step 3.
+- **If you did not wait long enough**, a server with the old file is refused
+  on new connections until its file changes, and then recovers by itself.
 - **Open connections stay open.** Postgres checks a password only when a
   connection is made.
 - **After a leak, close them too.** The old password may have been used to
@@ -507,7 +520,10 @@ one line saying it picked up the new password, and never the password.
   refused and does not boot. Start it again after step 3.
 - **A wrong password is not tried in a loop.** Connections refused together
   cause one read of the file, and each is tried at most once more. If the
-  file cannot be read, Ordo keeps the password it has and logs that once.
+  file cannot be read, or not within `ORDO_PG_PASSWORD_READ_TIMEOUT_MS`
+  (2000), Ordo keeps the password it has and logs that once.
+- **Behind a pooler** such as PgBouncer, this works only if the pooler passes
+  on Postgres's code for a refused password (`28P01` or `28000`).
 
 **A password in `ORDO_PG_PASSWORD` cannot change without a restart.** A
 process's variables are fixed when it starts. At the first refusal the log
@@ -524,8 +540,8 @@ written in place.
 | The deployment's own database, and every tenant database under `$deployment` | yes, with `ORDO_PG_PASSWORD_FILE` |
 | A tenant database under its own label | yes: change the label's file in `ORDO_TENANT_CREDENTIALS_DIR`. A file that was empty at boot needs a restart |
 | The console's database, when you run the console yourself | yes, with `ORDO_CONSOLE_DATABASE_URL_FILE`. Only the password is read again |
-| The console's database, in the one image | no: the console gets a copy of the file when it starts |
-| The identity service's database | no |
+| The identity service's database, when you run the service yourself | yes, with `ORDO_IDENTITY_DATABASE_URL_FILE`, or the console's file when it shares that server. Only the password is read again |
+| The console's and the identity service's databases, in the one image | no: each gets a copy of its file when it starts |
 | A bucket's key pair | no |
 
 ### Images, and pulling by digest

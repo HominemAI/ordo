@@ -40,7 +40,7 @@ pub fn url_for(db: &str) -> String {
         c.host, c.port, c.user
     );
     if let Some(p) = &c.password {
-        url.push_str(&format!(" password={p}"));
+        url.push_str(&format!(" password={}", p.reveal()));
     }
     url
 }

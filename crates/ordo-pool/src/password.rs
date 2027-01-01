@@ -18,7 +18,8 @@
 //!
 //! **Many refusals, one read.** Clones of a [`Password`] share what they
 //! hold. Connections refused together wait for one read and all use its
-//! answer. A read is waited for at most [`crate::settings::PASSWORD_READ`];
+//! answer. That is per [`Password`], not per process: each
+//! [`PoolConfig::from_env`] and each credential label makes its own. A read is waited for at most [`crate::settings::PASSWORD_READ`];
 //! one that fails or is late leaves the refusal as it was, and is logged
 //! once until a read succeeds again.
 //!
@@ -259,7 +260,9 @@ async fn read_within(
     {
         *reading = None;
     }
-    let mut answer = match reading.take() {
+    // Waited for where it is kept: a caller that goes away while it waits
+    // leaves the read for the next one.
+    let answer = match reading {
         Some(late) => late,
         None => {
             let (tx, rx) = oneshot::channel();
@@ -270,21 +273,18 @@ async fn read_within(
                     let _ = tx.send(read());
                 })
                 .map_err(|e| format!("no thread to read it on: {e}"))?;
-            rx
+            reading.insert(rx)
         }
     };
-    match tokio::time::timeout(within, &mut answer).await {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(_)) => Err("the read did not finish".to_string()),
-        Err(_) => {
-            *reading = Some(answer);
-            Err(format!(
-                "no answer in {} ms ({})",
-                within.as_millis(),
-                crate::settings::PASSWORD_READ.name
-            ))
-        }
-    }
+    let Ok(answer) = tokio::time::timeout(within, answer).await else {
+        return Err(format!(
+            "no answer in {} ms ({})",
+            within.as_millis(),
+            crate::settings::PASSWORD_READ.name
+        ));
+    };
+    *reading = None;
+    answer.unwrap_or_else(|_| Err("the read did not finish".to_string()))
 }
 
 /// A password given as a value, with nowhere to read it from again.
@@ -687,8 +687,16 @@ mod tests {
                 .unwrap_err();
             assert!(e.is_auth_failure(), "{e}");
         }
+        // A caller that goes away while it waits leaves that read in place.
+        let long = || Duration::from_secs(60);
+        let gone = cfg.open_reading(cfg.pg(), long);
+        assert!(tokio::time::timeout(Duration::from_millis(200), gone)
+            .await
+            .is_err());
+        assert_eq!(server.asked(), 3, "it was refused, and waited");
+        let e = cfg.open_reading(cfg.pg(), short).await.map(|_| ());
+        assert!(e.unwrap_err().is_auth_failure());
         assert_eq!(begun.load(Ordering::SeqCst), 1);
-        assert_eq!(server.asked(), 2);
         // Every later read answers at once.
         drop(release);
         open(&cfg).await.expect("the mount is back");

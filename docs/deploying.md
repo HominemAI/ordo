@@ -519,7 +519,9 @@ the password, and never shows it.
 - **A server that starts between steps 1 and 3** reads the new password, is
   refused and does not boot. Start it again after step 3.
 - **A wrong password is not tried in a loop.** Connections refused together
-  cause one read of the file, and each is tried at most once more. If the
+  cause one read of the file for each place that holds the password (the
+  deployment's own, and each credential label), and each connection is tried
+  at most once more. If the
   file cannot be read, or not within `ORDO_PG_PASSWORD_READ_TIMEOUT_MS`
   (2000), Ordo keeps the password it has and logs that once.
 - **Behind a pooler** such as PgBouncer, this works only if the pooler passes

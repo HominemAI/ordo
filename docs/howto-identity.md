@@ -288,7 +288,9 @@ How long `--now` takes to reach everything:
 - **A replica that cannot read the keys: 90 s at most.** When its last good
   read is older than `ORDO_IDENTITY_KEY_MAX_AGE_SECS`, it stops signing and
   publishing. Its key set, its new tokens and `/health/ready` answer 503 and
-  name the setting, until it reads the keys again. 0 turns this off.
+  name the setting, until it reads the keys again. 0 turns this off: a
+  replica cut off from its database then goes on with the retired keys, and
+  the command prints no time.
 - **Every door and console: up to 605 s more.** They fetch the key set every
   600 s (`ORDO_IDENTITY_REFRESH_SECS` on the door,
   `ORDO_CONSOLE_IDENTITY_REFRESH_SECS` on the console), and a fetch may take

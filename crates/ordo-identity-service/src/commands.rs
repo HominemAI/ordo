@@ -433,21 +433,32 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
             let reread = svc.config().key_reread_secs;
             // One period until the read, and as long again for a slow one.
             let heard = 2 * reread;
-            let (cut_off, replicas) = match svc.config().key_max_age_secs {
-                0 => (
+            let limit = svc.config().key_max_age_secs;
+            let (cut_off, end) = if limit == 0 {
+                (
+                    "One that cannot read them goes on signing and publishing with the retired \
+                     keys."
+                        .to_string(),
                     format!(
-                        "One that cannot read them goes on with the retired keys, because \
-                         {KEY_MAX_AGE_SECS_ENV} is 0."
+                        "There is no time by which every retired key is refused: a replica cut \
+                         off from its database is not covered while {KEY_MAX_AGE_SECS_ENV} is 0. \
+                         Stop such a replica, or set a limit and restart."
                     ),
-                    heard,
-                ),
-                limit => (
+                )
+            } else {
+                (
                     format!(
                         "One that cannot read them stops signing and publishing within {limit} \
                          seconds ({KEY_MAX_AGE_SECS_ENV})."
                     ),
-                    limit,
-                ),
+                    format!(
+                        "So no retired key is accepted {} seconds from now, if every replica runs \
+                         with the settings this command has, and every door and console with those \
+                         defaults and reaches the service. A caching proxy in front of the service \
+                         adds up to {JWKS_MAX_AGE_SECS}.",
+                        limit + JWKS_MAX_AGE_SECS + VERIFIER_FETCH_SECS
+                    ),
+                )
             };
             Ok(if now_flag {
                 format!(
@@ -460,17 +471,13 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                      set: every {JWKS_MAX_AGE_SECS} seconds by default \
                      (ORDO_IDENTITY_REFRESH_SECS on the door, \
                      ORDO_CONSOLE_IDENTITY_REFRESH_SECS on the console), and a fetch may take {VERIFIER_FETCH_SECS}.\n\
-                     So no retired key is accepted {} seconds from now, if every replica runs \
-                     with the settings this command has, and every door and console with those \
-                     defaults and reaches the service. A caching proxy in front of the service \
-                     adds up to {JWKS_MAX_AGE_SECS}.\n",
+                     {end}\n",
                     r.kid,
                     if r.retired.is_empty() {
                         "none".to_string()
                     } else {
                         r.retired.join(", ")
-                    },
-                    replicas + JWKS_MAX_AGE_SECS + VERIFIER_FETCH_SECS
+                    }
                 )
             } else {
                 format!(

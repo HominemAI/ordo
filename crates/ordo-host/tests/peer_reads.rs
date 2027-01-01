@@ -299,6 +299,10 @@ impl Ids {
             .await
             .expect("registered");
         }
+        // As a running service does: without it the keys count as too old
+        // after ORDO_IDENTITY_KEY_MAX_AGE_SECS.
+        let follower = svc.clone();
+        tokio::spawn(async move { follower.follow_keys().await });
         let app = svc
             .router()
             .into_make_service_with_connect_info::<std::net::SocketAddr>();

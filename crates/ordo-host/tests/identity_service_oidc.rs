@@ -153,6 +153,10 @@ impl Ids {
         // The service on plain loopback, and TLS in front of it.
         let plain = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let inner = plain.local_addr().unwrap();
+        // As a running service does: without it the keys count as too old
+        // after ORDO_IDENTITY_KEY_MAX_AGE_SECS.
+        let follower = svc.clone();
+        tokio::spawn(async move { follower.follow_keys().await });
         let app = svc
             .router()
             .into_make_service_with_connect_info::<std::net::SocketAddr>();

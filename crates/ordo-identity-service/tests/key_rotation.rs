@@ -121,6 +121,20 @@ async fn rotate_now_from_a_host_command_reaches_the_running_service() {
 }
 
 #[tokio::test]
+async fn rotate_now_promises_no_time_while_the_age_limit_is_off() {
+    let h = boot_with("rotate-no-limit", &[(KEY_MAX_AGE_SECS_ENV, "0")]).await;
+    let (code, out) = commands::run(&h.svc, &args(&["rotate-keys", "--now"]), "tester").await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(
+            "cut off from its database is not covered while ORDO_IDENTITY_KEY_MAX_AGE_SECS is 0"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("seconds from now"), "{out}");
+}
+
+#[tokio::test]
 async fn two_replicas_at_the_rotation_day_make_one_key() {
     let a = boot_with("rotate-two", &[(KEY_ROTATE_DAYS_ENV, "5")]).await;
     let b = reboot(&a.vars, &a.clock).await.expect("a second replica");

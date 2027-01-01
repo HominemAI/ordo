@@ -295,13 +295,14 @@ impl AttestOps {
         let sid = LogSpaceId(space.to_string());
         let now = (self.now)();
 
-        let chain = self.chain_pool(space).await?;
-        ordo_exec::cadence::ensure_tables(&chain)
-            .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+        // Only to read where the series starts. The destination is in the
+        // control database, so a tenant's database that is away, or lets
+        // nobody create a table, refuses nothing: the first signing reads the
+        // start and makes the table.
+        let chain = self.chain_pool(space).await.ok();
         let sink = webhook::register_sink(
             &self.pool,
-            &chain,
+            chain.as_ref(),
             &sid,
             &canonical,
             owner_key_id,
@@ -347,7 +348,8 @@ impl AttestOps {
                 "secret": secret_hex,
                 // Where the series starts. §7's "you can only verify from the
                 // point you started watching", as a number the owner can see.
-                "watchingFrom": sink.cursor,
+                // Null when the tenant's database did not answer: not known yet.
+                "watchingFrom": watching_from(&sink),
                 "reachable": reachable,
                 "schema": webhook::PAYLOAD_SCHEMA,
                 "outcome": "set",
@@ -419,7 +421,7 @@ impl AttestOps {
                 "destination": s.destination,
                 "destinationKeyId": s.owner_key_id,
                 "setAt": s.created_at,
-                "watchingFrom": s.cursor,
+                "watchingFrom": watching_from(&s),
                 "deadLetters": dead,
             }),
             None => json!({
@@ -704,13 +706,19 @@ pub async fn build_proof(
     }))
 }
 
+/// Where the series starts, once that is known.
+fn watching_from(sink: &webhook::AttestSink) -> Option<u64> {
+    sink.start_known.then_some(sink.cursor)
+}
+
 /// The stable word for why a delivery failed, from a stored reason.
 ///
 /// An egress refusal is stored as `<kind>: <detail>`, and the kind is one
-/// of `ordo_egress::Refusal::kind`'s fixed words. Anything else is the
+/// of `ordo_egress::Refusal::kind`'s fixed words. So is a tenant's database
+/// that did not answer for too long. Anything else is the
 /// drain's own fault (`attestdrain::Fault`) and is answered as one word.
 pub fn failure_kind(reason: &str) -> &'static str {
-    const KINDS: [&str; 11] = [
+    const KINDS: [&str; 12] = [
         "not_https",
         "malformed_url",
         "not_allowlisted",
@@ -722,6 +730,7 @@ pub fn failure_kind(reason: &str) -> &'static str {
         "timed_out",
         "rejected",
         "malformed_response",
+        webhook::DATABASE_AWAY,
     ];
     let head = reason.split(':').next().unwrap_or("").trim();
     KINDS

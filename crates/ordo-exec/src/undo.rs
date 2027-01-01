@@ -150,7 +150,7 @@ use ordo_schema::{Entity, FieldTy, Schema, SPACE_COLUMN};
 pub use ordo_secevent::Recorder;
 use ordo_sema::guard_filter_query;
 
-pub use crate::chain_agreement::{agreement, Agreement, Db};
+pub use crate::chain_agreement::{agreement, are_current, Agreement, Db};
 use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, stored_row, APPEND_LOCK_NS};
 use crate::sealed::{self, Reader, Resolved};
 use crate::{sql_lit, CommandLogTx, OpClass, Pool, PoolError, SecurityLogTx, TxConn};

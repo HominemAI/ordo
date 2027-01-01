@@ -32,7 +32,7 @@ use ordo_exec::cadence::{self, Attested, LogPolicy};
 use ordo_exec::route::{AttachedPools, Installed, PoolResolver, Resolving, Targets};
 use ordo_exec::webhook::{self, AttestSink};
 use ordo_exec::{Pool, PoolConfig};
-use ordo_host::attestdrain::{run_pass, DeliveryConfig, DeliveryHealth};
+use ordo_host::attestdrain::{run_pass, run_pass_until, DeliveryConfig, DeliveryHealth};
 use ordo_host::metrics::Metrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -261,6 +261,13 @@ fn config(space: SpaceId) -> DeliveryConfig {
     DeliveryConfig {
         tick: Duration::from_millis(10),
         timeout: Duration::from_secs(5),
+        database_wait: Duration::from_secs(2),
+        at_once: 16,
+        per_space: 1,
+        away: webhook::AwayWait {
+            retry_max: 900,
+            give_up_after: 3600,
+        },
         space,
         // Every space these tests name but a tenant's is in the one database.
         pools: Arc::new(NoTenants),
@@ -288,7 +295,7 @@ async fn register_for(pool: &Pool, chain: &Pool, space: &SpaceId, url: &str) -> 
     let sig = o.sign(&webhook::consent_bytes(space, &canonical));
     webhook::register_sink(
         pool,
-        chain,
+        Some(chain),
         space,
         &canonical,
         o.key_id(),
@@ -1187,12 +1194,26 @@ fn tenant_space(s: &str) -> SpaceId {
 /// Say that `space` is in the database `db`, which need not exist.
 async fn attach(control: &Pool, space: &SpaceId, db: &str) {
     let pg = PoolConfig::from_env();
+    attach_at(control, space, db, (pg.host, pg.port)).await;
+}
+
+/// [`attach`], on the host and port given.
+async fn attach_at(control: &Pool, space: &SpaceId, db: &str, (host, port): (String, u16)) {
+    let pg = PoolConfig::from_env();
+    // An earlier run's, on a port that was free then.
+    control
+        .rows(&format!(
+            "DELETE FROM \"$spacedb\" WHERE \"$space\" = '{}'",
+            space.0
+        ))
+        .await
+        .expect("$spacedb");
     ordo_exec::spacedb::attach(
         control,
         &ordo_crypto::SpaceId(space.0.clone()),
         &ordo_exec::spacedb::DbAttachment {
-            host: pg.host,
-            port: pg.port,
+            host,
+            port,
             user: pg.user,
             db: db.into(),
             credential: "local".into(),
@@ -1242,6 +1263,19 @@ async fn attestation_workers(
     pools: Arc<dyn PoolResolver>,
     cfg: DeliveryConfig,
 ) -> ordo_host::supervisor::Supervisor {
+    let tx = control.begin().await.unwrap();
+    tx.schedule(cadence::ATTEST_SCHEDULE, 0).await.unwrap();
+    tx.commit().await.unwrap();
+    workers_as_scheduled(control, db, pools, cfg).await
+}
+
+/// The same two, with the schedule as it is.
+async fn workers_as_scheduled(
+    control: &Pool,
+    db: &str,
+    pools: Arc<dyn PoolResolver>,
+    cfg: DeliveryConfig,
+) -> ordo_host::supervisor::Supervisor {
     use ordo_host::supervisor::{Plan, Supervisor};
     use ordo_host::workers::{AttestDeliver, CommandlogAttest};
     let own = ordo_crypto::SpaceId(space().0);
@@ -1250,9 +1284,6 @@ async fn attestation_workers(
     let deployment =
         ordo_host::deploy::Deployment::empty(own.clone(), control.clone(), keys.clone())
             .expect("empty");
-    let tx = control.begin().await.unwrap();
-    tx.schedule(cadence::ATTEST_SCHEDULE, 0).await.unwrap();
-    tx.commit().await.unwrap();
     Supervisor::start(
         control.clone(),
         keys,
@@ -1471,11 +1502,12 @@ async fn a_tenants_failed_delivery_is_its_own_dead_letter() {
         .is_empty());
 }
 
-/// **A tenant's database that is away costs its deliveries no attempt.** The
-/// destination was not tried, so the outage ends in no dead letter, however
-/// long it lasts.
+/// **A tenant's database that is away costs its deliveries no attempt**, and
+/// the waits between the tries double up to the most set. Once it was away as
+/// long as the setting says, the delivery is a dead letter, and the tenant
+/// reads why.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_delivery_waits_for_a_tenants_database_and_spends_no_attempt() {
+async fn a_delivery_waits_for_a_tenants_database_and_then_says_it_was_away() {
     let control = fresh("ordo_att_away_control").await;
     ordo_exec::spacedb::ensure_table(&control)
         .await
@@ -1483,27 +1515,450 @@ async fn a_delivery_waits_for_a_tenants_database_and_spends_no_attempt() {
     let gone = tenant_space("spc_a_gone");
     attach(&control, &gone, "ordo_att_away_no_such_db").await;
     register_for(&control, &control, &gone, "https://localhost:1/attest").await;
-    control
-        .rows(
-            "INSERT INTO \"$attestdeliveries\" (\"space\", \"upto\", \"head\") \
-             VALUES ('spc_a_gone', 4, decode(repeat('ab', 32), 'hex'))",
-        )
-        .await
-        .expect("a delivery waits");
+    waits_in_outbox(&control, &gone, 0).await;
     let cfg = DeliveryConfig {
         pools: attached(&control),
         ..config(space())
     };
     let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
-    let mut now = 1_757_003_601;
-    for _ in 0..2 * ordo_exec::triggers::MAX_ATTEMPTS {
+    let start = 1_757_003_601u64;
+    let (mut now, mut waits) = (start, Vec::new());
+    loop {
         let p = run_pass(&control, &metrics, &cfg, &health, now)
             .await
             .expect("pass");
-        assert_eq!((p.sent, p.retrying, p.dead_lettered), (0, 1, 0));
-        now += 128;
+        if p.dead_lettered == 1 {
+            break;
+        }
+        assert_eq!((p.sent, p.retrying), (0, 1));
+        let row = &control
+            .rows("SELECT \"next_attempt\", \"attempts\" FROM \"$attestdeliveries\"")
+            .await
+            .unwrap()[0];
+        assert_eq!(row[1].as_deref(), Some("0"), "an attempt was used up");
+        let next: u64 = row[0].as_deref().unwrap().parse().unwrap();
+        waits.push(next - now);
+        now = next;
+        assert!(waits.len() < 30, "it never gives up: {waits:?}");
     }
-    assert_eq!(webhook::outbox_depth(&control).await.unwrap(), (1, 0));
+    // A pass takes its time, so each wait may be a second longer.
+    let near = |got: u64, want: u64| (want..=want + 2).contains(&got);
+    assert!(near(waits[0], 2) && near(waits[3], 16), "{waits:?}");
+    assert!(waits.iter().all(|w| *w <= 902), "{waits:?}");
+    assert!(near(now - start, 3600), "given up after {}", now - start);
+
+    let ops = attest_ops(&control, Arc::new(ordo_secevent::Recorder::default()));
+    let dead = ops.dead_letters(&gone.0).await.expect("read").rows;
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!(dead[0]["kind"], serde_json::json!("tenant_database_away"));
+    assert_eq!(webhook::outbox_depth(&control).await.unwrap(), (0, 1));
+}
+
+/// A delivery of `space` in the outbox, at a position nothing attests.
+async fn waits_in_outbox(control: &Pool, space: &SpaceId, waits: u32) {
+    control
+        .rows(&format!(
+            "INSERT INTO \"$attestdeliveries\" (\"space\", \"upto\", \"head\", \"waits\") \
+             VALUES ('{}', 4, decode(repeat('ab', 32), 'hex'), {waits})",
+            space.0
+        ))
+        .await
+        .expect("a delivery waits");
+}
+
+/// Accepts every connection, says nothing, and counts those that were open
+/// together at most.
+async fn silent() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let first = tokio::net::lookup_host("localhost:0")
+        .await
+        .expect("localhost resolves")
+        .next()
+        .expect("to at least one address");
+    let tcp = TcpListener::bind((first.ip(), 0)).await.expect("bind");
+    let at = tcp.local_addr().unwrap();
+    let most = Arc::new(AtomicUsize::new(0));
+    let (seen, open) = (most.clone(), Arc::new(AtomicUsize::new(0)));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = tcp.accept().await {
+            let n = open.fetch_add(1, Ordering::SeqCst) + 1;
+            seen.fetch_max(n, Ordering::SeqCst);
+            let open = open.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (at, most)
+}
+
+/// Sign `n` heads of `space`, each over a new entry, an hour apart.
+async fn attest_heads(pool: &Pool, space: &SpaceId, n: u64) {
+    let signer = chain_signer();
+    for i in 0..n {
+        let tx = pool.begin().await.unwrap();
+        tx.append_group(&group_of(space, i as usize, 1_757_000_000 + i))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let done = cadence::attest_due(
+            pool,
+            space,
+            &signer,
+            &LogPolicy::DEFAULT,
+            Timestamp(1_757_000_000 + i * 3600),
+        );
+        assert!(matches!(done.await, Ok(Attested::Signed(_))));
+    }
+}
+
+/// Run one pass until `seen` is done, then end it.
+async fn pass_until<T>(
+    control: &Pool,
+    cfg: &DeliveryConfig,
+    seen: impl std::future::Future<Output = T>,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
+    let done = AtomicBool::new(false);
+    let stop = || done.load(Ordering::SeqCst);
+    let pass = run_pass_until(control, &metrics, cfg, &health, 1_757_100_000, &stop);
+    let seen = async {
+        let seen = seen.await;
+        done.store(true, Ordering::SeqCst);
+        seen
+    };
+    let (pass, seen) = tokio::join!(pass, seen);
+    pass.expect("the pass");
+    seen
+}
+
+/// **A destination that never answers delays no other space's delivery**, and
+/// has one connection at a time however much waits for it. There are 2 slots
+/// here, and the deployment's own needs neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_that_hangs_delays_no_other_spaces_delivery() {
+    const OK: &str = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
+    let pool = fresh("ordo_att_hang").await;
+    // Its name sorts first, and it has the most to send.
+    let (hangs, ada) = (tenant_space("spc_a_hangs"), tenant_space("spc_b_ada"));
+    let (hang_at, most) = silent().await;
+    let (ada_at, mut ada_rx) = listener(OK).await;
+    let (own_at, mut own_rx) = listener(OK).await;
+    let url = |at: SocketAddr| format!("https://localhost:{}/attest", at.port());
+    register_for(&pool, &pool, &hangs, &url(hang_at)).await;
+    register_for(&pool, &pool, &ada, &url(ada_at)).await;
+    register(&pool, &url(own_at)).await;
+    attest_heads(&pool, &hangs, 4).await;
+    attest_heads(&pool, &ada, 3).await;
+    attest_heads(&pool, &space(), 1).await;
+    for s in [&hangs, &ada] {
+        webhook::enqueue_due(&pool, &pool, s, 1).await.unwrap();
+    }
+    let cfg = DeliveryConfig {
+        at_once: 2,
+        // More than the slots: a tenant still never has them all.
+        per_space: 16,
+        timeout: Duration::from_secs(8),
+        pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
+        ..config(space())
+    };
+    let began = std::time::Instant::now();
+    let took = pass_until(&pool, &cfg, async {
+        receives(&mut own_rx, "the deployment").await;
+        for _ in 0..3 {
+            receives(&mut ada_rx, "ada").await;
+        }
+        began.elapsed()
+    })
+    .await;
+    assert!(
+        took < cfg.timeout,
+        "they waited for the one that hangs: {took:?}"
+    );
+    assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// **Tenants on a database host that is down hold up no other.** 24 are due
+/// again at the moment another tenant's first try is, and there are 4 slots.
+#[tokio::test(flavor = "multi_thread")]
+async fn tenants_on_a_dead_host_hold_up_no_other() {
+    let control = fresh("ordo_att_deadhost").await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let (dead, _) = silent().await;
+    for i in 0..24 {
+        let s = tenant_space(&format!("spc_a_{i}"));
+        attach_at(
+            &control,
+            &s,
+            &format!("dead_{i}"),
+            (dead.ip().to_string(), dead.port()),
+        )
+        .await;
+        register_for(&control, &control, &s, "https://localhost:1/attest").await;
+        waits_in_outbox(&control, &s, 1).await;
+    }
+    let (at, mut rx) = listener("HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n").await;
+    let bea = tenant_space("spc_z_bea");
+    let url = format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &control, &bea, &url).await;
+    attest_heads(&control, &bea, 1).await;
+    webhook::enqueue_due(&control, &control, &bea, 1)
+        .await
+        .unwrap();
+    let cfg = DeliveryConfig {
+        at_once: 4,
+        pools: attached(&control),
+        ..config(space())
+    };
+    let began = std::time::Instant::now();
+    let took = pass_until(&control, &cfg, async {
+        receives(&mut rx, "bea").await;
+        began.elapsed()
+    })
+    .await;
+    assert!(took < Duration::from_secs(2), "bea waited {took:?}");
+}
+
+/// **An erased space takes no new rows.** A delivery that was in hand when it
+/// was erased writes no dead letter and no retry, and a fan-out under way
+/// then writes nothing to the outbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erased_space_takes_no_new_rows() {
+    let control = fresh("ordo_att_erased").await;
+    let ada = tenant_space("spc_b_ada");
+    register_for(&control, &control, &ada, "https://localhost:1/attest").await;
+    attest_heads(&control, &ada, 1).await;
+    webhook::enqueue_due(&control, &control, &ada, 1)
+        .await
+        .unwrap();
+    let in_hand = std::collections::BTreeMap::new();
+    let room = webhook::Room {
+        whose: webhook::Whose::AllBut(&space()),
+        n: 8,
+        per_space: 1,
+        in_hand: &in_hand,
+        held_for: 60,
+    };
+    let claimed = webhook::claim_deliveries(&control, 10, &room)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    // A claim is its worker's until it is held for too long: a worker that
+    // died loses no delivery.
+    let again = webhook::claim_deliveries(&control, 69, &room)
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    let again = webhook::claim_deliveries(&control, 70, &room)
+        .await
+        .unwrap();
+    assert_eq!(again[0].attempts, 2);
+
+    webhook::forget(&control, &ada).await.expect("forgotten");
+    let (d, to) = (&again[0], "https://localhost:1/attest");
+    for retryable in [true, false] {
+        assert_eq!(
+            webhook::fail_delivery(&control, d, to, "timed_out: x", retryable, 80)
+                .await
+                .unwrap(),
+            webhook::Failed::Withdrawn
+        );
+    }
+    for give_up_after in [0, 3600] {
+        let wait = webhook::AwayWait {
+            retry_max: 900,
+            give_up_after,
+        };
+        assert_eq!(
+            webhook::postpone_delivery(&control, d, to, "x", wait, 80)
+                .await
+                .unwrap(),
+            webhook::Failed::Withdrawn
+        );
+    }
+    assert!(webhook::known_spaces(&control).await.unwrap().is_empty());
+
+    // The fan-out has read the sink when the erasure takes it.
+    register_for(&control, &control, &ada, "https://localhost:1/attest").await;
+    control
+        .rows("UPDATE \"$attestsinks\" SET \"cursor\" = 0")
+        .await
+        .unwrap();
+    let erasing = control.begin().await.unwrap();
+    erasing.rows("DELETE FROM \"$attestsinks\"").await.unwrap();
+    let (pool, ada2) = (control.clone(), ada.clone());
+    let fan_out = tokio::spawn(async move { webhook::enqueue_due(&pool, &pool, &ada2, 90).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!fan_out.is_finished(), "it did not wait for the erasure");
+    erasing.commit().await.unwrap();
+    assert_eq!(fan_out.await.unwrap().unwrap(), 0);
+    assert!(webhook::known_spaces(&control).await.unwrap().is_empty());
+}
+
+/// **A shutdown part way through the tenants loses none of them.** The pass
+/// gives its period back, so the next leader signs the ones not reached now
+/// and not an hour later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_a_shutdown_stopped_is_finished_by_the_next_leader() {
+    const CONTROL: &str = "ordo_att_resume_control";
+    let control = fresh(CONTROL).await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let (slow, ada) = (tenant_space("spc_a_slow"), tenant_space("spc_b_ada"));
+    let (dead, _) = silent().await;
+    attach_at(
+        &control,
+        &slow,
+        "slow",
+        (dead.ip().to_string(), dead.port()),
+    )
+    .await;
+    register_for(&control, &control, &slow, "https://localhost:1/attest").await;
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_resume_ada").await;
+    let (at, mut rx) = listener("HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n").await;
+    let url = format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &ada_db, &ada, &url).await;
+    let workers = || {
+        let pools = attached(&control);
+        let cfg = DeliveryConfig {
+            pools: pools.clone(),
+            ..config(space())
+        };
+        (pools, cfg)
+    };
+    let due = || async {
+        let sql = format!(
+            "SELECT \"next_due\" FROM \"$schedules\" WHERE \"name\" = '{}'",
+            cadence::ATTEST_SCHEDULE
+        );
+        let rows = control.rows(&sql).await.unwrap();
+        rows[0][0].as_deref().unwrap().parse::<u64>().unwrap()
+    };
+
+    let (pools, cfg) = workers();
+    let sup = attestation_workers(&control, CONTROL, pools, cfg).await;
+    // The pass has the period, and waits for the first tenant's database.
+    let start = std::time::Instant::now();
+    while due().await == 0 && start.elapsed() < Duration::from_secs(40) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sup.shutdown(Duration::from_secs(10)).await;
+    assert!(
+        cadence::attestations(&ada_db, &ada)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the shutdown came too late to stop the walk"
+    );
+
+    let (pools, cfg) = workers();
+    let sup = workers_as_scheduled(&control, CONTROL, pools, cfg).await;
+    assert_attests(&receives(&mut rx, "ada").await, &ada);
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// **Setting a destination needs only the control database.** A tenant's
+/// database that is away refuses nothing, and neither does one with no table
+/// for attestations, which is not made here. Where the series starts is read
+/// at the first signing, so the receiver is still sent nothing from before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_is_set_while_the_tenants_database_is_away() {
+    let control = fresh("ordo_att_setaway_control").await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let (gone, ada) = (tenant_space("spc_a_gone"), tenant_space("spc_b_ada"));
+    attach(&control, &gone, "ordo_att_setaway_no_such_db").await;
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_setaway_ada").await;
+    ada_db
+        .rows("DROP TABLE \"$attestations\"")
+        .await
+        .expect("dropped");
+    let ops = ordo_host::attest_ops::AttestOps {
+        pools: attached(&control),
+        ..attest_ops(&control, Arc::new(ordo_secevent::Recorder::default()))
+    };
+    let set = |s: SpaceId| {
+        let ops = &ops;
+        async move {
+            let url = "https://hooks.example.invalid/attest";
+            let canonical = ordo_egress::HttpsUrl::parse(url).unwrap().canonical();
+            let o = owner();
+            let sig = o.sign(&webhook::consent_bytes(&s, &canonical));
+            let sig: String = sig.iter().map(|b| format!("{b:02x}")).collect();
+            let sent = bound(&[
+                ("destination", url),
+                ("ownerKeyId", o.key_id()),
+                ("ownerKey", &o.verifier().public_hex()),
+                ("signature", &sig),
+            ]);
+            ops.attest_to(&s.0, &sent, "usr_owner")
+                .await
+                .expect("set")
+                .rows[0]
+                .clone()
+        }
+    };
+    let row = set(ada.clone()).await;
+    assert_eq!(row["watchingFrom"], serde_json::json!(0));
+    assert!(!ada_db.table_exists("$attestations").await.unwrap());
+    let row = set(gone.clone()).await;
+    assert_eq!(row["outcome"], "set");
+    assert_eq!(row["watchingFrom"], serde_json::Value::Null);
+
+    // The database is back, with a head signed before.
+    let chain = fresh("ordo_att_setaway_back").await;
+    attest_heads(&chain, &gone, 2).await;
+    let none = webhook::enqueue_due(&control, &chain, &gone, 1).await;
+    assert_eq!(none.unwrap(), 0, "sent before the start was known");
+    webhook::settle_start(&control, &chain, &gone)
+        .await
+        .unwrap();
+    let sink = webhook::read_sink(&control, &gone).await.unwrap().unwrap();
+    assert_eq!((sink.cursor, sink.start_known), (2, true));
+}
+
+/// **The fan-out reads a long series in pages and misses nothing of it**: an
+/// orphan and a dead letter are left out, wherever in a page they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_series_is_put_in_the_outbox_whole() {
+    let pool = fresh("ordo_att_pages").await;
+    register(&pool, "https://localhost:1/attest").await;
+    append_n(&pool, 450, 1_757_000_000).await;
+    pool.rows(
+        "INSERT INTO \"$attestations\" \
+         SELECT \"space\", \"idx\" + 1, \"hash\", 1, 'k', '\\x00' FROM \"$commandlog\"",
+    )
+    .await
+    .expect("one for each entry");
+    pool.rows(
+        "INSERT INTO \"$attestations\" \
+         SELECT \"space\", \"upto\", decode(repeat('ab', 32), 'hex'), 1, 'k', '\\x00' \
+         FROM \"$attestations\" WHERE \"upto\" IN (1, 200, 201, 450)",
+    )
+    .await
+    .expect("orphans");
+    pool.rows(
+        "INSERT INTO \"$attestdeadletters\" \
+         (\"space\", \"upto\", \"head\", \"destination\", \"attempts\", \"at\", \"reason\") \
+         SELECT \"space\", \"idx\" + 1, \"hash\", 'd', 5, 1, 'r' FROM \"$commandlog\" \
+         WHERE \"idx\" = 299",
+    )
+    .await
+    .expect("a dead letter");
+    let queued = webhook::enqueue_due(&pool, &pool, &space(), 1).await;
+    assert_eq!(queued.unwrap(), 449);
+    assert_eq!(webhook::outbox_depth(&pool).await.unwrap(), (449, 1));
+    let sink = webhook::read_sink(&pool, &space()).await.unwrap().unwrap();
+    assert_eq!(sink.cursor, 450);
+    let again = webhook::enqueue_due(&pool, &pool, &space(), 1).await;
+    assert_eq!(again.unwrap(), 0);
 }
 
 /// **A restore of a tenant reopens its destination's window.** The chain is

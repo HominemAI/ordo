@@ -103,10 +103,12 @@ CREATE TABLE IF NOT EXISTS \"$attestsinks\" ( \
   \"secret\" text NOT NULL, \
   \"created_at\" bigint NOT NULL, \
   \"cursor\" bigint NOT NULL DEFAULT 0 \
-)";
+); \
+ALTER TABLE \"$attestsinks\" ADD COLUMN IF NOT EXISTS \"start_known\" boolean NOT NULL DEFAULT true";
 
 /// The outbox. Shaped after `$triggerruns`; see the module
-/// doc.
+/// doc. `waits` and `away_since` count the tries that found the space's own
+/// database away, apart from `attempts`, which are the destination's.
 pub const ATTEST_DELIVERY_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS \"$attestdeliveries\" ( \
   \"space\" text NOT NULL, \
@@ -116,6 +118,8 @@ CREATE TABLE IF NOT EXISTS \"$attestdeliveries\" ( \
   \"claimed\" boolean NOT NULL DEFAULT false \
 ); \
 ALTER TABLE \"$attestdeliveries\" ADD COLUMN IF NOT EXISTS \"head\" bytea NOT NULL DEFAULT ''; \
+ALTER TABLE \"$attestdeliveries\" ADD COLUMN IF NOT EXISTS \"waits\" int NOT NULL DEFAULT 0; \
+ALTER TABLE \"$attestdeliveries\" ADD COLUMN IF NOT EXISTS \"away_since\" bigint; \
 ALTER TABLE \"$attestdeliveries\" DROP CONSTRAINT IF EXISTS \"$attestdeliveries_pkey\"; \
 CREATE UNIQUE INDEX IF NOT EXISTS \"$attestdeliveries_position_head\" \
   ON \"$attestdeliveries\" (\"space\", \"upto\", \"head\")";
@@ -170,11 +174,13 @@ pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
 ///
 /// The sink is in the control database, `pool`. `chain` is the database the
 /// space's own chain and its `$attestations` are in, which for a tenant is
-/// its own.
+/// its own. `None` is one that could not be reached: the destination is set all
+/// the same, and where its series starts is read at the first signing
+/// ([`settle_start`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn register_sink(
     pool: &Pool,
-    chain: &Pool,
+    chain: Option<&Pool>,
     space: &SpaceId,
     canonical_url: &str,
     owner_key_id: &str,
@@ -192,6 +198,7 @@ pub async fn register_sink(
         secret: secret_hex.to_string(),
         created_at: now,
         cursor: 0,
+        start_known: false,
     };
     // Before anything is stored. A destination the platform cannot verify is
     // a destination the platform must not hold, because holding it is what
@@ -200,16 +207,21 @@ pub async fn register_sink(
 
     // Start watching from now. See the module doc: backfilling would hand a
     // receiver signed heads for a window it was not watching.
-    let cursor = crate::cadence::latest_attestation(chain, space)
-        .await
-        .map_err(|e| SinkRefusal::Egress(e.to_string()))?
-        .map(|a| a.upto)
-        .unwrap_or(0);
+    let start = match chain {
+        Some(chain) => match start_of(chain, space).await {
+            Ok(start) => Some(start),
+            // The database the sink is stored in too: nothing can be set.
+            Err(e) if chain.same_database(pool) => return Err(SinkRefusal::Egress(e.to_string())),
+            Err(_) => None,
+        },
+        None => None,
+    };
 
     pool.rows(&format!(
         "INSERT INTO \"$attestsinks\" (\"space\", \"destination\", \"owner_key_id\", \
-         \"owner_key\", \"destination_sig\", \"secret\", \"created_at\", \"cursor\") \
-         VALUES ({}, {}, {}, {}, {}, {}, {}, {}) \
+         \"owner_key\", \"destination_sig\", \"secret\", \"created_at\", \"cursor\", \
+         \"start_known\") \
+         VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}) \
          ON CONFLICT (\"space\") DO UPDATE SET \
            \"destination\" = EXCLUDED.\"destination\", \
            \"owner_key_id\" = EXCLUDED.\"owner_key_id\", \
@@ -224,7 +236,8 @@ pub async fn register_sink(
         ordo_crypto::sealed::bytea_lit(destination_sig),
         sql_lit(secret_hex),
         now,
-        cursor,
+        start.unwrap_or(0),
+        start.is_some(),
     ))
     .await
     .map_err(|e| SinkRefusal::Egress(e.to_string()))?;
@@ -235,6 +248,38 @@ pub async fn register_sink(
         .ok_or(SinkRefusal::NoSink)
 }
 
+/// Where a new sink's series starts: the latest attestation. A database that
+/// was never signed in has no table of them, and starts at 0.
+async fn start_of(chain: &Pool, space: &SpaceId) -> Result<u64, PoolError> {
+    match crate::cadence::latest_attestation(chain, space).await {
+        Ok(latest) => Ok(latest.map_or(0, |a| a.upto)),
+        Err(e) if e.is_missing_table() => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+/// Read where the series of `space` starts, when its database could not be
+/// reached as its destination was set. Before the space is signed: what is
+/// signed next is the first thing its receiver gets.
+pub async fn settle_start(pool: &Pool, chain: &Pool, space: &SpaceId) -> Result<(), PoolError> {
+    match read_sink(pool, space).await? {
+        Some(sink) if !sink.start_known => {}
+        _ => return Ok(()),
+    }
+    let start = start_of(chain, space).await?;
+    pool.rows(&format!(
+        "UPDATE \"$attestsinks\" SET \"cursor\" = {start}, \"start_known\" = true \
+         WHERE \"space\" = {} AND NOT \"start_known\"",
+        sql_lit(&space.0)
+    ))
+    .await
+    .map(|_| ())
+}
+
+const SINKS: &str = "$attestsinks";
+const DELIVERIES: &str = "$attestdeliveries";
+const DEAD_LETTERS: &str = "$attestdeadletters";
+
 /// Stop delivering. Returns whether there was one.
 ///
 /// Deregistration is the supported way to stop — explicit, attributable, and
@@ -242,18 +287,31 @@ pub async fn register_sink(
 /// removed with it: a delivery to a destination the owner has withdrawn is
 /// not a delivery anybody wants completed.
 pub async fn deregister_sink(pool: &Pool, space: &SpaceId) -> Result<bool, PoolError> {
-    let rows = pool
-        .rows(&format!(
-            "DELETE FROM \"$attestsinks\" WHERE \"space\" = {} RETURNING \"space\"",
-            sql_lit(&space.0)
-        ))
-        .await?;
-    pool.rows(&format!(
-        "DELETE FROM \"$attestdeliveries\" WHERE \"space\" = {}",
-        sql_lit(&space.0)
-    ))
-    .await?;
-    Ok(!rows.is_empty())
+    clear(pool, space, &[SINKS, DELIVERIES]).await
+}
+
+/// Delete what `tables` hold of `space`, and answer whether the first held
+/// anything.
+///
+/// One transaction, and the sink goes first. [`enqueue_due`] holds the sink's
+/// row while it writes the outbox, and a failed delivery moves to the dead
+/// letters only from its outbox row ([`fail_delivery`]), so each either
+/// commits before the delete that follows and is deleted by it, or finds its
+/// row gone and writes nothing.
+async fn clear(pool: &Pool, space: &SpaceId, tables: &[&str]) -> Result<bool, PoolError> {
+    let tx = pool.begin_for(OpClass::AddressedWrite).await?;
+    let mut first = None;
+    for table in tables {
+        let gone = tx
+            .rows(&format!(
+                "DELETE FROM \"{table}\" WHERE \"space\" = {} RETURNING 1",
+                sql_lit(&space.0)
+            ))
+            .await?;
+        first.get_or_insert(!gone.is_empty());
+    }
+    tx.commit().await?;
+    Ok(first.unwrap_or(false))
 }
 
 /// Every space that has a sink, in order. The attestation writer signs the
@@ -276,33 +334,51 @@ pub async fn sink_spaces(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {
 
 /// Forget an erased space: its sink, its waiting deliveries and its dead
 /// letters. They are in the control database, which erasing a tenant's own
-/// database does not reach.
+/// database does not reach. A delivery still in hand writes nothing after
+/// this.
 pub async fn forget(pool: &Pool, space: &SpaceId) -> Result<(), PoolError> {
-    for table in ["$attestsinks", "$attestdeliveries", "$attestdeadletters"] {
-        match pool
-            .rows(&format!(
-                "DELETE FROM \"{table}\" WHERE \"space\" = {}",
-                sql_lit(&space.0)
-            ))
-            .await
-        {
-            Ok(_) => {}
-            Err(e) if e.is_missing_table() => {}
-            Err(e) => return Err(e),
+    let tables = tables_there(pool).await?;
+    clear(pool, space, &tables).await.map(|_| ())
+}
+
+/// Every space the control database holds anything for: a sink, a waiting
+/// delivery or a dead letter.
+pub async fn known_spaces(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {
+    let each: Vec<String> = tables_there(pool)
+        .await?
+        .iter()
+        .map(|t| format!("SELECT \"space\" FROM \"{t}\""))
+        .collect();
+    if each.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(pool
+        .rows(&each.join(" UNION "))
+        .await?
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .map(SpaceId)
+        .collect())
+}
+
+/// Those of the three tables that exist: a deployment that never set up
+/// attestation has none.
+async fn tables_there(pool: &Pool) -> Result<Vec<&'static str>, PoolError> {
+    let mut there = Vec::new();
+    for table in [SINKS, DELIVERIES, DEAD_LETTERS] {
+        if pool.table_exists(table).await? {
+            there.push(table);
         }
     }
-    Ok(())
+    Ok(there)
 }
 
 /// Fan attestations at or after the sink's cursor into the outbox, then
 /// advance the cursor.
 ///
-/// The cursor moves **after** the insert has committed, so a crash between
-/// the two replays the window and re-inserts — which the primary key absorbs.
-/// The reverse order would be at-most-once wearing the same code, which is
-/// `triggers.rs`'s sentence and is repeated here because this is the second
-/// place in the platform where getting it backwards would look like it
-/// worked.
+/// The insert and the cursor commit together, under the sink's row lock. A
+/// sink that is gone by then takes no row (an erased space gets none), and a
+/// cursor that moved meanwhile (a restore, another replica) is read again.
 ///
 /// The sink and the outbox are in the control database, `pool`; the
 /// attestations are read from `chain`, the database the space's chain is in.
@@ -312,8 +388,9 @@ pub async fn enqueue_due(
     space: &SpaceId,
     now: u64,
 ) -> Result<usize, PoolError> {
-    let Some(sink) = read_sink(pool, space).await? else {
-        return Ok(0);
+    let mut cursor = match read_sink(pool, space).await? {
+        Some(sink) if sink.start_known => sink.cursor,
+        _ => return Ok(0),
     };
     // The cursor is still the window, and it is still at-least-once: what
     // R2e adds is two filters inside it (`orphan-checkpoints` applied to the
@@ -332,69 +409,134 @@ pub async fn enqueue_due(
     // window covers the positions the restore rewound through and the new
     // heads there are fanned out beside the old rows rather than instead of
     // them. That is why the outbox is keyed `(space, upto, head)`.
-    let mut pending = Vec::new();
-    for a in crate::cadence::attestations(chain, space).await? {
-        if a.upto <= sink.cursor {
-            continue;
+    let mut queued = 0;
+    let mut after: Option<Attestation> = None;
+    loop {
+        let page =
+            crate::cadence::attestations_after(chain, space, cursor, after.as_ref(), PAGE).await?;
+        let Some(last) = page.last().cloned() else {
+            return Ok(queued);
+        };
+        let full = page.len() == PAGE;
+        let pending = to_send(pool, chain, space, page).await?;
+        if !pending.is_empty() {
+            match put_in_outbox(pool, space, &pending, cursor, now).await? {
+                Window::Moved(to) => {
+                    cursor = to;
+                    queued += pending.len();
+                }
+                Window::Other(to) => {
+                    cursor = to;
+                    after = None;
+                    continue;
+                }
+                Window::Gone => return Ok(queued),
+            }
         }
-        if crate::undo::agreement(crate::undo::Db::Pool(chain), space, a.upto, a.head).await?
-            != crate::undo::Agreement::Current
-        {
-            continue;
+        if !full {
+            return Ok(queued);
         }
-        if dead_lettered(pool, space, a.upto, &a.head).await? {
-            continue;
-        }
-        pending.push(a);
+        after = Some(last);
     }
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    let tx = pool.begin_for(OpClass::AddressedWrite).await?;
-    for a in &pending {
-        tx.rows(&format!(
-            "INSERT INTO \"$attestdeliveries\" (\"space\", \"upto\", \"head\", \"next_attempt\") \
-             VALUES ({}, {}, {}, {}) ON CONFLICT (\"space\", \"upto\", \"head\") DO NOTHING",
-            sql_lit(&space.0),
-            a.upto,
-            bytea_lit(&a.head.0),
-            now,
-        ))
-        .await?;
-    }
-    tx.commit().await?;
-
-    let high = pending.iter().map(|a| a.upto).max().unwrap_or(sink.cursor);
-    pool.rows(&format!(
-        "UPDATE \"$attestsinks\" SET \"cursor\" = GREATEST(\"cursor\", {high}) \
-         WHERE \"space\" = {}",
-        sql_lit(&space.0)
-    ))
-    .await?;
-    Ok(pending.len())
 }
 
-/// Did this exact `(upto, head)` already run out of attempts?
-///
-/// Asked because the cursor can go back (R2e) and would otherwise re-open a
-/// window over a head the outbox has already given up on. A *pending* row
-/// needs no such question: the insert's `ON CONFLICT` absorbs a repeat, and
-/// a landed delivery leaves no row because the receiver holds the record.
-async fn dead_lettered(
+/// Attestations read in one statement. All of them are read, page by page, so
+/// this changes only what one statement carries.
+const PAGE: usize = 200;
+
+/// What of `page` is sent: a head the chain holds, and that no dead letter
+/// has given up on. A *pending* row needs no such question: the insert's `ON
+/// CONFLICT` absorbs a repeat, and a landed delivery leaves no row because
+/// the receiver holds the record.
+async fn to_send(
     pool: &Pool,
+    chain: &Pool,
     space: &SpaceId,
-    upto: u64,
-    head: &ChainHash,
-) -> Result<bool, PoolError> {
-    Ok(!pool
+    page: Vec<Attestation>,
+) -> Result<Vec<Attestation>, PoolError> {
+    let (Some(first), Some(last)) = (page.first(), page.last()) else {
+        return Ok(page);
+    };
+    let dead: Vec<(u64, ChainHash)> = pool
         .rows(&format!(
-            "SELECT 1 FROM \"$attestdeadletters\" WHERE \"space\" = {} AND \"upto\" = {upto} \
-             AND \"head\" = {}",
+            "SELECT \"upto\", \"head\" FROM \"$attestdeadletters\" \
+             WHERE \"space\" = {} AND \"upto\" BETWEEN {} AND {}",
             sql_lit(&space.0),
-            bytea_lit(&head.0)
+            first.upto,
+            last.upto
         ))
         .await?
-        .is_empty())
+        .iter()
+        .filter_map(|r| {
+            let upto = r.first()?.as_deref()?.parse().ok()?;
+            Some((upto, chain_hash_of(r.get(1).and_then(|c| c.as_ref()))?))
+        })
+        .collect();
+    let records: Vec<(u64, ChainHash)> = page.iter().map(|a| (a.upto, a.head)).collect();
+    let current = crate::undo::are_current(crate::undo::Db::Pool(chain), space, &records).await?;
+    Ok(page
+        .into_iter()
+        .zip(current)
+        .filter(|(a, current)| *current && !dead.contains(&(a.upto, a.head)))
+        .map(|(a, _)| a)
+        .collect())
+}
+
+/// What became of the window [`put_in_outbox`] was given.
+enum Window {
+    /// The rows are in the outbox and the cursor is here.
+    Moved(u64),
+    /// Nothing was written: the cursor is somewhere else now.
+    Other(u64),
+    /// Nothing was written: there is no sink any more.
+    Gone,
+}
+
+async fn put_in_outbox(
+    pool: &Pool,
+    space: &SpaceId,
+    pending: &[Attestation],
+    cursor: u64,
+    now: u64,
+) -> Result<Window, PoolError> {
+    let sp = sql_lit(&space.0);
+    let tx = pool.begin_for(OpClass::AddressedWrite).await?;
+    let held = tx
+        .rows(&format!(
+            "SELECT \"cursor\" FROM \"$attestsinks\" WHERE \"space\" = {sp} FOR UPDATE"
+        ))
+        .await?;
+    let at: Option<u64> = held
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|c| c.as_deref())
+        .and_then(|s| s.parse().ok());
+    let other = match at {
+        None => Some(Window::Gone),
+        Some(at) if at != cursor => Some(Window::Other(at)),
+        Some(_) => None,
+    };
+    if let Some(other) = other {
+        tx.rollback().await?;
+        return Ok(other);
+    }
+    let rows: Vec<String> = pending
+        .iter()
+        .map(|a| format!("({sp}, {}, {}, {now})", a.upto, bytea_lit(&a.head.0)))
+        .collect();
+    tx.rows(&format!(
+        "INSERT INTO \"$attestdeliveries\" (\"space\", \"upto\", \"head\", \"next_attempt\") \
+         VALUES {} ON CONFLICT (\"space\", \"upto\", \"head\") DO NOTHING",
+        rows.join(", ")
+    ))
+    .await?;
+    let high = pending.iter().map(|a| a.upto).fold(cursor, u64::max);
+    tx.rows(&format!(
+        "UPDATE \"$attestsinks\" SET \"cursor\" = {high} WHERE \"space\" = {sp}"
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(Window::Moved(high))
 }
 
 /// One claimed delivery.
@@ -407,28 +549,94 @@ pub struct Delivery {
     /// they are two deliveries.
     pub head: ChainHash,
     pub attempts: i32,
+    /// How often in a row the space's own database was away.
+    pub waits: i32,
+    /// Since when it has been.
+    pub away_since: Option<u64>,
 }
 
-/// Claim up to `n` deliveries that are due.
+/// Whose deliveries a claim takes.
+#[derive(Debug, Clone, Copy)]
+pub enum Whose<'a> {
+    Only(&'a SpaceId),
+    AllBut(&'a SpaceId),
+}
+
+/// What one claim may take.
+#[derive(Debug, Clone)]
+pub struct Room<'a> {
+    pub whose: Whose<'a>,
+    /// At most this many in all.
+    pub n: usize,
+    /// At most this many of one space, those it has `in_hand` counted.
+    pub per_space: usize,
+    /// The spaces whose deliveries the caller has claimed and not settled,
+    /// and how many.
+    pub in_hand: &'a std::collections::BTreeMap<String, usize>,
+    /// Seconds after which a claim that was not settled is anybody's again:
+    /// its process died. Longer than one delivery takes.
+    pub held_for: u64,
+}
+
+/// Claim deliveries that are due, within `room`. What was tried least goes
+/// first, so a destination that fails does not put its retries before
+/// another's first try.
 ///
 /// `FOR UPDATE SKIP LOCKED` and `attempts = attempts + 1` at claim time, both
 /// copied from `triggers::claim_runs` — incrementing at claim rather than at
 /// failure is what makes a worker that dies mid-delivery still count its
 /// attempt, so a destination that reliably kills the worker still reaches the
-/// dead-letter cut instead of looping forever.
-pub async fn claim_deliveries(pool: &Pool, now: u64, n: i64) -> Result<Vec<Delivery>, PoolError> {
+/// dead-letter cut instead of looping forever. A claim is for
+/// [`Room::held_for`], which is what lets another worker take it up.
+pub async fn claim_deliveries(
+    pool: &Pool,
+    now: u64,
+    room: &Room<'_>,
+) -> Result<Vec<Delivery>, PoolError> {
+    if room.n == 0 {
+        return Ok(Vec::new());
+    }
+    let whose = match room.whose {
+        Whose::Only(s) => format!("\"space\" = {}", sql_lit(&s.0)),
+        Whose::AllBut(s) => format!("\"space\" <> {}", sql_lit(&s.0)),
+    };
+    let in_hand: String = room
+        .in_hand
+        .iter()
+        .map(|(space, n)| format!(" WHEN {} THEN {n}", sql_lit(space)))
+        .collect();
+    let in_hand = if in_hand.is_empty() {
+        "0".to_string()
+    } else {
+        format!("CASE \"space\"{in_hand} ELSE 0 END")
+    };
+    let (n, per_space) = (room.n, room.per_space);
+    let until = now + room.held_for;
     let rows = pool
         .rows(&format!(
             // A MATERIALIZED CTE so at most `n` are claimed whatever the
-            // plan, as `ordo_pool::lease` says.
-            "WITH \"next\" AS MATERIALIZED ( \
-               SELECT \"space\", \"upto\", \"head\" FROM \"$attestdeliveries\" \
-               WHERE NOT \"claimed\" AND \"next_attempt\" <= {now} \
-               ORDER BY \"next_attempt\", \"space\", \"upto\" LIMIT {n} FOR UPDATE SKIP LOCKED) \
-             UPDATE \"$attestdeliveries\" AS d SET \"claimed\" = true, \"attempts\" = d.\"attempts\" + 1 \
+            // plan, as `ordo_pool::lease` says. The ranking is a CTE of its
+            // own, because a window takes no row lock; the due condition is
+            // asked again where the rows are locked.
+            "WITH \"ranked\" AS ( \
+               SELECT \"space\", \"upto\", \"head\", \
+                 row_number() OVER (PARTITION BY \"space\" \
+                   ORDER BY \"attempts\" + \"waits\", \"next_attempt\", \"upto\", \"head\") \
+                 + {in_hand} AS \"nth\" \
+               FROM \"$attestdeliveries\" WHERE \"next_attempt\" <= {now} AND {whose}), \
+             \"next\" AS MATERIALIZED ( \
+               SELECT q.\"space\", q.\"upto\", q.\"head\" FROM \"$attestdeliveries\" AS q \
+               JOIN \"ranked\" AS r ON q.\"space\" = r.\"space\" AND q.\"upto\" = r.\"upto\" \
+                 AND q.\"head\" = r.\"head\" \
+               WHERE r.\"nth\" <= {per_space} AND q.\"next_attempt\" <= {now} \
+               ORDER BY q.\"attempts\" + q.\"waits\", q.\"next_attempt\", q.\"space\", q.\"upto\" \
+               LIMIT {n} FOR UPDATE OF q SKIP LOCKED) \
+             UPDATE \"$attestdeliveries\" AS d SET \"claimed\" = true, \
+               \"attempts\" = d.\"attempts\" + 1, \"next_attempt\" = {until} \
              FROM \"next\" WHERE d.\"space\" = \"next\".\"space\" AND d.\"upto\" = \"next\".\"upto\" \
                AND d.\"head\" = \"next\".\"head\" \
-             RETURNING d.\"space\", d.\"upto\", d.\"attempts\", d.\"head\""
+             RETURNING d.\"space\", d.\"upto\", d.\"attempts\", d.\"head\", d.\"waits\", \
+               d.\"away_since\""
         ))
         .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -450,6 +658,15 @@ pub async fn claim_deliveries(pool: &Pool, now: u64, n: i64) -> Result<Vec<Deliv
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1),
             head: chain_hash_of(row.get(3).and_then(|c| c.as_ref())).unwrap_or(ChainHash::GENESIS),
+            waits: row
+                .get(4)
+                .and_then(|c| c.as_deref())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            away_since: row
+                .get(5)
+                .and_then(|c| c.as_deref())
+                .and_then(|s| s.parse().ok()),
         });
     }
     Ok(out)
@@ -471,8 +688,66 @@ pub async fn finish_delivery(pool: &Pool, d: &Delivery) -> Result<(), PoolError>
 /// What a failure did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failed {
-    Retrying { at: u64 },
+    Retrying {
+        at: u64,
+    },
     DeadLettered,
+    /// Nothing was written: the delivery is no longer in the outbox. Its
+    /// destination was removed, or its space erased, while it was tried.
+    Withdrawn,
+}
+
+/// Move `d` to the dead letters, if it is still in the outbox. One statement
+/// that starts from its outbox row, so a space that was erased gets none.
+async fn give_up(
+    pool: &Pool,
+    d: &Delivery,
+    attempts: i32,
+    destination: &str,
+    reason: &str,
+    now: u64,
+) -> Result<Failed, PoolError> {
+    let moved = pool
+        .rows(&format!(
+            "WITH \"gone\" AS ( \
+               DELETE FROM \"$attestdeliveries\" WHERE \"space\" = {} AND \"upto\" = {} \
+               AND \"head\" = {} RETURNING \"space\", \"upto\", \"head\"), \
+             \"kept\" AS ( \
+               INSERT INTO \"$attestdeadletters\" \
+               (\"space\", \"upto\", \"head\", \"destination\", \"attempts\", \"at\", \"reason\") \
+               SELECT \"space\", \"upto\", \"head\", {}, {attempts}, {now}, {} FROM \"gone\" \
+               ON CONFLICT (\"space\", \"upto\", \"head\") DO NOTHING) \
+             SELECT 1 FROM \"gone\"",
+            sql_lit(&d.space.0),
+            d.upto,
+            bytea_lit(&d.head.0),
+            sql_lit(destination),
+            sql_lit(reason),
+        ))
+        .await?;
+    Ok(if moved.is_empty() {
+        Failed::Withdrawn
+    } else {
+        Failed::DeadLettered
+    })
+}
+
+/// Put `d` back in the outbox, due `at`.
+async fn put_back(pool: &Pool, d: &Delivery, at: u64, set: &str) -> Result<Failed, PoolError> {
+    let back = pool
+        .rows(&format!(
+            "UPDATE \"$attestdeliveries\" SET \"claimed\" = false, \"next_attempt\" = {at}, {set} \
+             WHERE \"space\" = {} AND \"upto\" = {} AND \"head\" = {} RETURNING 1",
+            sql_lit(&d.space.0),
+            d.upto,
+            bytea_lit(&d.head.0)
+        ))
+        .await?;
+    Ok(if back.is_empty() {
+        Failed::Withdrawn
+    } else {
+        Failed::Retrying { at }
+    })
 }
 
 /// A delivery did not land.
@@ -491,60 +766,48 @@ pub async fn fail_delivery(
     now: u64,
 ) -> Result<Failed, PoolError> {
     if !retryable || d.attempts >= MAX_ATTEMPTS {
-        let tx = pool.begin_for(OpClass::AddressedWrite).await?;
-        tx.rows(&format!(
-            "INSERT INTO \"$attestdeadletters\" \
-             (\"space\", \"upto\", \"head\", \"destination\", \"attempts\", \"at\", \"reason\") \
-             VALUES ({}, {}, {}, {}, {}, {}, {}) \
-             ON CONFLICT (\"space\", \"upto\", \"head\") DO NOTHING",
-            sql_lit(&d.space.0),
-            d.upto,
-            bytea_lit(&d.head.0),
-            sql_lit(destination),
-            d.attempts,
-            now,
-            sql_lit(reason),
-        ))
-        .await?;
-        tx.rows(&format!(
-            "DELETE FROM \"$attestdeliveries\" WHERE \"space\" = {} AND \"upto\" = {} \
-             AND \"head\" = {}",
-            sql_lit(&d.space.0),
-            d.upto,
-            bytea_lit(&d.head.0)
-        ))
-        .await?;
-        tx.commit().await?;
-        return Ok(Failed::DeadLettered);
+        return give_up(pool, d, d.attempts, destination, reason, now).await;
     }
     let at = now + backoff_secs(d.attempts, BACKOFF_MAX_SECS);
-    pool.rows(&format!(
-        "UPDATE \"$attestdeliveries\" SET \"claimed\" = false, \"next_attempt\" = {at} \
-         WHERE \"space\" = {} AND \"upto\" = {} AND \"head\" = {}",
-        sql_lit(&d.space.0),
-        d.upto,
-        bytea_lit(&d.head.0)
-    ))
-    .await?;
-    Ok(Failed::Retrying { at })
+    put_back(pool, d, at, "\"waits\" = 0, \"away_since\" = NULL").await
 }
 
+/// How long a delivery waits for its space's own database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AwayWait {
+    /// The longest wait between two tries, in seconds.
+    pub retry_max: u64,
+    /// How long the database may be away before the delivery is a dead
+    /// letter, in seconds.
+    pub give_up_after: u64,
+}
+
+/// The kind of the dead letter of a delivery whose space's own database did
+/// not answer for [`AwayWait::give_up_after`].
+pub const DATABASE_AWAY: &str = "tenant_database_away";
+
 /// A claimed delivery was never tried, because the space's own database did
-/// not answer. It waits the longest backoff and the attempt its claim
-/// counted is given back: a tenant's outage is not the destination's, and
-/// must not use up the tries that end in a dead letter.
-pub async fn postpone_delivery(pool: &Pool, d: &Delivery, now: u64) -> Result<(), PoolError> {
-    pool.rows(&format!(
-        "UPDATE \"$attestdeliveries\" SET \"claimed\" = false, \"next_attempt\" = {}, \
-         \"attempts\" = GREATEST(\"attempts\" - 1, 0) \
-         WHERE \"space\" = {} AND \"upto\" = {} AND \"head\" = {}",
-        now + BACKOFF_MAX_SECS,
-        sql_lit(&d.space.0),
-        d.upto,
-        bytea_lit(&d.head.0)
-    ))
-    .await
-    .map(|_| ())
+/// not answer. The attempt its claim counted is given back: a tenant's outage
+/// is not the destination's. It waits 2, 4, 8 seconds and on, and is a dead
+/// letter of its own kind once the database was away for too long.
+pub async fn postpone_delivery(
+    pool: &Pool,
+    d: &Delivery,
+    destination: &str,
+    reason: &str,
+    wait: AwayWait,
+    now: u64,
+) -> Result<Failed, PoolError> {
+    let since = d.away_since.unwrap_or(now);
+    let give_up_at = since.saturating_add(wait.give_up_after);
+    let (attempts, waits) = ((d.attempts - 1).max(0), d.waits.saturating_add(1));
+    if now >= give_up_at {
+        let reason = format!("{DATABASE_AWAY}: {reason}");
+        return give_up(pool, d, attempts, destination, &reason, now).await;
+    }
+    let at = (now + backoff_secs(waits, wait.retry_max)).min(give_up_at);
+    let set = format!("\"attempts\" = {attempts}, \"waits\" = {waits}, \"away_since\" = {since}");
+    put_back(pool, d, at, &set).await
 }
 
 /// A delivery that ran out of attempts. The ops surface reads these.
@@ -732,6 +995,7 @@ mod tests {
             secret: "00ff".into(),
             created_at: 0,
             cursor: 0,
+            start_known: true,
         }
     }
 

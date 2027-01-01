@@ -379,13 +379,25 @@ nothing is signed and `std.space.attestTo` is not offered.
   1 hour, `attest_or` in the command log policy, which every payload states
   as `cadence.orSeconds`. It is a fixed number today, not a setting
   (`docs/settings.md`, "Command log attest cadence").
+- A destination can be set while the tenant's database is away.
+  `watchingFrom` is then null, until the first signing reads it.
 - A tenant with no destination is not signed for and its database is not
   opened.
 - Pausing a tenant does not stop this. What was written before the pause is
   signed and delivered while the tenant is paused.
 - A tenant whose database does not answer is set aside and tried again, and
   the other tenants go on. `/health/deep` names it under `commandlog.attest`,
-  in `not_done`. The outage uses up none of a delivery's attempts.
+  in `not_done`.
+- A delivery that waits for a tenant's database is tried again after 2, 4, 8
+  seconds and on, up to 15 minutes (`ORDO_ATTEST_DATABASE_RETRY_MAX_SECS`).
+  This uses up none of its attempts. After 1 day
+  (`ORDO_ATTEST_DATABASE_GIVE_UP_SECS`) it is a dead letter of the kind
+  `tenant_database_away`.
+- A destination that is slow or never answers delays no other tenant's.
+  Deliveries run 16 at a time on each replica
+  (`ORDO_ATTEST_DELIVER_AT_ONCE`), 1 for each tenant
+  (`ORDO_ATTEST_DELIVER_PER_TENANT`), and the deployment's own run beside
+  them.
 - Deleting the tenant deletes its destination, its waiting deliveries and its
   dead letters.
 
@@ -402,7 +414,7 @@ Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.
   answer is `unchanged` and nothing is recorded.
 - `std.space.attestationDeadLetters` lists the deliveries that ran out of
   attempts: the position, the destination, the attempts, when, and a `kind`
-  such as `timed_out` or `denied_address`. The detailed reason describes the
+  such as `timed_out`, `denied_address` or `tenant_database_away`. The detailed reason describes the
   deployment's network, so it is shown to the deployment owner only, on
   `/health/deep` under `supervisor.attestation_dead_letters`, with each
   destination cut to its host. Nothing retries a dead letter yet.

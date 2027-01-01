@@ -2127,6 +2127,60 @@ async fn a_deleted_tenants_database_is_dropped_and_its_name_can_be_taken_again()
     drop_database(&again_db);
 }
 
+/// **What a delete left of a tenant's attestation destination is removed by
+/// the sweep that finishes deleted tenants**, and one that cannot be removed
+/// is named and tried again. A live tenant's stays. The id is never handed out
+/// again (`a_deleted_tenants_database_is_dropped_and_its_name_can_be_taken_again`),
+/// so no new tenant meets the old destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_tenants_destination_left_behind_is_removed_by_the_sweep() {
+    let h = harness("ordo_tcreate_erased_sink").await;
+    let (id, _) = made(&h, "Acme").await;
+    let (live, live_db) = made(&h, "Bolt").await;
+    ordo_exec::webhook::ensure_tables(&h.pool).await.unwrap();
+    for s in [&id, &live] {
+        h.pool
+            .rows(&format!(
+                "INSERT INTO \"$attestsinks\" (\"space\", \"destination\", \"owner_key_id\", \
+                 \"owner_key\", \"destination_sig\", \"secret\", \"created_at\") \
+                 VALUES ('{s}', 'https://hooks.example.invalid/', 'k', 'k', '\\x00', 's', 1)"
+            ))
+            .await
+            .unwrap();
+    }
+    delete_row(&h, &id).await;
+    h.pool
+        .rows(
+            "CREATE OR REPLACE FUNCTION no_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'not now'; END $$; \
+             CREATE TRIGGER no_delete BEFORE DELETE ON \"$attestsinks\" \
+             FOR EACH ROW EXECUTE FUNCTION no_delete()",
+        )
+        .await
+        .unwrap();
+    let f = finisher(&h, harness_credentials(true));
+    let swept = f.sweep(LATER).await.expect("swept");
+    assert_eq!(swept.destinations_left.len(), 1, "{swept:?}");
+    assert_eq!(swept.destinations_left[0].0, id);
+    assert_eq!(
+        swept.dropped,
+        [id.clone()],
+        "it stopped the database's drop"
+    );
+
+    h.pool
+        .rows("DROP TRIGGER no_delete ON \"$attestsinks\"")
+        .await
+        .unwrap();
+    let swept = f.sweep(LATER).await.expect("swept");
+    assert_eq!(swept.destinations, [id.clone()]);
+    let left = ordo_exec::webhook::known_spaces(&h.pool).await.unwrap();
+    assert_eq!(left, [ordo_commandlog::SpaceId(live)]);
+    let swept = f.sweep(LATER).await.expect("swept");
+    assert!(swept.destinations.is_empty() && swept.destinations_left.is_empty());
+    drop_database(&live_db);
+}
+
 /// **A database a live tenant is in is not dropped.** It goes when the last
 /// tenant in it is deleted, and every attachment goes with it.
 #[tokio::test(flavor = "multi_thread")]

@@ -83,6 +83,14 @@ limits, the marks, the work states and what each command costs.
     will. The evolution and federation work of December 2026 is the one
     exception: its CDK work is done at the end, on the board task
     `cdk-catch-up`.
+14. **Stored data derived from a key still matches after the key rotates**
+    (owner, 2027-01-01). A pull request that adds stored data derived from
+    a key (a hash made with it, a value sealed under it, a signature) says
+    how that data is found, opened or verified after the key is rotated or
+    destroyed, and its review checks it. Example: a row matched by a hash
+    keyed with a tenant's key stops matching when that key rotates; a plain
+    hash does not. How each credential is rotated today is in the board
+    task `every-credential-can-be-rotated-in`.
 
 ## Web and design work
 

@@ -12980,3 +12980,14 @@ The lead's account, not the owner's words: a plain hash gives every key a 32 byt
 The ask: "Should an agent list every credential in Ordo with how it rotates today, and what breaks when it does?" The owner's answer on the board: "Yes - but One step may be a little extreme in explanation as maybe only a part of the system needs credentials - but yes ideally credentials can easily be rotated with a singular tool, or each service (ordo) managed credential should be a "runbook" on how to rotate.  It should not be a question on how when a app dev realizes there was a breach and needs to rotate but doesnt know how."
 
 The lead's account, not the owner's words: the aim is one tool, or a runbook per credential, so that an app developer who learns of a breach knows at once how to rotate. The audit is read-only and builds nothing. The second ask on the task `every-credential-can-be-rotated-in`, a review rule for new pull requests, is not ruled.
+
+## Rotation: a review rule, a runbook page, 2 fixes first, and a plan for the space master key (2027-01-01)
+
+Four asks on the task `every-credential-can-be-rotated-in`, after the audit and its claim by claim check.
+
+1. "When a pull request adds stored data that is derived from a key, should its review have to show the data still matches after that key rotates?" The owner: "Yes". It is rule 14 in AGENTS.md.
+2. "Should one docs page, "Rotating credentials", hold a runbook for each of the 26, written now from what exists today?" The owner: "Yes".
+3. "Build first: `rotate-keys --now` reaching the running identity service, and the database password read again on an authentication failure?" The owner: "Yes".
+4. "Should rotating the space master key be planned, so a leaked master key can be recovered from?" The owner: "Yes - I believed we enveloped to prevent issues - but a bad actor internally with the master key can do damage. Its the only place it can be had, and although it can be rotated, once had it can be used against any stolen data. But it depends if its the envelope or not. These are just some thoughts we went over. Sealed fields and such have to be individually resealed which is not neccesarily a cheap process but could be come neccesary. We had talked about a rolling key during the process to prevent disruption. Just keep some of this in mind while planning and lookup some of those points."
+
+The lead's account, not the owner's words: the fourth answer is a yes to planning, with thoughts to carry into it, not a design. The plan is made with the owner in chat. Points to look up first: what the envelope protects when the master key leaks, the cost of re-sealing fields one by one, and the earlier talk of a rolling key so rotation does not disrupt service.

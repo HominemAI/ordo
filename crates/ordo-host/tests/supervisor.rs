@@ -594,6 +594,11 @@ async fn without_a_run_handler_the_runner_does_not_start() {
         serde_json::json!(false),
         "{health}"
     );
+    // Each job the census names, running or not, says what it is for
+    // (`job_words`), so the console's Health page has words for it.
+    for job in health.as_object().expect("by name").keys() {
+        assert!(ordo_host::job_words::of(job).is_some(), "{job} has none");
+    }
     // Every deployment keeps answers, so every one deletes the old ones.
     assert_eq!(
         health["answers.sweep"]["enabled"],
@@ -3245,6 +3250,11 @@ async fn a_failing_job_on_one_replica_shows_on_every_other_and_takes_none_out() 
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(shown["status"], "degraded", "{shown}");
+    // As their next beat does.
+    for row in [&rt.node_status, &node] {
+        row.write().await;
+    }
+    let shown = deep().await;
     let rows = shown["replicas"].as_array().expect("replicas");
     let named = |r: &&serde_json::Value| r["node"] == "other";
     let row = rows.iter().find(named).expect("its row");
@@ -3254,6 +3264,29 @@ async fn a_failing_job_on_one_replica_shows_on_every_other_and_takes_none_out() 
     let why = failing["reason"].as_str().unwrap();
     assert!(why.contains("no_such_table"), "{shown}");
     assert!(sup.failing().is_empty(), "nothing fails on this one");
+    // And each job of each replica, for the console's Health page.
+    let job = |node: &str, job: &str| {
+        let row = rows.iter().find(|r| r["node"] == node).expect("its row");
+        let all = row["jobs"]["all"].as_array().expect("every job");
+        all.iter().find(|j| j["job"] == job).expect(job).clone()
+    };
+    let swept = job("other", "auth.ceremony.sweep");
+    assert_eq!(swept["state"], "quarantined", "{swept}");
+    assert!(swept["last_failure_secs"].as_u64() > Some(0), "{swept}");
+    assert!(swept["failed_in_a_row"].as_u64() > Some(1), "{swept}");
+    assert!(swept["next_try_secs"].as_u64() > Some(0), "{swept}");
+    assert!(swept["last_success_secs"].is_null(), "{swept}");
+    let why = swept["last_error"].as_str().unwrap();
+    assert!(why.contains("no_such_table"), "{swept}");
+    assert!(swept["while_down"].is_string(), "{swept}");
+    let me = sup.node().expect("it has a row");
+    let read = job(&me, "sessions.refresh");
+    assert!(
+        ["waiting", "running"].contains(&read["state"].as_str().unwrap()),
+        "{read}"
+    );
+    assert!(read["last_success_secs"].as_u64() > Some(0), "{read}");
+    assert!(read["last_error"].is_null(), "{read}");
 
     // Neither leaves traffic for it.
     let (status, body) = http(addr, "GET", "/health/ready", Some(&owner), "").await;

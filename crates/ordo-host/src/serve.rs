@@ -1092,10 +1092,27 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
 }
 
 /// `/health/deep`'s `replicas`: every replica heard from, whether it leads,
-/// and the jobs that keep failing on it. `jobs` is null for one that does not
-/// say. One that stopped being heard from is left out: its row stays for ever.
-fn replicas(all: &[ordo_exec::nodes::Node]) -> Value {
-    let one = |n: &ordo_exec::nodes::Node| json!({ "node": n.node, "seen_secs_ago": n.age_secs, "jobs": n.jobs });
+/// each job it runs and how it does, and the jobs that keep failing on it.
+/// Each job says what it is for and what stops without it
+/// ([`crate::job_words`]). `jobs` is null for a replica that does not say.
+/// One that stopped being heard from is left out: its row stays for ever.
+pub fn replicas(all: &[ordo_exec::nodes::Node]) -> Value {
+    let one = |n: &ordo_exec::nodes::Node| {
+        let mut jobs = n.jobs.clone().unwrap_or(Value::Null);
+        for job in jobs
+            .get_mut("all")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let words = job["job"].as_str().and_then(crate::job_words::of);
+            if let Some(w) = words {
+                job["does"] = json!(w.does);
+                job["while_down"] = json!(w.while_down);
+            }
+        }
+        json!({ "node": n.node, "seen_secs_ago": n.age_secs, "jobs": jobs })
+    };
     all.iter().map(one).collect()
 }
 

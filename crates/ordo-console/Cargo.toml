@@ -55,6 +55,7 @@ ordo-identity = { path = "../ordo-identity", features = ["test-support"] }
 ordo-host = { path = "../ordo-host" }
 ordo-api = { path = "../ordo-api" }
 ordo-secevent = { path = "../ordo-secevent" }
+ordo-crypto = { path = "../ordo-crypto" }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

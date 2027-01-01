@@ -1419,6 +1419,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "ordo-api",
+ "ordo-crypto",
  "ordo-door-client",
  "ordo-env",
  "ordo-exec",

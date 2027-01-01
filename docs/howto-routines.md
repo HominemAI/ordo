@@ -326,6 +326,7 @@ There is no command that runs a routine now.
 - It holds the rows before and after, and names the routine and its version. `ordo verify` proves it was not changed (`howto-audit.md`).
 - The correlation is `run-` and 32 hex digits: the start of the SHA-256 of the tenant's id, a newline and the run key.
 - While a split is being moved, the access grants it copies are entries of their own beside the run's, with their own correlations. They commit with it or not at all. The run's proof is the 1 entry with the run's correlation.
+- To run a dead-lettered run again: `ordo triggers replay --space <space> (--run <key> | --routine <name>) --home <s> --host <h>` (`howto-operating.md`, "Running a Dead-lettered Run Again").
 - To look a run up by its key: `ordo triggers show --space <space> --run <key> --home <s> --host <h>` (`howto-operating.md`, "Looking a Routine Run Up").
 - When a second execution is refused, the log says `a second execution of run <key> in <tenant> (attempt <n>) was refused`, with the correlation.
 - `ordo_trigger_repeats_refused_total` counts them, by listener. It is not a failed attempt, and the run is not dead-lettered.

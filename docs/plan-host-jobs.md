@@ -23,8 +23,8 @@ Owner, 2026-12-30:
 | C5 `usage.flush` puts back what it did not write | built, 2026-12-30 |
 | C6 a failing leader steps down | built, 2026-12-30 |
 | C7 a failed scheduled pass is owed | built, 2026-12-30 |
-| C8 records of what was missed | built, 2026-12-30. A command that replays a dead letter is its own task |
-| C9 any replica shows every replica | health and metric built, 2026-12-30. The console page is not |
+| C8 records of what was missed | built, 2026-12-30. Replaying a trigger dead letter: built, 2026-12-31 |
+| C9 any replica shows every replica | health and metric built, 2026-12-30. The console's Health page: built, 2026-12-31 |
 | The 6 items the reviews of PR 302 left | built, 2026-12-30 |
 | Marking seats after an account is deleted | built, 2026-12-30 |
 
@@ -264,18 +264,31 @@ As built.
 - Entries are kept `ORDO_ROUTINE_SKIPS_RETENTION_DAYS` (90).
 - `$nodes` has a `jobs` column: who leads, and what fails.
 - `tenant.erased` writes `deleted-tenant-database-not-dropped` and `deleted-tenant-database-dropped`, once each for an episode. A new leader writes `not-dropped` again, and always writes `dropped`.
-- Replay: trigger dead letters are read-only today ("there is no retry yet", `supervisor.rs:611`). A replay command for them is its own task. Drain work needs none: the cursor did not move, so C2 and C3 resume it.
+- Replay, built 2026-12-31: `std.deployment.replayDeadLetters($tenant, $run?, $routine?)`, and `ordo triggers replay`. The dead letter is deleted and the run queued again in 1 transaction, so 2 callers queue it once.
+  - The run keeps its key, and so the correlation of its entry. The chain refuses a second commit under it.
+  - It gets all its attempts and rounds again. If it gives up again, its dead letter counts the attempts before the replay too.
+  - Refused while the tenant is paused, and when the tenant's version does not declare the routine. The dead letter stays.
+  - A routine whose trigger changed is no longer woken by the old one. Its dead letters from then are left, and the answer counts them as `otherTrigger`.
+  - 1 call queues at most `ORDO_TRIGGERS_REPLAY_ROWS` (100, 1 to 1000), the oldest first. `left` says how many remain.
+  - Recorded once for each dead letter, in the deployment's security stream (in the same transaction) and in the tenant's: `dead-letter-replayed`.
+  - Dead letters of attestation deliveries (`$attestdeadletters`) have no replay.
+  - Drain work needs none: the cursor did not move, so C2 and C3 resume it.
+  - Files: `ordo-exec/src/triggers.rs`, `ordo-host/src/command_log_ops.rs`, `ordo-host/src/routines.rs`, `ordo-cli/src/triggers.rs`.
+  - Tests: `a_replayed_run_begins_again_and_its_dead_letters_add_up`, `a_replay_takes_one_routines_letters_up_to_its_limit` (`ordo-exec/tests/triggers.rs`), `a_dead_letter_replayed_by_2_callers_runs_once_and_is_recorded`, `a_dead_letter_that_would_be_skipped_is_refused_and_stays` (`ordo-host/tests/routines.rs`), `replay_refuses_what_would_run_nothing_and_keeps_the_dead_letter` (`ordo-cli/tests/triggers.rs`).
 - Files: `ordo-exec/src/triggers.rs`, `ordo-host/src/routines.rs`, `ordo-pool/src/nodes.rs`, `ordo-metrics/src/node_status.rs`, `ordo-evolution/src/tenant_erased.rs`, `ordo-host/src/workers.rs`.
 - Tests: `a_scheduled_run_that_was_missed_is_recorded_and_never_run_late` (`tests/routines.rs`), `a_replicas_own_clock_makes_no_run_late` (`tests/routines.rs`), `a_schedule_runs_for_the_last_time_it_was_due_and_never_late` (`ordo-exec/src/triggers.rs`), `a_deleted_tenants_database_that_stays_is_2_security_events` (`tests/tenant_create.rs`).
 - Removes the rest of F3.
 
 ### C9. Any replica shows every replica. Size S for health, M with the console.
-As built, but for the console.
+As built.
 
 - `/health/deep` has `replicas`: each live `$nodes` row with its failing jobs, their `failing_since_secs` and reason. A row past its heartbeat is left out: a replica that was replaced leaves one behind, and it would read as trouble.
 - `jobs.leader` in each says which one leads.
 - A failing job on another live replica makes the answer `degraded`. It takes no replica out of traffic.
-- Not built: the console shows it on its health page. That part is page work: the builder invokes `modern-web-guidance:modern-web-guidance` first.
+- `jobs.all` in each has every job that replica runs: its state, when it last worked and last failed, the last error, and whether a pass is owed. It is as of the replica's last beat. `/health/deep` adds what each job is for and what stops without it (`ordo-host/src/job_words.rs`).
+- The console's Health page shows it (`clients/ordo-console-web/src/screens/Jobs.tsx`): first each job that keeps failing, with its cause, what has stopped and what to do, then a table for each replica.
+- `secevent.drain` is not in the page's tables: the supervisor does not run it, so it has no row in `jobs.all`. `/health/deep` has it under `security_stream`.
+- Steps in Chromium and Firefox: `clients/ordo-console-web/e2e/tests/health.spec.ts`.
 - Metric: `ordo_worker_failing{worker}` as a gauge, 1 while past the limit.
 - Test (`tests/supervisor.rs`): `a_failing_job_on_one_replica_shows_on_every_other_and_takes_none_out`.
 - Removes "1 of 3 and nobody notices".

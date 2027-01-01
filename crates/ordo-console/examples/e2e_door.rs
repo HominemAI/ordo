@@ -25,6 +25,10 @@
 //! as an activation does for a tenant with a database of its own, which
 //! this stack does not build.
 //!
+//! `/health/deep` answers what `ordo-host`'s own supervisor says of its
+//! background jobs (`tests/support/jobs_door.rs`). `POST /e2e/jobs` makes one
+//! fail, and starts or stops a second replica.
+//!
 //! It verifies the identity service's tokens, as a deployment does
 //! (`ordo_host::identity_keys`; `ORDO_IDENTITY_URL`, `ORDO_IDENTITY_ORIGIN`
 //! and `ORDO_IDENTITY_DEPLOYMENT` are required), and answers
@@ -113,6 +117,11 @@ use people_door::People;
 #[path = "../tests/support/shares_door.rs"]
 mod shares_door;
 use shares_door::Shares;
+/// The background jobs of each replica: `ordo-host`'s own supervisor over
+/// jobs that do nothing, or fail when `POST /e2e/jobs` says so.
+#[path = "../tests/support/jobs_door.rs"]
+mod jobs_door;
+use jobs_door::Jobs;
 
 struct Door {
     deploys: Arc<DeploymentOps>,
@@ -122,6 +131,7 @@ struct Door {
     usage: Usage,
     people: People,
     shares: Shares,
+    jobs: Jobs,
     /// The identity service's keys.
     identity: Arc<ordo_host::identity_keys::IdentityKeys>,
     /// The touch window, `E2E_DOOR_TOUCH_SECS`, when given.
@@ -419,12 +429,21 @@ async fn security_events(
 
 async fn health_deep(State(d): State<Arc<Door>>, headers: HeaderMap) -> Response {
     match d.access().check(&bearer(&headers), HOME, HEALTH_DEEP) {
-        AccessDecision::Allow { .. } => Json(json!({
-            "status": "ok",
-            "boot": {"revision": "1", "applied_by": "e2e"},
-        }))
-        .into_response(),
+        AccessDecision::Allow { .. } => {
+            let mut health = d.jobs.health(&d.node.node()).await;
+            health["boot"] = json!({"revision": "1", "applied_by": "e2e"});
+            Json(health).into_response()
+        }
         _ => door_error(StatusCode::FORBIDDEN, "access_denied", "not permitted"),
+    }
+}
+
+/// `POST /e2e/jobs`: a replica's job fails from now on, or works again
+/// ([`Jobs::say`]).
+async fn say_jobs(State(d): State<Arc<Door>>, Json(body): Json<Value>) -> Response {
+    match d.jobs.say(&body).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(why) => door_error(StatusCode::BAD_REQUEST, "invalid_param", &why),
     }
 }
 
@@ -521,6 +540,7 @@ async fn main() {
     let touch_secs = std::env::var("E2E_DOOR_TOUCH_SECS")
         .ok()
         .and_then(|v| v.parse().ok());
+    let jobs = Jobs::start(HOME, node.clone()).await;
     let door = Arc::new(Door {
         deploys,
         node,
@@ -540,6 +560,7 @@ async fn main() {
         usage: Usage::new(now()),
         people: People::new(),
         shares: Shares::new(now()),
+        jobs,
         identity,
         touch_secs,
     });
@@ -556,6 +577,7 @@ async fn main() {
         .route("/security/events", get(security_events))
         .route("/health/deploy", get(health_deploy))
         .route("/e2e/move", post(seed_move))
+        .route("/e2e/jobs", post(say_jobs))
         .with_state(door);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await

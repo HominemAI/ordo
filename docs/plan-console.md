@@ -156,6 +156,7 @@ Three facts shape the in-app screens:
 | Which runtime revision is live, and whether the deployment confirmed it | supervisor `status`; `/health/deep` | **G16** |
 | Ready or not, quarantined tenants | `GET /health/ready` | none |
 | Database, key provider, supervisor, workers, security drain, stuck tenant setup | `GET /health/deep` | none |
+| Every background job on each replica: its state, when it last worked and last failed, and for one that keeps failing the cause, what has stopped and what to do. Runs of the deployment's own routines that were given up on | `GET /health/deep` (`replicas`, `supervisor`) | none |
 | Each node, its version, catch-up done or not | `GET /health/deploy` | none |
 | Deny-volume alert | `GET /security/alerts` | none |
 | Chain verified, last checkpoint | nothing through the door | G11 (v2) |

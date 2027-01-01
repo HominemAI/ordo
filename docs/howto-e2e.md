@@ -475,6 +475,7 @@ The Playwright projects, in Chromium:
 | `signin` | In order: signed out, the console sends the browser to the identity service; a new admin lands on Health and stays signed in over a reload; sign out and in; a recovery code, a forced new passkey and new codes, the old codes refused |
 | `runtime` | In order: Health and Runtime on revision 1; a good change; one the settings check refuses, with nothing running touched; one that crashes and rolls back; a roll back from the list; a managed secret whose value no page or API answer shows; a killed process started again while `/health/ready` keeps answering 200 |
 | `phone` | A Pixel 7: sign-in, Health, Runtime and Deployment people, none scrolling sideways |
+| `health` | The background jobs on Health, over `ordo-host`'s own supervisor in the stand-in door: a healthy deployment shows its jobs; a second replica shows, with the leader's jobs marked; a job made to fail shows with its cause and what has stopped; one that works again is no longer listed |
 | `deploys` | The door's health, then preview, apply, a second version and a roll back of the app |
 | `tenants`, `settings`, `usage`, `people`, `shares`, `grantees`, `windows`, `versions` | One screen each, against the door |
 | `identity` | A stack of its own (`stack-identity.sh`), whose door has an 8 second touch window (`E2E_DOOR_TOUCH_SECS`). Sign up by the first invite, pause a tenant with a reauth, invite a second admin, end their access |
@@ -483,7 +484,7 @@ A test that needs a reauth calls `letTouchAge()`, which moves the person's
 last touch back in the identity service's store. It then counts the
 reauths the page takes there.
 
-Firefox runs `signin` and `identity`:
+Firefox runs `signin`, `identity` and `health`:
 `E2E_BROWSER=firefox npx playwright test`.
 
 Every step also fails on a CSP refusal or a page error. The projects of

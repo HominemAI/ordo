@@ -60,6 +60,9 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
     .await;
     let olga = actors::found(&a, 2, "Olga");
     let space = olga.space.clone();
+    // A tenant that stays. It is a real one: the finisher takes a space with
+    // a destination and no keys for an erased one, and clears it too.
+    let other = actors::found(&a, 3, "Omar").space;
     let b = a
         .replica(&[
             settings[0],
@@ -114,7 +117,7 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
     ordo_exec::webhook::ensure_tables(&control)
         .await
         .expect("the attestation tables");
-    for s in [space.as_str(), "spc_other"] {
+    for s in [space.as_str(), other.as_str()] {
         let s = ordo_exec::sql_lit(s);
         control
             .rows(&format!(
@@ -140,7 +143,7 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
 
     let sinks = ordo_exec::webhook::sink_spaces(&control).await;
     let sinks: Vec<String> = sinks.expect("read").into_iter().map(|s| s.0).collect();
-    assert_eq!(sinks, ["spc_other"], "the destinations left");
+    assert_eq!(sinks, [other.as_str()], "the destinations left");
 
     // The registry says `deleted`, not `active`, and keeps the row: the id
     // stays taken, and Olga's own-tenant latch no longer holds it.

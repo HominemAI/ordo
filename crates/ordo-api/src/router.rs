@@ -38,8 +38,8 @@ use serde_json::{Map, Value};
 use crate::bind;
 use crate::error::{ApiError, ErrorCode};
 use crate::idempotency::{
-    key_does_not_fit, key_sent, KeyBinding, ReplayCache, ReplayClaim, ReplayKey,
-    RequestFingerprint, ReservedBy, StoredResponse,
+    key_sent, KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy,
+    StoredResponse,
 };
 use crate::page::{self, PageCursor, PageKey};
 use crate::refine::{self, Refinement};
@@ -2552,7 +2552,6 @@ async fn reserve_or_replay(
                 ));
             }
             ReplayClaim::Applied => return Err(already_applied(op)),
-            ReplayClaim::KeyTooLong => return Err(key_does_not_fit(&replay_key.key, op)),
             ReplayClaim::InFlight => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ApiError::for_op(

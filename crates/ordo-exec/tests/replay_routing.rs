@@ -121,12 +121,20 @@ async fn an_idempotency_record_lives_in_its_spaces_database() {
     );
     assert_eq!(
         keys_in(&target).await,
-        vec![(ALPHA.into(), "k_alpha".into(), "pending".into())],
+        vec![(
+            ALPHA.into(),
+            ordo_exec::stored_key::stored_key("k_alpha").text,
+            "pending".into()
+        )],
         "alpha's record is in alpha's database, and only alpha's"
     );
     assert_eq!(
         keys_in(&control).await,
-        vec![(BETA.into(), "k_beta".into(), "pending".into())],
+        vec![(
+            BETA.into(),
+            ordo_exec::stored_key::stored_key("k_beta").text,
+            "pending".into()
+        )],
         "beta's record is on the default, and alpha's is not"
     );
 
@@ -144,7 +152,11 @@ async fn an_idempotency_record_lives_in_its_spaces_database() {
         .await;
     assert_eq!(
         keys_in(&target).await,
-        vec![(ALPHA.into(), "k_alpha".into(), "done".into())],
+        vec![(
+            ALPHA.into(),
+            ordo_exec::stored_key::stored_key("k_alpha").text,
+            "done".into()
+        )],
         "the stored response is written where the reservation is"
     );
 }

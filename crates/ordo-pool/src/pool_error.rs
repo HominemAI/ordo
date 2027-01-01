@@ -452,13 +452,6 @@ impl PoolError {
         self.sqlstate() == Some("42P01")
     }
 
-    /// A limit of the server's own build refused the statement (SQLSTATE
-    /// 54000), such as a value too long for an index row. The same statement
-    /// never works.
-    pub fn is_program_limit(&self) -> bool {
-        self.sqlstate() == Some("54000")
-    }
-
     /// A column the statement named does not exist (SQLSTATE 42703): the
     /// table predates the column.
     pub fn is_missing_column(&self) -> bool {

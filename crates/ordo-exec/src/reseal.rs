@@ -36,7 +36,10 @@
 //! 5. **Stored answers** — `$idempotency.response`, beside the space's rows
 //!    ([`crate::replay_cache`]). Every answer counts until it is dropped,
 //!    which the `answers.sweep` job does once it is past
-//!    [`WINDOW`](crate::replay_cache::WINDOW).
+//!    [`WINDOW`](crate::replay_cache::WINDOW). One that an earlier Ordo
+//!    sealed at the text of its key is passed over: the row has only the hash,
+//!    and the client alone has the text. It is sound, a request that is sent
+//!    again is answered from it, and it is gone with the window.
 //! 6. **A tenant's sign-in connections** ([`KEPT`]). Their client secrets are
 //!    beside the tenant's rows, because their writer
 //!    (`tenant_providers::TenantProviderStore`) is handed the tenant's own
@@ -141,10 +144,19 @@ pub const RESEAL_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$reseal" (
 /// Create `$reseal`. Idempotent, retried once for the reason
 /// `Pool::ensure_platform_tables` gives: `CREATE TABLE IF NOT EXISTS` is
 /// not race-free between two processes.
+///
+/// A pass over the answers that is over forgets its place. An earlier Ordo left
+/// the text of a client's `Idempotency-Key` in it.
 pub async fn ensure_tables(pool: &Pool) -> Result<(), PoolError> {
     if pool.rows(RESEAL_DDL).await.is_err() {
         pool.rows(RESEAL_DDL).await?;
     }
+    pool.rows(&format!(
+        "UPDATE \"{RESEAL_TABLE}\" SET \"cursor\" = NULL WHERE \"population\" = {} \
+         AND \"state\" IN ('done', 'blocked') AND \"cursor\" IS NOT NULL",
+        sql_lit(Population::Answers.as_str())
+    ))
+    .await?;
     Ok(())
 }
 
@@ -935,11 +947,17 @@ struct Answer {
     sealed: Vec<u8>,
     /// Past [`WINDOW`].
     expired: bool,
+    /// Sealed at the text of its key, which the row does not have
+    /// ([`crate::replay_cache::IDEMPOTENCY_DDL`]).
+    at_text: bool,
 }
 
 impl Answer {
-    /// Whether its key opens it. `Err` is a failure to ask.
+    /// Whether a pass can open it. `Err` is a failure to ask.
     fn opens(&self, keys: &dyn KeyProvider, lease: &KeyLease) -> Result<bool, KeyError> {
+        if self.at_text {
+            return Ok(false);
+        }
         let at = self.key.anchor();
         match open_label(keys, lease, ANSWERS_TABLE, ANSWERS_FIELD, &at, &self.sealed) {
             Err(KeyError::Seal) => Ok(false),
@@ -963,9 +981,21 @@ async fn answers_page(
     let after = after.map_or(String::new(), |k| {
         format!("AND ({ANSWERS_KEY}) > ({})", k.literals())
     });
+    // A table no server of this Ordo has opened yet has the text in `"key"`.
+    let versions = tx
+        .rows(&format!(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass({}) \
+             AND attname = 'sealed_version' AND NOT attisdropped",
+            sql_lit(&q(ANSWERS_TABLE))
+        ))
+        .await?;
+    let at_text = match versions.is_empty() {
+        true => "false",
+        false => "\"sealed_version\" <> \"key_version\"",
+    };
     let what = format!(
         "{ANSWERS_KEY}, encode(\"response\", 'hex'), \
-         ({})::text",
+         ({})::text, ({at_text})::text",
         expired_sql(WINDOW.checked_duration())
     );
     let page = tx
@@ -982,18 +1012,22 @@ async fn answers_page(
                 key: AnswerKey([cell(0), cell(1), cell(2)].map(str::to_string)),
                 sealed: unhex(cell(3))?,
                 expired: matches!(cell(4), "true" | "t"),
+                at_text: matches!(cell(5), "true" | "t"),
             })
         })
         .collect()
 }
 
-/// Stored answers that no key opens. No pass moves one, and each keeps its
-/// epoch's key.
+/// Stored answers that no pass can move. Each keeps its epoch's key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShutAnswers {
+    /// Those that no key opens.
     pub count: usize,
-    /// Those that no request is answered from any more ([`WINDOW`]).
+    /// Of them, those that no request is answered from any more ([`WINDOW`]).
     pub expired: usize,
+    /// Not among `count`, and sound: an earlier Ordo sealed them at the text of
+    /// their key, which only the client has. Requests are answered from them.
+    pub at_text: usize,
 }
 
 /// The [`ShutAnswers`] of `space` under `epoch`. It opens every answer there,
@@ -1018,7 +1052,9 @@ pub async fn shut_answers<'a>(
         };
         after = Some(last.key.clone());
         for answer in &page {
-            if !answer.opens(keys, &lease)? {
+            if answer.at_text {
+                shut.at_text += 1;
+            } else if !answer.opens(keys, &lease)? {
                 shut.count += 1;
                 shut.expired += usize::from(answer.expired);
             }
@@ -2685,8 +2721,9 @@ impl Reseal<'_> {
         }
     }
 
-    /// An answer that does not open is passed over: the others still move, and
-    /// the count at the end keeps the key.
+    /// An answer that does not open is passed over, and so is one sealed at the
+    /// text of its key: the others still move, and the count at the end keeps
+    /// the key.
     async fn move_answers(
         &self,
         tx: &TxConn,
@@ -2703,6 +2740,10 @@ impl Reseal<'_> {
         for answer in answers {
             let at = answer.key.cursor();
             chunk.last = Some(at.clone());
+            if answer.at_text {
+                chunk.skipped += 1;
+                continue;
+            }
             let old = answer.sealed.as_slice();
             let new = match self.reseal_one(
                 lease,

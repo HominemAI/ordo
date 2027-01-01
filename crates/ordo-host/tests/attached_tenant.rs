@@ -790,7 +790,8 @@ async fn an_attached_tenant_is_served_from_its_own_cluster() {
         &h.target,
         &format!(
             "SELECT count(*) FROM \"$idempotency\" WHERE \"$space\" = '{TWIN}' \
-             AND \"key\" = '{write_key}'"
+             AND \"key\" = '{}'",
+            ordo_exec::stored_key::stored_key(write_key).text
         ),
     )
     .await;

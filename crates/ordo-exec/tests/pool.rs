@@ -659,6 +659,72 @@ async fn a_fenced_holder_cannot_complete_its_lease() {
     c.rollback().await.unwrap();
 }
 
+/// The journal as an earlier Ordo left it: the text each row was claimed under.
+/// The first pool hashes it and the second changes nothing. Each text finds its
+/// row, the batch of an import like the write of a program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_with_the_text_of_its_keys_is_hashed_once_and_found() {
+    use ordo_exec::{stored_key::stored_key, LeaseState};
+
+    const DB: &str = "ordo_exec_plain_journal";
+    let _ = ordo_conformance::Pg::named(DB);
+    let boot = || async {
+        let cfg = PoolConfig {
+            db: DB.into(),
+            ..cfg(4)
+        };
+        Pool::connect(cfg).await.expect("boot")
+    };
+    let pool = boot().await;
+    pool.rows(
+        "DROP TABLE \"$replay\"; \
+         CREATE TABLE \"$replay\" (\"key\" text PRIMARY KEY, \"fingerprint\" text NOT NULL, \
+           \"generation\" bigint NOT NULL DEFAULT 1, \"done\" boolean NOT NULL DEFAULT false)",
+    )
+    .await
+    .expect("the earlier table");
+    let write = "spc\u{1f}usr_a\u{1f}addNote\u{1f}it's \u{e9}\u{4e2d}\u{1f511}";
+    let hash_of_write = stored_key(write).text;
+    let done = [write, "import/spc/restore/orders/0", &hash_of_write];
+    let running = "spc\u{1f}usr_a\u{1f}addNote\u{1f}k2";
+    for (key, done) in done
+        .map(|k| (k, true))
+        .into_iter()
+        .chain([(running, false)])
+    {
+        pool.rows(&format!(
+            "INSERT INTO \"$replay\" VALUES ('{}', 'fp', 3, {done})",
+            key.replace('\'', "''")
+        ))
+        .await
+        .expect("an earlier row");
+    }
+
+    let mut want: Vec<_> = done
+        .iter()
+        .chain([&running])
+        .map(|k| vec![Some(stored_key(k).text), Some("1".to_string())])
+        .collect();
+    want.sort();
+    for run in 1..=2 {
+        let pool = boot().await;
+        let rows = "SELECT \"key\", \"key_version\" FROM \"$replay\" ORDER BY 1";
+        assert_eq!(pool.rows(rows).await.unwrap(), want, "run {run}");
+        let tx = pool.begin().await.unwrap();
+        for key in done {
+            let (state, _) = tx.claim_lease(key, "fp").await.unwrap();
+            assert_eq!(state, LeaseState::Applied, "run {run}: {key}");
+            let (state, _) = tx.claim_lease(key, "other").await.unwrap();
+            assert_eq!(state, LeaseState::Mismatch, "run {run}: {key}");
+        }
+        let claimed = tx.claim_lease(running, "fp").await.unwrap();
+        assert_eq!(claimed, (LeaseState::Fresh, 4), "run {run}");
+        assert!(!tx.complete_lease(running, 3).await.unwrap(), "fenced");
+        assert!(tx.complete_lease(running, 4).await.unwrap());
+        tx.rollback().await.unwrap();
+    }
+}
+
 /// The fence, end to end: a write whose lease was taken over rolls back,
 /// so the effect never lands under a key someone else now owns.
 #[tokio::test(flavor = "multi_thread")]

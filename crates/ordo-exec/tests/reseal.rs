@@ -2205,6 +2205,97 @@ async fn an_answer_is_sealed_inside_the_transaction_that_stores_it() {
     assert_eq!(again, ReplayClaim::Hit(answer));
 }
 
+/// An answer of an earlier Ordo is sealed at the text of its key, and its row
+/// has the hash. No pass moves it, it is not counted as one that no key opens,
+/// the client is still answered from it after the rotation, and it keeps the
+/// epoch until the window is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_sealed_at_the_text_of_its_key_waits_for_the_window() {
+    use ordo_api::idempotency::{
+        KeyBinding, ReplayCache, ReplayClaim, ReplayKey, RequestFingerprint, ReservedBy,
+        StoredResponse,
+    };
+    use ordo_exec::replay_cache::PgReplayCache;
+    let t = tenant_env("answer_at_text").await;
+    let e = &t.own;
+    let boot = || PgReplayCache::new(e.pool.clone(), e.fixture.keys.clone());
+    boot().ensure_table().await.unwrap();
+    e.pool.rows("DELETE FROM \"$idempotency\"").await.unwrap();
+    let key = ReplayKey {
+        space: "conformance".into(),
+        principal: "ada".into(),
+        op: "placeOrder".into(),
+        key: "k".into(),
+    };
+    let of = RequestFingerprint([1; 32]);
+    let at = Anchor::Key("ada\u{1f}placeOrder\u{1f}k");
+    let sealed = e
+        .keys()
+        .seal_at(&e.lease(), "$idempotency", "response", at, b"\"ok\"")
+        .unwrap();
+    e.rows(&format!(
+        "INSERT INTO \"$idempotency\" (\"$space\", \"principal\", \"op\", \"key\", \
+           \"fingerprint\", \"state\", \"status\", \"response\", \"reserved_at\", \"stored_at\", \
+           \"permanent\") \
+         VALUES ('conformance', 'ada', 'placeOrder', 'k', '{}', 'done', 200, '\\x{}', now(), \
+           now(), true)",
+        of.hex(),
+        ordo_crypto::hex(&sealed)
+    ))
+    .await;
+    let cache = boot();
+    cache.ensure_table().await.unwrap();
+
+    let old = e.keys().current_epoch(&space()).unwrap();
+    t.rotate().await;
+    t.drain(e.keys(), 8).await;
+    assert_eq!(t.left(old).await.answers, 1);
+    let pass = t.pass(Population::Answers).await;
+    assert_eq!((pass.state, pass.rows_done), (PassState::Blocked, 0));
+    assert!(pass.cursor.is_some(), "where it ended");
+    reseal::ensure_tables(&e.pool).await.unwrap();
+    assert_eq!(t.pass(Population::Answers).await.cursor, None);
+    let stays = || async {
+        reseal::shut_answers(&e.pool, e.keys(), &space(), old, 1)
+            .await
+            .unwrap()
+    };
+    let one = reseal::ShutAnswers {
+        at_text: 1,
+        ..Default::default()
+    };
+    assert_eq!(stays().await, one);
+    let me = ReservedBy("me".into());
+    let claim = || cache.claim(&key, &of, KeyBinding::Permanent, &me);
+    let answer = StoredResponse {
+        status: 200,
+        body: serde_json::json!("ok"),
+    };
+    assert_eq!(claim().await, ReplayClaim::Hit(answer));
+    let raised = t.raise(old).await;
+    let gate = t.destroy(old, Some(raised)).await;
+    assert!(
+        matches!(
+            gate,
+            Ok(Gate::Refused {
+                population: Population::Answers,
+                count: 1
+            })
+        ),
+        "{gate:?}"
+    );
+
+    e.rows("UPDATE \"$idempotency\" SET \"stored_at\" = now() - interval '25 hours'")
+        .await;
+    let day = std::time::Duration::from_secs(86_400);
+    let swept = ordo_exec::replay_cache::forget_expired(&e.pool, day, 10).await;
+    assert_eq!(swept.unwrap(), 1);
+    assert_eq!(stays().await, Default::default());
+    assert_eq!(claim().await, ReplayClaim::Applied, "its key stays");
+    let gate = t.destroy(old, Some(raised)).await;
+    assert!(matches!(gate, Ok(Gate::Clear { .. })), "{gate:?}");
+}
+
 /// 2 destructions of one epoch at a time. The one that is refused leaves the
 /// fence the other still waits under, which then goes through. The last one to
 /// let go lowers it, and one whose fence was cleared under it lowers nothing.

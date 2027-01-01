@@ -1738,22 +1738,6 @@ async fn an_idempotency_key_past_its_setting_is_refused_by_name() {
     }
 }
 
-/// A key the setting takes and the database cannot index has the same answer.
-/// It was 5 seconds of tries and then a 503 that said to send it again.
-#[tokio::test]
-async fn an_idempotency_key_the_database_cannot_index_is_refused_at_once() {
-    let h = harness_full(
-        FakeExecutor::default(),
-        Arc::new(DownReplayCache(None)),
-        ordo_api::LiveStreams::default(),
-        paced(PAGE_SIZE, Duration::from_millis(50)),
-    );
-    let request = post_op("addNote", json!({"txn": "txn_01J8ZK", "body": "once"}));
-    let (status, body) = keyed(&h.app, request, 2_685).await;
-    assert_too_long(status, &body);
-    assert_eq!(h.exec.entered.load(AtomicOrdering::SeqCst), 0);
-}
-
 /// `request` with a key of `len` bytes.
 async fn keyed(app: &Router, mut request: Request<Body>, len: usize) -> (StatusCode, Value) {
     let key = "k".repeat(len).parse().unwrap();
@@ -2077,8 +2061,7 @@ async fn a_slow_call_keeps_its_key_and_a_dropped_one_frees_it() {
 /// A replay cache whose database fails every statement, as the authz
 /// matrix's Postgres did when one of its backends crashed (reported fix
 /// `replay-down-reads-as-in-flight`).
-/// With no class, its index cannot take the key instead.
-struct DownReplayCache(Option<ordo_fault::FaultClass>);
+struct DownReplayCache(ordo_fault::FaultClass);
 
 #[async_trait::async_trait]
 impl ordo_api::idempotency::ReplayCache for DownReplayCache {
@@ -2089,16 +2072,14 @@ impl ordo_api::idempotency::ReplayCache for DownReplayCache {
         _: ordo_api::idempotency::KeyBinding,
         _: &ordo_api::idempotency::ReservedBy,
     ) -> ordo_api::idempotency::ReplayClaim {
-        use ordo_api::idempotency::ReplayClaim;
-        self.0
-            .map_or(ReplayClaim::KeyTooLong, ReplayClaim::Unavailable)
+        ordo_api::idempotency::ReplayClaim::Unavailable(self.0)
     }
     async fn keep(
         &self,
         _: &ordo_api::idempotency::ReplayKey,
         _: &ordo_api::idempotency::ReservedBy,
     ) -> Result<bool, ordo_fault::FaultClass> {
-        self.0.map_or(Ok(true), Err)
+        Err(self.0)
     }
     fn keep_every(&self) -> Duration {
         Duration::from_secs(20)
@@ -2134,7 +2115,7 @@ async fn an_unreachable_replay_cache_is_not_an_identical_request_in_flight() {
     ] {
         let h = harness_full(
             FakeExecutor::default(),
-            Arc::new(DownReplayCache(Some(class))),
+            Arc::new(DownReplayCache(class)),
             ordo_api::LiveStreams::default(),
             paced(PAGE_SIZE, Duration::from_millis(50)),
         );

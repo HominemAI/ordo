@@ -142,6 +142,8 @@ This mints the next DEK (random, wrapped under the SMK, never derived from it) a
 
 **Stored answers.** An answer is given again for 24 h (`ORDO_IDEMPOTENCY_WINDOW_SECS`). After that the `answers.sweep` worker drops it, once an hour (`ORDO_IDEMPOTENCY_SWEEP_SECS`), in every tenant's database. The key of an op that creates, and of every op of Ordo's own, stays with nothing sealed beside it. Until then it is counted and moved. If no key opens one, the pass ends `blocked` and the epoch stays until that answer is dropped. There is nothing to delete by hand.
 
+**Once, after the upgrade that hashes request keys.** An answer stored before it was sealed with the text of the client's `Idempotency-Key`, and the database now has only the hash of that text. The answer is sound and a request that is sent again still gets it. A re-seal pass cannot move it, so a pass in that time ends `blocked`. `ordo keys status` counts these answers apart from damaged ones.
+
 **What Ordo keeps sealed for itself** is counted by table, and it is under the keys of three kinds of space:
 
 | Value | Table | Whose key | Counted under | Where it is |
@@ -205,6 +207,8 @@ to proceed: add `--confirm acme:3`
 ```
 
 With the token, `destroy` first makes sure nothing can still be written under the epoch. It asks every server to read the keys again and waits until each has. Then it waits for the transactions that were open at that moment. Only then does it lock the key and count again. Each database is counted as it was at one moment, so a write that runs beside the count hides nothing. You need no pause between a rotation and a destroy. If the wait runs out it refuses, destroys nothing, and names what is in the way. [Rotating Keys](howto-operating.md#rotating-keys) says what to do then.
+
+**A wait that happens once.** After the upgrade that stores request keys as hashes, `destroy` refuses an epoch that answers from before it are sealed under (`refused: 2 answers still under epoch 3`). Nothing is damaged. Each goes at most `ORDO_IDEMPOTENCY_WINDOW_SECS` (24 h by default, 30 days at most) after it was stored, with the next pass of the `answers.sweep` worker. Wait for that and run `destroy` again. Answers stored since the upgrade are moved like every other value.
 
 It also refuses while a value Ordo keeps for itself is under the epoch, and names the table. Run `ordo keys reseal` and watch `status`.
 

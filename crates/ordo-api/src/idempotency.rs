@@ -23,6 +23,9 @@
 //!   [`ReplayClaim::Mismatch`] → `idempotency_mismatch` (409), never the
 //!   first payload's response.
 //!
+//! The database never has the client's text: a durable store keeps a hash of it
+//! and the version of that hash (owner, 2027-01-01).
+//!
 //! # Why the key is *reserved*, not merely looked up (Z-012 / SH2-15)
 //!
 //! Lookup → execute → put is not idempotency. Two concurrent identical
@@ -155,13 +158,11 @@ pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_RESERVATION_TIMEOUT_SECS: u64 = 60;
 
 /// `ORDO_IDEMPOTENCY_KEY_MAX_BYTES`, declared: how long an `Idempotency-Key`
-/// may be. The key is part of an index, and an index row has 2704 bytes at
-/// most. Measured on Postgres 17 with a space, a principal and an op of 1 byte
-/// each: 2684 bytes of a key with no repeats, since Postgres compresses a long
-/// value, and 233962 of one repeated character. So the default and the cap are
-/// the longest key that was ever stored, and a shorter one that does not fit
-/// is the database's to refuse ([`ReplayClaim::KeyTooLong`]). Ordo's own
-/// clients send a UUID.
+/// may be. It bounds the size of a request and nothing else: a key is stored as
+/// its hash, so every length takes the same place in the database. The default
+/// and the cap are the longest key an earlier Ordo ever stored, when the key's
+/// text was in the index, so no key that worked is refused. Ordo's own clients
+/// send a UUID.
 pub const KEY_MAX: Number = Number::new("ORDO_IDEMPOTENCY_KEY_MAX_BYTES", Unit::Bytes, 233_962)
     .at_least(64)
     .at_most(233_962);
@@ -189,22 +190,6 @@ pub fn key_sent(headers: &HeaderMap, op: &OpSpec) -> Result<Option<String>, ApiE
     Ok(Some(key.to_string()))
 }
 
-/// The refusal of a key within [`KEY_MAX`] that does not fit the database's
-/// index ([`ReplayClaim::KeyTooLong`]).
-pub(crate) fn key_does_not_fit(key: &str, op: &OpSpec) -> ApiError {
-    ApiError::for_op(
-        ErrorCode::InvalidParam,
-        op,
-        format!(
-            "the `Idempotency-Key` header is {} bytes long, and the database cannot index it: \
-             about 2500 bytes always fit, and more only of text that repeats. Send a shorter key, \
-             such as a UUID. The deployment setting `{}` can only lower the limit. Nothing was run",
-            key.len(),
-            KEY_MAX.name
-        ),
-    )
-}
-
 /// Default entry cap. Eviction is oldest-first; a dropped entry costs a
 /// re-execution, never a wrong answer.
 pub const DEFAULT_MAX_ENTRIES: usize = 10_000;
@@ -229,6 +214,9 @@ pub fn keep_every(timeout: std::time::Duration) -> std::time::Duration {
 /// Everything that must match before a stored response may be handed back.
 /// Space and principal are *part of the key*, not a check after the fact —
 /// there is no code path on which a lookup can cross either boundary.
+///
+/// `key` is the client's text. What is stored is its hash, with the version of
+/// the hash beside it (`ordo_pool::stored_key`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ReplayKey {
     pub space: String,
@@ -354,10 +342,6 @@ pub enum ReplayClaim {
     /// is past its window: the effect was made and there is no answer to give
     /// again. `idempotency_applied` (409), as the `$replay` journal answers.
     Applied,
-    /// The key does not fit the cache's index. Nothing was reserved, and the
-    /// same key never fits, so it is refused at once and not as a cache that
-    /// is away.
-    KeyTooLong,
     /// **The cache could not be asked**: its database failed the claim's
     /// statement (down, restarting, full). Nothing was reserved and nobody
     /// else holds the key, so it must not execute (no idempotency would be

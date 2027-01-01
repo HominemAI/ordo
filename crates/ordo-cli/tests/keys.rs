@@ -1372,6 +1372,32 @@ fn a_fence_is_shown_and_does_not_outlast_a_destroy_that_was_refused() {
     ] {
         assert!(shown.contains(needle), "{needle}: {shown}");
     }
+
+    // One of an earlier Ordo, whose row was hashed since. It is sound.
+    rt.block_on(own.rows("UPDATE \"$idempotency\" SET \"key_version\" = 1, \"stored_at\" = now()"))
+        .expect("an earlier answer");
+    let shown = t.keys("status", &[]).report;
+    for needle in [
+        "1 answer(s) in `$idempotency` from before this Ordo stored request keys as hashes",
+        "They are sound",
+        "at most 24 h after they were stored (ORDO_IDEMPOTENCY_WINDOW_SECS",
+    ] {
+        assert!(shown.contains(needle), "{needle}: {shown}");
+    }
+    assert!(!shown.contains("no key opens"), "{shown}");
+    let refused = destroy();
+    assert_eq!(refused.code, 1, "{}", refused.report);
+    for needle in [
+        "refused: 1 answers still under epoch 1",
+        "sound ones from before this Ordo stored request keys as hashes",
+        "more than `ORDO_IDEMPOTENCY_WINDOW_SECS` (24 h as this command is set)",
+    ] {
+        assert!(
+            refused.report.contains(needle),
+            "{needle}: {}",
+            refused.report
+        );
+    }
     rt.block_on(own.rows("DELETE FROM \"$idempotency\""))
         .expect("deleted");
 

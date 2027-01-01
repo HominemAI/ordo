@@ -650,10 +650,14 @@ it (plumbing, not data identity, per the definition language). Behavior:
   them. The principal and space dimensions are what make a hit *the same
   caller's own* prior result. (The space dimension is the same one the access
   check needs; see §12.)
-- **A key that is too long is `invalid_param` (400)**, at once, and nothing is
-  run. About 2500 bytes always fit the database's index (a row has 2704), and
-  more of text that repeats, up to 233962. `ORDO_IDEMPOTENCY_KEY_MAX_BYTES`
-  sets a lower limit.
+- **The key is stored as its SHA-256** (owner, 2027-01-01), with no salt and no
+  secret, in `$idempotency` and in `$replay`. Every key takes the same place in
+  their indexes, its text is not kept, and no key rotation strands a row. A
+  `key_version` beside it says which hash it is (1 is SHA-256), so the hash can
+  be changed later and a request sent before the change still finds its row.
+- **A key longer than `ORDO_IDEMPOTENCY_KEY_MAX_BYTES` is `invalid_param`
+  (400)**, at once, and nothing is run. The setting bounds the size of a
+  request: 233962 bytes by default and at most.
 - **Plus a stored request fingerprint**: a hash of the bound params and the
   validated `$refine`. A hit whose fingerprint differs is
   `idempotency_mismatch` (409), **never** a replay. Without it, a retry loop

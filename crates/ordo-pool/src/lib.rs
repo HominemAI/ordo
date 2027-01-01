@@ -55,6 +55,7 @@ mod pool_error;
 mod replay;
 pub mod settings;
 pub mod shape;
+pub mod stored_key;
 pub mod sync_pg;
 pub mod usage;
 
@@ -1156,6 +1157,13 @@ fn already_in_place(stmt: &str) -> Option<String> {
             .join(" AND ");
         return Some(format!("SELECT CASE WHEN {all} THEN 't' ELSE 'f' END"));
     }
+    if upper.starts_with("WITH \"PLAIN\" AS (DELETE FROM ") {
+        let table = ordo_schema::ddl::q(names.get(1)?);
+        return Some(format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {table} WHERE \"key_version\" = 0) \
+             THEN 'f' ELSE 't' END"
+        ));
+    }
     if upper.starts_with("ALTER TABLE ") && upper.contains(" DROP CONSTRAINT IF EXISTS ") {
         let constraint = *names.get(1)?;
         return Some(format!(
@@ -1353,7 +1361,7 @@ impl Pool {
     ///
     /// Each statement of a platform DDL list is a `CREATE TABLE`, `CREATE
     /// INDEX`, `ADD COLUMN` or `DROP CONSTRAINT` with an `IF [NOT] EXISTS`
-    /// guard; this asks the catalog, with reads that lock nothing, whether
+    /// guard, or the conversion of the plain rows of [`stored_key`]; this asks the catalog, with reads that lock nothing, whether
     /// the guard would be a no-op. A statement it does not recognise is
     /// kept. Once one statement is pending, every later one is too, because
     /// it may act on what the earlier one makes.

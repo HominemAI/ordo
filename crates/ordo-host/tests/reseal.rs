@@ -1274,6 +1274,42 @@ async fn a_repeat_after_the_answer_is_deleted_writes_nothing_twice() {
     assert_eq!(body["error"]["code"], "idempotency_applied", "{body}");
 }
 
+/// The longest key there may be, of text that does not repeat, on a write of the
+/// program that creates: it is stored in `$idempotency` and in `$replay`, and a
+/// second send is answered from the first and then from the second. Neither
+/// index took its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_creating_write_with_the_longest_key_runs_once() {
+    const DB: &str = "ordo_rt_reseal_long_key";
+    let pool = deployment_ready(DB).await;
+    let rt = runtime::assemble(config(DB)).await.expect("assembles");
+    let most = ordo_api::idempotency::KEY_MAX.default() as usize;
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    let key: String = (0..most)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b'!' + ((x >> 20) % 94) as u8)
+        })
+        .collect();
+    let add = || {
+        let body = serde_json::json!({ "name": "a long one" });
+        answer_keyed(&rt, "POST", "addBoard", body, Some(&key))
+    };
+    let (status, _, first) = add().await;
+    assert_eq!(status, 200, "{first}");
+    let (status, _, again) = add().await;
+    assert_eq!((status, &again), (200, &first), "given again");
+    let gone = pool.rows("DELETE FROM \"$idempotency\" RETURNING 1").await;
+    assert_eq!(gone.expect("deleted").len(), 1);
+    let (status, _, body) = add().await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_applied", "{body}");
+    let made = "SELECT 1 FROM \"boards\" WHERE \"name\" = 'a long one'";
+    assert_eq!(pool.rows(made).await.expect("boards").len(), 1);
+}
+
 /// A supervisor that runs `keys.reseal` and nothing else.
 async fn reseal_job(
     db: &str,

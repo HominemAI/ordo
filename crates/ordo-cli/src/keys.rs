@@ -601,7 +601,7 @@ struct Under {
     rows: Option<(reseal::Remaining, Vec<reseal::Undeclared>)>,
     /// What Ordo keeps sealed for itself, by table.
     own: Vec<reseal::OwnLeft>,
-    /// The stored answers that no key opens, which no pass can move.
+    /// The stored answers that no pass can move.
     shut: reseal::ShutAnswers,
 }
 
@@ -665,7 +665,24 @@ impl Under {
         for u in self.rows.iter().flat_map(|(_, other)| other) {
             out.push(undeclared(u, self.epoch));
         }
-        let reseal::ShutAnswers { count, expired } = self.shut;
+        let reseal::ShutAnswers {
+            count,
+            expired,
+            at_text,
+        } = self.shut;
+        if at_text > 0 {
+            let window = &ordo_exec::replay_cache::WINDOW;
+            out.push(format!(
+                "{at_text} answer(s) in `$idempotency` from before this Ordo stored request keys \
+                 as hashes. They are sound, and a request that is sent again is still answered \
+                 from them. No pass moves them, because only the client has the key they were \
+                 sealed with. They keep the epoch for at most {} after they were stored ({} as \
+                 this command is set; the server goes by its own). To fix it: wait. The server's \
+                 `answers.sweep` job drops each of them once it is past that",
+                hours(window.checked()),
+                window.name
+            ));
+        }
         if count > 0 {
             // For the reader only. The window is this command's own setting, and
             // the server drops an answer by its. Nothing is decided by it: an
@@ -1462,12 +1479,19 @@ fn gate_refusal(
             s.actor,
             match population {
                 reseal::Population::Answers => {
-                    "  these are the answers in `$idempotency`, kept for a request that is sent \
-                     again. A pass that ends blocked found one that no key opens. The server's \
-                     `answers.sweep` job deletes it once it is past \
-                     `ORDO_IDEMPOTENCY_WINDOW_SECS`: wait for that\n"
+                    let window = &ordo_exec::replay_cache::WINDOW;
+                    format!(
+                        "  these are the answers in `$idempotency`, kept for a request that is \
+                         sent again. A pass that ends blocked left some it cannot move: sound \
+                         ones from before this Ordo stored request keys as hashes, or one that no \
+                         key opens. `ordo keys status` says how many of each. None stays for more \
+                         than `{}` ({} as this command is set) after it was stored: the server's \
+                         `answers.sweep` job then drops it. Wait for that\n",
+                        window.name,
+                        hours(window.checked())
+                    )
                 }
-                _ => "",
+                _ => String::new(),
             },
             note.map(|n| format!("note     {n}\n")).unwrap_or_default(),
         ),

@@ -431,6 +431,18 @@ To avoid the repeat, do not prune before the upgrade. Old and new replicas
 side by side move the same cursor in different units, so in a pruned space
 stop the old replicas first.
 
+**Upgrading from a version that stored request keys as text.** The first boot
+replaces each stored `Idempotency-Key` by its SHA-256, in every database.
+
+- Stop the old replicas before the first new one starts. An old replica looks a
+  key up by its text and does not find it any more, and a new one looks for the
+  hash. A request that is sent to one and sent again to the other runs twice.
+- The same holds for going back to the old version after the upgrade.
+- A request first sent before the upgrade and sent again after it is answered
+  as before.
+- A key epoch may have to wait once before it can be destroyed
+  ([Custody](howto-custody.md#destroy-an-epoch)).
+
 **Upgrading from a version without run leases.** Old and new replicas can
 serve side by side during the rollout.
 

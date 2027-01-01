@@ -42,6 +42,12 @@
 //! stale reservation and an `UPDATE` that takes it, another caller can take
 //! it too, and both would execute.
 //!
+//! # The key is stored as its hash
+//!
+//! `"key"` has the SHA-256 of the client's `Idempotency-Key` in hex, and
+//! `"key_version"` says so ([`ordo_pool::stored_key`], which `$replay` uses
+//! too).
+//!
 //! # Responses are sealed at rest
 //!
 //! A replay cache is a **plaintext mirror of every write response** — the
@@ -142,9 +148,22 @@ use ordo_api::idempotency::{
 };
 use ordo_crypto::custody::{KeyProvider, Purpose, SpaceId};
 use ordo_env::{Number, Unit};
+use ordo_pool::stored_key::{matches_sql, stored_key, stored_keys};
 
 /// DDL for the store. A platform table, like `$commandlog` and
 /// `$sealedpayload`, so it is created at boot rather than generated.
+///
+/// The last statement converts the rows of an earlier Ordo, which have the
+/// key's text, to version 1 of [`ordo_pool::stored_key`], as
+/// [`ordo_pool::REPLAY_DDL`] does and for its reasons. `"key_version"` is 0 on
+/// those alone, so a second run finds none.
+///
+/// `"sealed_version"` is the version of the key that `"response"` was sealed
+/// at. It is `"key_version"` but on a converted row, which keeps 0: its answer
+/// was sealed at the key's text, and the database cannot seal it again. A retry
+/// has the text and opens it. A re-seal pass has only the row and leaves it
+/// ([`crate::reseal`]). Like any answer it is dropped past [`WINDOW`], whatever
+/// the key's binding, so none of them stays.
 pub const IDEMPOTENCY_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS "$idempotency" (
     "$space"      text        NOT NULL,
@@ -159,13 +178,28 @@ CREATE TABLE IF NOT EXISTS "$idempotency" (
     "stored_at"   timestamptz,
     "permanent"   boolean     NOT NULL DEFAULT false,
     "reserved_by"      text,
+    "key_version"    smallint NOT NULL DEFAULT 0,
+    "sealed_version" smallint NOT NULL DEFAULT 0,
     PRIMARY KEY ("$space", "principal", "op", "key")
 );
 ALTER TABLE "$idempotency" ADD COLUMN IF NOT EXISTS "permanent" boolean NOT NULL DEFAULT false;
 ALTER TABLE "$idempotency" ADD COLUMN IF NOT EXISTS "reserved_by" text;
+ALTER TABLE "$idempotency" ADD COLUMN IF NOT EXISTS "key_version" smallint NOT NULL DEFAULT 0;
+ALTER TABLE "$idempotency" ADD COLUMN IF NOT EXISTS "sealed_version" smallint NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS "$idempotency_sweep" ON "$idempotency"
     ((coalesce("stored_at", "reserved_at")))
-    WHERE NOT "permanent" OR "state" = 'pending' OR "response" IS NOT NULL"#;
+    WHERE NOT "permanent" OR "state" = 'pending' OR "response" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "$idempotency_plain" ON "$idempotency" ("key_version")
+    WHERE "key_version" = 0;
+WITH "plain" AS (DELETE FROM "$idempotency" WHERE "key_version" = 0 RETURNING *)
+INSERT INTO "$idempotency"
+    ("$space", "principal", "op", "key", "key_version", "sealed_version", "fingerprint",
+     "state", "status", "response", "reserved_at", "stored_at", "permanent", "reserved_by")
+SELECT "$space", "principal", "op", encode(sha256(convert_to("key", 'UTF8')), 'hex'), 1,
+     "sealed_version", "fingerprint",
+     "state", "status", "response", "reserved_at", "stored_at", "permanent", "reserved_by"
+FROM "plain" ORDER BY "key"
+ON CONFLICT DO NOTHING"#;
 
 /// How long a stored answer is given to a request that is sent again.
 ///
@@ -349,11 +383,7 @@ impl PgReplayCache {
         {
             return Ok(());
         }
-        // Retried once for `Pool::ensure_platform_tables`' reason: two
-        // requests creating the table at once can collide on the catalog.
-        if pool.rows(IDEMPOTENCY_DDL).await.is_err() {
-            pool.rows(IDEMPOTENCY_DDL).await?;
-        }
+        pool.ensure_ddl(IDEMPOTENCY_DDL).await?;
         self.ensured
             .lock()
             .expect("ensured databases are not poisoned")
@@ -373,6 +403,7 @@ impl PgReplayCache {
         Ok(pool)
     }
 
+    /// Sealed at the key as a new row has it ([`stored_key`]).
     fn seal_body(&self, key: &ReplayKey, body: &serde_json::Value) -> Option<Vec<u8>> {
         let space = SpaceId(key.space.clone());
         let lease = self
@@ -384,13 +415,27 @@ impl PgReplayCache {
                 &lease,
                 ANSWERS_TABLE,
                 ANSWERS_FIELD,
-                ordo_crypto::Anchor::Key(&anchor(key)),
+                ordo_crypto::Anchor::Key(&anchor(key, &stored_key(&key.key).text)),
                 body.to_string().as_bytes(),
             )
             .ok()
     }
 
-    fn open_body(&self, key: &ReplayKey, sealed: &[u8]) -> Option<serde_json::Value> {
+    /// `sealed_version` is the row's own ([`IDEMPOTENCY_DDL`]): 0 is the key's
+    /// text.
+    fn open_body(
+        &self,
+        key: &ReplayKey,
+        sealed_version: &str,
+        sealed: &[u8],
+    ) -> Option<serde_json::Value> {
+        let at = match sealed_version {
+            "0" => key.key.clone(),
+            v => {
+                let of = |k: &ordo_pool::stored_key::StoredKey| k.version.to_string() == v;
+                stored_keys(&key.key).into_iter().find(of)?.text
+            }
+        };
         let space = SpaceId(key.space.clone());
         let lease = self
             .keys
@@ -402,7 +447,7 @@ impl PgReplayCache {
                 &lease,
                 ANSWERS_TABLE,
                 ANSWERS_FIELD,
-                ordo_crypto::Anchor::Key(&anchor(key)),
+                ordo_crypto::Anchor::Key(&anchor(key, &at)),
                 sealed,
             )
             .ok()?;
@@ -411,11 +456,11 @@ impl PgReplayCache {
 }
 
 /// What a journalled response is sealed at: the record's own identity,
-/// principal, op and key, so a response moved to another record does not
-/// open. The unit separator keeps one part from reading as another. The
+/// principal, op and key as the row has it, so a response moved to another
+/// record does not open. The unit separator keeps one part from reading as another. The
 /// space is not part of it, because the space's key already is.
-fn anchor(key: &ReplayKey) -> String {
-    anchor_of(&key.principal, &key.op, &key.key)
+fn anchor(key: &ReplayKey, stored: &str) -> String {
+    anchor_of(&key.principal, &key.op, stored)
 }
 
 pub(crate) fn anchor_of(principal: &str, op: &str, key: &str) -> String {
@@ -426,18 +471,25 @@ pub(crate) fn anchor_of(principal: &str, op: &str, key: &str) -> String {
 /// carries no payload — a correlation is an audit breadcrumb, not a place
 /// to smuggle the thing being sealed.
 fn correlation(key: &ReplayKey) -> String {
-    format!("idempotency:{}:{}", key.op, key.key)
+    format!("idempotency:{}:{}", key.op, stored_key(&key.key).text)
+}
+
+/// The row of `key`.
+fn row_sql(key: &ReplayKey) -> String {
+    format!(
+        "\"$space\" = {} AND \"principal\" = {} AND \"op\" = {} AND {}",
+        lit(&key.space),
+        lit(&key.principal),
+        lit(&key.op),
+        matches_sql(&key.key),
+    )
 }
 
 /// The row of `key` while it is the reservation `reserved_by` made.
 fn held_sql(key: &ReplayKey, reserved_by: &ReservedBy) -> String {
     format!(
-        "\"$space\" = {} AND \"principal\" = {} AND \"op\" = {} AND \"key\" = {} \
-         AND \"state\" = 'pending' AND \"reserved_by\" = {}",
-        lit(&key.space),
-        lit(&key.principal),
-        lit(&key.op),
-        lit(&key.key),
+        "{} AND \"state\" = 'pending' AND \"reserved_by\" = {}",
+        row_sql(key),
         lit(&reserved_by.0),
     )
 }
@@ -478,16 +530,18 @@ impl ReplayCache for PgReplayCache {
         // window, which is no answer, whatever its payload was and whether or
         // not it opens. `RETURNING` a row at all means this caller
         // now holds the key.
+        let stored = stored_key(&key.key);
         let insert = format!(
             "INSERT INTO \"$idempotency\" \
              (\"$space\", \"principal\", \"op\", \"key\", \"fingerprint\", \"state\", \"reserved_at\", \
-              \"permanent\", \"reserved_by\") \
-             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'pending', now(), {pm}, {by}) \
+              \"permanent\", \"reserved_by\", \"key_version\", \"sealed_version\") \
+             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'pending', now(), {pm}, {by}, {v}, {v}) \
              ON CONFLICT (\"$space\", \"principal\", \"op\", \"key\") DO UPDATE \
                SET \"reserved_at\" = now(), \"fingerprint\" = EXCLUDED.\"fingerprint\", \
                    \"state\" = 'pending', \"response\" = NULL, \"status\" = NULL, \
                    \"stored_at\" = NULL, \"permanent\" = EXCLUDED.\"permanent\", \
-                   \"reserved_by\" = EXCLUDED.\"reserved_by\" \
+                   \"reserved_by\" = EXCLUDED.\"reserved_by\", \
+                   \"sealed_version\" = EXCLUDED.\"sealed_version\" \
                WHERE (\"$idempotency\".\"state\" = 'pending' \
                  AND \"$idempotency\".\"reserved_at\" < now() - interval '{to} seconds') \
                  OR (NOT \"$idempotency\".\"permanent\" AND {expired}) \
@@ -495,7 +549,8 @@ impl ReplayCache for PgReplayCache {
             sp = lit(&key.space),
             pr = lit(&key.principal),
             op = lit(&key.op),
-            k = lit(&key.key),
+            k = lit(&stored.text),
+            v = stored.version,
             fp = lit(&fp),
             pm = binding == KeyBinding::Permanent,
             by = lit(&reserved_by.0),
@@ -505,8 +560,6 @@ impl ReplayCache for PgReplayCache {
         match pool.rows(&insert).await {
             Ok(rows) if !rows.is_empty() => return ReplayClaim::Reserved,
             Ok(_) => {}
-            // The only value of a caller's in the index is the key.
-            Err(e) if e.is_program_limit() => return ReplayClaim::KeyTooLong,
             // A cache that cannot be reached must not silently become no
             // cache at all: falling through to `Reserved` would execute a
             // request whose idempotency nothing is enforcing. It is not
@@ -520,15 +573,11 @@ impl ReplayCache for PgReplayCache {
         // race: the row exists and its state only moves forward.
         let select = format!(
             "SELECT \"state\", \"fingerprint\", \"status\", \"response\", \
-                    \"permanent\" AND (\"response\" IS NULL OR {expired}) \
-             FROM \"$idempotency\" \
-             WHERE \"$space\" = {sp} AND \"principal\" = {pr} \
-               AND \"op\" = {op} AND \"key\" = {k}",
+                    \"permanent\" AND (\"response\" IS NULL OR {expired}), \
+                    \"sealed_version\" \
+             FROM \"$idempotency\" WHERE {row}",
             expired = expired_sql(self.ttl),
-            sp = lit(&key.space),
-            pr = lit(&key.principal),
-            op = lit(&key.op),
-            k = lit(&key.key),
+            row = row_sql(key),
         );
         let rows = match pool.rows(&select).await {
             Ok(rows) => rows,
@@ -564,7 +613,7 @@ impl ReplayCache for PgReplayCache {
         let Some(bytes) = decode_bytea(&sealed) else {
             return ReplayClaim::InFlight;
         };
-        match self.open_body(key, &bytes) {
+        match self.open_body(key, &cell(5).unwrap_or_default(), &bytes) {
             // The write was made, so it is not run again, and its answer
             // cannot be given until the window is over. A pass keeps this from
             // happening (`reseal::Population::Answers`).
@@ -610,16 +659,20 @@ impl ReplayCache for PgReplayCache {
         // An insert where no row is: the caller that took this reservation
         // over freed it, and this answer still counts. A row that is another
         // call's, or that has an answer, is left alone.
+        let stored = stored_key(&key.key);
         let sql = format!(
             "INSERT INTO \"$idempotency\" AS i \
                (\"$space\", \"principal\", \"op\", \"key\", \"fingerprint\", \"state\", \
-                \"status\", \"response\", \"reserved_at\", \"stored_at\", \"permanent\", \"reserved_by\") \
-             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'done', {st}, {resp}, now(), now(), {permanent}, {by}) \
+                \"status\", \"response\", \"reserved_at\", \"stored_at\", \"permanent\", \"reserved_by\", \
+                \"key_version\", \"sealed_version\") \
+             VALUES ({sp}, {pr}, {op}, {k}, {fp}, 'done', {st}, {resp}, now(), now(), {permanent}, {by}, \
+                     {v}, {v}) \
              ON CONFLICT (\"$space\", \"principal\", \"op\", \"key\") DO UPDATE SET \
                \"state\" = 'done', \"status\" = excluded.\"status\", \
                \"response\" = excluded.\"response\", \"stored_at\" = now(), \
                \"fingerprint\" = excluded.\"fingerprint\", \
-               \"permanent\" = excluded.\"permanent\" \
+               \"permanent\" = excluded.\"permanent\", \
+               \"sealed_version\" = excluded.\"sealed_version\" \
              WHERE i.\"state\" = 'pending' AND i.\"reserved_by\" = excluded.\"reserved_by\" \
              RETURNING 1",
             st = sealed
@@ -631,7 +684,8 @@ impl ReplayCache for PgReplayCache {
             sp = lit(&key.space),
             pr = lit(&key.principal),
             op = lit(&key.op),
-            k = lit(&key.key),
+            k = lit(&stored.text),
+            v = stored.version,
         );
         if let Ok(marked) = tx.rows(&sql).await {
             let _ = tx.commit().await;

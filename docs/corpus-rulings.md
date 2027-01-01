@@ -12960,3 +12960,9 @@ field could round by itself (half-up, unless `floor` or `ceil` is written).
 That was not ruled; the lead recommended against it because a wrong amount
 would be silent, and the owner took the narrower form. Pinned outcomes:
 `crates/ordo-conformance/tests/golden/money_outcomes.txt`.
+
+## A function called with a key older than the replay window runs again (2026-12-31)
+
+The ask: "A function is called again with a key first used over 24 h ago (the replay window). Should it run again, or be refused as already done?" The owner's answer on the board: "Run again." They marked the ask for a talk, then said in chat: "Go ahead and mark it as done."
+
+The lead's account, not the owner's words: a replay window means an answer is given again only inside it. Keeping every function key forever would grow the table without end, and the answers beside the keys are sealed data that every key rotation moves. The ruling covers functions only. Creating program writes and every platform op keep their key for good, with nothing sealed, and never run twice (PR 324). The window is the setting `ORDO_IDEMPOTENCY_WINDOW_SECS` (default 86400, 300 to 2592000).

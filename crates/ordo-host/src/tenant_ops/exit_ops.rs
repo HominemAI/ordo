@@ -946,13 +946,24 @@ impl ExitOps {
         .await
         .map_err(erase_refusal)?;
 
-        self.mark_registry_deleted(space, &registered, now).await;
+        let marked = self.mark_registry_deleted(space, &registered, now).await;
         // The calling spaces the space let in go with it
         // (`plan-federation-service-spaces.md` 3). A failure refuses
         // nothing: the erasure stands, and the door refuses a call to an
         // erased space whatever its list says.
         if let Err(e) = crate::space_grantees::forget(&self.pool, space).await {
             eprintln!("space {space}: erased, and its grantee list was not deleted ({e})");
+        }
+        // Where its attestations went, and what waited to go there. What a
+        // failure leaves, `tenant_erased::DeletedFinisher` removes, as it
+        // drops a database that is left.
+        let left = ordo_exec::webhook::forget(&self.pool, &ordo_commandlog::SpaceId(space.into()))
+            .await
+            .err();
+        if let Some(e) = &left {
+            eprintln!(
+                "space {space}: erased, and its attestation destination was not deleted yet ({e})"
+            );
         }
 
         self.record(
@@ -980,7 +991,19 @@ impl ExitOps {
             );
         }
 
-        Ok(deleted_answer(erased, database))
+        // A space the registry does not list as deleted is one the finisher
+        // never visits, and its id can be used again.
+        match left {
+            Some(e) if !marked => Err(ExecError::of_fault(
+                e.class(),
+                ErrorCode::Internal,
+                "the space is erased, and its attestation destination could not be removed. \
+                 Before this id is used again, remove it: `std.space.attestTo` with no \
+                 destination; the server log has the cause"
+                    .to_string(),
+            )),
+            _ => Ok(deleted_answer(erased, database)),
+        }
     }
 
     /// The registry row as it stands before the erasure, which may sweep
@@ -1001,20 +1024,26 @@ impl ExitOps {
     /// reaches it. The row stays: the id stays taken, and the deployment
     /// keeps the record that it was deleted. A failed write refuses
     /// nothing, as the announcement below: the erasure is done, and the
-    /// keys being gone already keeps the tenant from being served.
+    /// keys being gone already keeps the tenant from being served. Answers
+    /// whether the registry lists it as deleted.
     async fn mark_registry_deleted(
         &self,
         space: &str,
         registered: &Option<crate::tenants::Tenant>,
         now: u64,
-    ) {
-        if let Some(before) = registered {
-            if let Err(e) = crate::tenants::mark_deleted(&self.pool, before, now).await {
+    ) -> bool {
+        let Some(before) = registered else {
+            return false;
+        };
+        match crate::tenants::mark_deleted(&self.pool, before, now).await {
+            Ok(_) => true,
+            Err(e) => {
                 eprintln!(
                     "space {space}: erased, and the registry could not be marked deleted ({e}); \
                      it still lists the tenant as {}",
                     before.state.as_str()
                 );
+                false
             }
         }
     }

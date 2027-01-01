@@ -27,6 +27,7 @@ ordo-crypto = { path = "../ordo-crypto" }
 # `ordo-egress/tests/holds_nothing.rs` forbids.
 ordo-egress = { path = "../ordo-egress" }
 ordo-env = { path = "../ordo-env" }
+futures = "0.3"
 ordo-exec = { path = "../ordo-exec" }
 ordo-fault = { path = "../ordo-fault" }
 # The counters the drainers keep (`metrics::Metrics`).

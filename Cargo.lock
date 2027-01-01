@@ -1828,6 +1828,7 @@ name = "ordo-secstream"
 version = "0.5.2"
 dependencies = [
  "async-trait",
+ "futures",
  "ordo-api",
  "ordo-commandlog",
  "ordo-crypto",

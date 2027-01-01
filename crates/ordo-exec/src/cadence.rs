@@ -71,7 +71,7 @@ use std::time::Duration;
 use ordo_commandlog::{ChainHash, Checkpoint, CheckpointVerifier, SpaceId, Timestamp};
 use ordo_env::{BadSetting, Number, Unit};
 
-use crate::commandlog::{bytea_of, chain_hash_of};
+use crate::commandlog::{bytea_lit, bytea_of, chain_hash_of};
 use crate::undo::{self, CheckpointFailure, Checkpointed};
 use crate::{sql_lit, OpClass, Pool, PoolError};
 
@@ -484,6 +484,41 @@ pub async fn latest_attestation(
 /// and this is where silence is visible.
 pub async fn attestations(pool: &Pool, space: &SpaceId) -> Result<Vec<Attestation>, PoolError> {
     read(pool, space, "ORDER BY \"upto\"").await
+}
+
+/// The attestation at `upto` with `head`. Both, because a position can carry
+/// one from before a restore and one from after it.
+pub async fn attestation_at(
+    pool: &Pool,
+    space: &SpaceId,
+    upto: u64,
+    head: &ChainHash,
+) -> Result<Option<Attestation>, PoolError> {
+    let at = format!(
+        "AND \"upto\" = {upto} AND \"head\" = {}",
+        bytea_lit(&head.0)
+    );
+    Ok(read(pool, space, &at).await?.pop())
+}
+
+/// The next `n` attestations above `cursor`, oldest first. `after` is the
+/// last one of the page before.
+pub async fn attestations_after(
+    pool: &Pool,
+    space: &SpaceId,
+    cursor: u64,
+    after: Option<&Attestation>,
+    n: usize,
+) -> Result<Vec<Attestation>, PoolError> {
+    let past = after.map_or_else(String::new, |a| {
+        format!(
+            "AND (\"upto\", \"head\") > ({}, {})",
+            a.upto,
+            bytea_lit(&a.head.0)
+        )
+    });
+    let tail = format!("AND \"upto\" > {cursor} {past} ORDER BY \"upto\", \"head\" LIMIT {n}");
+    read(pool, space, &tail).await
 }
 
 async fn read(pool: &Pool, space: &SpaceId, tail: &str) -> Result<Vec<Attestation>, PoolError> {

@@ -70,8 +70,20 @@ impl Worker for DeletedFinisher {
             for tenant in &swept.dropped {
                 self.record(format!("deleted-tenant-database-dropped {tenant}"), now);
             }
-            self.aside
-                .keep(swept.failed.iter().map(|(t, _)| t.as_str()));
+            for tenant in &swept.destinations {
+                self.record(format!("deleted-tenant-destination-removed {tenant}"), now);
+            }
+            self.aside.keep(
+                swept
+                    .failed
+                    .iter()
+                    .chain(&swept.destinations_left)
+                    .map(|(t, _)| t.as_str()),
+            );
+            for (tenant, e) in &swept.destinations_left {
+                let why = format!("its attestation destination could not be removed yet: {e}");
+                self.aside.unreached(tenant, why, now);
+            }
             for (tenant, e) in &swept.failed {
                 if !self.aside.holds(tenant) {
                     let what = format!("deleted-tenant-database-not-dropped {tenant}");

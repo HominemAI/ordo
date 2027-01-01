@@ -164,6 +164,7 @@ impl<'a> Versions<'a> {
                     actor: String::new(),
                     cause: PinCause::Restore.as_str().to_string(),
                     at: 0,
+                    dropped: None,
                 },
             },
         })

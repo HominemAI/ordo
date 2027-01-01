@@ -504,8 +504,8 @@ impl CommandlogCheckpoint {
                     &self.witness,
                 )
                 .await
-                .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+                .map_err(WorkerError::of),
+                Err(e) => Err(WorkerError::from(e)),
             };
             match done {
                 Ok(_) => signed += 1,

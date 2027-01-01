@@ -127,6 +127,10 @@ pub const SECURITY_KEY_ID_ENV: &str = "ORDO_SECURITY_CHECKPOINT_KEY_ID";
 /// without also handing over the ability to forge.
 pub const SECURITY_PUBKEY_ENV: &str = "ORDO_SECURITY_CHECKPOINT_PUBKEY";
 
+/// The security stream's earlier public keys, as
+/// `ordo_commandlog::sign::EARLIER_PUBKEYS_ENV` is the command log's.
+pub const SECURITY_EARLIER_PUBKEYS_ENV: &str = "ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS";
+
 /// The security stream's checkpoint signer, from the deployment's own
 /// variables. Unset is a refusal, not a default — the same rule
 /// `Ed25519Signer::from_env` follows, for the same reason.
@@ -149,7 +153,11 @@ pub fn security_signer_from_env() -> Result<Ed25519Signer, SignerError> {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
             .map_err(|_| SignerError::BadKey("seed is not hexadecimal".into()))?;
     }
-    Ok(Ed25519Signer::from_seed(key_id, &seed))
+    Ok(
+        Ed25519Signer::from_seed(key_id, &seed).with_earlier(CheckpointVerifier::earlier_from_env(
+            SECURITY_EARLIER_PUBKEYS_ENV,
+        )?),
+    )
 }
 
 /// Append rejections.
@@ -445,11 +453,11 @@ impl StreamCheckpoint {
     /// same reason: without it a receiver handed key A's public bytes would
     /// accept a checkpoint that claims to be signed by B.
     pub fn verify(&self, verifier: &CheckpointVerifier) -> bool {
-        self.key_id == verifier.key_id()
-            && verifier.verify(
-                &StreamCheckpoint::signed_bytes(&self.scope, self.upto, self.head, self.at),
-                &self.signature,
-            )
+        verifier.verify_named(
+            &self.key_id,
+            &StreamCheckpoint::signed_bytes(&self.scope, self.upto, self.head, self.at),
+            &self.signature,
+        )
     }
 }
 

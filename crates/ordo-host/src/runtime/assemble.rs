@@ -17,8 +17,8 @@ use crate::serve::PlatformState;
 use super::access::SwappableAccess;
 use super::blob::{blob_needed, SharedSigner};
 use super::config::{
-    store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting, BootRefusal,
-    RuntimeConfig,
+    earlier_keys, store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding,
+    BlobRouting, BootRefusal, RuntimeConfig,
 };
 use super::credentials::{
     bucket_credentials_for_routing, buckets_wired, platform_specs, tenant_credentials,
@@ -1779,7 +1779,15 @@ async fn start_security_drain(
                 key.published()
             );
             cfg.security_checkpoint = true;
-            crate::secdrain::CheckpointSigner::Resolved(key.signer, key.source.word())
+            // A set key carries its earlier keys already; the made one is
+            // given them here, for a deployment that set a key before.
+            let signer = match key.source {
+                crate::security_key::KeySource::Set => key.signer,
+                _ => key
+                    .signer
+                    .with_earlier(earlier_keys(ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV)?),
+            };
+            crate::secdrain::CheckpointSigner::Resolved(Arc::new(signer), key.source.word())
         }
         Err(e) => {
             eprintln!("  security checkpoints are off: {e}");

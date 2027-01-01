@@ -995,8 +995,10 @@ impl std::fmt::Display for PruneRefusal {
             PruneRefusal::UnverifiedAnchor { upto, key_id } => write!(
                 f,
                 "refusing to prune to the checkpoint at position {upto}: it does not verify \
-                 under key `{key_id}`. Supply the key that signed it, or find out why the \
-                 deployment is holding a marker nobody can check — do not prune to it."
+                 under key `{key_id}`. Supply the key that signed it (an earlier signing key \
+                 of this deployment goes in {}), or find out why the deployment is holding a \
+                 marker nobody can check — do not prune to it.",
+                ordo_commandlog::sign::EARLIER_PUBKEYS_ENV
             ),
             PruneRefusal::UnanchoredBase { first_stored } => write!(
                 f,

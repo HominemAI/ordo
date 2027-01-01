@@ -80,6 +80,40 @@ A checkpoint is verified exactly like a layer-1 pin: obtain the public key, reco
 
 Checkpoint distribution (webhook, WORM storage, OpenTimestamps, etc.) is layer-2 and not part of this core contract. Checkpoints exist to let a client that stopped calling resume verification, or to feed an auditor who never called the platform at all.
 
+### Changing the key that signs checkpoints
+
+Before the change, note the old key's id and public key: `ORDO_CHECKPOINT_KEY_ID`
+and `ORDO_CHECKPOINT_PUBKEY`. `ordo checkpoint` prints both when it signs. Then,
+in one change to the deployment's settings:
+
+1. Set `ORDO_CHECKPOINT_KEY` to the new seed, `ORDO_CHECKPOINT_KEY_ID` to a new
+   id and `ORDO_CHECKPOINT_PUBKEY` to the new public key.
+2. Add the old key to `ORDO_CHECKPOINT_EARLIER_PUBKEYS`, as
+   `<key id>:<public key hex>`. Separate several with commas.
+3. Restart.
+
+The next checkpoint in each space goes on from the last one the old key signed.
+Without step 2 it is refused in every space that has a checkpoint, and the
+refusal names the key and the setting.
+
+- **The old public key only verifies.** The old seed is not needed again. Destroy it.
+- **Keep the old public key as long as you keep a checkpoint it signed.** A
+  space with no writes since the change still has the old key's checkpoint as
+  its newest. Old checkpoints are never signed again under the new key.
+- **If the old seed leaked**, whoever has it and can also write to the database
+  can make a checkpoint this deployment accepts, for as long as the key is
+  listed. Remove it once no space needs it.
+- **A key that is not listed is refused**, on signing, on pruning and by
+  `ordo verify`. Ordo never passes over a checkpoint it cannot check.
+- **Receivers of attestations** need the new public key from the day of the change.
+
+`ordo verify` reads the same settings. Elsewhere, pass both keys. The flags
+repeat and pair up in order:
+
+```
+ordo verify --direct --space spc_7kq --key-id chk-2027 --public-key <new hex> --key-id chk-2026 --public-key <old hex>
+```
+
 ---
 
 ## Reverting a Write
@@ -269,6 +303,17 @@ rather than unimplemented. A rotation that could restate the past would make
 the new key retroactive authority over the old record, exactly the property
 the separate key exists to deny. Keep the old public key as long as you keep
 the markers it signed; it verifies history and can sign nothing.
+
+**Name the old key to the deployment too**, in
+`ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS`, as `<key id>:<public key hex>`,
+separated by commas. The deployment checks the last marker before it signs the
+next one. Without the old key it refuses to sign a stream that was pruned, or
+one with no entry since the last marker, and it cannot see that entries were
+removed from the end before the change. This holds for a key made at first boot
+that you replace with your own: its pair is in the boot log and on
+`/health/deep`. `ordo verify` reads the same setting when no key flag is given.
+The steps are those of "Changing the key that signs checkpoints" above, with
+the `ORDO_SECURITY_` settings.
 
 ### What signs the marker
 

@@ -61,6 +61,12 @@ use ed25519_dalek::{Signature, Signer as DalekSigner, SigningKey, Verifier, Veri
 
 use crate::store::{Checkpoint, Signer};
 
+/// The command log's earlier public keys: `id:hex`, separated by commas.
+///
+/// The signing key checks the checkpoint before the one it signs, so after a
+/// key change it needs the public half of the key that signed that one.
+pub const EARLIER_PUBKEYS_ENV: &str = "ORDO_CHECKPOINT_EARLIER_PUBKEYS";
+
 /// Refusals from key loading. Deliberately shapeless about *why* a seed was
 /// rejected beyond its length — the operator gets the length, an attacker
 /// gets nothing they did not already supply.
@@ -92,6 +98,9 @@ impl std::error::Error for SignerError {}
 pub struct Ed25519Signer {
     key_id: String,
     signing: SigningKey,
+    /// The public keys this deployment signed with before. They verify what
+    /// is already stored and sign nothing.
+    earlier: Vec<CheckpointVerifier>,
 }
 
 impl Ed25519Signer {
@@ -102,7 +111,15 @@ impl Ed25519Signer {
         Ed25519Signer {
             key_id: key_id.into(),
             signing: SigningKey::from_bytes(seed),
+            earlier: Vec::new(),
         }
+    }
+
+    /// The same signer, whose [`verifier`](Self::verifier) also accepts what
+    /// these earlier keys signed.
+    pub fn with_earlier(mut self, keys: Vec<CheckpointVerifier>) -> Ed25519Signer {
+        self.earlier.extend(keys);
+        self
     }
 
     /// Read the seed from `ORDO_CHECKPOINT_KEY` (64 hex chars) and the key
@@ -119,15 +136,18 @@ impl Ed25519Signer {
         let seed = seed_from_hex(&hex)?;
         let key_id = std::env::var("ORDO_CHECKPOINT_KEY_ID")
             .map_err(|_| SignerError::Missing("ORDO_CHECKPOINT_KEY_ID".into()))?;
-        Ok(Ed25519Signer::from_seed(key_id, &seed))
+        Ok(Ed25519Signer::from_seed(key_id, &seed)
+            .with_earlier(CheckpointVerifier::earlier_from_env(EARLIER_PUBKEYS_ENV)?))
     }
 
     /// The public half, as a receiver would hold it. This is the only key
-    /// material that ever leaves, and it is meant to.
+    /// material that ever leaves, and it is meant to. It accepts the earlier
+    /// keys too, so this deployment's own checks hold across a key change.
     pub fn verifier(&self) -> CheckpointVerifier {
         CheckpointVerifier {
             key_id: self.key_id.clone(),
             verifying: self.signing.verifying_key(),
+            earlier: self.earlier.clone(),
         }
     }
 }
@@ -155,10 +175,17 @@ impl Signer for Ed25519Signer {
 
 /// The verifying half: a key id and 32 public bytes. Everything a receiver
 /// needs, and nothing that could sign.
+///
+/// It may hold **earlier** keys beside the current one, so that what a
+/// deployment signed before it changed its key still verifies. Both signed
+/// logs are checked through this one type. A signature is checked only under
+/// a key held for the id it names ([`verify_named`](Self::verify_named)), and
+/// one naming an id that is not held is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointVerifier {
     key_id: String,
     verifying: VerifyingKey,
+    earlier: Vec<CheckpointVerifier>,
 }
 
 impl CheckpointVerifier {
@@ -174,11 +201,80 @@ impl CheckpointVerifier {
         Ok(CheckpointVerifier {
             key_id: key_id.into(),
             verifying,
+            earlier: Vec::new(),
         })
     }
 
+    /// One verifier over several keys, the first the current one. `None` for
+    /// no keys.
+    pub fn of(keys: Vec<CheckpointVerifier>) -> Option<CheckpointVerifier> {
+        let mut keys = keys.into_iter();
+        let current = keys.next()?;
+        Some(current.with_earlier(keys.collect()))
+    }
+
+    /// The same verifier, accepting these earlier keys too.
+    pub fn with_earlier(mut self, keys: Vec<CheckpointVerifier>) -> CheckpointVerifier {
+        self.earlier.extend(keys);
+        self
+    }
+
+    /// The earlier public keys the setting `var` names. Unset is none.
+    pub fn earlier_from_env(var: &str) -> Result<Vec<CheckpointVerifier>, SignerError> {
+        CheckpointVerifier::earlier_from(var, &ordo_env::text(var).unwrap_or_default())
+    }
+
+    /// [`earlier_from_env`](Self::earlier_from_env) over a value already
+    /// read: `id:hex`, separated by commas. An entry that does not read is
+    /// refused, naming the setting: skipping it would stop the signing later,
+    /// with the reason lost.
+    pub fn earlier_from(var: &str, text: &str) -> Result<Vec<CheckpointVerifier>, SignerError> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|entry| {
+                let (id, hex) = entry
+                    .rsplit_once(':')
+                    .map(|(id, hex)| (id.trim(), hex))
+                    .filter(|(id, _)| !id.is_empty())
+                    .ok_or_else(|| {
+                        SignerError::BadKey(format!(
+                            "{var} takes `<key id>:<public key hex>`, separated by commas, and \
+                             `{entry}` is not that"
+                        ))
+                    })?;
+                CheckpointVerifier::from_public_hex(id, hex)
+                    .map_err(|e| SignerError::BadKey(format!("{var}, key `{id}`: {e}")))
+            })
+            .collect()
+    }
+
+    /// The current key's id.
     pub fn key_id(&self) -> &str {
         &self.key_id
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &CheckpointVerifier> {
+        std::iter::once(self).chain(&self.earlier)
+    }
+
+    /// Every id held, the current one first.
+    pub fn key_ids(&self) -> Vec<&str> {
+        self.keys().map(|k| k.key_id.as_str()).collect()
+    }
+
+    /// Whether a key is held for `key_id`. A signature naming one that is not
+    /// cannot be read, which is a different finding from a wrong one.
+    pub fn holds(&self, key_id: &str) -> bool {
+        self.keys().any(|k| k.key_id == key_id)
+    }
+
+    /// Check a signature that says `key_id` made it, under the key held for
+    /// that id and no other. Two keys held under one id are both that id's: a
+    /// deployment may have changed its key and kept the id.
+    pub fn verify_named(&self, key_id: &str, bytes: &[u8], signature: &[u8]) -> bool {
+        self.keys()
+            .any(|k| k.key_id == key_id && k.verify(bytes, signature))
     }
 
     /// The published form — what goes in a key-discovery document.
@@ -186,7 +282,7 @@ impl CheckpointVerifier {
         hex_of(self.verifying.as_bytes())
     }
 
-    /// Raw signature check over arbitrary bytes.
+    /// Raw signature check over arbitrary bytes, under the current key.
     pub fn verify(&self, bytes: &[u8], signature: &[u8]) -> bool {
         let Ok(sig) = <[u8; 64]>::try_from(signature) else {
             return false;
@@ -196,7 +292,7 @@ impl CheckpointVerifier {
             .is_ok()
     }
 
-    /// Check a checkpoint end to end: the key it names must be the key we
+    /// Check a checkpoint end to end: the key it names must be one we
     /// hold, and the signature must cover the space, position, head and
     /// instant it claims.
     ///
@@ -206,11 +302,11 @@ impl CheckpointVerifier {
     /// marker the moment it happened to be handed A's public key. Key
     /// discovery is part of verification, so the binding is checked here.
     pub fn verify_checkpoint(&self, cp: &Checkpoint) -> bool {
-        cp.key_id == self.key_id
-            && self.verify(
-                &Checkpoint::signed_bytes(&cp.space, cp.upto, cp.head, cp.at),
-                &cp.signature,
-            )
+        self.verify_named(
+            &cp.key_id,
+            &Checkpoint::signed_bytes(&cp.space, cp.upto, cp.head, cp.at),
+            &cp.signature,
+        )
     }
 }
 

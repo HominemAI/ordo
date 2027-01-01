@@ -166,6 +166,6 @@ pub use recorder::{
 pub use store::{
     check_prune, checkpoint, checkpoint_at, prune_to_checkpoint, security_signer_from_env,
     verifiable_from, InMemorySecurityStore, Retention, SecurityStore, StreamCheckpoint,
-    StreamError, DEPLOYMENT_RETENTION_DAYS, DEPLOYMENT_RETENTION_DAYS_ENV, SECURITY_KEY_ENV,
-    SECURITY_KEY_ID_ENV, SECURITY_PUBKEY_ENV,
+    StreamError, DEPLOYMENT_RETENTION_DAYS, DEPLOYMENT_RETENTION_DAYS_ENV,
+    SECURITY_EARLIER_PUBKEYS_ENV, SECURITY_KEY_ENV, SECURITY_KEY_ID_ENV, SECURITY_PUBKEY_ENV,
 };

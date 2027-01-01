@@ -381,14 +381,14 @@ pub fn verify_proof(
         let Some(trusted) = trusted else { continue };
         let at = m["at"].as_u64().unwrap_or(0);
         let key_id = m["keyId"].as_str().unwrap_or("");
-        if key_id != trusted.key_id() {
+        if !trusted.holds(key_id) {
             findings.push(Finding::new(
                 "signature",
                 format!(
                     "marker {i} is signed by key `{key_id}` and you supplied `{}`. A \
                      record signed by a key you do not trust is not evidence, however \
                      valid its signature.",
-                    trusted.key_id()
+                    trusted.key_ids().join("`, `")
                 ),
             ));
             continue;
@@ -404,7 +404,7 @@ pub fn verify_proof(
         // checkpoint and an attestation share. One verifier, both artifacts,
         // which is what §7's documentation obligations require.
         let bytes = ordo_commandlog::Checkpoint::signed_bytes(&sid, upto, mhead, Timestamp(at));
-        if trusted.verify(&bytes, &sig) {
+        if trusted.verify_named(key_id, &bytes, &sig) {
             verified += 1;
         } else {
             findings.push(Finding::new(
@@ -412,7 +412,7 @@ pub fn verify_proof(
                 format!(
                     "the {} at position {upto} does not verify under key `{}`",
                     m["kind"].as_str().unwrap_or("marker"),
-                    trusted.key_id()
+                    key_id
                 ),
             ));
         }

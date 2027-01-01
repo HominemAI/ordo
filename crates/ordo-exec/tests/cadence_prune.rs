@@ -603,6 +603,50 @@ async fn a_prune_refuses_an_anchor_that_does_not_verify() {
     assert_eq!(count(&pool, "$commandlog").await, 6, "nothing was deleted");
 }
 
+/// A cut from one key's checkpoint to the next one's needs both keys, and the
+/// verifier holding them checks each under its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prune_crosses_a_changed_signing_key() {
+    let pool = fresh("ordo_5f_prune_key_change").await;
+    let policy = LogPolicy {
+        undo_horizon: Duration::from_secs(10),
+        ..LogPolicy::DEFAULT
+    };
+    let next = Ed25519Signer::from_seed("chain-key-2027", &[12u8; 32]);
+    let both = next.verifier().with_earlier(vec![signer().verifier()]);
+    append_n(&pool, 3, 1_000).await;
+    checkpoint(&pool, 1_100).await;
+    append_n2(&pool, 3..5, 1_200).await;
+    prune::prune(&pool, &space(), &both, &policy, 9_999_999)
+        .await
+        .expect("cut to the earlier key's checkpoint");
+    cadence::checkpoint_due(
+        &pool,
+        &space(),
+        &next.with_earlier(vec![signer().verifier()]),
+        Timestamp(1_300),
+        &Witness::new(pool.clone()),
+    )
+    .await
+    .expect("the new key signs a pruned log");
+    append_n2(&pool, 5..7, 1_400).await;
+
+    let new =
+        ordo_commandlog::CheckpointVerifier::from_public_hex("chain-key-2027", &both.public_hex())
+            .unwrap();
+    let e = prune::prune(&pool, &space(), &new, &policy, 9_999_999)
+        .await
+        .expect_err("the log begins at a checkpoint this key did not sign");
+    assert!(
+        matches!(e, PruneRefusal::UnverifiedAnchor { upto: 3, .. }),
+        "{e}"
+    );
+    prune::prune(&pool, &space(), &both, &policy, 9_999_999)
+        .await
+        .expect("both keys");
+    assert_eq!(count(&pool, "$commandlog").await, 2);
+}
+
 /// Deleting a tampered prefix destroys the only evidence it was tampered
 /// with, so the prune verifies what it is about to remove and refuses.
 #[tokio::test(flavor = "multi_thread")]

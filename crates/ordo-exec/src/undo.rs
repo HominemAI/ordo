@@ -969,6 +969,9 @@ pub enum VerifyFailure {
     UnverifiedCheckpoint {
         upto: u64,
         key_id: String,
+        /// Whether a key was supplied for `key_id`. `false` is a key nobody
+        /// named, which an earlier signing key left out looks like.
+        supplied: bool,
     },
     /// The chain does not start where it must and no anchor was supplied —
     /// the prefix was pruned (lawfully) or dropped (not), and from genesis
@@ -1006,11 +1009,28 @@ impl std::fmt::Display for VerifyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VerifyFailure::Tamper(t) => write!(f, "{t}"),
-            VerifyFailure::UnverifiedCheckpoint { upto, key_id } => write!(
-                f,
-                "the stored checkpoint at position {upto} does not verify under key `{key_id}` \
-                 — it is not an anchor, and a suffix verified against it would prove nothing"
-            ),
+            VerifyFailure::UnverifiedCheckpoint {
+                upto,
+                key_id,
+                supplied,
+            } => {
+                write!(
+                    f,
+                    "the stored checkpoint at position {upto} does not verify under key \
+                     `{key_id}` — it is not an anchor, and a suffix verified against it would \
+                     prove nothing"
+                )?;
+                if !supplied {
+                    write!(
+                        f,
+                        ". No public key was supplied for `{key_id}`. If this deployment signed \
+                         with it before its key was changed, add `{key_id}:<public key>` to {} \
+                         (`ordo verify` also takes it as one more --key-id and --public-key)",
+                        ordo_commandlog::sign::EARLIER_PUBKEYS_ENV
+                    )?;
+                }
+                Ok(())
+            }
             VerifyFailure::PrefixMissing { first_stored } => write!(
                 f,
                 "the chain's first stored entry is {first_stored}, not 0 — verify from a signed \
@@ -1065,6 +1085,8 @@ impl std::error::Error for VerifyFailure {
 ///
 /// An agreeing checkpoint whose signature does not verify is still
 /// `UnverifiedCheckpoint`: agreement is about position, not authority.
+/// `verifier` may hold the deployment's earlier keys too; a checkpoint naming
+/// a key it does not hold is refused, never passed over for an older one.
 pub async fn choose_anchor(
     db: Db<'_>,
     space: &SpaceId,
@@ -1095,6 +1117,7 @@ pub async fn choose_anchor(
     if !v.verify_checkpoint(&cp) {
         return Err(VerifyFailure::UnverifiedCheckpoint {
             upto: cp.upto,
+            supplied: v.holds(&cp.key_id),
             key_id: cp.key_id.clone(),
         });
     }
@@ -1506,7 +1529,9 @@ pub async fn sign_checkpoint(
 
     // The signer verifies through its own public half, so a checkpointer
     // can check the previous marker without any extra configuration —
-    // and a marker it cannot check is not used as an anchor.
+    // and a marker it cannot check is not used as an anchor. The earlier
+    // keys the signer was given are in it, so a changed key goes on from the
+    // checkpoint the last one signed.
     let verifier = signer.verifier();
     let (anchor, anchor_hash) = choose_anchor(db, space, Some(&verifier))
         .await

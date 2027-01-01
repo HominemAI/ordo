@@ -1742,3 +1742,46 @@ fn the_backfill_row_hash_is_chained_and_sees_every_part() {
     let b = h(&a, "spc_01", "n2", Some("x"));
     assert_ne!(b, h(&z, "spc_01", "n2", Some("x")));
 }
+
+/// A verifier holding an earlier key checks each signature under the key its
+/// id names, and refuses an id it does not hold.
+#[test]
+fn a_verifier_with_earlier_keys_binds_each_signature_to_the_id_it_names() {
+    use crate::sign::Ed25519Signer;
+    use crate::store::Signer as _;
+    let old = Ed25519Signer::from_seed("k1", &[1u8; 32]);
+    let new = Ed25519Signer::from_seed("k2", &[2u8; 32]);
+    let v = new.verifier().with_earlier(vec![old.verifier()]);
+    assert_eq!(v.key_ids(), ["k2", "k1"], "the current one first");
+    let (by_old, by_new) = (old.sign(b"head"), new.sign(b"head"));
+    assert!(v.verify_named("k1", b"head", &by_old));
+    assert!(v.verify_named("k2", b"head", &by_new));
+    assert!(!v.verify_named("k2", b"head", &by_old), "k1 signed it");
+    assert!(!v.verify_named("k1", b"head", &by_new), "k2 signed it");
+    assert!(!v.verify_named("k3", b"head", &by_old), "k3 is not held");
+    assert!(!v.holds("k3"));
+    assert!(!new.verifier().verify_named("k1", b"head", &by_old));
+
+    // A key changed under the same id.
+    let same = Ed25519Signer::from_seed("k1", &[3u8; 32]);
+    let v = same.verifier().with_earlier(vec![old.verifier()]);
+    assert!(v.verify_named("k1", b"head", &by_old));
+    assert!(v.verify_named("k1", b"head", &same.sign(b"head")));
+}
+
+#[test]
+fn the_earlier_keys_setting_reads_pairs_and_refuses_the_rest_by_name() {
+    use crate::sign::{CheckpointVerifier, Ed25519Signer};
+    let read = |text: &str| CheckpointVerifier::earlier_from("THE_SETTING", text);
+    let (a, b) = (
+        Ed25519Signer::from_seed("k:1", &[1u8; 32]).verifier(),
+        Ed25519Signer::from_seed("k2", &[2u8; 32]).verifier(),
+    );
+    let text = format!("k:1:{}, k2:{},", a.public_hex(), b.public_hex());
+    assert_eq!(read(&text), Ok(vec![a, b]));
+    assert_eq!(read(""), Ok(vec![]));
+    for bad in ["k1", ":beef", "k1:beef", "k1=00"] {
+        let e = read(bad).expect_err(bad).to_string();
+        assert!(e.contains("THE_SETTING"), "{e}");
+    }
+}

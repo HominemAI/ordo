@@ -12966,3 +12966,17 @@ would be silent, and the owner took the narrower form. Pinned outcomes:
 The ask: "A function is called again with a key first used over 24 h ago (the replay window). Should it run again, or be refused as already done?" The owner's answer on the board: "Run again." They marked the ask for a talk, then said in chat: "Go ahead and mark it as done."
 
 The lead's account, not the owner's words: a replay window means an answer is given again only inside it. Keeping every function key forever would grow the table without end, and the answers beside the keys are sealed data that every key rotation moves. The ruling covers functions only. Creating program writes and every platform op keep their key for good, with nothing sealed, and never run twice (PR 324). The window is the setting `ORDO_IDEMPOTENCY_WINDOW_SECS` (default 86400, 300 to 2592000).
+
+## The repeated-request key is stored as a plain hash with a version marker (2027-01-01)
+
+The ask: "Should Ordo store a SHA-256 of the repeated-request key, with a version marker on each row, in place of the key's text?" The owner's answer on the board: "is this a plain hash? If so yes go ahead. If not then it seems you may be at odds with what we just spoke about."
+
+It is a plain hash: SHA-256 with no key. In chat the same day the owner said: "we live in an age where credentials may frequently need to be rotated, so we need to work preemptivley on allowing that to be a "streamlined" no-think process", and of the version marker: "But if the hash had ti be changed... We would have a way to rotate it and prevent duplicate writes."
+
+The lead's account, not the owner's words: a plain hash gives every key a 32 byte index entry, keeps no key text at rest, and is untouched by any key rotation. The marker lets the hash change later: a lookup tries the current version and the older ones, so a request sent again still finds its row. Rows written before the change are hashed in place at upgrade. A hash keyed by the tenant's key was not chosen: rows kept for good would stop matching when that key rotates or is destroyed. The keyed hash for the payload fingerprint is still open on the task `stripped-answer-rows-keep-a-payload-hash`.
+
+## Every credential Ordo manages has a known way to rotate it (2027-01-01)
+
+The ask: "Should an agent list every credential in Ordo with how it rotates today, and what breaks when it does?" The owner's answer on the board: "Yes - but One step may be a little extreme in explanation as maybe only a part of the system needs credentials - but yes ideally credentials can easily be rotated with a singular tool, or each service (ordo) managed credential should be a "runbook" on how to rotate.  It should not be a question on how when a app dev realizes there was a breach and needs to rotate but doesnt know how."
+
+The lead's account, not the owner's words: the aim is one tool, or a runbook per credential, so that an app developer who learns of a breach knows at once how to rotate. The audit is read-only and builds nothing. The second ask on the task `every-credential-can-be-rotated-in`, a review rule for new pull requests, is not ruled.

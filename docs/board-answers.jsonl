@@ -2347,3 +2347,4 @@
 {"seq": 2350, "item": "stored-answers-are-never-deleted", "ask": 1, "at": "2027-01-01T01:11:14Z", "status": "open", "text": "Run again.", "source": "page", "read": true}
 {"seq": 2351, "item": "stored-answers-are-never-deleted", "ask": 1, "at": "2026-12-31", "status": "decided", "text": "Run again.", "source": "record", "read": true}
 {"seq": 2352, "item": "ordo-ops-shows-management-ops", "ask": 0, "at": "2026-12-31", "status": "decided", "text": "Yes management would be nice for agentic management later on. Put it on the  roadmap", "source": "record", "read": true}
+{"seq": 2353, "item": "stripped-answer-rows-keep-a-payload-hash", "ask": 1, "at": "2027-01-01T07:28:16Z", "status": "open", "text": "explain what do you mean by key in this case.  How it is used, why it is used what if it changes, algorithms etc..", "source": "page", "read": false}

@@ -2,8 +2,8 @@
 //! shows a deployment owner (`docs/plan-host-jobs.md` C9).
 //!
 //! Kept beside the jobs and not in the page, so a new job brings its words
-//! with it: `every_job_has_its_words` fails for one that does not. They are
-//! put into the health answer, and never into a replica's row.
+//! with it: `without_a_run_handler_the_runner_does_not_start` in
+//! `tests/supervisor.rs` fails for one that does not. They are put into the health answer, and never into a replica's row.
 
 /// What a job does, and what has stopped while it does not work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

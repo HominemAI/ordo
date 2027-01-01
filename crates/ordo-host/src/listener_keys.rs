@@ -48,6 +48,14 @@ impl<'a> Woken<'a> {
             Woken::Function(f) => &f.name.name,
         }
     }
+
+    /// Whether the app developer has it run in a paused tenant too.
+    pub fn nopause(&self) -> bool {
+        match self {
+            Woken::Routine(r) => r.flags.nopause,
+            Woken::Function(f) => f.nopause,
+        }
+    }
 }
 
 /// The routine, or else the triggered function, of `schema` that runs for

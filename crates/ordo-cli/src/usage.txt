@@ -487,7 +487,8 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
                           --host <h> --home <s>
       queue a run that gave up (a dead letter) again, or every one of a
       routine, with all its attempts. It keeps its key, so it commits once
-      whoever else replays it. Refused while the space is paused, and when
+      whoever else replays it. Refused while the space is paused, unless
+      the routine says nopause, and when
       its version does not declare the routine: the dead letter stays. Who
       replayed it is recorded in the space's and the deployment's security
       streams. The deployment caps one call at ORDO_TRIGGERS_REPLAY_ROWS.

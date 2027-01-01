@@ -1,4 +1,4 @@
-//! `ordo triggers` — see the listener cursors a space holds, retire one, look
+//! `ordo triggers`: see the listener cursors a space holds, retire one, look
 //! a run up by its key, and replay the runs that gave up.
 //!
 //! ```text

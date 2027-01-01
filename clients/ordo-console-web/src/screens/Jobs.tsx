@@ -56,6 +56,8 @@ const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? on
 /** Health counts the deployment as degraded for these, and not for 1 failure. */
 const keepsFailing = (j: Job) => j.state === 'quarantined' || j.state === 'stopped' || (j.tenants ?? 0) > 0;
 const allOf = (r: Replica) => r.jobs?.all ?? [];
+/** Whether it says how its jobs do. One that does not is never counted as well. */
+const reports = (r: Replica) => allOf(r).length > 0;
 
 function pill(j: Job): string {
   if (keepsFailing(j)) return 'pill pill-held';
@@ -144,7 +146,7 @@ function Row({ job: j }: { job: Job }) {
 function ReplicaJobs({ replica: r }: { replica: Replica }) {
   const jobs = allOf(r);
   const bad = jobs.filter(keepsFailing).length;
-  const words = r.jobs ? `${count(jobs.length, 'job')}, ${bad === 0 ? 'none keeps failing' : `${bad} failing`}` : 'says nothing of its jobs';
+  const words = reports(r) ? `${count(jobs.length, 'job')}, ${bad === 0 ? 'none keeps failing' : `${bad} failing`}` : 'not reporting its jobs';
   return (
     <details className="logs" open={bad > 0}>
       <summary>
@@ -199,6 +201,8 @@ export function Jobs(props: { health: JobsHealth }) {
   const bad = all.flatMap((r) => allOf(r).filter(keepsFailing).map((job) => ({ node: r.node, job })));
   const again = all.flatMap(allOf).filter((j) => j.state === 'retrying' && !keepsFailing(j)).length;
   const settling = all.flatMap(allOf).filter((j) => j.settles_at_secs && !keepsFailing(j)).length;
+  const told = all.filter(reports).length;
+  const silent = all.length - told;
   const off = Object.entries(workers ?? {}).filter(([, w]) => w.enabled === false && !w.quarantined);
   return (
     <section aria-labelledby="jobs-heading">
@@ -208,9 +212,10 @@ export function Jobs(props: { health: JobsHealth }) {
       )}
       {replicas !== null && (
         <p role="status">
-          {all.length === 0 && 'No replica has reported its jobs yet.'}
-          {all.length > 0 && bad.length === 0 && `No job keeps failing on ${count(all.length, 'replica')}.`}
+          {told === 0 && 'No replica has reported its jobs yet.'}
+          {told > 0 && bad.length === 0 && `No job keeps failing on ${count(told, 'replica')}.`}
           {bad.length > 0 && `${count(bad.length, 'job')} ${bad.length === 1 ? 'keeps' : 'keep'} failing. The deployment goes on serving.`}
+          {told > 0 && silent > 0 && ` ${count(silent, 'replica')} ${silent === 1 ? 'is' : 'are'} not reporting.`}
           {again > 0 && ` ${count(again, 'job')} failed a moment ago and ${again === 1 ? 'tries' : 'try'} again by ${again === 1 ? 'itself' : 'themselves'}.`}
           {settling > 0 && ` ${count(settling, 'job')} ${settling === 1 ? 'works' : 'work'} again. The deep check says degraded until that has lasted.`}
         </p>

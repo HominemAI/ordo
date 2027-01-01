@@ -1453,13 +1453,13 @@ impl RoutineRunner {
         &self,
         run: &Run,
         pool: &Pool,
-        name: &str,
-        nopause: bool,
+        woken: Woken<'_>,
         now: u64,
     ) -> Result<Option<Ran>, ordo_fault::Fail> {
-        if nopause || self.spaces.paused_record(&run.space.0).is_none() {
+        if crate::pause::held_run(&self.spaces, &run.space.0, woken).is_ok() {
             return Ok(None);
         }
+        let name = woken.name();
         eprintln!(
             "routine {name}: skipped in tenant {}: the tenant is paused (run {})",
             run.space.0, run.run_key
@@ -1516,9 +1516,9 @@ impl RoutineRunner {
         let now = clock();
         let woken = woken_by(schema, &run.listener);
         // A triggered function (increment 5): the same gate, then its run.
-        if let Some(Woken::Function(f)) = woken {
+        if let Some(function @ Woken::Function(f)) = woken {
             let name = f.name.name.clone();
-            if let Some(ran) = self.skip_paused(run, pool, &name, f.nopause, now).await? {
+            if let Some(ran) = self.skip_paused(run, pool, function, now).await? {
                 return Ok(ran);
             }
             // Not yet, and not the run's failure: it waits and is spared.
@@ -1547,7 +1547,7 @@ impl RoutineRunner {
         let routine = routine.clone();
         let name = routine.name.name.clone();
         if let Some(ran) = self
-            .skip_paused(run, pool, &name, routine.flags.nopause, now)
+            .skip_paused(run, pool, Woken::Routine(&routine), now)
             .await?
         {
             return Ok(ran);

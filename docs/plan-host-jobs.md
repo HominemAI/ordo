@@ -267,10 +267,11 @@ As built.
 - Replay, built 2026-12-31: `std.deployment.replayDeadLetters($tenant, $run?, $routine?)`, and `ordo triggers replay`. The dead letter is deleted and the run queued again in 1 transaction, so 2 callers queue it once.
   - The run keeps its key, and so the correlation of its entry. The chain refuses a second commit under it.
   - It gets all its attempts and rounds again. If it gives up again, its dead letter counts the attempts before the replay too.
-  - Refused while the tenant is paused, and when the tenant's version does not declare the routine. The dead letter stays.
+  - Refused while the tenant is paused, unless the routine says `nopause`, and when the tenant's version does not declare the routine. The dead letter stays.
   - A routine whose trigger changed is no longer woken by the old one. Its dead letters from then are left, and the answer counts them as `otherTrigger`.
   - 1 call queues at most `ORDO_TRIGGERS_REPLAY_ROWS` (100, 1 to 1000), the oldest first. `left` says how many remain.
-  - Recorded once for each dead letter, in the deployment's security stream (in the same transaction) and in the tenant's: `dead-letter-replayed`.
+  - A pause or a version change after the run was queued still skips it, as any queued run. The letter is gone by then. `$routineskips` keeps the key.
+  - Recorded once for each dead letter, with the reason it gave up, in the deployment's security stream (in the same transaction) and in the tenant's: `dead-letter-replayed`.
   - Dead letters of attestation deliveries (`$attestdeadletters`) have no replay.
   - Drain work needs none: the cursor did not move, so C2 and C3 resume it.
   - Files: `ordo-exec/src/triggers.rs`, `ordo-host/src/command_log_ops.rs`, `ordo-host/src/routines.rs`, `ordo-cli/src/triggers.rs`.

@@ -1559,6 +1559,11 @@ COMMITTED  at index 41, 2026-12-26 02:00:01Z, by routine:sweep@4f1c2a
 - `group` is the correlation of the run's entry. `ordo revert --space <tenant> --group` takes it.
 - A run that changed nothing, or was skipped or missed, has no entry and reads `NOT FOUND`. `$routineskips` has the skipped, missed and late ones. So does a run from a version before the key was in the log. In a log with pruned entries the answer is `CANNOT TELL`.
 - An entry a newer Ordo wrote is found by its correlation. The answer is `COMMITTED` with the index. Its time and actor are not read.
+- A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.
+- A function's run that reads `DEAD-LETTERED` keeps what its ops wrote before it failed.
+- A key an older version made, `b-<listener>-<second>:...` with no uuid, can name 2 runs. Its entry does not carry it, and the answer is `CANNOT TELL`.
+- The server finds the space's database, and the one its runs are queued in.
+- The command reads only.
 
 ## Running a Dead-lettered Run Again
 
@@ -1578,21 +1583,17 @@ ordo triggers replay --space myspace --routine sweep \
 
 - The run is queued at once and has all its attempts again. `ordo triggers show` says how it ended.
 - It runs once, also when 2 people replay it at the same time. The second is told that there is no such dead letter.
-- A run that gives up again is a dead letter again. Its count has the attempts from before the replay too.
+- A run that gives up again is a dead letter again. Its count has the attempts from before the replay too. Its reason is the new one. The first reason is in the security record of the replay.
+- **A replayed run can still be skipped.** If the space is paused, or moved to a version without the routine, after the run was queued and before it begins, the run is finished and not run. The dead letter and what the run carried are gone. `$routineskips` keeps its key.
 - **A backend function is at least once.** What it did before it gave up is not taken back, and a replay does it again.
 - One call queues at most `ORDO_TRIGGERS_REPLAY_ROWS` runs, 100 by default, the oldest first. The answer says how many are left. Run it again for those.
 
 It is refused, and the dead letter stays, in these cases:
 
-- The space is paused. Resume it first.
+- The space is paused. Resume it first. A routine or function marked `nopause` runs in a paused space, so its dead letters are replayed there.
 - The space's version does not declare the routine. The message names the version. Apply a version that has it, or leave the dead letter.
 - The routine is there and its trigger has changed since. Nothing would wake it the old way.
 
-**The record.** Each replay is `dead-letter-replayed` in the space's security stream and in the deployment's: who asked, when, and the run's key. A refused one is recorded too. Whether the run then committed is in the command log.
+**The record.** Each replay is `dead-letter-replayed` in the space's security stream and in the deployment's: who asked, when, the run's key and the reason it had given up. A refused one is recorded too, with `result=refused`, or `result=failed` when a database did not answer. When the space is unknown or its database cannot be found, only the deployment's stream has it. Not recorded: a call the door refused, and one that names neither a run nor a routine, or both. Whether the run then committed is in the command log.
 
 It needs the deployment owner and a reauth, as retiring a listener does. `/health/deep` has the newest dead letters of the deployment's own space under `supervisor.dead_letters`. A tenant's are in the service log, by key.
-- A function's run is told apart for as long as its record is kept (`ORDO_FN_RUN_RETENTION_DAYS`). After that it reads `NOT FOUND`.
-- A function's run that reads `DEAD-LETTERED` keeps what its ops wrote before it failed.
-- A key an older version made, `b-<listener>-<second>:...` with no uuid, can name 2 runs. Its entry does not carry it, and the answer is `CANNOT TELL`.
-- The server finds the space's database, and the one its runs are queued in.
-- The command reads only.

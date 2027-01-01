@@ -173,6 +173,20 @@ pub fn held(spaces: &Spaces, space: &str) -> Result<(), ExecError> {
     }
 }
 
+/// The pause gate for a queued run of `woken`: [`held`], unless it says
+/// `nopause`. Asked when the run is taken, and before a dead letter is made a
+/// run again.
+pub fn held_run(
+    spaces: &Spaces,
+    space: &str,
+    woken: crate::listener_keys::Woken<'_>,
+) -> Result<(), ExecError> {
+    if woken.nopause() {
+        return Ok(());
+    }
+    held(spaces, space)
+}
+
 /// Load every replica's pause register from the registry. Returns how many
 /// tenants are paused. A deployment with no registry yet has none.
 pub async fn reload(spaces: &Spaces, control: &Pool) -> Result<usize, ordo_fault::StoreFault> {

@@ -26,9 +26,9 @@
 //! whatever happens it commits once, and a letter two callers replay is
 //! replayed by one of them. The letter goes, the run is queued and the
 //! deployment's record of who did it is stored in one transaction. The
-//! tenant's own stream has the record too. A letter whose routine the tenant's
-//! version does not declare stays, and so do a paused tenant's: their runs
-//! would be skipped, and the letters lost.
+//! tenant's own stream has the record too. A letter whose run would be skipped
+//! stays, or it would be lost: one whose routine the tenant's version does not
+//! declare, and one of a paused tenant whose routine does not say `nopause`.
 //!
 //! **A revert** runs on the version and keys the tenant is served with
 //! (owner, 2026-12-29). Its plan is the same revert, rolled back, so a plan
@@ -312,6 +312,10 @@ impl CommandLogOps {
                     };
                     let words = RevertCall::of(bound, caller).words(&tenant, "result=refused");
                     self.record_here(act, caller, words, (self.now)());
+                }
+                if let LogOp::ReplayDeadLetters = op {
+                    let words = unreplayed(&tenant, bound, &e);
+                    self.record_here(REPLAY_ACT, caller, words, (self.now)());
                 }
                 return Err(e);
             }
@@ -795,7 +799,6 @@ impl CommandLogOps {
         bound: &BoundParams,
         caller: &str,
     ) -> Result<Value, ExecError> {
-        use crate::direct_uses::clean;
         let (run, routine) = (given(bound, "run"), given(bound, "routine"));
         if run.is_empty() == routine.is_empty() {
             return Err(invalid(
@@ -806,15 +809,7 @@ impl CommandLogOps {
         let now = (self.now)();
         let done = self.replay_letters(tenant, run, routine, caller, now).await;
         if let Err(e) = &done {
-            let result = match e.code {
-                ErrorCode::SpaceUnavailable => "failed",
-                _ => "refused",
-            };
-            let asked = match run {
-                "" => format!("routine={}", clean(routine)),
-                _ => format!("run={}", clean(run)),
-            };
-            let words = format!("space={} {asked} result={result}", clean(&tenant.0));
+            let words = unreplayed(tenant, bound, e);
             self.record(REPLAY_ACT, tenant, caller, words, now);
         }
         done
@@ -828,7 +823,6 @@ impl CommandLogOps {
         caller: &str,
         now: u64,
     ) -> Result<Value, ExecError> {
-        self.not_paused(tenant).await?;
         let at = self
             .spaces
             .resolve_waking(&tenant.0)
@@ -845,10 +839,24 @@ impl CommandLogOps {
                 .await
                 .map_err(crate::op_store_unavailable)?
                 .ok_or_else(|| not_dead(tenant, run))?;
-            if crate::listener_keys::woken_by(schema, &letter.listener).is_none() {
-                return Err(refused(undeclared(tenant, version, &letter.listener)));
-            }
             letter.listener
+        };
+        let Some(woken) = crate::listener_keys::woken_by(schema, &listener) else {
+            return Err(refused(undeclared(tenant, version, &listener)));
+        };
+        self.hear_pause(tenant).await?;
+        crate::pause::held_run(&self.spaces, &tenant.0, woken)?;
+        // Letters of a trigger the routine had before are not replayed, and
+        // the answer says that there are some. Counted first: once the replay
+        // has committed, nothing may fail the answer.
+        let other = match run {
+            "" => triggers::dead_letters(&self.control, tenant)
+                .await
+                .map_err(crate::op_store_unavailable)?
+                .iter()
+                .filter(|d| d.listener != listener && triggers::name_in_key(&d.listener) == routine)
+                .count(),
+            _ => 0,
         };
         let which = match run {
             "" => triggers::Letters::Listener(&listener),
@@ -857,12 +865,14 @@ impl CommandLogOps {
         let words = |d: &triggers::DeadLetter| {
             use crate::direct_uses::clean;
             format!(
-                "space={} run={} listener={} attempts={} dead_since={} result=queued",
+                "space={} run={} listener={} attempts={} dead_since={} reason={} result=queued",
                 clean(&tenant.0),
                 clean(&d.run_key),
                 clean(&d.listener),
                 d.attempts,
-                d.at
+                d.at,
+                // The letter goes, and a run that gives up again has another.
+                clean(&d.reason)
             )
         };
         // The deployment's record is in the database the letters are in, so
@@ -897,17 +907,6 @@ impl CommandLogOps {
                 );
             }
         }
-        // Letters of a trigger the routine had before are not replayed, and
-        // the answer says that there are some.
-        let other = match run {
-            "" => triggers::dead_letters(&self.control, tenant)
-                .await
-                .map_err(crate::op_store_unavailable)?
-                .iter()
-                .filter(|d| d.listener != listener && triggers::name_in_key(&d.listener) == routine)
-                .count(),
-            _ => 0,
-        };
         Ok(json!({
             "tenant": tenant.0,
             "replayed": done.letters.iter().map(|d| json!({
@@ -922,9 +921,8 @@ impl CommandLogOps {
         }))
     }
 
-    /// The pause gate, asked of the registry too: this replica may not have
-    /// heard of a pause yet, and a run queued for a paused tenant is skipped.
-    async fn not_paused(&self, tenant: &SpaceId) -> Result<(), ExecError> {
+    /// Hear of a pause from the registry: this replica may not have yet.
+    async fn hear_pause(&self, tenant: &SpaceId) -> Result<(), ExecError> {
         let row = crate::tenants::present(&self.control, &tenant.0)
             .await
             .map_err(crate::op_store_unavailable)?;
@@ -932,8 +930,22 @@ impl CommandLogOps {
             self.spaces
                 .hold_paused(crate::pause_state::PauseRecord::from(&t));
         }
-        crate::pause::held(&self.spaces, &tenant.0)
+        Ok(())
     }
+}
+
+/// The record of a replay that queued nothing.
+fn unreplayed(tenant: &SpaceId, bound: &BoundParams, why: &ExecError) -> String {
+    use crate::direct_uses::clean;
+    let result = match why.code {
+        ErrorCode::SpaceUnavailable => "failed",
+        _ => "refused",
+    };
+    let asked = match given(bound, "run") {
+        "" => format!("routine={}", clean(given(bound, "routine"))),
+        run => format!("run={}", clean(run)),
+    };
+    format!("space={} {asked} result={result}", clean(&tenant.0))
 }
 
 fn not_dead(tenant: &SpaceId, run: &str) -> ExecError {

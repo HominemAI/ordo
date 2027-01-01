@@ -1035,6 +1035,14 @@
   "mark": "done",
   "at": "2026-10-04T03:37:00+00:00"
  },
+ "every-credential-can-be-rotated-in:1": {
+  "mark": "done",
+  "at": "2027-01-01T10:17:23+00:00"
+ },
+ "every-credential-can-be-rotated-in:2": {
+  "mark": "questions",
+  "at": "2027-01-01T10:15:59+00:00"
+ },
  "evolution-3-refusals-still-in-place:1": {
   "mark": "done",
   "at": "2026-12-15T12:41:39+00:00"
@@ -3040,8 +3048,8 @@
   "at": "2027-01-01T01:11:15+00:00"
  },
  "stripped-answer-rows-keep-a-payload-hash:1": {
-  "mark": "questions",
-  "at": "2027-01-01T07:03:21+00:00"
+  "mark": "done",
+  "at": "2027-01-01T10:18:13+00:00"
  },
  "subdomain-signin:1": {
   "mark": "done",

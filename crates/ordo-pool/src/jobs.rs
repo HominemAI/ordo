@@ -225,6 +225,24 @@ impl TxConn {
         .map(|_| ())
     }
 
+    /// [`schedule`](Self::schedule) for each of `names`, in one statement.
+    pub async fn schedule_each(&self, names: &[String], next_due: i64) -> Result<(), PoolError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<String> = names
+            .iter()
+            .map(|n| format!("({}, {next_due})", sql_lit(n)))
+            .collect();
+        self.rows(&format!(
+            "INSERT INTO \"$schedules\" (\"name\", \"next_due\") VALUES {} \
+             ON CONFLICT (\"name\") DO NOTHING",
+            rows.join(", ")
+        ))
+        .await
+        .map(|_| ())
+    }
+
     /// Try to become the clock leader — **at-most-one-holder**, and
     /// nothing more. A session advisory lock is held for the life of this
     /// connection and released when it closes, so a dead leader's claim

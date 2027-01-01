@@ -88,7 +88,14 @@ pub struct Finisher {
     /// refresh's 30, the longest a replica takes to hear without the
     /// announcement).
     pub grace_secs: u64,
+    /// Whether a space was erased, as the door reads it. It finds the ones
+    /// the registry does not list: an id the deployment named itself, or one
+    /// whose row could not be marked. Unset, only the registry is asked.
+    erased: Option<Arc<Erased>>,
 }
+
+/// Was this space erased?
+pub type Erased = dyn Fn(&str) -> bool + Send + Sync;
 
 /// `ORDO_ERASED_DROP_AFTER_SECS`, declared.
 pub const DROP_AFTER: ordo_env::Number =
@@ -108,7 +115,14 @@ impl Finisher {
             credentials,
             template,
             grace_secs,
+            erased: None,
         }
+    }
+
+    /// Ask `erased` too ([`Finisher::erased`]).
+    pub fn asking(mut self, erased: Arc<Erased>) -> Finisher {
+        self.erased = Some(erased);
+        self
     }
 
     /// `ORDO_ERASED_DROP_AFTER_SECS`, checked at boot.
@@ -173,10 +187,10 @@ impl Finisher {
         let deleted = tenants::deleted_ids(&self.pool)
             .await
             .map_err(ordo_exec::store_fault)?;
+        self.forget_destinations(&deleted, &mut swept).await?;
         if deleted.is_empty() {
             return Ok(swept);
         }
-        self.forget_destinations(&deleted, &mut swept).await?;
         let attached = match spacedb::all(&self.pool).await {
             Ok(a) => a,
             Err(e) if e.is_missing_table() => return Ok(swept),
@@ -202,7 +216,9 @@ impl Finisher {
     /// A deleted tenant's attestation destination, waiting deliveries and
     /// dead letters are in the control database. The delete removes them, and
     /// what a failure left, or a request that was under way wrote after it,
-    /// goes here.
+    /// goes here. A space only gets a destination through the door, which
+    /// asks for its keys first, so one that is known here and has none was
+    /// erased.
     async fn forget_destinations(
         &self,
         deleted: &HashSet<String>,
@@ -211,7 +227,11 @@ impl Finisher {
         let known = ordo_exec::webhook::known_spaces(&self.pool)
             .await
             .map_err(ordo_exec::store_fault)?;
-        for space in known.into_iter().filter(|s| deleted.contains(&s.0)) {
+        let erased = |s: &str| self.erased.as_ref().is_some_and(|e| e(s));
+        for space in known
+            .into_iter()
+            .filter(|s| deleted.contains(&s.0) || erased(&s.0))
+        {
             match ordo_exec::webhook::forget(&self.pool, &space).await {
                 Ok(()) => swept.destinations.push(space.0),
                 Err(e) => swept

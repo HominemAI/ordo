@@ -137,9 +137,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::http::HeaderMap;
+use ordo_env::{Number, Unit};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::error::{ApiError, ErrorCode};
 use crate::page::PageCursor;
 use crate::refine::Refinement;
 use crate::spec::{BoundParams, OpSpec};
@@ -150,6 +153,57 @@ pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 /// How long a reservation stands without a refresh before another caller may
 /// take it over. A crashed winner holds its key for this long.
 pub const DEFAULT_RESERVATION_TIMEOUT_SECS: u64 = 60;
+
+/// `ORDO_IDEMPOTENCY_KEY_MAX_BYTES`, declared: how long an `Idempotency-Key`
+/// may be. The key is part of an index, and an index row has 2704 bytes at
+/// most. Measured on Postgres 17 with a space, a principal and an op of 1 byte
+/// each: 2684 bytes of a key with no repeats, since Postgres compresses a long
+/// value, and 233962 of one repeated character. So the default and the cap are
+/// the longest key that was ever stored, and a shorter one that does not fit
+/// is the database's to refuse ([`ReplayClaim::KeyTooLong`]). Ordo's own
+/// clients send a UUID.
+pub const KEY_MAX: Number = Number::new("ORDO_IDEMPOTENCY_KEY_MAX_BYTES", Unit::Bytes, 233_962)
+    .at_least(64)
+    .at_most(233_962);
+
+/// The `Idempotency-Key` of a call to `op`, if it sent one. One that is too
+/// long is refused before anything is reserved or run.
+pub fn key_sent(headers: &HeaderMap, op: &OpSpec) -> Result<Option<String>, ApiError> {
+    let Some(key) = headers.get("idempotency-key").and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    let (sent, max) = (key.len() as u64, KEY_MAX.checked());
+    if sent > max {
+        return Err(ApiError::for_op(
+            ErrorCode::InvalidParam,
+            op,
+            format!(
+                "the `Idempotency-Key` header is {sent} bytes long, and at most {max} are taken \
+                 here. Send a shorter key, such as a UUID, or raise the deployment setting `{}`, \
+                 which takes up to {}. Nothing was run",
+                KEY_MAX.name,
+                KEY_MAX.default()
+            ),
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// The refusal of a key within [`KEY_MAX`] that does not fit the database's
+/// index ([`ReplayClaim::KeyTooLong`]).
+pub(crate) fn key_does_not_fit(key: &str, op: &OpSpec) -> ApiError {
+    ApiError::for_op(
+        ErrorCode::InvalidParam,
+        op,
+        format!(
+            "the `Idempotency-Key` header is {} bytes long, and the database cannot index it: \
+             about 2500 bytes always fit, and more only of text that repeats. Send a shorter key, \
+             such as a UUID. The deployment setting `{}` can only lower the limit. Nothing was run",
+            key.len(),
+            KEY_MAX.name
+        ),
+    )
+}
 
 /// Default entry cap. Eviction is oldest-first; a dropped entry costs a
 /// re-execution, never a wrong answer.
@@ -300,6 +354,10 @@ pub enum ReplayClaim {
     /// is past its window: the effect was made and there is no answer to give
     /// again. `idempotency_applied` (409), as the `$replay` journal answers.
     Applied,
+    /// The key does not fit the cache's index. Nothing was reserved, and the
+    /// same key never fits, so it is refused at once and not as a cache that
+    /// is away.
+    KeyTooLong,
     /// **The cache could not be asked**: its database failed the claim's
     /// statement (down, restarting, full). Nothing was reserved and nobody
     /// else holds the key, so it must not execute (no idempotency would be

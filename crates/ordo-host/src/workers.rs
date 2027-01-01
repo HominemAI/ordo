@@ -23,7 +23,7 @@ use crate::quotas::PgQuotas;
 use crate::set_aside::{is_the_rows, SetAside};
 use crate::settings_declared;
 use crate::worker::{BoxFut, Cadence, Progress, Worker, WorkerCtx, WorkerError};
-use ordo_exec::cadence::{ATTEST_SCHEDULE, CHECKPOINT_SCHEDULE};
+use ordo_exec::cadence::CHECKPOINT_SCHEDULE;
 use ordo_fault::{FaultClass, StoreFault};
 
 /// A task of a worker's that did not come back.
@@ -483,6 +483,13 @@ impl Worker for CommandlogCheckpoint {
 /// A pass that stops between the two loses nothing: the next one puts in the
 /// outbox whatever the sink's cursor has not passed.
 ///
+/// **A period is owed to each space until that space is done**
+/// ([`ordo_exec::cadence::attest_owed`]), in the control database. So a pass
+/// that was stopped, killed or failed part way is finished by the next one,
+/// here or on the next leader, and what it had signed is not visited again.
+/// A replica that lost the lead and has not noticed may walk beside the new
+/// leader: a head is stored once whoever signs it, so its receiver gets one.
+///
 /// A paused tenant is signed for like any other: what it wrote before the
 /// pause is still owed (`plan-tenant-pause.md` §5). One that cannot be
 /// reached is [set aside](SetAside) and tried again before the next period.
@@ -570,34 +577,33 @@ impl CommandlogAttest {
         Ok(signed)
     }
 
-    /// The tenants with a destination: all of them in a pass that `claimed`
-    /// the period, and otherwise those set aside whose next try is due.
-    /// Answers how many were signed, and whether the walk reached its end: a
-    /// shutdown stops it between two tenants.
+    /// Sign for the tenants of `owed` whose next try is due, and settle each
+    /// one that is done. Answers how many were signed. A shutdown stops the
+    /// walk between two tenants, and the rest stay owed.
     async fn tenants(
         &self,
         ctx: &WorkerCtx,
+        owed: &[LogSpace],
         now: u64,
-        claimed: bool,
-    ) -> Result<(u64, bool), ordo_exec::PoolError> {
-        let (_, retried) = self.aside.split(now);
-        if !claimed && retried.is_empty() {
-            return Ok((0, true));
-        }
-        let mut sinks = ordo_exec::webhook::sink_spaces(&ctx.pool).await?;
-        // The deployment's own is signed apart, and `attest.deliver` puts it
-        // in the outbox.
-        sinks.retain(|s| s.0 != ctx.space.0);
+    ) -> Result<u64, ordo_exec::PoolError> {
+        use ordo_exec::cadence::attest_settled;
+        let sinks: std::collections::BTreeSet<LogSpace> =
+            (ordo_exec::webhook::sink_spaces(&ctx.pool).await?)
+                .into_iter()
+                .collect();
         self.aside.keep(sinks.iter().map(|s| s.0.as_str()));
         let mut signed = 0;
         let mut fault = None;
-        let mut whole = true;
-        for space in &sinks {
+        for space in owed {
             if ctx.cancel.is_cancelled() {
-                whole = false;
                 break;
             }
-            if self.aside.rests(&space.0, now) || !(claimed || retried.contains(&space.0)) {
+            // Its destination was removed, or it was erased.
+            if !sinks.contains(space) {
+                attest_settled(&ctx.pool, space).await?;
+                continue;
+            }
+            if self.aside.rests(&space.0, now) {
                 continue;
             }
             let id = ordo_crypto::SpaceId(space.0.clone());
@@ -607,21 +613,25 @@ impl CommandlogAttest {
                 Ok::<_, ordo_exec::PoolError>((chain, done))
             };
             // The wait ends at a shutdown too, which has a deadline of its
-            // own and must still find the period given back.
+            // own.
             let visited = tokio::select! {
                 visited = visit => visited,
                 _ = ctx.cancel.sleep(self.wait) => {
                     if ctx.cancel.is_cancelled() {
-                        whole = false;
                         break;
                     }
-                    let why = format!("no answer within {} s", self.wait.as_secs());
-                    self.aside.unreached(&space.0, why, now);
-                    continue;
+                    let secs = self.wait.as_secs();
+                    Err(ordo_exec::PoolError::db(format!("no answer within {secs} s")))
                 }
             };
             let (chain, done) = match visited {
                 Ok(visited) => visited,
+                // The control database says where a tenant is, so its fault
+                // is no tenant's.
+                Err(e) if !crate::set_aside::answers(&ctx.pool).await => {
+                    fault.get_or_insert(e);
+                    break;
+                }
                 Err(e) => {
                     self.aside.unreached(&space.0, e.to_string(), now);
                     continue;
@@ -634,6 +644,7 @@ impl CommandlogAttest {
                     if n > 0 {
                         self.aside.did();
                     }
+                    attest_settled(&ctx.pool, space).await?;
                 }
                 Err(e) => {
                     // The database may have been replaced by one without it.
@@ -648,7 +659,7 @@ impl CommandlogAttest {
         // `SetAside::holds_all` is not asked: the deployment's own space is
         // served by this worker too, and a fault of its own is answered as
         // one.
-        fault.map_or(Ok((signed, whole)), Err)
+        fault.map_or(Ok(signed), Err)
     }
 }
 
@@ -668,24 +679,28 @@ impl Worker for CommandlogAttest {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let now = ctx.now();
-            let claimed =
-                ordo_exec::cadence::claim_attest_tick(&ctx.pool, &self.policy, now as i64).await?;
-            let own = if claimed {
-                let space = LogSpace(ctx.space.0.clone());
-                self.sign(&ctx.pool, &space, now).await
+            use ordo_exec::cadence;
+            let space = LogSpace(ctx.space.0.clone());
+            cadence::claim_attest_tick(&ctx.pool, &self.policy, &space, now as i64).await?;
+            let mut owed = cadence::attest_owed(&ctx.pool).await?;
+            if owed.is_empty() {
+                return Ok(Progress::idle());
+            }
+            // The deployment's own is signed apart, and `attest.deliver` puts
+            // it in the outbox. A fault of it stops no tenant's.
+            let all = owed.len();
+            owed.retain(|s| *s != space);
+            let own = if owed.len() < all {
+                let signed = self.sign(&ctx.pool, &space, now).await;
+                if signed.is_ok() {
+                    cadence::attest_settled(&ctx.pool, &space).await?;
+                }
+                signed
             } else {
                 Ok(0)
             };
-            // A fault of the deployment's own chain stops no tenant's.
-            let tenants = self.tenants(ctx, now, claimed).await;
-            // A pass that did not do all it claimed gives the period back, so
-            // the next one, here or where the lead goes, does the rest. What
-            // this one signed is not due again then.
-            if claimed && !matches!((&own, &tenants), (Ok(_), Ok((_, true)))) {
-                let claimed = now + self.policy.attest_or.as_secs();
-                ctx.give_back(ATTEST_SCHEDULE, claimed as i64).await;
-            }
-            match (own?, tenants?.0) {
+            let tenants = self.tenants(ctx, &owed, now).await;
+            match (own?, tenants?) {
                 (0, 0) => Ok(Progress::idle()),
                 (own, tenants) => Ok(Progress::did(own + tenants)),
             }

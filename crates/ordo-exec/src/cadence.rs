@@ -280,8 +280,17 @@ pub async fn claim_checkpoint_tick(
     claim(pool, CHECKPOINT_SCHEDULE, now, policy.checkpoint).await
 }
 
+/// What a period still owes: one row of `$schedules` for each space, this and
+/// the space's name, until the space was signed for.
+const ATTEST_OWED: &str = "commandlog.attest:";
+
 /// Claim the attestation schedule if it is due, advancing it by
 /// **`policy.attest_or`** and nothing else.
+///
+/// The transaction that claims the period writes down every space it owes a
+/// signing: `own`, and each that has a destination. So a replica that is
+/// killed part way leaves the rest in [`attest_owed`], for itself after a
+/// restart or for the next leader, and nobody waits for the next period.
 ///
 /// The time half of `every N commands or T` lives here; the volume half
 /// cannot, because a schedule row knows about clocks and not about chains.
@@ -289,9 +298,47 @@ pub async fn claim_checkpoint_tick(
 pub async fn claim_attest_tick(
     pool: &Pool,
     policy: &LogPolicy,
+    own: &SpaceId,
     now: i64,
 ) -> Result<bool, PoolError> {
-    claim(pool, ATTEST_SCHEDULE, now, policy.attest_or).await
+    let tx = pool.begin_for(OpClass::AddressedWrite).await?;
+    let period = policy.attest_or.as_secs() as i64;
+    let claimed = tx.claim_schedule(ATTEST_SCHEDULE, now, period).await?;
+    if claimed {
+        let mut owed = vec![owed_name(own)];
+        owed.extend(
+            crate::attest_sink::sink_spaces_in(&tx)
+                .await?
+                .iter()
+                .filter(|s| *s != own)
+                .map(owed_name),
+        );
+        tx.schedule_each(&owed, now).await?;
+    }
+    tx.commit().await?;
+    Ok(claimed)
+}
+
+fn owed_name(space: &SpaceId) -> String {
+    format!("{ATTEST_OWED}{}", space.0)
+}
+
+/// The spaces a claimed period still owes a signing
+/// ([`claim_attest_tick`]), in order of name.
+pub async fn attest_owed(pool: &Pool) -> Result<Vec<SpaceId>, PoolError> {
+    let owed = pool.due_under(ATTEST_OWED, i64::MAX, i64::MAX).await?;
+    let mut owed: Vec<SpaceId> = owed
+        .iter()
+        .filter_map(|(name, _)| name.strip_prefix(ATTEST_OWED))
+        .map(|s| SpaceId(s.to_string()))
+        .collect();
+    owed.sort();
+    Ok(owed)
+}
+
+/// `space` was signed for, or has nothing to be signed for any more.
+pub async fn attest_settled(pool: &Pool, space: &SpaceId) -> Result<(), PoolError> {
+    pool.unschedule(&owed_name(space)).await
 }
 
 async fn claim(pool: &Pool, name: &str, now: i64, period: Duration) -> Result<bool, PoolError> {

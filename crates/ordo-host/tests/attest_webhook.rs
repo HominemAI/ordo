@@ -1987,6 +1987,67 @@ async fn a_late_sender_changes_nothing_of_a_claim_taken_again() {
     assert!(webhook::finish_delivery(&b, &second).await.unwrap());
 }
 
+/// **A delivery none of whose tries ended in time is given up.** It was
+/// taken again for ever, and held the tenant's newer heads back with no dead
+/// letter. It is not sent a 6th time, and the next head goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_whose_every_try_overran_is_a_dead_letter() {
+    let control = fresh("ordo_att_overrun").await;
+    let ada = tenant_space("spc_b_ada");
+    let (at, mut rx) = listener(OK).await;
+    let url = format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &control, &ada, &url).await;
+    attest_heads(&control, &ada, 2).await;
+    webhook::enqueue_due(&control, &control, &ada, 1)
+        .await
+        .unwrap();
+    for tried in 1..=5 {
+        let claimed = claim(&control, 10).await;
+        assert_eq!((claimed[0].upto, claimed[0].attempts), (1, tried));
+        claims_end(&control).await;
+    }
+    let cfg = DeliveryConfig {
+        pools: Arc::new(ordo_exec::route::SinglePool::new(control.clone())),
+        ..config(space())
+    };
+    let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
+    let pass = run_pass(&control, &metrics, &cfg, &health, 10).await;
+    let pass = pass.expect("a pass");
+    assert_eq!((pass.dead_lettered, pass.sent), (1, 1));
+    let seen = receives(&mut rx, "ada").await;
+    assert_eq!(seen.header("x-ordo-position").as_deref(), Some("2"));
+    let dead = webhook::dead_letters(&control, &ada).await.unwrap();
+    assert_eq!((dead.len(), dead[0].upto, dead[0].attempts), (1, 1, 5));
+    assert_eq!(
+        ordo_host::attest_ops::failure_kind(&dead[0].reason),
+        "out_of_time"
+    );
+    assert_eq!(dead[0].destination, url);
+}
+
+/// A look at a long outbox reads its index and sorts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_order_of_the_outbox_is_read_from_its_index() {
+    let control = fresh("ordo_att_order_index").await;
+    control
+        .rows(
+            "INSERT INTO \"$attestdeliveries\" (\"space\", \"upto\", \"head\") \
+             SELECT 'spc_' || n % 50, n, decode(repeat('ab', 32), 'hex') \
+             FROM generate_series(1, 5000) n",
+        )
+        .await
+        .unwrap();
+    control
+        .rows("VACUUM ANALYZE \"$attestdeliveries\"")
+        .await
+        .unwrap();
+    let ranked = webhook::ranked_sql("\"space\" <> 'spc_own'");
+    let plan = control.rows(&format!("EXPLAIN {ranked}")).await.unwrap();
+    let plan = format!("{plan:?}");
+    assert!(plan.contains("$attestdeliveries_order"), "{plan}");
+    assert!(!plan.contains("Sort"), "{plan}");
+}
+
 /// Every tenant has a database, and the control database does not say where:
 /// it fails at once, or `hangs`.
 struct ControlAway {

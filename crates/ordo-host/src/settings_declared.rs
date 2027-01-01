@@ -583,7 +583,7 @@ mod tests {
                 "from 1000 to 10000000",
             ),
             ("ORDO_IDEMPOTENCY_RESERVATION_SECS", "301", "from 15 to 300"),
-            ("ORDO_IDEMPOTENCY_KEY_MAX_BYTES", "63", "from 64 to 1024"),
+            ("ORDO_IDEMPOTENCY_KEY_MAX_BYTES", "63", "from 64 to 233962"),
             ("ORDO_RESEAL_PAUSE_MS", "250ms", "of milliseconds"),
             ("ORDO_FN_RUN_RETENTION_DAYS", "3651", "from 1 to 3650"),
             ("ORDO_JSON_MAX_BYTES", "0", "refuses every json document"),

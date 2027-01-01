@@ -51,6 +51,7 @@ use ordo_egress::{
 use ordo_env::{Number, Unit};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::route::PoolResolver;
+use ordo_exec::triggers::MAX_ATTEMPTS;
 use ordo_exec::webhook::{self, AttestSink, Away, AwayWait, Failed, Room, Whose, DELIVER_SLOT};
 use ordo_exec::{Pool, PoolError};
 
@@ -405,12 +406,24 @@ pub async fn run_pass_until(
             taken = async { looking.as_mut().expect("asked").await }, if looking.is_some() => {
                 looking = None;
                 match taken {
-                    Ok(claimed) => for d in claimed {
+                    Ok(claimed) => for mut d in claimed {
+                        // Each try so far ended with its claim, and wrote
+                        // nothing.
+                        let spent = d.attempts > MAX_ATTEMPTS;
+                        if spent {
+                            d.attempts -= 1;
+                        }
                         let a_tenants = d.space != cfg.space;
                         tenants += usize::from(a_tenants);
                         under_way.push(async move {
-                            let sent = deliver_one(pool, cfg, &d.space, d.upto, &d.head);
-                            // Past its end the delivery is another's to send.
+                            let sent = async {
+                                if spent {
+                                    return Err(out_of_time(pool, cfg, &d.space).await);
+                                }
+                                deliver_one(pool, cfg, &d.space, d.upto, &d.head).await
+                            };
+                            // Past its end the delivery is another's to send,
+                            // or to give up on ([`out_of_time`]).
                             let what = match tokio::time::timeout_at(d.ends.into(), sent).await {
                                 Ok(done) => {
                                     settle(pool, metrics, cfg, health, &d, done, clock()).await
@@ -686,6 +699,27 @@ fn away(which: Away, e: PoolError, destination: &str) -> Fault {
         destination: destination.to_string(),
         retryable: true,
         away: Some(which),
+    }
+}
+
+/// The kind of a delivery whose every try ran past the end of its claim.
+pub const OUT_OF_TIME: &str = "out_of_time";
+
+/// A delivery of `space` was claimed [`MAX_ATTEMPTS`] times, and no try said
+/// what became of it: each ran past its claim's end, or its process was
+/// killed. It is given up, or it would hold the space's newer heads back for
+/// good.
+async fn out_of_time(pool: &Pool, cfg: &DeliveryConfig, space: &SpaceId) -> Fault {
+    let sink = in_time(cfg, webhook::read_sink(pool, space)).await;
+    Fault {
+        kind: OUT_OF_TIME,
+        reason: format!(
+            "{OUT_OF_TIME}: none of {MAX_ATTEMPTS} tries ended within {} s",
+            cfg.held_for().as_secs()
+        ),
+        destination: sink.ok().flatten().map_or(String::new(), |s| s.destination),
+        retryable: false,
+        away: None,
     }
 }
 

@@ -424,8 +424,9 @@ Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.
   answer is `unchanged` and nothing is recorded.
 - `std.space.attestationDeadLetters` lists the deliveries that ran out of
   attempts: the position, the destination, the attempts, when, and a `kind`
-  such as `timed_out`, `denied_address`, `tenant_database_away` or
-  `control_database_away`. The detailed reason describes the
+  such as `timed_out`, `denied_address`, `tenant_database_away`,
+  `control_database_away` or `out_of_time` (none of its tries ended in time, or
+  the replica that made each was killed). The detailed reason describes the
   deployment's network, so it is shown to the deployment owner only, on
   `/health/deep` under `supervisor.attestation_dead_letters`, with each
   destination cut to its host. Nothing retries a dead letter yet.

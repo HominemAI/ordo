@@ -119,13 +119,12 @@ pub const MAX_LINKS: u64 = 10_000;
 /// doc gives about the grant registry: a deployment either wires this **and**
 /// registers the specs, or wires neither.
 pub struct AttestOps {
-    /// Where attestation sinks are registered. Which database the sink
-    /// table belongs in once spaces can live elsewhere is the platform
-    /// table split's to decide (`plan-space-routing.md` S4); until then it
-    /// is the control database.
+    /// Where attestation sinks are registered, with their outbox and dead
+    /// letters: the control database, for every space
+    /// (`plan-space-routing.md` S6b).
     pub pool: Pool,
     /// Which database a space's chain is in. A proof reads the chain, and
-    /// the chain lives with the space's rows.
+    /// the chain and its attestations live with the space's rows.
     pub pools: Arc<dyn PoolResolver>,
     pub policy: LogPolicy,
     /// The security-event stream `attestTo` records into. `None` in an
@@ -155,6 +154,20 @@ impl AttestOps {
             AttestOp::Attestation => self.attestation(space).await,
             AttestOp::DeadLetters => self.dead_letters(space).await,
         }
+    }
+
+    /// The database the space's chain is in.
+    async fn chain_pool(&self, space: &str) -> Result<Pool, ExecError> {
+        self.pools
+            .resolve(&ordo_crypto::SpaceId(space.to_string()))
+            .await
+            .map_err(|e| {
+                ExecError::of_fault(
+                    e.class(),
+                    ErrorCode::Internal,
+                    format!("the space's database: {e}"),
+                )
+            })
     }
 
     fn record(&self, space: &str, caller: &str, op: &str, action: &str, correlation: &str) {
@@ -282,8 +295,14 @@ impl AttestOps {
         let sid = LogSpaceId(space.to_string());
         let now = (self.now)();
 
+        // Only to read where the series starts. The destination is in the
+        // control database, so a tenant's database that is away, or lets
+        // nobody create a table, refuses nothing: the first signing reads the
+        // start and makes the table.
+        let chain = self.chain_pool(space).await.ok();
         let sink = webhook::register_sink(
             &self.pool,
+            chain.as_ref(),
             &sid,
             &canonical,
             owner_key_id,
@@ -329,7 +348,8 @@ impl AttestOps {
                 "secret": secret_hex,
                 // Where the series starts. §7's "you can only verify from the
                 // point you started watching", as a number the owner can see.
-                "watchingFrom": sink.cursor,
+                // Null when the tenant's database did not answer: not known yet.
+                "watchingFrom": watching_from(&sink),
                 "reachable": reachable,
                 "schema": webhook::PAYLOAD_SCHEMA,
                 "outcome": "set",
@@ -401,7 +421,7 @@ impl AttestOps {
                 "destination": s.destination,
                 "destinationKeyId": s.owner_key_id,
                 "setAt": s.created_at,
-                "watchingFrom": s.cursor,
+                "watchingFrom": watching_from(&s),
                 "deadLetters": dead,
             }),
             None => json!({
@@ -529,17 +549,7 @@ impl AttestOps {
         }
 
         let sid = LogSpaceId(space.to_string());
-        let pool = self
-            .pools
-            .resolve(&ordo_crypto::SpaceId(space.to_string()))
-            .await
-            .map_err(|e| {
-                ExecError::of_fault(
-                    e.class(),
-                    ErrorCode::Internal,
-                    format!("the space's database: {e}"),
-                )
-            })?;
+        let pool = self.chain_pool(space).await?;
         let doc = build_proof(&pool, &sid, from, to).await?;
         // Serialised **here**, and the string is what the caller receives.
         // A structured value would be re-serialised by whatever renders the
@@ -696,13 +706,19 @@ pub async fn build_proof(
     }))
 }
 
+/// Where the series starts, once that is known.
+fn watching_from(sink: &webhook::AttestSink) -> Option<u64> {
+    sink.start_known.then_some(sink.cursor)
+}
+
 /// The stable word for why a delivery failed, from a stored reason.
 ///
 /// An egress refusal is stored as `<kind>: <detail>`, and the kind is one
-/// of `ordo_egress::Refusal::kind`'s fixed words. Anything else is the
+/// of `ordo_egress::Refusal::kind`'s fixed words. So is a tenant's database
+/// that did not answer for too long. Anything else is the
 /// drain's own fault (`attestdrain::Fault`) and is answered as one word.
 pub fn failure_kind(reason: &str) -> &'static str {
-    const KINDS: [&str; 11] = [
+    const KINDS: [&str; 12] = [
         "not_https",
         "malformed_url",
         "not_allowlisted",
@@ -714,6 +730,7 @@ pub fn failure_kind(reason: &str) -> &'static str {
         "timed_out",
         "rejected",
         "malformed_response",
+        webhook::DATABASE_AWAY,
     ];
     let head = reason.split(':').next().unwrap_or("").trim();
     KINDS

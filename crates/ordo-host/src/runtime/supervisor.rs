@@ -598,16 +598,18 @@ async fn checkpoint_workers(rt: &Runtime, census: &mut Census) -> Result<(), Boo
                 policy: rt.checkpoint_policy,
                 witness: rt.witness.clone(),
             }));
-            workers.push(Arc::new(CommandlogAttest {
-                signer: signer.clone(),
-                policy: rt.checkpoint_policy,
-            }));
+            workers.push(Arc::new(CommandlogAttest::new(
+                signer.clone(),
+                rt.checkpoint_policy,
+                rt.spaces.pools().clone(),
+            )));
             // The delivery loop for what those two publish. Not started as
             // its own `AttestDelivery` task: two loops over one outbox
             // would claim against each other.
-            match crate::attestdrain::DeliveryConfig::from_env(ordo_commandlog::SpaceId(
-                rt.space.0.clone(),
-            )) {
+            match crate::attestdrain::DeliveryConfig::from_env(
+                ordo_commandlog::SpaceId(rt.space.0.clone()),
+                rt.spaces.pools().clone(),
+            ) {
                 Ok(cfg) => {
                     ordo_exec::webhook::ensure_tables(&rt.pool)
                         .await

@@ -2299,6 +2299,36 @@ pub static REGISTRY: &[Setting] = &[
     ),
     s("ORDO_TAKES_TRAFFIC", "Workers and periods", r#"on"#, r#""#),
     s(
+        "ORDO_ATTEST_DELIVER_AT_ONCE",
+        "Workers and periods",
+        r#"16"#,
+        r#"2 to 128"#,
+    ),
+    s(
+        "ORDO_ATTEST_DELIVER_PER_TENANT",
+        "Workers and periods",
+        r#"1"#,
+        r#"1 to 16"#,
+    ),
+    s(
+        "ORDO_ATTEST_DATABASE_WAIT_SECS",
+        "Workers and periods",
+        r#"20 s"#,
+        r#"2 to 600"#,
+    ),
+    s(
+        "ORDO_ATTEST_DATABASE_RETRY_MAX_SECS",
+        "Workers and periods",
+        r#"900 s"#,
+        r#"2 to 86400"#,
+    ),
+    s(
+        "ORDO_ATTEST_DATABASE_GIVE_UP_SECS",
+        "Workers and periods",
+        r#"86400 s"#,
+        r#"60 to 2592000"#,
+    ),
+    s(
         "ORDO_WORKER_TENANT_RETRY_MAX_SECS",
         "Workers and periods",
         r#"60 s"#,

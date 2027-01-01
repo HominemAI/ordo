@@ -3235,6 +3235,7 @@ fn attestation_file(path: &str, a: &ordo_exec::cadence::Attestation, owner_key_i
         secret: String::new(),
         created_at: 0,
         cursor: 0,
+        start_known: true,
     };
     let bytes = ordo_exec::webhook::payload(a, &sink, &ordo_exec::cadence::LogPolicy::DEFAULT, 0);
     let dir = std::env::temp_dir().join(format!("ordo-r2div-{}", std::process::id()));

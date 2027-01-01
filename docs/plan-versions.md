@@ -254,7 +254,9 @@ The pin this plan adds:
   seam every later single-tenant move calls (§1.11). It asks no
   reauth, of a system or a person, strict deployment or not (owner,
   2026-11-05: *"If they are logged in they proved their access"*). The
-  role gate is unchanged: deployment owner only.
+  role gate is unchanged: deployment owner only. It deletes the tenant's
+  open move, and its answer names that move (`droppedMove`: `from`, `to`,
+  `phase`; null when there was none).
 - `std.deployment.tenantVersion` and `ordo versions list --tenant <id>`:
   one tenant's version, epoch and pin history.
 - `ordo versions list|show` say `active (new tenants)` and `serving N

@@ -69,6 +69,10 @@ pub struct AttestSink {
     /// The attestation position this sink has delivered up to. Advances only
     /// after the outbox row has committed.
     pub cursor: u64,
+    /// False while `cursor` is not known: the space's own database did not
+    /// answer when the destination was set. The first signing reads it
+    /// (`webhook::settle_start`), and nothing is sent before.
+    pub start_known: bool,
 }
 
 /// Why a destination was refused.
@@ -142,7 +146,8 @@ pub async fn reset_cursor(pool: &Pool, space: &SpaceId, to: u64) -> Result<bool,
         return Ok(false);
     }
     pool.rows(&format!(
-        "UPDATE \"$attestsinks\" SET \"cursor\" = {to} WHERE \"space\" = {}",
+        "UPDATE \"$attestsinks\" SET \"cursor\" = {to}, \"start_known\" = true \
+         WHERE \"space\" = {}",
         sql_lit(&space.0)
     ))
     .await?;
@@ -154,7 +159,7 @@ pub async fn read_sink(pool: &Pool, space: &SpaceId) -> Result<Option<AttestSink
     let rows = pool
         .rows(&format!(
             "SELECT \"destination\", \"owner_key_id\", \"owner_key\", \"destination_sig\", \
-             \"secret\", \"created_at\", \"cursor\" FROM \"$attestsinks\" WHERE \"space\" = {}",
+             \"secret\", \"created_at\", \"cursor\", \"start_known\" FROM \"$attestsinks\" WHERE \"space\" = {}",
             sql_lit(&space.0)
         ))
         .await?;
@@ -182,5 +187,6 @@ pub async fn read_sink(pool: &Pool, space: &SpaceId) -> Result<Option<AttestSink
         secret: text(4)?,
         created_at: num(5)?,
         cursor: num(6)?,
+        start_known: text(7)? == "t",
     }))
 }

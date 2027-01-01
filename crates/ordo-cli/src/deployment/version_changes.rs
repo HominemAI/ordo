@@ -142,9 +142,9 @@ pub(super) async fn versions_pin(flags: Flags) -> Outcome {
     let [tenant, version] = flags.positional.as_slice() else {
         return Outcome::usage(format!("{VERSIONS_USAGE}\n"));
     };
-    let report = |from: Option<&str>, to: &str, ordinal: Option<u64>, epoch: i64| {
+    let report = |from: Option<&str>, to: &str, ordinal: Option<u64>, epoch: i64, ended: &str| {
         format!(
-            "pinned     {tenant} to {} (was {}, epoch {epoch})\n\
+            "pinned     {tenant} to {} (was {}, epoch {epoch})\n{ended}\
              nodes      read it from the pin stream; a node that misses the nudge reads it \
              within {} ({})\n",
             numbered(ordinal, to),
@@ -181,7 +181,19 @@ pub(super) async fn versions_pin(flags: Flags) -> Outcome {
         row["to"].as_str().unwrap_or(version),
         row["ordinal"].as_u64(),
         row["epoch"].as_i64().unwrap_or(0),
+        &ended_move(&row["droppedMove"]),
     ))
+}
+
+/// The line that says which open move a pin ended, or nothing when the
+/// tenant had none.
+fn ended_move(m: &serde_json::Value) -> String {
+    let (Some(from), Some(to), Some(phase)) =
+        (m["from"].as_str(), m["to"].as_str(), m["phase"].as_str())
+    else {
+        return String::new();
+    };
+    format!("dropped    its open move from {from} to {to} (phase {phase})\n")
 }
 
 /// `ordo versions list --tenant <id>`: one tenant's version, its epoch,
@@ -420,4 +432,18 @@ pub(super) async fn versions_target(flags: Flags) -> Outcome {
         Err(o) => return o,
     };
     Outcome::ok(report(row["target"].as_str(), row["ordinal"].as_u64()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ended_move;
+
+    #[test]
+    fn a_pin_says_which_open_move_it_ended() {
+        assert_eq!(
+            ended_move(&serde_json::json!({"from": "0.2.0", "to": "0.3.0", "phase": "waiting"})),
+            "dropped    its open move from 0.2.0 to 0.3.0 (phase waiting)\n"
+        );
+        assert_eq!(ended_move(&serde_json::Value::Null), "");
+    }
 }

@@ -87,27 +87,8 @@ pub async fn agreement(
             sql_lit(&space.0)
         ))
         .await?;
-    let find = |want: u64| {
-        rows.iter().find(|row| {
-            row.first()
-                .and_then(|c| c.as_deref())
-                .and_then(|s| s.parse::<u64>().ok())
-                == Some(want)
-        })
-    };
-    if let Some(row) = find(at) {
-        let stored = chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
-            .ok_or_else(|| PoolError::db(format!("chain entry {at} has no hash")))?;
+    if let Some(stored) = stored_head(&rows, at, upto)? {
         return Ok(if stored == head {
-            Agreement::Current
-        } else {
-            Agreement::Orphaned
-        });
-    }
-    if let Some(row) = find(upto) {
-        let prev = chain_hash_of(row.get(2).and_then(|c| c.as_ref()))
-            .ok_or_else(|| PoolError::db(format!("chain entry {upto} has no prev")))?;
-        return Ok(if prev == head {
             Agreement::Current
         } else {
             Agreement::Orphaned
@@ -120,6 +101,68 @@ pub async fn agreement(
         Some(f) if upto < f => Agreement::BelowFloor,
         Some(_) => Agreement::Orphaned,
     })
+}
+
+/// The head the chain holds at `upto`, from `rows` of its index, hash and
+/// prev: the hash of the entry before, or the `prev` of the entry there.
+fn stored_head(
+    rows: &[crate::TextRow],
+    at: u64,
+    upto: u64,
+) -> Result<Option<ChainHash>, PoolError> {
+    let find = |want: u64| {
+        rows.iter().find(|row| {
+            row.first()
+                .and_then(|c| c.as_deref())
+                .and_then(|s| s.parse::<u64>().ok())
+                == Some(want)
+        })
+    };
+    if let Some(row) = find(at) {
+        return chain_hash_of(row.get(1).and_then(|c| c.as_ref()))
+            .map(Some)
+            .ok_or_else(|| PoolError::db(format!("chain entry {at} has no hash")));
+    }
+    if let Some(row) = find(upto) {
+        return chain_hash_of(row.get(2).and_then(|c| c.as_ref()))
+            .map(Some)
+            .ok_or_else(|| PoolError::db(format!("chain entry {upto} has no prev")));
+    }
+    Ok(None)
+}
+
+/// Which of `records` are [`Agreement::Current`], in their order and in one
+/// statement. What [`agreement`] answers of each, for a caller with many.
+pub async fn are_current(
+    db: Db<'_>,
+    space: &SpaceId,
+    records: &[(u64, ChainHash)],
+) -> Result<Vec<bool>, PoolError> {
+    let mut wanted: Vec<u64> = records
+        .iter()
+        .flat_map(|(upto, _)| upto.checked_sub(1).into_iter().chain([*upto]))
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wanted: Vec<String> = wanted.iter().map(u64::to_string).collect();
+    let rows = db
+        .rows(&format!(
+            "SELECT \"idx\", \"hash\", \"prev\" FROM \"$commandlog\" \
+             WHERE \"space\" = {} AND \"idx\" IN ({})",
+            sql_lit(&space.0),
+            wanted.join(", ")
+        ))
+        .await?;
+    records
+        .iter()
+        .map(|(upto, head)| match upto.checked_sub(1) {
+            None => Ok(*head == ChainHash::GENESIS),
+            Some(at) => Ok(stored_head(&rows, at, *upto)? == Some(*head)),
+        })
+        .collect()
 }
 
 /// The chain's lowest stored index, or `None` on an empty chain.

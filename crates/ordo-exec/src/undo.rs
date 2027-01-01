@@ -150,7 +150,7 @@ use ordo_schema::{Entity, FieldTy, Schema, SPACE_COLUMN};
 pub use ordo_secevent::Recorder;
 use ordo_sema::guard_filter_query;
 
-pub use crate::chain_agreement::{agreement, Agreement, Db};
+pub use crate::chain_agreement::{agreement, are_current, Agreement, Db};
 use crate::commandlog::{bytea_of, chain_hash_of, space_lock_key, stored_row, APPEND_LOCK_NS};
 use crate::sealed::{self, Reader, Resolved};
 use crate::{sql_lit, CommandLogTx, OpClass, Pool, PoolError, SecurityLogTx, TxConn};
@@ -1859,7 +1859,8 @@ pub async fn record_restore(
     // fan-out has reached, and after a restore the honest reading is the
     // position history resumed at: left where it was, an operator would read
     // a number describing history this chain no longer has.
-    let cursor_reset = crate::webhook::reset_cursor(pool, space, restored_from.0 + 1)
+    // The sinks are in the control database, whichever one the chain is in.
+    let cursor_reset = crate::webhook::reset_cursor(witness.pool(), space, restored_from.0 + 1)
         .await
         .unwrap_or(false);
 

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use ordo_exec::registry;
 use ordo_exec::{sql_lit, PoolError};
 
-use super::moves::{dual_move_in, sql_list};
+use super::moves::{dual_move_in, end_move_in, sql_list};
 use super::pin_lock::{active_in, pin_lock_sql, repin, repin_sql, PINNED_STATES};
 use super::revocations::{ensure_revocations, mark_in};
 use super::settings::settings_in;
@@ -226,6 +226,10 @@ pub struct PinChange {
     pub actor: String,
     pub cause: String,
     pub at: u64,
+    /// The open move this pin ended, as it stood: its `$moves` row is gone.
+    /// Only the call that made the pin says so; a row read back from `$pins`
+    /// has `None`.
+    pub dropped: Option<Box<Move>>,
 }
 
 /// Where a restore left a tenant's pin ([`Versions::restore_pin`]).
@@ -256,6 +260,7 @@ fn pin_change_row(r: &[Option<String>]) -> Option<PinChange> {
         actor: r.get(5)?.clone()?,
         cause: r.get(6)?.clone()?,
         at: r.get(7)?.clone()?.parse().ok()?,
+        dropped: None,
     })
 }
 
@@ -474,11 +479,7 @@ impl<'a> Versions<'a> {
             sql_lit(space)
         ))
         .await?;
-        tx.rows(&format!(
-            "DELETE FROM \"$moves\" WHERE \"space\" = {}",
-            sql_lit(space)
-        ))
-        .await?;
+        let dropped = end_move_in(&tx, space).await?.map(Box::new);
         tx.commit().await?;
         if let Some(held) = held {
             self.release_places(held).await?;
@@ -496,6 +497,7 @@ impl<'a> Versions<'a> {
             actor: actor.to_string(),
             cause: PinCause::Rollout.as_str().to_string(),
             at,
+            dropped,
         }))
     }
 
@@ -840,6 +842,7 @@ impl<'a> Versions<'a> {
         }
         let filter = format!("AND \"$space\" = {}", sql_lit(space));
         repin(&tx, &repin_sql(&version, actor, cause, at, Some(&filter))).await?;
+        let mut dropped = None;
         if cause == PinCause::Move {
             // A path that stopped between two of its steps: the move goes on
             // from the version the database is at.
@@ -865,11 +868,8 @@ impl<'a> Versions<'a> {
         } else {
             // A person chose this tenant's version, so an open move (§2.1)
             // no longer applies to it.
-            tx.rows(&format!(
-                "DELETE FROM \"$moves\" WHERE \"space\" = {}",
-                sql_lit(space)
-            ))
-            .await?;
+            // The caller is told which move ended.
+            dropped = end_move_in(&tx, space).await?.map(Box::new);
         }
         tx.commit().await?;
         if let Some(held) = held {
@@ -885,6 +885,7 @@ impl<'a> Versions<'a> {
             actor: actor.to_string(),
             cause: cause.as_str().to_string(),
             at,
+            dropped,
         })
     }
 

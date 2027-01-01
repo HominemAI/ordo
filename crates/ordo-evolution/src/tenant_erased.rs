@@ -17,6 +17,9 @@
 //! | the tenant's own perimeter | left standing (`bootstrap.md` §4.3: the platform never drops a database it did not make) |
 //! | none (the tenant was on the default) | nothing to do |
 //!
+//! Its attestation destination, in the control database, is removed by the
+//! delete, and by [`Finisher::sweep`] when that failed.
+//!
 //! # A failed drop does not undo the delete
 //!
 //! The erasure is already done when this runs. A drop that fails (the
@@ -65,6 +68,12 @@ pub struct Swept {
     /// The tenants whose database could not be, with why. Each is tried again
     /// at the next sweep.
     pub failed: Vec<(String, StoreFault)>,
+    /// The tenants whose attestation destination, with what waited for it,
+    /// was still here and is gone now.
+    pub destinations: Vec<String>,
+    /// The tenants whose destination could not be removed, with why. Each is
+    /// tried again at the next sweep.
+    pub destinations_left: Vec<(String, StoreFault)>,
 }
 
 pub struct Finisher {
@@ -167,6 +176,7 @@ impl Finisher {
         if deleted.is_empty() {
             return Ok(swept);
         }
+        self.forget_destinations(&deleted, &mut swept).await?;
         let attached = match spacedb::all(&self.pool).await {
             Ok(a) => a,
             Err(e) if e.is_missing_table() => return Ok(swept),
@@ -187,6 +197,29 @@ impl Finisher {
             }
         }
         Ok(swept)
+    }
+
+    /// A deleted tenant's attestation destination, waiting deliveries and
+    /// dead letters are in the control database. The delete removes them, and
+    /// what a failure left, or a request that was under way wrote after it,
+    /// goes here.
+    async fn forget_destinations(
+        &self,
+        deleted: &HashSet<String>,
+        swept: &mut Swept,
+    ) -> Result<(), StoreFault> {
+        let known = ordo_exec::webhook::known_spaces(&self.pool)
+            .await
+            .map_err(ordo_exec::store_fault)?;
+        for space in known.into_iter().filter(|s| deleted.contains(&s.0)) {
+            match ordo_exec::webhook::forget(&self.pool, &space).await {
+                Ok(()) => swept.destinations.push(space.0),
+                Err(e) => swept
+                    .destinations_left
+                    .push((space.0, ordo_exec::store_fault(e))),
+            }
+        }
+        Ok(())
     }
 
     async fn drop_and_release(

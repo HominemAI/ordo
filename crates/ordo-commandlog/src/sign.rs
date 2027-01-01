@@ -122,6 +122,11 @@ impl Ed25519Signer {
         self
     }
 
+    /// Whether this deployment still accepts a key it signed with before.
+    pub fn has_earlier(&self) -> bool {
+        !self.earlier.is_empty()
+    }
+
     /// Read the seed from `ORDO_CHECKPOINT_KEY` (64 hex chars) and the key
     /// id from `ORDO_CHECKPOINT_KEY_ID`.
     ///
@@ -136,8 +141,9 @@ impl Ed25519Signer {
         let seed = seed_from_hex(&hex)?;
         let key_id = std::env::var("ORDO_CHECKPOINT_KEY_ID")
             .map_err(|_| SignerError::Missing("ORDO_CHECKPOINT_KEY_ID".into()))?;
-        Ok(Ed25519Signer::from_seed(key_id, &seed)
-            .with_earlier(CheckpointVerifier::earlier_from_env(EARLIER_PUBKEYS_ENV)?))
+        let earlier =
+            CheckpointVerifier::earlier_from_env(EARLIER_PUBKEYS_ENV, Some(key_id.as_str()))?;
+        Ok(Ed25519Signer::from_seed(key_id, &seed).with_earlier(earlier))
     }
 
     /// The public half, as a receiver would hold it. This is the only key
@@ -219,34 +225,54 @@ impl CheckpointVerifier {
         self
     }
 
-    /// The earlier public keys the setting `var` names. Unset is none.
-    pub fn earlier_from_env(var: &str) -> Result<Vec<CheckpointVerifier>, SignerError> {
-        CheckpointVerifier::earlier_from(var, &ordo_env::text(var).unwrap_or_default())
+    /// The earlier public keys the setting `var` names, for a deployment whose
+    /// current key is `current`. Unset is none.
+    pub fn earlier_from_env(
+        var: &str,
+        current: Option<&str>,
+    ) -> Result<Vec<CheckpointVerifier>, SignerError> {
+        CheckpointVerifier::earlier_from(var, &ordo_env::text(var).unwrap_or_default(), current)
     }
 
     /// [`earlier_from_env`](Self::earlier_from_env) over a value already
-    /// read: `id:hex`, separated by commas. An entry that does not read is
-    /// refused, naming the setting: skipping it would stop the signing later,
-    /// with the reason lost.
-    pub fn earlier_from(var: &str, text: &str) -> Result<Vec<CheckpointVerifier>, SignerError> {
-        text.split(',')
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-            .map(|entry| {
-                let (id, hex) = entry
-                    .rsplit_once(':')
-                    .map(|(id, hex)| (id.trim(), hex))
-                    .filter(|(id, _)| !id.is_empty())
-                    .ok_or_else(|| {
-                        SignerError::BadKey(format!(
-                            "{var} takes `<key id>:<public key hex>`, separated by commas, and \
-                             `{entry}` is not that"
-                        ))
-                    })?;
+    /// read: `id:hex`, separated by commas, so an id holding a comma cannot
+    /// be listed. An entry that does not read is refused, naming the setting:
+    /// skipping it would stop the signing later, with the reason lost. So is
+    /// an id given twice, or the current key's: one id names one key.
+    pub fn earlier_from(
+        var: &str,
+        text: &str,
+        current: Option<&str>,
+    ) -> Result<Vec<CheckpointVerifier>, SignerError> {
+        let mut keys: Vec<CheckpointVerifier> = Vec::new();
+        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (id, hex) = entry
+                .rsplit_once(':')
+                .map(|(id, hex)| (id.trim(), hex))
+                .filter(|(id, _)| !id.is_empty())
+                .ok_or_else(|| {
+                    SignerError::BadKey(format!(
+                        "{var} takes `<key id>:<public key hex>`, separated by commas, and \
+                         `{entry}` is not that"
+                    ))
+                })?;
+            if current.is_some_and(|c| c.trim() == id) {
+                return Err(SignerError::BadKey(format!(
+                    "{var} lists key `{id}`, which is the current key's id: one id names one \
+                     key, so give the new key an id of its own"
+                )));
+            }
+            if keys.iter().any(|k| k.key_id == id) {
+                return Err(SignerError::BadKey(format!(
+                    "{var} lists key `{id}` twice: one id names one key"
+                )));
+            }
+            keys.push(
                 CheckpointVerifier::from_public_hex(id, hex)
-                    .map_err(|e| SignerError::BadKey(format!("{var}, key `{id}`: {e}")))
-            })
-            .collect()
+                    .map_err(|e| SignerError::BadKey(format!("{var}, key `{id}`: {e}")))?,
+            );
+        }
+        Ok(keys)
     }
 
     /// The current key's id.
@@ -258,6 +284,12 @@ impl CheckpointVerifier {
         std::iter::once(self).chain(&self.earlier)
     }
 
+    /// The key held for `key_id`, spaces around an id not counted: a list
+    /// of ids cannot carry them.
+    fn named(&self, key_id: &str) -> Option<&CheckpointVerifier> {
+        self.keys().find(|k| k.key_id.trim() == key_id.trim())
+    }
+
     /// Every id held, the current one first.
     pub fn key_ids(&self) -> Vec<&str> {
         self.keys().map(|k| k.key_id.as_str()).collect()
@@ -266,15 +298,14 @@ impl CheckpointVerifier {
     /// Whether a key is held for `key_id`. A signature naming one that is not
     /// cannot be read, which is a different finding from a wrong one.
     pub fn holds(&self, key_id: &str) -> bool {
-        self.keys().any(|k| k.key_id == key_id)
+        self.named(key_id).is_some()
     }
 
     /// Check a signature that says `key_id` made it, under the key held for
-    /// that id and no other. Two keys held under one id are both that id's: a
-    /// deployment may have changed its key and kept the id.
+    /// that id and no other.
     pub fn verify_named(&self, key_id: &str, bytes: &[u8], signature: &[u8]) -> bool {
-        self.keys()
-            .any(|k| k.key_id == key_id && k.verify(bytes, signature))
+        self.named(key_id)
+            .is_some_and(|k| k.verify(bytes, signature))
     }
 
     /// The published form — what goes in a key-discovery document.

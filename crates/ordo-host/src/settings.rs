@@ -1166,6 +1166,18 @@ pub static REGISTRY: &[Setting] = &[
         r#"none"#,
         r#""#,
     ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS",
+        "Custody and keys",
+        r#"250 ms"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_SECS",
+        "Custody and keys",
+        r#"3600 s"#,
+        r#""#,
+    ),
     s("ORDO_RESEAL_CHUNK", "Custody and keys", r#"256"#, r#""#),
     s(
         "ORDO_RESEAL_PAUSE_MS",

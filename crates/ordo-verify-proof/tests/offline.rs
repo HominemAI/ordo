@@ -112,3 +112,56 @@ fn nothing_in_the_source_opens_a_socket_or_reads_the_environment() {
         }
     }
 }
+
+/// A proof over a change of the signing key holds a marker by each key. Both
+/// keys, each given as a pair, check it; one of them alone does not.
+#[test]
+fn a_proof_across_a_key_change_takes_both_keys() {
+    use ordo_commandlog::{ChainHash, Checkpoint, Ed25519Signer, Signer as _, SpaceId, Timestamp};
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hash = |n: u8| ChainHash([n; 32]);
+    let space = SpaceId("spc_proof".into());
+    let (a, b) = (
+        Ed25519Signer::from_seed("chk-a", &[1u8; 32]),
+        Ed25519Signer::from_seed("chk-b", &[2u8; 32]),
+    );
+    let marker = |signer: &Ed25519Signer, upto: u64, head: ChainHash| {
+        let bytes = Checkpoint::signed_bytes(&space, upto, head, Timestamp(upto));
+        serde_json::json!({
+            "kind": "checkpoint", "upto": upto, "head": hex(&head.0), "at": upto,
+            "keyId": signer.key_id(), "signature": hex(&signer.sign(&bytes)),
+        })
+    };
+    let doc = serde_json::json!({
+        "schema": "ordo.chainproof/1", "space": space.0, "from": 0, "to": 1,
+        "verifiableFrom": 0, "genesis": true, "anchor": hex(&[0; 32]),
+        "links": [
+            { "idx": 0, "prev": hex(&[0; 32]), "hash": hex(&hash(1).0) },
+            { "idx": 1, "prev": hex(&hash(1).0), "hash": hex(&hash(2).0) },
+        ],
+        "head": hex(&hash(2).0),
+        "anchors": [marker(&a, 1, hash(1)), marker(&b, 2, hash(2))],
+    });
+    let file = std::env::temp_dir().join(format!("ordo-two-keys-{}.json", std::process::id()));
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let run = |keys: &[&Ed25519Signer], more: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_ordo-verify-proof"));
+        c.arg("proof").arg("--file").arg(&file).args(more);
+        for k in keys {
+            let v = k.verifier();
+            c.args(["--key", &v.public_hex(), "--key-id", v.key_id()]);
+        }
+        let out = c.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code(), said)
+    };
+    let (both, one) = (run(&[&b, &a], &[]), run(&[&b], &[]));
+    let unpaired = run(&[&b], &["--key-id", "chk-a"]);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(both.0, Some(0), "{}", both.1);
+    assert!(both.1.contains("2 signed markers checked"), "{}", both.1);
+    assert_eq!(one.0, Some(3), "{}", one.1);
+    assert!(one.1.contains("signed by key `chk-a`"), "{}", one.1);
+    assert_eq!(unpaired.0, Some(2), "{}", unpaired.1);
+}

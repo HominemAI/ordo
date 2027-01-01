@@ -1761,18 +1761,12 @@ fn a_verifier_with_earlier_keys_binds_each_signature_to_the_id_it_names() {
     assert!(!v.verify_named("k3", b"head", &by_old), "k3 is not held");
     assert!(!v.holds("k3"));
     assert!(!new.verifier().verify_named("k1", b"head", &by_old));
-
-    // A key changed under the same id.
-    let same = Ed25519Signer::from_seed("k1", &[3u8; 32]);
-    let v = same.verifier().with_earlier(vec![old.verifier()]);
-    assert!(v.verify_named("k1", b"head", &by_old));
-    assert!(v.verify_named("k1", b"head", &same.sign(b"head")));
 }
 
 #[test]
 fn the_earlier_keys_setting_reads_pairs_and_refuses_the_rest_by_name() {
     use crate::sign::{CheckpointVerifier, Ed25519Signer};
-    let read = |text: &str| CheckpointVerifier::earlier_from("THE_SETTING", text);
+    let read = |text: &str| CheckpointVerifier::earlier_from("THE_SETTING", text, Some("now"));
     let (a, b) = (
         Ed25519Signer::from_seed("k:1", &[1u8; 32]).verifier(),
         Ed25519Signer::from_seed("k2", &[2u8; 32]).verifier(),
@@ -1783,5 +1777,19 @@ fn the_earlier_keys_setting_reads_pairs_and_refuses_the_rest_by_name() {
     for bad in ["k1", ":beef", "k1:beef", "k1=00"] {
         let e = read(bad).expect_err(bad).to_string();
         assert!(e.contains("THE_SETTING"), "{e}");
+    }
+    // One id names one key.
+    let hex = Ed25519Signer::from_seed("k2", &[2u8; 32])
+        .verifier()
+        .public_hex();
+    for (bad, id) in [
+        (format!("k2:{hex},k2:{hex}"), "`k2` twice"),
+        (
+            format!(" now :{hex}"),
+            "`now`, which is the current key's id",
+        ),
+    ] {
+        let e = read(&bad).expect_err(&bad).to_string();
+        assert!(e.contains("THE_SETTING") && e.contains(id), "{e}");
     }
 }

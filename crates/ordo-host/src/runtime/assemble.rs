@@ -373,6 +373,17 @@ async fn assemble_program(
         signer_for_workers,
         attest,
     } = attestation(&pool, checkpoint);
+    let log_keys = crate::command_log_ops::LogKeys {
+        earlier: earlier_keys(
+            ordo_commandlog::sign::EARLIER_PUBKEYS_ENV,
+            ordo_env::text("ORDO_CHECKPOINT_KEY_ID").as_deref(),
+        )?,
+        command: signer_for_workers
+            .as_deref()
+            .map(|s| ordo_commandlog::Signer::key_id(s).to_string())
+            .or_else(|| ordo_env::text("ORDO_CHECKPOINT_KEY_ID")),
+        security: secdrain.health().checkpoint_key().map(|(id, ..)| id),
+    };
 
     // **Reconciliation at boot** (17aa). Before the drain starts and before
     // anything is served, each space this boot knows the name of has its
@@ -447,6 +458,7 @@ async fn assemble_program(
             member_wiring(&boot, &cfg.auth, cfg.token_secret, &access, &revocations).await?,
         ),
         prune_verifier: prune_verifier(),
+        log_keys,
     })
     .await?;
 
@@ -1783,9 +1795,13 @@ async fn start_security_drain(
             // given them here, for a deployment that set a key before.
             let signer = match key.source {
                 crate::security_key::KeySource::Set => key.signer,
-                _ => key
-                    .signer
-                    .with_earlier(earlier_keys(ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV)?),
+                _ => {
+                    let earlier = earlier_keys(
+                        ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV,
+                        Some(ordo_commandlog::Signer::key_id(&key.signer)),
+                    )?;
+                    key.signer.with_earlier(earlier)
+                }
             };
             crate::secdrain::CheckpointSigner::Resolved(Arc::new(signer), key.source.word())
         }

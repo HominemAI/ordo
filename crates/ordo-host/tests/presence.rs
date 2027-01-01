@@ -167,6 +167,8 @@ const READS: &[&str] = &[
     "std.deployment.pruneFloor",
     "std.deployment.logConsumers",
     "std.deployment.routineRun",
+    // The logs that still need an earlier signing key: ids and positions.
+    "std.deployment.checkpointKeys",
     "std.deployment.versions",
     // Two stored versions compared; deployment owner only, home space.
     "std.deployment.diff",

@@ -153,11 +153,9 @@ pub fn security_signer_from_env() -> Result<Ed25519Signer, SignerError> {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
             .map_err(|_| SignerError::BadKey("seed is not hexadecimal".into()))?;
     }
-    Ok(
-        Ed25519Signer::from_seed(key_id, &seed).with_earlier(CheckpointVerifier::earlier_from_env(
-            SECURITY_EARLIER_PUBKEYS_ENV,
-        )?),
-    )
+    let earlier =
+        CheckpointVerifier::earlier_from_env(SECURITY_EARLIER_PUBKEYS_ENV, Some(key_id.as_str()))?;
+    Ok(Ed25519Signer::from_seed(key_id, &seed).with_earlier(earlier))
 }
 
 /// Append rejections.
@@ -706,6 +704,17 @@ pub fn check_prune(
     if !cp.verify(verifier) {
         return Err(StreamError::BadCheckpoint);
     }
+    check_cut(cp, base, end, stored_head)
+}
+
+/// [`check_prune`] for a caller that has established some other way that the
+/// checkpoint may be relied on.
+pub fn check_cut(
+    cp: &StreamCheckpoint,
+    base: usize,
+    end: usize,
+    stored_head: Option<ChainHash>,
+) -> Result<(), StreamError> {
     let upto = cp.upto as usize;
     if upto < base || upto > end {
         return Err(StreamError::UnanchoredPrune { upto: cp.upto });

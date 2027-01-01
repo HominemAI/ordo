@@ -185,6 +185,8 @@ pub(super) struct PlatformWiring<'a> {
     /// The key `std.deployment.pruneLog` checks a cut with when the caller
     /// gives none: the prune worker's.
     pub(super) prune_verifier: Option<ordo_commandlog::CheckpointVerifier>,
+    /// The keys `std.deployment.checkpointKeys` reports against.
+    pub(super) log_keys: crate::command_log_ops::LogKeys,
     /// Recovery, filled in once the authentication state has built it. The
     /// deployment owner's recovery ops hold this and refuse until it is set.
     pub(super) recovery: crate::identity_ops::RecoveryHandle,
@@ -645,6 +647,7 @@ async fn with_account_ops(
         spaces: w.spaces.clone(),
         pipeline: w.pipeline.clone(),
         verifier: w.prune_verifier.clone(),
+        log_keys: w.log_keys.clone(),
         stream: Some(stream.clone()),
         now: now.clone(),
     }));

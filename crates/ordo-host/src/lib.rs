@@ -165,7 +165,9 @@ pub use ordo_peer::{
 // The security stream is the crate `ordo-secstream` (plan-host-split.md,
 // "Security stream"); the old paths stay so no caller changes.
 // `tightened` stays here: it builds the boot's refusal.
-pub use ordo_secstream::{attest, attest_ops, attestdrain, boot_record, secdrain, security_record};
+pub use ordo_secstream::{
+    attest, attest_ops, attestdrain, boot_record, key_needs, secdrain, security_record,
+};
 
 // What a replica holds of its deployment is the crate
 // `ordo-deployment-core` (owner, 2026-12-04, board `deployment-core-crate`;

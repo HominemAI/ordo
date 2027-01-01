@@ -13,9 +13,9 @@ use ordo_exec::CommandLogTx;
 use std::time::Duration;
 
 use ordo_commandlog::{
-    Actor, ChainHash, CheckpointVerifier, Command, CommandGroup, CommandId, CommandKind,
-    CorrelationId, Ed25519Signer, Image, RestoreMarker, RestoreSource, Signer, SpaceId, Timestamp,
-    Value,
+    Actor, ChainHash, Checkpoint, CheckpointVerifier, Command, CommandGroup, CommandId,
+    CommandKind, CorrelationId, Ed25519Signer, Image, RestoreMarker, RestoreSource, Signer,
+    SpaceId, Timestamp, Value,
 };
 use ordo_exec::undo::{self, Checkpointed, Continuity, Db};
 use ordo_exec::witness::{Witness, WitnessKind};
@@ -376,4 +376,77 @@ async fn signing_refuses_a_chain_the_witness_contradicts() {
         ],
         "seq orders the two kinds against each other"
     );
+}
+
+// ── a leaked earlier key ─────────────────────────────────────────────────
+
+/// What listing a leaked key allows, and what it does not.
+///
+/// The thief holds the earlier seed and can write the space's database. They
+/// cut the log and sign the shorter one as the earlier key. The witness copy,
+/// in the control database, still refuses that. With the witness rewritten
+/// too, nothing stored says otherwise: the new key signs the forged head,
+/// and it verifies under the new key alone from then on. So the earlier key
+/// is taken off the list as soon as no log needs it, and a forgery made after
+/// that is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaked_earlier_key_can_forge_only_while_it_is_listed() {
+    let pool = fresh("ordo_witness_leaked_key").await;
+    let w = Witness::new(pool.clone());
+    let new = Ed25519Signer::from_seed("witness-key-2", &[72u8; 32]);
+    let both = Ed25519Signer::from_seed("witness-key-2", &[72u8; 32])
+        .with_earlier(vec![signer().verifier()]);
+    append_n(&pool, 0..6).await;
+    undo::sign_checkpoint(&pool, &space(), &signer(), Timestamp(600), &w)
+        .await
+        .expect("honest, at 6");
+
+    // Cut to 4 entries, signed with the stolen seed.
+    for sql in [
+        "DELETE FROM \"$commandlog\" WHERE \"idx\" >= 4",
+        "DELETE FROM \"$checkpoints\"",
+    ] {
+        pool.rows(sql).await.unwrap();
+    }
+    let (head, at) = (hash_at(&pool, 3).await, Timestamp(601));
+    let forged = Checkpoint {
+        space: space(),
+        upto: 4,
+        head,
+        at,
+        key_id: signer().key_id().into(),
+        signature: signer().sign(&Checkpoint::signed_bytes(&space(), 4, head, at)),
+    };
+    let tx = pool.begin().await.unwrap();
+    tx.put_checkpoint(&forged).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let e = undo::sign_checkpoint(&pool, &space(), &both, Timestamp(700), &w)
+        .await
+        .expect_err("the witness says 6");
+    assert!(
+        matches!(e, undo::CheckpointFailure::WouldWitnessARewind(_)),
+        "{e:?}"
+    );
+
+    // The earlier key is off the list: the forgery is refused by its key,
+    // whatever the witness says.
+    pool.rows("DELETE FROM \"$chainwitness\"").await.unwrap();
+    let e = undo::sign_checkpoint(&pool, &space(), &new, Timestamp(700), &w)
+        .await
+        .expect_err("a key that is not accepted");
+    assert!(e.to_string().contains("witness-key"), "{e}");
+
+    // While it is listed, and with both databases written, it is endorsed.
+    let Checkpointed::Signed(cp) =
+        undo::sign_checkpoint(&pool, &space(), &both, Timestamp(700), &w)
+            .await
+            .expect("nothing stored contradicts it")
+    else {
+        panic!("the earlier key's checkpoint is signed again")
+    };
+    assert_eq!((cp.upto, cp.key_id.as_str()), (4, "witness-key-2"));
+    undo::choose_anchor(Db::Pool(&pool), &space(), Some(&new.verifier()))
+        .await
+        .expect("not prevented: this is why the key is removed at once");
 }

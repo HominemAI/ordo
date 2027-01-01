@@ -424,6 +424,100 @@ pub struct CommandlogCheckpoint {
     /// control pool; not optional, because an unwitnessed checkpoint is
     /// what the ruling removes.
     pub witness: ordo_exec::witness::Witness,
+    /// Which database each tenant is in, for [`KeyChange`].
+    pub pools: Arc<dyn route::PoolResolver>,
+    pub key_change: KeyChange,
+}
+
+/// The pass after the signing key was changed: every space whose log needs an
+/// earlier key is signed by the current one, the quiet ones included, so the
+/// earlier key can be removed.
+///
+/// It runs at the worker's first tick, and while an earlier key is accepted
+/// again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS`: a space could not be reached,
+/// or was put back from a backup. With no earlier key it looks once, and
+/// names the spaces that need one nobody listed.
+pub struct KeyChange {
+    /// `ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS`, between two spaces.
+    pub pause: Duration,
+    /// `ORDO_CHECKPOINT_KEY_CHANGE_SECS`.
+    pub every: Duration,
+    due: std::sync::atomic::AtomicU64,
+}
+
+impl KeyChange {
+    pub fn new(pause: Duration, every: Duration) -> KeyChange {
+        KeyChange {
+            pause,
+            every,
+            due: Default::default(),
+        }
+    }
+
+    /// From the settings, checked at boot.
+    pub fn from_env() -> KeyChange {
+        KeyChange::new(
+            settings_declared::KEY_CHANGE_PAUSE.checked_duration(),
+            settings_declared::KEY_CHANGE.checked_duration(),
+        )
+    }
+}
+
+impl CommandlogCheckpoint {
+    /// One [`KeyChange`] pass, when it is due. Answers how many were signed.
+    async fn change_key(&self, ctx: &WorkerCtx, now: u64) -> u64 {
+        use crate::key_needs::{everywhere, unmet, Log};
+        use std::sync::atomic::Ordering;
+        if now < self.key_change.due.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let next = if self.signer.has_earlier() {
+            now + self.key_change.every.as_secs()
+        } else {
+            u64::MAX
+        };
+        self.key_change.due.store(next, Ordering::Relaxed);
+
+        let current = ordo_commandlog::Signer::key_id(self.signer.as_ref());
+        let pools = self.pools.as_ref();
+        let found = everywhere(&ctx.pool, pools, Log::Command, Some(current)).await;
+        let held = self.signer.verifier();
+        let mut said = found.unread.clone();
+        said.extend(unmet(Log::Command, &found, |id| held.holds(id)));
+        let mut signed = 0;
+        let mut needs = found.needs;
+        needs.retain(|n| held.holds(&n.key_id));
+        // One signing answers every need of a space.
+        needs.dedup_by(|a, b| a.space == b.space);
+        for need in &needs {
+            if ctx.cancel.is_cancelled() {
+                break;
+            }
+            let space = LogSpace(need.space.clone());
+            let id = ordo_crypto::SpaceId(need.space.clone());
+            let done = match pools.resolve_to_sweep(&id).await {
+                Ok(pool) => ordo_exec::undo::sign_checkpoint(
+                    &pool,
+                    &space,
+                    &self.signer,
+                    Timestamp(now),
+                    &self.witness,
+                )
+                .await
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match done {
+                Ok(_) => signed += 1,
+                Err(e) => said.push(format!("{space} still needs key `{}`: {e}", need.key_id)),
+            }
+            ctx.cancel.sleep(self.key_change.pause).await;
+        }
+        for line in said {
+            eprintln!("worker commandlog.checkpoint: {line}");
+        }
+        signed
+    }
 }
 
 impl Worker for CommandlogCheckpoint {
@@ -444,6 +538,10 @@ impl Worker for CommandlogCheckpoint {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let now = ctx.now();
+            let changed = self.change_key(ctx, now).await;
+            if changed > 0 {
+                return Ok(Progress::did(changed));
+            }
             if !ordo_exec::cadence::claim_checkpoint_tick(&ctx.pool, &self.policy, now as i64)
                 .await?
             {

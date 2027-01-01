@@ -89,7 +89,11 @@ fn verifier_from(f: &Flags, n: &KeyNames) -> Result<Option<CheckpointVerifier>, 
         .map_err(|e| e.to_string())?;
     if no_flags {
         keys.extend(
-            CheckpointVerifier::earlier_from_env(n.earlier_env).map_err(|e| e.to_string())?,
+            CheckpointVerifier::earlier_from_env(
+                n.earlier_env,
+                keys.first().map(CheckpointVerifier::key_id),
+            )
+            .map_err(|e| e.to_string())?,
         );
     }
     Ok(CheckpointVerifier::of(keys))

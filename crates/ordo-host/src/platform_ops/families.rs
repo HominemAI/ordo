@@ -672,6 +672,7 @@ impl Family {
                     // no value is shown and nothing is destroyed, so it
                     // asks where retiring a listener does.
                     write(command_log_ops::REPLAY_DEAD_LETTERS, Owner, Deploying),
+                    read(command_log_ops::CHECKPOINT_KEYS, Owner),
                 ];
                 OPS
             }

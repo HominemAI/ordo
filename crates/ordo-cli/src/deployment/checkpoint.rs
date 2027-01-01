@@ -2,12 +2,15 @@
 
 use super::checkpoint_keys::now;
 use super::connect::{connect, witness_for};
+use super::door::tenant_door;
 use super::flags::Flags;
 use super::outcome::Outcome;
+use crate::wire::door_rows_in;
 use ordo_commandlog::{Ed25519Signer, SpaceId};
 use ordo_exec::secevent::StreamCheckpointed;
 use ordo_exec::undo;
 use ordo_exec::undo::Checkpointed;
+use ordo_host::command_log_ops::CHECKPOINT_KEYS;
 
 // ── checkpoint ───────────────────────────────────────────────────────────
 
@@ -21,6 +24,9 @@ pub(super) async fn checkpoint(flags: Flags) -> Outcome {
     // must be able to sign only the security stream, and one signing the
     // command chain must not silently produce a second signature under a key
     // they may not even have meant to have in scope.
+    if flags.has("--keys") {
+        return checkpoint_keys(flags).await;
+    }
     if flags.has("--security") {
         return security_checkpoint(flags).await;
     }
@@ -61,6 +67,51 @@ pub(super) async fn checkpoint(flags: Flags) -> Outcome {
         )),
         Err(e) => Outcome::failed(format!("space   {space}\nREFUSED {e}\n")),
     }
+}
+
+/// `ordo checkpoint --keys`: the logs, across the deployment, that still need
+/// an earlier signing key, through `std.deployment.checkpointKeys`. Exit 0 is
+/// the answer that lets every earlier key be removed; 1 is not yet.
+async fn checkpoint_keys(flags: Flags) -> Outcome {
+    if let Err(e) = flags.only(&["--keys", "--host", "--token", "--home"]) {
+        return Outcome::usage(e);
+    }
+    let (host, home) = match tenant_door(&flags) {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let params = serde_json::json!({});
+    let rows = match door_rows_in(&host, &flags, &home, CHECKPOINT_KEYS, params, false).await {
+        Ok(rows) => rows,
+        Err(o) => return o,
+    };
+    if rows.is_empty() {
+        return Outcome::ok(
+            "CLEAN   every signed log is signed by the current key: no earlier key is needed\n"
+                .into(),
+        );
+    }
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_string();
+    let mut out = String::new();
+    for row in &rows {
+        let log = text(&row["log"]);
+        out.push_str(&match row["unread"].as_str() {
+            Some(why) => format!("UNREAD  {log} log: {why}\n"),
+            None => format!(
+                "NEEDS   key `{}` · {log} log of {} · checkpoint at {}\n",
+                text(&row["keyId"]),
+                text(&row["space"]),
+                row["position"],
+            ),
+        });
+    }
+    out.push_str(
+        "Keep each key named here in ORDO_CHECKPOINT_EARLIER_PUBKEYS (command) or \
+         ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS (security). The server signs these logs with \
+         the current key by itself when it holds it; `ordo checkpoint --direct` signs one by \
+         hand\n",
+    );
+    Outcome::failed(out)
 }
 
 /// `ordo checkpoint --security [--space <spc> | --deployment]` — sign a

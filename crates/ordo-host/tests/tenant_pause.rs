@@ -940,7 +940,9 @@ async fn live_closes_with_space_paused_and_reconnects_on_resume() {
 #[tokio::test(flavor = "multi_thread")]
 async fn checkpoint_attest_prune_and_reseal_still_run() {
     use ordo_host::supervisor::{Plan, Supervisor};
-    use ordo_host::workers::{CommandlogAttest, CommandlogCheckpoint, CommandlogPrune, KeysReseal};
+    use ordo_host::workers::{
+        CommandlogAttest, CommandlogCheckpoint, CommandlogPrune, KeyChange, KeysReseal,
+    };
     use std::time::Duration;
     let h = harness("ordo_pause_workers", PausePolicy::deployment_only()).await;
 
@@ -998,6 +1000,8 @@ async fn checkpoint_attest_prune_and_reseal_still_run() {
                     signer: signer.clone(),
                     policy,
                     witness: witness.clone(),
+                    pools: h.spaces.pools().clone(),
+                    key_change: KeyChange::new(Duration::ZERO, Duration::from_secs(3600)),
                 }),
                 Arc::new(CommandlogAttest::new(
                     signer,

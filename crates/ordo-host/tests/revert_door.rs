@@ -136,6 +136,7 @@ async fn harness(db: &str) -> Harness {
         spaces: spaces.clone(),
         pipeline: None,
         verifier: None,
+        log_keys: Default::default(),
         stream: Some(stream.clone()),
         now: Arc::new(|| NOW),
     };

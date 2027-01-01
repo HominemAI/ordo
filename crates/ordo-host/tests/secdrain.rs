@@ -1127,3 +1127,175 @@ async fn the_cost_of_one_recorded_decision_is_what_the_audit_says() {
          path: {each:?} each"
     );
 }
+
+/// A pruned stream begins at a marker no later pass signs again. Once the new
+/// key has signed the head, that marker's own key is not needed to check the
+/// stream or to prune it further. Before that it is, and a marker whose key
+/// is held and does not verify is refused whatever comes later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_stream_stops_needing_the_key_its_base_was_signed_with() {
+    use ordo_exec::secevent::{audit_stream, checkpoint_scope, retain_scope, StreamCheckpointed};
+    let (pool, _cfg) = fresh("ordo_sec_base_key").await;
+    let sec = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let key = |id: &str, byte: u8| ordo_commandlog::Ed25519Signer::from_seed(id, &[byte; 32]);
+    let (old, new) = (key("sec-base-a", 3), key("sec-base-b", 4));
+    let both = key("sec-base-b", 4).with_earlier(vec![old.verifier()]);
+    let add = |from: u32, to: u32| {
+        let sec = &sec;
+        async move {
+            for n in from..to {
+                sec.try_append(&StreamEntry::single(
+                    scope(),
+                    Subject::member("usr_1"),
+                    "openTasks",
+                    EventKind::denied(RecordedDecision::NoMembership),
+                    Timestamp(1_000 + u64::from(n)),
+                    CorrelationId(format!("cor_{n}")),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    };
+    let keep = Retention {
+        keep_secs: 10,
+        deployment_keep_secs: 10,
+    };
+    let now = Timestamp(1_000_000);
+    add(0, 4).await;
+    checkpoint_scope(&sec, &scope(), &old, now).await.unwrap();
+    add(4, 6).await;
+    let cut = retain_scope(&sec, &scope(), &old, &old.verifier(), keep, now)
+        .await
+        .unwrap();
+    assert_eq!(cut.pruned, 4, "{cut:?}");
+
+    let failure = |v: ordo_commandlog::CheckpointVerifier| {
+        let sec = &sec;
+        async move {
+            let audit = audit_stream(sec, &scope(), Some(&v)).await.unwrap();
+            audit.failure
+        }
+    };
+    assert!(failure(new.verifier()).await.is_some(), "still needed");
+    // Quiet since the earlier key signed it: one entry, and the new key.
+    let Ok(StreamCheckpointed::Signed(cp)) = checkpoint_scope(&sec, &scope(), &both, now).await
+    else {
+        panic!("not signed")
+    };
+    assert_eq!((cp.upto, cp.key_id.as_str()), (7, "sec-base-b"));
+    assert_eq!(
+        checkpoint_scope(&sec, &scope(), &both, now).await.unwrap(),
+        StreamCheckpointed::AlreadyAt(7),
+        "once"
+    );
+    assert_eq!(failure(new.verifier()).await, None, "not needed any more");
+
+    // Held, and wrong: another key under the base's id.
+    let impostor = new
+        .verifier()
+        .with_earlier(vec![key("sec-base-a", 5).verifier()]);
+    assert!(failure(impostor).await.is_some());
+
+    add(7, 8).await;
+    let cut = retain_scope(&sec, &scope(), &new, &new.verifier(), keep, now)
+        .await
+        .unwrap();
+    // At the earlier key's last marker, which the key-change entry names.
+    assert_eq!(
+        (cut.verifiable_from, cut.refused.as_deref()),
+        (6, None),
+        "{cut:?}"
+    );
+    assert_eq!(failure(new.verifier()).await, None);
+
+    // Write access alone does not choose where a stream begins: a base by a
+    // key nobody listed, which no key-change entry names, is refused though
+    // its head is right and a good marker follows.
+    add(8, 10).await;
+    checkpoint_scope(&sec, &scope(), &new, now).await.unwrap();
+    let base = sec.try_base_index(&scope()).await.unwrap();
+    let head = sec.try_entries(&scope(), 8 - base, 1).await.unwrap()[0].hash;
+    put_marker(&pool, &key("nobody", 6), 9, head).await;
+    pool.rows("DELETE FROM \"$secevents\" WHERE \"idx\" < 9")
+        .await
+        .unwrap();
+    let why = failure(new.verifier()).await.expect("refused");
+    assert!(why.contains("nobody"), "{why}");
+    assert!(matches!(
+        checkpoint_scope(&sec, &scope(), &new, now).await.unwrap(),
+        StreamCheckpointed::Refused(_)
+    ));
+}
+
+/// A marker over `head`, put into the table without the checks a signing runs.
+async fn put_marker(
+    pool: &Pool,
+    signer: &ordo_commandlog::Ed25519Signer,
+    upto: u64,
+    head: ordo_commandlog::ChainHash,
+) {
+    let at = Timestamp(5_000);
+    let bytes = StreamCheckpoint::signed_bytes(&scope(), upto, head, at);
+    let cp = StreamCheckpoint {
+        scope: scope(),
+        upto,
+        head,
+        at,
+        key_id: ordo_commandlog::Signer::key_id(signer).to_string(),
+        signature: ordo_commandlog::Signer::sign(signer, &bytes),
+    };
+    let tx = pool.begin().await.unwrap();
+    tx.put_security_checkpoint(&cp).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A thief with the earlier seed and write access to the database cuts the
+/// stream and signs what is left. The security log has no second copy to say
+/// otherwise, so while that key is listed the new key signs on from it, and
+/// the cut stream verifies under the new key from then on. With the key off
+/// the list the same forgery is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaked_earlier_security_key_forges_only_while_it_is_listed() {
+    use ordo_exec::secevent::{audit_stream, checkpoint_scope, StreamCheckpointed};
+    let (pool, _cfg) = fresh("ordo_sec_leaked_key").await;
+    let sec = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let key = |id: &str, byte: u8| ordo_commandlog::Ed25519Signer::from_seed(id, &[byte; 32]);
+    let (old, new) = (key("sec-leak-a", 3), key("sec-leak-b", 4));
+    let both = key("sec-leak-b", 4).with_earlier(vec![old.verifier()]);
+    for n in 0..4u32 {
+        sec.try_append(&StreamEntry::single(
+            scope(),
+            Subject::member("usr_1"),
+            "openTasks",
+            EventKind::denied(RecordedDecision::NoMembership),
+            Timestamp(1_000 + u64::from(n)),
+            CorrelationId(format!("cor_{n}")),
+        ))
+        .await
+        .unwrap();
+    }
+    let now = Timestamp(6_000);
+    checkpoint_scope(&sec, &scope(), &old, now).await.unwrap();
+    for sql in [
+        "DELETE FROM \"$secevents\" WHERE \"idx\" >= 2",
+        "DELETE FROM \"$seccheckpoints\"",
+    ] {
+        pool.rows(sql).await.unwrap();
+    }
+    let head = sec.try_entries(&scope(), 1, 1).await.unwrap()[0].hash;
+    put_marker(&pool, &old, 2, head).await;
+
+    assert!(matches!(
+        checkpoint_scope(&sec, &scope(), &new, now).await.unwrap(),
+        StreamCheckpointed::Refused(_)
+    ));
+    assert!(matches!(
+        checkpoint_scope(&sec, &scope(), &both, now).await.unwrap(),
+        StreamCheckpointed::Signed(_)
+    ));
+    let audit = audit_stream(&sec, &scope(), Some(&new.verifier()))
+        .await
+        .unwrap();
+    assert_eq!(audit.failure, None, "not prevented");
+}

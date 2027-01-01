@@ -1421,15 +1421,19 @@ struct Features {
     import_bundles: Option<std::path::PathBuf>,
 }
 
-/// The earlier public keys the setting `var` names. One that does not read
+/// The earlier public keys the setting `var` names, beside the current key's
+/// id. One that does not read
 /// refuses the boot: left out, it would stop the signing in every space the
 /// key signed.
 pub(super) fn earlier_keys(
     var: &'static str,
+    current: Option<&str>,
 ) -> Result<Vec<ordo_commandlog::CheckpointVerifier>, BootRefusal> {
-    ordo_commandlog::CheckpointVerifier::earlier_from_env(var).map_err(|e| BootRefusal::Invalid {
-        var,
-        detail: e.to_string(),
+    ordo_commandlog::CheckpointVerifier::earlier_from_env(var, current).map_err(|e| {
+        BootRefusal::Invalid {
+            var,
+            detail: e.to_string(),
+        }
     })
 }
 
@@ -1438,8 +1442,14 @@ pub(super) fn earlier_keys(
 fn features_from_env() -> Result<Features, BootRefusal> {
     // ── the signing keys: refuse the FEATURE, not the boot ──
     // An earlier public key that does not read does refuse it.
-    earlier_keys(ordo_commandlog::sign::EARLIER_PUBKEYS_ENV)?;
-    earlier_keys(ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV)?;
+    earlier_keys(
+        ordo_commandlog::sign::EARLIER_PUBKEYS_ENV,
+        ordo_env::text("ORDO_CHECKPOINT_KEY_ID").as_deref(),
+    )?;
+    earlier_keys(
+        ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV,
+        ordo_env::text(ordo_secevent::SECURITY_KEY_ID_ENV).as_deref(),
+    )?;
     let checkpoint = ordo_commandlog::sign::Ed25519Signer::from_env().ok();
     let security_checkpoint = ordo_secevent::security_signer_from_env().is_ok();
 

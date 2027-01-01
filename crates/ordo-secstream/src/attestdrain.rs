@@ -372,27 +372,37 @@ pub async fn run_pass_until(
     let mut fault = None;
     let mut in_hand: BTreeMap<String, usize> = BTreeMap::new();
     let mut under_way = FuturesUnordered::new();
+    // The look runs beside the deliveries and is never waited for alone: one
+    // of them may hold the connection it waits for.
+    let mut looking = None;
+    let mut look = true;
     loop {
-        if fault.is_none() && !stop() {
-            match take_due(pool, cfg, &in_hand, clock()).await {
-                Ok(claimed) => {
-                    for d in claimed {
+        if look && looking.is_none() && fault.is_none() && !stop() {
+            looking = Some(Box::pin(take_due(pool, cfg, in_hand.clone(), clock())));
+            look = false;
+        }
+        if looking.is_none() && under_way.is_empty() {
+            break;
+        }
+        tokio::select! {
+            taken = async { looking.as_mut().expect("asked").await }, if looking.is_some() => {
+                looking = None;
+                match taken {
+                    Ok(claimed) => for d in claimed {
                         *in_hand.entry(d.space.0.clone()).or_default() += 1;
                         under_way.push(async move {
                             let done = deliver_one(pool, cfg, &d.space, d.upto, &d.head).await;
                             let what = settle(pool, metrics, cfg, health, &d, done, clock()).await;
                             (d.space.0, what)
                         });
+                    },
+                    Err(e) => {
+                        fault.get_or_insert(e);
                     }
                 }
-                Err(e) => fault = Some(e),
             }
-        }
-        if under_way.is_empty() {
-            break;
-        }
-        tokio::select! {
             Some((space, what)) = under_way.next() => {
+                look = true;
                 if let Some(n) = in_hand.get_mut(&space) {
                     *n -= 1;
                     if *n == 0 {
@@ -409,7 +419,7 @@ pub async fn run_pass_until(
                     }
                 }
             }
-            _ = tokio::time::sleep(cfg.tick) => {}
+            _ = tokio::time::sleep(cfg.tick), if looking.is_none() => look = true,
         }
     }
     if let Some(e) = fault {
@@ -428,7 +438,7 @@ pub async fn run_pass_until(
 async fn take_due(
     pool: &Pool,
     cfg: &DeliveryConfig,
-    in_hand: &BTreeMap<String, usize>,
+    in_hand: BTreeMap<String, usize>,
     now: u64,
 ) -> Result<Vec<webhook::Delivery>, PoolError> {
     webhook::enqueue_due(pool, pool, &cfg.space, now).await?;
@@ -439,7 +449,7 @@ async fn take_due(
         whose,
         n,
         per_space,
-        in_hand,
+        in_hand: &in_hand,
         // A delivery opens the space's database, looks a name up and has one
         // timeout for the rest, so this is well past any that still runs.
         held_for: cfg.database_wait.as_secs() + cfg.timeout.as_secs() * 3 + 60,

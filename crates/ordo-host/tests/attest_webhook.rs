@@ -1687,6 +1687,39 @@ async fn a_destination_that_hangs_delays_no_other_spaces_delivery() {
     assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// **A pass with more deliveries under way than the pool has connections goes
+/// on.** Looking for more waits for a connection that a delivery holds, so the
+/// deliveries must go on meanwhile. A regression ends the pass `Saturated`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_shares_a_pool_smaller_than_its_deliveries() {
+    const DB: &str = "ordo_att_smallpool";
+    let pool = fresh(DB).await;
+    for i in 0..64 {
+        let s = tenant_space(&format!("spc_{i}"));
+        register_for(&pool, &pool, &s, "https://localhost:1/attest").await;
+        waits_in_outbox(&pool, &s, 0).await;
+    }
+    let small = Pool::connect(PoolConfig {
+        db: DB.to_string(),
+        size: 1,
+        acquire_timeout: Duration::from_secs(5),
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("boot");
+    let cfg = DeliveryConfig {
+        database_wait: Duration::from_secs(30),
+        pools: Arc::new(ordo_exec::route::SinglePool::new(small.clone())),
+        ..config(space())
+    };
+    let (metrics, health) = (Metrics::new(), DeliveryHealth::default());
+    let p = run_pass(&small, &metrics, &cfg, &health, 1_757_100_000)
+        .await
+        .expect("the pass");
+    // Nothing attests what waits, so each is given up on at its first try.
+    assert_eq!((p.sent, p.retrying, p.dead_lettered), (0, 0, 64));
+}
+
 /// **Tenants on a database host that is down hold up no other.** 24 are due
 /// again at the moment another tenant's first try is, and there are 4 slots.
 #[tokio::test(flavor = "multi_thread")]

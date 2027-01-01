@@ -466,13 +466,13 @@ mod tests {
         let cfg = crate::dburl::parse_database_url(&url("old"), 1).expect("parses");
         let follow = |var: &'static str| {
             let get = |k: &str| (k == var).then(|| path.clone());
-            crate::dburl::follow_password(cfg.clone(), "ORDO_X_DATABASE_URL", &get)
+            crate::dburl::follow_password(cfg.clone(), "ORDO_CONSOLE_DATABASE_URL", &get)
         };
         std::fs::write(&file.0, url("new")).expect("write");
         // Given as a value: nothing to read again.
-        let fixed = follow("ORDO_X_DATABASE_URL");
+        let fixed = follow("ORDO_CONSOLE_DATABASE_URL");
         assert!(open(&fixed).await.unwrap_err().is_auth_failure());
-        open(&follow("ORDO_X_DATABASE_URL_FILE"))
+        open(&follow("ORDO_CONSOLE_DATABASE_URL_FILE"))
             .await
             .expect("the password the file holds now");
     }

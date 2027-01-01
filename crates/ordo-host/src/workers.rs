@@ -483,13 +483,14 @@ impl Worker for CommandlogCheckpoint {
 /// A pass that stops between the two loses nothing: the next one puts in the
 /// outbox whatever the sink's cursor has not passed.
 ///
-/// A paused tenant is left until it resumes. One that cannot be reached is
-/// [set aside](SetAside) and tried again before the next period.
+/// A paused tenant is signed for like any other: what it wrote before the
+/// pause is still owed (`plan-tenant-pause.md` §5). One that cannot be
+/// reached is [set aside](SetAside) and tried again before the next period.
 pub struct CommandlogAttest {
     signer: Arc<Ed25519Signer>,
     policy: ordo_exec::cadence::LogPolicy,
-    /// Which database each tenant is in, and which tenants are paused.
-    spaces: Arc<crate::spaces::Spaces>,
+    /// Which database each tenant is in.
+    pools: Arc<dyn route::PoolResolver>,
     aside: Arc<SetAside>,
 }
 
@@ -497,12 +498,12 @@ impl CommandlogAttest {
     pub fn new(
         signer: Arc<Ed25519Signer>,
         policy: ordo_exec::cadence::LogPolicy,
-        spaces: Arc<crate::spaces::Spaces>,
+        pools: Arc<dyn route::PoolResolver>,
     ) -> CommandlogAttest {
         CommandlogAttest {
             signer,
             policy,
-            spaces,
+            pools,
             aside: Arc::new(SetAside::new("commandlog.attest")),
         }
     }
@@ -564,14 +565,11 @@ impl CommandlogAttest {
             if ctx.cancel.is_cancelled() {
                 break;
             }
-            if self.spaces.paused_record(&space.0).is_some()
-                || self.aside.rests(&space.0, now)
-                || !(claimed || retried.contains(&space.0))
-            {
+            if self.aside.rests(&space.0, now) || !(claimed || retried.contains(&space.0)) {
                 continue;
             }
             let id = ordo_crypto::SpaceId(space.0.clone());
-            let chain = match self.spaces.pools().resolve_to_sweep(&id).await {
+            let chain = match self.pools.resolve_to_sweep(&id).await {
                 Ok(chain) => chain,
                 Err(e) => {
                     self.aside.unreached(&space.0, e.to_string(), now);

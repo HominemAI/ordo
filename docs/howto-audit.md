@@ -374,13 +374,15 @@ log, and no other's. The deployment signs them with its one key
 (`ORDO_CHECKPOINT_KEY`), on the same cadence as its own. Without that key
 nothing is signed and `std.space.attestTo` is not offered.
 
-- The first delivery comes at the next hourly signing after the destination
-  is set, if the tenant has any history.
+- The first delivery comes with the next signing after the destination is
+  set, if the tenant has any history. That is up to the signing interval:
+  1 hour, `attest_or` in the command log policy, which every payload states
+  as `cadence.orSeconds`. It is a fixed number today, not a setting
+  (`docs/settings.md`, "Command log attest cadence").
 - A tenant with no destination is not signed for and its database is not
   opened.
-- While a tenant is paused, nothing new is signed for it. A delivery already
-  waiting still goes out. Signing starts again at the first hourly signing
-  after it resumes.
+- Pausing a tenant does not stop this. What was written before the pause is
+  signed and delivered while the tenant is paused.
 - A tenant whose database does not answer is set aside and tried again, and
   the other tenants go on. `/health/deep` names it under `commandlog.attest`,
   in `not_done`. The outage uses up none of a delivery's attempts.

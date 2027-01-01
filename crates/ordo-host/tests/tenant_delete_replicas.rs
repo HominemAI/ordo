@@ -109,6 +109,23 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
     };
     assert!(exists(own_db.clone()).await, "{own_db} should exist");
 
+    // Where its attestations go is in the control database, which erasing the
+    // tenant's own does not reach. So is another tenant's, which stays.
+    ordo_exec::webhook::ensure_tables(&control)
+        .await
+        .expect("the attestation tables");
+    for s in [space.as_str(), "spc_other"] {
+        let s = ordo_exec::sql_lit(s);
+        control
+            .rows(&format!(
+                "INSERT INTO \"$attestsinks\" (\"space\", \"destination\", \"owner_key_id\", \
+                 \"owner_key\", \"destination_sig\", \"secret\", \"created_at\") \
+                 VALUES ({s}, 'https://hooks.example.invalid/', 'k', '', '', '', 1)"
+            ))
+            .await
+            .expect("a destination");
+    }
+
     // Olga deletes her tenant on A.
     let present = actors::step_up(&a, &olga.device, &olga.token);
     let gone = actors::op(
@@ -120,6 +137,10 @@ async fn a_deleted_tenant_is_refused_on_every_replica_as_one_that_never_existed(
         &json!({"confirm": space}),
     );
     assert_eq!(gone.status, 200, "std.space.delete: {}", gone.text());
+
+    let sinks = ordo_exec::webhook::sink_spaces(&control).await;
+    let sinks: Vec<String> = sinks.expect("read").into_iter().map(|s| s.0).collect();
+    assert_eq!(sinks, ["spc_other"], "the destinations left");
 
     // The registry says `deleted`, not `active`, and keeps the row: the id
     // stays taken, and Olga's own-tenant latch no longer holds it.

@@ -1241,7 +1241,6 @@ async fn attestation_workers(
     db: &str,
     pools: Arc<dyn PoolResolver>,
     cfg: DeliveryConfig,
-    paused: Option<&SpaceId>,
 ) -> ordo_host::supervisor::Supervisor {
     use ordo_host::supervisor::{Plan, Supervisor};
     use ordo_host::workers::{AttestDeliver, CommandlogAttest};
@@ -1251,19 +1250,6 @@ async fn attestation_workers(
     let deployment =
         ordo_host::deploy::Deployment::empty(own.clone(), control.clone(), keys.clone())
             .expect("empty");
-    let spaces = ordo_host::spaces::Spaces::routed(
-        deployment.clone(),
-        pools,
-        ordo_exec::witness::Witness::new(control.clone()),
-    );
-    if let Some(space) = paused {
-        spaces.hold_paused(ordo_host::pause_state::PauseRecord {
-            space: space.0.clone(),
-            at: 1,
-            by: "deployment".into(),
-            note: "billing".into(),
-        });
-    }
     let tx = control.begin().await.unwrap();
     tx.schedule(cadence::ATTEST_SCHEDULE, 0).await.unwrap();
     tx.commit().await.unwrap();
@@ -1282,7 +1268,7 @@ async fn attestation_workers(
                 Arc::new(CommandlogAttest::new(
                     Arc::new(chain_signer()),
                     LogPolicy::DEFAULT,
-                    spaces,
+                    pools,
                 )),
                 Arc::new(AttestDeliver {
                     cfg,
@@ -1322,8 +1308,8 @@ fn assert_attests(seen: &Seen, space: &SpaceId) {
 /// **A tenant's destination receives the tenant's attestations.** Each tenant
 /// has a database of its own, and each destination gets its own tenant's and
 /// no other's. The deployment's own is delivered as before. A tenant with no
-/// destination is not signed for, a paused one is left, and one whose
-/// database is not there stops nobody.
+/// destination is not signed for, and one whose database is not there stops
+/// nobody.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_tenants_destination_receives_its_own_attestations_and_no_others() {
     const CONTROL: &str = "ordo_att_tenants_control";
@@ -1335,23 +1321,20 @@ async fn each_tenants_destination_receives_its_own_attestations_and_no_others() 
     // Its name sorts first, so the walk meets it before the others.
     let gone = tenant_space("spc_a_gone");
     let (ada, bea) = (tenant_space("spc_b_ada"), tenant_space("spc_c_bea"));
-    let (none, held) = (tenant_space("spc_d_none"), tenant_space("spc_e_held"));
+    let none = tenant_space("spc_d_none");
     let ada_db = tenant_with_history(&control, &ada, "ordo_att_tenants_ada").await;
     let bea_db = tenant_with_history(&control, &bea, "ordo_att_tenants_bea").await;
     let none_db = tenant_with_history(&control, &none, "ordo_att_tenants_none").await;
-    let held_db = tenant_with_history(&control, &held, "ordo_att_tenants_held").await;
     attach(&control, &gone, "ordo_att_tenants_no_such_db").await;
     append_for(&control, &space(), 4).await;
 
     let (own_at, mut own_rx) = listener(OK).await;
     let (ada_at, mut ada_rx) = listener(OK).await;
     let (bea_at, mut bea_rx) = listener(OK).await;
-    let (held_at, mut held_rx) = listener(OK).await;
     let url = |at: SocketAddr| format!("https://localhost:{}/attest", at.port());
     register(&control, &url(own_at)).await;
     register_for(&control, &ada_db, &ada, &url(ada_at)).await;
     register_for(&control, &bea_db, &bea, &url(bea_at)).await;
-    register_for(&control, &held_db, &held, &url(held_at)).await;
     register_for(&control, &control, &gone, &url(ada_at)).await;
 
     let pools = attached(&control);
@@ -1359,7 +1342,7 @@ async fn each_tenants_destination_receives_its_own_attestations_and_no_others() 
         pools: pools.clone(),
         ..config(space())
     };
-    let sup = attestation_workers(&control, CONTROL, pools, cfg, Some(&held)).await;
+    let sup = attestation_workers(&control, CONTROL, pools, cfg).await;
 
     assert_attests(&receives(&mut own_rx, "the deployment").await, &space());
     assert_attests(&receives(&mut ada_rx, "ada").await, &ada);
@@ -1372,17 +1355,16 @@ async fn each_tenants_destination_receives_its_own_attestations_and_no_others() 
         (&mut own_rx, "the deployment"),
         (&mut ada_rx, "ada"),
         (&mut bea_rx, "bea"),
-        (&mut held_rx, "the paused tenant"),
     ] {
         assert!(rx.try_recv().is_err(), "{whose} received one too many");
     }
-    for (db, space) in [(&none_db, &none), (&held_db, &held)] {
-        assert!(
-            cadence::attestations(db, space).await.unwrap().is_empty(),
-            "{} was signed for",
-            space.0
-        );
-    }
+    assert!(
+        cadence::attestations(&none_db, &none)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a tenant with no destination was signed for"
+    );
     let health = sup.health()["commandlog.attest"].clone();
     assert_eq!(health["failures"], serde_json::json!(0), "{health}");
     assert_eq!(
@@ -1390,6 +1372,50 @@ async fn each_tenants_destination_receives_its_own_attestations_and_no_others() 
         serde_json::json!(gone.0),
         "the tenant that was not reached is named: {health}"
     );
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// **A pause does not hold back what was written before it**
+/// (`plan-tenant-pause.md` §5). The tenant is paused in the registry, as a
+/// pause leaves it, before anything is signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_tenants_history_is_signed_and_delivered_during_the_pause() {
+    use ordo_host::tenants;
+    const CONTROL: &str = "ordo_att_paused_control";
+    let control = fresh(CONTROL).await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    tenants::ensure_table(&control).await.expect("$spaces");
+    let ada = tenant_space("spc_b_ada");
+    control.rows("DELETE FROM \"$spaces\"").await.unwrap();
+    assert!(tenants::reserve(&control, &ada.0, "Ada", "p_ada", 10, None)
+        .await
+        .unwrap());
+    assert!(tenants::activate(&control, &ada.0, 11).await.unwrap());
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_paused_ada").await;
+    let (at, mut rx) = listener("HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n").await;
+    let url = format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &ada_db, &ada, &url).await;
+    tenants::pause(
+        &control,
+        &ada.0,
+        tenants::PAUSED_BY_DEPLOYMENT,
+        "billing",
+        12,
+    )
+    .await
+    .expect("paused");
+
+    let pools = attached(&control);
+    let cfg = DeliveryConfig {
+        pools: pools.clone(),
+        ..config(space())
+    };
+    let sup = attestation_workers(&control, CONTROL, pools, cfg).await;
+    assert_attests(&receives(&mut rx, "the paused tenant").await, &ada);
+    let row = tenants::lookup(&control, &ada.0).await.unwrap().unwrap();
+    assert_eq!(row.state, tenants::State::Paused);
     sup.shutdown(Duration::from_secs(5)).await;
 }
 
@@ -1414,7 +1440,7 @@ async fn a_tenants_failed_delivery_is_its_own_dead_letter() {
         deny: DenyList::categories_only(),
         ..config(space())
     };
-    let sup = attestation_workers(&control, CONTROL, pools.clone(), cfg, None).await;
+    let sup = attestation_workers(&control, CONTROL, pools.clone(), cfg).await;
     let start = std::time::Instant::now();
     while webhook::dead_letters(&control, &ada)
         .await

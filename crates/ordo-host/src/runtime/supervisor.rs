@@ -601,7 +601,7 @@ async fn checkpoint_workers(rt: &Runtime, census: &mut Census) -> Result<(), Boo
             workers.push(Arc::new(CommandlogAttest::new(
                 signer.clone(),
                 rt.checkpoint_policy,
-                rt.spaces.clone(),
+                rt.spaces.pools().clone(),
             )));
             // The delivery loop for what those two publish. Not started as
             // its own `AttestDelivery` task: two loops over one outbox

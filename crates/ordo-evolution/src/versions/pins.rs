@@ -229,7 +229,7 @@ pub struct PinChange {
     /// The open move this pin ended, as it stood: its `$moves` row is gone.
     /// Only the call that made the pin says so; a row read back from `$pins`
     /// has `None`.
-    pub dropped: Option<Move>,
+    pub dropped: Option<Box<Move>>,
 }
 
 /// Where a restore left a tenant's pin ([`Versions::restore_pin`]).
@@ -479,7 +479,7 @@ impl<'a> Versions<'a> {
             sql_lit(space)
         ))
         .await?;
-        let dropped = end_move_in(&tx, space).await?;
+        let dropped = end_move_in(&tx, space).await?.map(Box::new);
         tx.commit().await?;
         if let Some(held) = held {
             self.release_places(held).await?;
@@ -869,7 +869,7 @@ impl<'a> Versions<'a> {
             // A person chose this tenant's version, so an open move (§2.1)
             // no longer applies to it.
             // The caller is told which move ended.
-            dropped = end_move_in(&tx, space).await?;
+            dropped = end_move_in(&tx, space).await?.map(Box::new);
         }
         tx.commit().await?;
         if let Some(held) = held {

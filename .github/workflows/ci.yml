@@ -248,6 +248,16 @@ jobs:
         with:
           shared-key: rust-lint
           workspaces: '. -> target/lint'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.REACHED == 'true'
+        with:
+          node-version: '20'
+      # `aws-lc-rs` is the one cryptographic library. It runs here and not
+      # with the layer check: `cargo tree` needs the crates' sources, which
+      # this job has in its cache. Compiles nothing.
+      - name: ring is not compiled
+        if: env.REACHED == 'true'
+        run: node --test scripts/no-ring.test.mjs && node scripts/no-ring.mjs
       - name: Clippy
         if: env.REACHED == 'true'
         env:

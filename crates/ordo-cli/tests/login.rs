@@ -420,6 +420,8 @@ async fn login_whoami_refresh_touch_machine_key_and_logout() {
     ci2.config_dir = Some(empty.clone());
     let machine = signin::credential(&ci2, None, None).await.unwrap();
     assert_eq!(claims_of(&machine.token)["kind"], "machine");
+    let again = signin::credential(&ci2, None, None).await.unwrap();
+    assert_eq!(again.token, machine.token, "a command signs in once");
 
     // ORDO_TOKEN wins over the session when given.
     let (with_raw, _) = w.ctx(&[("ORDO_TOKEN", &machine.token)], Browser::Approve);

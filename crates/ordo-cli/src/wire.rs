@@ -110,6 +110,7 @@
 //! put a string in a command line that does not reach the audit record it
 //! looks like it is writing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ordo_door_client::{DoorClient, DoorError, DoorRequest, DoorUrl};
@@ -454,32 +455,30 @@ pub async fn apply_over_the_wire(
             match (wait, crate::deployment::served_version(&report)) {
                 (Some(limit), Some(version)) => {
                     let ask = format!("/health/deploy?version={version}");
-                    // Signed, so the door names the nodes to the deployment
-                    // owner. Read after the apply, which may have renewed
-                    // the token. Without one the answer is the anonymous one.
-                    let reader = self::token(flags).await.ok();
-                    let reader = reader.as_deref();
                     // A door that has no `/health/deploy` (one built before it,
                     // or a test door without it) cannot say when it serves the
                     // version, so there is nothing to wait on.
-                    if let Err(e) = get(host, flags, &ask, reader).await {
+                    if let Err(e) = get(host, flags, &ask, None).await {
                         if e.status() == Some(404) {
                             return Outcome::ok(
                             out + "waited   not at all: this door has no /health/deploy, so it cannot say when it serves the version\n",
                         );
                         }
                     }
+                    let signing = AtomicBool::new(true);
+                    let signing = &signing;
                     match crate::deploy_wait::until_served(&version, limit, || {
                         let ask = ask.clone();
                         async move {
-                            let body = get(host, flags, &ask, reader).await.map_err(|e| match e
-                                .status()
-                            {
-                                Some(status) if e.answered() => {
-                                    format!("{} answered {status}", host.url(&ask))
-                                }
-                                _ => not_answered(&e),
-                            })?;
+                            let body =
+                                look_at_deploy(host, flags, &ask, signing)
+                                    .await
+                                    .map_err(|e| match e.status() {
+                                        Some(status) if e.answered() => {
+                                            format!("{} answered {status}", host.url(&ask))
+                                        }
+                                        _ => not_answered(&e),
+                                    })?;
                             Ok(crate::deploy_wait::seen_from_status(&body))
                         }
                     })
@@ -494,6 +493,39 @@ pub async fn apply_over_the_wire(
         }
         Err(e) => Outcome::failed(format!("REFUSED  {e}\n")),
     }
+}
+
+/// One look at `/health/deploy`, signed while `signing`: the door names the
+/// nodes to the deployment owner only. The token is taken on each look, as a
+/// wait can outlast it. The door answers a token it does not take as it
+/// answers no token, and records each one, so when no other key's token
+/// changes that answer, or none can be had, the rest of the wait is unsigned.
+async fn look_at_deploy(
+    host: &Host,
+    flags: &Flags,
+    ask: &str,
+    signing: &AtomicBool,
+) -> Result<Value, DoorError> {
+    let token = if signing.load(Ordering::Relaxed) {
+        let found = tokio::time::timeout(crate::signin::RENEW_WAIT, token(flags)).await;
+        let found = found.ok().and_then(Result::ok);
+        signing.store(found.is_some(), Ordering::Relaxed);
+        found
+    } else {
+        None
+    };
+    let body = get(host, flags, ask, token.as_deref()).await?;
+    let Some(sent) = token.filter(|_| body["nodes"].is_null()) else {
+        return Ok(body);
+    };
+    if let Some(new) = signed_by_another_key(flags, &sent).await {
+        let body = get(host, flags, ask, Some(&new)).await?;
+        if !body["nodes"].is_null() {
+            return Ok(body);
+        }
+    }
+    signing.store(false, Ordering::Relaxed);
+    Ok(body)
 }
 
 /// `GET /health/deploy`, with the caller's token when there is one.
@@ -714,11 +746,7 @@ async fn send_signed(
     let Some(sent) = request.bearer else {
         return Err(refused);
     };
-    let ctx = flags.sign_in_ctx();
-    let new = crate::signin::renewed_token(&ctx, flags.named_value("--token"), None, sent)
-        .await
-        .filter(|new| crate::signin::key_id_of(new) != crate::signin::key_id_of(sent));
-    match new {
+    match signed_by_another_key(flags, sent).await {
         Some(new) => {
             let mut again = request.clone();
             again.bearer = Some(&new);
@@ -726,6 +754,15 @@ async fn send_signed(
         }
         None => Err(refused),
     }
+}
+
+/// A token from the session signed by another key than `sent`, if the
+/// session gives one.
+async fn signed_by_another_key(flags: &Flags, sent: &str) -> Option<String> {
+    let ctx = flags.sign_in_ctx();
+    crate::signin::renewed_token(&ctx, flags.named_value("--token"), None, sent)
+        .await
+        .filter(|new| crate::signin::key_id_of(new) != crate::signin::key_id_of(sent))
 }
 
 /// A read op through the door, bound to `space`: a read answers only as a

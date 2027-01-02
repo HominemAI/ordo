@@ -216,7 +216,9 @@ unused (168, 7 days) and `ORDO_IDENTITY_SESSION_MAX_HOURS` at most (720,
 A token lasts 10 minutes. `ordo` takes a new one from the session when the
 stored one is about to end, or when a call refuses it because its key was
 retired (`rotate-keys --now`). It then sends that call once more, and you
-stay signed in. The refused call ran nothing. If the session has ended,
+stay signed in. The refused call ran nothing. A call the door refuses with
+`access_denied` also asks the identity service for a new token once, and
+is sent again only if another key signed it. If the session has ended,
 the refusal says to run `ordo login`.
 
 | Command | What it does |

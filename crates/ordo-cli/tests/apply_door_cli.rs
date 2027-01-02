@@ -219,11 +219,14 @@ fn a_health_answer_with_no_nodes_is_not_read_as_no_node_running() {
     let file = dir.join("notes.ordo");
     std::fs::write(&file, SOURCE).unwrap();
     for knows_the_caller in [false, true] {
+        let looks = std::sync::atomic::AtomicUsize::new(0);
         let door = serve(move |c| {
             if !c.path.starts_with("/health/deploy") {
                 return row(report(&[]));
             }
-            let mut body = json!({ "status": "settled", "settled": true });
+            // Pending for the first 3 looks, so the wait reads again.
+            let settled = looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3;
+            let mut body = json!({ "status": "x", "settled": settled });
             if knows_the_caller && c.bearer.as_deref() == Some("t") {
                 body["nodes"] = json!([{ "node": "a" }, { "node": "b" }]);
             }
@@ -238,5 +241,12 @@ fn a_health_answer_with_no_nodes_is_not_read_as_no_node_running() {
             "did not say how many nodes run"
         };
         assert!(out.report.contains(said), "{}", out.report);
+        // A token the door does not take is not sent on every look.
+        let signed = door
+            .seen()
+            .iter()
+            .filter(|c| c.path.starts_with("/health/deploy") && c.bearer.is_some())
+            .count();
+        assert_eq!(signed > 1, knows_the_caller, "{signed} signed looks");
     }
 }

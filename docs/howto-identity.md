@@ -312,21 +312,43 @@ How long `--now` takes to reach everything:
   database. The command prints these sums from its own settings, so give
   every replica and the command the same ones.
 
+**Route the service on `/health/ready`.** Those times hold only if each door
+and console reaches a replica that can read its database. So whatever stands
+before 2 or more replicas must ask each one `GET /health/ready`, and send
+nothing to one that answers 503. With sticky sessions and no such check, a door
+kept on a replica that is cut off gets 503 at every check, and goes on
+accepting a retired key with no limit.
+
+**To see a door that is cut off**, look at `identity_keys` on its
+`/health/deep`: `age_secs` is how long ago the service last confirmed the keys,
+and `last_error` the class of the last failure. Past 60 s
+(`ORDO_IDENTITY_KEY_AGE_WARN_SECS`) `warnings` says so; `status` stays as it
+was. A door that has not reached the service since it started has no age:
+`stored_copy_from` is when the copy it uses was written. Each replica of the
+door answers for itself. The console shows its own keys on its Health screen
+(`ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS`). Neither leaves traffic for it:
+they serve on with the keys they hold.
+
 What the checks cost: 6 small calls a minute from each door and console. The
 service answers 304 with no body and no query while nothing changed, so 100
-doors are 10 calls a second. Each call opens its own connection, with a TLS
-handshake where `ORDO_IDENTITY_URL` is `https://`.
+doors are 10 calls a second. Each check comes up to a tenth of the period
+early, at random, so that doors do not all ask at once. Each call opens its own
+connection, with a TLS handshake where `ORDO_IDENTITY_URL` is `https://`.
 
-A replica that is behind cannot take a door back to a retired key. Each
-answer counts the changes the keys had (the header `ordo-key-set`). A door
-that gets a lower count than it holds keeps its set and asks again at once.
-After you restore the service's database from a backup, the count may be
-lower for good. A door takes the restored keys once the service read them
-more than 60 s after the set the door holds
+A replica that is behind cannot take a door back to a retired key. Each answer
+counts the changes the keys had (the header `ordo-key-set`). A door that gets a
+lower count than it holds keeps its set and asks again after a moment (50 ms,
+then twice as long each time), or after the `Retry-After` of a busy service,
+within the 5 s. A sign-in that names an unknown key waits 250 ms between tries
+at most, all together, and leaves a longer wait to the next check.
+
+After you restore the service's database from a backup, the count may be lower
+for good. A door takes the restored keys once the service
+read them more than 60 s after the set the door holds
 (`ORDO_IDENTITY_KEY_RESTORED_SECS` on the door,
 `ORDO_CONSOLE_IDENTITY_KEY_RESTORED_SECS` on the console). With the defaults
-that is 105 s after the restore at most: those 60, the 30 between two reads
-of the service (`ORDO_IDENTITY_KEY_REREAD_SECS`), and the door's 15.
+that is 105 s after the restore at most: those 60, the 30 between two reads of
+the service (`ORDO_IDENTITY_KEY_REREAD_SECS`), and the door's 15.
 
 What adds to those times:
 

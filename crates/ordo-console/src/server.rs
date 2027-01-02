@@ -219,6 +219,7 @@ read!(revisions_route, revisions_list);
 action!(apply_route, "runtime.apply", runtime_apply);
 read!(door_route, door_status);
 read!(door_health_route, door_health);
+read!(own_health_route, own_health);
 action!(rollback_route, "runtime.rollback", runtime_rollback);
 action!(restart_route, "runtime.restart", runtime_restart);
 
@@ -367,6 +368,7 @@ impl Console {
             .route("/d/{handle}/api/runtime/restart", post(restart_route))
             .route("/d/{handle}/api/door", get(door_route))
             .route("/d/{handle}/api/door/health", get(door_health_route))
+            .route("/d/{handle}/api/health", get(own_health_route))
             .merge(deploys::routes())
             .merge(tenants::routes())
             .merge(people::routes())
@@ -924,6 +926,23 @@ async fn door_status(
         "door": deployment_door(c)?.client().url().display(),
         "reachable": reachable.is_ok(),
         "reachError": reachable.err().map(|e| e.to_string()),
+    })))
+}
+
+/// What the console says of itself: how old the keys are that it checks
+/// people's tokens with. Apart from the door's health, so it answers when the
+/// door does not. Anyone signed in may ask, so it leaves the service's address
+/// out.
+async fn own_health(
+    c: &Console,
+    call: &mut Call,
+    headers: &HeaderMap,
+) -> Result<Reply, ConsoleError> {
+    let _ = c.who(call, headers, Need::Signed).await?;
+    let keys = c.0.identity.key_set_health().without_address();
+    Ok(Reply::json(json!({
+        "identity_keys": keys.json(),
+        "warnings": keys.warnings(),
     })))
 }
 

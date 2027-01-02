@@ -12,9 +12,10 @@
 //! | [`PLAN_REVERT`] | shows what undoing one group would write | `ordo revert --dry-run` |
 //! | [`REVERT_GROUP`] | undoes one group, as new history | `ordo revert` |
 //! | [`REPLAY_DEAD_LETTERS`] | queues runs that gave up again | `ordo triggers replay` |
+//! | [`CHECKPOINT_KEYS`] | lists the logs that still need an earlier signing key | `ordo checkpoint --keys` |
 //!
-//! All eight answer in the deployment's own space alone and name the tenant
-//! in `$tenant`. The rules about the log are `ordo_exec`'s (`prune`,
+//! All nine answer in the deployment's own space alone. All but
+//! [`CHECKPOINT_KEYS`], which is about every one, name the tenant in `$tenant`. The rules about the log are `ordo_exec`'s (`prune`,
 //! `triggers`, `undo`), which the workers call too.
 //!
 //! A prune destroys audit evidence for good, so it asks a reauth where
@@ -77,6 +78,8 @@ pub const REVERT_GROUP: &str = "std.deployment.revertGroup";
 
 /// `std.deployment.replayDeadLetters($tenant, $run?, $routine?)`.
 pub const REPLAY_DEAD_LETTERS: &str = "std.deployment.replayDeadLetters";
+/// `std.deployment.checkpointKeys()`.
+pub const CHECKPOINT_KEYS: &str = "std.deployment.checkpointKeys";
 
 /// The op name on the record of a listener a person retired. Alerting keys
 /// off it, so it stays what it was when `ordo triggers` wrote it.
@@ -104,7 +107,7 @@ const FLOOR_FIELDS: [&str; 9] = [
 ];
 
 ordo_api::op_enum! {
-    /// The eight ops. [`LogOp::spec`] and `execute` match on it with no
+    /// The nine ops. [`LogOp::spec`] and `execute` match on it with no
     /// catch-all, and a test holds [`LogOp::ALL`] equal to the family's rows
     /// (`platform_ops::families`), so an op with no spec or no arm is caught.
     enum LogOp {
@@ -116,6 +119,7 @@ ordo_api::op_enum! {
         PlanRevert => PLAN_REVERT,
         RevertGroup => REVERT_GROUP,
         ReplayDeadLetters => REPLAY_DEAD_LETTERS,
+        CheckpointKeys => CHECKPOINT_KEYS,
     }
 }
 
@@ -189,6 +193,11 @@ impl LogOp {
                 fields.extend(["tenant", "replayed", "left", "otherTrigger", "by"]);
                 OpKind::Write
             }
+            LogOp::CheckpointKeys => {
+                params.clear();
+                fields.extend(["log", "space", "keyId", "position", "unread"]);
+                OpKind::Read
+            }
         };
         OpSpec {
             name: self.name().to_string(),
@@ -213,7 +222,7 @@ impl LogOp {
     }
 }
 
-/// The eight ops' specs.
+/// The nine ops' specs.
 pub fn specs() -> Vec<OpSpec> {
     LogOp::ALL.into_iter().map(LogOp::spec).collect()
 }
@@ -242,7 +251,19 @@ impl Standing {
     }
 }
 
-/// What the eight ops need.
+/// The checkpoint keys besides the one a prune is checked with.
+#[derive(Debug, Clone, Default)]
+pub struct LogKeys {
+    /// The command log's earlier keys, which a caller's own key is joined
+    /// with (`ORDO_CHECKPOINT_EARLIER_PUBKEYS`).
+    pub earlier: Vec<CheckpointVerifier>,
+    /// The id of the key that signs the command logs now.
+    pub command: Option<String>,
+    /// The id of the key that signs the security streams now.
+    pub security: Option<String>,
+}
+
+/// What the nine ops need.
 pub struct CommandLogOps {
     /// The deployment's own database: the tenants, and the queued runs.
     pub control: Pool,
@@ -260,6 +281,7 @@ pub struct CommandLogOps {
     /// The deployment's published checkpoint key, when its settings name one
     /// (`ORDO_CHECKPOINT_KEY_ID`, `ORDO_CHECKPOINT_PUBKEY`).
     pub verifier: Option<CheckpointVerifier>,
+    pub log_keys: LogKeys,
     pub stream: Option<Arc<ordo_secevent::Recorder>>,
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -282,7 +304,7 @@ fn invalid(message: impl Into<String>) -> ExecError {
 }
 
 impl CommandLogOps {
-    /// Run one of the eight for `caller`, the principal the door proved.
+    /// Run one of the nine for `caller`, the principal the door proved.
     pub async fn execute(
         &self,
         name: &str,
@@ -300,6 +322,13 @@ impl CommandLogOps {
         }
         let op = LogOp::named(name)
             .ok_or_else(|| ExecError::internal(format!("`{name}` is not a command log op")))?;
+        if let LogOp::CheckpointKeys = op {
+            return Ok(ExecResult {
+                position: None,
+                rows: self.checkpoint_keys().await,
+                next_cursor: None,
+            });
+        }
         let tenant = SpaceId(given(bound, "tenant").to_string());
         let pool = match self.log_of(&tenant).await {
             Ok(pool) => pool,
@@ -329,6 +358,7 @@ impl CommandLogOps {
             LogOp::PlanRevert => vec![self.plan_revert(&pool, &tenant, bound, caller).await?],
             LogOp::RevertGroup => vec![self.revert(&tenant, bound, caller).await?],
             LogOp::ReplayDeadLetters => vec![self.replay(&tenant, bound, caller).await?],
+            LogOp::CheckpointKeys => unreachable!("answered above"),
         };
         Ok(ExecResult {
             position: None,
@@ -373,7 +403,35 @@ impl CommandLogOps {
         Ok(floor_json(&floor, &policy))
     }
 
+    /// A row for each checkpoint a log needs that is not by the current key,
+    /// and one for each database that could not be read. None is the answer
+    /// that lets an earlier key be removed.
+    async fn checkpoint_keys(&self) -> Vec<Value> {
+        use crate::key_needs::{everywhere, Log};
+        let mut rows = Vec::new();
+        for (log, current) in [
+            (Log::Command, self.log_keys.command.as_deref()),
+            (Log::Security, self.log_keys.security.as_deref()),
+        ] {
+            let found = everywhere(&self.control, self.pools.as_ref(), log, current).await;
+            rows.extend(found.needs.into_iter().map(|n| {
+                json!({
+                    "log": n.log.word(),
+                    "space": n.space,
+                    "keyId": n.key_id,
+                    "position": n.position,
+                })
+            }));
+            let unread = found.unread.into_iter();
+            rows.extend(unread.map(|why| json!({ "log": log.word(), "unread": why })));
+        }
+        rows
+    }
+
     /// The key the cut is checked with: the caller's, or the deployment's.
+    /// Either accepts the deployment's earlier keys, and the caller's accepts
+    /// the deployment's: a log can begin at one key's checkpoint and be cut at
+    /// another's.
     fn key(&self, bound: &BoundParams) -> Result<CheckpointVerifier, ExecError> {
         match (given(bound, "keyId"), given(bound, "publicKey")) {
             ("", "") => self.verifier.clone().ok_or_else(|| {
@@ -385,7 +443,12 @@ impl CommandLogOps {
                 )
             }),
             (id, hex) if !id.is_empty() && !hex.is_empty() => {
-                CheckpointVerifier::from_public_hex(id, hex).map_err(|e| invalid(e.to_string()))
+                CheckpointVerifier::from_public_hex(id, hex)
+                    .map(|v| {
+                        v.with_earlier(self.verifier.iter().cloned().collect())
+                            .with_earlier(self.log_keys.earlier.clone())
+                    })
+                    .map_err(|e| invalid(e.to_string()))
             }
             _ => Err(invalid(
                 "`$keyId` and `$publicKey` are given together, or neither is",

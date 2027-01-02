@@ -534,6 +534,7 @@ impl SecurityDrain {
                 health: health.clone(),
                 signer: s.clone(),
                 period: cfg.checkpoint_tick,
+                looked: Arc::default(),
             }),
             _ => None,
         };
@@ -785,6 +786,8 @@ pub struct Checkpointer {
     health: Arc<DrainHealth>,
     signer: Arc<Ed25519Signer>,
     period: Duration,
+    /// Whether this process has looked for streams an earlier key signed.
+    looked: Arc<AtomicBool>,
 }
 
 impl Checkpointer {
@@ -808,13 +811,41 @@ impl Checkpointer {
             health,
             signer,
             period,
+            looked: Arc::default(),
         }
+    }
+
+    /// The first pass of this process, whatever the schedule says. While an
+    /// earlier key is accepted it signs every stream that still needs it, so
+    /// a changed key does not wait an hour. A stream that needs a key nobody
+    /// listed is named in the log.
+    async fn first_pass(&self, at: u64) -> Option<u64> {
+        if self.looked.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let pools = self.router.pools.as_ref();
+        let log = crate::key_needs::Log::Security;
+        let signer = self.signer.as_ref();
+        let current = ordo_commandlog::Signer::key_id(signer);
+        let found = crate::key_needs::everywhere(&self.pool, pools, log, Some(current)).await;
+        let held = signer.verifier();
+        if let Some(line) = crate::key_needs::unmet(log, &found, |id| held.holds(id)) {
+            eprintln!("worker secevent.checkpoint: {line}");
+        }
+        if !found.needs.iter().any(|n| held.holds(&n.key_id)) {
+            return None;
+        }
+        let sweep = checkpoint_everywhere(&self.pool, pools, signer, Timestamp(at)).await;
+        Some(swept(&self.metrics, &self.health, sweep))
     }
 
     /// Claim the checkpoint tick and, if this replica won it, sign every
     /// scope's head. `None` is "not due, or another replica claimed it";
     /// `Some(n)` is markers signed.
     pub async fn pass(&self, at: u64) -> Result<Option<u64>, PoolError> {
+        if let Some(signed) = self.first_pass(at).await {
+            return Ok(Some(signed));
+        }
         checkpoint_once(
             &self.pool,
             &self.router,
@@ -841,6 +872,11 @@ async fn checkpoint_once(
         return Ok(None);
     }
     let sweep = checkpoint_everywhere(pool, router.pools.as_ref(), signer, Timestamp(at)).await;
+    Ok(Some(swept(metrics, health, sweep)))
+}
+
+/// Count what a sweep signed and keep its note. Answers the markers signed.
+fn swept(metrics: &Metrics, health: &DrainHealth, sweep: CheckpointSweep) -> u64 {
     if sweep.signed > 0 {
         health
             .checkpointed
@@ -858,7 +894,7 @@ async fn checkpoint_once(
     } else if sweep.signed > 0 {
         *health.checkpoint_note.lock().expect("drain health") = None;
     }
-    Ok(Some(sweep.signed))
+    sweep.signed
 }
 
 /// What one checkpoint pass over every database did.
@@ -946,7 +982,7 @@ pub async fn checkpoint_everywhere(
 /// deployment's own stream. A target the resolver could not reach is
 /// recorded in `notes` rather than skipped, because a pass that left a
 /// database out silently would report work it did not do.
-async fn databases(
+pub(crate) async fn databases(
     control: &Pool,
     pools: &dyn PoolResolver,
     notes: &mut Vec<String>,

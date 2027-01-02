@@ -17,7 +17,9 @@ use ordo_conformance::Pg;
 use ordo_exec::undo;
 use ordo_exec::witness::Witness;
 use ordo_exec::{CommandLogTx, Pool, PoolConfig};
-use ordo_host::command_log_ops::{CommandLogOps, LOG_CONSUMERS, PRUNE_ACT, PRUNE_FLOOR, PRUNE_LOG};
+use ordo_host::command_log_ops::{
+    CommandLogOps, LogKeys, CHECKPOINT_KEYS, LOG_CONSUMERS, PRUNE_ACT, PRUNE_FLOOR, PRUNE_LOG,
+};
 use ordo_host::tenants;
 use ordo_secevent::Recorder;
 use serde_json::{json, Value};
@@ -131,6 +133,7 @@ fn ops(pool: &Pool, with_key: bool) -> (CommandLogOps, Arc<Recorder>) {
         spaces: unread_spaces(pool),
         pipeline: None,
         verifier: with_key.then(|| signer().verifier()),
+        log_keys: Default::default(),
         stream: Some(stream.clone()),
         now: Arc::new(|| NOW),
     };
@@ -275,4 +278,197 @@ async fn the_ops_answer_at_home_about_a_tenant_that_is_there() {
             .expect_err("a deleted tenant");
         assert_eq!(e.code, ErrorCode::NotFound, "{name}: {}", e.message);
     }
+}
+
+/// A changed key, from both logs of a quiet, pruned tenant still needing the
+/// earlier one to that key being removed: the report names them, the workers'
+/// first pass signs them, the report is clean, and the new key alone verifies
+/// and prunes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
+    use ordo_exec::secevent::{self, PgSecurityStore};
+    use ordo_host::supervisor::{Plan, Supervisor};
+    use ordo_host::workers::{CommandlogCheckpoint, KeyChange, SecEventCheckpoint};
+    use std::time::Duration;
+
+    const DB: &str = "ordo_clo_key_change";
+    let pool = tenant(DB).await;
+    let space = SpaceId(TENANT.into());
+    let scope = ordo_secevent::Scope::Space(space.clone());
+    let sec = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let ask = params(json!({ "tenant": TENANT }));
+    let none = params(json!({}));
+
+    // Pruned to the earlier key's checkpoint, then signed at the head by it.
+    let (mut ops, _) = ops(&pool, true);
+    ops.execute(PRUNE_LOG, HOME, &ask, OWNER)
+        .await
+        .expect("pruned to 4");
+    let witness = Witness::new(pool.clone());
+    undo::sign_checkpoint(&pool, &space, &signer(), Timestamp(2_001), &witness)
+        .await
+        .expect("signed at 6");
+    let old_sec = Ed25519Signer::from_seed("sec-old", &[17u8; 32]);
+    secevent::checkpoint_scope(&sec, &scope, &old_sec, Timestamp(2_001))
+        .await
+        .expect("signed");
+
+    let new = Ed25519Signer::from_seed("chk-new", &[9u8; 32]);
+    let new_sec = Ed25519Signer::from_seed("sec-new", &[19u8; 32]);
+    ops.log_keys = LogKeys {
+        earlier: vec![signer().verifier()],
+        command: Some("chk-new".into()),
+        security: Some("sec-new".into()),
+    };
+    let report = ops
+        .execute(CHECKPOINT_KEYS, HOME, &none, OWNER)
+        .await
+        .expect("a report");
+    assert_eq!(
+        report.rows,
+        [
+            json!({ "log": "command", "space": TENANT, "keyId": "chk-log-ops", "position": 4 }),
+            json!({ "log": "command", "space": TENANT, "keyId": "chk-log-ops", "position": 6 }),
+            json!({ "log": "security", "space": TENANT, "keyId": "sec-old", "position": 1 }),
+        ]
+    );
+    let e = ops
+        .execute(CHECKPOINT_KEYS, TENANT, &none, OWNER)
+        .await
+        .expect_err("the deployment's own space alone");
+    assert_eq!(e.code, ErrorCode::NotFound);
+
+    // Every checkpoint and entry of the earlier key's time, as stored.
+    let old_rows = || {
+        let pool = pool.clone();
+        async move {
+            let mut all = Vec::new();
+            for sql in [
+                "SELECT c::text FROM \"$checkpoints\" c WHERE \"key_id\" = 'chk-log-ops' ORDER BY \"upto\"",
+                "SELECT c::text FROM \"$chainwitness\" c WHERE \"key_id\" = 'chk-log-ops' ORDER BY \"upto\"",
+                "SELECT c::text FROM \"$commandlog\" c WHERE \"idx\" < 6 ORDER BY \"idx\"",
+                "SELECT c::text FROM \"$seccheckpoints\" c WHERE \"key_id\" = 'sec-old' ORDER BY \"upto\"",
+                "SELECT c::text FROM \"$secevents\" c WHERE \"idx\" < 1 ORDER BY \"idx\"",
+            ] {
+                all.push(pool.rows(sql).await.unwrap());
+            }
+            all
+        }
+    };
+    let before = old_rows().await;
+    let counts: Vec<usize> = before.iter().map(Vec::len).collect();
+    assert_eq!(counts, [2, 2, 2, 1, 1]);
+
+    // The workers, with neither schedule due.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let hour = Duration::from_secs(3600);
+    secevent::register_checkpoint_schedule(&pool, hour, now)
+        .await
+        .expect("schedule");
+    let tx = pool.begin().await.unwrap();
+    tx.schedule(ordo_exec::cadence::CHECKPOINT_SCHEDULE, now + 3600)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let home = ordo_crypto::SpaceId(HOME.into());
+    let keys: Arc<dyn ordo_crypto::KeyProvider> =
+        Arc::new(ordo_crypto::TestProvider::with_space(HOME));
+    let metrics = Arc::new(ordo_host::metrics::Metrics::new());
+    let sup = Supervisor::start(
+        pool.clone(),
+        keys.clone(),
+        ordo_host::deploy::Deployment::empty(home.clone(), pool.clone(), keys).expect("empty"),
+        metrics.clone(),
+        home,
+        PoolConfig {
+            db: DB.into(),
+            ..PoolConfig::from_env()
+        },
+        Plan {
+            workers: vec![
+                Arc::new(CommandlogCheckpoint {
+                    signer: Arc::new(
+                        Ed25519Signer::from_seed("chk-new", &[9u8; 32])
+                            .with_earlier(vec![signer().verifier()]),
+                    ),
+                    policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+                    witness,
+                    pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
+                    key_change: KeyChange::new(Duration::ZERO, hour),
+                }),
+                Arc::new(SecEventCheckpoint {
+                    checkpointer: ordo_host::secdrain::Checkpointer::new(
+                        pool.clone(),
+                        metrics,
+                        Arc::new(ordo_host::secdrain::DrainHealth::default()),
+                        Arc::new(
+                            Ed25519Signer::from_seed("sec-new", &[19u8; 32])
+                                .with_earlier(vec![old_sec.verifier()]),
+                        ),
+                        hour,
+                    ),
+                    tick: Duration::from_millis(50),
+                }),
+            ],
+            ..Plan::default()
+        },
+    )
+    .await
+    .expect("starts");
+    let mut left = vec![Value::Null];
+    for _ in 0..200 {
+        left = ops
+            .execute(CHECKPOINT_KEYS, HOME, &none, OWNER)
+            .await
+            .expect("a report")
+            .rows;
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let health = sup.health();
+    sup.shutdown(Duration::from_secs(5)).await;
+    assert!(left.is_empty(), "{left:?}: {health}");
+
+    assert_eq!(old_rows().await, before, "nothing old is signed again");
+    // 1 entry, which names both checkpoints, and 1 signature over it.
+    let after = pool
+        .rows("SELECT \"idx\", \"actor\" FROM \"$commandlog\" WHERE \"idx\" >= 6")
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        [[Some("6".to_string()), Some("system:checkpoint".to_string())]]
+    );
+
+    // The earlier keys are gone. The security stream says when, once.
+    undo::choose_anchor(undo::Db::Pool(&pool), &space, Some(&new.verifier()))
+        .await
+        .expect("the command log verifies");
+    let audit = secevent::audit_stream(&sec, &scope, Some(&new_sec.verifier()))
+        .await
+        .expect("read");
+    assert_eq!((audit.failure, audit.end), (None, 2));
+
+    append(&pool, 6, 8).await;
+    undo::sign_checkpoint(
+        &pool,
+        &space,
+        &new,
+        Timestamp(2_002),
+        &Witness::new(pool.clone()),
+    )
+    .await
+    .expect("signs on");
+    append(&pool, 8, 9).await;
+    ops.verifier = Some(new.verifier());
+    let cut = ops
+        .execute(PRUNE_LOG, HOME, &ask, OWNER)
+        .await
+        .expect("prunes a log that began at the earlier key's checkpoint");
+    assert_eq!(cut.rows[0]["pruned"], true, "{:?}", cut.rows);
 }

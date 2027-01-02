@@ -180,7 +180,7 @@ impl SecurityKeyStore {
 
 /// The resolved key and where it came from.
 pub struct CheckpointKey {
-    pub signer: Arc<Ed25519Signer>,
+    pub signer: Ed25519Signer,
     pub source: KeySource,
 }
 
@@ -212,7 +212,7 @@ pub async fn resolve(
     match from_env {
         Ok(signer) => {
             return Ok(CheckpointKey {
-                signer: Arc::new(signer),
+                signer,
                 source: KeySource::Set,
             })
         }
@@ -293,7 +293,7 @@ fn open(
         .try_into()
         .map_err(|_| SecurityKeyError::Custody("is not 32 bytes"))?;
     Ok(CheckpointKey {
-        signer: Arc::new(Ed25519Signer::from_seed(key_id.clone(), &seed)),
+        signer: Ed25519Signer::from_seed(key_id.clone(), &seed),
         source,
     })
 }
@@ -379,7 +379,7 @@ mod tests {
             &Scope::Deployment,
             3,
             ChainHash([7u8; 32]),
-            key.signer.as_ref(),
+            &key.signer,
             Timestamp(100),
         );
         assert!(cp.verify(&verifier));

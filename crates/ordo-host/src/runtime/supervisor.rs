@@ -601,6 +601,8 @@ async fn checkpoint_workers(rt: &Runtime, census: &mut Census) -> Result<(), Boo
                 signer: signer.clone(),
                 policy: rt.checkpoint_policy,
                 witness: rt.witness.clone(),
+                pools: rt.spaces.pools().clone(),
+                key_change: KeyChange::from_env(),
             }));
             workers.push(Arc::new(CommandlogAttest::new(
                 signer.clone(),
@@ -835,9 +837,18 @@ fn storage_workers(rt: &Runtime, census: &mut Census) {
 }
 
 /// The verifying key a prune checks its cut point with: the worker's, and
-/// `std.deployment.pruneLog`'s when the caller gives none.
+/// `std.deployment.pruneLog`'s when the caller gives none. It accepts the
+/// earlier signing keys too: the cut point and the entry the log begins at may
+/// have been signed on two sides of a key change.
 pub(super) fn prune_verifier() -> Option<ordo_commandlog::CheckpointVerifier> {
     let id = std::env::var("ORDO_CHECKPOINT_KEY_ID").ok()?;
     let hex = std::env::var("ORDO_CHECKPOINT_PUBKEY").ok()?;
-    ordo_commandlog::CheckpointVerifier::from_public_hex(id, &hex).ok()
+    let earlier = ordo_commandlog::CheckpointVerifier::earlier_from_env(
+        ordo_commandlog::sign::EARLIER_PUBKEYS_ENV,
+        Some(&id),
+    )
+    .ok()?;
+    ordo_commandlog::CheckpointVerifier::from_public_hex(id, &hex)
+        .ok()
+        .map(|v| v.with_earlier(earlier))
 }

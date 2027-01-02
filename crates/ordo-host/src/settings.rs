@@ -1137,6 +1137,12 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_CHECKPOINT_EARLIER_PUBKEYS",
+        "Custody and keys",
+        r#"none"#,
+        r#""#,
+    ),
+    s(
         "ORDO_SECURITY_CHECKPOINT_KEY",
         "Custody and keys",
         r#"none"#,
@@ -1152,6 +1158,24 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_SECURITY_CHECKPOINT_PUBKEY",
         "Custody and keys",
         r#"none"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS",
+        "Custody and keys",
+        r#"none"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS",
+        "Custody and keys",
+        r#"250 ms"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_SECS",
+        "Custody and keys",
+        r#"3600 s"#,
         r#""#,
     ),
     s("ORDO_RESEAL_CHUNK", "Custody and keys", r#"256"#, r#""#),

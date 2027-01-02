@@ -80,6 +80,78 @@ A checkpoint is verified exactly like a layer-1 pin: obtain the public key, reco
 
 Checkpoint distribution (webhook, WORM storage, OpenTimestamps, etc.) is layer-2 and not part of this core contract. Checkpoints exist to let a client that stopped calling resume verification, or to feed an auditor who never called the platform at all.
 
+### Changing the key that signs checkpoints
+
+Before the change, note the old key's id and public key: `ORDO_CHECKPOINT_KEY_ID`
+and `ORDO_CHECKPOINT_PUBKEY`. `ordo checkpoint` prints both when it signs. Then,
+in one change to the deployment's settings:
+
+1. Set `ORDO_CHECKPOINT_KEY` to the new seed, `ORDO_CHECKPOINT_KEY_ID` to a new
+   id and `ORDO_CHECKPOINT_PUBKEY` to the new public key.
+2. Add the old key to `ORDO_CHECKPOINT_EARLIER_PUBKEYS`, as
+   `<key id>:<public key hex>`. Separate several with commas.
+3. Restart.
+
+Without step 2 a space that has a checkpoint is refused its next one, and the
+refusal names the key and the setting.
+
+Then, straight away:
+
+4. Let the server go over every space. It starts within a minute of the restart
+   when it holds the signing key. Each log an earlier key signed gets one new
+   entry that says the key changed, signed by the new key. Quiet spaces get it
+   too. Where the server holds no key, run `ordo checkpoint --direct --space
+   <id>` with the new key for each space step 5 lists.
+5. Run `ordo checkpoint --keys --host <url> --home <space>`. It lists every
+   command log and security stream the server still needs an earlier key for. It
+   exits 0 when there is none.
+6. Remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
+
+**Nothing the old key signed is signed again.** The new entry names the old
+key's last checkpoint, and the one a pruned log begins at. Both stay as they
+were. A new key that could restate the past would have authority over the old
+record.
+
+- **Keep the old public key in your own records, for good.** A clean step 5
+  means the server can sign on without it. Checking an old checkpoint or
+  a proof exported before the change still needs it. Pass both keys to
+  `ordo verify`, as below, or to `ordo-verify-proof`, as `--key` and `--key-id`
+  repeated in order.
+- **Do steps 4 to 6 at once if the old seed leaked.** While that key is listed,
+  whoever has the seed and can write to the databases can cut or rewrite a log
+  and make a checkpoint this deployment accepts. The new key then signs on from
+  it, and removing the old key later does not undo that. The copies of command
+  log checkpoints in the control database catch this unless they are rewritten
+  too. The security log has no such copy.
+- **If you remove the old key too early**, the server starts, and its log names
+  each space that still needs the key. Those spaces are refused their next
+  checkpoint until you list it again.
+- **The old public key only verifies.** The old seed is not needed again. Destroy it.
+- **Pruning at an old key's checkpoint.** While the old key is listed, pruning
+  works as before. After it is removed, a cut still works at the checkpoint the
+  new entry names. A cut at any older checkpoint of that key is refused, and the
+  refusal names the key. Wait, and the cut moves on to a named or newer
+  checkpoint as the log ages. To cut sooner, pass the key with
+  `ordo prune --key-id <old id> --public-key <old hex>`. The log then begins at
+  that checkpoint, so pass the key again on the next prune. A refused prune
+  deletes nothing.
+- **With several replicas**, one that has not restarted yet refuses to sign over
+  the new key's checkpoint. It works again when it restarts. Nothing is lost.
+- **Give each key an id of its own.** An id listed twice, or equal to the
+  current one, refuses the start. An id with a comma in it cannot be listed.
+  Spaces around an id are ignored.
+- **A key that is not listed is refused**, on signing, on pruning and by
+  `ordo verify`. On the command log, Ordo never passes over a checkpoint it
+  cannot check. The security log has one exception, below.
+- **Receivers of attestations** need the new public key from the day of the change.
+
+`ordo verify` reads the same settings. Elsewhere, pass both keys. The flags
+repeat and pair up in order:
+
+```
+ordo verify --direct --space spc_7kq --key-id chk-2027 --public-key <new hex> --key-id chk-2026 --public-key <old hex>
+```
+
 ---
 
 ## Reverting a Write
@@ -269,6 +341,30 @@ rather than unimplemented. A rotation that could restate the past would make
 the new key retroactive authority over the old record, exactly the property
 the separate key exists to deny. Keep the old public key as long as you keep
 the markers it signed; it verifies history and can sign nothing.
+
+**Name the old key to the deployment too**, in
+`ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS`, as `<key id>:<public key hex>`,
+separated by commas. The deployment checks the last marker before it signs the
+next one. Without the old key it refuses to sign a stream that was pruned, or
+one with no entry since the last marker. This holds for a key made at first boot
+that you replace with your own: its pair is in the boot log and on
+`/health/deep`. `ordo verify` reads the same setting when no key flag is given.
+The steps are those of "Changing the key that signs checkpoints" above, with
+the `ORDO_SECURITY_` settings and `ordo checkpoint --direct --security`.
+
+**Each stream gets one entry for the change**, `security-checkpoint-key-changed`.
+It names the old key's last marker, and the one a pruned stream begins at. The
+new key signs that entry, so a quiet stream stops needing the old key too. The
+entry is written only after those markers verified under the old key. An old
+marker that no such entry names still needs its own key.
+
+**A marker above the last stored entry that does not verify is passed over.**
+The security log then signs the shorter stream. It happens when entries were
+removed from the end and the marker over them is by a key that is not listed,
+or is not genuine. With the old key listed, the same stream is refused and the
+missing entries are reported. This is one more reason to run step 5 before you
+remove the key. `ordo verify` with only the new key prints a note that the
+marker's key was not supplied.
 
 ### What signs the marker
 

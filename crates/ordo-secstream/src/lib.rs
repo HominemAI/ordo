@@ -12,5 +12,6 @@ pub mod attest;
 pub mod attest_ops;
 pub mod attestdrain;
 pub mod boot_record;
+pub mod key_needs;
 pub mod secdrain;
 pub mod security_record;

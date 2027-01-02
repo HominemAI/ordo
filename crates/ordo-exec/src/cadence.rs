@@ -220,11 +220,11 @@ impl Attestation {
     /// not accept a record signed by `A` merely because it was handed `A`'s
     /// public half.
     pub fn verify(&self, v: &CheckpointVerifier) -> bool {
-        self.key_id == v.key_id()
-            && v.verify(
-                &Attestation::signed_bytes(&self.space, self.upto, self.head, self.at),
-                &self.signature,
-            )
+        v.verify_named(
+            &self.key_id,
+            &Attestation::signed_bytes(&self.space, self.upto, self.head, self.at),
+            &self.signature,
+        )
     }
 }
 

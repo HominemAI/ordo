@@ -166,7 +166,7 @@ pub async fn are_current(
 }
 
 /// The chain's lowest stored index, or `None` on an empty chain.
-async fn first_stored(db: Db<'_>, space: &SpaceId) -> Result<Option<u64>, PoolError> {
+pub(crate) async fn first_stored(db: Db<'_>, space: &SpaceId) -> Result<Option<u64>, PoolError> {
     let rows = db
         .rows(&format!(
             "SELECT \"idx\" FROM \"$commandlog\" WHERE \"space\" = {} ORDER BY \"idx\" LIMIT 1",

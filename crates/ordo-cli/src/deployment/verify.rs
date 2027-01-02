@@ -1,6 +1,6 @@
 //! `ordo verify`.
 
-use super::checkpoint_keys::{security_verifiers, verifier};
+use super::checkpoint_keys::{security_verifier, verifier};
 use super::connect::{connect, pool_config};
 use super::flags::Flags;
 use super::outcome::Outcome;
@@ -151,7 +151,7 @@ pub(super) async fn verify(flags: Flags) -> Outcome {
     // security paragraph made it exit 3, the code for *the record is wrong*.
     // Those are opposite findings and a deployment owner's scripts watch for the
     // second one.
-    let security_keys = match security_verifiers(&flags) {
+    let security_keys = match security_verifier(&flags) {
         Ok(v) => v,
         Err(e) => return Outcome::usage(e),
     };
@@ -185,7 +185,7 @@ pub(super) async fn verify(flags: Flags) -> Outcome {
         let scope = ordo_secevent::Scope::Deployment;
         let mut found = Finding::Verified;
         let mut out = String::new();
-        match security_report(&security_keys, &pool, &scope).await {
+        match security_report(security_keys.as_ref(), &pool, &scope).await {
             Ok((lines, part)) => {
                 out.push_str(lines.trim_start());
                 found = found.max(part);
@@ -221,7 +221,7 @@ pub(super) async fn verify(flags: Flags) -> Outcome {
             Err(o) => return o,
         };
         let scope = ordo_secevent::Scope::Deployment;
-        return match security_report(&security_keys, &pool, &scope).await {
+        return match security_report(security_keys.as_ref(), &pool, &scope).await {
             Ok((lines, found)) => found.outcome(lines.trim_start().to_string()),
             Err(e) => Outcome::tampered(format!("security  {}\nFAILED    {e}\n", scope.key().0)),
         };
@@ -369,7 +369,7 @@ pub(super) async fn verify(flags: Flags) -> Outcome {
 
     // The second artifact.
     let scope = ordo_secevent::Scope::Space(space.clone());
-    match security_report(&security_keys, &pool, &scope).await {
+    match security_report(security_keys.as_ref(), &pool, &scope).await {
         Ok((lines, part)) => {
             out.push_str(&lines);
             found = found.max(part);
@@ -392,13 +392,13 @@ pub(super) async fn verify(flags: Flags) -> Outcome {
 /// marker, and a deployment owner reading a green line is entitled to know which
 /// claim they were handed.
 async fn security_report(
-    verifiers: &[CheckpointVerifier],
+    verifier: Option<&CheckpointVerifier>,
     pool: &Pool,
     scope: &ordo_secevent::Scope,
 ) -> Result<(String, Finding), String> {
     let store =
         ordo_exec::secevent::PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
-    let audit = ordo_exec::secevent::audit_stream(&store, scope, verifiers)
+    let audit = ordo_exec::secevent::audit_stream(&store, scope, verifier)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -420,7 +420,7 @@ async fn security_report(
     // `audit_stream` do not run, so a green line here is a narrower claim
     // than a green line with one — and the narrower claim is precisely the
     // one that cannot detect entries removed from the *end* of the stream.
-    if verifiers.is_empty() {
+    if verifier.is_none() {
         let known = match audit.latest_checkpoint {
             Some(at) => format!("a checkpoint at position {at} is stored but was not used"),
             None => "no checkpoint is stored".to_string(),

@@ -99,6 +99,13 @@ pub const RESEAL_CHUNK: Number = Number::new("ORDO_RESEAL_CHUNK", Unit::Count, 2
 /// The most is 1 hour: past it a pass looks stuck.
 pub const RESEAL_PAUSE: Number =
     Number::new("ORDO_RESEAL_PAUSE_MS", Unit::Millis, 250).at_most(3_600_000);
+/// Between two spaces, when the command log's signing key was changed.
+pub const KEY_CHANGE_PAUSE: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS", Unit::Millis, 250).at_most(60_000);
+/// How often spaces still on an earlier signing key are looked for. The
+/// least is a minute, because a look visits every tenant's database.
+pub const KEY_CHANGE: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_SECS", Unit::Secs, 3_600).at_least(60);
 /// How often the answers past `ORDO_IDEMPOTENCY_WINDOW_SECS` are deleted. The
 /// least is a minute, because a pass visits every tenant's database. The most
 /// is a day, because an answer no key opens keeps its epoch until then.
@@ -408,6 +415,8 @@ pub static NUMBERS: &[Number] = &[
     USAGE_GAPS_RETENTION,
     RESEAL_CHUNK,
     RESEAL_PAUSE,
+    KEY_CHANGE_PAUSE,
+    KEY_CHANGE,
     ordo_exec::replay_cache::WINDOW,
     ordo_exec::replay_cache::RESERVATION,
     ordo_api::idempotency::KEY_MAX,

@@ -79,6 +79,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 use crate::commandlog::{bytea_of, chain_hash_of, stored_row};
+use crate::key_change;
 use crate::{sql_lit, Pool, PoolError, TxConn};
 
 pub use ordo_pool::platform_ddl::SECEVENT_DDL;
@@ -901,7 +902,7 @@ impl StreamAudit {
 pub async fn audit_stream(
     store: &PgSecurityStore,
     scope: &Scope,
-    verifiers: &[ordo_commandlog::CheckpointVerifier],
+    verifier: Option<&ordo_commandlog::CheckpointVerifier>,
 ) -> Result<StreamAudit, PoolError> {
     // **A set of keys, selected by the marker's own `key_id`** (ruled
     // 2026-09-26, `secevent-key-rotation`).
@@ -916,8 +917,9 @@ pub async fn audit_stream(
     // wolf, and an operator who had just rotated could not tell that finding
     // apart from the real thing.
     //
-    // Selecting by id rather than trying each in turn keeps
-    // `StreamCheckpoint::verify`'s binding intact: a marker is checked
+    // The set is the verifier's own (`CheckpointVerifier::verify_named`), the
+    // one the command log is checked with. Selecting by id rather than trying
+    // each in turn keeps `StreamCheckpoint::verify`'s binding intact: a marker is checked
     // against the key it *claims*, so "some key we hold verifies it" is never
     // mistaken for "the key it names verifies it".
     //
@@ -926,12 +928,14 @@ pub async fn audit_stream(
     // which is exactly the property the second key exists to deny — see this
     // module's `store.rs` on why the security stream is separately keyed at
     // all.
+    //
+    // `None`: no key is held for the id the marker names.
     let pick = |cp: &StreamCheckpoint| {
-        verifiers
-            .iter()
-            .find(|v| v.key_id() == cp.key_id)
-            .map(|v| (v, cp.verify(v)))
+        verifier
+            .filter(|v| v.holds(&cp.key_id))
+            .map(|v| cp.verify(v))
     };
+    let log = Stream { store, scope };
     let base = store.try_base_index(scope).await? as u64;
     let len = store.try_len(scope).await? as u64;
     let end = base + len;
@@ -965,7 +969,7 @@ pub async fn audit_stream(
     let anchor = if base == 0 {
         ChainHash::GENESIS
     } else {
-        if verifiers.is_empty() {
+        if verifier.is_none() {
             audit.failure = Some(format!(
                 "this stream was pruned to position {base} and no verifying key was supplied, \
                  so its retained tail is anchored to nothing that can be checked"
@@ -973,9 +977,22 @@ pub async fn audit_stream(
             return Ok(audit);
         }
         match store.try_checkpoint_at_or_below(scope, base).await? {
-            Some(cp) if cp.upto == base && matches!(pick(&cp), Some((_, true))) => {
+            Some(cp) if cp.upto == base && pick(&cp) == Some(true) => {
                 audit.anchored_at = Some(cp.upto);
                 audit.key_id = Some(cp.key_id.clone());
+                cp.head
+            }
+            // The key that signed the base is not listed any more, and the
+            // stream's own record of the key change names it.
+            Some(cp)
+                if cp.upto == base
+                    && match verifier.filter(|v| !v.holds(&cp.key_id)) {
+                        Some(v) => key_change::vouched(&log, &cp, latest.as_ref(), v).await?,
+                        None => false,
+                    } =>
+            {
+                audit.anchored_at = Some(cp.upto);
+                audit.key_id = latest.as_ref().map(|l| l.key_id.clone());
                 cp.head
             }
             Some(cp) if cp.upto == base => {
@@ -1040,12 +1057,12 @@ pub async fn audit_stream(
             // simply unreadable, and saying otherwise is what turned a
             // rotation into a tampering report. The caveat the caller sees
             // is the keyless one: the end of the stream is unchecked.
-            None if verifiers.is_empty() => return Ok(audit),
+            None if verifier.is_none() => return Ok(audit),
             None => {
                 audit.unreadable_marker = Some(cp.key_id.clone());
                 return Ok(audit);
             }
-            Some((_, false)) => {
+            Some(false) => {
                 audit.failure = Some(format!(
                     "the newest checkpoint, at position {}, does not verify under the key it \
                      names (`{}`)",
@@ -1053,7 +1070,7 @@ pub async fn audit_stream(
                 ));
                 return Ok(audit);
             }
-            Some((_, true)) => {}
+            Some(true) => {}
         }
         audit.key_id = Some(cp.key_id.clone());
         if cp.upto > end {
@@ -1092,6 +1109,97 @@ pub async fn audit_stream(
     }
 
     Ok(audit)
+}
+
+/// The act on a stream's record that the key signing its markers was changed.
+pub const KEY_CHANGED_ACT: &str = "security-checkpoint-key-changed";
+
+/// One scope's stream, for the rules of a changed key.
+struct Stream<'a> {
+    store: &'a PgSecurityStore,
+    scope: &'a Scope,
+}
+
+impl key_change::Marker for StreamCheckpoint {
+    fn upto(&self) -> u64 {
+        self.upto
+    }
+    fn head(&self) -> ChainHash {
+        self.head
+    }
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+    fn verifies(&self, verifier: &ordo_commandlog::CheckpointVerifier) -> bool {
+        self.verify(verifier)
+    }
+}
+
+/// How a [`KEY_CHANGED_ACT`] entry names a marker.
+fn marker_word(cp: &StreamCheckpoint) -> String {
+    format!("marker={}", key_change::spelling(cp))
+}
+
+impl key_change::SignedLog for Stream<'_> {
+    type Marker = StreamCheckpoint;
+
+    async fn holds_head(&self, cp: &StreamCheckpoint) -> Result<bool, PoolError> {
+        let base = self.store.try_base_index(self.scope).await? as u64;
+        let Some(at) = cp.upto.checked_sub(base + 1) else {
+            return Ok(false);
+        };
+        let entry = self.store.try_rows(self.scope, at as usize, 1).await?;
+        Ok(entry.first().is_some_and(|e| e.hash == cp.head))
+    }
+
+    async fn names(&self, cp: &StreamCheckpoint, before: u64) -> Result<bool, PoolError> {
+        let word = marker_word(cp);
+        let filter = EntryFilter {
+            kind: Some("custody-action".into()),
+            ..EntryFilter::default()
+        };
+        let mut before = before as usize;
+        loop {
+            let back = Page::Back {
+                before: Some(before),
+            };
+            let page = self
+                .store
+                .try_entries_where(self.scope, &filter, back, VERIFY_BATCH)
+                .await?;
+            for (_, entry) in &page {
+                if let StoredEntry::Known(e) = entry {
+                    if let ordo_secevent::EventKind::CustodyAction { action } = &e.kind {
+                        let mut words = action.split(' ');
+                        if words.next() == Some(KEY_CHANGED_ACT) && words.any(|w| w == word) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            match page.last() {
+                Some((idx, _)) => before = *idx,
+                None => return Ok(false),
+            }
+        }
+    }
+}
+
+/// The markers of this stream that keep a key other than `current` needed.
+pub async fn markers_needing_another_key(
+    store: &PgSecurityStore,
+    scope: &Scope,
+    current: &str,
+) -> Result<Vec<StreamCheckpoint>, PoolError> {
+    let latest = store.try_latest_checkpoint(scope).await?;
+    let base = store.try_base_index(scope).await? as u64;
+    let at_base = if base == 0 {
+        None
+    } else {
+        let at = store.try_checkpoint_at_or_below(scope, base).await?;
+        at.filter(|cp| cp.upto == base)
+    };
+    key_change::needing(&Stream { store, scope }, at_base, latest, current).await
 }
 
 /// A `TamperAt` in the words an operator reads, matching the command
@@ -1272,6 +1380,11 @@ impl std::fmt::Display for CheckpointRefusal {
                 "refusing to sign: this stream was pruned to position {base} and {}, so its \
                  retained tail is anchored to nothing a new marker could extend",
                 match nearest {
+                    Some(at) if at == base => format!(
+                        "the checkpoint there verifies under no key this deployment accepts (an \
+                         earlier signing key goes in {})",
+                        ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV
+                    ),
                     Some(at) =>
                         format!("the nearest verified checkpoint at or below it is at {at}"),
                     None => "no verified checkpoint covers the history that was cut".to_string(),
@@ -1289,7 +1402,10 @@ impl std::fmt::Display for CheckpointRefusal {
                 "refusing to sign: `$seccheckpoints` already holds a row at position {upto} \
                  signed by `{key_id}`, which does not verify under this deployment's security \
                  key. The position is taken, so a real marker there could not be stored and \
-                 the write would report a success it did not perform"
+                 the write would report a success it did not perform. If this deployment \
+                 signed with `{key_id}` before its key was changed, add \
+                 `{key_id}:<public key>` to {}",
+                ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV
             ),
             CheckpointRefusal::TwoHistories {
                 upto,
@@ -1330,6 +1446,12 @@ impl std::fmt::Display for CheckpointRefusal {
 /// in a state a signature would make worse are distinct answers rather than
 /// one quiet `Ok(())`. A signer that cannot tell "nothing to do" from "I
 /// refuse" is a signer whose silence an operator cannot read.
+///
+/// # After the key was changed
+///
+/// A stream whose last marker is by an earlier key is given one entry that
+/// says the key changed ([`KEY_CHANGED_ACT`]), and its new head is signed. So
+/// each stream, a quiet one too, needs the earlier key until that pass only.
 pub async fn checkpoint_scope(
     store: &PgSecurityStore,
     scope: &Scope,
@@ -1339,10 +1461,16 @@ pub async fn checkpoint_scope(
     // The signer's own public half. A checkpointer checks the markers
     // already on the stream without any extra configuration, exactly as
     // `undo::sign_checkpoint` does and for its stated reason: "a marker it
-    // cannot check is not used as an anchor". A third party supplies
-    // `ORDO_SECURITY_CHECKPOINT_PUBKEY` and never reaches this path.
+    // cannot check is not used as an anchor". The earlier keys the signer was
+    // given are in it, so a changed key goes on from the last one's markers.
+    // A third party supplies `ORDO_SECURITY_CHECKPOINT_PUBKEY` and never
+    // reaches this path.
     let verifier = signer.verifier();
     let base = store.try_base_index(scope).await?;
+    let latest = store.try_latest_checkpoint(scope).await?;
+
+    let log = Stream { store, scope };
+    let mut at_base = None;
 
     // The anchor, on [`audit_stream`]'s check-2 rules. A never-pruned
     // stream anchors at genesis; a pruned one only at a verified marker
@@ -1351,7 +1479,13 @@ pub async fn checkpoint_scope(
         ChainHash::GENESIS
     } else {
         match store.try_checkpoint_at_or_below(scope, base as u64).await? {
-            Some(cp) if cp.upto == base as u64 && cp.verify(&verifier) => cp.head,
+            Some(cp)
+                if cp.upto == base as u64
+                    && key_change::vouched(&log, &cp, latest.as_ref(), &verifier).await? =>
+            {
+                at_base = Some(cp.clone());
+                cp.head
+            }
             other => {
                 return Ok(StreamCheckpointed::Refused(CheckpointRefusal::Unanchored {
                     base: base as u64,
@@ -1374,8 +1508,11 @@ pub async fn checkpoint_scope(
     };
 
     // What is already signed. Three different answers live here, and
-    // collapsing any two of them loses the one that matters.
-    if let Some(last) = store.try_latest_checkpoint(scope).await? {
+    // collapsing any two of them loses the one that matters. Read again after
+    // the walk: another replica may have signed during it.
+    let mut signed = false;
+    let latest = store.try_latest_checkpoint(scope).await?;
+    if let Some(last) = latest.clone() {
         if last.upto > upto && last.verify(&verifier) {
             return Ok(StreamCheckpointed::Refused(
                 CheckpointRefusal::TailRemoved {
@@ -1402,8 +1539,40 @@ pub async fn checkpoint_scope(
                     },
                 ));
             }
-            return Ok(StreamCheckpointed::AlreadyAt(upto));
         }
+        signed = last.upto == upto && last.key_id == verifier.key_id();
+    }
+
+    // The key was changed: say so on the stream, naming the markers the
+    // earlier one signed, and sign the head that makes. Once for a change,
+    // and again only when retention moves the base to another of them.
+    let unnamed = key_change::to_name(&log, at_base, latest, &verifier, upto).await?;
+    if !unnamed.is_empty() {
+        let action = format!(
+            "{KEY_CHANGED_ACT} to={} {}",
+            verifier.key_id(),
+            unnamed
+                .iter()
+                .map(marker_word)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let entry = StreamEntry::single(
+            scope.clone(),
+            ordo_secevent::Subject::platform("checkpoint"),
+            KEY_CHANGED_ACT,
+            ordo_secevent::EventKind::CustodyAction { action },
+            at,
+            ordo_secevent::correlation::mint(),
+        );
+        store
+            .try_append(&entry)
+            .await
+            .map_err(|e| PoolError::db(e.to_string()))?;
+        return Box::pin(checkpoint_scope(store, scope, signer, at)).await;
+    }
+    if signed {
+        return Ok(StreamCheckpointed::AlreadyAt(upto));
     }
 
     // One definition of what a stream checkpoint's bytes are, shared with
@@ -1568,7 +1737,14 @@ pub async fn retain_scope(
     } else {
         None
     };
-    if let Err(e) = ordo_secevent::check_prune(&cp, verifier, base, end as usize, stored_head) {
+    let latest = store.try_latest_checkpoint(scope).await?;
+    let lawful =
+        if key_change::vouched(&Stream { store, scope }, &cp, latest.as_ref(), verifier).await? {
+            ordo_secevent::check_cut(&cp, base, end as usize, stored_head)
+        } else {
+            Err(ordo_secevent::StreamError::BadCheckpoint)
+        };
+    if let Err(e) = lawful {
         return Ok(refuse(e.to_string()));
     }
     store.try_prune_before(scope, upto).await?;

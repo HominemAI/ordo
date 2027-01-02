@@ -5571,6 +5571,7 @@ fn replays(
         spaces: rt.spaces.clone(),
         pipeline: None,
         verifier: None,
+        log_keys: Default::default(),
         stream: Some(stream.clone()),
         now: Arc::new(|| 1_800_000_000),
     };

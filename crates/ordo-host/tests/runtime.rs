@@ -432,6 +432,42 @@ fn check_config_refuses_as_boot_would_and_never_dials() {
     );
 }
 
+/// One id names one key: an earlier key under the current one's id, or listed
+/// twice, is refused at start, for both logs.
+#[test]
+fn an_earlier_checkpoint_key_needs_an_id_of_its_own() {
+    let hex = ordo_commandlog::Ed25519Signer::from_seed("any", &[3u8; 32])
+        .verifier()
+        .public_hex();
+    for (earlier, id) in [
+        ("ORDO_CHECKPOINT_EARLIER_PUBKEYS", "ORDO_CHECKPOINT_KEY_ID"),
+        (
+            "ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS",
+            "ORDO_SECURITY_CHECKPOINT_KEY_ID",
+        ),
+    ] {
+        let check = |list: String| {
+            let mut c = host("ordo_rt_host_never_dialled", free_port());
+            c.arg("check-config").env(id, "now").env(earlier, list);
+            run_to_completion(c)
+        };
+        let ran = check(format!("before:{hex}"));
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        for (list, named) in [
+            (format!("now:{hex}"), "`now`"),
+            (format!("before:{hex}, before:{hex}"), "`before` twice"),
+        ] {
+            let ran = check(list);
+            assert_ne!(ran.code, 0, "{}", ran.stdout);
+            assert!(
+                ran.stderr.contains(earlier) && ran.stderr.contains(named),
+                "{}",
+                ran.stderr
+            );
+        }
+    }
+}
+
 /// Console step 2b: the console's supervisor gives every secret setting as
 /// `<NAME>_FILE`, never as a value. `check-config` reads the same settings
 /// as boot, so a set given wholly in file form passes it, and an

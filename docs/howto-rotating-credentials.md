@@ -64,7 +64,7 @@ docker compose -f docker/compose.one.yml restart ordo
 
 ## Identity service signing key
 
-No restart. With the default settings the old key is refused everywhere after 630 s.
+No restart. With the default settings the old key is refused after 695 s, on the conditions below.
 
 - **What.** The key that signs tokens for deployment people and machine keys.
 - **Where.** The identity service's database, sealed with `identity.key`.
@@ -82,10 +82,17 @@ docker compose -f docker/compose.one.yml exec -u 65531 \
 - Use your own address and relying party. See [howto-identity.md, section 8](howto-identity.md#8-break-glass-and-recovery).
 - Use `--now` after a breach. Without it the new key signs 1 hour later, and the old one retires on schedule.
 - **How long `--now` takes.**
-  - Identity service replicas: at once. A replica that missed the notice reads the keys again within `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s).
-  - Doors and consoles: up to 600 s more. That is `ORDO_IDENTITY_REFRESH_SECS` (door) and `ORDO_CONSOLE_IDENTITY_REFRESH_SECS` (console).
-  - Apps that sign people in through this service: up to 600 s too.
-- **Not covered.** A replica cut off from the database, or a door cut off from the service, keeps the old key until it can reach it again. Restart it, or keep it out of service.
+  - Identity service replicas: a second or 2. A replica that missed the notice reads the keys again within `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s), or 60 s if that read is slow.
+  - A replica that cannot read the keys: it stops signing and publishing after `ORDO_IDENTITY_KEY_MAX_AGE_SECS` (90 s). It answers 503 until it reads them again.
+  - Doors and consoles: up to 605 s more. They fetch every 600 s (`ORDO_IDENTITY_REFRESH_SECS` on the door, `ORDO_CONSOLE_IDENTITY_REFRESH_SECS` on the console), and a fetch may take 5 s.
+  - Apps that sign people in through this service: up to 600 s.
+- **The command prints the total** (695 s). It holds only if:
+  - Every replica and the command have the same settings.
+  - Every door and console has the default refresh and reaches the service.
+- **It does not hold when:**
+  - A caching proxy sits in front of the service. Add up to 600 s.
+  - A door or console gets no key set. It keeps the old one until a fetch works.
+  - `ORDO_IDENTITY_KEY_MAX_AGE_SECS` is 0. A replica cut off from its database keeps using the old key. Stop it.
 - **Stops working.** Every token signed by the old key. Nobody has to sign in again.
 - **Keeps working.** Sign-in sessions at the identity service. See [CLI and console sessions](#cli-and-console-sessions).
 - **Confirm.** `<identity address>/.well-known/jwks.json` lists only the new key.
@@ -301,7 +308,10 @@ No restart, if the password is in a file (`ORDO_PG_PASSWORD_FILE`). A password g
 
 - **What.** The password of the deployment's Postgres role. Tenant databases under `$deployment` use it too.
 - **Where.** `ORDO_PG_PASSWORD_FILE`, here `docker/secrets/deployment-db-password-app`.
-- **Order.** The file first. Then wait until every server sees it. Then change Postgres.
+- **Order.**
+  1. Put the new password in the file.
+  2. Wait until every server sees it. On Kubernetes, wait 5 minutes.
+  3. `ALTER ROLE` in Postgres.
 - **Steps.**
 
 ```
@@ -313,8 +323,12 @@ printf "ALTER ROLE ordo PASSWORD '%s';\n" "$NEW" | \
 unset NEW
 ```
 
-- A Kubernetes secret mount can take 1 or 2 minutes to show the new file. A `subPath` mount never does.
-- A server that starts between the file change and the Postgres change does not boot. Start it again.
+- A Kubernetes `subPath` mount never shows the new file.
+- Keep the time between the file change and the Postgres change short. A replica that boots then reads the new password, is refused and does not boot. Start it again after step 3. Kubernetes restarts it by itself.
+- A replica that still has the old file after the Postgres change is refused on new connections. It recovers when its file changes.
+- If another database server uses the same password (tenant databases under `$deployment`), change it there at the same time.
+- A read of the password file is given `ORDO_PG_PASSWORD_READ_TIMEOUT_MS` (2000). If it fails, Ordo keeps the password it has and logs that.
+- The first requests after the change are slower. One may fail and can be sent again.
 - **Side by side.** No. Postgres takes 1 password. Ordo reads the file again when the old one is refused.
 - **Stops working.** The old password, for new connections. Open connections stay open.
 - **After a leak, close them too:** `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'ordo';` Statements running at that moment fail.
@@ -325,7 +339,7 @@ unset NEW
 
 In the one image, make the containers again. Old and new do not work side by side.
 
-If you run the console or the identity service yourself with `ORDO_CONSOLE_DATABASE_URL_FILE` or `ORDO_IDENTITY_DATABASE_URL_FILE`, no restart is needed. Put the new password in the file, then change it in Postgres.
+Outside the one image, there is no restart. If you run the console or the identity service yourself with `ORDO_CONSOLE_DATABASE_URL_FILE` or `ORDO_IDENTITY_DATABASE_URL_FILE`, no restart is needed. Put the new password in the file, then change it in Postgres.
 
 - **What.** The roles `console` and `identity` on the console's Postgres.
 - **Where.** `docker/secrets/console-db-password`, `console-database-url`, `identity-db-password`, `identity-database-url`.
@@ -439,20 +453,22 @@ Restart every replica.
 
 ## Command log checkpoint key
 
-Restart every replica. List the old public key in the same change.
+Restart every replica, twice. List the old public key in the first change.
 
 - **What.** `ORDO_CHECKPOINT_KEY` with `ORDO_CHECKPOINT_KEY_ID`. It signs command log checkpoints and attestations.
 - **Steps.**
-  1. Note the old key id and public key. `ordo checkpoint` prints both when it signs.
+  1. Note the old key id and public key. `ordo checkpoint` prints both when it signs. Store them for good.
   2. Make a seed: `openssl rand -hex 32`.
   3. In 1 change, set:
      - `ORDO_CHECKPOINT_KEY` (or `_FILE`) to the new seed.
-     - `ORDO_CHECKPOINT_KEY_ID` to a new id.
+     - `ORDO_CHECKPOINT_KEY_ID` to a new id. Never reuse an id.
      - `ORDO_CHECKPOINT_PUBKEY` to the new public key.
      - `ORDO_CHECKPOINT_EARLIER_PUBKEYS` to `<old id>:<old public key hex>`. Separate several with commas.
-  4. Restart every replica.
-  5. Give the new public key to every attestation receiver.
-  6. Destroy the old seed.
+  4. Restart every replica. The server then adds 1 entry to each log the old key signed. The entry names the old key's last checkpoint. It starts within a minute.
+  5. `ordo checkpoint --keys --host $H --token $TOKEN --home system` lists logs that still need the old key. It exits 0 when there are none. `system` stands for your `ORDO_SPACE`.
+  6. If the server holds no signing key, run `ordo checkpoint --direct --space <id>` with the new key for each space listed.
+  7. When step 5 is clean, remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
+  8. Give the new public key to every attestation receiver. Destroy the old seed.
 - This prints the public key for a seed in `$SEED`:
 
 ```
@@ -460,31 +476,35 @@ printf '302e020100300506032b657004220420%s' "$SEED" | xxd -r -p | \
   openssl pkey -inform DER -pubout -outform DER | tail -c 32 | xxd -p -c 32
 ```
 
-- **If you leave out the old key,** signing is refused in every space that has a checkpoint. Pruning and `ordo verify` refuse too. The error names the key and the setting.
-- **If the old seed leaked,** whoever has it and can write to the database can make a checkpoint your deployment accepts, for as long as the old key is listed. Remove it once no space needs it.
-- **When to drop the old key.** Only when you no longer keep any checkpoint it signed. A space with no writes since the change still has the old one as its newest.
-- **Side by side.** For checking, yes. Only the new key signs.
-- **Confirm.** A new attestation names the new key id. `ordo verify` passes. Away from the deployment's settings, repeat `--key-id` and `--public-key` in pairs.
+- **Nothing old is signed again.** Keep the old public key. Checking old history and exported proofs needs it, and so do some prunes.
+- **A prune refused for the old key** deletes nothing. Wait for a newer checkpoint, or run `ordo prune` with `--key-id <old id> --public-key <old hex>`, and again on the next prune.
+- **If the old seed leaked,** whoever has it and can write to the databases can make a checkpoint your deployment accepts, for as long as the old key is listed. Do steps 4 to 7 at once. Removing the key later does not undo what was accepted.
+- **If you leave out the old key,** signing is refused for each log with a checkpoint. The error names the key and the setting.
+- **Rolling restart.** A replica that has not restarted refuses to sign over the new key's checkpoint. It works again after its restart. Nothing is lost.
+- **Confirm.** Step 5 is clean and `ordo verify` passes. Away from the deployment's settings, repeat `--key-id` and `--public-key` in pairs.
 - More in [howto-audit.md](howto-audit.md#changing-the-key-that-signs-checkpoints).
 
 ## Security log key
 
-Restart every replica. List the old public key in the same change.
+Restart every replica, twice. List the old public key in the first change.
 
 - **What.** Signs the security log. Set by `ORDO_SECURITY_CHECKPOINT_KEY`, or made at first boot and kept sealed in the database.
 - **Steps.**
-  1. Note the old pair from `/health/deep`, under `security_stream.checkpoint_key`. A key made at first boot is in the boot log too.
+  1. Note the old pair from `/health/deep`, under `security_stream.checkpoint_key`. A key made at first boot is in the boot log too. Store it for good.
   2. Make a seed: `openssl rand -hex 32`.
   3. In 1 change, set:
      - `ORDO_SECURITY_CHECKPOINT_KEY` (or `_FILE`) to the new seed. A set key wins over the stored one.
      - `ORDO_SECURITY_CHECKPOINT_KEY_ID` to a new id.
      - `ORDO_SECURITY_CHECKPOINT_PUBKEY` to the new public key, if you set it.
      - `ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS` to `<old id>:<old public key hex>`.
-  4. Restart every replica.
-- **If you leave out the old key,** signing is refused on a pruned log, and on a log with no new events. Entries removed from the end before the change cannot be seen.
-- **If the old seed leaked,** the same warning as for the [command log key](#command-log-checkpoint-key) applies. Keep the old key listed only as long as a marker it signed is needed.
-- **Side by side.** For checking, yes. Give `ordo verify` both pairs with `--security-key-id` and `--security-public-key`. See [howto-audit.md](howto-audit.md#rotating-the-security-key).
-- **Confirm.** `/health/deep` shows the new key id.
+  4. Restart every replica. Each security log gets 1 entry, `security-checkpoint-key-changed`.
+  5. Run `ordo checkpoint --keys`, as for the [command log key](#command-log-checkpoint-key). Where the server holds no key, `ordo checkpoint --direct --security` signs.
+  6. When it is clean, remove the old key from the setting and restart.
+- **Keep the old public key.** Nothing old is signed again.
+- **If the old seed leaked,** the same warning applies as for the command log key. The security log has no second copy of its checkpoints, so do steps 4 to 6 at once.
+- **Do not remove the old key before step 5 is clean.** A checkpoint above the last stored entry that cannot be checked is passed over, and removed entries then go unnoticed.
+- **Check old history.** Give `ordo verify` both pairs with `--security-key-id` and `--security-public-key`. See [howto-audit.md](howto-audit.md#rotating-the-security-key).
+- **Confirm.** `/health/deep` shows the new key id, and step 5 is clean.
 
 ## Attestation webhook secret
 
@@ -519,7 +539,7 @@ If one of these 3 key files leaked together with what it protects, a new host an
 |---|---|---|
 | Identity signing key | The deployment, the console, other deployments, your own verifiers | Ordo reads it again by itself. Your own verifier must fetch `/.well-known/jwks.json` again |
 | Grantee key | The identity service | `ordo peers rotate-key` registers it |
-| Command log key | `ordo verify`, attestation receivers | Give them the new key. Keep the old one listed |
+| Command log key | `ordo verify`, attestation receivers | Give them the new key. Keep the old one |
 | Security log key | Auditors | Give them both pairs |
 | API keys and machine keys | Nobody. These are secrets | See their runbooks |
 

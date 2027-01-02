@@ -50,7 +50,7 @@ Bring-your-own storage does nothing until the deployment is set up for it.
 
 **Every tenant has a database of its own.** What can be brought is the
 cluster it lives on. The four levels and their defaults are in
-[deploying.md §2d](deploying.md#2d).
+[deploying.md §2d](deploying.md#2d--ordo_pg_tenant_-and-the-four-clusters).
 
 **Attach.** At creation, on `std.space.create`, by the deployment owner or the
 app developer's backend acting as the deployment:

@@ -126,7 +126,10 @@ docker compose -f docker/compose.one.yml exec -u 65531 \
   - A caching proxy sits in front of the service and ignores `no-cache`. Add its cache time.
   - A door or console gets no answer. It keeps the old key set until a check works.
   - `ORDO_IDENTITY_KEY_MAX_AGE_SECS` is 0. A replica cut off from its database keeps using the old key. Stop it.
-- **Stops working.** Every token signed by the old key. Nobody has to sign in again.
+- **Stops working.** Every token signed by the old key.
+- **Browser sessions** carry on. Nobody signs in again there.
+- **The CLI** may answer `token_refused` once. Run `ordo login`.
+<!-- revisit when the CLI refreshes on token_refused -->
 - **Keeps working.** Sign-in sessions at the identity service. See [CLI and console sessions](#cli-and-console-sessions).
 - **Confirm.** `<identity address>/.well-known/jwks.json` lists only the new key.
 
@@ -364,7 +367,7 @@ unset NEW
 - The first requests after the change are slower. One may fail and can be sent again.
 - **Side by side.** No. Postgres takes 1 password. Ordo reads the file again when the old one is refused.
 - **Stops working.** The old password, for new connections. Open connections stay open.
-- **After a leak, close them too:** `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'ordo';` Statements running at that moment fail.
+- **After a leak, close them too:** `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'ordo' AND pid <> pg_backend_pid();` Statements running at that moment fail.
 - **Confirm.** Each server logs 1 line saying it picked up the new password, once it makes a new connection.
 - More in [deploying.md, "Changing the database password"](deploying.md#2e--changing-the-database-password-without-a-restart).
 
@@ -554,7 +557,7 @@ Restart every replica, twice. List the old public key in the first change.
      - `ORDO_SECURITY_CHECKPOINT_KEY_ID` to a new id.
      - `ORDO_SECURITY_CHECKPOINT_PUBKEY` to the new public key, if you set it.
      - `ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS` to `<old id>:<old public key hex>`.
-  4. Restart every replica. Each security log gets 1 entry, `security-checkpoint-key-changed`.
+  4. Restart every replica. Each security log with a checkpoint signed by the old key gets 1 entry, `security-checkpoint-key-changed`. A log the old key never signed gets none.
   5. Run `ordo checkpoint --keys`, as for the [command log key](#command-log-checkpoint-key). Where the server holds no key, sign with the command below.
   6. When it is clean, remove the old key from the setting and restart.
 - Signing for step 5, with compose. Use `--space <id>` for a space's log, or `--deployment` for the deployment's log:
@@ -577,6 +580,8 @@ docker compose -f docker/compose.one.yml exec -u 65533:65533 ordo ordo verify --
   --security-key-id <new id> --security-public-key <new hex> \
   --security-key-id <old id> --security-public-key <old hex>
 ```
+
+- With `--space <id>`, `ordo verify` also checks the command log. If you changed the [command log key](#command-log-checkpoint-key), add `--key-id <new id> --public-key <new hex> --key-id <old id> --public-key <old hex>`.
 
 - More in [howto-audit.md](howto-audit.md#rotating-the-security-key).
 - **Confirm.** `/health/deep` shows the new key id, and step 5 is clean.

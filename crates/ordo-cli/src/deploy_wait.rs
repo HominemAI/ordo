@@ -57,7 +57,8 @@ pub fn from_flags(flags: &Flags) -> Result<Option<Duration>, String> {
 /// What the nodes said on one look.
 #[derive(Debug, Default)]
 pub struct Seen {
-    pub live: usize,
+    /// How many nodes are running, or `None` when the answer did not say.
+    pub live: Option<usize>,
     /// `(node, what it is still doing)`.
     pub pending: Vec<(String, String)>,
     /// One line for each database a finished sweep left behind.
@@ -73,7 +74,7 @@ pub async fn look_in_database(pool: &ordo_exec::Pool, version: &str) -> Result<S
         .map_err(|e| format!("the nodes could not be read: {e}"))?;
     let p = ordo_exec::nodes::progress(&nodes, version);
     Ok(Seen {
-        live: nodes.len(),
+        live: Some(nodes.len()),
         pending: p.pending,
         held: p
             .held
@@ -88,8 +89,9 @@ pub async fn look_in_database(pool: &ordo_exec::Pool, version: &str) -> Result<S
 ///
 /// An anonymous asker gets `{"status", "settled"}` and no node detail
 /// (audit F12); `settled: false` then means something is still pending,
-/// though not which node.
+/// though not which node, and how many nodes run is not told.
 pub fn seen_from_status(body: &Value) -> Seen {
+    let live = body["nodes"].as_array().map(Vec::len);
     let nodes = body["nodes"].as_array().cloned().unwrap_or_default();
     let held = body["held"].as_u64().unwrap_or(0);
     let mut pending: Vec<(String, String)> = body["pending"]
@@ -110,7 +112,7 @@ pub fn seen_from_status(body: &Value) -> Seen {
         ));
     }
     Seen {
-        live: nodes.len(),
+        live,
         pending,
         held: (held > 0)
             .then(|| {
@@ -183,16 +185,21 @@ where
 }
 
 fn served(version: &str, seen: &Seen, took: Duration) -> String {
-    let mut out = if seen.live == 0 {
-        format!("served     no node is running; the first one to start serves {version}\n")
-    } else {
-        format!(
-            "served     {version} on {} node(s), tenants caught up (waited {:.1}s; slowest \
+    let mut out = match seen.live {
+        None => format!(
+            "served     {version}: the door says it has settled (waited {:.1}s), and did not \
+             say how many nodes run\n",
+            took.as_secs_f64()
+        ),
+        Some(0) => {
+            format!("served     no node is running; the first one to start serves {version}\n")
+        }
+        Some(live) => format!(
+            "served     {version} on {live} node(s), tenants caught up (waited {:.1}s; slowest \
              catch-up {:.1}s)\n",
-            seen.live,
             took.as_secs_f64(),
             seen.sweep_ms as f64 / 1000.0
-        )
+        ),
     };
     for line in &seen.held {
         out.push_str(&format!("held       {line}\n"));
@@ -221,6 +228,7 @@ mod tests {
         );
         let done = seen_from_status(&serde_json::json!({"status": "settled", "settled": true}));
         assert!(done.pending.is_empty());
+        assert_eq!(done.live, None, "not told is never 0 nodes");
     }
 
     #[tokio::test]
@@ -230,7 +238,7 @@ mod tests {
             let n = looks.fetch_add(1, Ordering::SeqCst);
             async move {
                 Ok(Seen {
-                    live: 1,
+                    live: Some(1),
                     pending: if n < 2 {
                         vec![("a".into(), "still serves v1".into())]
                     } else {
@@ -250,7 +258,7 @@ mod tests {
     async fn the_timeout_names_what_is_pending() {
         let out = until_served("v2", Duration::from_millis(300), || async {
             Ok(Seen {
-                live: 1,
+                live: Some(1),
                 pending: vec![(
                     "a".into(),
                     "serves it; the tenant catch-up is running".into(),
@@ -275,7 +283,7 @@ mod tests {
             "nodes": [{ "node": "a", "sweepMs": 1200 }],
         });
         let seen = seen_from_status(&body);
-        assert_eq!(seen.live, 1);
+        assert_eq!(seen.live, Some(1));
         assert_eq!(
             seen.pending,
             vec![("a".to_string(), "still serves v1".to_string())]

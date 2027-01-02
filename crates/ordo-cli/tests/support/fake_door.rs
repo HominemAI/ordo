@@ -20,6 +20,8 @@ pub struct Call {
     pub path: String,
     /// The JSON body of a `POST`, `Null` for a `GET`.
     pub body: Value,
+    /// The bearer token it carried, when it carried one.
+    pub bearer: Option<String>,
 }
 
 impl Call {
@@ -123,6 +125,12 @@ fn read_call(stream: &mut std::net::TcpStream) -> Option<Call> {
     let mut first = lines.next()?.split(' ');
     let method = first.next()?.to_string();
     let path = first.next()?.to_string();
+    let bearer = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, v)| v.trim().strip_prefix("Bearer "))
+        .map(str::to_string);
     let len: usize = lines
         .filter_map(|l| l.split_once(':'))
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
@@ -136,5 +144,10 @@ fn read_call(stream: &mut std::net::TcpStream) -> Option<Call> {
         buf.extend_from_slice(&chunk[..n]);
     }
     let body = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
-    Some(Call { method, path, body })
+    Some(Call {
+        method,
+        path,
+        body,
+        bearer,
+    })
 }

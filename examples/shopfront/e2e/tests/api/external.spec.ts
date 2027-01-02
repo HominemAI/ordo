@@ -6,8 +6,8 @@
  * `ordo introspect --external crm.customers` writes the declaration, and the
  * shop applies it with one read op. A signed-in person reads the CRM's rows
  * through that op. A write is refused: an op that sets or deletes the entity
- * does not apply (`external_read_only`), and no `std.customers.create`
- * exists.
+ * does not apply (`external_read_only`), the derived ops are reads alone,
+ * and the door refuses a call to `std.customers.create`.
  *
  * A regression looks like a block that does not compile, a row the CRM holds
  * missing from the answer, or a write that applies or reaches the table.
@@ -87,6 +87,11 @@ test('a table made by plain SQL is introspected, read through an op, and never w
     }
   });
 
+  const checked = ordo(['check', shopWith('0.2.0', read)]);
+  expect(checked.code, checked.text).toBe(0);
+  expect(checked.text).toContain('std.customers.list');
+  expect(checked.text).not.toMatch(/std\.customers\.(create|update|delete)/);
+
   // Every tenant at once, as the other suites set it: the read below is
   // expected as soon as the apply returns.
   sql(`CREATE TABLE IF NOT EXISTS "$version_settings" ("seq" bigserial PRIMARY KEY, "setting" text NOT NULL,
@@ -126,6 +131,7 @@ test('a table made by plain SQL is introspected, read through an op, and never w
     headers: { ...headers(), 'Idempotency-Key': named('write') },
     data: { fullName: 'Nobody' },
   });
-  expect(write.status(), await write.text()).toBe(404);
+  expect(write.status(), await write.text()).toBe(403);
+  expect(await write.text()).toContain('access_denied');
   expect(sql('SELECT count(*) FROM crm.customers')).toBe('2');
 });

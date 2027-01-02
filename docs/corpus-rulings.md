@@ -13102,3 +13102,9 @@ Task `built-in-op-answers-2-medium-and`, ask 7: "A tenant admin can issue any nu
 The owner, in chat: "hmmmm... I'm thinking of a situation where a company is issuing 1st time credentials for their whole teams - maybe thousands.... But they're likely to have SSO of some sort". The lead then changed its recommendation to: no limit on issuing tickets; keep counting "taken" answers per admin (built in PR 338: after 50 in an hour each ticket gets 1 try); accept that an admin can still learn about 1 identifier per ticket, each one logged. The owner: "Okay make that ruling and finish it up"
 
 The lead's account, not the owner's words: an honest company issues thousands of tickets and almost never hits a taken identifier, so issuing is the wrong thing to count. A company with SSO uses no tickets. Nothing more is built for this ask.
+
+## The program's version stays visible to callers (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`, ask 6: "The program's version is on every answer as a header the SDK reads, and in export. Hiding it in one op hides nothing. Keep the version visible to callers?" Recommended: yes, keep it visible; which layer set a value stays hidden. The owner: "Yes"
+
+This narrows the ruling on ask 4 of the same day ("Hide those from everyone but the deployment owner?" "Yes"), which had covered the version too. The lead's account, not the owner's words: it is the app's own version, not Ordo's, and the SDK needs it to notice a change. PR 338 shows `version`, `ordinal` and `label` to callers again; the layer fields stay hidden.

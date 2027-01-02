@@ -34,6 +34,8 @@ interface In {
   readonly hooks: HooksClient;
   /** Asks for a fresh passkey touch, which the platform's sharing ops want. */
   readonly stepUp: () => Promise<void>;
+  /** The account held no passkey when it came in, so the page offers one. */
+  readonly needsPasskey: boolean;
 }
 
 export function App() {
@@ -79,13 +81,23 @@ export function App() {
       // The door learns of a new tenant a moment after the answer, so the
       // first call can be refused. Wait for it before showing anything.
       await untilServed(client);
-      const device = await openNotesDevice(client, session.space, session.principal);
+      // Asked before anything shows. The offer sits above the notes, so one
+      // that arrived later would push the list down under a person's press.
+      const [device, needsPasskey] = await Promise.all([
+        openNotesDevice(client, session.space, session.principal),
+        session.hasPasskey().then(
+          (has) => !has,
+          // Unknown: say nothing rather than nag.
+          () => false,
+        ),
+      ]);
       const next: In = {
         session,
         device,
         shared: sharedDevices(session),
         hooks: session.hooksClient(),
         stepUp: () => session.stepUp(),
+        needsPasskey,
       };
       session.onEnd(() => {
         forget();
@@ -324,11 +336,13 @@ export function App() {
         // The signed-in part runs on the React building blocks: live reads,
         // and the device copy for the ops the descriptor says are syncable.
         <OrdoProvider client={signedIn.hooks} live device={signedIn.device} stepUp={signedIn.stepUp}>
-          <AddPasskey
-            session={signedIn.session}
-            human={human}
-            connections={offer?.methods.connections ?? []}
-          />
+          {signedIn.needsPasskey && (
+            <AddPasskey
+              session={signedIn.session}
+              human={human}
+              connections={offer?.methods.connections ?? []}
+            />
+          )}
           {tab === 'notes' ? (
             <FilesProvider>
               <NotesView />

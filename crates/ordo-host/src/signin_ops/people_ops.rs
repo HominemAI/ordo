@@ -275,6 +275,13 @@ async fn group_members(
     ))
 }
 
+/// A registry that did not answer: `what` the answer would have lacked,
+/// with the store's own class and whose words it carries.
+pub(crate) fn unanswered(e: impl crate::auth::store_failure::IntoFault, what: &str) -> ExecError {
+    let f = e.fault();
+    ExecError::of_store(&f, ordo_api::ErrorCode::Internal, format!("{what}: {f}"))
+}
+
 /// `std.space.grants`: one row a grant, its ops gathered.
 async fn grants(ops: &PeopleState<'_>, space: &str) -> Result<ExecResult, ExecError> {
     let sid = SpaceId(space.to_string());
@@ -284,10 +291,11 @@ async fn grants(ops: &PeopleState<'_>, space: &str) -> Result<ExecResult, ExecEr
         .live_with_prefix(&sid, "", now)
         .await
         .map_err(|e| {
-            ExecError::internal(format!(
+            unanswered(
+                e,
                 "the grant registry could not answer, so the list of grants would have been \
-                 incomplete; refusing rather than answering partially: {e}"
-            ))
+                 incomplete; refusing rather than answering partially",
+            )
         })?;
     let engine = ops.engine();
     let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
@@ -334,18 +342,20 @@ async fn callable_by(
     // is a refusal: an answer missing its tokens while looking complete is
     // the failure `callersOf` exists to prevent.
     let records = ops.grants.grants_of(&sid, &target).await.map_err(|e| {
-        ExecError::internal(format!(
+        unanswered(
+            e,
             "the grant registry could not answer, so `callableBy` would have omitted every \
-             op reached by a token; refusing rather than answering partially: {e}"
-        ))
+             op reached by a token; refusing rather than answering partially",
+        )
     })?;
     let delegations = match &ops.delegations {
         Some(reg) => reg.live_in(&sid, now).await.map_err(|e| {
-            ExecError::internal(format!(
+            unanswered(
+                e,
                 "the delegation registry could not answer, so `callableBy` would have omitted \
                  every op reached on somebody else's behalf; refusing rather than answering \
-                 partially: {e}"
-            ))
+                 partially",
+            )
         })?,
         None => Vec::new(),
     };

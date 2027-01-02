@@ -508,14 +508,14 @@ impl BucketOps {
 
         bucket::ensure_table(&self.pool)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
 
         // **A retry stops here**, before the checks that are about changing
         // where a space's bytes go. See the module doc, step 6: a retry
         // changes nothing, so it records nothing and dials nothing.
         let standing = bucket::lookup(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         if standing
             .as_ref()
             .is_some_and(|a| a.identity() == want.identity())
@@ -526,7 +526,7 @@ impl BucketOps {
             // be the response contradicting the table.
             let occupancy = bucket::occupants(&self.pool, &want.endpoint, &want.bucket)
                 .await
-                .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?
+                .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?
                 .len();
             return Ok(self.answer(space, &want, AttachOutcome::Unchanged, occupancy, None));
         }
@@ -578,7 +578,7 @@ impl BucketOps {
         // does not answer it.
         let sitting = bucket::occupants(&self.pool, &want.endpoint, &want.bucket)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         let clash = sitting.iter().find(|(o, a)| {
             o != &sid
                 && (a.custody == BucketCustody::OwnPerimeter
@@ -618,7 +618,7 @@ impl BucketOps {
 
         let outcome = bucket::attach(&self.pool, &sid, &want)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
 
         // Occupancy read **after** the attach, so the number recorded is
         // the one that was true once this space was in rather than the one
@@ -628,7 +628,7 @@ impl BucketOps {
         // the fact.
         let occupancy = bucket::occupants(&self.pool, &want.endpoint, &want.bucket)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?
             .len();
 
         // Recorded on a **change** only. A retry is not a custody event,
@@ -674,10 +674,10 @@ impl BucketOps {
         let sid = SpaceId(space.to_string());
         bucket::ensure_table(&self.pool)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         let Some(standing) = bucket::lookup(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?
         else {
             return Ok(detach_answer(space, None, "unchanged", None));
         };
@@ -695,7 +695,7 @@ impl BucketOps {
 
         let removed = bucket::detach(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         match removed {
             Some(was) => {
                 self.record_change(space, caller, DETACH_BUCKET, "bucket_detached", &was, 0);

@@ -93,7 +93,7 @@ impl IntoFault for ordo_identity::passkey::PasskeyStoreError {
         let text = self.to_string();
         match self {
             ordo_identity::passkey::PasskeyStoreError::Unavailable(f) => {
-                ordo_identity::StoreFault::of_class(f.class(), text)
+                ordo_identity::StoreFault::of_class(f.class(), text).saying(f.words())
             }
             _ => ordo_identity::StoreFault::unavailable(text),
         }
@@ -105,7 +105,7 @@ impl IntoFault for ordo_identity::grants::GrantError {
         let text = self.to_string();
         match self {
             ordo_identity::grants::GrantError::Unavailable(f) => {
-                ordo_identity::StoreFault::of_class(f.class(), text)
+                ordo_identity::StoreFault::of_class(f.class(), text).saying(f.words())
             }
             _ => ordo_identity::StoreFault::unavailable(text),
         }
@@ -117,7 +117,7 @@ impl IntoFault for ordo_identity::delegation::DelegationError {
         let text = self.to_string();
         match self {
             ordo_identity::delegation::DelegationError::Unavailable(f) => {
-                ordo_identity::StoreFault::of_class(f.class(), text)
+                ordo_identity::StoreFault::of_class(f.class(), text).saying(f.words())
             }
             _ => ordo_identity::StoreFault::unavailable(text),
         }

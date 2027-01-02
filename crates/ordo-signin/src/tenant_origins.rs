@@ -202,9 +202,7 @@ impl TenantOriginMap {
                 sql_lit(by),
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         let was = {
             let mut lists = self.lists.write().unwrap_or_else(|p| p.into_inner());
             if list.is_empty() {

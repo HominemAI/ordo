@@ -136,7 +136,12 @@ impl From<SecretError> for ExecError {
     fn from(e: SecretError) -> ExecError {
         match &e {
             SecretError::Invalid(why) => ExecError::new(ErrorCode::TenantRefused, why.clone()),
-            _ => ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string()),
+            _ => ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
+                .with_words(match &e {
+                    SecretError::Store(f) => f.words(),
+                    // Custody's own text is not in the message.
+                    SecretError::Custody(_) | SecretError::Invalid(_) => ordo_fault::Words::Own,
+                }),
         }
     }
 }

@@ -22,6 +22,12 @@ pub(super) struct Call<'a> {
     pub caller: &'a str,
 }
 
+/// What `std.space.delete` answers about the people the tenant made, when
+/// settling them failed after the erasure.
+const IDENTITIES_UNSETTLED: &str = "the space is erased, and the sign-ins of the people it made \
+                                    could not all be settled. Tell the deployment owner, whose \
+                                    log has the cause";
+
 impl PlatformOps {
     /// Each arm is its own boxed future, so one family's state is never a
     /// stack slot of another's poll ([`PlatformOps::execute`]).
@@ -108,7 +114,11 @@ impl PlatformOps {
                 "removed": o.removed,
                 "retired": o.retired,
             }),
-            Err(e) => json!({ "error": e.to_string() }),
+            // The erasure stands; the fault's own words stay in the log.
+            Err(e) => {
+                eprintln!("exit ops: settling the identities of {}: {e}", c.space);
+                json!({ "error": IDENTITIES_UNSETTLED })
+            }
         };
         if let Some(row) = out.rows.first_mut() {
             row["identities"] = settled;

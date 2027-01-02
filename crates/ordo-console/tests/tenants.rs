@@ -175,10 +175,8 @@ async fn a_tenants_own_ops_reach_it_with_a_fresh_touch() {
 
     let exported = h.post("tenants/export", json!({"tenant": MINE})).await;
     assert_eq!(exported.status, StatusCode::OK, "{}", exported.body);
-    assert!(exported.body["exported"]["bundle"]
-        .as_str()
-        .unwrap()
-        .contains(MINE));
+    assert_eq!(exported.body["exported"]["space"], MINE);
+    assert_eq!(exported.body["exported"]["bundle"], "0001");
     // An admin holds these ops in every tenant, a member of it or not
     // (owner, 2026-10-29).
     let theirs = h.post("tenants/export", json!({"tenant": THEIRS})).await;

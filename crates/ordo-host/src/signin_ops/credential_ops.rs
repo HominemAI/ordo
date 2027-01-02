@@ -321,6 +321,12 @@ fn text<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
 const NOT_YOURS: &str = "a tenant may reset a credential only for a person it created who belongs \
                          nowhere else, and this is not such a person";
 
+/// The one sentence for an identifier a temporary password cannot be set
+/// under, whatever the reason.
+const IDENTIFIER_UNUSABLE: &str = "a temporary password cannot be set under that identifier. \
+                                   Choose another, or reset the credential and pass on the \
+                                   ticket: the person then chooses their own";
+
 /// The person a member row names, once this tenant is shown to have the power
 /// over their credential: it created them, and they belong nowhere else. One
 /// refusal covers never managed, released, and belongs elsewhere, so a
@@ -767,13 +773,15 @@ impl CredentialOps {
             .ok_or_else(|| ExecError::internal("`$password` did not reach the platform op"))?;
         let principal = self.authorised(space, member).await?;
         let authenticator = AuthenticatorId(format!("password:{identifier}"));
-        // The identifier must be this person's or nobody's.
+        // The identifier must be this person's or nobody's. The refusal does
+        // not say it is somebody's: a tenant's owner may not learn who else
+        // signs in to this deployment (owner, 2027-01-02).
         let owner = self
             .directory
             .principal_for(&authenticator)
             .map_err(unavailable)?;
         if owner.as_ref().is_some_and(|o| o.0 != principal) {
-            return Err(refused("that identifier belongs to somebody else"));
+            return Err(refused(IDENTIFIER_UNUSABLE));
         }
         let known = self
             .directory

@@ -11,6 +11,7 @@
 pub mod actors;
 pub mod catalog;
 pub mod identity;
+pub mod internals;
 pub mod policy;
 pub mod routes;
 #[path = "../test_ports/mod.rs"]

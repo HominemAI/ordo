@@ -274,7 +274,7 @@ impl Tenants {
             }
             EXPORT => Ok(vec![json!({
                 "space": space, "version": 1, "sealed": "plaintext",
-                "bundle": format!("/var/lib/ordo/exports/{space}-1"),
+                "bundle": "0001",
                 "members": 3, "entities": 4, "rows": 50, "logGroups": 9,
             })]),
             DELETE => {

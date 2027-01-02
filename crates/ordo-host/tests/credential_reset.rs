@@ -652,6 +652,25 @@ async fn a_temporary_password_is_refused_unless_the_deployment_allows_it_and_is_
     assert!(Argon2idHasher::weak_for_tests().verify("typed-by-admin", &hash));
     assert!(!Argon2idHasher::weak_for_tests().verify("eds-own", &hash));
 
+    // Somebody else's identifier is refused, and the refusal does not say
+    // that anyone holds it (owner, 2027-01-02). Ed's own stands.
+    person(&on, "Fay", "fay@example.test", "fays-own").await;
+    let (status, body) = command(
+        &on,
+        &on.space,
+        ordo_host::credential_ops::SET_TEMPORARY_PASSWORD,
+        &owner_token(),
+        json!({"member": member, "identifier": "fay@example.test", "password": "typed-by-admin"}),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(code(&body), "tenant_refused");
+    let said = body["error"]["message"].as_str().unwrap();
+    assert!(said.contains("Choose another"), "{said}");
+    for told in ["somebody", "belongs", "taken", "exists", "in use", "fay@"] {
+        assert!(!said.contains(told), "`{told}` in: {said}");
+    }
+
     // Marked, so the sign-in can require a change.
     let managed = ManagedStore::new(on.pool.clone());
     assert!(managed.must_change(&principal).await.unwrap());

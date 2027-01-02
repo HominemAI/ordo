@@ -187,11 +187,12 @@ impl PlatformOps {
             .callers_of(&space, target, now)
             .await
             .map_err(|e| {
-                ExecError::internal(format!(
+                crate::people_ops::unanswered(
+                    e,
                     "the grant registry could not answer, so `callersOf` would have been \
                      exhaustive only in the role columns; refusing rather than answering \
-                     partially: {e}"
-                ))
+                     partially",
+                )
             })?;
 
         // The delegation column, on the same terms as the token one: a
@@ -201,11 +202,12 @@ impl PlatformOps {
         // omit the callers hardest to notice by any other means.
         let delegations = match &self.delegations {
             Some(reg) => reg.live_in(&space, now).await.map_err(|e| {
-                ExecError::internal(format!(
+                crate::people_ops::unanswered(
+                    e,
                     "the delegation registry could not answer, so `callersOf` would have \
                      omitted every caller acting on somebody else's behalf; refusing rather \
-                     than answering partially: {e}"
-                ))
+                     than answering partially",
+                )
             })?,
             None => Vec::new(),
         };

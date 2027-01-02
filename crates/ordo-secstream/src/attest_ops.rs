@@ -162,8 +162,8 @@ impl AttestOps {
             .resolve(&ordo_crypto::SpaceId(space.to_string()))
             .await
             .map_err(|e| {
-                ExecError::of_fault(
-                    e.class(),
+                ExecError::of_store(
+                    &e,
                     ErrorCode::Internal,
                     format!("the space's database: {e}"),
                 )
@@ -366,13 +366,13 @@ impl AttestOps {
         let sid = LogSpaceId(space.to_string());
         webhook::ensure_tables(&self.pool)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         let was = webhook::read_sink(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         let removed = webhook::deregister_sink(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         if removed {
             let destination = was.as_ref().map(|s| s.destination.as_str()).unwrap_or("");
             self.record(
@@ -407,13 +407,13 @@ impl AttestOps {
         let sid = LogSpaceId(space.to_string());
         webhook::ensure_tables(&self.pool)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         let sink = webhook::read_sink(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         let dead = webhook::dead_letters(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?
             .len();
         let row = match sink {
             Some(s) => json!({
@@ -452,10 +452,10 @@ impl AttestOps {
         let sid = LogSpaceId(space.to_string());
         webhook::ensure_tables(&self.pool)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
         let rows = webhook::dead_letters(&self.pool, &sid)
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?
             .into_iter()
             .map(|d| {
                 json!({
@@ -588,14 +588,14 @@ pub async fn build_proof(
         ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
     let floor = ordo_exec::cadence::verifiable_from(pool, space)
         .await
-        .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+        .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
 
     // Rows, not decoded groups: a proof carries links, so an entry a newer
     // Ordo wrote is proved like any other.
     let entries = store
         .try_rows(space, from, (to - from + 1) as usize)
         .await
-        .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?;
+        .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?;
     if entries.first().is_none_or(|(idx, _)| *idx != from) {
         return Err(ExecError::new(
             ErrorCode::ProofUnavailable,
@@ -676,7 +676,7 @@ pub async fn build_proof(
     }
     for a in ordo_exec::cadence::attestations(pool, space)
         .await
-        .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?
+        .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?
     {
         if a.upto > from && a.upto <= to + 1 {
             anchors.push(json!({

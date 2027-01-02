@@ -210,8 +210,8 @@ impl TouchRefusal {
                 )
             }
             TouchRefusal::WrongSpace(why) => ExecError::new(ErrorCode::NotFound, *why),
-            TouchRefusal::Store(e) => ExecError::of_fault(
-                e.class(),
+            TouchRefusal::Store(e) => ExecError::of_store(
+                e,
                 ErrorCode::SpaceUnavailable,
                 format!("the touch settings could not be read or written: {e}"),
             ),

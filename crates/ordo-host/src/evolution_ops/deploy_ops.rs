@@ -686,8 +686,8 @@ async fn refuse_pin_apart_from_kept(
     let due = crate::schema_apply::kept_indexes_due(&pool, &schema)
         .await
         .map_err(|e| {
-            ExecError::of_fault(
-                e.class(),
+            ExecError::of_store(
+                &e,
                 ordo_api::ErrorCode::SpaceUnavailable,
                 format!("{WHAT}: its database could not be read: {e}"),
             )
@@ -733,8 +733,8 @@ async fn refuse_pin_over_rows_with_no_value(
     let rows = crate::schema_apply::no_value_in(&pool, &version, &schema, Some(tenant))
         .await
         .map_err(|e| {
-            ExecError::of_fault(
-                e.class(),
+            ExecError::of_store(
+                &e,
                 ordo_api::ErrorCode::SpaceUnavailable,
                 format!("{WHAT}: its database could not be read: {e}"),
             )

@@ -547,10 +547,11 @@ impl ShareOps {
                 Some(payload),
             )
             .map_err(|e| {
-                ExecError::of_fault(
-                    e.class(),
+                let f = crate::auth::store_failure::IntoFault::fault(e);
+                ExecError::of_store(
+                    &f,
                     ErrorCode::Internal,
-                    format!("the ticket could not be stored: {e}"),
+                    format!("the ticket could not be stored: {f}"),
                 )
             })?;
         if let Some(stream) = &self.stream {

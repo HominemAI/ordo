@@ -270,9 +270,7 @@ impl Admission {
                 self.members.at()
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         if won.is_empty() {
             return Ok(Outcome::Refused);
         }

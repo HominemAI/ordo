@@ -170,8 +170,11 @@ impl BundleSource for DirectorySource {
             dir: &std::path::Path,
             out: &mut Vec<String>,
         ) -> Result<(), ImportError> {
-            let entries = std::fs::read_dir(dir)
-                .map_err(|e| ImportError::Bundle(format!("listing `{}`: {e}", dir.display())))?;
+            let entries = std::fs::read_dir(dir).map_err(|e| {
+                // The caller reads this, so the path stays in the log.
+                eprintln!("import: listing `{}`: {e}", dir.display());
+                ImportError::Bundle("a directory of the bundle could not be listed".into())
+            })?;
             for entry in entries {
                 let entry =
                     entry.map_err(|e| ImportError::Bundle(format!("listing a member: {e}")))?;

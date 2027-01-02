@@ -10,9 +10,8 @@
 //! 2. **What each mounted route answers** ([`route_rule`]): every route
 //!    `runtime::door` serves, other than the op door, with the answer a
 //!    probe gets from it.
-//! 3. **Rows** (`authz_matrix.rs`, `ROWS`): one request each, with an id,
-//!    built from actors and objects, and the safe answer. Empty for now: the
-//!    extension point for replayed catalog entries.
+//! 3. **Rows** (`authz_matrix.rs`, `ROWS`, and `catalog.rs`): one request
+//!    each, with an id, built from actors and objects, and the safe answer.
 //!
 //! A cell whose real answer is a defect is marked [`Mark::KnownDefect`] with
 //! the defect's id ([`DEFECTS`]), so the suite still passes and the list of
@@ -283,8 +282,8 @@ pub enum OpClass {
     /// The deployment's own: the door lets the owner of a tenant through
     /// (the role profile is deployment-wide, `lib.rs` §8r) and the op
     /// answers only in the deployment's own space, where the door refuses
-    /// every app session. The rows in `rows.rs` call the reads for real in a
-    /// tenant.
+    /// every app session. `authz_matrix.rs` (`driven_cells`) calls each for
+    /// real in a tenant.
     Deployment,
     /// Served to nobody here: not wired in this configuration (exit,
     /// import, attestation, buckets) or closed to every role until the app

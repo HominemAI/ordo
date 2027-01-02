@@ -487,7 +487,7 @@ mod tests {
         let down = PeerClientError::Unreachable {
             retry_after: None,
             what: "peer `notes`".into(),
-            cause: "refused".into(),
+            cause: crate::peer_client::Cause::Said("refused".into()),
         };
         assert_eq!(trouble_of(&down, wait), None);
         let unset = PeerClientError::Setting {

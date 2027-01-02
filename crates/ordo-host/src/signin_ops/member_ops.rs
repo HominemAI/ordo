@@ -206,9 +206,7 @@ impl MemberOps {
                 sql_lit(space)
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok(rows
             .first()
             .and_then(|r| r.first())
@@ -235,9 +233,7 @@ impl MemberOps {
                 sql_lit(principal)
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok(rows.first().and_then(|r| r.first()).and_then(|c| c.clone()))
     }
 
@@ -255,9 +251,10 @@ impl MemberOps {
         }
         let pool = self.pool(space).await?;
         // No directory yet (nothing applied): the id names nobody.
-        let directory = pool.table_exists("members").await.map_err(|e| {
-            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-        })?;
+        let directory = pool
+            .table_exists("members")
+            .await
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         if !directory {
             return Ok(None);
         }
@@ -269,9 +266,7 @@ impl MemberOps {
                 sql_lit(member)
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok(rows.first().and_then(|r| r.first()).and_then(|c| c.clone()))
     }
 
@@ -293,9 +288,7 @@ impl MemberOps {
                 sql_lit(principal)
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok(rows.first().map(|r| {
             let c = |i: usize| r.get(i).and_then(|c| c.clone()).unwrap_or_default();
             (c(0), c(1))
@@ -314,9 +307,7 @@ impl MemberOps {
                 sql_lit(space)
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok(rows
             .iter()
             .filter_map(|r| r.first().cloned().flatten())
@@ -349,9 +340,7 @@ impl MemberOps {
                 sql_lit(principal)
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok(rows
             .first()
             .and_then(|r| r.first())
@@ -387,9 +376,10 @@ impl MemberOps {
             s = sql_lit(space),
             p = sql_lit(principal),
         );
-        let rows = pool.rows(&sql).await.map_err(|e| {
-            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-        })?;
+        let rows = pool
+            .rows(&sql)
+            .await
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok(rows.first().and_then(|r| r.first()).and_then(|c| c.clone()))
     }
 
@@ -397,7 +387,7 @@ impl MemberOps {
         self.pools
             .resolve(&ordo_crypto::SpaceId(space.to_string()))
             .await
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string()))
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))
     }
 
     /// Run a command by name.
@@ -443,9 +433,10 @@ impl MemberOps {
             d = sql_lit(display),
             r = sql_lit(role),
         );
-        let rows = pool.rows(&sql).await.map_err(|e| {
-            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-        })?;
+        let rows = pool
+            .rows(&sql)
+            .await
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         Ok((!rows.is_empty()).then(|| Admitted {
             member,
             principal: principal.to_string(),
@@ -477,7 +468,8 @@ impl MemberOps {
             if known.is_none() {
                 return Err(ExecError::new(
                     ErrorCode::NotFound,
-                    "this deployment knows no such principal",
+                    "nobody can be admitted under that principal id. Check the id, or invite \
+                     the person with `std.space.invite`",
                 ));
             }
         }
@@ -535,9 +527,7 @@ impl MemberOps {
                 sql_lit(member)
             ))
             .await
-            .map_err(|e| {
-                ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-            })?;
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         let r = rows.first().ok_or_else(not_found)?;
         let c = |i: usize| r.get(i).and_then(|c| c.clone()).unwrap_or_default();
         Ok((c(1), c(2), c(3)))
@@ -582,9 +572,10 @@ impl MemberOps {
             s = sql_lit(space),
             m = sql_lit(member),
         );
-        let rows = pool.rows(&sql).await.map_err(|e| {
-            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-        })?;
+        let rows = pool
+            .rows(&sql)
+            .await
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         if rows.is_empty() {
             return Err(last_owner());
         }
@@ -640,9 +631,10 @@ impl MemberOps {
             s = sql_lit(space),
             m = sql_lit(member),
         );
-        let rows = pool.rows(&sql).await.map_err(|e| {
-            ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string())
-        })?;
+        let rows = pool
+            .rows(&sql)
+            .await
+            .map_err(|e| ExecError::of_store(&e, ErrorCode::SpaceUnavailable, e.to_string()))?;
         if rows.is_empty() {
             return Err(last_owner());
         }
@@ -705,8 +697,8 @@ impl MemberOps {
                 ));
             }
             Err(e) => {
-                return Err(ExecError::of_fault(
-                    e.class(),
+                return Err(ExecError::of_store(
+                    &e,
                     ErrorCode::SpaceUnavailable,
                     e.to_string(),
                 ))

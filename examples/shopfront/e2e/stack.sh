@@ -61,6 +61,9 @@ logged() { # logged <name> <command…>: its output is kept, and shown if it fai
 logged keys "$ordo" keys init --space "$space" --as shopfront-e2e --direct
 start_door
 logged apply "$ordo" apply "$repo/examples/shopfront" --as shopfront-e2e --direct
+# The door's environment, for a test that runs `ordo` against its database
+# (tests/api/external.spec.ts). Test values.
+env >"$state/door.env"
 
 export SHOPFRONT_DOOR="$door" SHOPFRONT_SPACE="$space" SHOPFRONT_LOGIN_PAGE="$login" SHOPFRONT_DATA="$state/seed"
 logged owner node "$seed" owner

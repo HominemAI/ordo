@@ -40,7 +40,7 @@ pub fn url_for(db: &str) -> String {
         c.host, c.port, c.user
     );
     if let Some(p) = &c.password {
-        url.push_str(&format!(" password={p}"));
+        url.push_str(&format!(" password={}", p.reveal()));
     }
     url
 }
@@ -75,6 +75,11 @@ pub async fn boot_with(name: &str, extra: &[(&str, &str)]) -> H {
         (DATA_DIR_ENV.to_string(), dir.display().to_string()),
         (CLIENT_ORIGINS_ENV.to_string(), CONSOLE.to_string()),
     ]);
+    // Most tests call the router and follow no keys, so a slow run must not
+    // find them too old. One that sets how the keys are read decides itself.
+    if !extra.iter().any(|(k, _)| *k == KEY_REREAD_SECS_ENV) {
+        vars.insert(KEY_MAX_AGE_SECS_ENV.to_string(), "0".to_string());
+    }
     for (k, v) in extra {
         vars.insert(k.to_string(), v.to_string());
     }

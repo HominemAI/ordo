@@ -90,11 +90,7 @@ impl ShadowHold {
     /// Take the lock on `shadow` before it is built, so a sweeping gate
     /// never sees it unheld while it exists.
     pub async fn take(cfg: &crate::PoolConfig, shadow: &str) -> Result<ShadowHold, String> {
-        let (client, conn) = cfg
-            .connect_config()
-            .connect(tokio_postgres::NoTls)
-            .await
-            .map_err(|e| crate::described(&e))?;
+        let (client, conn) = cfg.open(cfg.pg()).await.map_err(|e| e.to_string())?;
         tokio::spawn(async move {
             let _ = conn.await;
         });

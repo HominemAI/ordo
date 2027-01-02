@@ -12,7 +12,7 @@
 //!
 //! # One directory, two shapes
 //!
-//! [`Dir`] reads one mounted directory once, at boot. Each entry names a
+//! [`Dir`] reads one mounted directory at boot. Each entry names a
 //! label:
 //!
 //! - **A file** is a Postgres password. Its trimmed contents are the
@@ -50,7 +50,11 @@
 //!
 //! # Refused at boot, not at first use
 //!
-//! The whole directory is read once, here, rather than lazily per label.
+//! The whole directory is read here, rather than lazily per label.
+//! **A database password is read again when the server refuses it**
+//! ([`crate::Password`]), so replacing its file needs no restart. A new
+//! label, a file that was empty at boot and a bucket's key pair do wait for
+//! one.
 //! `plan-tenant-storage.md` B-K3: a bucket credential that is wrong should
 //! cost milliseconds at boot rather than a tenant's first upload, which has
 //! already consumed the client's bytes by the time it fails. The database
@@ -133,6 +137,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::route::DbCredentials;
+use crate::Password;
 
 /// The two file names an S3 label's directory must hold, and nothing else.
 const ACCESS_KEY_FILE: &str = "access_key_id";
@@ -161,11 +166,11 @@ pub trait BucketCredentials: Send + Sync {
     fn key_pair(&self, label: &str) -> Result<(String, String), String>;
 }
 
-/// The `dir` provider: every label this node holds, read once from one
-/// mounted directory at boot. See the module doc for the shape, the
+/// The `dir` provider: every label this node holds, read from one mounted
+/// directory at boot. See the module doc for the shape, the
 /// asymmetry, the mode and symlink rules, and the newline trim.
 pub struct Dir {
-    passwords: HashMap<String, Option<String>>,
+    passwords: HashMap<String, Option<Password>>,
     key_pairs: HashMap<String, (String, String)>,
 }
 
@@ -210,19 +215,18 @@ impl Dir {
             let meta = fs::metadata(&resolved).map_err(|e| format!("label `{label}`: {e}"))?;
 
             if meta.is_file() {
-                check_mode(&resolved, &format!("label `{label}`"))?;
-                let raw = fs::read(&resolved).map_err(|e| format!("label `{label}`: {e}"))?;
-                let text = String::from_utf8(raw)
-                    .map_err(|_| format!("label `{label}`: credential file is not valid UTF-8"))?;
-                let trimmed = trim_newline(&text);
-                passwords.insert(
-                    label,
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    },
-                );
+                let held = read_password(&root, &label)?.map(|text| {
+                    let (root, again) = (root.clone(), label.clone());
+                    Password::kept_in(
+                        format!("the credential file `{label}` in ORDO_TENANT_CREDENTIALS_DIR"),
+                        &text,
+                        move || {
+                            read_password(&root, &again)?
+                                .ok_or_else(|| format!("label `{again}`: the file is empty"))
+                        },
+                    )
+                });
+                passwords.insert(label, held);
             } else if meta.is_dir() {
                 check_mode(&resolved, &format!("label `{label}`"))?;
                 let pair = read_key_pair(&resolved, &label)?;
@@ -270,7 +274,7 @@ impl std::fmt::Debug for Dir {
 }
 
 impl DbCredentials for Dir {
-    fn password(&self, label: &str) -> Result<Option<String>, String> {
+    fn password(&self, label: &str) -> Result<Option<Password>, String> {
         self.passwords.get(label).cloned().ok_or_else(|| {
             format!("no database credential is installed under `{label}` on this node")
         })
@@ -283,6 +287,18 @@ impl BucketCredentials for Dir {
             format!("no bucket credential is installed under `{label}` on this node")
         })
     }
+}
+
+/// Read a database label's file: its password, or `None` when it is empty.
+/// At boot, and again when the server refuses the password, with the same
+/// checks both times.
+fn read_password(root: &Path, label: &str) -> Result<Option<String>, String> {
+    let resolved = resolve_within(root, &root.join(label), label)?;
+    check_mode(&resolved, &format!("label `{label}`"))?;
+    let raw = fs::read(&resolved).map_err(|e| format!("label `{label}`: {e}"))?;
+    let text = String::from_utf8(raw)
+        .map_err(|_| format!("label `{label}`: credential file is not valid UTF-8"))?;
+    Ok(Some(trim_newline(&text)).filter(|t| !t.is_empty()))
 }
 
 /// Read an S3 label's directory: exactly `access_key_id` and
@@ -500,7 +516,7 @@ mod tests {
         let tmp = tempdir();
         write_mode(&tmp.path().join("db1"), "hunter2", 0o600);
         let dir = Dir::open(tmp.path()).unwrap();
-        assert_eq!(dir.password("db1").unwrap(), Some("hunter2".to_string()));
+        assert_eq!(dir.password("db1").unwrap(), Some("hunter2".into()));
 
         write_mode(&tmp.path().join("db2"), "", 0o600);
         let dir = Dir::open(tmp.path()).unwrap();
@@ -522,8 +538,30 @@ mod tests {
         let dir = Dir::open(tmp.path()).unwrap();
         assert_eq!(
             dir.password("prod-db").unwrap(),
-            Some("correct-horse".to_string())
+            Some("correct-horse".into())
         );
+    }
+
+    /// A file read again after a refusal meets the checks it met at boot.
+    #[test]
+    fn a_password_file_read_again_is_checked_again() {
+        let (tmp, outside) = (tempdir(), tempdir());
+        let file = tmp.path().join("db1");
+        write_mode(&file, "first\n", 0o600);
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let again = || read_password(&root, "db1");
+        assert_eq!(again(), Ok(Some("first".to_string())));
+
+        write_mode(&file, "second\n", 0o644);
+        let e = again().unwrap_err();
+        assert!(e.contains("mode 0644") && !e.contains("second"), "{e}");
+
+        let elsewhere = outside.path().join("secret");
+        write_mode(&elsewhere, "third\n", 0o600);
+        fs::remove_file(&file).unwrap();
+        symlink(&elsewhere, &file).unwrap();
+        let e = again().unwrap_err();
+        assert!(e.contains("outside") && !e.contains("third"), "{e}");
     }
 
     /// A bucket label, a directory holding the two halves, resolves to a
@@ -649,7 +687,7 @@ mod tests {
         let inside_link = tmp.path().join("db2");
         symlink(tmp.path().join("db1"), &inside_link).expect("symlink");
         let dir = Dir::open(tmp.path()).expect("a symlink pointing inside the directory opens");
-        assert_eq!(dir.password("db2").unwrap(), Some("hunter2".to_string()));
+        assert_eq!(dir.password("db2").unwrap(), Some("hunter2".into()));
 
         // Outside the directory: refused.
         fs::remove_file(&inside_link).unwrap();

@@ -177,6 +177,7 @@ impl DatabaseSettings {
             };
             ConsoleError::setting_caused(DATABASE_URL_ENV, e.to_string(), fix, e)
         })?;
+        let pool = ordo_exec::dburl::follow_password(pool, DATABASE_URL_ENV, get);
         refuse_deployment_database(&pool, get)?;
         Ok(DatabaseSettings { pool })
     }

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use ordo_identity::origin::Origin;
-use ordo_pool::dburl::{parse_database_url, same_database, DatabaseUrlError};
+use ordo_pool::dburl::{follow_password, parse_database_url, same_database, DatabaseUrlError};
 use ordo_pool::PoolConfig;
 
 use crate::error::IdentityError;
@@ -70,6 +70,12 @@ pub const AUTHORIZE_PER_SESSION_ENV: &str = "ORDO_IDENTITY_AUTHORIZE_PER_SESSION
 pub const PROXY_HEADER_ENV: &str = "ORDO_PROXY_HEADER";
 pub const PROXY_TRUSTED_ENV: &str = "ORDO_PROXY_TRUSTED";
 pub const KEY_ROTATE_DAYS_ENV: &str = "ORDO_IDENTITY_KEY_ROTATE_DAYS";
+/// Env name of [`KEY_REREAD_SECS`].
+pub const KEY_REREAD_SECS_ENV: &str = "ORDO_IDENTITY_KEY_REREAD_SECS";
+
+/// How old a running service's last good read of its signing keys may be
+/// before it stops publishing and signing ([`KEY_MAX_AGE_SECS`]).
+pub const KEY_MAX_AGE_SECS_ENV: &str = "ORDO_IDENTITY_KEY_MAX_AGE_SECS";
 
 /// The console's own database setting: boot refuses to share it, and
 /// [`DATABASE_BESIDE_CONSOLE_ENV`] makes the service's own on its server.
@@ -219,6 +225,36 @@ pub const KEY_ROTATE_DAYS: Range = Range {
     unit: "days",
 };
 
+/// How often a running service reads its signing keys from the database
+/// again, whatever it was told. Floor 1: it is a query. Cap 5 minutes: for as
+/// long as this, a replica that missed the notice goes on signing with a key
+/// `rotate-keys --now` retired, and a scheduled key must be published by every
+/// replica well before it signs.
+pub const KEY_REREAD_SECS: Range = Range {
+    default: 30,
+    min: 1,
+    max: 300,
+    unit: "seconds",
+};
+/// How old the last good read of the signing keys may be before the service
+/// stops publishing them and signing with them. 0 is no limit. Unset, 3 times
+/// [`KEY_REREAD_SECS`] and at least 10. Otherwise at least twice that, checked
+/// at boot, so that one failed read stops nothing. Cap an hour: for as long as
+/// this, a replica cut off from the database publishes a key that
+/// `rotate-keys --now` retired.
+pub const KEY_MAX_AGE_SECS: Range = Range {
+    default: 90,
+    min: 0,
+    max: 3600,
+    unit: "seconds",
+};
+
+// The slowest replica publishes a scheduled key, and the slowest verifier
+// reads it there, before the key signs.
+const _: () = assert!(
+    KEY_REREAD_SECS.max + crate::server::JWKS_MAX_AGE_SECS < crate::keys::ACTIVATE_AFTER_SECS
+);
+
 /// Everything the service reads at boot.
 #[derive(Clone, Debug)]
 pub struct IdentityConfig {
@@ -256,6 +292,10 @@ pub struct IdentityConfig {
     pub session_idle_hours: u64,
     pub session_max_hours: u64,
     pub key_rotate_days: u64,
+    /// [`KEY_REREAD_SECS_ENV`].
+    pub key_reread_secs: u64,
+    /// [`KEY_MAX_AGE_SECS_ENV`]; 0 is no limit.
+    pub key_max_age_secs: u64,
     pub limits: Limits,
     /// Proxy mode; `None` is off and the socket's address is the visitor's.
     pub proxy: Option<Proxy>,
@@ -472,6 +512,25 @@ impl IdentityConfig {
                 ),
             ));
         }
+        let key_reread_secs = whole(get, KEY_REREAD_SECS_ENV, KEY_REREAD_SECS)?;
+        let key_max_age_secs = match get(KEY_MAX_AGE_SECS_ENV) {
+            None => (3 * key_reread_secs).max(10),
+            Some(_) => whole(get, KEY_MAX_AGE_SECS_ENV, KEY_MAX_AGE_SECS)?,
+        };
+        if key_max_age_secs != 0 && key_max_age_secs < 2 * key_reread_secs {
+            return Err(IdentityError::setting(
+                KEY_MAX_AGE_SECS_ENV,
+                format!(
+                    "is {key_max_age_secs}, which is below twice {KEY_REREAD_SECS_ENV} \
+                     ({key_reread_secs}), and one failed read would stop sign-in"
+                ),
+                format!(
+                    "Set {KEY_MAX_AGE_SECS_ENV} to {} or more, or to 0 for no limit, or lower \
+                     {KEY_REREAD_SECS_ENV}",
+                    2 * key_reread_secs
+                ),
+            ));
+        }
         let proxy = proxy(get)?;
         Ok(IdentityConfig {
             database,
@@ -520,6 +579,8 @@ impl IdentityConfig {
             session_idle_hours,
             session_max_hours,
             key_rotate_days: whole(get, KEY_ROTATE_DAYS_ENV, KEY_ROTATE_DAYS)?,
+            key_reread_secs,
+            key_max_age_secs,
             limits: Limits {
                 per_address,
                 shared,
@@ -577,7 +638,8 @@ fn pool_size(get: &dyn Fn(&str) -> Option<String>) -> Result<usize, IdentityErro
     }
 }
 
-/// A database setting in either form, `None` when unset.
+/// A database setting in either form, `None` when unset. In the file form its
+/// password follows the file, for every connection made with it.
 fn database_setting(
     get: &dyn Fn(&str) -> Option<String>,
     var: &'static str,
@@ -601,7 +663,7 @@ fn database_setting(
     let Some(url) = url else {
         return Ok(None);
     };
-    parse_database_url(&url, size).map(Some).map_err(|e| {
+    let parsed = parse_database_url(&url, size).map_err(|e| {
         let fix = match &e {
             DatabaseUrlError::NotAConnectionString(_) => format!(
                 "Set {var} to a URL such as {example}, or to key=value pairs (host=... \
@@ -612,7 +674,8 @@ fn database_setting(
             DatabaseUrlError::NoUser => format!("Add the database role to {var}"),
         };
         IdentityError::setting_caused(var, e.to_string(), fix, e)
-    })
+    })?;
+    Ok(Some(follow_password(parsed, var, get)))
 }
 
 /// Boot refuses a database that is the deployment's or the console's own
@@ -866,6 +929,13 @@ mod tests {
         assert_eq!(c.client_assertion_secs, 120);
         assert_eq!(c.clock_leeway_secs, 30);
         assert_eq!(c.key_rotate_days, 90);
+        assert_eq!(c.key_reread_secs, 30);
+        assert_eq!(c.key_max_age_secs, KEY_MAX_AGE_SECS.default);
+        let age = |vars: &[(&str, &str)]| with(vars).unwrap().key_max_age_secs;
+        assert_eq!(age(&[(KEY_REREAD_SECS_ENV, "300")]), 900);
+        assert_eq!(age(&[(KEY_REREAD_SECS_ENV, "1")]), 10);
+        assert_eq!(age(&[(KEY_MAX_AGE_SECS_ENV, "0")]), 0, "no limit");
+        assert_eq!(age(&[(KEY_MAX_AGE_SECS_ENV, "60")]), 60);
         assert_eq!(c.deployment, "main");
         assert_eq!(c.audience(), "ordo-deployment:main");
         assert_eq!(c.listen.to_string(), "127.0.0.1:8082");
@@ -893,6 +963,10 @@ mod tests {
             (CLOCK_LEEWAY_SECS_ENV, "301"),
             (CLOCK_LEEWAY_SECS_ENV, "soon"),
             (KEY_ROTATE_DAYS_ENV, "soon"),
+            (KEY_REREAD_SECS_ENV, "0"),
+            (KEY_REREAD_SECS_ENV, "301"),
+            (KEY_MAX_AGE_SECS_ENV, "59"),
+            (KEY_MAX_AGE_SECS_ENV, "3601"),
             (LISTEN_ENV, "nowhere"),
             (DEPLOYMENT_ENV, "Main"),
             (PROVISIONER_KEY_ENV, "abc"),

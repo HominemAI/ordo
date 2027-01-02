@@ -494,6 +494,7 @@ pub static NUMBERS: &[Number] = &[
     ordo_exec::settings::KEYS_STOP_SLACK,
     ordo_exec::settings::LISTEN_CHECK,
     ordo_exec::settings::LISTEN_RETRY_MAX,
+    ordo_exec::settings::PASSWORD_READ,
     ordo_exec::dial_gate::TENANT_DIAL_CONCURRENCY,
     ordo_exec::dial_gate::TENANT_DIAL_WAIT,
     ordo_metrics::observed_cost::MAX_OPS,

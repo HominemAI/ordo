@@ -2783,6 +2783,7 @@ fn platform_state(
     // shown is not the record their space keeps.
     .with_pools(spaces.pools().clone())
     .with_access_unread(access.clone())
+    .with_identity_keys(access.identity_keys().cloned())
     // 17t: `/health/ready`'s "blob store, when the program needs one"
     // check asks whether one is *attached*, not whether `ORDO_BLOB_STORE`
     // parsed — `blob_label` is `Some` only once `blob_from_env` produced a

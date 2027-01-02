@@ -36,8 +36,7 @@
 //! record.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use ordo_door_client::DoorUrl;
@@ -47,8 +46,9 @@ use ordo_identity::jose::{self, Alg, JoseError, Jwks};
 use ordo_identity::StoreFault;
 use ordo_identity_keys::{usable_set, KeepSet, KeySetClient, Now};
 pub use ordo_identity_keys::{
-    IdentitySettings, KeySetError, KeySetLimits, SettingRefused, DEPLOYMENT_ENV, ISSUER_ENV,
-    JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES,
+    IdentitySettings, KeySetError, KeySetHealth, KeySetLimits, SettingRefused, AGE_WARN_SECS,
+    AGE_WARN_SECS_MAX, AGE_WARN_SECS_MIN, DEPLOYMENT_ENV, ISSUER_ENV, JWKS_PATH,
+    KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES,
     PLAIN_HTTP_ENV, RESTORED_AFTER_SECS, RESTORED_AFTER_SECS_MAX, RESTORED_AFTER_SECS_MIN, TRIES,
     TRIES_MAX, TRIES_MIN, UNKNOWN_KID_GAP_SECS, URL_ENV,
 };
@@ -70,50 +70,38 @@ pub const FETCH_TIMEOUT_ENV: &str = "ORDO_IDENTITY_FETCH_TIMEOUT_SECS";
 /// The setting behind [`MAX_SET_BYTES`], 1 KiB to 4 MiB.
 pub const MAX_SET_BYTES_ENV: &str = "ORDO_IDENTITY_KEY_SET_MAX_BYTES";
 
-static REFRESH: AtomicU64 = AtomicU64::new(REFRESH_SECS);
-static CHECK: AtomicU64 = AtomicU64::new(KEY_SET_CHECK_SECS);
-static KID_GAP: AtomicU64 = AtomicU64::new(UNKNOWN_KID_GAP_SECS);
-static RESTORED: AtomicU64 = AtomicU64::new(RESTORED_AFTER_SECS);
-static ASKS: AtomicU64 = AtomicU64::new(TRIES);
-static FETCH_SECS: AtomicU64 = AtomicU64::new(FETCH_TIMEOUT.as_secs());
-static SET_BYTES: AtomicU64 = AtomicU64::new(MAX_SET_BYTES as u64);
+/// The setting behind [`KEY_SET_CHECK_SECS`].
+pub const CHECK_ENV: &str = "ORDO_IDENTITY_KEY_CHECK_SECS";
+/// The setting behind [`AGE_WARN_SECS`].
+pub const AGE_WARN_ENV: &str = "ORDO_IDENTITY_KEY_AGE_WARN_SECS";
 
-/// Set the limits from the deployment's settings: the time between two full
-/// reads, between two checks for a change and between two reads an unknown
-/// `kid` causes, how much later a restored set was read, the calls in one
-/// read, the time one read may take and the largest set read. Called once at boot, like `federation::set_fetch_timeout_secs`; the
-/// host checks the ranges.
-pub fn set_limits(
-    refresh_secs: u64,
-    check_secs: u64,
-    unknown_kid_gap_secs: u64,
-    restored_after_secs: u64,
-    tries: u64,
-    fetch_secs: u64,
-    max_bytes: u64,
-) {
-    REFRESH.store(refresh_secs, Ordering::Relaxed);
-    CHECK.store(check_secs, Ordering::Relaxed);
-    KID_GAP.store(unknown_kid_gap_secs, Ordering::Relaxed);
-    RESTORED.store(restored_after_secs, Ordering::Relaxed);
-    ASKS.store(tries, Ordering::Relaxed);
-    FETCH_SECS.store(fetch_secs, Ordering::Relaxed);
-    SET_BYTES.store(max_bytes, Ordering::Relaxed);
+/// What is in force with no setting given.
+pub const DEFAULT_LIMITS: KeySetLimits = KeySetLimits {
+    refresh: Duration::from_secs(REFRESH_SECS),
+    check: Duration::from_secs(KEY_SET_CHECK_SECS),
+    check_setting: CHECK_ENV,
+    unknown_kid_gap_secs: UNKNOWN_KID_GAP_SECS,
+    restored_after_secs: RESTORED_AFTER_SECS,
+    tries: TRIES,
+    age_warn_secs: AGE_WARN_SECS,
+    age_warn_setting: AGE_WARN_ENV,
+    timeout: FETCH_TIMEOUT,
+    timeout_setting: FETCH_TIMEOUT_ENV,
+    max_bytes: MAX_SET_BYTES,
+    max_bytes_setting: MAX_SET_BYTES_ENV,
+};
+
+static LIMITS: RwLock<KeySetLimits> = RwLock::new(DEFAULT_LIMITS);
+
+/// Set the limits from the deployment's settings. Called once at boot, like
+/// `federation::set_fetch_timeout_secs`; the host checks the ranges.
+pub fn set_limits(limits: KeySetLimits) {
+    *LIMITS.write().expect("identity key limits") = limits;
 }
 
 /// The limits in force.
 pub fn limits() -> KeySetLimits {
-    KeySetLimits {
-        refresh: Duration::from_secs(REFRESH.load(Ordering::Relaxed)),
-        check: Duration::from_secs(CHECK.load(Ordering::Relaxed)),
-        unknown_kid_gap_secs: KID_GAP.load(Ordering::Relaxed),
-        restored_after_secs: RESTORED.load(Ordering::Relaxed),
-        tries: ASKS.load(Ordering::Relaxed),
-        timeout: Duration::from_secs(FETCH_SECS.load(Ordering::Relaxed)),
-        timeout_setting: FETCH_TIMEOUT_ENV,
-        max_bytes: SET_BYTES.load(Ordering::Relaxed) as usize,
-        max_bytes_setting: MAX_SET_BYTES_ENV,
-    }
+    *LIMITS.read().expect("identity key limits")
 }
 
 // ── settings ─────────────────────────────────────────────────────────────
@@ -300,6 +288,15 @@ impl IdentityKeys {
                 set: Arc::new(set),
                 store,
             },
+        }
+    }
+
+    /// How the set held stands ([`KeySetClient::health`]); `None` for a key
+    /// of this process.
+    pub fn health(&self) -> Option<KeySetHealth> {
+        match &self.source {
+            Source::Service { set, .. } => Some(set.health()),
+            Source::Process(_) => None,
         }
     }
 

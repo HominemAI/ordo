@@ -286,35 +286,67 @@ How long `--now` takes to reach everything:
 
 - **Every running replica of the service: a second or 2.** The command
   notifies each replica through the database. One that missed the notice
-  reads the keys again every `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s).
+  has them within 60 s: it reads the keys again every
+  `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s), and a slow read may take as long
+  again before it is given up.
 - **A replica that cannot read the keys: 90 s at most.** When its last good
   read is older than `ORDO_IDENTITY_KEY_MAX_AGE_SECS`, it stops signing and
   publishing. Its key set, its new tokens and `/health/ready` answer 503 and
   name the setting, until it reads the keys again. 0 turns this off: a
   replica cut off from its database then goes on with the retired keys, and
   the command prints no time.
-- **Every door and console: up to 605 s more.** They fetch the key set every
-  600 s (`ORDO_IDENTITY_REFRESH_SECS` on the door,
-  `ORDO_CONSOLE_IDENTITY_REFRESH_SECS` on the console), and a fetch may take
-  5 s. They fetch sooner when they see a token of the new key. Until then
-  they accept a token of the old one.
-- **An app that signs people in through this service: up to 600 s.** The key
-  set is served with `max-age=600`.
-- **So with the defaults, no retired key is accepted after 695 s.** The
-  command prints this sum from its own settings, so give every replica and
-  the command the same ones. Lower the 2 refresh settings for a shorter one.
+- **Every door and console: up to 15 s more.** They ask every 10 s whether
+  the key set changed (`ORDO_IDENTITY_KEY_CHECK_SECS` on the door,
+  `ORDO_CONSOLE_IDENTITY_KEY_CHECK_SECS` on the console), and a call may take
+  5 s. Until then they accept a token of the old key.
+- **So with the defaults, a retired key is refused everywhere after about
+  17 s, and after 105 s at the latest** if a replica is cut off from its
+  database. The command prints these sums from its own settings, so give
+  every replica and the command the same ones.
 
-Two things add to it:
+What the checks cost: 6 small calls a minute from each door and console. The
+service answers 304 with no body and no query while nothing changed, so 100
+doors are 10 calls a second. Each call opens its own connection, with a TLS
+handshake where `ORDO_IDENTITY_URL` is `https://`.
 
-- **A caching proxy in front of the service** may keep the key set for its
-  `max-age`, up to 600 s more. Do not cache `/.well-known/jwks.json` there.
+A replica that is behind cannot take a door back to a retired key. Each
+answer counts the changes the keys had (the header `ordo-key-set`). A door
+that gets a lower count than it holds keeps its set and asks again at once.
+After you restore the service's database from a backup, the count may be
+lower for good. A door takes the restored keys once the service read them
+more than 60 s after the set the door holds
+(`ORDO_IDENTITY_KEY_RESTORED_SECS` on the door,
+`ORDO_CONSOLE_IDENTITY_KEY_RESTORED_SECS` on the console). With the defaults
+that is 105 s after the restore at most: those 60, the 30 between two reads
+of the service (`ORDO_IDENTITY_KEY_REREAD_SECS`), and the door's 15.
+
+What adds to those times:
+
+- **A door or a console from an older release.** It reads the key set every
+  600 s and does not check between.
+- **A replica of the service from an older release** sends no count, so while
+  one runs beside newer ones a door may go back to its older set until the
+  next check.
+- **A proxy in front of the service** adds nothing while it obeys
+  `Cache-Control`. One that strips `ETag` only makes each check read the
+  whole set, under 2 KiB, and the door's log says so once. The key set is served with `no-cache`: a proxy may keep it
+  and must ask the service before each use. Do not override that for
+  `/.well-known/jwks.json`.
 - **A door or a console that gets no key set** (the service is down, or
-  answers 503) keeps the one it holds until a fetch works. Its log says so.
+  answers 503) keeps the one it holds until a call works. It tries again at
+  each check, and its log says when that began and ended.
+
+**An app that signs people in through this service** decides for itself how
+long it keeps the key set. `no-cache` tells its OIDC library to ask before
+each use. One that obeys calls the service about once per sign-in and refuses
+a retired key at once. One that keeps the set for a time of its own accepts
+the key for that long. An Ordo app keeps it for 300 s, its shortest. To close
+it sooner, restart the app.
 
 With 2 or more replicas, the scheduled change makes 1 new key, and every
 replica publishes it. Each replica holds 1 database connection beside its
 pool to hear the notice. Behind a connection pooler that does not pass
-`LISTEN` on, the periodic read does the work, every 30 s.
+`LISTEN` on, the periodic read does the work, within the same 60 s.
 
 ### Run a host command in the one image
 

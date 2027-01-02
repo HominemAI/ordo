@@ -39,8 +39,9 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt"
 # the peer client: to the deployment's door (`door.rs`) and to the identity
 # service (`identity.rs`).
 ordo-door-client = { path = "../ordo-door-client" }
-# The identity service's published keys (`identity.rs`).
-ed25519-dalek = "3"
+# The one client to the identity service's key set, shared with the door
+# (`identity.rs`).
+ordo-identity-keys = { path = "../ordo-identity-keys" }
 
 # Marking the console not dumpable, through a safe wrapper: the workspace
 # forbids `unsafe`.
@@ -56,6 +57,7 @@ ordo-host = { path = "../ordo-host" }
 ordo-api = { path = "../ordo-api" }
 ordo-secevent = { path = "../ordo-secevent" }
 ordo-crypto = { path = "../ordo-crypto" }
+ed25519-dalek = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

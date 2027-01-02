@@ -8,11 +8,12 @@
 //! security record, and the `$identitykeys` table on Postgres.
 
 use ordo_conformance::RunOnPsql;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse as _;
 use ed25519_dalek::SigningKey;
 use ordo_api::{AccessChecker, AccessDecision};
 use ordo_host::identity_keys::{
@@ -47,23 +48,42 @@ struct Issuer {
     published: Arc<Mutex<Option<Value>>>,
     hits: Arc<AtomicUsize>,
     url: String,
+    /// Does it send an `ETag` and answer 304 to it? Off, it is a service from
+    /// before the door checked.
+    tagged: Arc<AtomicBool>,
 }
 
 impl Issuer {
     async fn start() -> Issuer {
         let published: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let hits = Arc::new(AtomicUsize::new(0));
-        let (p, h) = (published.clone(), hits.clone());
+        let tagged = Arc::new(AtomicBool::new(false));
+        let (p, h, t) = (published.clone(), hits.clone(), tagged.clone());
         let app = axum::Router::new().route(
             ordo_host::identity_keys::JWKS_PATH,
-            axum::routing::get(move || {
-                let (p, h) = (p.clone(), h.clone());
+            axum::routing::get(move |asked: axum::http::HeaderMap| {
+                let (p, h, t) = (p.clone(), h.clone(), t.clone());
                 async move {
-                    h.fetch_add(1, Ordering::SeqCst);
-                    match p.lock().unwrap().clone() {
+                    let (status, body) = match p.lock().unwrap().clone() {
                         Some(v) => (StatusCode::OK, v.to_string()),
                         None => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+                    };
+                    if !t.load(Ordering::SeqCst) {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        return (status, body).into_response();
                     }
+                    let tag = format!(
+                        "\"{}\"",
+                        ordo_identity::webauthn::b64url_encode(body.as_bytes())
+                    );
+                    if asked
+                        .get("if-none-match")
+                        .is_some_and(|v| v == tag.as_str())
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (status, [("etag", tag)], body).into_response()
                 }
             }),
         );
@@ -76,6 +96,7 @@ impl Issuer {
             published,
             hits,
             url,
+            tagged,
         }
     }
 
@@ -91,6 +112,7 @@ impl Issuer {
         *self.published.lock().unwrap() = None;
     }
 
+    /// Answers that were not a 304.
     fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
@@ -482,7 +504,10 @@ async fn the_service_down_still_verifies_from_the_stored_keys() {
     assert!(
         matches!(
             e,
-            ordo_host::identity_keys::IdentityKeysError::Unreachable { .. }
+            ordo_host::identity_keys::KeySetError::Service {
+                error: ordo_door_client::DoorError::Unreachable { .. },
+                ..
+            }
         ),
         "{e}"
     );
@@ -520,6 +545,60 @@ async fn a_rotation_verifies_the_new_key_and_a_retired_key_verifies_nothing() {
     d.keys.refresh().await.expect("refreshed");
     assert_eq!(allowed(d.door.check(&by_old, HOME, COST)), None);
     assert!(allowed(d.door.check(&by_new, HOME, COST)).is_some());
+}
+
+/// Owner, 2027-01-01: a stolen key dies in seconds. The door is asked nothing
+/// and told nothing; its own check finds the change.
+#[tokio::test]
+async fn a_door_refuses_a_retired_key_within_its_check_and_keeps_the_new_set() {
+    let issuer = Issuer::start().await;
+    issuer.tagged.store(true, Ordering::SeqCst);
+    let (old, new) = (key(1), key(2));
+    issuer.publish(&[&old, &new]);
+    let store = IdentityKeyStore::memory();
+    let mut limits = ordo_host::identity_keys::limits();
+    limits.check = std::time::Duration::from_millis(50);
+    let keys = Arc::new(IdentityKeys::with_limits(
+        settings(&issuer.url),
+        store.clone(),
+        Arc::new(|| NOW),
+        limits,
+    ));
+    keys.boot().await.expect("booted");
+    let following = keys.spawn_refresher();
+    let access = door_alone().with_identity_keys(keys.clone());
+    let by_old = sign(&claims(Kind::Person, Some(NOW)), &old);
+    let by_new = sign(&claims(Kind::Person, Some(NOW)), &new);
+    tokio::time::sleep(limits.check * 5).await;
+    assert!(allowed(access.check(&by_old, HOME, COST)).is_some());
+    assert_eq!(issuer.hits(), 1, "an unchanged set is not read again");
+
+    issuer.publish(&[&new]);
+    let begun = std::time::Instant::now();
+    while allowed(access.check(&by_old, HOME, COST)).is_some() {
+        assert!(begun.elapsed().as_secs() < 10, "the retired key lives on");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(allowed(access.check(&by_new, HOME, COST)).is_some());
+    assert_eq!(issuer.hits(), 2);
+
+    // Nor does it come back with a restart while the service is down.
+    let source = ordo_host::identity_keys::service_url(&issuer.url, false).unwrap();
+    while store
+        .load(&source.display())
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+        .contains(&kid(&old))
+    {
+        assert!(
+            begun.elapsed().as_secs() < 10,
+            "the stored copy is the old one"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    following.abort();
 }
 
 #[tokio::test]

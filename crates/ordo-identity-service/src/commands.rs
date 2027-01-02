@@ -20,18 +20,23 @@
 //! power: whoever can run them already holds the host.
 
 use ordo_commandlog::CheckpointVerifier;
+use ordo_identity::deployment_token::{
+    KEY_SET_CHECK_SECS, KEY_SET_FETCH_SECS, KEY_SET_REFRESH_SECS,
+};
 use ordo_identity::webauthn::b64url_decode;
 
 use crate::audit;
 use crate::config::{KEY_MAX_AGE_SECS_ENV, KEY_REREAD_SECS_ENV};
 use crate::deployments::KeyGuard;
 use crate::people::Actor;
-use crate::server::{Service, JWKS_MAX_AGE_SECS};
+use crate::server::Service;
 
-/// How long a door's or a console's fetch of the key set may take, by their
-/// defaults (`ORDO_IDENTITY_FETCH_TIMEOUT_SECS`,
-/// `ORDO_CONSOLE_IDENTITY_CALL_TIMEOUT_SECS`).
-const VERIFIER_FETCH_SECS: u64 = 5;
+/// How long after a replica publishes a change a door or a console has it, by
+/// their defaults: the time to its next check, and the call itself.
+const VERIFIER_SECS: u64 = KEY_SET_CHECK_SECS + KEY_SET_FETCH_SECS;
+
+/// How long a replica that is told of a change takes to publish it.
+const TOLD_SECS: u64 = 2;
 
 /// The first words that name a command, so `main` knows to run one.
 pub const COMMANDS: &[&str] = &[
@@ -453,10 +458,10 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                     ),
                     format!(
                         "So no retired key is accepted {} seconds from now, if every replica runs \
-                         with the settings this command has, and every door and console with those \
-                         defaults and reaches the service. A caching proxy in front of the service \
-                         adds up to {JWKS_MAX_AGE_SECS}.",
-                        limit + JWKS_MAX_AGE_SECS + VERIFIER_FETCH_SECS
+                         with the settings this command has, and every door and console asks with \
+                         those defaults and reaches the service. With every replica told, it is {}.",
+                        limit + VERIFIER_SECS,
+                        TOLD_SECS + VERIFIER_SECS
                     ),
                 )
             };
@@ -464,13 +469,15 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                 format!(
                     "New token key {} signs now. Retired: {}.\n\
                      Nothing needs a restart. Every running replica of the identity service is \
-                     told now and follows within a second or 2. One that missed the notice reads \
-                     the keys again within {heard} seconds ({KEY_REREAD_SECS_ENV} is {reread}, \
+                     told now and follows within {TOLD_SECS} seconds. One that missed the \
+                     notice reads the keys again within {heard} seconds ({KEY_REREAD_SECS_ENV} is {reread}, \
                      and a read may take as long). {cut_off}\n\
-                     A door or a console accepts the retired keys until it next fetches the key \
-                     set: every {JWKS_MAX_AGE_SECS} seconds by default \
-                     (ORDO_IDENTITY_REFRESH_SECS on the door, \
-                     ORDO_CONSOLE_IDENTITY_REFRESH_SECS on the console), and a fetch may take {VERIFIER_FETCH_SECS}.\n\
+                     A door or a console accepts the retired keys until it next asks whether the \
+                     key set changed: every {KEY_SET_CHECK_SECS} seconds by default \
+                     (ORDO_IDENTITY_KEY_CHECK_SECS on the door, \
+                     ORDO_CONSOLE_IDENTITY_KEY_CHECK_SECS on the console), and a call may take \
+                     {KEY_SET_FETCH_SECS}. One from an older release does not ask: it reads the \
+                     set every {KEY_SET_REFRESH_SECS}.\n\
                      {end}\n",
                     r.kid,
                     if r.retired.is_empty() {

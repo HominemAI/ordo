@@ -2,6 +2,9 @@
 
 One runbook for each credential Ordo manages. It says what works today.
 
+**The commands are checked against the CLI's source and not yet rehearsed on a running stack.**
+
+- [Before you start](#before-you-start)
 - [Start here after a breach](#start-here-after-a-breach)
 - [Before you run anything](#before-you-run-anything)
 - Sign-in and access: [token key](#token-key), [identity signing key](#identity-service-signing-key), [machine keys and CI](#machine-keys-and-ci), [provisioner key](#provisioner-key), [CLI and console sessions](#cli-and-console-sessions), [page key](#page-key), [API keys](#api-keys), [grantee key](#grantee-key)
@@ -10,6 +13,31 @@ One runbook for each credential Ordo manages. It says what works today.
 - Outside services: [app secrets](#app-secrets), [tenant sign-in provider secret](#tenant-sign-in-provider-secret), [deployment sign-in provider secrets](#deployment-sign-in-provider-secrets), [mail, human check and CDN secrets](#mail-human-check-and-cdn-secrets)
 - Audit: [command log key](#command-log-checkpoint-key), [security log key](#security-log-key), [attestation webhook secret](#attestation-webhook-secret)
 - [Keys with no rotation](#keys-with-no-rotation), [public keys others must update](#public-keys-others-must-update), [not yet covered](#not-yet-covered)
+
+## Before you start
+
+- Tools: `ordo`, `curl`, `xxd` and OpenSSL 3. The `openssl` that comes with macOS is LibreSSL, which is not enough.
+- The compose commands assume `scripts/make-secrets.sh one` was run.
+- Sign the CLI in. Use your console's address, then `/identity`:
+
+```
+export ORDO_IDENTITY_URL=http://localhost:8081/identity
+ordo login
+export H=http://localhost:8080
+```
+
+- Get `$TOKEN` where a command uses it. This prints an admin token for up to 60 minutes, and is written to the audit log:
+
+```
+TOKEN=$(docker compose -f docker/compose.one.yml exec -T -u 65531 \
+  -e ORDO_IDENTITY_ORIGIN=http://localhost:8081 \
+  -e ORDO_IDENTITY_BASE_PATH=/identity \
+  -e ORDO_IDENTITY_RP_ID=localhost \
+  -e ORDO_IDENTITY_DATABASE_URL_FILE=/run/ordo/identity/ORDO_IDENTITY_DATABASE_URL \
+  ordo ordo-identity-service break-glass-token --minutes 60)
+```
+
+- Not on `localhost`: use your own addresses. See [howto-identity.md](howto-identity.md#run-a-host-command-in-the-one-image).
 
 ## Start here after a breach
 
@@ -38,7 +66,12 @@ One runbook for each credential Ordo manages. It says what works today.
 - In the one image, change a setting in the console (**Runtime**). After the first boot, an edit to a setting in the compose file is ignored. Secret files are still read.
 - A secret that you typed into the console lives there. Change it there. Applying it restarts the deployment.
 - Rotating a key and upgrading Ordo are separate jobs. For upgrades, see [deploying.md, "Upgrading"](deploying.md#7b--upgrading-and-what-survives-it).
-- `$H` is your deployment's public address, for example `https://app.example.com`. `$TOKEN` is a deployment owner's token.
+- `$H` is your deployment's public address. `$TOKEN` is a deployment owner's token. See [Before you start](#before-you-start).
+- A command with `--host` goes through the deployment's public address. It works with compose and Kubernetes.
+- A command with `--direct` opens the database. Run it inside a replica, because compose does not publish Postgres.
+  - Compose: `docker compose -f docker/compose.one.yml exec -u 65533:65533 ordo ordo ...`. It sees the compose file's environment. It does not see settings changed in the console, so pass those with `-e`.
+  - Kubernetes: `kubectl exec <replica> -- ordo ...`. It sees the pod's environment.
+  - For a space with a database of its own, add `--db <its database> --control-db ordo`. `ordo` is the control database in the compose file.
 
 ## Token key
 
@@ -143,8 +176,8 @@ No restart.
 
 - **What.** The sign-in of a deployment person.
 - **Where.** `~/.config/ordo/sessions.json` for the CLI. The browser for the console.
-- **Your own computer, still in your hands.** `ordo logout`, then `ordo login`.
-- **A lost or stolen computer.** There is no command that ends one other session. Another admin runs:
+- **Your own computer, still in your hands.** `ordo logout`, then `ordo login <console address>/identity`.
+- **A lost or stolen computer.** There is no command that ends one other session. Another admin, [signed in](#before-you-start), runs:
 
 ```
 ordo people end p_...
@@ -457,7 +490,7 @@ Restart every replica, twice. List the old public key in the first change.
 
 - **What.** `ORDO_CHECKPOINT_KEY` with `ORDO_CHECKPOINT_KEY_ID`. It signs command log checkpoints and attestations.
 - **Steps.**
-  1. Note the old key id and public key. `ordo checkpoint` prints both when it signs. Store them for good.
+  1. Note the old `ORDO_CHECKPOINT_KEY_ID` and `ORDO_CHECKPOINT_PUBKEY` from your settings. Store them for good. If no public key is set, derive it from the old seed (command below).
   2. Make a seed: `openssl rand -hex 32`.
   3. In 1 change, set:
      - `ORDO_CHECKPOINT_KEY` (or `_FILE`) to the new seed.
@@ -466,10 +499,21 @@ Restart every replica, twice. List the old public key in the first change.
      - `ORDO_CHECKPOINT_EARLIER_PUBKEYS` to `<old id>:<old public key hex>`. Separate several with commas.
   4. Restart every replica. The server then adds 1 entry to each log the old key signed. The entry names the old key's last checkpoint. It starts within a minute.
   5. `ordo checkpoint --keys --host $H --token $TOKEN --home system` lists logs that still need the old key. It exits 0 when there are none. `system` stands for your `ORDO_SPACE`.
-  6. If the server holds no signing key, run `ordo checkpoint --direct --space <id>` with the new key for each space listed.
+  6. If the server holds no signing key, sign each space listed. Put the new seed in `$SEED`. The command is below.
   7. When step 5 is clean, remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
   8. Give the new public key to every attestation receiver. Destroy the old seed.
-- This prints the public key for a seed in `$SEED`:
+- Step 6, with compose:
+
+```
+docker compose -f docker/compose.one.yml exec -u 65533:65533 \
+  -e ORDO_CHECKPOINT_KEY="$SEED" \
+  -e ORDO_CHECKPOINT_KEY_ID=<new id> \
+  -e ORDO_CHECKPOINT_EARLIER_PUBKEYS="<old id>:<old hex>" \
+  ordo ordo checkpoint --direct --space <id>
+```
+
+- Step 6, on Kubernetes with the new key in the pod's settings: `kubectl exec <replica> -- ordo checkpoint --direct --space <id>`.
+- This prints the public key for a seed in `$SEED`. It needs OpenSSL 3. LibreSSL fails with `unsupported algorithm`. With Homebrew, use `$(brew --prefix openssl@3)/bin/openssl`.
 
 ```
 printf '302e020100300506032b657004220420%s' "$SEED" | xxd -r -p | \
@@ -477,11 +521,24 @@ printf '302e020100300506032b657004220420%s' "$SEED" | xxd -r -p | \
 ```
 
 - **Nothing old is signed again.** Keep the old public key. Checking old history and exported proofs needs it, and so do some prunes.
-- **A prune refused for the old key** deletes nothing. Wait for a newer checkpoint, or run `ordo prune` with `--key-id <old id> --public-key <old hex>`, and again on the next prune.
+- **A prune refused for the old key** deletes nothing. Wait for a newer checkpoint, or run this, and again on the next prune:
+
+```
+ordo prune --space <tenant> --host $H --token $TOKEN --home system \
+  --key-id <old id> --public-key <old hex>
+```
+
 - **If the old seed leaked,** whoever has it and can write to the databases can make a checkpoint your deployment accepts, for as long as the old key is listed. Do steps 4 to 7 at once. Removing the key later does not undo what was accepted.
 - **If you leave out the old key,** signing is refused for each log with a checkpoint. The error names the key and the setting.
 - **Rolling restart.** A replica that has not restarted refuses to sign over the new key's checkpoint. It works again after its restart. Nothing is lost.
-- **Confirm.** Step 5 is clean and `ordo verify` passes. Away from the deployment's settings, repeat `--key-id` and `--public-key` in pairs.
+- **Confirm.** Step 5 is clean and this passes (compose shown):
+
+```
+docker compose -f docker/compose.one.yml exec -u 65533:65533 ordo ordo verify --direct --space <id> \
+  --key-id <new id> --public-key <new hex> \
+  --key-id <old id> --public-key <old hex>
+```
+
 - More in [howto-audit.md](howto-audit.md#changing-the-key-that-signs-checkpoints).
 
 ## Security log key
@@ -498,12 +555,30 @@ Restart every replica, twice. List the old public key in the first change.
      - `ORDO_SECURITY_CHECKPOINT_PUBKEY` to the new public key, if you set it.
      - `ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS` to `<old id>:<old public key hex>`.
   4. Restart every replica. Each security log gets 1 entry, `security-checkpoint-key-changed`.
-  5. Run `ordo checkpoint --keys`, as for the [command log key](#command-log-checkpoint-key). Where the server holds no key, `ordo checkpoint --direct --security` signs.
+  5. Run `ordo checkpoint --keys`, as for the [command log key](#command-log-checkpoint-key). Where the server holds no key, sign with the command below.
   6. When it is clean, remove the old key from the setting and restart.
+- Signing for step 5, with compose. Use `--space <id>` for a space's log, or `--deployment` for the deployment's log:
+
+```
+docker compose -f docker/compose.one.yml exec -u 65533:65533 \
+  -e ORDO_SECURITY_CHECKPOINT_KEY="$SEED" \
+  -e ORDO_SECURITY_CHECKPOINT_KEY_ID=<new id> \
+  -e ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS="<old id>:<old hex>" \
+  ordo ordo checkpoint --direct --security --space <id>
+```
+
 - **Keep the old public key.** Nothing old is signed again.
 - **If the old seed leaked,** the same warning applies as for the command log key. The security log has no second copy of its checkpoints, so do steps 4 to 6 at once.
 - **Do not remove the old key before step 5 is clean.** A checkpoint above the last stored entry that cannot be checked is passed over, and removed entries then go unnoticed.
-- **Check old history.** Give `ordo verify` both pairs with `--security-key-id` and `--security-public-key`. See [howto-audit.md](howto-audit.md#rotating-the-security-key).
+- **Check old history.** Give both pairs. Use `--space <id>` or `--deployment` (compose shown):
+
+```
+docker compose -f docker/compose.one.yml exec -u 65533:65533 ordo ordo verify --direct --deployment \
+  --security-key-id <new id> --security-public-key <new hex> \
+  --security-key-id <old id> --security-public-key <old hex>
+```
+
+- More in [howto-audit.md](howto-audit.md#rotating-the-security-key).
 - **Confirm.** `/health/deep` shows the new key id, and step 5 is clean.
 
 ## Attestation webhook secret

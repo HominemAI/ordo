@@ -318,8 +318,8 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
     ops.log_keys = LogKeys {
         earlier: vec![signer().verifier()],
         within: Duration::from_secs(30),
-        command: Some("chk-new".into()),
-        security: Some("sec-new".into()),
+        command: Some(new.verifier()),
+        security: Some(new_sec.verifier()),
     };
     let report = ops
         .execute(CHECKPOINT_KEYS, HOME, &none, OWNER)
@@ -493,4 +493,54 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
         .await
         .expect("prunes a log that began at the earlier key's checkpoint");
     assert_eq!(cut.rows[0]["pruned"], true, "{:?}", cut.rows);
+}
+
+/// With 1 key and no earlier one nothing is looked for and nothing is
+/// claimed. A log that is refused a signature is named whatever its keys, and
+/// another key under the current one's id is not the current key.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_report_names_a_refusing_log_and_a_reused_id() {
+    use ordo_host::key_needs::{KeyChange, Log};
+    let pool = tenant("ordo_clo_key_report").await;
+    let (mut ops, _) = ops(&pool, true);
+    let none = params(json!({}));
+    let report = |ops: CommandLogOps| {
+        let none = none.clone();
+        async move {
+            let rows = ops.execute(CHECKPOINT_KEYS, HOME, &none, OWNER).await;
+            (ops, rows.expect("a report").rows)
+        }
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    let claims = "SELECT \"name\" FROM \"$schedules\" WHERE \"name\" LIKE '%key-change%'";
+    for log in [Log::Command, Log::Security] {
+        let one = signer().verifier();
+        let taken = KeyChange::new(hour, hour).take(&pool, log, &one, NOW).await;
+        assert!(taken.expect("no error").is_none(), "{log:?}");
+    }
+    assert!(pool.rows(claims).await.unwrap().is_empty());
+
+    ops.log_keys.command = Some(signer().verifier());
+    let (mut ops, rows) = report(ops).await;
+    assert!(rows.is_empty(), "{rows:?}");
+
+    let reused = Ed25519Signer::from_seed("chk-log-ops", &[99u8; 32]);
+    ops.log_keys.command = Some(reused.verifier());
+    let (mut ops, rows) = report(ops).await;
+    assert_eq!(rows[0]["keyId"], "chk-log-ops", "{rows:?}");
+    assert_eq!(rows[0]["position"], 4, "{rows:?}");
+
+    let mut forged = group(6);
+    forged.actor = Actor::System("checkpoint".into());
+    forged.commands[0].entity = "$checkpoints".into();
+    forged.commands[0].row_id = format!("2:{}:1", ordo_commandlog::ChainHash::GENESIS);
+    let tx = pool.begin().await.unwrap();
+    tx.append_group(&forged).await.unwrap();
+    tx.commit().await.unwrap();
+    ops.log_keys.command = Some(signer().verifier());
+    let (_, rows) = report(ops).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["space"], TENANT);
+    let why = rows[0]["refused"].as_str().expect("a reason");
+    assert!(why.contains("ordo restore --record"), "{why}");
 }

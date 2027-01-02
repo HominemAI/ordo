@@ -513,6 +513,7 @@ async fn a_forged_key_change_entry_is_never_signed_over() {
         .expect("honest, at 4");
     append_n(&pool, 4..6).await;
 
+    let (sid, ours) = (space(), signer());
     let stranger = Ed25519Signer::from_seed("stranger", &[9u8; 32]);
     let (head, at) = (hash_at(&pool, 2).await, Timestamp(601));
     let mut forged = group(7);
@@ -544,6 +545,57 @@ async fn a_forged_key_change_entry_is_never_signed_over() {
         .await
         .unwrap();
     refused(signer()).await;
+    // The attestation signs the same bytes with the same key, so it asks the
+    // same question, before its first record and after one.
+    ordo_exec::cadence::ensure_tables(&pool).await.unwrap();
+    pool.rows("DELETE FROM \"$attestations\"").await.unwrap();
+    let policy = ordo_exec::cadence::LogPolicy::DEFAULT;
+    let attest = || ordo_exec::cadence::attest_due(&pool, &sid, &ours, &policy, Timestamp(700));
+    let ordo_exec::cadence::Attested::Refused { why } = attest().await.unwrap() else {
+        panic!("attested over a forged entry")
+    };
+    assert!(why.contains("ordo restore --record"), "{why}");
+    let refusing = undo::logs_refusing(Db::Pool(&pool), &ours.verifier())
+        .await
+        .unwrap();
+    assert_eq!(refusing.len(), 1, "{refusing:?}");
+    // A door's head pin is signed without that question, so it must count for
+    // nothing where a checkpoint or an attestation is stored.
+    let (head_7, pin_time) = (hash_at(&pool, 6).await, Checkpoint::PIN_TIME);
+    let pin = Checkpoint {
+        space: space(),
+        upto: 7,
+        head: head_7,
+        at: pin_time,
+        key_id: ours.key_id().into(),
+        signature: ours.sign(&Checkpoint::signed_bytes(&sid, 7, head_7, pin_time)),
+    };
+    let tx = pool.begin().await.unwrap();
+    tx.put_checkpoint(&pin).await.unwrap();
+    tx.commit().await.unwrap();
+    append(&pool, &group(8)).await;
+    undo::sign_checkpoint(&pool, &sid, &ours, Timestamp(700), &w)
+        .await
+        .expect_err("a pin is no checkpoint");
+    let columns = "\"space\", \"upto\", \"head\", \"at\", \"key_id\", \"signature\"";
+    pool.rows(&format!(
+        "INSERT INTO \"$attestations\" ({columns}) SELECT {columns} FROM \"$checkpoints\" \
+         WHERE \"upto\" = 7"
+    ))
+    .await
+    .unwrap();
+    pool.rows("DELETE FROM \"$checkpoints\" WHERE \"upto\" = 7")
+        .await
+        .unwrap();
+    let late = Timestamp(10_000_000);
+    let after_pin = ordo_exec::cadence::attest_due(&pool, &sid, &ours, &policy, late).await;
+    assert!(
+        matches!(
+            after_pin.unwrap(),
+            ordo_exec::cadence::Attested::Refused { .. }
+        ),
+        "nor an attestation to go on from"
+    );
     // Stored now, by a key nobody accepts.
     let cp = Checkpoint {
         space: space(),
@@ -563,4 +615,34 @@ async fn a_forged_key_change_entry_is_never_signed_over() {
     undo::sign_checkpoint(&pool, &space(), &accepted, Timestamp(701), &w)
         .await
         .expect("it verifies under an accepted key");
+}
+
+/// An honest entry whose plain columns were changed is found by its body, so
+/// a pruned log does not get another on every signing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_key_change_entry_is_not_written_again() {
+    let pool = fresh("ordo_witness_hidden_entry").await;
+    let w = Witness::new(pool.clone());
+    let both = Ed25519Signer::from_seed("witness-key-2", &[72u8; 32])
+        .with_earlier(vec![signer().verifier()]);
+    append_n(&pool, 0..3).await;
+    undo::sign_checkpoint(&pool, &space(), &signer(), Timestamp(600), &w)
+        .await
+        .expect("at 3");
+    append_n(&pool, 3..5).await;
+    pool.rows("DELETE FROM \"$commandlog\" WHERE \"idx\" < 3")
+        .await
+        .unwrap();
+    for (n, upto) in [(5, 6), (6, 7)] {
+        let Ok(Checkpointed::Signed(cp)) =
+            undo::sign_checkpoint(&pool, &space(), &both, Timestamp(700), &w).await
+        else {
+            panic!("signed")
+        };
+        assert_eq!(cp.upto, upto, "1 entry, at 5");
+        pool.rows("UPDATE \"$commandlog\" SET \"actor\" = 'user:usr_1' WHERE \"idx\" = 5")
+            .await
+            .unwrap();
+        append_n(&pool, n + 10..n + 11).await;
+    }
 }

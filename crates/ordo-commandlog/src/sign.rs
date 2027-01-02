@@ -324,6 +324,19 @@ impl CheckpointVerifier {
         self.keys().find(|k| k.is_current(key_id))
     }
 
+    /// The current key by itself, the earlier ones left out.
+    pub fn alone(&self) -> CheckpointVerifier {
+        CheckpointVerifier {
+            earlier: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether any earlier key is accepted.
+    pub fn has_earlier(&self) -> bool {
+        !self.earlier.is_empty()
+    }
+
     /// Whether `key_id` is the current key's id.
     pub fn is_current(&self, key_id: &str) -> bool {
         bare_id(&self.key_id) == bare_id(key_id)

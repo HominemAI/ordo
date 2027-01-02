@@ -319,6 +319,11 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// The time a door's head pin is signed with. A pin is signed over these
+    /// same bytes and key without the log being checked first, so this is what
+    /// tells the two apart: no stored checkpoint is taken at this time.
+    pub const PIN_TIME: Timestamp = Timestamp(0);
+
     /// The exact bytes the signature covers.
     pub fn signed_bytes(space: &SpaceId, upto: u64, head: ChainHash, at: Timestamp) -> Vec<u8> {
         let mut out = Vec::new();

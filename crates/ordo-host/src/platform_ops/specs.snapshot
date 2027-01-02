@@ -182,7 +182,7 @@ std.deployment.routineRun Read (tenant,run) a5a43a692ae0c096
 std.deployment.planRevert Write (tenant,group,as) addc8714eba80e09
 std.deployment.revertGroup Write (tenant,group,as) d685b58d73d0727e
 std.deployment.replayDeadLetters Write (tenant,run,routine) 52bc22005b77b9e5
-std.deployment.checkpointKeys Read () ae19cf2280bf161e
+std.deployment.checkpointKeys Read () 1446ea7b5297847d
 std.deployment.tenants Read (includeReaped) 28a1757f6a32841e
 std.deployment.settings Read () b3e474aeba10a4a2
 std.deployment.quotas Read (space) 3346766b325d9ca2

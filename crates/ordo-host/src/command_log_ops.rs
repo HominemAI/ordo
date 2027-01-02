@@ -196,7 +196,7 @@ impl LogOp {
             }
             LogOp::CheckpointKeys => {
                 params.clear();
-                fields.extend(["log", "space", "keyId", "position", "unread"]);
+                fields.extend(["log", "space", "keyId", "position", "unread", "refused"]);
                 OpKind::Read
             }
         };
@@ -260,10 +260,10 @@ pub struct LogKeys {
     pub earlier: Vec<CheckpointVerifier>,
     /// How long [`CHECKPOINT_KEYS`] may take (`ORDO_CHECKPOINT_KEYS_SECS`).
     pub within: Duration,
-    /// The id of the key that signs the command logs now.
-    pub command: Option<String>,
-    /// The id of the key that signs the security streams now.
-    pub security: Option<String>,
+    /// The key that signs the command logs now, with the earlier ones.
+    pub command: Option<CheckpointVerifier>,
+    /// The key that signs the security streams now, with the earlier ones.
+    pub security: Option<CheckpointVerifier>,
 }
 
 impl Default for LogKeys {
@@ -420,8 +420,9 @@ impl CommandLogOps {
     }
 
     /// A row for each checkpoint a log needs that is not by the current key,
-    /// and one for each database that could not be read. None is the answer
-    /// that lets an earlier key be removed.
+    /// one for each log that is refused a signature for a key-change entry
+    /// nobody vouches for, and one for each database that could not be read.
+    /// None is the answer that lets an earlier key be removed.
     async fn checkpoint_keys(&self) -> Vec<Value> {
         use crate::key_needs::{everywhere, Log, Walk};
         // One budget for both logs: a person waits for this answer.
@@ -431,8 +432,8 @@ impl CommandLogOps {
         };
         let mut rows = Vec::new();
         for (log, current) in [
-            (Log::Command, self.log_keys.command.as_deref()),
-            (Log::Security, self.log_keys.security.as_deref()),
+            (Log::Command, self.log_keys.command.as_ref()),
+            (Log::Security, self.log_keys.security.as_ref()),
         ] {
             let found = everywhere(&self.control, self.pools.as_ref(), log, current, walk).await;
             rows.extend(found.needs.into_iter().map(|n| {
@@ -443,6 +444,12 @@ impl CommandLogOps {
                     "position": n.position,
                 })
             }));
+            let refusing = found.refusing.into_iter();
+            rows.extend(
+                refusing.map(
+                    |(space, why)| json!({ "log": log.word(), "space": space, "refused": why }),
+                ),
+            );
             let unread = found.unread.into_iter();
             let mut unread: Vec<String> = unread.collect();
             if !unread.is_empty() && walk.until.is_some_and(|at| at.elapsed() > Duration::ZERO) {

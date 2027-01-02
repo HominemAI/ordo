@@ -709,7 +709,7 @@ async fn an_earlier_key_given_to_a_prune_cuts_at_its_old_checkpoint() {
     let needs = ordo_exec::undo::checkpoints_needing_another_key(
         ordo_exec::undo::Db::Pool(&pool),
         &space(),
-        "chain-key-2027",
+        Some(&new),
     )
     .await
     .unwrap();

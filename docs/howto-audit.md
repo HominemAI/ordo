@@ -103,7 +103,8 @@ Then, straight away:
    too. Where the server holds no key, run `ordo checkpoint --direct --space
    <id>` with the new key for each space step 5 lists.
 5. Run `ordo checkpoint --keys --host <url> --home <space>`. It lists every
-   command log and security stream the server still needs an earlier key for. It
+   command log and security stream the server still needs an earlier key for, and
+   every one it refuses to sign because of an entry nobody vouches for. It
    exits 0 when there is none. It reads every tenant's database, for
    `ORDO_CHECKPOINT_KEYS_SECS` (30 s) at most. What it did not reach is listed as
    unread, and the exit is not 0.
@@ -132,18 +133,23 @@ record.
   it, and removing the old key later does not undo that. The copies of command
   log checkpoints in the control database catch this unless they are rewritten
   too. The security log has no such copy.
-- **One server does step 4**, whichever leads. It looks once for each list of
-  keys, right after the start, and again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS`
-  (1 hour) while an old key is listed. Another restart does not make it look
-  sooner.
+- **Give every key an id of its own.** A new key under the old key's id is not
+  the same key: step 5 then lists that id as still needed, and the log is not
+  signed.
+- **One server does step 4**, whichever leads. It looks right after the start,
+  and again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS` (1 hour) while an old key is
+  listed. Another restart does not make it look sooner. With no old key listed
+  it does not look at all.
 - **A signature refused for an entry this deployment did not write.** Before a
   log is signed, each checkpoint that a new key-change entry names must be stored
   and must verify under a listed key. Otherwise the log is not signed, and the
   refusal names the checkpoint. If the entry is yours, list the key that signed
-  that checkpoint. If not, someone wrote to your database.
-- **If you remove the old key too early**, the server starts, and its log names
-  each space that still needs the key. Those spaces are refused their next
-  checkpoint until you list it again.
+  that checkpoint. If not, someone wrote to your database: restore it to before
+  that entry, then run `ordo restore --record`. Attestations of that log stop
+  too, for the same reason. Step 5 lists it as `REFUSED`, whatever its keys.
+- **If you remove the old key too early**, the server starts. Each space that
+  still needs the key is refused its next checkpoint until you list it again.
+  Step 5 names those spaces.
 - **The old public key only verifies.** The old seed is not needed again. Destroy it.
 - **Pruning at an old key's checkpoint.** While the old key is listed, pruning
   works as before. After it is removed, a cut still works at the checkpoint the

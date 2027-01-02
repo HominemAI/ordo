@@ -99,9 +99,11 @@ async fn checkpoint_keys(flags: Flags) -> Outcome {
     let mut out = String::new();
     for row in &rows {
         let log = text(&row["log"]);
-        out.push_str(&match row["unread"].as_str() {
-            Some(why) => format!("UNREAD  {log} log: {why}\n"),
-            None => format!(
+        let said = (row["unread"].as_str(), row["refused"].as_str());
+        out.push_str(&match said {
+            (Some(why), _) => format!("UNREAD  {log} log: {why}\n"),
+            (_, Some(why)) => format!("REFUSED {log} log of {}: {why}\n", text(&row["space"])),
+            _ => format!(
                 "NEEDS   key `{}` · {log} log of {} · checkpoint at {}\n",
                 text(&row["keyId"]),
                 text(&row["space"]),
@@ -109,12 +111,15 @@ async fn checkpoint_keys(flags: Flags) -> Outcome {
             ),
         });
     }
-    out.push_str(
-        "Keep each key named here in ORDO_CHECKPOINT_EARLIER_PUBKEYS (command) or \
+    if rows.iter().any(|row| row["keyId"].is_string()) {
+        out.push_str(
+            "Keep each key named here in ORDO_CHECKPOINT_EARLIER_PUBKEYS (command) or \
          ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS (security). The server signs these logs with \
          the current key by itself when it holds it; `ordo checkpoint --direct` signs one by \
-         hand\n",
-    );
+         hand. A key listed here under the current key's own id is another key that had that \
+         id: give the current key a new id, then list the other one\n",
+        );
+    }
     Outcome::failed(out)
 }
 

@@ -384,12 +384,16 @@ impl CheckpointVerifier {
     /// says "B" — so a receiver that trusts B would accept an A-signed
     /// marker the moment it happened to be handed A's public key. Key
     /// discovery is part of verification, so the binding is checked here.
+    ///
+    /// A door's head pin ([`Checkpoint::PIN_TIME`]) is no checkpoint, however
+    /// good its signature.
     pub fn verify_checkpoint(&self, cp: &Checkpoint) -> bool {
-        self.verify_named(
-            &cp.key_id,
-            &Checkpoint::signed_bytes(&cp.space, cp.upto, cp.head, cp.at),
-            &cp.signature,
-        )
+        cp.at != Checkpoint::PIN_TIME
+            && self.verify_named(
+                &cp.key_id,
+                &Checkpoint::signed_bytes(&cp.space, cp.upto, cp.head, cp.at),
+                &cp.signature,
+            )
     }
 }
 

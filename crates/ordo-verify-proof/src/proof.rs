@@ -35,6 +35,11 @@ use ordo_commandlog::{ChainHash, CheckpointVerifier, SpaceId, Timestamp};
 
 use crate::{hex, unhex};
 
+/// Why a signature dated `Checkpoint::PIN_TIME` proves nothing here.
+pub(crate) const A_PIN: &str = "it is dated to time 0, which is a server's answer about its \
+     newest entry and not a checkpoint or an attestation. Nobody checked the history under it \
+     before it was signed.";
+
 /// One thing that was checked and did not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -378,8 +383,12 @@ pub fn verify_proof(
             ));
             continue;
         }
-        let Some(trusted) = trusted else { continue };
         let at = m["at"].as_u64().unwrap_or(0);
+        if Timestamp(at) == ordo_commandlog::Checkpoint::PIN_TIME {
+            findings.push(Finding::new("signature", format!("marker {i}: {A_PIN}")));
+            continue;
+        }
+        let Some(trusted) = trusted else { continue };
         let key_id = m["keyId"].as_str().unwrap_or("");
         if !trusted.holds(key_id) {
             findings.push(Finding::new(

@@ -510,6 +510,20 @@ nothing is signed and `std.space.attestTo` is not offered.
 - A tenant whose database does not answer is set aside and tried again, and
   the other tenants go on. `/health/deep` names it under `commandlog.attest`,
   in `not_done`.
+- Attestations stop wherever checkpoints are refused. The log is checked from
+  its newest checkpoint or attestation before each signature, and it is not
+  signed when a checkpoint is by an earlier key that is not listed, when its
+  entries do not verify, when a restore went back past a checkpoint and was not
+  recorded, or when an entry
+  names a checkpoint nobody vouches for. Before this release, attestations
+  went on. The tenant is set aside, `not_done` has the reason, and signing goes
+  on once the log is put right.
+- A log with neither is read in full before its first attestation. That read has
+  to end within `ORDO_ATTEST_DATABASE_WAIT_SECS` (20 s, 600 at most), and it
+  starts over at each try. A debug build on a laptop read about 20,000 small
+  entries a second. Give a very long log a checkpoint first, with
+  `ordo checkpoint --direct --space <id>`: that has no such limit, and the
+  attestation then starts there.
 - A delivery that waits for a tenant's database is tried again after 2, 4, 8
   seconds and on, up to 15 minutes (`ORDO_ATTEST_DATABASE_RETRY_MAX_SECS`).
   This uses up none of its attempts. After 1 day

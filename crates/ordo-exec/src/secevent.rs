@@ -1176,23 +1176,24 @@ impl Stream<'_> {
         before: u64,
     ) -> Result<bool, PoolError> {
         let name = key_change::spelling(cp);
-        let all = self.key_changes_stored(db, before).await?;
+        let all = self.key_changes_stored(db, 0, before).await?;
         Ok(all.iter().any(|(_, named)| *named == name))
     }
 
-    /// Every marker a key-change entry before `before` names, with the
+    /// Every marker a key-change entry in `from..before` names, with the
     /// entry's index. Found by the stored body: a plain column can be changed
     /// by whoever writes to the database, and an entry hidden that way would
     /// be written again on every signing.
     async fn key_changes_stored(
         &self,
         db: Db<'_>,
+        from: u64,
         before: u64,
     ) -> Result<Vec<(u64, String)>, PoolError> {
         let rows = db
             .rows(&format!(
                 "SELECT \"idx\", \"body\" FROM \"$secevents\" \
-                 WHERE \"scope\" = {} AND \"idx\" < {before} \
+                 WHERE \"scope\" = {} AND \"idx\" >= {from} AND \"idx\" < {before} \
                  AND position({}::bytea in \"body\") > 0 ORDER BY \"idx\"",
                 sql_lit(&self.scope.key().0),
                 bytea_lit(KEY_CHANGED_ACT.as_bytes())
@@ -1328,7 +1329,14 @@ pub async fn stream_refusing(
 ) -> Result<Option<String>, PoolError> {
     let log = Stream { store, scope };
     let end = i64::MAX as u64;
-    let named = log.key_changes_stored(Db::Pool(&store.pool), end).await?;
+    // What a newest marker that verifies covers is signed, and not searched.
+    let from = match store.try_latest_checkpoint(scope).await? {
+        Some(cp) if cp.verify(verifier) && key_change::SignedLog::holds_head(&log, &cp).await? => {
+            cp.upto
+        }
+        _ => 0,
+    };
+    let named = (log.key_changes_stored(Db::Pool(&store.pool), from, end)).await?;
     let marker = log.unvouched(&named, end, verifier).await?;
     Ok(marker.map(|marker| CheckpointRefusal::WouldVouchForAnUnknownMarker { marker }.to_string()))
 }

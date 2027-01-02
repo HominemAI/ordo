@@ -69,7 +69,7 @@ use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
 };
-use ordo_commandlog::{ChainHash, SpaceId as LogSpaceId};
+use ordo_commandlog::{ChainHash, Checkpoint, SpaceId as LogSpaceId};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::route::PoolResolver;
 use ordo_exec::webhook::{self, SinkRefusal};
@@ -663,7 +663,7 @@ pub async fn build_proof(
     // is a cut point.
     let mut anchors = Vec::new();
     if let Ok(Some(cp)) = store.try_latest_checkpoint(space).await {
-        if cp.upto > from && cp.upto <= to + 1 {
+        if cp.at != Checkpoint::PIN_TIME && cp.upto > from && cp.upto <= to + 1 {
             anchors.push(json!({
                 "kind": "checkpoint",
                 "upto": cp.upto,

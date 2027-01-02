@@ -596,6 +596,28 @@ async fn a_forged_key_change_entry_is_never_signed_over() {
         ),
         "nor an attestation to go on from"
     );
+    // Nor one anybody reads, and it does not keep the real one out.
+    let series = || ordo_exec::cadence::attestations(&pool, &sid);
+    assert!(series().await.unwrap().is_empty());
+    let real = ordo_exec::cadence::Attestation {
+        space: space(),
+        upto: 7,
+        head: head_7,
+        at: Timestamp(700),
+        key_id: pin.key_id.clone(),
+        signature: ours.sign(&Checkpoint::signed_bytes(&sid, 7, head_7, Timestamp(700))),
+    };
+    assert!(real.verify(&ours.verifier()));
+    let planted = ordo_exec::cadence::Attestation {
+        at: pin_time,
+        signature: pin.signature.clone(),
+        ..real.clone()
+    };
+    assert!(!planted.verify(&ours.verifier()));
+    ordo_exec::cadence::put_attestation(&pool, &real)
+        .await
+        .unwrap();
+    assert_eq!(series().await.unwrap(), [real]);
     // Stored now, by a key nobody accepts.
     let cp = Checkpoint {
         space: space(),
@@ -645,4 +667,29 @@ async fn a_hidden_key_change_entry_is_not_written_again() {
             .unwrap();
         append_n(&pool, n + 10..n + 11).await;
     }
+}
+
+/// Time 0 is a head pin's. A checkpoint or an attestation signed by a clock
+/// that stands there is refused, before anything is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_at_the_epoch_signs_nothing() {
+    let pool = fresh("ordo_witness_epoch_clock").await;
+    let w = Witness::new(pool.clone());
+    append_n(&pool, 0..2).await;
+    let epoch = Checkpoint::PIN_TIME;
+    let e = undo::sign_checkpoint(&pool, &space(), &signer(), epoch, &w)
+        .await
+        .expect_err("1970 is no time to sign at");
+    assert!(matches!(e, undo::CheckpointFailure::ClockIsWrong), "{e}");
+    assert!(e.to_string().contains("clock"), "{e}");
+    ordo_exec::cadence::ensure_tables(&pool).await.unwrap();
+    let policy = ordo_exec::cadence::LogPolicy::DEFAULT;
+    let done = ordo_exec::cadence::attest_due(&pool, &space(), &signer(), &policy, epoch).await;
+    assert!(
+        matches!(done.unwrap(), ordo_exec::cadence::Attested::Refused { .. }),
+        "nor to attest at"
+    );
+    undo::sign_checkpoint(&pool, &space(), &signer(), Timestamp(600), &w)
+        .await
+        .expect("nothing was left behind to stop it");
 }

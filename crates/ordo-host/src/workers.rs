@@ -708,8 +708,14 @@ impl CommandlogAttest {
                     if ctx.cancel.is_cancelled() {
                         break;
                     }
-                    let secs = self.wait.as_secs();
-                    Err(ordo_exec::PoolError::db(format!("no answer within {secs} s")))
+                    Err(ordo_exec::PoolError::db(format!(
+                        "not signed within {} s ({}). A long log with no checkpoint is read in \
+                         full before its first signature: give it longer, or sign a checkpoint \
+                         with `ordo checkpoint --direct --space {}`",
+                        self.wait.as_secs(),
+                        crate::attestdrain::DATABASE_WAIT.name,
+                        space.0
+                    )))
                 }
             };
             let (chain, done) = match visited {

@@ -127,11 +127,35 @@ pub(super) fn security_verifier(f: &Flags) -> Result<Option<CheckpointVerifier>,
     verifier_from(f, &SECURITY_LOG)
 }
 
-pub(super) fn now() -> Timestamp {
-    Timestamp(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    )
+/// What the clock says, or that it is wrong: a signature and a record both
+/// carry the time, and 1970 is no time for either.
+pub(super) fn now() -> Result<Timestamp, String> {
+    read_clock(std::time::SystemTime::now())
+}
+
+fn read_clock(now: std::time::SystemTime) -> Result<Timestamp, String> {
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match Timestamp(secs) {
+        ordo_commandlog::Checkpoint::PIN_TIME => {
+            Err("this machine's clock says 1970-01-01 or earlier, so it is wrong. Set it and run this again\n".into())
+        }
+        at => Ok(at),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clock_at_or_before_the_epoch_is_refused() {
+        let epoch = std::time::UNIX_EPOCH;
+        let secs = std::time::Duration::from_secs;
+        for wrong in [epoch, epoch - secs(5)] {
+            assert!(read_clock(wrong).unwrap_err().contains("clock"));
+        }
+        assert_eq!(read_clock(epoch + secs(7)), Ok(Timestamp(7)));
+    }
 }

@@ -1133,7 +1133,7 @@ impl key_change::Marker for Checkpoint {
         &self.key_id
     }
     fn verifies(&self, verifier: &CheckpointVerifier) -> bool {
-        self.at != Checkpoint::PIN_TIME && verifier.verify_checkpoint(self)
+        verifier.verify_checkpoint(self)
     }
 }
 
@@ -1204,20 +1204,28 @@ pub async fn logs_refusing(
     db: Db<'_>,
     verifier: &CheckpointVerifier,
 ) -> Result<Vec<(SpaceId, String)>, PoolError> {
-    let mut by_space: std::collections::BTreeMap<String, Vec<(u64, String)>> = Default::default();
-    for (space, idx, name) in key_changes_stored(db, "true").await? {
-        by_space.entry(space.0).or_default().push((idx, name));
+    let mut by_space: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    // Each log from its newest checkpoint on. What is below it is signed.
+    let mut unsigned = String::from("true");
+    for space in checkpointed_spaces(db).await? {
+        let Some(cp) = newest_agreeing(db, &space).await? else {
+            continue;
+        };
+        let space = sql_lit(&space.0);
+        unsigned.push_str(&format!(" AND \"space\" <> {space}"));
+        if key_change::Marker::verifies(&cp, verifier) {
+            let only = format!("\"space\" = {space} AND \"idx\" >= {}", cp.upto);
+            for (space, _, name) in key_changes_stored(db, &only).await? {
+                by_space.entry(space.0).or_default().push(name);
+            }
+        }
+    }
+    for (space, _, name) in key_changes_stored(db, &unsigned).await? {
+        by_space.entry(space.0).or_default().push(name);
     }
     let mut out = Vec::new();
-    for (space, mut named) in by_space {
+    for (space, named) in by_space {
         let space = SpaceId(space);
-        if let Some(cp) = newest_agreeing(db, &space).await? {
-            if !key_change::Marker::verifies(&cp, verifier) {
-                continue;
-            }
-            named.retain(|(idx, _)| *idx >= cp.upto);
-        }
-        let named: Vec<String> = named.into_iter().map(|(_, name)| name).collect();
         let chain = Chain { db, space: &space };
         if let Some(name) = key_change::unvouched(&chain, &named, verifier).await? {
             let why = CheckpointFailure::WouldVouchForAnUnknownCheckpoint(name);
@@ -1633,6 +1641,9 @@ pub enum CheckpointFailure {
     /// stored or does not verify. Signing over it would let whoever can write
     /// to the database choose where the log begins (`key_change`).
     WouldVouchForAnUnknownCheckpoint(String),
+    /// The time to sign at is [`Checkpoint::PIN_TIME`]. Nothing dated so
+    /// verifies as a checkpoint, and one that was stored would stop its log.
+    ClockIsWrong,
     Store(PoolError),
 }
 
@@ -1662,6 +1673,11 @@ impl std::fmt::Display for CheckpointFailure {
                 f,
                 "refusing to sign: {}",
                 key_change::unvouched_why(name, ordo_commandlog::sign::EARLIER_PUBKEYS_ENV)
+            ),
+            CheckpointFailure::ClockIsWrong => write!(
+                f,
+                "refusing to sign: this machine's clock says 1970-01-01, so it is wrong. Set the \
+                 clock and sign again"
             ),
             CheckpointFailure::Store(e) => write!(f, "{e}"),
         }
@@ -1700,13 +1716,17 @@ impl ordo_fault::Faulty for CheckpointFailure {
 /// being taken for a checkpoint.
 ///
 /// `checked` is a later position than the newest checkpoint that this same
-/// check was made at, to walk from instead.
+/// check was made at, to walk from instead. `at` is the time to sign at.
 pub(crate) async fn signable_head(
     db: Db<'_>,
     space: &SpaceId,
     verifier: &CheckpointVerifier,
     checked: Option<&Checkpoint>,
+    at: Timestamp,
 ) -> Result<(u64, ChainHash), CheckpointFailure> {
+    if at == Checkpoint::PIN_TIME {
+        return Err(CheckpointFailure::ClockIsWrong);
+    }
     let (mut anchor, mut anchor_hash) = choose_anchor(db, space, Some(verifier))
         .await
         .map_err(CheckpointFailure::WouldAnchorTamperedHistory)?;
@@ -1846,7 +1866,7 @@ async fn checkpoint_step(
     // keys the signer was given are in it, so a changed key goes on from the
     // checkpoint the last one signed.
     let verifier = signer.verifier();
-    let (upto, head) = signable_head(db, space, &verifier, None).await?;
+    let (upto, head) = signable_head(db, space, &verifier, None, at).await?;
     let chain = Chain { db, space };
     if may_name && verifier.has_earlier() {
         let base = base_checkpoint(db, space)

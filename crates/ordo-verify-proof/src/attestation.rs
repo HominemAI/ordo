@@ -148,6 +148,13 @@ pub fn verify_attestation(
         }
     }
 
+    if Timestamp(at) == ordo_commandlog::Checkpoint::PIN_TIME {
+        findings.push(crate::Finding {
+            step: "signature",
+            detail: crate::proof::A_PIN.into(),
+        });
+    }
+
     if let Some(trusted) = trusted {
         if !trusted.holds(&key_id) {
             findings.push(crate::Finding {

@@ -147,6 +147,10 @@ pub(super) async fn restore(flags: Flags) -> Outcome {
         },
     };
     let actor = deployment_owner.clone();
+    let at = match now() {
+        Ok(at) => at,
+        Err(e) => return Outcome::failed(e),
+    };
     let rec = undo::RestoreRecord {
         operator: deployment_owner,
         source,
@@ -206,7 +210,7 @@ pub(super) async fn restore(flags: Flags) -> Outcome {
             out.push_str(&backup_line(control.as_ref(), &source_digest).await);
             if let (Some(control), Some(data)) = (&control, &data_version) {
                 match ordo_host::versions::Versions::on(control)
-                    .restore_pin(&space.0, data, &actor, now().0)
+                    .restore_pin(&space.0, data, &actor, at.0)
                     .await
                 {
                     Ok(pin) => out.push_str(&restore_pin_line(&space.0, &pin)),

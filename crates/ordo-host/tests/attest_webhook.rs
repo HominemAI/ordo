@@ -1433,6 +1433,102 @@ async fn each_tenants_destination_receives_its_own_attestations_and_no_others() 
     sup.shutdown(Duration::from_secs(5)).await;
 }
 
+/// **A log that may not be signed stops nobody else's.** One tenant's log has
+/// an entry somebody forged: it is set aside, named with the reason, and
+/// signed once the entry is gone. The other tenant's is delivered meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_is_refused_is_set_aside_and_signed_once_put_right() {
+    const CONTROL: &str = "ordo_att_refused_control";
+    let control = fresh(CONTROL).await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let (ada, bea) = (tenant_space("spc_b_ada"), tenant_space("spc_c_bea"));
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_refused_ada").await;
+    let bea_db = tenant_with_history(&control, &bea, "ordo_att_refused_bea").await;
+    let mut forged = group_of(&ada, 4, 1_757_000_004);
+    forged.actor = Actor::System("checkpoint".into());
+    forged.commands[0].entity = "$checkpoints".into();
+    forged.commands[0].row_id = format!("2:{}:1", ordo_commandlog::ChainHash::GENESIS);
+    let tx = ada_db.begin().await.unwrap();
+    tx.append_group(&forged).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let (ada_at, mut ada_rx) = listener(OK).await;
+    let (bea_at, mut bea_rx) = listener(OK).await;
+    let url = |at: SocketAddr| format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &ada_db, &ada, &url(ada_at)).await;
+    register_for(&control, &bea_db, &bea, &url(bea_at)).await;
+    let pools = attached(&control);
+    let cfg = DeliveryConfig {
+        pools: pools.clone(),
+        ..config(space())
+    };
+    let sup = attestation_workers(&control, CONTROL, pools, cfg).await;
+    assert_attests(&receives(&mut bea_rx, "bea").await, &bea);
+    let health = sup.health()["commandlog.attest"].clone();
+    assert_eq!(health["failures"], serde_json::json!(0), "{health}");
+    assert_eq!(health["not_done"][0]["space"], serde_json::json!(ada.0));
+    assert!(
+        health.to_string().contains("ordo restore --record"),
+        "the way out is named: {health}"
+    );
+    assert!(ada_rx.try_recv().is_err(), "nothing was signed for it");
+
+    ada_db
+        .rows("DELETE FROM \"$commandlog\" WHERE \"idx\" = 4")
+        .await
+        .unwrap();
+    assert_attests(&receives(&mut ada_rx, "ada").await, &ada);
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// **A door's head pin is no evidence.** It is signed over the same bytes
+/// with the same key, so one planted among the attestations would read as
+/// one. It is not exported, and the offline verifier refuses it at time 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planted_pin_is_not_exported_and_does_not_verify_offline() {
+    let pool = fresh("ordo_att_planted_pin").await;
+    attest(&pool, 1_757_003_600).await;
+    let real = cadence::attestations(&pool, &space()).await.unwrap();
+    let real = &real[0];
+    let proof = proof_of(&pool, 0, 3).await;
+    let pin_time = ordo_commandlog::Checkpoint::PIN_TIME;
+    let signer = chain_signer();
+    let bytes = ordo_commandlog::Checkpoint::signed_bytes(&space(), real.upto, real.head, pin_time);
+    let hex: String = signer
+        .sign(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    pool.rows(&format!(
+        "UPDATE \"$attestations\" SET \"at\" = 0, \"signature\" = '\\x{hex}'::bytea"
+    ))
+    .await
+    .unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&proof_of(&pool, 0, 3).await).unwrap();
+    assert_eq!(exported["anchors"], serde_json::json!([]));
+
+    // Put in a proof by hand, its signature is good and it is refused.
+    let mut doc: serde_json::Value = serde_json::from_str(&proof).unwrap();
+    doc["anchors"][0]["at"] = serde_json::json!(0);
+    doc["anchors"][0]["signature"] = serde_json::json!(hex);
+    let doc = doc.to_string();
+    let v = ordo_verify_proof::verify_proof(&doc, Some(&signer.verifier()), None).unwrap();
+    assert_eq!((v.ok(), v.verified_markers), (false, 0), "{:?}", v.findings);
+    assert!(v.findings[0].detail.contains("time 0"), "{:?}", v.findings);
+
+    // And as a delivery.
+    let doc = serde_json::json!({
+        "schema": "ordo.attestation/1", "space": space().0, "upto": real.upto,
+        "head": real.head.to_string(), "at": 0, "keyId": real.key_id, "signature": hex,
+    });
+    let v =
+        ordo_verify_proof::verify_attestation(&doc.to_string(), Some(&signer.verifier())).unwrap();
+    assert_eq!(v.findings.len(), 1, "{:?}", v.findings);
+    assert!(v.findings[0].detail.contains("time 0"), "{:?}", v.findings);
+}
+
 /// **A pause does not hold back what was written before it**
 /// (`plan-tenant-pause.md` §5). The tenant is paused in the registry, as a
 /// pause leaves it, before anything is signed.

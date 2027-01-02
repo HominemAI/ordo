@@ -37,6 +37,10 @@ pub(super) async fn checkpoint(flags: Flags) -> Outcome {
         Ok(s) => SpaceId(s.to_string()),
         Err(e) => return Outcome::usage(e),
     };
+    let at = match now() {
+        Ok(at) => at,
+        Err(e) => return Outcome::failed(e),
+    };
     // The signing key comes from the deployment, and unset is a refusal
     // rather than a default — a default checkpoint key means every
     // deployment can sign every other's history.
@@ -52,7 +56,7 @@ pub(super) async fn checkpoint(flags: Flags) -> Outcome {
         Ok(w) => w,
         Err(o) => return o,
     };
-    match undo::sign_checkpoint(&pool, &space, &signer, now(), &witness).await {
+    match undo::sign_checkpoint(&pool, &space, &signer, at, &witness).await {
         Ok(Checkpointed::Signed(cp)) => Outcome::ok(format!(
             "space   {space}\nSIGNED  checkpoint upto {} · head {} · at {}\nkey     {}\n\
              verify  publish this to receivers: {}\n",
@@ -87,6 +91,11 @@ async fn checkpoint_keys(flags: Flags) -> Outcome {
         Ok(rows) => rows,
         Err(o) => return o,
     };
+    key_report(&rows)
+}
+
+/// What `checkpoint --keys` prints of the op's rows.
+fn key_report(rows: &[serde_json::Value]) -> Outcome {
     if rows.is_empty() {
         return Outcome::ok(
             "CLEAN   the server needs no earlier key to sign on: it can leave the \
@@ -97,7 +106,7 @@ async fn checkpoint_keys(flags: Flags) -> Outcome {
     }
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_string();
     let mut out = String::new();
-    for row in &rows {
+    for row in rows {
         let log = text(&row["log"]);
         let said = (row["unread"].as_str(), row["refused"].as_str());
         out.push_str(&match said {
@@ -189,6 +198,10 @@ async fn security_checkpoint(flags: Flags) -> Outcome {
     // `SecurityDrain::start_routed`, where a missing key disables the pass
     // and says so on `/health/deep`, because a background loop that failed
     // every tick forever would be an alert nobody could clear.
+    let at = match now() {
+        Ok(at) => at,
+        Err(e) => return Outcome::failed(e),
+    };
     let signer = match ordo_secevent::security_signer_from_env() {
         Ok(s) => s,
         Err(e) => return Outcome::failed(format!("{e}\n")),
@@ -200,7 +213,7 @@ async fn security_checkpoint(flags: Flags) -> Outcome {
     let store =
         ordo_exec::secevent::PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
     let key = scope.key().0.clone();
-    match ordo_exec::secevent::checkpoint_scope(&store, &scope, &signer, now()).await {
+    match ordo_exec::secevent::checkpoint_scope(&store, &scope, &signer, at).await {
         Ok(StreamCheckpointed::Signed(cp)) => Outcome::ok(format!(
             "security  {key}\nSIGNED    checkpoint upto {} · head {} · at {}\nkey       {}\n\
              verify    give this to whoever verifies: {}\n",
@@ -232,5 +245,31 @@ async fn security_checkpoint(flags: Flags) -> Outcome {
             Outcome::tampered(format!("security  {key}\nREFUSED   {why}\n"))
         }
         Err(e) => Outcome::failed(format!("security  {key}\nFAILED    {e}\n")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_report_says_which_log_is_refused_and_why() {
+        let refused = serde_json::json!({
+            "log": "command", "space": "spc_ada", "refused": "refusing to sign: a forged entry",
+        });
+        let said = key_report(std::slice::from_ref(&refused));
+        assert_eq!(said.code, 1);
+        assert!(said
+            .report
+            .contains("REFUSED command log of spc_ada: refusing to sign: a forged entry"));
+        assert!(!said.report.contains("Keep each key"), "it names no key");
+
+        let needs = serde_json::json!({
+            "log": "command", "space": "spc_bea", "keyId": "chk-old", "position": 4,
+        });
+        let said = key_report(&[refused, needs]).report;
+        assert!(said.contains("NEEDS   key `chk-old`"), "{said}");
+        assert!(said.contains("Keep each key"), "{said}");
+        assert_eq!(key_report(&[]).code, 0);
     }
 }

@@ -284,7 +284,9 @@ How long `--now` takes to reach everything:
 
 - **Every running replica of the service: a second or 2.** The command
   notifies each replica through the database. One that missed the notice
-  reads the keys again every `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s).
+  has them within 60 s: it reads the keys again every
+  `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s), and a slow read may take as long
+  again before it is given up.
 - **A replica that cannot read the keys: 90 s at most.** When its last good
   read is older than `ORDO_IDENTITY_KEY_MAX_AGE_SECS`, it stops signing and
   publishing. Its key set, its new tokens and `/health/ready` answer 503 and
@@ -328,7 +330,7 @@ it sooner, restart the app.
 With 2 or more replicas, the scheduled change makes 1 new key, and every
 replica publishes it. Each replica holds 1 database connection beside its
 pool to hear the notice. Behind a connection pooler that does not pass
-`LISTEN` on, the periodic read does the work, every 30 s.
+`LISTEN` on, the periodic read does the work, within the same 60 s.
 
 ### Run a host command in the one image
 

@@ -345,6 +345,13 @@ pub const IDENTITY_REFRESH: Number = Number::new(
 )
 .at_least(60)
 .at_most(DAY);
+pub const IDENTITY_KEY_CHECK: Number = Number::new(
+    "ORDO_IDENTITY_KEY_CHECK_SECS",
+    Unit::Secs,
+    ordo_signin::identity_keys::KEY_SET_CHECK_SECS,
+)
+.at_least(ordo_signin::identity_keys::KEY_SET_CHECK_SECS_MIN)
+.at_most(ordo_signin::identity_keys::KEY_SET_CHECK_SECS_MAX);
 pub const IDENTITY_UNKNOWN_KEY_GAP: Number = Number::new(
     "ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS",
     Unit::Secs,
@@ -352,15 +359,29 @@ pub const IDENTITY_UNKNOWN_KEY_GAP: Number = Number::new(
 )
 .at_least(10)
 .at_most(3_600);
+pub const IDENTITY_KEY_RESTORED: Number = Number::new(
+    "ORDO_IDENTITY_KEY_RESTORED_SECS",
+    Unit::Secs,
+    ordo_signin::identity_keys::RESTORED_AFTER_SECS,
+)
+.at_least(ordo_signin::identity_keys::RESTORED_AFTER_SECS_MIN)
+.at_most(ordo_signin::identity_keys::RESTORED_AFTER_SECS_MAX);
+pub const IDENTITY_KEY_TRIES: Number = Number::new(
+    "ORDO_IDENTITY_KEY_TRIES",
+    Unit::Count,
+    ordo_signin::identity_keys::TRIES,
+)
+.at_least(ordo_signin::identity_keys::TRIES_MIN)
+.at_most(ordo_signin::identity_keys::TRIES_MAX);
 pub const IDENTITY_FETCH_TIMEOUT: Number = Number::new(
-    "ORDO_IDENTITY_FETCH_TIMEOUT_SECS",
+    ordo_signin::identity_keys::FETCH_TIMEOUT_ENV,
     Unit::Secs,
     ordo_signin::identity_keys::FETCH_TIMEOUT.as_secs(),
 )
 .at_least(1)
 .at_most(60);
 pub const IDENTITY_KEY_SET_MAX: Number = Number::new(
-    "ORDO_IDENTITY_KEY_SET_MAX_BYTES",
+    ordo_signin::identity_keys::MAX_SET_BYTES_ENV,
     Unit::Bytes,
     ordo_signin::identity_keys::MAX_SET_BYTES as u64,
 )
@@ -462,7 +483,10 @@ pub static NUMBERS: &[Number] = &[
     MAIL_SUBJECT_MAX,
     MAIL_TEXT_MAX,
     IDENTITY_REFRESH,
+    IDENTITY_KEY_CHECK,
     IDENTITY_UNKNOWN_KEY_GAP,
+    IDENTITY_KEY_RESTORED,
+    IDENTITY_KEY_TRIES,
     IDENTITY_FETCH_TIMEOUT,
     IDENTITY_KEY_SET_MAX,
     PROMOTION_MAX_ANSWER,

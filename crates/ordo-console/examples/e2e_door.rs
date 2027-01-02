@@ -521,7 +521,7 @@ async fn main() {
         });
     }
     let node = NodeStatus::new(app, "node-1".into(), std::time::Duration::from_secs(5));
-    let identity = match ordo_host::identity_keys::IdentitySettings::from_env() {
+    let identity = match ordo_host::identity_keys::settings_from_env() {
         Ok(Some(settings)) => {
             let keys = Arc::new(ordo_host::identity_keys::IdentityKeys::new(
                 settings,

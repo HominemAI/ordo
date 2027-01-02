@@ -252,7 +252,8 @@ pub const KEY_MAX_AGE_SECS: Range = Range {
 // The slowest replica publishes a scheduled key, and the slowest verifier
 // reads it there, before the key signs.
 const _: () = assert!(
-    KEY_REREAD_SECS.max + crate::server::JWKS_MAX_AGE_SECS < crate::keys::ACTIVATE_AFTER_SECS
+    KEY_REREAD_SECS.max + ordo_identity::deployment_token::KEY_SET_REFRESH_SECS
+        < crate::keys::ACTIVATE_AFTER_SECS
 );
 
 /// Everything the service reads at boot.

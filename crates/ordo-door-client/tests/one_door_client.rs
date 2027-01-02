@@ -142,9 +142,10 @@ fn the_moved_callers_carry_no_text_errors() {
 fn the_identity_service_is_reached_only_through_the_door_client() {
     // The CLI's sign-in and the console's identity calls had a transport
     // and an error each; both send through `DoorClient` now and keep its
-    // `DoorError` whole. The door's own key fetch keeps its typed error,
-    // which names its settings, and sends through `DoorClient` too.
+    // `DoorError` whole. So does the one client to the key set, which the
+    // door and the console both hold.
     let files = [
+        "ordo-identity-keys/src/lib.rs",
         "ordo-signin/src/identity_keys.rs",
         "ordo-cli/src/signin.rs",
         "ordo-cli/src/people.rs",

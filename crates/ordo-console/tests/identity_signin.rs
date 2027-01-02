@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
-use ordo_console::identity::{ISSUER_ENV, URL_ENV};
+use ordo_console::identity::{ISSUER_ENV, KEY_CHECK_ENV, URL_ENV};
 use ordo_console::{BootOptions, Clock, Console, ConsoleConfig};
 use ordo_identity::deployment_token::{self, Kind};
 use ordo_identity::software_authenticator::DEFAULT_ORIGIN;
@@ -444,6 +444,29 @@ async fn an_unknown_key_is_fetched_once_and_a_flood_of_them_fetches_no_more() {
         );
     }
     assert_eq!(h.issuer.hits(), before + 2, "one for the first forged kid");
+}
+
+/// Owner, 2027-01-01: a stolen key dies in seconds, at the console too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_key_is_refused_within_the_consoles_check() {
+    let mut h = boot("retired").await;
+    h.issuer.tagged.store(true, Ordering::SeqCst);
+    h.vars.insert(KEY_CHECK_ENV.into(), "1".into());
+    h.console = console(&h.vars).await;
+    h.router = h.console.router();
+    let t = h.person(Some(0));
+    assert_eq!(h.get("session", Some(&t)).await.status, StatusCode::OK);
+    let read = h.issuer.hits();
+
+    h.issuer.publish(&[&key(2)]);
+    let begun = std::time::Instant::now();
+    while h.get("session", Some(&t)).await.status == StatusCode::OK {
+        assert!(begun.elapsed().as_secs() < 20, "the retired key lives on");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let refused = h.get("session", Some(&t)).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert!(h.issuer.hits() > read);
 }
 
 #[tokio::test(flavor = "multi_thread")]

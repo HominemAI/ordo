@@ -62,8 +62,8 @@ use ordo_identity::peer_token::{
 use serde_json::{json, Value};
 
 use ordo_signin::identity_keys::{
-    service_url, DoorUrl, DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV,
-    PLAIN_HTTP_ENV as IDS_PLAIN_ENV, URL_ENV as IDS_URL_ENV,
+    service_url, service_url_from_vars, DoorUrl, DEFAULT_DEPLOYMENT, DEPLOYMENT_ENV, ISSUER_ENV,
+    URL_ENV as IDS_URL_ENV,
 };
 
 /// `on` lets a granter's door be plain `http://` to a host that is not
@@ -630,16 +630,15 @@ impl ServiceSettings {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let url_text = set(IDS_URL_ENV).ok_or_else(|| PeerClientError::Setting {
+        let url = service_url_from_vars(var).map_err(|refused| PeerClientError::Setting {
+            setting: refused.setting.into(),
+            why: refused.to_string(),
+        })?;
+        let url = url.ok_or_else(|| PeerClientError::Setting {
             setting: IDS_URL_ENV.into(),
             why: "is unset, so this deployment cannot ask the identity service for a token to \
                   call another deployment. Set it to where the identity service answers"
                 .into(),
-        })?;
-        let plain_ok = set(IDS_PLAIN_ENV).as_deref() == Some("on");
-        let url = service_url(&url_text, plain_ok).map_err(|why| PeerClientError::Setting {
-            setting: IDS_URL_ENV.into(),
-            why,
         })?;
         // The issuer of the sign-in connection to the service, when there is
         // one; the service's origin otherwise.

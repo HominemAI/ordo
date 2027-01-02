@@ -54,6 +54,9 @@ pub struct Issuer {
     /// Answer `presence_required` to the next write, as the service does
     /// to a person whose touch is stale there.
     pub stale: Arc<std::sync::atomic::AtomicBool>,
+    /// Send an `ETag` with the keys and answer 304 to it. Off, it is a
+    /// service from before the console checked.
+    pub tagged: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The management calls the fake service took: method, path, bearer, body.
@@ -107,18 +110,31 @@ impl Issuer {
     pub async fn start(keys: &[&SigningKey]) -> Issuer {
         let published = Arc::new(Mutex::new(Value::Null));
         let hits = Arc::new(AtomicUsize::new(0));
-        let (p, h) = (published.clone(), hits.clone());
+        let tagged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p, h, t) = (published.clone(), hits.clone(), tagged.clone());
         let calls: Calls = Arc::default();
         let stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (log, st) = (calls.clone(), stale.clone());
         let app = Router::new()
             .route(
                 "/.well-known/jwks.json",
-                get(move || {
-                    let (p, h) = (p.clone(), h.clone());
+                get(move |asked: HeaderMap| {
+                    let (p, h, t) = (p.clone(), h.clone(), t.clone());
                     async move {
+                        let set = p.lock().unwrap().to_string();
+                        let tag = format!(
+                            "\"{}\"",
+                            ordo_identity::webauthn::b64url_encode(set.as_bytes())
+                        );
+                        let tagged = t.load(Ordering::SeqCst);
+                        if tagged && header(&asked, "if-none-match") == tag {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
                         h.fetch_add(1, Ordering::SeqCst);
-                        (StatusCode::OK, p.lock().unwrap().to_string())
+                        if tagged {
+                            return ([("etag", tag)], set).into_response();
+                        }
+                        set.into_response()
                     }
                 }),
             )
@@ -159,6 +175,7 @@ impl Issuer {
             url,
             calls,
             stale,
+            tagged,
         };
         i.publish(keys);
         i
@@ -172,6 +189,7 @@ impl Issuer {
         *self.published.lock().unwrap() = json!({ "keys": keys });
     }
 
+    /// Answers with the whole key set.
     pub fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }

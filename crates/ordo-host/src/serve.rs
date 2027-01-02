@@ -1182,7 +1182,6 @@ async fn metrics_route(State(state): State<PlatformState>, headers: HeaderMap) -
     if authorize(&state, &headers, METRICS_OP).await.is_none() {
         return refusal(&state, &headers, &state.space, METRICS_OP);
     }
-    state.metrics.postgres_tls();
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],

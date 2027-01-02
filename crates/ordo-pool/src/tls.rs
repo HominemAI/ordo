@@ -803,9 +803,6 @@ impl Dialling {
             (Why::NoTlsOffered, SslMode::Require) => Some(self.plain(db).await),
             _ => None,
         };
-        if let Some(kind) = why.kind() {
-            *lock(&REFUSED).entry(kind).or_default() += 1;
-        }
         PoolError::from(Refused {
             server: Some(self.server.clone()),
             source: Some(e),
@@ -1011,40 +1008,6 @@ pub fn not_encrypted() -> Vec<NotEncrypted> {
     all.sort_by(|a, b| a.server.cmp(&b.server));
     all
 }
-
-impl Why {
-    /// The refusals a connection can meet, as `/metrics` names them.
-    const KINDS: [&'static str; 5] = [
-        "no_tls_offered",
-        "handshake_failed",
-        "certificate_not_verified",
-        "host_name_mismatch",
-        "no_channel_binding",
-    ];
-
-    /// Which of [`Why::KINDS`] this is. `None` for a setting that is refused
-    /// before anything is dialled.
-    fn kind(&self) -> Option<&'static str> {
-        let at = match self {
-            Why::NoTlsOffered => 0,
-            Why::Handshake(_) => 1,
-            Why::Certificate(_) => 2,
-            Why::HostName(_) => 3,
-            Why::NoChannelBinding => 4,
-            Why::SystemWithoutTheName | Why::NoRootNamed | Why::RootFile(_) => return None,
-        };
-        Some(Why::KINDS[at])
-    }
-}
-
-/// The connections this process refused for a TLS reason since it started,
-/// by kind, every kind among them.
-pub fn refusals() -> [(&'static str, u64); 5] {
-    let refused = lock(&REFUSED);
-    Why::KINDS.map(|kind| (kind, refused.get(kind).copied().unwrap_or(0)))
-}
-
-static REFUSED: LazyLock<Mutex<HashMap<&'static str, u64>>> = LazyLock::new(Mutex::default);
 
 /// How the connections to each server went, by `host:port`.
 static LAST: LazyLock<Mutex<HashMap<String, Went>>> = LazyLock::new(Mutex::default);

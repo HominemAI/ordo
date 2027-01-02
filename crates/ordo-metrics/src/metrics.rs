@@ -183,18 +183,6 @@ pub const BLOB_GC_UNCOLLECTED: &str = "ordo_blob_gc_uncollected_total";
 /// the worker, as `waits_on_newer_entry`.
 pub const NEWER_ENTRY_WAITS: &str = "ordo_newer_entry_waits";
 
-/// `ordo_postgres_unencrypted_servers{on_this_machine}` (gauge): the Postgres
-/// servers this replica last reached without encryption, counted from the
-/// list `/health/deep` shows as `database.not_encrypted`. `on_this_machine`
-/// is `true` for a socket or a loopback address. The one to alert on is
-/// `false`. No address and no tenant: `/health/deep` has the addresses.
-pub const POSTGRES_UNENCRYPTED: &str = "ordo_postgres_unencrypted_servers";
-/// `ordo_postgres_tls_refused_total{kind}`: connections to Postgres refused
-/// for a TLS reason since this process started. `kind` is `no_tls_offered`,
-/// `handshake_failed`, `certificate_not_verified`, `host_name_mismatch` or
-/// `no_channel_binding`.
-pub const POSTGRES_TLS_REFUSED: &str = "ordo_postgres_tls_refused_total";
-
 /// `ordo_chain_append_lock_wait_seconds` (histogram) — seconds a writer
 /// spent **blocked in `pg_advisory_xact_lock`** before its append could
 /// proceed. `implementation.md`: *"the production answer to 'is this biting
@@ -910,21 +898,6 @@ impl Metrics {
             gauges.insert(entry, value);
         } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Copy what the pools know of TLS to Postgres into
-    /// [`POSTGRES_UNENCRYPTED`] and [`POSTGRES_TLS_REFUSED`]. Called for each
-    /// scrape: the record is the process's, and lives with the pools.
-    pub fn postgres_tls(&self) {
-        let plain = ordo_exec::tls::not_encrypted();
-        for (label, here) in [("true", true), ("false", false)] {
-            let n = plain.iter().filter(|n| n.on_this_machine == here).count();
-            let labels = [("on_this_machine", label)];
-            self.gauge(POSTGRES_UNENCRYPTED, &labels, n as u64);
-        }
-        for (kind, n) in ordo_exec::tls::refusals() {
-            self.set(POSTGRES_TLS_REFUSED, &[("kind", kind)], n);
         }
     }
 
@@ -1813,50 +1786,6 @@ mod tests {
 
     /// `implementation.md:488-492` specifies a key release as carrying
     /// "(space, purpose, correlation)". It now carries the space as its home
-    /// A server without TLS is refused and counted, and the series carry no
-    /// address. The server is a stand-in that answers "no TLS" and hangs up.
-    #[tokio::test]
-    async fn a_postgres_without_tls_is_counted_by_kind_and_never_by_address() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        std::thread::spawn(move || {
-            for mut s in listener.incoming().flatten() {
-                let _ = s.read(&mut [0; 64]);
-                let _ = s.write_all(b"N");
-            }
-        });
-        let m = Metrics::new();
-        m.postgres_tls();
-        let none = "ordo_postgres_tls_refused_total{kind=\"no_tls_offered\"} 0\n";
-        assert!(
-            m.render_prometheus().contains(none),
-            "{}",
-            m.render_prometheus()
-        );
-
-        let refused = ordo_exec::Pool::connect(ordo_exec::PoolConfig {
-            host: "127.0.0.1".into(),
-            port,
-            tls: ordo_exec::tls::PgTls::default(),
-            ..ordo_exec::PoolConfig::from_env()
-        });
-        assert!(refused.await.is_err());
-        m.postgres_tls();
-        let out = m.render_prometheus();
-        assert!(!out.contains(none), "{out}");
-        for line in [
-            "# TYPE ordo_postgres_tls_refused_total counter\n",
-            "ordo_postgres_tls_refused_total{kind=\"handshake_failed\"} 0\n",
-            "ordo_postgres_tls_refused_total{kind=\"certificate_not_verified\"} 0\n",
-            "# TYPE ordo_postgres_unencrypted_servers gauge\n",
-            "ordo_postgres_unencrypted_servers{on_this_machine=\"false\"} 0\n",
-        ] {
-            assert!(out.contains(line), "{line}: {out}");
-        }
-        assert!(!out.contains("127.0.0.1"), "{out}");
-    }
-
     /// K3: the first gauge family. A gauge goes down, renders under its
     /// own `# TYPE … gauge` after the counters and histograms, and is
     /// charged against the same series cap.

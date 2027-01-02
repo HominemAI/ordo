@@ -399,10 +399,10 @@ impl InForce {
     }
 
     /// What is asked of the certificate, and the file it needs read.
-    fn usable(&self) -> Result<Checks, Refused> {
+    fn usable(&self) -> Result<Checks, Box<Refused>> {
         let checks = Checks::of(self)?;
         if let Some(root @ RootCert::File(_)) = &self.root {
-            load(root).map_err(|e| self.refused(Why::RootFile(e)))?;
+            load(root).map_err(|e| Box::new(self.refused(Why::RootFile(e))))?;
         }
         Ok(checks)
     }
@@ -465,17 +465,17 @@ enum Checks {
 }
 
 impl Checks {
-    fn of(tls: &InForce) -> Result<Checks, Refused> {
+    fn of(tls: &InForce) -> Result<Checks, Box<Refused>> {
         if tls.root == Some(RootCert::System)
             && !matches!(tls.mode, SslMode::Disable | SslMode::VerifyFull)
         {
-            return Err(tls.refused(Why::SystemWithoutTheName));
+            return Err(Box::new(tls.refused(Why::SystemWithoutTheName)));
         }
         let root = tls.root.clone();
         Ok(match (tls.mode, root) {
             (SslMode::Disable | SslMode::Prefer, _) | (SslMode::Require, None) => Checks::Nothing,
             (SslMode::Require | SslMode::VerifyCa, Some(root)) => Checks::Issuer(root),
-            (SslMode::VerifyCa, None) => return Err(tls.refused(Why::NoRootNamed)),
+            (SslMode::VerifyCa, None) => return Err(Box::new(tls.refused(Why::NoRootNamed))),
             (SslMode::VerifyFull, root) => Checks::IssuerAndName(root.unwrap_or(RootCert::System)),
         })
     }
@@ -682,12 +682,13 @@ impl Dialling {
         if on_a_socket(&cfg.host) {
             tls.mode = SslMode::Disable;
         }
-        let refuse = |mut e: Refused| {
+        let refuse = |mut e: Box<Refused>| {
             e.server = Some(server(cfg));
-            PoolError::from(e)
+            PoolError::from(*e)
         };
         let checks = Checks::of(&tls).map_err(refuse)?;
-        let inner = connector(&checks).map_err(|e| refuse(tls.refused(Why::RootFile(e))))?;
+        let inner =
+            connector(&checks).map_err(|e| refuse(Box::new(tls.refused(Why::RootFile(e)))))?;
         Ok(Dialling {
             tls,
             inner,

@@ -974,7 +974,17 @@ async fn checkpoint_attest_prune_and_reseal_still_run() {
         .unwrap();
     tx.commit().await.unwrap();
 
-    let signer = ordo_commandlog::Ed25519Signer::from_seed("pause-test-key", &[5u8; 32]);
+    // Signed before the pause by a key that was changed since. The entry
+    // that says so is the log's own, and is written during the pause.
+    let chain = ordo_commandlog::SpaceId(h.space.clone());
+    let old = ordo_commandlog::Ed25519Signer::from_seed("pause-old-key", &[4u8; 32]);
+    let at = ordo_commandlog::Timestamp(1);
+    ordo_exec::undo::sign_checkpoint(&h.pool, &chain, &old, at, &witness)
+        .await
+        .expect("signed by the earlier key");
+
+    let signer = ordo_commandlog::Ed25519Signer::from_seed("pause-test-key", &[5u8; 32])
+        .with_earlier(vec![old.verifier()]);
     let verifier = signer.verifier();
     let signer = Arc::new(signer);
     let policy = ordo_exec::cadence::LogPolicy::DEFAULT;
@@ -1054,6 +1064,13 @@ async fn checkpoint_attest_prune_and_reseal_still_run() {
         witnessed.is_some(),
         "no checkpoint was signed for the paused tenant: {health}"
     );
+    assert_eq!(witnessed.unwrap().key_id, "pause-test-key");
+    let said = h
+        .pool
+        .rows("SELECT count(*) FROM \"$commandlog\" WHERE \"actor\" = 'system:checkpoint'")
+        .await
+        .unwrap();
+    assert_eq!(said[0][0].as_deref(), Some("1"), "1 key-change entry");
     // And the tenant is still paused: none of them lifted anything.
     assert!(h.spaces.paused_record(&h.space).is_some());
 

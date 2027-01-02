@@ -158,10 +158,17 @@ fn a_proof_across_a_key_change_takes_both_keys() {
     };
     let (both, one) = (run(&[&b, &a], &[]), run(&[&b], &[]));
     let unpaired = run(&[&b], &["--key-id", "chk-a"]);
+    let shadow = run(&[&Ed25519Signer::from_seed("chk-a", &[3u8; 32]), &a], &[]);
     std::fs::remove_file(&file).unwrap();
     assert_eq!(both.0, Some(0), "{}", both.1);
     assert!(both.1.contains("2 signed markers checked"), "{}", both.1);
     assert_eq!(one.0, Some(3), "{}", one.1);
     assert!(one.1.contains("signed by key `chk-a`"), "{}", one.1);
     assert_eq!(unpaired.0, Some(2), "{}", unpaired.1);
+    assert_eq!(shadow.0, Some(2), "{}", shadow.1);
+    assert!(
+        shadow.1.contains("two different public keys"),
+        "{}",
+        shadow.1
+    );
 }

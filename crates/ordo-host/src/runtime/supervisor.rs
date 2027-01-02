@@ -602,7 +602,7 @@ async fn checkpoint_workers(rt: &Runtime, census: &mut Census) -> Result<(), Boo
                 policy: rt.checkpoint_policy,
                 witness: rt.witness.clone(),
                 pools: rt.spaces.pools().clone(),
-                key_change: KeyChange::from_env(),
+                key_change: key_change_from_env(),
             }));
             workers.push(Arc::new(CommandlogAttest::new(
                 signer.clone(),
@@ -661,7 +661,7 @@ fn security_stream_workers(rt: &Runtime, census: &mut Census) {
     // separation: see `workers::SecEventCheckpoint`.
     match (rt.security_checkpoint, rt.secdrain.checkpointer()) {
         (true, Some(checkpointer)) => workers.push(Arc::new(SecEventCheckpoint {
-            checkpointer,
+            checkpointer: checkpointer.with_key_change(key_change_from_env()),
             tick: Duration::from_secs(60),
         })),
         (true, None) => disabled.push((

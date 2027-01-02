@@ -11,7 +11,9 @@
 //!
 //! The two checkpoint workers and `std.deployment.checkpointKeys` read it.
 
-use ordo_commandlog::SpaceId;
+use std::time::Duration;
+
+use ordo_commandlog::{CheckpointVerifier, SpaceId};
 use ordo_exec::route::PoolResolver;
 use ordo_exec::secevent::{self, PgSecurityStore};
 use ordo_exec::undo::{self, Db};
@@ -30,6 +32,14 @@ impl Log {
         match self {
             Log::Command => "command",
             Log::Security => "security",
+        }
+    }
+
+    /// What the name of its [`KeyChange`] row begins with.
+    fn schedule(self) -> &'static str {
+        match self {
+            Log::Command => "commandlog.key-change:",
+            Log::Security => "secevent.key-change:",
         }
     }
 
@@ -59,6 +69,88 @@ pub struct KeyNeeds {
     pub needs: Vec<Need>,
     /// Each a database, or a log in one, with why it was not read.
     pub unread: Vec<String>,
+}
+
+/// How a walk over every database goes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Walk {
+    /// Waited between two databases.
+    pub pause: Duration,
+    /// When to stop, for a caller that someone waits for. What was not read
+    /// by then is in [`KeyNeeds::unread`].
+    pub until: Option<tokio::time::Instant>,
+}
+
+impl Walk {
+    /// `work`'s answer, or `None` if the walk has to stop first.
+    async fn within<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        match self.until {
+            Some(at) => tokio::time::timeout_at(at, work).await.ok(),
+            None => Some(work.await),
+        }
+    }
+}
+
+/// The pass that lets an earlier key go: each log that needs one is signed by
+/// the current key, the quiet ones included.
+///
+/// **One server takes it, and a new leader does not start over.** It is a row
+/// of `$schedules` like every other pass, named after the keys accepted. So a
+/// changed key or list is due right away, whichever server is first.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyChange {
+    /// `ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS`: between two databases while
+    /// they are looked at, and between two spaces while they are signed.
+    pub pause: Duration,
+    /// `ORDO_CHECKPOINT_KEY_CHANGE_SECS`: how often to look again while an
+    /// earlier key is accepted. A space could not be reached, or was put back
+    /// from a backup.
+    pub every: Duration,
+}
+
+/// A [`KeyChange`] pass this server took.
+pub struct Taken {
+    name: String,
+    next: i64,
+}
+
+impl KeyChange {
+    pub fn new(pause: Duration, every: Duration) -> KeyChange {
+        KeyChange { pause, every }
+    }
+
+    /// Take the pass over `log` if it is due. With no earlier key accepted it
+    /// is due once: there is nothing to sign, only spaces to name that need a
+    /// key nobody listed.
+    pub async fn take(
+        &self,
+        control: &Pool,
+        log: Log,
+        keys: &CheckpointVerifier,
+        now: u64,
+    ) -> Result<Option<Taken>, PoolError> {
+        /// As good as never, and no overflow.
+        const ONCE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+        let ids = keys.key_ids();
+        let every = if ids.len() > 1 { self.every } else { ONCE };
+        let (now, every) = (now as i64, every.as_secs() as i64);
+        let name = format!("{}{}", log.schedule(), ids.join(","));
+        let tx = control
+            .begin_for(ordo_exec::OpClass::AddressedWrite)
+            .await?;
+        tx.schedule(&name, now).await?;
+        let taken = tx.claim_schedule(&name, now, every).await?;
+        tx.commit().await?;
+        let next = now + every;
+        Ok(taken.then_some(Taken { name, next }))
+    }
+
+    /// Hand back a pass that was stopped part way, for the next leader.
+    pub async fn give_back(control: &Pool, taken: Taken, now: u64) -> Result<(), PoolError> {
+        control
+            .give_back_schedule(&taken.name, taken.next, now as i64)
+            .await
+    }
 }
 
 /// What the command logs in `pool` need besides `current`.
@@ -101,22 +193,48 @@ pub async fn security_streams(pool: &Pool, current: &str) -> Result<Vec<Need>, P
 
 /// `log`'s needs in every database of the deployment. `current` is the id of
 /// the key that signs it now; with none, every checkpoint's key is needed.
+///
+/// One database at a time, and a few small reads for each log in it.
 pub async fn everywhere(
     control: &Pool,
     pools: &dyn PoolResolver,
     log: Log,
     current: Option<&str>,
+    walk: Walk,
 ) -> KeyNeeds {
     let mut out = KeyNeeds::default();
     let current = current.unwrap_or_default();
-    for (label, pool) in crate::secdrain::databases(control, pools, &mut out.unread).await {
-        let found = match log {
-            Log::Command => command_logs(&pool, current).await,
-            Log::Security => security_streams(&pool, current).await,
-        };
+    let mut unread = Vec::new();
+    let listed = walk.within(crate::secdrain::databases(control, pools, &mut unread));
+    let Some(databases) = listed.await else {
+        out.unread
+            .push("no database was read: they could not all be opened in time".into());
+        return out;
+    };
+    out.unread = unread;
+    let all = databases.len();
+    for (read, (label, pool)) in databases.into_iter().enumerate() {
+        if read > 0 && !walk.pause.is_zero() {
+            tokio::time::sleep(walk.pause).await;
+        }
+        let found = walk
+            .within(async {
+                match log {
+                    Log::Command => command_logs(&pool, current).await,
+                    Log::Security => security_streams(&pool, current).await,
+                }
+            })
+            .await;
         match found {
-            Ok(needs) => out.needs.extend(needs),
-            Err(e) => out.unread.push(format!("{label}: {e}")),
+            Some(Ok(needs)) => out.needs.extend(needs),
+            Some(Err(e)) => out.unread.push(format!("{label}: {e}")),
+            None => {
+                out.unread.push(format!(
+                    "{} of {all} databases, from {label} on, were not read in time",
+                    all - read
+                ));
+                break;
+            }
         }
     }
     out

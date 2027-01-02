@@ -182,6 +182,7 @@ std.deployment.routineRun default=owner door=owner read touch=strict lent=false 
 std.deployment.planRevert default=owner door=owner deleting-tenant touch=standard+high+strict lent=false paused=false
 std.deployment.revertGroup default=owner door=owner deleting-tenant touch=standard+high+strict lent=false paused=false
 std.deployment.replayDeadLetters default=owner door=owner deploying touch=high+strict lent=false paused=false
+std.deployment.checkpointKeys default=owner door=owner read touch=strict lent=false paused=false
 std.deployment.tenants default=owner door=owner read touch=strict lent=false paused=false
 std.deployment.settings default=owner door=owner read touch=strict lent=false paused=false
 std.deployment.quotas default=owner door=owner read touch=strict lent=false paused=false

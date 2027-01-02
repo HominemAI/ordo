@@ -80,6 +80,118 @@ A checkpoint is verified exactly like a layer-1 pin: obtain the public key, reco
 
 Checkpoint distribution (webhook, WORM storage, OpenTimestamps, etc.) is layer-2 and not part of this core contract. Checkpoints exist to let a client that stopped calling resume verification, or to feed an auditor who never called the platform at all.
 
+### Changing the key that signs checkpoints
+
+Before the change, note the old key's id and public key: `ORDO_CHECKPOINT_KEY_ID`
+and `ORDO_CHECKPOINT_PUBKEY`. `ordo checkpoint` prints both when it signs. Then,
+in one change to the deployment's settings:
+
+1. Set `ORDO_CHECKPOINT_KEY` to the new seed, `ORDO_CHECKPOINT_KEY_ID` to a new
+   id and `ORDO_CHECKPOINT_PUBKEY` to the new public key.
+2. Add the old key to `ORDO_CHECKPOINT_EARLIER_PUBKEYS`, as
+   `<key id>:<public key hex>`. Separate several with commas.
+3. Restart.
+
+Without step 2 a space that has a checkpoint is refused its next one, and the
+refusal names the key and the setting.
+
+Then, straight away:
+
+4. Let the server go over every space. It starts within a minute of the restart
+   when it holds the signing key. Each log an earlier key signed gets one new
+   entry that says the key changed, signed by the new key. Quiet spaces get it
+   too. Where the server holds no key, run `ordo checkpoint --direct --space
+   <id>` with the new key for each space step 5 lists.
+5. Run `ordo checkpoint --keys --host <url> --home <space>`. It lists every
+   command log and security stream the server still needs an earlier key for,
+   every one it refuses to sign because of an entry nobody vouches for, and every
+   database it could not read. It exits 0 when there is none and every database
+   was looked at since the keys changed, tenants added since and databases put
+   back with `ordo restore --record` included. It answers with what the server
+   found in step 4, and says when that was. With no old key listed, and none
+   before, it says that there is nothing to do and exits 0. To look at one space now, add
+   `--space <id> --fresh`.
+6. Remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
+
+**For the security log, step 6 has a cost.** The server can then read no marker
+the old key signed. Someone who can write to the database can delete the new
+key's markers and the end of the stream. What is left ends in markers the server
+cannot read, and it passes over those: it signs the shorter stream, and reports
+no missing entries. While the old key is listed, the same deletion is refused as
+long as one of its markers is above the new end.
+
+**Nothing the old key signed is signed again.** The new entry names the old
+key's last checkpoint, and the one a pruned log begins at. Both stay as they
+were. A new key that could restate the past would have authority over the old
+record.
+
+- **Keep the old public key in your own records, for good.** A clean step 5
+  means the server can sign on without it. Checking an old checkpoint or
+  a proof exported before the change still needs it. Pass both keys to
+  `ordo verify`, as below, or to `ordo-verify-proof`, as `--key` and `--key-id`
+  repeated in order.
+- **Do steps 4 to 6 at once if the old seed leaked.** While that key is listed,
+  whoever has the seed and can write to the databases can cut or rewrite a log
+  and make a checkpoint this deployment accepts. The new key then signs on from
+  it, and removing the old key later does not undo that. The copies of command
+  log checkpoints in the control database catch this unless they are rewritten
+  too. The security log has no such copy.
+- **Give every key an id of its own.** A new key under the old key's id is not
+  the same key: step 5 then lists that id as still needed, and the log is not
+  signed.
+- **One server does step 4**, whichever leads. It looks right after the start,
+  at 8 databases at a time (`ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE`). After a
+  restart or under another leader it goes on where it stopped. A log that could
+  not be signed is tried again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS` (1 hour)
+  while an old key is listed. With no old key listed it does not look at all.
+- **Only step 6 waits for step 4.** While the old key is listed, signing,
+  pruning, attestations and `ordo verify` go on as before, for the logs that
+  were not reached yet too. Nobody who uses an app waits for it. A log is read
+  before it is locked, and writes to it wait only while the entry and its
+  signature are written.
+- **A tenant's owner can see that its space is done**, with
+  `std.space.attestation` ("Reading it back", below).
+- **A signature refused for an entry this deployment did not write.** Before a
+  log is signed, each checkpoint that a new key-change entry names must be stored
+  and must verify under a listed key. Otherwise the log is not signed, and the
+  refusal names the checkpoint. If the entry is yours, list the key that signed
+  that checkpoint. If not, someone wrote to your database: restore it to before
+  that entry, then run `ordo restore --record`. Attestations of that log stop
+  too, for the same reason. Step 5 lists it as `REFUSED`, whatever its keys.
+- **That check begins with the first checkpoint this version signs.** A
+  checkpoint that an earlier version signed stands as it is: nobody looked for
+  such an entry below it.
+- **If you remove the old key too early**, the server starts. Each space that
+  still needs the key is refused its next checkpoint until you list it again.
+  Step 5 names those spaces.
+- **The old public key only verifies.** The old seed is not needed again. Destroy it.
+- **Pruning at an old key's checkpoint.** While the old key is listed, pruning
+  works as before. After it is removed, a cut still works at the checkpoint the
+  new entry names. A cut at any older checkpoint of that key is refused, and the
+  refusal names the key. Wait, and the cut moves on to a named or newer
+  checkpoint as the log ages. To cut sooner, pass the key with
+  `ordo prune --key-id <old id> --public-key <old hex>`. The log then begins at
+  that checkpoint, so pass the key again on the next prune. A refused prune
+  deletes nothing.
+- **With several replicas**, one that has not restarted yet refuses to sign over
+  the new key's checkpoint. It works again when it restarts. Nothing is lost.
+- **Give each key an id of its own.** An id listed twice, or equal to the
+  current one, refuses the start, and the refusal names the setting. This holds
+  for the security key made at first boot too. An id with a comma in it cannot be
+  listed. Spaces around an id are ignored. Two different keys given under one id,
+  by flags or to `ordo prune`, are refused too.
+- **A key that is not listed is refused**, on signing, on pruning and by
+  `ordo verify`. On the command log, Ordo never passes over a checkpoint it
+  cannot check. The security log has one exception, below.
+- **Receivers of attestations** need the new public key from the day of the change.
+
+`ordo verify` reads the same settings. Elsewhere, pass both keys. The flags
+repeat and pair up in order:
+
+```
+ordo verify --direct --space spc_7kq --key-id chk-2027 --public-key <new hex> --key-id chk-2026 --public-key <old hex>
+```
+
 ---
 
 ## Reverting a Write
@@ -270,6 +382,30 @@ the new key retroactive authority over the old record, exactly the property
 the separate key exists to deny. Keep the old public key as long as you keep
 the markers it signed; it verifies history and can sign nothing.
 
+**Name the old key to the deployment too**, in
+`ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS`, as `<key id>:<public key hex>`,
+separated by commas. The deployment checks the last marker before it signs the
+next one. Without the old key it refuses to sign a stream that was pruned, or
+one with no entry since the last marker. This holds for a key made at first boot
+that you replace with your own: its pair is in the boot log and on
+`/health/deep`. `ordo verify` reads the same setting when no key flag is given.
+The steps are those of "Changing the key that signs checkpoints" above, with
+the `ORDO_SECURITY_` settings and `ordo checkpoint --direct --security`.
+
+**Each stream gets one entry for the change**, `security-checkpoint-key-changed`.
+It names the old key's last marker, and the one a pruned stream begins at. The
+new key signs that entry, so a quiet stream stops needing the old key too. The
+entry is written only after those markers verified under the old key. An old
+marker that no such entry names still needs its own key.
+
+**A marker above the last stored entry that does not verify is passed over.**
+The security log then signs the shorter stream. It happens when entries were
+removed from the end and the marker over them is by a key that is not listed,
+or is not genuine. With the old key listed, the same stream is refused and the
+missing entries are reported. This is one more reason to run step 5 before you
+remove the key, and step 6 says what it means afterwards. `ordo verify` with only the new key prints a note that the
+marker's key was not supplied.
+
 ### What signs the marker
 
 A deployment with `ORDO_SECURITY_CHECKPOINT_KEY` set signs a marker at the head
@@ -388,6 +524,23 @@ nothing is signed and `std.space.attestTo` is not offered.
 - A tenant whose database does not answer is set aside and tried again, and
   the other tenants go on. `/health/deep` names it under `commandlog.attest`,
   in `not_done`.
+- Attestations stop wherever checkpoints are refused. The log is checked from
+  its newest checkpoint or attestation before each signature, and it is not
+  signed when a checkpoint is by an earlier key that is not listed, when its
+  entries do not verify, when a restore went back past a checkpoint and was not
+  recorded, or when an entry
+  names a checkpoint nobody vouches for. Before this release, attestations
+  went on. The tenant is set aside, `not_done` has the reason, and signing goes
+  on once the log is put right.
+- Each signature reads the entries since the last one, and not the whole log.
+  So its cost does not grow with the log.
+- A log with neither is read in full before its first attestation. That read has
+  to end within `ORDO_ATTEST_DATABASE_WAIT_SECS` (20 s, 600 at most), and it
+  starts over at each try. A release build on a laptop read about 80,000 small
+  entries a second. For a longer log, sign a checkpoint once with
+  `ordo checkpoint --direct --space <id>`. That has no such limit, and the
+  attestation then starts there. Writes to that log wait while it runs. Raising
+  the setting works too, up to what is read in 600 s.
 - A delivery that waits for a tenant's database is tried again after 2, 4, 8
   seconds and on, up to 15 minutes (`ORDO_ATTEST_DATABASE_RETRY_MAX_SECS`).
   This uses up none of its attempts. After 1 day
@@ -417,7 +570,24 @@ Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.
 
 - `std.space.attestation` shows the destination that is set, its key id, when
   it was set, `watchingFrom`, and how many deliveries gave up. It never shows
-  the secret. With no destination, every field but `deadLetters` is null.
+  the secret. With no destination, those fields but `deadLetters` are null.
+- It also shows which key signs the space's log: `signingKeyId` now, and
+  `signedBy`, `signedUpto` and `signedAt` of the newest signature, which is
+  checked for the answer. So a tenant sees for itself that a new key is in place
+  and works. `keyChange` is one of:
+  - `linked`: the new key signed the entry that names what the old one signed, at
+    `linkedUpto` and `linkedAt`. The entry and the signature are checked for the
+    answer.
+  - `none`: no old key signed anything the log still needs, so there is nothing
+    to link.
+  - `waiting`: `earlierKeyIds` are still needed, and the server has not come to
+    this space. Nothing waits for it.
+  - `retrying`: the server looked at `keyChangeLookedAt` and could not link the
+    log. It tries again within the hour.
+  - `keyNotListed`: `earlierKeyIds` signed the log and the deployment owner has
+    not listed one of them, so the server cannot link it.
+  - `noKey`: this server has no key for the command log, so it signs nothing.
+  - `unavailable`: a database did not answer just now. Ask again.
 - `std.space.attestTo` with no `destination` removes it. Deliveries still
   waiting for it are dropped, and the removal is recorded in the tenant's
   security stream as `attestation_destination_removed`. With nothing set, the

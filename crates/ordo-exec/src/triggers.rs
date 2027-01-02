@@ -136,10 +136,15 @@ pub fn classify(kind: CommandKind, actor: &Actor, correlation: &str) -> BTreeSet
 }
 
 /// Every event an appended group raises, in the group's own command order.
+///
+/// None for a checkpoint that a key-change entry names: that is the log's own
+/// record about its signing key, and a routine on `*.*.written` must not run
+/// for it.
 pub fn events_of(group: &CommandGroup) -> Vec<Event> {
     group
         .commands
         .iter()
+        .filter(|c| c.entity != crate::undo::CHECKPOINTS)
         .map(|c| Event {
             space: c.space.clone(),
             entity: c.entity.clone(),

@@ -148,19 +148,26 @@ pub fn verify_attestation(
         }
     }
 
+    if Timestamp(at) == ordo_commandlog::Checkpoint::PIN_TIME {
+        findings.push(crate::Finding {
+            step: "signature",
+            detail: crate::proof::A_PIN.into(),
+        });
+    }
+
     if let Some(trusted) = trusted {
-        if key_id != trusted.key_id() {
+        if !trusted.holds(&key_id) {
             findings.push(crate::Finding {
                 step: "signature",
                 detail: format!(
                     "this attestation is signed by key `{key_id}` and you supplied `{}`. A \
                      record signed by a key you do not trust is not evidence.",
-                    trusted.key_id()
+                    trusted.key_ids().join("`, `")
                 ),
             });
         } else {
             match v["signature"].as_str().and_then(unhex) {
-                Some(sig) if trusted.verify(&rebuilt, &sig) => {}
+                Some(sig) if trusted.verify_named(&key_id, &rebuilt, &sig) => {}
                 Some(_) => findings.push(crate::Finding {
                     step: "signature",
                     detail: format!("the signature does not verify under key `{key_id}`"),

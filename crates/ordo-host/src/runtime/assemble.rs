@@ -17,8 +17,8 @@ use crate::serve::PlatformState;
 use super::access::SwappableAccess;
 use super::blob::{blob_needed, SharedSigner};
 use super::config::{
-    store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding, BlobRouting, BootRefusal,
-    RuntimeConfig,
+    earlier_keys, store_pool_config, temporary_passwords_from, AuthConfig, BlobBinding,
+    BlobRouting, BootRefusal, RuntimeConfig,
 };
 use super::credentials::{
     bucket_credentials_for_routing, buckets_wired, platform_specs, tenant_credentials,
@@ -373,6 +373,23 @@ async fn assemble_program(
         signer_for_workers,
         attest,
     } = attestation(&pool, checkpoint);
+    let log_keys = crate::command_log_ops::LogKeys {
+        earlier: earlier_keys(
+            ordo_commandlog::sign::EARLIER_PUBKEYS_ENV,
+            ordo_env::text("ORDO_CHECKPOINT_KEY_ID").as_deref(),
+        )?,
+        security_earlier: !earlier_keys(
+            ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV,
+            ordo_env::text(ordo_secevent::SECURITY_KEY_ID_ENV).as_deref(),
+        )?
+        .is_empty(),
+        within: crate::settings_declared::CHECKPOINT_KEYS.read_duration()?,
+        command: signer_for_workers
+            .as_deref()
+            .map(|s| s.verifier())
+            .or_else(prune_verifier),
+        security: secdrain.checkpoint_verifier(),
+    };
 
     // **Reconciliation at boot** (17aa). Before the drain starts and before
     // anything is served, each space this boot knows the name of has its
@@ -447,6 +464,7 @@ async fn assemble_program(
             member_wiring(&boot, &cfg.auth, cfg.token_secret, &access, &revocations).await?,
         ),
         prune_verifier: prune_verifier(),
+        log_keys,
     })
     .await?;
 
@@ -1779,7 +1797,19 @@ async fn start_security_drain(
                 key.published()
             );
             cfg.security_checkpoint = true;
-            crate::secdrain::CheckpointSigner::Resolved(key.signer, key.source.word())
+            // A set key carries its earlier keys already; the made one is
+            // given them here, for a deployment that set a key before.
+            let signer = match key.source {
+                crate::security_key::KeySource::Set => key.signer,
+                _ => {
+                    let earlier = earlier_keys(
+                        ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV,
+                        Some(ordo_commandlog::Signer::key_id(&key.signer)),
+                    )?;
+                    key.signer.with_earlier(earlier)
+                }
+            };
+            crate::secdrain::CheckpointSigner::Resolved(Arc::new(signer), key.source.word())
         }
         Err(e) => {
             eprintln!("  security checkpoints are off: {e}");

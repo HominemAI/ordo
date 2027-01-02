@@ -85,7 +85,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ordo_commandlog::{Ed25519Signer, Timestamp};
+use ordo_commandlog::{CheckpointVerifier, Ed25519Signer, Timestamp};
 use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::secevent::PgSecurityStore;
 use ordo_exec::{Pool, PoolError};
@@ -376,9 +376,17 @@ pub struct SecurityDrain {
     /// handed to the supervisor. **Not** gated on `retain`: see
     /// [`SecurityDrain::checkpointer`].
     checkpointer: Option<Checkpointer>,
+    /// What verifies the markers signed here, the earlier keys too.
+    verifier: Option<CheckpointVerifier>,
 }
 
 impl SecurityDrain {
+    /// What verifies the markers this process signs, with the earlier keys it
+    /// accepts. `None` when nothing signs them.
+    pub fn checkpoint_verifier(&self) -> Option<CheckpointVerifier> {
+        self.verifier.clone()
+    }
+
     /// Start draining `recorder` into `pool`'s `$secevents`.
     ///
     /// Retention is enabled only when the deployment has set
@@ -457,6 +465,7 @@ impl SecurityDrain {
                 source,
             ));
         }
+        let verifier = signing.as_ref().map(|s| s.verifier());
         let retain = cfg.retain && signing.is_some();
         if !retain {
             let why = match (&cfg.retain, &why_no_key) {
@@ -534,6 +543,11 @@ impl SecurityDrain {
                 health: health.clone(),
                 signer: s.clone(),
                 period: cfg.checkpoint_tick,
+                key_change: crate::key_needs::KeyChange::new(
+                    Duration::ZERO,
+                    cfg.checkpoint_tick,
+                    1,
+                ),
             }),
             _ => None,
         };
@@ -561,6 +575,7 @@ impl SecurityDrain {
             task: Some(task),
             retainer,
             checkpointer,
+            verifier,
         })
     }
 
@@ -785,6 +800,7 @@ pub struct Checkpointer {
     health: Arc<DrainHealth>,
     signer: Arc<Ed25519Signer>,
     period: Duration,
+    key_change: crate::key_needs::KeyChange,
 }
 
 impl Checkpointer {
@@ -808,14 +824,59 @@ impl Checkpointer {
             health,
             signer,
             period,
+            key_change: crate::key_needs::KeyChange::new(Duration::ZERO, period, 1),
         }
+    }
+
+    /// The same checkpointer, its key-change pass paced by the settings.
+    pub fn with_key_change(mut self, key_change: crate::key_needs::KeyChange) -> Checkpointer {
+        self.key_change = key_change;
+        self
     }
 
     /// Claim the checkpoint tick and, if this replica won it, sign every
     /// scope's head. `None` is "not due, or another replica claimed it";
     /// `Some(n)` is markers signed.
     pub async fn pass(&self, at: u64) -> Result<Option<u64>, PoolError> {
-        checkpoint_once(
+        self.pass_until(at, std::future::pending())
+            .await
+            .map(|(signed, _)| signed)
+    }
+
+    /// [`pass`](Self::pass), for a caller that may have to stop, and whether
+    /// there is more to do at once.
+    ///
+    /// Before the schedule is asked, a round of
+    /// [`KeyChange`](crate::key_needs::KeyChange): while an earlier key is
+    /// accepted it signs every stream that still needs it, so a changed key
+    /// does not wait an hour. `stopped` ends it part way.
+    pub async fn pass_until(
+        &self,
+        at: u64,
+        stopped: impl std::future::Future<Output = ()>,
+    ) -> Result<(Option<u64>, bool), PoolError> {
+        let signing = crate::key_needs::Signing::Security {
+            signer: self.signer.as_ref(),
+        };
+        let pools = self.router.pools.as_ref();
+        let round = self
+            .key_change
+            .round(&self.pool, pools, signing, at, stopped)
+            .await?;
+        for line in &round.said {
+            eprintln!("worker secevent.checkpoint: {line}");
+        }
+        let changed = (round.signed > 0).then(|| {
+            let sweep = CheckpointSweep {
+                signed: round.signed,
+                ..CheckpointSweep::default()
+            };
+            swept(&self.metrics, &self.health, sweep)
+        });
+        if round.stopped {
+            return Ok((changed, false));
+        }
+        let due = checkpoint_once(
             &self.pool,
             &self.router,
             &self.metrics,
@@ -824,7 +885,12 @@ impl Checkpointer {
             self.period,
             at,
         )
-        .await
+        .await?;
+        let signed = match (changed, due) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
+        Ok((signed, round.more))
     }
 }
 
@@ -841,6 +907,11 @@ async fn checkpoint_once(
         return Ok(None);
     }
     let sweep = checkpoint_everywhere(pool, router.pools.as_ref(), signer, Timestamp(at)).await;
+    Ok(Some(swept(metrics, health, sweep)))
+}
+
+/// Count what a sweep signed and keep its note. Answers the markers signed.
+fn swept(metrics: &Metrics, health: &DrainHealth, sweep: CheckpointSweep) -> u64 {
     if sweep.signed > 0 {
         health
             .checkpointed
@@ -858,7 +929,7 @@ async fn checkpoint_once(
     } else if sweep.signed > 0 {
         *health.checkpoint_note.lock().expect("drain health") = None;
     }
-    Ok(Some(sweep.signed))
+    sweep.signed
 }
 
 /// What one checkpoint pass over every database did.
@@ -946,7 +1017,7 @@ pub async fn checkpoint_everywhere(
 /// deployment's own stream. A target the resolver could not reach is
 /// recorded in `notes` rather than skipped, because a pass that left a
 /// database out silently would report work it did not do.
-async fn databases(
+pub(crate) async fn databases(
     control: &Pool,
     pools: &dyn PoolResolver,
     notes: &mut Vec<String>,

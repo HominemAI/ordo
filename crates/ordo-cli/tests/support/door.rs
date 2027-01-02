@@ -146,6 +146,7 @@ pub async fn serve_listening(target_db: &str, served: Option<&[&str]>) -> std::n
         ),
         pipeline: None,
         verifier: None,
+        log_keys: Default::default(),
         stream: None,
         // The logs these tests write are dated by the real clock.
         now: Arc::new(ordo_host::runtime::now_secs),

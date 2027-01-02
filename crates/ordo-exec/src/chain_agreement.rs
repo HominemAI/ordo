@@ -165,8 +165,23 @@ pub async fn are_current(
         .collect()
 }
 
+/// Every value of `column` in `table`, in order, 1 index probe for each. A
+/// `SELECT DISTINCT` reads the whole log to answer the 1 or 2 names in it.
+/// `column` comes first in the table's key.
+pub(crate) fn distinct_sql(table: &str, column: &str) -> String {
+    format!(
+        "WITH RECURSIVE v AS ( \
+           (SELECT \"{column}\" AS n FROM \"{table}\" ORDER BY \"{column}\" LIMIT 1) \
+           UNION ALL \
+           SELECT (SELECT \"{column}\" FROM \"{table}\" WHERE \"{column}\" > v.n \
+                   ORDER BY \"{column}\" LIMIT 1) \
+           FROM v WHERE v.n IS NOT NULL) \
+         SELECT n FROM v WHERE n IS NOT NULL"
+    )
+}
+
 /// The chain's lowest stored index, or `None` on an empty chain.
-async fn first_stored(db: Db<'_>, space: &SpaceId) -> Result<Option<u64>, PoolError> {
+pub(crate) async fn first_stored(db: Db<'_>, space: &SpaceId) -> Result<Option<u64>, PoolError> {
     let rows = db
         .rows(&format!(
             "SELECT \"idx\" FROM \"$commandlog\" WHERE \"space\" = {} ORDER BY \"idx\" LIMIT 1",

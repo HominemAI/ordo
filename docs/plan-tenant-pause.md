@@ -139,6 +139,7 @@ settings {
 |---|---|---|
 | `triggers.drain`, `triggers.batch`, `triggers.runner`, `triggers.clock` | skip the tenant; listeners hold their position, batches hold, clock ticks are skipped and recorded, in-flight runs finish | nothing new happens inside; nothing is lost |
 | `commandlog.checkpoint`, `commandlog.attest`, `attest.deliver` | run | they secure history already written; a paused chain has no new entries and the workers idle. This covers a tenant's own destination (`std.space.attestTo`) too |
+| the pass after a changed signing key, in `commandlog.checkpoint` and `secevent.checkpoint` | runs | it writes 1 entry on each log that names what the earlier key signed, and signs it. The entry is the log's own record: it changes no row of the tenant and no routine runs for it. Without it, a paused tenant would keep the earlier key needed |
 | `secevent.drain`, `secevent.checkpoint`, `secevent.retain` | run | the pause, every refusal and the resume are events |
 | `commandlog.prune` | runs | retention is a policy on time, and a pause is not a reason to keep more or less |
 | `keys.reseal` | runs | key hygiene does not wait |

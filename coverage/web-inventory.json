@@ -240,6 +240,8 @@
     "crates/ordo-exec/src/export.rs",
     "crates/ordo-exec/src/faulty.rs",
     "crates/ordo-exec/src/import.rs",
+    "crates/ordo-exec/src/key_change.rs",
+    "crates/ordo-exec/src/key_looks.rs",
     "crates/ordo-exec/src/lib.rs",
     "crates/ordo-exec/src/migrate.rs",
     "crates/ordo-exec/src/orphans.rs",
@@ -587,6 +589,7 @@
     "crates/ordo-secstream/src/attest_ops.rs",
     "crates/ordo-secstream/src/attestdrain.rs",
     "crates/ordo-secstream/src/boot_record.rs",
+    "crates/ordo-secstream/src/key_needs.rs",
     "crates/ordo-secstream/src/lib.rs",
     "crates/ordo-secstream/src/secdrain.rs",
     "crates/ordo-secstream/src/security_record.rs",
@@ -2772,6 +2775,13 @@
       "expression": "std.deployment.replayDeadLetters",
       "symbol": "REPLAY_DEAD_LETTERS",
       "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.replayDeadLetters"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.checkpointKeys",
+      "symbol": "CHECKPOINT_KEYS",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.checkpointKeys"
     },
     {
       "kind": "operation-candidate",

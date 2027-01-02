@@ -140,7 +140,18 @@ fn run(args: &[String]) -> i32 {
     }
 }
 
-type Flags = std::collections::BTreeMap<String, String>;
+#[derive(Default)]
+struct Flags {
+    named: std::collections::BTreeMap<String, String>,
+    keys: Vec<String>,
+    key_ids: Vec<String>,
+}
+
+impl Flags {
+    fn get(&self, name: &str) -> Option<&String> {
+        self.named.get(name)
+    }
+}
 
 /// Strict: an unknown flag is a usage error, never something ignored. A
 /// typo'd `--ky` that silently verified structure-only, and printed
@@ -148,18 +159,24 @@ type Flags = std::collections::BTreeMap<String, String>;
 /// tool has available to it.
 fn parse(args: &[String]) -> Result<Flags, String> {
     const KNOWN: &[&str] = &["--file", "--key", "--key-id", "--head", "--space", "--url"];
-    let mut out = Flags::new();
+    let mut out = Flags::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "-" {
-            out.insert("--file".into(), "-".into());
+            out.named.insert("--file".into(), "-".into());
             continue;
         }
         if !KNOWN.contains(&a.as_str()) {
             return Err(format!("unknown flag `{a}`"));
         }
         let v = it.next().ok_or_else(|| format!("`{a}` needs a value"))?;
-        out.insert(a.clone(), v.clone());
+        match a.as_str() {
+            "--key" => out.keys.push(v.clone()),
+            "--key-id" => out.key_ids.push(v.clone()),
+            _ => {
+                out.named.insert(a.clone(), v.clone());
+            }
+        }
     }
     Ok(out)
 }
@@ -177,18 +194,25 @@ fn read_input(flags: &Flags) -> Result<String, String> {
     }
 }
 
+/// The keys given, as one verifier. Each pair is one key: a proof can hold
+/// records from both sides of a change of the signing key.
 fn trusted_key(flags: &Flags) -> Result<Option<CheckpointVerifier>, String> {
-    match (flags.get("--key"), flags.get("--key-id")) {
-        (None, None) => Ok(None),
-        (Some(_), None) | (None, Some(_)) => Err(
-            "--key and --key-id go together. A key with no id cannot refuse a record signed \
-             by a *different* key, which is half of what checking a signature is for."
+    if flags.keys.len() != flags.key_ids.len() {
+        return Err(
+            "--key and --key-id go together, and pair up in order when repeated. A key with no \
+             id cannot refuse a record signed by a *different* key, which is half of what \
+             checking a signature is for."
                 .into(),
-        ),
-        (Some(hex), Some(id)) => CheckpointVerifier::from_public_hex(id, hex)
-            .map(Some)
-            .map_err(|e| format!("--key is not an Ed25519 public key: {e:?}")),
+        );
     }
+    let keys = flags
+        .key_ids
+        .iter()
+        .zip(&flags.keys)
+        .map(|(id, hex)| CheckpointVerifier::from_public_hex(id, hex))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("--key is not an Ed25519 public key: {e:?}"))?;
+    CheckpointVerifier::of(keys).map_err(|e| format!("--key and --key-id: {e}"))
 }
 
 const USAGE: &str = "\
@@ -200,7 +224,8 @@ ordo-verify-proof -- verify an Ordo chain proof or attestation, offline.
 
   --file    the document; `-` or omitted reads stdin
   --key     the Ed25519 public key you trust, 64 hex characters
-  --key-id  its id, which must match the record's
+  --key-id  its id, which must match the record's. Repeat the two, in
+            order, for records from both sides of a key change
   --head    a head you pinned earlier; supplying it is what turns a
             consistency check into a rewrite check
 

@@ -413,9 +413,8 @@ impl Family {
             Family::RevokedMoves => {
                 const OPS: &[OpDecl] = &[
                     version_move(revoked_moves::MOVE_SELF, Granted(revoked_moves::ROLES_ENV))
-                        .deployment_only(&["from", "to", "ordinal", "chosenBy"]),
-                    read(revoked_moves::VERSION_SELF, Manager)
-                        .deployment_only(&["version", "ordinal", "label"]),
+                        .deployment_only(&["chosenBy"]),
+                    read(revoked_moves::VERSION_SELF, Manager),
                 ];
                 OPS
             }

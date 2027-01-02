@@ -140,8 +140,7 @@ impl Internals {
     }
 }
 
-/// The ops whose answers say which layer set a value, or name the program's
-/// version, and the fields that do: the deployment owner's to read and
+/// The ops whose answers say which layer set a value, and the fields that do: the deployment owner's to read and
 /// nobody else's (owner, 2027-01-02). Written out here and not read from
 /// the host's own table, so a row dropped there fails the sweep.
 const LAYERS: &[(&str, &[&str])] = &[
@@ -155,11 +154,7 @@ const LAYERS: &[(&str, &[&str])] = &[
     ),
     ("std.space.setPasswordSlowdown", SLOWDOWN),
     ("std.space.setLinkPasswordLimits", LIMITS),
-    ("std.space.version", &["version", "ordinal", "label"]),
-    (
-        "std.space.moveOffRevoked",
-        &["from", "to", "ordinal", "chosenBy"],
-    ),
+    ("std.space.moveOffRevoked", &["chosenBy"]),
 ];
 const SOURCES: &[&str] = &[
     "tokenSecsSource",
@@ -216,41 +211,36 @@ pub fn left_out(op: &str, answer: &Answer) -> Option<Vec<String>> {
 }
 
 /// Is `v` what the home space's field holds? The layer that set a value is
-/// named by its word, and the version by what the deployment runs. A missing
-/// field reads as null.
+/// named by its word. A missing field reads as null.
 fn is_its_value(field: &str, v: &Value) -> bool {
     match field {
         "deploymentDefaultSecs" => {
             v.as_u64() == Some(ordo_host::settings_declared::SHARE_LINK_DEFAULT.default())
         }
-        "version" => v.as_str().is_some_and(|s| !s.is_empty()),
-        "ordinal" => v.as_u64() == Some(1),
-        "label" => v.as_str() == Some(HOME_LABEL),
         _ => v
             .as_str()
             .is_some_and(|w| ["deployment", "app", "tenant"].contains(&w)),
     }
 }
 
-/// The label [`super::super::owner_cells`] gives the version the home space
-/// runs, so its field has a value to read.
-pub const HOME_LABEL: &str = "matrix-label";
-
-/// Ops that say what a tenant may choose within, and the field that does:
-/// their owner reads it in the write's answer as in the read's.
-const RANGES: &[(&str, &str)] = &[
+/// Fields beside the layers' that a tenant's owner does read: what they may
+/// choose within, and their program's version (owner, 2027-01-02).
+const SHOWN: &[(&str, &str)] = &[
+    ("std.space.version", "version"),
+    ("std.space.version", "ordinal"),
     ("std.space.admission", "ceiling"),
     ("std.space.setAdmission", "ceiling"),
 ];
 
-/// A range of [`RANGES`] that an answer with rows kept from its tenant.
-pub fn range_kept_back(op: &str, answer: &Answer) -> Option<String> {
-    let (_, field) = RANGES.iter().find(|(name, _)| *name == op)?;
+/// The fields of [`SHOWN`] that an answer with rows kept from its tenant.
+pub fn kept_back(op: &str, answer: &Answer) -> Vec<String> {
     let json = answer.json();
-    let row = json["rows"].as_array()?.first()?;
-    row[field]
-        .is_null()
-        .then(|| format!("{op}: its owner is not told `{field}`"))
+    SHOWN
+        .iter()
+        .filter(|(name, _)| *name == op)
+        .filter(|(_, field)| json["rows"].get(0).is_some_and(|row| row[field].is_null()))
+        .map(|(_, field)| format!("{op}: its owner is not told `{field}`"))
+        .collect()
 }
 
 /// The ops of [`LAYERS`].

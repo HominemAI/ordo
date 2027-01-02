@@ -545,17 +545,13 @@ impl CredentialOps {
             ..Default::default()
         };
         let held = self.tickets.peek(ticket, &want).map_err(ticket_error)?;
+        // Taken is linked to somebody, as `enroll_linked` has it.
         let authenticator = AuthenticatorId(format!("password:{identifier}"));
         let taken = self
-            .credentials
-            .hash_for(identifier)
+            .directory
+            .principal_for(&authenticator)
             .map_err(redeem_unavailable)?
-            .is_some()
-            || self
-                .directory
-                .principal_for(&authenticator)
-                .map_err(redeem_unavailable)?
-                .is_some();
+            .is_some();
         if taken {
             return Err(self.taken_try(ticket, &want, &held));
         }
@@ -567,10 +563,16 @@ impl CredentialOps {
         let Some(principal) = redeemed.principal else {
             return Err(RedeemError::Refused);
         };
+        // A store that fails from here on costs the person nothing: the
+        // ticket is given back, if the store can still be written.
+        let failed = |fault: RedeemError| {
+            let _ = self.tickets.give_back(ticket, spent_at);
+            fault
+        };
         let known = self
             .directory
             .principal(&principal)
-            .map_err(redeem_unavailable)?
+            .map_err(|e| failed(redeem_unavailable(e)))?
             .ok_or(RedeemError::Refused)?;
         let hash = self.hasher.hash(password);
         if !enroll_linked(
@@ -582,7 +584,7 @@ impl CredentialOps {
             Others::Keep,
         )
         .await
-        .map_err(redeem_unavailable)?
+        .map_err(|e| failed(redeem_unavailable(e)))?
         {
             // Somebody chose it between the look and here. The ticket bought
             // nothing, so it is given back and the try counted as any other.

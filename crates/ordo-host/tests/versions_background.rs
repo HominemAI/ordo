@@ -653,11 +653,11 @@ async fn an_idempotency_key_is_honoured_across_one_switch() {
     assert_eq!(other.code(), "idempotency_mismatch", "{}", other.body);
 }
 
-/// **The tenant admin sees whether its version is revoked** (§1.9), and not
-/// which version that is: the name, order number and label are the
-/// deployment owner's to read (owner, 2027-01-02).
+/// **The tenant admin sees its version's label** (§1.9):
+/// `std.space.version` answers the tenant's version, order number, label
+/// and whether it is revoked. A member below manager is refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_tenant_admin_reads_whether_its_version_is_revoked() {
+async fn the_tenant_admin_reads_its_versions_label() {
     let node = boot("ordo_vbg_label").await;
     Versions::on(&node.pool)
         .set_label("0.1.0", Some("spring release"))
@@ -666,10 +666,9 @@ async fn the_tenant_admin_reads_whether_its_version_is_revoked() {
     let a = call(&node, "GET", "/op/std.space.version", SPC_A, "ada", None).await;
     assert_eq!(a.status, 200, "{}", a.body);
     let row = &a.body["rows"][0];
-    for field in ["version", "ordinal", "label"] {
-        assert!(row.get(field).is_none(), "{field}: {row}");
-    }
-    assert_eq!(row["tenant"], SPC_A, "{row}");
+    assert_eq!(row["version"], "0.1.0", "{row}");
+    assert_eq!(row["ordinal"], 1, "{row}");
+    assert_eq!(row["label"], "spring release", "{row}");
     assert_eq!(row["revoked"], false, "{row}");
     // The refusal: no member of the tenant.
     let b = call(&node, "GET", "/op/std.space.version", SPC_A, "bo", None).await;

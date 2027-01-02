@@ -258,8 +258,7 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                     eprintln!("{what}: {} {}", answer.status, answer.text());
                 }
                 if actor == "owner" {
-                    v.surprises
-                        .extend(internals::range_kept_back(&op.name, &answer));
+                    v.surprises.extend(internals::kept_back(&op.name, &answer));
                     last = answer.text();
                     saw.push(format!("{}/{}", answer.status, answer.code()));
                     if !shape.contains(&saw[saw.len() - 1].as_str()) {
@@ -382,23 +381,6 @@ fn narrow_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
 fn owner_cells(d: &Deployment, w: &World, v: &mut Verdict) {
     let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
     let specs = internals::specs(&program);
-    // A label on the version that runs, so every field has a value.
-    let admin = w
-        .actor("deployment_admin")
-        .token
-        .clone()
-        .unwrap_or_default();
-    let run = |method: &str, name: &str, sent: serde_json::Value| {
-        let a = actors::op(d, authz_support::HOME, &admin, method, name, &sent);
-        assert_eq!(a.status, 200, "{name}: {}", a.text());
-        a.json()
-    };
-    let here = run("GET", "std.space.version", json!({}));
-    run(
-        "POST",
-        "std.deployment.label",
-        json!({"version": here["rows"][0]["version"], "label": internals::HOME_LABEL}),
-    );
     for name in internals::layered() {
         let op = specs.iter().find(|s| s.name == name).expect("an op's spec");
         let (_, method) = ordo_api::router::method_for(op.kind);
@@ -560,6 +542,18 @@ async fn authorization_matrix() {
 
     guard_every_route_and_op_is_in_the_policy(&w);
 
+    // An expired ticket, which the running host's own sweep removes.
+    let pool = ordo_exec::Pool::connect(authz_support::cfg(&d.db))
+        .await
+        .expect("pool");
+    let expired = r#""$ticket" WHERE "hash" = 'matrix-expired'"#;
+    pool.rows(
+        r#"INSERT INTO "$ticket" ("hash","purpose","issued_at","expires_at")
+           VALUES ('matrix-expired', 'password', 0, 1)"#,
+    )
+    .await
+    .expect("an expired ticket");
+
     let mut v = Verdict::default();
     let hidden = Internals::of(&d, &w, &issuer);
     hidden.sees_a_leak(w.var("T1"), w.var("T2"));
@@ -595,6 +589,12 @@ async fn authorization_matrix() {
 
     narrow_cells(&d, &w, &hidden, &mut v);
     driven_cells(&d, &w, &hidden, &mut v);
+
+    // The sweep runs each minute, and the cells take longer.
+    let left = pool.rows(&format!("SELECT 1 FROM {expired}")).await;
+    if !left.expect("the tickets").is_empty() {
+        v.surprises.push("an expired ticket was not swept".into());
+    }
 
     report(&v);
     assert!(

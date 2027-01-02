@@ -730,10 +730,7 @@ async fn the_give_hands_the_administrator_a_ticket_and_the_person_chooses_their_
     assert_eq!(role[0][0].as_deref(), Some("editor"));
 
     // An identifier somebody holds is refused, and the ticket is not spent.
-    h.ops
-        .credentials
-        .put("taken@example.test", "not-a-real-hash")
-        .unwrap();
+    take(&h, "taken@example.test").await;
     assert_eq!(
         h.ops
             .redeem_password(&ticket, "taken@example.test", "pw")
@@ -762,6 +759,41 @@ async fn the_give_hands_the_administrator_a_ticket_and_the_person_chooses_their_
     );
 }
 
+/// Somebody else signs in with `identifier`.
+async fn take(h: &Harness, identifier: &str) {
+    use ordo_host::credentials::{enroll_linked, Others};
+    let held = enroll_linked(&h.pool, "usr_else", identifier, "x", now(), Others::Keep).await;
+    assert!(held.unwrap(), "{identifier} was free");
+}
+
+/// **A failure of the store costs no ticket, and an unlinked row is no
+/// person.** The ticket whose redemption the store cut short redeems once the
+/// store is back, at an identifier a stopped process left half written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_failure_gives_the_ticket_back_and_an_unlinked_row_is_free() {
+    let h = harness("ordo_cred_give_back", false).await;
+    let (ana, _) = person(&h, "Ana", "ana@example.test", "anas").await;
+    h.ops.credentials.put("left@example.test", "half").unwrap();
+    let ticket = ticket_for(&h, &ana);
+    let rename = |from: &str, to: &str| {
+        let sql = format!(r#"ALTER TABLE "{from}" RENAME TO "{to}""#);
+        let pool = h.pool.clone();
+        async move { pool.rows(&sql).await.expect("renamed") }
+    };
+    rename("$credential", "$credential_away").await;
+    let cut = h
+        .ops
+        .redeem_password(&ticket, "left@example.test", "pw")
+        .await;
+    rename("$credential_away", "$credential").await;
+    assert!(matches!(cut, Err(RedeemError::Unavailable(_))), "{cut:?}");
+    let got = h
+        .ops
+        .redeem_password(&ticket, "left@example.test", "pw")
+        .await;
+    assert_eq!(got.map(|p| p.0), Ok(ana));
+}
+
 /// The answer to a taken identifier with `left` tries left on a ticket the
 /// fixture's owner issued.
 fn taken_with(left: u64, space: &str) -> Result<PrincipalId, RedeemError> {
@@ -781,10 +813,7 @@ fn taken_with(left: u64, space: &str) -> Result<PrincipalId, RedeemError> {
 async fn a_password_ticket_is_spent_by_its_last_taken_identifier() {
     let h = harness("ordo_cred_tries", false).await;
     let space = ordo_conformance::fixture_space().0;
-    h.ops
-        .credentials
-        .put("taken@example.test", "not-a-real-hash")
-        .unwrap();
+    take(&h, "taken@example.test").await;
     for none in ["tkt_nope", &format!("tkt_{}", "a".repeat(64))] {
         for identifier in ["taken@example.test", "free@example.test"] {
             assert_eq!(

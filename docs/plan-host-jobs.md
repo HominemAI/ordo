@@ -68,7 +68,7 @@ Owner, 2026-12-30:
 | `blob.gc` | deletes unreferenced objects | Leader, hourly schedule | per database, per tenant, isolated | deleted files stay in storage (cost, and a deletion promise) | none in the pass. Records each pass in the tenant's security stream. **Second pattern to copy** |
 | `usage.flush` | writes this replica's in-memory usage counts; reloads quotas | All | per tenant row | usage is not billed; quotas go stale | counts are taken out of memory before they are written, so a failed write loses them (F6) |
 | `usage.rollup` | one usage row per tenant per period | Leader, schedule | per tenant, 64 a pass | usage for the period is not rolled up | one tenant's failed read aborts every tenant after it (`ordo-host/src/workers.rs:786-823`), and the pass is not retried until the next period |
-| `auth.ceremony.sweep` | deletes expired sign-in ceremonies | All, 60 s | one statement | a table grows | takes the replica out of traffic today (F5) |
+| `auth.ceremony.sweep` | deletes expired sign-in ceremonies, email counters and tickets | All, 60 s | one statement | a table grows | takes the replica out of traffic today (F5) |
 | `auth.recovery.sweep` | removes passkeys a recovery retired, after the contest window | All, 60 s | per recovery | retired passkeys and their public keys are kept past the window | whether a kept passkey can still sign in is unverified |
 | `accounts.removal`, `registrations.sweep`, `functions.runs.sweep`, mail | removal sweeps and the mail outbox | `registrations.sweep` is Leader; the rest unverified | unverified | deleted accounts' data kept; mail not sent | not read in full: **unverified** |
 

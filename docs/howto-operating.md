@@ -838,14 +838,13 @@ Nothing is exposed by default.
 ### What a tenant is not told
 
 A tenant's owner reads the value in force, their own choice and the range they
-may choose within. Two things go to the deployment owner only (owner,
-2027-01-02):
+may choose within. **Which layer set a value** goes to the deployment owner only
+(owner, 2027-01-02): the deployment, the app or the tenant. A refusal gives a
+tenant the range. It does not name the setting or the `std.deployment.*` op
+behind it; `docs/settings.md` does.
 
-- **Which layer set a value**: the deployment, the app or the tenant. A refusal
-  gives a tenant the range. It does not name the setting or the
-  `std.deployment.*` op behind it; `docs/settings.md` does.
-- **The program's exact version**: `std.space.version` tells a tenant whether
-  its version is revoked, and `std.space.moveOffRevoked` that it moved.
+The program's version is not hidden: it is the app's own. `std.space.version`
+answers a tenant's managers its name, order number and label.
 
 The deployment owner here is a person signed in through Ordo's identity service,
 or a machine key with the `deployment` grant.

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use ordo_identity::principal::PrincipalId;
 use ordo_signin::tickets::{
     redeem, Issuer, MemoryTicketStore, PgTicketStore, Purpose, TicketError, TicketSpec,
-    TicketStore, Tickets, Want, DEFAULT_TTL_SECS, ISSUER_WINDOW_SECS, MAX_TTL_SECS,
+    TicketStore, Tickets, Want, DEFAULT_TTL_SECS, ISSUER_WINDOW_SECS, MAX_TTL_SECS, SWEEP_BATCH,
 };
 
 const T0: u64 = 1_000_000;
@@ -325,7 +325,7 @@ async fn the_pg_store_does_not_spend_a_ticket_for_the_wrong_holder() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pg_sweep_removes_ended_tickets_and_counts_the_unused() {
     let db = "ordo_tickets_sweep";
-    let _pool = prepared(db).await;
+    let pool = prepared(db).await;
     let store: Arc<dyn TicketStore> = Arc::new(PgTicketStore::open(pool_config(db)).expect("s"));
     let (t, clock) = tickets(store);
     let used = t.issue(spec(Purpose::Password)).unwrap();
@@ -334,6 +334,15 @@ async fn the_pg_sweep_removes_ended_tickets_and_counts_the_unused() {
     clock.store(T0 + DEFAULT_TTL_SECS, Ordering::SeqCst);
     assert_eq!(t.sweep().unwrap(), 1);
     assert_eq!(t.sweep().unwrap(), 0);
+    // A backlog goes a batch at a time.
+    pool.rows(&format!(
+        r#"INSERT INTO "$ticket" ("hash","purpose","issued_at","expires_at")
+           SELECT 'h' || n, 'password', 0, 1 FROM generate_series(1, {SWEEP_BATCH} + 1) n"#
+    ))
+    .await
+    .expect("a backlog");
+    assert_eq!(t.sweep().unwrap(), SWEEP_BATCH);
+    assert_eq!(t.sweep().unwrap(), 1);
 }
 
 /// **A declined ticket is spent and listed as declined**, through Postgres:

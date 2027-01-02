@@ -362,10 +362,14 @@ pub trait TicketStore: Send + Sync {
         Err("this ticket store cannot list tickets".into())
     }
 
-    /// Remove every ticket whose life has ended. Returns how many of them
-    /// were never redeemed, which is the count the record names.
+    /// Remove tickets whose life has ended, at most [`SWEEP_BATCH`] a call.
+    /// Returns how many of them were never redeemed, which is the count the
+    /// record names.
     fn sweep(&self, now: u64) -> Result<u64, StoreFault>;
 }
+
+/// Expired tickets one sweep removes at most. The next one takes the rest.
+pub const SWEEP_BATCH: u64 = 10_000;
 
 /// How many characters of a ticket's hash name it in a listing and in a
 /// revocation. Sixteen hex characters are 64 bits: enough that two open
@@ -1327,7 +1331,9 @@ impl TicketStore for PgTicketStore {
 
     fn sweep(&self, now: u64) -> Result<u64, StoreFault> {
         let rows = self.db.sql(&format!(
-            r#"WITH d AS (DELETE FROM "$ticket" WHERE "expires_at" <= {now} RETURNING "redeemed_at")
+            r#"WITH d AS (DELETE FROM "$ticket" WHERE "hash" IN (
+                 SELECT "hash" FROM "$ticket" WHERE "expires_at" <= {now}
+                 LIMIT {SWEEP_BATCH} FOR UPDATE SKIP LOCKED) RETURNING "redeemed_at")
                SELECT COUNT(*) FROM d WHERE "redeemed_at" IS NULL"#
         ))?;
         Ok(rows

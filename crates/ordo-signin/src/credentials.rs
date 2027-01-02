@@ -98,9 +98,8 @@ pub enum Others {
 /// transaction**, only if nobody holds it. `false`: somebody does, and
 /// nothing changed, the person's other passwords included.
 ///
-/// With [`Others::Replace`] a credential no link names counts as absent. It
-/// signs nobody in: a process that stopped between the two writes left it,
-/// before they were one.
+/// A credential no link names counts as absent. It signs nobody in: a
+/// process that stopped between the two writes left it, before they were one.
 pub async fn enroll_linked(
     pool: &Pool,
     principal: &str,
@@ -127,12 +126,12 @@ pub async fn enroll_linked(
                WHERE gone."authenticator" = 'password:' || c."identifier""#
         ))
         .await?;
-        tx.rows(&format!(
-            r#"DELETE FROM "$credential" WHERE "identifier" = {name} AND NOT EXISTS
-                 (SELECT 1 FROM "$authenticator" WHERE "authenticator" = {link})"#
-        ))
-        .await?;
     }
+    tx.rows(&format!(
+        r#"DELETE FROM "$credential" WHERE "identifier" = {name} AND NOT EXISTS
+             (SELECT 1 FROM "$authenticator" WHERE "authenticator" = {link})"#
+    ))
+    .await?;
     for insert in [
         format!(
             r#"INSERT INTO "$credential" ("identifier", "hash", "enrolled_at", "updated_at")

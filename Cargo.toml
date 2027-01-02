@@ -13,6 +13,7 @@ members = [
   "crates/ordo-fault",
   "crates/ordo-env",
   "crates/ordo-identity",
+  "crates/ordo-identity-keys",
   "crates/ordo-identity-service",
   "crates/ordo-commandlog",
   "crates/ordo-secevent",

@@ -1047,7 +1047,7 @@ async fn run_async(root: PathBuf, opts: DevOptions) -> Result<(), String> {
     print_dev_token(addr, &host_rt.token_secret());
     // With an identity service named, the door trusts that one and the
     // developer signs in there.
-    if let Ok(None) = ordo_host::identity_keys::IdentitySettings::from_env() {
+    if let Ok(None) = ordo_host::identity_keys::settings_from_env() {
         print_deployment_token(addr, &issuer);
     }
 

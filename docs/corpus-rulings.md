@@ -13084,3 +13084,13 @@ Task `cmdlog-key-change-stops-checkpoints`. A review at large scale found the ke
 If a tenant desires their space can wait for their pass to be done before continuing on, but ideally it shouldnt be neccesary."
 
 The lead's account, not the owner's words: nothing in the key change may have a boundary in the number of tenants or the length of a log. Active logs link themselves in normal signing and the pass reaches idle ones. A tenant's owner can read that their space is on the new key. A tenant may ask for its own link now; it is never required.
+
+## Op answers: ticket tries, deployment fields, and closing 5 ops (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`.
+
+3. "One first-password ticket lets a tenant owner test any number of sign-in identifiers for "taken". Should a ticket allow only a few tries?" Recommended: 5 tries per ticket as a setting, then the ticket is spent. The owner: "Okay"
+4. "These answers also say which layer set a value (deployment, app or tenant) and the program's exact version. Hide those from everyone but the deployment owner?" The owner: "Yes"
+5. "The app developer cannot close 5 of these ops today (admission, origins, touches, version, recovery policy). Should the access template be able to?" The owner: "Yes"
+
+The lead's account, not the owner's words: "Okay" on 3 is read as agreement with the recommendation. On 4, the value in force and the range a tenant may choose within stay visible. On 5, the default stays as today.

@@ -484,3 +484,46 @@ fn the_deployment_label_answers_with_the_deployments_own_password() {
     );
     assert_eq!(filed.password(OWN_CREDENTIAL), Ok(Some("filed".into())));
 }
+
+/// A tenant database's password, replaced in its file and then in Postgres,
+/// is picked up by the pool that is already open. The server has to ask for
+/// passwords to prove it: CI's does, and a local `trust` socket admits every
+/// connection whatever it is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotated_tenant_password_is_picked_up_from_the_credentials_directory() {
+    use ordo_exec::route::DbCredentials;
+    use std::os::unix::fs::PermissionsExt;
+    let role = "ordo_rotated_reader";
+    let _ = admin().exec(&format!("CREATE ROLE {role} LOGIN"));
+    let set = |p: &str| {
+        admin()
+            .exec(&format!("ALTER ROLE {role} PASSWORD '{p}'"))
+            .expect("the role's password")
+    };
+    let dir = std::env::temp_dir().join(format!("ordo-rotated-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("directory");
+    let file = dir.join("acme");
+    let put = |p: &str| {
+        std::fs::write(&file, p).expect("write");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("0600");
+    };
+    set("first");
+    put("first\n");
+    let credentials = ordo_exec::creds::Dir::open(&dir).expect("opens");
+    let pool = Pool::connect_without_ddl(PoolConfig {
+        db: "postgres".into(),
+        user: role.into(),
+        password: credentials.password("acme").expect("installed"),
+        size: 1,
+        ..PoolConfig::from_env()
+    })
+    .await
+    .expect("the first password");
+
+    put("second\n");
+    set("second");
+    pool.close_idle().await;
+    let rows = pool.rows("SELECT current_user").await.expect("redials");
+    assert_eq!(rows[0][0].as_deref(), Some(role));
+    let _ = std::fs::remove_dir_all(&dir);
+}

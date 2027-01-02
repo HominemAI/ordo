@@ -462,7 +462,9 @@ pub(super) fn with_password_hint(text: &str) -> String {
     if auth {
         format!(
             "{text}\n  set ORDO_PG_PASSWORD (or ORDO_PG_PASSWORD_FILE) if this server requires \
-             one — the pool does not read PGPASSWORD"
+             one. The pool does not read PGPASSWORD. A password in ORDO_PG_PASSWORD is fixed \
+             until a restart; one in ORDO_PG_PASSWORD_FILE is read again when the server \
+             refuses it, so a rotation needs no restart"
         )
     } else {
         text.to_string()

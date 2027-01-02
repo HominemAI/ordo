@@ -374,14 +374,11 @@ pub async fn listen(
     channels: &[&str],
 ) -> Result<(Listener, tokio::sync::mpsc::UnboundedReceiver<Notification>), PoolError> {
     let check = crate::settings::LISTEN_CHECK.checked_duration();
-    let (client, connection) = cfg
-        .pg()
-        .keepalives_idle(check)
+    let mut dial = cfg.pg();
+    dial.keepalives_idle(check)
         .keepalives_interval(check)
-        .keepalives_retries(3)
-        .connect(tokio_postgres::NoTls)
-        .await
-        .map_err(crate::driver_error)?;
+        .keepalives_retries(3);
+    let (client, connection) = cfg.open(dial).await?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     // Each channel is heard on the deployment's own spelling of it
     // (`PoolConfig::channel`) and handed on under its plain name, so a
@@ -584,11 +581,7 @@ impl Leadership {
         // deployments sharing one (`ORDO_PG_SCHEMA`) must each have a
         // leader. `public` keeps the key it always had.
         let key = realm_key(&cfg.channel(realm));
-        let (client, conn) = cfg
-            .connect_config()
-            .connect(tokio_postgres::NoTls)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (client, conn) = cfg.open(cfg.pg()).await.map_err(|e| e.to_string())?;
         tokio::spawn(async move {
             let _ = conn.await;
         });

@@ -544,6 +544,7 @@
     "crates/ordo-pool/src/metrics.rs",
     "crates/ordo-pool/src/nfc.rs",
     "crates/ordo-pool/src/nodes.rs",
+    "crates/ordo-pool/src/password.rs",
     "crates/ordo-pool/src/platform_ddl.rs",
     "crates/ordo-pool/src/pool_error.rs",
     "crates/ordo-pool/src/replay.rs",

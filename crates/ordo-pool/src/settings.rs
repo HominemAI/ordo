@@ -17,6 +17,13 @@ pub const POOL_SIZE: Number = Number::optional(
 )
 .at_least(1)
 .hint("A pool of 0 connections serves nothing");
+/// How long a refused connection waits for the database password to be read
+/// again ([`crate::Password`]). Floor 100 ms: a file on a mount takes a
+/// moment. Cap 30 seconds: every connection refused meanwhile waits too.
+pub const PASSWORD_READ: Number =
+    Number::new("ORDO_PG_PASSWORD_READ_TIMEOUT_MS", Unit::Millis, 2_000)
+        .at_least(100)
+        .at_most(30_000);
 /// 0 is no bound.
 pub const STATEMENT_TIMEOUT: Number =
     Number::new("ORDO_PG_STATEMENT_TIMEOUT_MS", Unit::Millis, 30_000);

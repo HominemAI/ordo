@@ -17,7 +17,7 @@ repeat them.
 | [A database](#a-database) | the deployment owner, for a tenant | at creation, on `std.space.create` | refused; a move is 18e, after the first deployment | refused; deleting the tenant is the only end |
 | [A bucket](#a-bucket) | the tenant owner | `std.space.attachBucket` | `attachBucket` again; files already written stay put | `std.space.detachBucket`; files already written stay put |
 | [The master key](#the-master-key) | the deployment owner, for the whole deployment | `ordo keys seal-master` | `ordo keys rotate` per tenant | not offered |
-| [Credentials](#credentials) | the deployment owner | a file in `ORDO_TENANT_CREDENTIALS_DIR` | replace the file, restart | remove the file, restart |
+| [Credentials](#credentials) | the deployment owner | a file in `ORDO_TENANT_CREDENTIALS_DIR` | replace the file; a bucket's needs a restart | remove the file, restart |
 
 Two choices are made at every attach of a database or a bucket, and both are
 recorded:
@@ -249,7 +249,7 @@ A database or bucket attach names a **label**. The deployment owner installs
 the material under that label, out of band, so no secret rides a request, a
 replay cache or the command log.
 
-- One directory, `ORDO_TENANT_CREDENTIALS_DIR`, read once at boot.
+- One directory, `ORDO_TENANT_CREDENTIALS_DIR`, read at boot.
 - **A file** is a Postgres password. An empty file is passwordless.
 - **A directory** is an S3 key pair: `access_key_id` and `secret_access_key`.
   Empty halves are refused at boot.
@@ -260,8 +260,10 @@ replay cache or the command log.
 Removing a bucket credential label also cuts off every old file written under
 it. See [Changing or detaching a bucket that holds files](#a-bucket).
 
-Changing or removing material is a file change and a restart, because the
-directory is read once at boot.
+Changing a database password is a file change and no restart: Ordo reads the
+file again when Postgres refuses the password it holds
+([deploying.md](deploying.md) §2e). Changing a bucket's key pair, or adding or
+removing a label, is a file change and a restart.
 
 ## Not custody
 

@@ -4,20 +4,14 @@
 //! The identity service holds the deployment's people and signs their
 //! tokens with Ed25519. The console page gets a token from the service and
 //! sends it to the console as a bearer; the console verifies it here, with
-//! the service's published keys, as the door does
-//! (`ordo-signin/src/identity_keys.rs`). The console holds no people of its
-//! own.
+//! the service's published keys. The console holds no people of its own.
 //!
 //! # What it does
 //!
-//! - Fetches `GET /.well-known/jwks.json` at boot and every
-//!   [`REFRESH_ENV`].
-//! - Fetches again when a token names a `kid` it does not hold, at most
-//!   once per [`UNKNOWN_KID_GAP_ENV`], so forged `kid`s cannot make the
-//!   console hammer the service.
-//! - Keeps only Ed25519 keys whose `kid` is their RFC 7638 thumbprint.
-//! - A fetched set replaces the one held whole, so a retired key verifies
-//!   nothing after the next fetch.
+//! - Holds and follows the key set through the one client the door uses too
+//!   ([`ordo_identity_keys::KeySetClient`]): a check every [`KEY_CHECK_ENV`],
+//!   a full read every [`REFRESH_ENV`], and one when a token names a `kid`
+//!   it does not hold, at most once per [`UNKNOWN_KID_GAP_ENV`].
 //!
 //! The set is held in memory only. The door also keeps it in its control
 //! database so a restart with the service down still verifies; the console
@@ -45,39 +39,32 @@
 //! uses too (AGENTS.md rule 9). Every failure to reach the service, and
 //! every refusal it answers, is that client's [`DoorError`], kept whole
 //! with the address in [`ConsoleError::Identity`]: its code, the setting
-//! it names and the service's own `retry` word. [`describe`] says it in
-//! the identity service's words. A token that does not verify is a
-//! [`DeploymentTokenError`], which the console's edge answers as
-//! `token_refused`.
+//! it names and the service's own `retry` word.
+//! [`ordo_identity_keys::describe`] says it in the identity service's words.
+//! A token that does not verify is a [`DeploymentTokenError`], which the
+//! console's edge answers as `token_refused`.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use ordo_door_client::Passed;
 use ordo_door_client::{DoorClient, DoorError, DoorRequest, DoorUrl};
 use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenError, Expect};
-use ordo_identity::jose::{self, Alg, JoseError, Jwks};
+use ordo_identity::jose::JoseError;
 use ordo_identity::origin::Origin;
+use ordo_identity_keys::{
+    KeySetClient, KeySetLimits, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN,
+    RESTORED_AFTER_SECS, RESTORED_AFTER_SECS_MAX, RESTORED_AFTER_SECS_MIN, TRIES, TRIES_MAX,
+    TRIES_MIN,
+};
+pub use ordo_identity_keys::{DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV, URL_ENV};
 use serde_json::Value;
 
 use crate::config::{bounded, Bounds};
 use crate::error::ConsoleError;
 use ordo_identity::clock::Clock;
 
-/// Where the console reaches the identity service.
-pub const URL_ENV: &str = "ORDO_IDENTITY_URL";
-/// The service's public origin: the `iss` the console requires, and where
-/// the page sends the browser to sign in.
-pub const ISSUER_ENV: &str = "ORDO_IDENTITY_ORIGIN";
-/// The handle the service names in `aud`: the console's own handle,
-/// `ORDO_CONSOLE_DEPLOYMENT`, when unset. A shared identity service may
-/// know the deployment by another handle.
-pub const DEPLOYMENT_ENV: &str = "ORDO_IDENTITY_DEPLOYMENT";
-/// `on` lets `ORDO_IDENTITY_URL` be plain `http://` to a host that is not
-/// loopback.
-pub const PLAIN_HTTP_ENV: &str = "ORDO_IDENTITY_PLAIN_HTTP";
 /// Where browsers reach the service under its origin (step 7, board
 /// `upgrading-with-an-old-compose-file`, ask 1). Set, and the service's
 /// origin is the console's own, the console passes `<base>` and everything
@@ -109,7 +96,7 @@ pub const PASS_TIMEOUT_SECS: Bounds = Bounds {
     max: 300,
 };
 
-/// How often the key set is fetched again (the service's `max-age`).
+/// How often the key set is read whole again.
 pub const REFRESH_ENV: &str = "ORDO_CONSOLE_IDENTITY_REFRESH_SECS";
 /// [`REFRESH_ENV`]: 600 seconds, 60 to 86400. Below 60 the console would
 /// fetch more than once a minute for nothing; above a day a retired key
@@ -118,6 +105,16 @@ pub const REFRESH_SECS: Bounds = Bounds {
     default: 600,
     min: 60,
     max: 86_400,
+};
+/// How often the console asks whether the key set changed: how soon it
+/// refuses a key `rotate-keys --now` retired.
+pub const KEY_CHECK_ENV: &str = "ORDO_CONSOLE_IDENTITY_KEY_CHECK_SECS";
+/// [`KEY_CHECK_ENV`]: 10 seconds, 1 to 600. A check is one small call the
+/// service answers from memory. Above 600 the full read comes first.
+pub const KEY_CHECK_SECS: Bounds = Bounds {
+    default: KEY_SET_CHECK_SECS,
+    min: KEY_SET_CHECK_SECS_MIN,
+    max: KEY_SET_CHECK_SECS_MAX,
 };
 /// The least time between two fetches that unknown `kid`s cause.
 pub const UNKNOWN_KID_GAP_ENV: &str = "ORDO_CONSOLE_IDENTITY_UNKNOWN_KEY_GAP_SECS";
@@ -129,6 +126,25 @@ pub const UNKNOWN_KID_GAP_SECS: Bounds = Bounds {
     default: 60,
     min: 10,
     max: 3600,
+};
+/// How much later than the set held a set that counts fewer changes must
+/// have been read, to be taken as a restored database's.
+pub const KEY_RESTORED_ENV: &str = "ORDO_CONSOLE_IDENTITY_KEY_RESTORED_SECS";
+/// [`KEY_RESTORED_ENV`]: 60 seconds, 10 to 3600. It must stay above any step
+/// back of the service's database's clock ([`RESTORED_AFTER_SECS`]).
+pub const KEY_RESTORED_SECS: Bounds = Bounds {
+    default: RESTORED_AFTER_SECS,
+    min: RESTORED_AFTER_SECS_MIN,
+    max: RESTORED_AFTER_SECS_MAX,
+};
+/// How many times one read of the key set asks when a replica that is behind
+/// or busy answered.
+pub const KEY_TRIES_ENV: &str = "ORDO_CONSOLE_IDENTITY_KEY_TRIES";
+/// [`KEY_TRIES_ENV`]: 4, 1 to 10.
+pub const KEY_TRIES: Bounds = Bounds {
+    default: TRIES,
+    min: TRIES_MIN,
+    max: TRIES_MAX,
 };
 /// How long one key fetch or one management call may take.
 pub const CALL_TIMEOUT_ENV: &str = "ORDO_CONSOLE_IDENTITY_CALL_TIMEOUT_SECS";
@@ -147,8 +163,6 @@ pub const KEY_SET_MAX_BYTES: Bounds = Bounds {
     min: 1024,
     max: 4 * 1024 * 1024,
 };
-/// Where the service publishes its token keys.
-pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 /// The largest answer to a management call the console reads.
 pub const CALL_MAX_BYTES_ENV: &str = "ORDO_CONSOLE_IDENTITY_CALL_MAX_BYTES";
 /// [`CALL_MAX_BYTES_ENV`]: 512 KiB, 4 KiB to 16 MiB.
@@ -168,7 +182,10 @@ pub struct IdentityLimits {
     pub call_max_bytes: usize,
     pub pass_max_bytes: usize,
     pub refresh: Duration,
+    pub key_check: Duration,
     pub unknown_kid_gap_secs: u64,
+    pub key_restored_secs: u64,
+    pub key_tries: u64,
 }
 
 impl Default for IdentityLimits {
@@ -180,7 +197,10 @@ impl Default for IdentityLimits {
             call_max_bytes: CALL_MAX_BYTES.default as usize,
             pass_max_bytes: PASS_MAX_BYTES.default as usize,
             refresh: Duration::from_secs(REFRESH_SECS.default),
+            key_check: Duration::from_secs(KEY_CHECK_SECS.default),
             unknown_kid_gap_secs: UNKNOWN_KID_GAP_SECS.default,
+            key_restored_secs: KEY_RESTORED_SECS.default,
+            key_tries: KEY_TRIES.default,
         }
     }
 }
@@ -205,47 +225,37 @@ impl IdentityLimits {
             call_max_bytes: bounded(get, CALL_MAX_BYTES_ENV, CALL_MAX_BYTES, "bytes")? as usize,
             pass_max_bytes: bounded(get, PASS_MAX_BYTES_ENV, PASS_MAX_BYTES, "bytes")? as usize,
             refresh: Duration::from_secs(bounded(get, REFRESH_ENV, REFRESH_SECS, "seconds")?),
+            key_check: Duration::from_secs(bounded(get, KEY_CHECK_ENV, KEY_CHECK_SECS, "seconds")?),
             unknown_kid_gap_secs: bounded(
                 get,
                 UNKNOWN_KID_GAP_ENV,
                 UNKNOWN_KID_GAP_SECS,
                 "seconds",
             )?,
+            key_restored_secs: bounded(get, KEY_RESTORED_ENV, KEY_RESTORED_SECS, "seconds")?,
+            key_tries: bounded(get, KEY_TRIES_ENV, KEY_TRIES, "calls")?,
         })
     }
 }
 
-// ── settings ─────────────────────────────────────────────────────────────
-
-/// Read `ORDO_IDENTITY_URL` into the shared door address
-/// ([`DoorUrl`], the one address type). `plain_ok` is
-/// `ORDO_IDENTITY_PLAIN_HTTP=on`.
-pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, ConsoleError> {
-    let url = DoorUrl::parse(text).map_err(|e| {
-        ConsoleError::setting(
-            URL_ENV,
-            format!("is `{text}`, which {}", e.why()),
-            format!(
-                "Set {URL_ENV} to where the console reaches the identity service, such \
-                 as http://127.0.0.1:8082 in the one image"
-            ),
-        )
-    })?;
-    if url.plain_to_remote() && !plain_ok {
-        return Err(ConsoleError::setting(
-            URL_ENV,
-            format!(
-                "is `{text}`: plain http:// to a host that is not loopback would let \
-                 anyone on the way swap the keys the console trusts"
-            ),
-            format!(
-                "Use https://, or set {PLAIN_HTTP_ENV}=on if the console and the identity \
-                 service share a private network you trust"
-            ),
-        ));
+impl IdentityLimits {
+    /// What of them the key set's client keeps to.
+    fn key_set(&self) -> KeySetLimits {
+        KeySetLimits {
+            refresh: self.refresh,
+            check: self.key_check,
+            unknown_kid_gap_secs: self.unknown_kid_gap_secs,
+            restored_after_secs: self.key_restored_secs,
+            tries: self.key_tries,
+            timeout: self.call_timeout,
+            timeout_setting: CALL_TIMEOUT_ENV,
+            max_bytes: self.key_set_max_bytes,
+            max_bytes_setting: KEY_SET_MAX_BYTES_ENV,
+        }
     }
-    Ok(url)
 }
+
+// ── settings ─────────────────────────────────────────────────────────────
 
 /// What the console needs to send people to the service and verify the
 /// tokens they come back with.
@@ -278,64 +288,17 @@ impl IdentitySettings {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let Some(url_text) = set(URL_ENV) else {
+        // The handle the service names in `aud`. Unset, it is the console's
+        // own. A shared identity service knows this deployment by its own
+        // handle there (`hal`), which may differ from the console's (`main`).
+        let service = ordo_identity_keys::IdentitySettings::from_vars(get, "the console", handle)
+            .map_err(|e| ConsoleError::setting(e.setting, e.problem, e.fix))?;
+        let Some(service) = service else {
             return Err(ConsoleError::setting(
                 URL_ENV,
                 format!("is not set: {}", ordo_env::NO_IDENTITY_SERVICE),
                 format!("To turn it on, {}", ordo_env::HOW_TO_TURN_ON_IDENTITY),
             ));
-        };
-        // The one on/off reader (AGENTS.md rule 9).
-        let plain_ok =
-            ordo_env::switch_from(set(PLAIN_HTTP_ENV).as_deref(), false).map_err(|e| {
-                ConsoleError::setting(
-                    PLAIN_HTTP_ENV,
-                    "is not on or off".to_string(),
-                    format!("{PLAIN_HTTP_ENV}: {e}"),
-                )
-            })?;
-        let url = service_url(&url_text, plain_ok)?;
-        let Some(issuer_text) = set(ISSUER_ENV) else {
-            return Err(ConsoleError::setting(
-                ISSUER_ENV,
-                format!("is unset, and {URL_ENV} is set"),
-                format!(
-                    "Set {ISSUER_ENV} to the identity service's public origin, the same value \
-                     the service has, such as https://console.example.com:8082. The console \
-                     sends people there to sign in, and its tokens name it in `iss`"
-                ),
-            ));
-        };
-        let issuer = Origin::parse(&issuer_text).ok_or_else(|| {
-            ConsoleError::setting(
-                ISSUER_ENV,
-                format!("is `{issuer_text}`, which is not scheme://host[:port]"),
-                format!(
-                    "Set {ISSUER_ENV} to the identity service's public origin, such as \
-                     https://console.example.com:8082"
-                ),
-            )
-        })?;
-        // The handle the service names in `aud`. Unset, it is the console's
-        // own. A shared identity service knows this deployment by its own
-        // handle there (`hal`), which may differ from the console's
-        // (`main`), so the two are no longer required to match.
-        let audience_handle = match set(DEPLOYMENT_ENV) {
-            None => handle.to_string(),
-            Some(named) => {
-                if !crate::config::valid_handle(&named) {
-                    return Err(ConsoleError::setting(
-                        DEPLOYMENT_ENV,
-                        format!("is `{named}`, which is not a deployment handle"),
-                        format!(
-                            "Set {DEPLOYMENT_ENV} to the handle the identity service knows this \
-                             deployment by (lowercase letters, digits and dashes), or unset it \
-                             for `{handle}`"
-                        ),
-                    ));
-                }
-                named
-            }
         };
         let base_text = set(BASE_PATH_ENV).unwrap_or_default();
         let base_path = ordo_identity::origin::base_path(&base_text).map_err(|why| {
@@ -350,13 +313,14 @@ impl IdentitySettings {
         })?;
         let rp_id = set(RP_ID_ENV)
             .map(|r| r.to_ascii_lowercase())
-            .unwrap_or_else(|| issuer.host().to_string());
+            .or_else(|| Origin::parse(&service.issuer).map(|o| o.host().to_string()))
+            .unwrap_or_default();
         Ok(IdentitySettings {
-            url,
-            issuer: issuer.to_string(),
+            url: service.url,
+            issuer: service.issuer,
             rp_id,
             base_path,
-            audience: deployment_token::audience(&audience_handle),
+            audience: service.audience,
             limits: IdentityLimits::from_vars(get)?,
         })
     }
@@ -368,116 +332,13 @@ impl IdentitySettings {
     }
 }
 
-// ── the one error, in the service's words ────────────────────────────────
-
-/// A failed call to the service at `url`, said as the deployment owner
-/// reads it: what happened, and which setting to look at. `url` is the
-/// address and path the call went to.
-pub fn describe(f: &mut fmt::Formatter<'_>, url: &str, error: &DoorError) -> fmt::Result {
-    match error {
-        DoorError::Busy { code, message, .. }
-        | DoorError::Refused { code, message, .. }
-        | DoorError::Failed { code, message, .. }
-            if !code.is_empty() =>
-        {
-            let message = if message.is_empty() { code } else { message };
-            write!(f, "the identity service refused: {message}")
-        }
-        DoorError::Busy { status, .. }
-        | DoorError::Refused { status, .. }
-        | DoorError::Failed { status, .. } => write!(
-            f,
-            "the identity service at {url} answered {status}; check that {URL_ENV} names the \
-             identity service"
-        ),
-        DoorError::Unreachable { url, cause } => write!(
-            f,
-            "the identity service at {url} could not be reached ({cause}); check that it \
-             runs and that {URL_ENV} names it"
-        ),
-        DoorError::TimedOut { url, secs, setting } => {
-            write!(
-                f,
-                "the identity service at {url} did not answer in {secs} s"
-            )?;
-            match setting {
-                Some(s) => write!(f, "; to wait longer, raise {s} (now {secs} s)"),
-                None => Ok(()),
-            }
-        }
-        DoorError::Tls { url, cause } => write!(
-            f,
-            "TLS to the identity service at {url} failed ({cause}); check its certificate \
-             and {URL_ENV}"
-        ),
-        DoorError::Protocol { url, cause } => {
-            write!(f, "the exchange with {url} broke: {cause}")
-        }
-        DoorError::Unreadable { url, why, .. } => write!(
-            f,
-            "the identity service at {url} answered nothing the console can use ({why})"
-        ),
-        DoorError::TooLarge { url, max, setting } => {
-            write!(
-                f,
-                "the identity service at {url} answered nothing the console can use (the \
-                 answer is larger than {max} bytes)"
-            )?;
-            match setting {
-                Some(s) => write!(f, "; to read more, raise {s} (now {max} bytes)"),
-                None => Ok(()),
-            }
-        }
-        other => write!(f, "the identity service at {url}: {other}"),
-    }
-}
-
-// ── the set ──────────────────────────────────────────────────────────────
-
-/// Keep only the Ed25519 keys whose `kid` is their RFC 7638 thumbprint.
-pub fn usable_set(v: &Value) -> Result<Jwks, &'static str> {
-    let list = v
-        .get("keys")
-        .and_then(Value::as_array)
-        .ok_or("no `keys` array")?;
-    let kept: Vec<Value> = list
-        .iter()
-        .filter(|k| {
-            let text = |n: &str| k.get(n).and_then(Value::as_str);
-            let (Some("OKP"), Some("Ed25519"), Some(x), Some(kid)) =
-                (text("kty"), text("crv"), text("x"), text("kid"))
-            else {
-                return false;
-            };
-            ordo_identity::webauthn::b64url_decode(x)
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                .and_then(|b| ed25519_dalek::VerifyingKey::from_bytes(&b).ok())
-                .is_some_and(|key| deployment_token::key_id(&key) == kid)
-        })
-        .cloned()
-        .collect();
-    if kept.is_empty() {
-        return Err("no Ed25519 key whose kid is its thumbprint");
-    }
-    let text = serde_json::json!({ "keys": kept }).to_string();
-    Jwks::parse(text.as_bytes()).map_err(|e| e.0)
-}
-
-#[derive(Default)]
-struct Held {
-    jwks: Option<Arc<Jwks>>,
-    /// When an unknown `kid` last caused a fetch.
-    last_kid_fetch: Option<u64>,
-}
+// ── the client ───────────────────────────────────────────────────────────
 
 /// The one client. Share it as an `Arc`.
 pub struct IdentityClient {
     settings: IdentitySettings,
     client: DoorClient,
-    held: RwLock<Held>,
-    fetching: tokio::sync::Mutex<()>,
-    fetches: AtomicU64,
+    keys: Arc<KeySetClient>,
     clock: Clock,
 }
 
@@ -490,12 +351,17 @@ impl fmt::Debug for IdentityClient {
 impl IdentityClient {
     pub fn new(settings: IdentitySettings, clock: Clock) -> IdentityClient {
         let client = DoorClient::new(settings.url.clone());
+        let read = clock.clone();
+        let keys = Arc::new(KeySetClient::new(
+            "ordo-console",
+            settings.url.clone(),
+            settings.limits.key_set(),
+            Arc::new(move || read.now()),
+        ));
         IdentityClient {
             settings,
             client,
-            held: RwLock::new(Held::default()),
-            fetching: tokio::sync::Mutex::new(()),
-            fetches: AtomicU64::new(0),
+            keys,
             clock,
         }
     }
@@ -504,58 +370,9 @@ impl IdentityClient {
         &self.settings
     }
 
-    /// How many keys the console holds now.
-    pub fn held_keys(&self) -> usize {
-        self.held
-            .read()
-            .expect("identity keys")
-            .jwks
-            .as_ref()
-            .map_or(0, |j| j.len())
-    }
-
-    /// How many fetches were tried since boot, ok or not.
-    pub fn fetches(&self) -> u64 {
-        self.fetches.load(Ordering::SeqCst)
-    }
-
-    /// Fetch the set and hold it. One fetch at a time; a caller that waited
-    /// for another's fetch does not fetch again.
+    /// Read the key set whole and hold it ([`KeySetClient::refresh`]).
     pub async fn refresh(&self) -> Result<(), ConsoleError> {
-        let seen = self.fetches.load(Ordering::SeqCst);
-        let _one = self.fetching.lock().await;
-        if self.fetches.load(Ordering::SeqCst) != seen {
-            return Ok(());
-        }
-        let answer = self.fetch_and_keep().await;
-        self.fetches.fetch_add(1, Ordering::SeqCst);
-        answer
-    }
-
-    async fn fetch_and_keep(&self) -> Result<(), ConsoleError> {
-        let url = self.settings.url.url(JWKS_PATH);
-        let failed = |error| ConsoleError::Identity {
-            url: url.clone(),
-            error,
-        };
-        let limits = &self.settings.limits;
-        let set = self
-            .client
-            .clone()
-            .with_max_answer(limits.key_set_max_bytes)
-            .with_limit_settings(CALL_TIMEOUT_ENV, KEY_SET_MAX_BYTES_ENV)
-            .send(DoorRequest::get(JWKS_PATH).timeout(limits.call_timeout))
-            .await
-            .map_err(failed)?;
-        let jwks = usable_set(&set).map_err(|why| {
-            failed(DoorError::Unreadable {
-                url: url.clone(),
-                status: 200,
-                why: why.to_string(),
-            })
-        })?;
-        self.held.write().expect("identity keys").jwks = Some(Arc::new(jwks));
-        Ok(())
+        Ok(self.keys.refresh().await?)
     }
 
     /// A failed call to `path` (its query left out), as the console's
@@ -581,9 +398,8 @@ impl IdentityClient {
                 "not-compact-jws",
             )));
         }
-        self.prepare(token).await;
-        let jwks = self.held.read().expect("identity keys").jwks.clone();
-        let Some(jwks) = jwks else {
+        self.keys.prepare(token).await;
+        let Some(jwks) = self.keys.held() else {
             return Err(DeploymentTokenError::Unverifiable(JoseError("no-keys")));
         };
         deployment_token::verify(
@@ -598,45 +414,11 @@ impl IdentityClient {
         )
     }
 
-    async fn prepare(&self, token: &str) {
-        let Ok(header) = jose::peek_header(token, &[Alg::EdDSA]) else {
-            return;
-        };
-        let Some(kid) = header.kid else {
-            return;
-        };
-        let now = self.clock.now();
-        {
-            let mut held = self.held.write().expect("identity keys");
-            if held.jwks.as_ref().is_some_and(|j| j.has(&kid)) {
-                return;
-            }
-            if held
-                .last_kid_fetch
-                .is_some_and(|t| now < t.saturating_add(self.settings.limits.unknown_kid_gap_secs))
-            {
-                return;
-            }
-            held.last_kid_fetch = Some(now);
-        }
-        if let Err(e) = self.refresh().await {
-            eprintln!("ordo-console: a token named an unknown key, and the fetch failed: {e}");
-        }
-    }
-
-    /// Fetch every [`REFRESH_ENV`] for as long as the console runs.
-    pub fn spawn_refresher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let keys = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(keys.settings.limits.refresh);
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                if let Err(e) = keys.refresh().await {
-                    eprintln!("ordo-console: the scheduled fetch of the identity keys failed: {e}");
-                }
-            }
-        })
+    /// Follow the service's key set for as long as the console runs
+    /// ([`KeySetClient::follow`]).
+    pub fn spawn_refresher(&self) -> tokio::task::JoinHandle<()> {
+        let keys = self.keys.clone();
+        tokio::spawn(async move { keys.follow().await })
     }
 
     /// One management call to the service as the person whose `bearer`
@@ -821,22 +603,6 @@ mod tests {
         .is_ok());
     }
 
-    #[test]
-    fn a_key_whose_kid_is_not_its_thumbprint_is_dropped() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-        let kid = deployment_token::key_id(&key.verifying_key());
-        let good = deployment_token::public_jwk(&kid, &key.verifying_key());
-        let liar = deployment_token::public_jwk("chosen-by-me", &key.verifying_key());
-        let body = serde_json::json!({ "keys": [good, liar] });
-        let jwks = usable_set(&body).unwrap();
-        assert_eq!(jwks.len(), 1);
-        assert!(jwks.has(&kid) && !jwks.has("chosen-by-me"));
-        let only_liar = serde_json::json!({
-            "keys": [deployment_token::public_jwk("x", &key.verifying_key())]
-        });
-        assert!(usable_set(&only_liar).is_err());
-    }
-
     // ── each typed failure of a call, through the real client ────────────
 
     /// A service on a loopback port that answers every request with
@@ -870,13 +636,17 @@ mod tests {
     }
 
     fn client_at(url: &str) -> IdentityClient {
+        client_with(url, IdentityLimits::default())
+    }
+
+    fn client_with(url: &str, limits: IdentityLimits) -> IdentityClient {
         let settings = IdentitySettings {
             url: DoorUrl::parse(url).unwrap(),
             issuer: "https://id.example.com".into(),
             base_path: String::new(),
             audience: "ordo-deployment:main".into(),
             rp_id: "id.example.com".into(),
-            limits: IdentityLimits::default(),
+            limits,
         };
         IdentityClient::new(settings, Clock::system())
     }
@@ -979,7 +749,9 @@ mod tests {
         assert_eq!(l.call_max_bytes, 512 * 1024);
         assert_eq!(l.pass_max_bytes, 1024 * 1024);
         assert_eq!(l.refresh, Duration::from_secs(600));
+        assert_eq!(l.key_check, Duration::from_secs(10));
         assert_eq!(l.unknown_kid_gap_secs, 60);
+        assert_eq!((l.key_restored_secs, l.key_tries), (60, 4));
         let l = IdentitySettings::from_vars(
             &identity_vars(&[
                 (CALL_TIMEOUT_ENV, "9"),
@@ -988,7 +760,10 @@ mod tests {
                 (CALL_MAX_BYTES_ENV, "8192"),
                 (PASS_MAX_BYTES_ENV, "70000"),
                 (REFRESH_ENV, "120"),
+                (KEY_CHECK_ENV, "3"),
                 (UNKNOWN_KID_GAP_ENV, "15"),
+                (KEY_RESTORED_ENV, "90"),
+                (KEY_TRIES_ENV, "2"),
             ]),
             "main",
         )
@@ -1000,7 +775,9 @@ mod tests {
         assert_eq!(l.call_max_bytes, 8192);
         assert_eq!(l.pass_max_bytes, 70000);
         assert_eq!(l.refresh, Duration::from_secs(120));
+        assert_eq!(l.key_check, Duration::from_secs(3));
         assert_eq!(l.unknown_kid_gap_secs, 15);
+        assert_eq!((l.key_restored_secs, l.key_tries), (90, 2));
     }
 
     #[test]
@@ -1027,7 +804,10 @@ mod tests {
                 "from 65536 to 67108864",
             ),
             (REFRESH_ENV, "59", "86401", "from 60 to 86400"),
+            (KEY_CHECK_ENV, "0", "601", "from 1 to 600"),
             (UNKNOWN_KID_GAP_ENV, "9", "3601", "from 10 to 3600"),
+            (KEY_RESTORED_ENV, "9", "3601", "from 10 to 3600"),
+            (KEY_TRIES_ENV, "0", "11", "from 1 to 10"),
         ] {
             for bad in [below, above, "soon"] {
                 let r = IdentitySettings::from_vars(&identity_vars(&[(name, bad)]), "main");
@@ -1048,8 +828,13 @@ mod tests {
             .call("GET", "/people", "t", None)
             .await
             .is_err());
-        let mut raised = client_at(&url);
-        raised.settings.limits.call_max_bytes = 1024 * 1024;
+        let raised = client_with(
+            &url,
+            IdentityLimits {
+                call_max_bytes: 1024 * 1024,
+                ..IdentityLimits::default()
+            },
+        );
         assert!(raised.call("GET", "/people", "t", None).await.is_ok());
     }
 
@@ -1065,8 +850,13 @@ mod tests {
                 });
             }
         });
-        let mut c = client_at(&format!("http://127.0.0.1:{port}"));
-        c.settings.limits.call_timeout = Duration::from_secs(1);
+        let c = client_with(
+            &format!("http://127.0.0.1:{port}"),
+            IdentityLimits {
+                call_timeout: Duration::from_secs(1),
+                ..IdentityLimits::default()
+            },
+        );
         let e = c.call("GET", "/people", "t", None).await.unwrap_err();
         assert!(
             e.to_string()

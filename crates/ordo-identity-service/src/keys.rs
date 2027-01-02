@@ -17,7 +17,8 @@
 //! `rotate-keys`:
 //!
 //! 1. A new pair is published at once and signs from [`ACTIVATE_AFTER_SECS`]
-//!    later, so every verifier's cache (10 minutes) has it first.
+//!    later, so every verifier has read it first (10 minutes at most, by
+//!    default).
 //! 2. The pair it replaces keeps verifying until 24 hours after the last
 //!    token it signed expired ([`RETIRE_AFTER_SECS`] past the new key's
 //!    start plus the token life), then is retired. A retired key is out of
@@ -50,6 +51,7 @@ use ordo_identity::webauthn::b64url_encode;
 use ordo_pool::jobs::{keep_listening, Heard};
 use ordo_pool::{sql_lit, Pool, TextRow, TxConn};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, Entry};
 use crate::config::KEY_FILE_ENV;
@@ -108,10 +110,41 @@ struct Pair {
     active_from: u64,
 }
 
-/// The live keys as last read, and when that read began.
+/// How old a read of the keys is, for the verifiers that compare replicas
+/// (`ordo_identity::deployment_token::KEY_SET_MARK_HEADER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Mark {
+    /// How many times a token key was made or retired. Rows are never
+    /// removed and changes are made under one lock, so it only grows, and it
+    /// is the same for every replica that read the same rows.
+    changes: u64,
+    /// A time at which the keys were these, in seconds by the database's
+    /// clock: of a read, when it began; of a change, just after its commit
+    /// ([`KeyRing::committed`]). So a read that missed a change is never
+    /// later than the change.
+    as_of: u64,
+}
+
+/// The live keys as read, and when that read began.
+#[derive(Clone)]
 struct Held {
     pairs: Vec<Pair>,
     read: Moment,
+    mark: Mark,
+}
+
+impl Held {
+    /// A pair this change made.
+    fn add(&mut self, pair: Pair) {
+        self.mark.changes += u64::from(pair.purpose == Purpose::Token);
+        self.pairs.push(pair);
+    }
+
+    /// The token keys this change retired.
+    fn retire(&mut self, kids: &[String]) {
+        self.mark.changes += kids.len() as u64;
+        self.pairs.retain(|p| !kids.contains(&p.kid));
+    }
 }
 
 /// The deployment's live signing keys: held in memory, decided in the
@@ -160,6 +193,7 @@ impl KeyRing {
             held: RwLock::new(Held {
                 pairs: Vec::new(),
                 read: Moment::now(),
+                mark: Mark::default(),
             }),
             changing: tokio::sync::Mutex::new(()),
         };
@@ -180,17 +214,17 @@ impl KeyRing {
             return Ok(());
         }
         let _one = self.changing.lock().await;
-        let (tx, mut live, read) = self.begin(pool).await?;
+        let (tx, mut live) = self.begin(pool).await?;
         let mut made = false;
         for purpose in both {
-            if !lacks(&live, purpose) {
+            if !lacks(&live.pairs, purpose) {
                 continue;
             }
             let pair = self.insert(&tx, purpose, now, now).await?;
-            live.push(pair.clone());
+            live.add(pair.clone());
             // Before the commit: the row below may sign a checkpoint. A
             // failure here fails the boot, and this ring with it.
-            self.hold(live.clone(), read);
+            self.hold(live.clone());
             audit::append(
                 &tx,
                 &self.handle,
@@ -212,7 +246,7 @@ impl KeyRing {
             tx.notify(CHANGED_CHANNEL, &self.handle).await?;
         }
         tx.commit().await?;
-        self.hold(live, read);
+        self.committed(live);
         Ok(())
     }
 
@@ -224,9 +258,17 @@ impl KeyRing {
         held.pairs.clone()
     }
 
-    /// Hold `pairs`, as a read that began at `read` found them.
-    fn hold(&self, pairs: Vec<Pair>, read: Moment) {
-        *self.held.write().unwrap_or_else(|e| e.into_inner()) = Held { pairs, read };
+    fn hold(&self, held: Held) {
+        *self.held.write().unwrap_or_else(|e| e.into_inner()) = held;
+    }
+
+    /// Hold `live` after the change that made it was committed, and as of
+    /// then. As of its own read, a change whose transaction stayed open would
+    /// look older than another replica's read from before the commit.
+    fn committed(&self, mut live: Held) {
+        // Rounded up: the database's second was rounded down.
+        live.mark.as_of += live.read.elapsed().as_secs() + 1;
+        self.hold(live);
     }
 
     /// Refuses once the last read that worked is older than
@@ -234,13 +276,15 @@ impl KeyRing {
     /// since, by `rotate-keys --now` after a breach, and publishing it would
     /// keep every verifier that asks this replica accepting it.
     pub fn fresh(&self) -> Result<(), IdentityError> {
+        let read = self.held.read().unwrap_or_else(|e| e.into_inner()).read;
+        self.fresh_since(read)
+    }
+
+    fn fresh_since(&self, read: Moment) -> Result<(), IdentityError> {
         let Some(limit) = self.max_age else {
             return Ok(());
         };
-        let age = {
-            let held = self.held.read().unwrap_or_else(|e| e.into_inner());
-            held.read.elapsed()
-        };
+        let age = read.elapsed();
         if age <= limit {
             return Ok(());
         }
@@ -250,19 +294,24 @@ impl KeyRing {
         })
     }
 
-    /// The live token keys, while they are [`KeyRing::fresh`].
-    fn tokens(&self) -> Result<Vec<Pair>, IdentityError> {
-        self.fresh()?;
-        let mut pairs = self.pairs();
+    /// The live token keys, while they are [`KeyRing::fresh`], and their
+    /// mark: of one moment, under one lock.
+    fn tokens(&self) -> Result<(Vec<Pair>, Mark), IdentityError> {
+        let Held {
+            mut pairs,
+            read,
+            mark,
+        } = self.held.read().unwrap_or_else(|e| e.into_inner()).clone();
+        self.fresh_since(read)?;
         pairs.retain(|p| p.purpose == Purpose::Token);
-        Ok(pairs)
+        Ok((pairs, mark))
     }
 
     /// Begin a change: the keys' lock, then the live keys as they are under
     /// it. A change is decided from these, never from what is held: another
     /// replica or a host command may have changed them since. The caller
     /// holds `changing`.
-    async fn begin(&self, pool: &Pool) -> Result<(TxConn, Vec<Pair>, Moment), IdentityError> {
+    async fn begin(&self, pool: &Pool) -> Result<(TxConn, Held), IdentityError> {
         let tx = pool.begin().await?;
         tx.rows(&format!(
             "SELECT pg_advisory_xact_lock(hashtext({}))",
@@ -270,8 +319,8 @@ impl KeyRing {
         ))
         .await?;
         let read = Moment::now();
-        let live = self.opened(&tx.rows(&self.live_sql()).await?)?;
-        Ok((tx, live, read))
+        let live = self.opened(&tx.rows(&self.live_sql()).await?, read)?;
+        Ok((tx, live))
     }
 
     fn anchor(&self, kid: &str) -> String {
@@ -285,21 +334,30 @@ impl KeyRing {
         // land after it.
         let _one = self.changing.lock().await;
         let read = Moment::now();
-        let live = self.opened(&pool.rows(&self.live_sql()).await?)?;
-        self.hold(live, read);
+        let live = self.opened(&pool.rows(&self.live_sql()).await?, read)?;
+        self.hold(live);
         Ok(())
     }
 
     fn live_sql(&self) -> String {
         format!(
-            "SELECT kid, purpose, sealed, created_at, active_from FROM signing_keys \
-             WHERE {} AND retired_at IS NULL ORDER BY active_from, created_at",
-            dep(&self.handle)
+            "SELECT kid, purpose, sealed, created_at, active_from, \
+             (SELECT count(*) + count(retired_at) FROM signing_keys \
+              WHERE {dep} AND purpose = 'token'), \
+             floor(extract(epoch FROM statement_timestamp()))::bigint FROM signing_keys \
+             WHERE {dep} AND retired_at IS NULL ORDER BY active_from, created_at",
+            dep = dep(&self.handle)
         )
     }
 
-    /// The pairs of [`KeyRing::live_sql`]'s rows, private halves opened.
-    fn opened(&self, rows: &[TextRow]) -> Result<Vec<Pair>, IdentityError> {
+    /// [`KeyRing::live_sql`]'s rows, private halves opened, from a read that
+    /// began at `read`.
+    fn opened(&self, rows: &[TextRow], read: Moment) -> Result<Held, IdentityError> {
+        // No live key is a first boot, before any was made.
+        let mark = rows.first().map_or(Mark::default(), |r| Mark {
+            changes: num(r, 5).unwrap_or(0),
+            as_of: num(r, 6).unwrap_or(0),
+        });
         let mut pairs = Vec::with_capacity(rows.len());
         for r in rows {
             let kid = text(r, 0);
@@ -335,7 +393,7 @@ impl KeyRing {
                 active_from: num(r, 4).unwrap_or(0),
             });
         }
-        Ok(pairs)
+        Ok(Held { pairs, read, mark })
     }
 
     /// Make and store a pair. The caller holds the key lock.
@@ -375,7 +433,7 @@ impl KeyRing {
     /// With none started, the first that will: after `rotate-keys --now` on a
     /// host whose clock is ahead, the one live key starts later than now here.
     pub fn token_signer(&self, now: u64) -> Result<(String, SigningKey), IdentityError> {
-        let tokens = self.tokens()?;
+        let (tokens, _) = self.tokens()?;
         let started = tokens
             .iter()
             .filter(|p| p.active_from <= now)
@@ -398,12 +456,31 @@ impl KeyRing {
 
     /// The JWKS: every live token key, oldest first.
     pub fn jwks(&self) -> Result<Value, IdentityError> {
-        let keys: Vec<Value> = self
-            .tokens()?
+        Ok(self.published()?.0)
+    }
+
+    /// The [`KeyRing::jwks`] and how old it is, `KEY_SET_MARK_HEADER`'s
+    /// value.
+    pub fn published(&self) -> Result<(Value, String), IdentityError> {
+        let (tokens, mark) = self.tokens()?;
+        let keys: Vec<Value> = tokens
             .iter()
             .map(|p| public_jwk(&p.kid, &p.signing.verifying_key()))
             .collect();
-        Ok(json!({ "keys": keys }))
+        let mark = format!("{} {}", mark.changes, mark.as_of);
+        Ok((json!({ "keys": keys }), mark))
+    }
+
+    /// The `ETag` of a [`KeyRing::jwks`]: the same for the same keys on every
+    /// replica, in whatever order each holds them.
+    pub fn revision(jwks: &Value) -> String {
+        let keys = jwks["keys"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut keys: Vec<String> = keys.iter().map(Value::to_string).collect();
+        keys.sort();
+        format!(
+            "\"{}\"",
+            b64url_encode(&Sha256::digest(keys.join("\n").as_bytes()))
+        )
     }
 
     /// The audit keys' public halves, for `audit verify` elsewhere.
@@ -461,12 +538,12 @@ impl KeyRing {
             return Ok(());
         }
         let _one = self.changing.lock().await;
-        let (tx, mut live, read) = self.begin(pool).await?;
-        let rotate = self.rotation_due(&live, now);
+        let (tx, mut live) = self.begin(pool).await?;
+        let rotate = self.rotation_due(&live.pairs, now);
         if rotate {
-            live.push(self.add_token_key(&tx, now, false, "service").await?);
+            live.add(self.add_token_key(&tx, now, false, "service").await?);
         }
-        let retired = self.replaced(&live, now);
+        let retired = self.replaced(&live.pairs, now);
         for kid in &retired {
             self.retire(&tx, kid, now, "service", "replaced").await?;
         }
@@ -474,8 +551,8 @@ impl KeyRing {
             tx.notify(CHANGED_CHANNEL, &self.handle).await?;
         }
         tx.commit().await?;
-        live.retain(|p| !retired.contains(&p.kid));
-        self.hold(live, read);
+        live.retire(&retired);
+        self.committed(live);
         Ok(())
     }
 
@@ -617,9 +694,10 @@ impl KeyRing {
         actor: &str,
     ) -> Result<Rotated, IdentityError> {
         let _one = self.changing.lock().await;
-        let (tx, mut live, read) = self.begin(pool).await?;
+        let (tx, mut live) = self.begin(pool).await?;
         // Every token key the database has, a replica's newest among them.
         let retired: Vec<String> = live
+            .pairs
             .iter()
             .filter(|p| immediate && p.purpose == Purpose::Token)
             .map(|p| p.kid.clone())
@@ -635,9 +713,9 @@ impl KeyRing {
             active_from: pair.active_from,
             retired,
         };
-        live.retain(|p| !rotated.retired.contains(&p.kid));
-        live.push(pair);
-        self.hold(live, read);
+        live.retire(&rotated.retired);
+        live.add(pair);
+        self.committed(live);
         Ok(rotated)
     }
 }

@@ -308,7 +308,7 @@ impl fmt::Display for ConsoleError {
                  machine key calls the deployment's door itself, and a break-glass token is \
                  for the `ordo` CLI on the host",
             ),
-            ConsoleError::Identity { url, error } => crate::identity::describe(f, url, error),
+            ConsoleError::Identity { url, error } => ordo_identity_keys::describe(f, url, error),
             ConsoleError::Supervisor(e) => write!(f, "the supervisor: {e}"),
             ConsoleError::Internal(why) => write!(f, "internal: {why}"),
         }
@@ -371,6 +371,18 @@ impl std::error::Error for ConsoleError {
                 .as_deref()
                 .map(|c| c as &(dyn std::error::Error + 'static)),
             _ => None,
+        }
+    }
+}
+
+impl From<ordo_identity_keys::KeySetError> for ConsoleError {
+    fn from(e: ordo_identity_keys::KeySetError) -> ConsoleError {
+        match e {
+            ordo_identity_keys::KeySetError::Service { url, error } => {
+                ConsoleError::Identity { url, error }
+            }
+            // The console keeps the set in memory only, so nothing is stored.
+            e @ ordo_identity_keys::KeySetError::Store(_) => ConsoleError::Internal(e.to_string()),
         }
     }
 }

@@ -65,11 +65,21 @@
   .status.dirty{color:var(--warn)} .status.saved{color:var(--ok)}
   button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--surface)}
   button:disabled{opacity:.45;cursor:default}
-  /* The filter hides every row that is not yours to answer, group headings
-     included, so a heading never stands over nothing. */
-  body.filtered tbody tr:not(.needsyou){display:none}
-  /* The same for blocked rows: status class `stop`, the red pill. */
-  body.onlyblocked tbody tr:not(.blocked){display:none}
+  /* applyFilters decides which rows show. An open panel would otherwise win. */
+  #rows tr[hidden]{display:none !important}
+  /* Room for the bar above, when a link scrolls to a task. */
+  #rows tr.item{scroll-margin-top:100px}
+  .field{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:12px;color:var(--muted)}
+  input[type="search"]{font-family:var(--sans);font-size:14px;color:var(--ink);background:var(--surface);
+         border:1px solid var(--line);border-radius:3px;padding:7px 10px;min-width:0;width:100%}
+  input[type="search"]:focus-visible,select:focus-visible,summary:focus-visible,.doclist:focus-visible{
+         outline:2px solid var(--accent);outline-offset:2px}
+  .bar{gap:8px 12px}
+  .bar .find{flex:1 1 200px}
+  /* A filter is filled only while it is on. */
+  .bar button[aria-pressed="false"]{background:transparent;color:var(--accent)}
+  .bar #blockedBtn[aria-pressed="false"]{color:var(--stop)}
+  @media (max-width:700px){.bar{position:static}}
   #blockedBtn{color:var(--stop);border-color:var(--stop)}
   #blockedBtn[aria-pressed="true"]{background:var(--stop);border-color:var(--stop);color:var(--surface)}
   .progress{font-family:var(--mono);font-size:12px;color:var(--muted);margin-left:auto}
@@ -84,26 +94,35 @@
   .stat .n.stop{color:var(--stop)} .stat .n.warn{color:var(--warn)} .stat .n.ok{color:var(--ok)}
   details.fold{margin:34px 0 0;border:1px solid var(--line);background:var(--surface)}
   details.fold > summary{cursor:pointer;padding:12px 16px;font-family:var(--display);font-weight:600;font-size:17px}
-  details.fold .count{font-family:var(--mono);font-size:12px;font-weight:400;color:var(--muted);margin-left:8px}
-  details.fold h3{font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;
-                  color:var(--muted);margin:0;padding:14px 16px 6px;border-top:1px solid var(--line)}
-  details.fold dl{margin:0;padding:0 16px 12px;display:grid;grid-template-columns:minmax(200px,300px) 1fr;gap:5px 16px;font-size:14px}
-  details.fold dt{font-family:var(--mono);font-size:12px;color:var(--ink);overflow-wrap:anywhere}
-  details.fold dd{margin:0;color:var(--ink-2)}
-  @media (max-width:700px){details.fold dl{grid-template-columns:1fr}}
+  details.fold .count{font-family:var(--mono);font-size:12px;font-weight:400;color:var(--muted);margin-left:14px}
+  details.fold .count.warn{color:var(--warn)} details.fold .count.stop{color:var(--stop)} details.fold .count.ok{color:var(--ok)}
+  details.fold .in{padding:4px 16px 18px}
+  details.fold h2{font-size:15px;font-weight:600;margin:24px 0 8px}
+  .dochead{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;margin-bottom:8px}
+  .dochead .field{flex:0 1 340px}
+  /* The list scrolls inside itself, so 166 documents never push the tasks away. */
+  .doclist{max-height:min(340px,50vh);overflow-y:auto;border:1px solid var(--line)}
+  .doclist h3{font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;
+              color:var(--muted);margin:0;padding:14px 16px 6px;border-top:1px solid var(--line)}
+  .doclist section:first-child h3{border-top:0}
+  .doclist dl{margin:0;padding:0 16px 12px;display:grid;gap:5px;font-size:14px}
+  .doclist dl > div{display:grid;grid-template-columns:minmax(200px,300px) 1fr;gap:0 16px}
+  .doclist dt{font-family:var(--mono);font-size:12px;color:var(--ink);overflow-wrap:anywhere}
+  .doclist dd{margin:0;color:var(--ink-2)}
+  .doclist [hidden]{display:none}
+  @media (max-width:700px){.doclist dl > div{grid-template-columns:1fr}}
   .tabs{display:flex;gap:0;margin:18px 0 0;border-bottom:1px solid var(--line)}
   .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;
                padding:9px 16px;font-family:var(--mono);font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
   .tabs button[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--accent)}
-  /* A tab shows its own tasks. A filter, Needs me or Blocked, looks across both. */
-  body.tab-now:not(.filtered):not(.onlyblocked) tbody tr.future,
-  body.tab-now:not(.filtered):not(.onlyblocked) tbody tr.grouprow:not(.hasnow),
-  body.tab-future:not(.filtered):not(.onlyblocked) tbody tr:not(.future):not(.grouprow),
-  body.tab-future:not(.filtered):not(.onlyblocked) tbody tr.grouprow:not(.hasfuture){display:none}
-  body.tab-future:not(.filtered):not(.onlyblocked) tbody tr.panelrow.future.show{display:table-row}
-  /* The Grief Remediation tab replaces the task table; a filter brings the tasks back. */
-  body.tab-compare:not(.filtered):not(.onlyblocked) .tablewrap.tasks{display:none}
-  body:not(.tab-compare) #compare,body.filtered #compare,body.onlyblocked #compare{display:none}
+  /* A filter, Needs me, Blocked or a search, looks across both tabs of tasks, and
+     brings them back over the Grief Remediation tab. */
+  body.tab-compare:not(.narrowed) .tablewrap.tasks{display:none}
+  body:not(.tab-compare) #compare,body.narrowed #compare{display:none}
+  td.col-when{white-space:nowrap;font-family:var(--mono);font-size:12px;color:var(--muted)}
+  /* Two labels stack when the row is tight. */
+  #rows .pill{display:inline-block;margin-block:2px}
+  #rows:not(.recent) .col-when,thead:not(.recent) .col-when{display:none}
   #compare{margin-top:14px}
   .cmpkey{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
   .cmpkey button{font-size:13px}
@@ -133,7 +152,6 @@
   .cmpsrc a{color:var(--accent)}
   tr.opens{cursor:pointer}
   tr.opens:hover > td{background:var(--surface-2)}
-  tr.offwork{display:none !important}
   .pill.plain{color:var(--muted);background:var(--surface-2)}
   .pill.work{margin-left:6px}
   .panel.where{--pcol:var(--ok);grid-column:1 / -1}
@@ -164,7 +182,8 @@
   td{padding:11px 14px;vertical-align:middle}
   td.name{font-weight:600;color:var(--ink);min-width:210px}
   td.name .sub{display:block;font-weight:400;font-size:13px;color:var(--muted);margin-top:2px}
-  td.ref{font-family:var(--mono);font-size:12px;color:var(--accent);white-space:nowrap}
+  /* A long ref wraps, or it pushes the date and the button off the side. */
+  td.ref{font-family:var(--mono);font-size:12px;color:var(--accent);min-width:80px;max-width:190px;overflow-wrap:anywhere}
   td.toggles{text-align:right;white-space:nowrap}
 
   .pill{font-family:var(--mono);font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;
@@ -295,27 +314,25 @@
   </p>
 </header>
 
-<div class="bar">
-  <button id="needsMe" aria-pressed="false" title="Only the rows waiting on you">Needs me</button>
-  <button id="blockedBtn" aria-pressed="false" title="Only the rows that are blocked">Blocked</button>
-  <select id="workFilter" aria-label="Show tasks by the state of their work" title="Where the work stands">
-    <option value="">Work: any</option>
-  </select>
-  <button class="ghost" id="expandAnswers">Next unanswered</button>
-  <span class="status" id="status">loading</span>
-  <span class="progress" id="progress"></span>
-</div>
+<!-- Everything that is summary, in one block. Open or closed is remembered. -->
+<details class="fold" id="summaryFold" open>
+  <summary>Where we are<span id="sumCounts"></span></summary>
+  <div class="in">
+    <!-- Written by `python3 scripts/board.py summary`, kept in docs/board-summary.json. -->
+    <p class="seclede" id="sumText"></p>
+    <div class="strip" id="tiles"></div>
+    <h2>Tasks to look at</h2>
+    <ul class="look" id="look"></ul>
 
-<h2 class="sec">Where we are</h2>
-<!-- Written by `python3 scripts/board.py summary`, kept in docs/board-summary.json. -->
-<p class="seclede" id="sumText"></p>
-<div class="strip" id="tiles"></div>
-<ul class="look" id="look"></ul>
-
-<!-- Written by `python3 scripts/board.py docs set`, kept in docs/board-docs.jsonl. -->
-<details class="fold" id="docsFold">
-  <summary>The documents, and what each is for <span class="count" id="docsCount"></span></summary>
-  <div id="docsList"></div>
+    <!-- Written by `python3 scripts/board.py docs set`, kept in docs/board-docs.jsonl. -->
+    <h2 id="docsHead">The documents, and what each is for</h2>
+    <div class="dochead">
+      <div class="field"><label for="docFind">Find</label>
+        <input type="search" id="docFind" autocomplete="off" spellcheck="false" placeholder="part of a name or purpose"></div>
+      <span class="status" id="docsCount" role="status"></span>
+    </div>
+    <div class="doclist" id="docsList" role="region" aria-labelledby="docsHead" tabindex="0"></div>
+  </div>
 </details>
 
 <h2 class="sec">Tasks</h2>
@@ -331,13 +348,33 @@
   <button role="tab" id="tabCompare" aria-selected="false" title="Supabase's migration grievances beside what Ordo does, with your notes">Grief Remediation</button>
 </div>
 
+<div class="bar">
+  <div class="field find"><label for="taskFind">Find</label>
+    <input type="search" id="taskFind" autocomplete="off" spellcheck="false" placeholder="title, note, ref or status"></div>
+  <div class="field"><label for="sortBy">Sort</label>
+    <select id="sortBy" autocomplete="off">
+      <option value="board">Board order</option>
+      <option value="recent">Recently touched</option>
+    </select></div>
+  <button id="needsMe" aria-pressed="false" title="Only the rows waiting on you">Needs me</button>
+  <button id="blockedBtn" aria-pressed="false" title="Only the rows that are blocked">Blocked</button>
+  <select id="workFilter" autocomplete="off" aria-label="Show tasks by the state of their work" title="Where the work stands">
+    <option value="">Work: any</option>
+  </select>
+  <button class="ghost" id="expandAnswers">Next unanswered</button>
+  <span class="status" id="tally" role="status"></span>
+  <span class="status" id="status">loading</span>
+  <span class="progress" id="progress"></span>
+</div>
+
 <div class="tablewrap tasks">
   <table>
-    <thead>
+    <thead id="head">
       <tr>
         <th scope="col">Task</th>
         <th scope="col">Ref</th>
         <th scope="col">Status</th>
+        <th scope="col" class="col-when">Touched</th>
         <th scope="col" style="text-align:right">Detail</th>
       </tr>
     </thead>
@@ -368,6 +405,25 @@
 // `python3 scripts/board.py serve`. This page holds no state of its own:
 // what you type is sent as you type it, and a refresh reads it back.
 let ITEMS=[],openPanel=null;
+// One entry per task, in board order: its row, its panel, its group heading,
+// and what the filters ask about it.
+const ROWS=[];
+let BOARD_ORDER=[];
+
+// What the page remembers on this machine: the sort, and whether the summary is open.
+function remembered(k){try{return localStorage.getItem("board."+k)}catch(e){return null}}
+function remember(k,v){try{localStorage.setItem("board."+k,v)}catch(e){}}
+
+// Partial text, case ignored. Every word typed must appear somewhere.
+function matcher(typed){
+  const words=typed.toLowerCase().split(/\s+/).filter(Boolean);
+  return text=>words.every(w=>text.includes(w));
+}
+// A count is read aloud once typing pauses, not at every letter.
+function teller(el){
+  let t;
+  return text=>{clearTimeout(t);t=setTimeout(()=>{el.textContent=text},250)};
+}
 const drafts={},timers=new Map();
 
 const statusEl=document.getElementById("status"),progressEl=document.getElementById("progress");
@@ -495,12 +551,24 @@ function when(a){
   return a.at.length>10?new Date(a.at).toLocaleString():a.at;
 }
 
+// The day a task was last touched, and the time when that is today. A date
+// with no time is a day, not midnight in London.
+function touchedText(at){
+  if(!at)return "no date";
+  const d=new Date(at.length>10?at:at+"T00:00"),now=new Date();
+  if(at.length>10&&d.toDateString()===now.toDateString())
+    return "today "+d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+  const o={day:"numeric",month:"short"};
+  if(d.getFullYear()!==now.getFullYear())o.year="numeric";
+  return d.toLocaleDateString([],o);
+}
+
 function render(){
   let groupTr=null,inNeedsGroup=false;
   for(const it of ITEMS){
     if(it.group){
       const tr=document.createElement("tr");tr.className="grouprow";
-      const td=document.createElement("td");td.colSpan=4;td.textContent=it.group;
+      const td=document.createElement("td");td.colSpan=5;td.textContent=it.group;
       tr.appendChild(td);tbody.appendChild(tr);
       groupTr=tr;inNeedsGroup=NEEDS_GROUP.test(it.group);continue;
     }
@@ -513,7 +581,6 @@ function render(){
 
     const tr=document.createElement("tr");tr.className="item"+(it.future?" future":"");tr.id="row-"+it.id;
     if(it.future)futureCount++;
-    if(groupTr)groupTr.classList.add(it.future?"hasfuture":"hasnow");
     // An answered row never needs you again, whatever group it is in, until
     // it is put to you again.
     const settled=!!((it.decided||"").trim())||answered(it);
@@ -526,15 +593,12 @@ function render(){
       &&(inNeedsGroup||NEEDS_LABEL.test((it.status&&it.status[1])||"")
          ||(asks.length>0&&!(it.decided||"").trim())));
     if(needs){
-      tr.classList.add("needsyou");needsCount++;
-      if(groupTr)groupTr.classList.add("needsyou");
+      needsCount++;
     }
     // A blocked row is one whose status class is `stop`. scripts/board.py
     // applies the same test for `ls --blocked`.
-    if(it.status&&it.status[0]==="stop"){
-      tr.classList.add("blocked");blockedCount++;
-      if(groupTr)groupTr.classList.add("blocked");
-    }
+    const blocked=!!it.status&&it.status[0]==="stop";
+    if(blocked)blockedCount++;
     const tdName=document.createElement("td");tdName.className="name";
     tdName.appendChild(document.createTextNode(it.name));
     if(it.sub){const s=document.createElement("span");s.className="sub";s.textContent=it.sub;tdName.appendChild(s)}
@@ -542,7 +606,6 @@ function render(){
     const tdStat=document.createElement("td");
     const pill=document.createElement("span");pill.className="pill "+it.status[0];pill.textContent=it.status[1];
     tdStat.appendChild(pill);
-    tr.dataset.work=it.work||"";
     if(it.work){
       const w=document.createElement("span");
       w.className="pill work "+(WORK[it.work]?WORK[it.work][1]:"plain");
@@ -555,7 +618,11 @@ function render(){
       p.title=it.decided;tdStat.appendChild(p);
     }
     const tdTg=document.createElement("td");tdTg.className="toggles";
-    tr.append(tdName,tdRef,tdStat,tdTg);
+    const tdWhen=document.createElement("td");tdWhen.className="col-when";
+    const t=document.createElement("time");t.textContent=touchedText(it.touched);
+    if(it.touched){t.dateTime=it.touched;t.title=when({at:it.touched})}
+    tdWhen.appendChild(t);
+    tr.append(tdName,tdRef,tdStat,tdWhen,tdTg);
     tbody.appendChild(tr);
 
     // One block per item, holding every field at once:
@@ -566,9 +633,11 @@ function render(){
     //   history            every answer and comment I have read
     const has = k => !!(it[k]&&it[k].trim());
     const decidable = asks.length>0||has("suggest");
-    const prow=document.createElement("tr");prow.className="panelrow"+(needs?" needsyou":"")+(it.future?" future":"");
-    prow.dataset.work=it.work||"";
-    const ptd=document.createElement("td");ptd.colSpan=4;
+    const prow=document.createElement("tr");prow.className="panelrow";
+    // The same text `ls --grep` searches: what the row shows, and the id.
+    ROWS.push({it,tr,prow,group:groupTr,needs,blocked,
+      text:[it.id,it.ref,it.status&&it.status[1],it.work,WORK[it.work]&&WORK[it.work][0],it.name,it.sub].join(" ").toLowerCase()});
+    const ptd=document.createElement("td");ptd.colSpan=5;
     const block=document.createElement("div");block.className="block";
     ptd.appendChild(block);prow.appendChild(ptd);
 
@@ -741,20 +810,44 @@ const WORK={built:["built","ok"],building:["building","run"],queued:["queued","w
   blocked:["blocked","stop"],waiting:["waiting on you","warn"],filed:["filed, no go","plain"],
   none:["decision only","plain"]};
 const workSel=document.getElementById("workFilter");
-function byWork(){
-  closeOpen();
-  const want=workSel.value;
-  let group=null,any=false;
-  const done=()=>{if(group)group.classList.toggle("offwork",!!want&&!any)};
-  for(const tr of tbody.children){
-    if(tr.classList.contains("grouprow")){done();group=tr;any=false;continue}
-    const off=!!want&&tr.dataset.work!==want;
-    tr.classList.toggle("offwork",off);
-    if(!off)any=true;
+const findEl=document.getElementById("taskFind"),sortEl=document.getElementById("sortBy");
+const tell=teller(document.getElementById("tally"));
+// Every rule about which rows show is here. A heading shows when a task under
+// it does, and never in recency order, which has no groups.
+function applyFilters(){
+  const on=c=>document.body.classList.contains(c);
+  const needs=on("filtered"),blocked=on("onlyblocked"),future=on("tab-future");
+  const typed=findEl.value.trim(),hit=matcher(typed),work=workSel.value,recent=sortEl.value==="recent";
+  const across=needs||blocked||!!typed;
+  document.body.classList.toggle("narrowed",across);
+  const full=new Set();let shown=0;
+  for(const r of ROWS){
+    const show=(across||!!r.it.future===future)&&(!needs||r.needs)&&(!blocked||r.blocked)
+      &&(!work||r.it.work===work)&&hit(r.text);
+    r.tr.hidden=r.prow.hidden=!show;
+    if(show){shown++;full.add(r.group)}
   }
-  done();
+  for(const g of tbody.querySelectorAll("tr.grouprow"))g.hidden=recent||!full.has(g);
+  tell(!shown?"No tasks match. Clear the search or a filter."
+    :shown+(shown===1?" task":" tasks")+(typed?" in Now and Future":"")+(recent?", newest first":""));
 }
-workSel.addEventListener("change",byWork);
+// Recency order is one flat list: kept inside groups, the newest task could sit
+// under the tenth heading. The rows are moved, never rebuilt, so typing survives.
+function applySort(){
+  const recent=sortEl.value==="recent";
+  const order=recent
+    ?[...ROWS].sort((a,b)=>{const x=a.it.touched||"",y=b.it.touched||"";return x<y?1:x>y?-1:0}).flatMap(r=>[r.tr,r.prow])
+    :BOARD_ORDER;
+  for(const tr of order)if(tr.parentNode===tbody)tbody.append(tr);
+  tbody.classList.toggle("recent",recent);
+  document.getElementById("head").classList.toggle("recent",recent);
+  applyFilters();
+}
+findEl.addEventListener("input",()=>{closeOpen();applyFilters()});
+findEl.addEventListener("click",ev=>ev.stopPropagation());
+sortEl.addEventListener("click",ev=>ev.stopPropagation());
+sortEl.addEventListener("change",()=>{closeOpen();remember("sort",sortEl.value);applySort()});
+workSel.addEventListener("change",()=>{closeOpen();applyFilters()});
 workSel.addEventListener("click",ev=>ev.stopPropagation());
 function workOptions(){
   const n={};
@@ -775,6 +868,7 @@ function tab(which){
   document.body.classList.toggle("tab-compare",which==="compare");
   document.getElementById("tabCompare").setAttribute("aria-selected",which==="compare"?"true":"false");
   if(which==="compare")loadCompare();
+  applyFilters();
 }
 document.getElementById("tabNow").addEventListener("click",ev=>{ev.stopPropagation();tab("now")});
 document.getElementById("tabFuture").addEventListener("click",ev=>{ev.stopPropagation();tab("future")});
@@ -872,27 +966,46 @@ async function loadCompare(){
 const KINDS=[["record","The record"],["spec","Specifications"],["plan","Plans"],["guide","Guides"],
              ["audit","Audits"],["review","Reviews"],["explainer","Explainers"]];
 function renderDocs(){
-  document.getElementById("docsCount").textContent=DOCS.length+" documents";
-  const list=document.getElementById("docsList");
+  const list=document.getElementById("docsList"),find=document.getElementById("docFind");
+  const tellDocs=teller(document.getElementById("docsCount"));
+  const kinds=[];
   for(const [kind,title] of KINDS){
     const of=DOCS.filter(d=>d.kind===kind);if(!of.length)continue;
-    const h=document.createElement("h3");h.textContent=title+" · "+of.length;
-    const dl=document.createElement("dl");
-    for(const d of of){
+    const sec=document.createElement("section"),h=document.createElement("h3"),dl=document.createElement("dl");
+    const rows=of.map(d=>{
+      const row=document.createElement("div");
       const dt=document.createElement("dt");dt.textContent=d.file;
       const dd=document.createElement("dd");dd.textContent=d.what;
-      dl.append(dt,dd);
-    }
-    list.append(h,dl);
+      row.append(dt,dd);dl.append(row);
+      return {row,text:(d.file+" "+d.what+" "+title).toLowerCase()};
+    });
+    sec.append(h,dl);list.append(sec);
+    kinds.push({sec,h,title,rows});
   }
+  const filter=()=>{
+    const hit=matcher(find.value);let all=0;
+    for(const k of kinds){
+      let n=0;
+      for(const r of k.rows){r.row.hidden=!hit(r.text);if(!r.row.hidden)n++}
+      k.h.textContent=k.title+" · "+n;k.sec.hidden=!n;all+=n;
+    }
+    list.scrollTop=0;
+    tellDocs(find.value.trim()?(all?all+" of "+DOCS.length+" documents":"No documents match"):DOCS.length+" documents");
+  };
+  find.addEventListener("input",filter);
+  filter();
 }
 
-function goTo(id){
+// Every filter off, for a link to a task that one of them hides.
+function clearFilters(){
   if(document.body.classList.contains("filtered"))showOnly("needs");
   if(document.body.classList.contains("onlyblocked"))showOnly("blocked");
+  findEl.value="";workSel.value="";applyFilters();
+}
+function goTo(id){
   const tr=document.getElementById("row-"+id);
   if(!tr)return;
-  if(workSel.value){workSel.value="";byWork()}
+  clearFilters();
   tab(tr.classList.contains("future")?"future":"now");
   const b=tr.querySelector(".tg");
   closeOpen();
@@ -916,8 +1029,14 @@ function renderSummary(sum){
     text.appendChild(rowLink(piece,names[piece]));
   });
   const tiles=document.getElementById("tiles");
-  const all=[[String(needsCount),"Needs you",needsCount?"warn":"ok"],
-             [String(blockedCount),"Blocked",blockedCount?"stop":"ok"],...(sum.tiles||[])];
+  const counted=[[String(needsCount),"Needs you",needsCount?"warn":"ok"],
+                 [String(blockedCount),"Blocked",blockedCount?"stop":"ok"]];
+  // Said again on the block's own line, so they show when it is closed.
+  for(const [n,k,cls] of counted){
+    const c=document.createElement("span");c.className="count "+cls;c.textContent=k+" "+n;
+    document.getElementById("sumCounts").append(" ",c);
+  }
+  const all=[...counted,...(sum.tiles||[])];
   for(const [n,k,cls] of all){
     const d=document.createElement("div");d.className="stat";
     const a=document.createElement("span");a.className="n "+(cls||"");a.textContent=n;
@@ -949,6 +1068,7 @@ function showOnly(which){
   blockedBtn.setAttribute("aria-pressed",blocked?"true":"false");
   needsBtn.textContent=needs?"Showing "+needsCount+" · show all":"Needs me ("+needsCount+")";
   blockedBtn.textContent=blocked?"Showing "+blockedCount+" · show all":"Blocked ("+blockedCount+")";
+  applyFilters();
 }
 needsBtn.addEventListener("click",ev=>{ev.stopPropagation();showOnly("needs")});
 blockedBtn.addEventListener("click",ev=>{ev.stopPropagation();showOnly("blocked")});
@@ -972,6 +1092,7 @@ document.getElementById("expandAnswers").addEventListener("click",ev=>{
   const b=[...document.querySelectorAll(".tg")].find(x=>x.dataset.item===first.id);
   if(!b)return;
   tab(first.future?"future":"now");
+  if(b.closest("tr").hidden)clearFilters();
   b.click();
   b.closest("tr").scrollIntoView({block:"start",behavior:"smooth"});
   const t=openPanel&&(openPanel.row.querySelector(".asks li:not(.done) textarea")
@@ -988,13 +1109,18 @@ window.addEventListener("pagehide",flush);
 
 function stopped(){
   const tr=document.createElement("tr"),td=document.createElement("td");
-  td.colSpan=4;td.style.padding="28px 14px";
+  td.colSpan=5;td.style.padding="28px 14px";
   td.innerHTML="<b>The board is not running.</b> Start it with "
     +"<code>~/scripts/board</code> and open "
     +"<code>http://127.0.0.1:8737</code>.";
   tr.appendChild(td);tbody.appendChild(tr);
   needsBtn.disabled=true;setStatus("no rows loaded","dirty");
 }
+
+const fold=document.getElementById("summaryFold");
+if(remembered("summary")==="closed")fold.open=false;
+fold.addEventListener("toggle",()=>remember("summary",fold.open?"open":"closed"));
+if(remembered("sort")==="recent")sortEl.value="recent";
 
 (async()=>{
   try{
@@ -1005,6 +1131,12 @@ function stopped(){
     try{const mr=await fetch("/api/marks",{cache:"no-store"});if(mr.ok)MARKS=await mr.json()}catch(e){}
   }catch(e){return stopped()}
   render();
+  BOARD_ORDER=[...tbody.children];
+  // A server started before tasks carried a date sends none to sort by.
+  if(!ITEMS.some(i=>"touched" in i)){
+    sortEl.value="board";sortEl.disabled=true;sortEl.title="Restart the board to sort by recency";
+  }
+  applySort();
   needsBtn.textContent=needsCount?"Needs me ("+needsCount+")":"Nothing needs you";
   needsBtn.disabled=needsCount===0;
   blockedBtn.textContent=blockedCount?"Blocked ("+blockedCount+")":"Nothing blocked";

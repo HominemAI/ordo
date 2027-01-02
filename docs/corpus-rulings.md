@@ -13016,3 +13016,81 @@ The lead's account, not the owner's words: the adversarial check does agree with
 4. "Should TLS to Postgres (item 7) be built now, apart from the post-quantum work?" The owner: "yes, separate from the PQC work"
 
 The lead's account, not the owner's words: "Agreed." is read as agreement with each recommendation. The guidance behind this came from web research on 2027-01-02 that the lead did not check against the sources. Old Ed25519 signatures keep verifying; a move to a new algorithm is a key change, and by the ruling of 2027-01-01 a key change re-signs nothing.
+
+## Security log heads, restores and key changes are delivered outside the deployment (2027-01-02)
+
+Task `audit-logs-what-the-adversarial-check`, ask 3: "Should security log heads, restores and key changes be delivered outside the deployment, with the receiver's receipt stored?" The owner first asked on the board: "isnt this a feature already? Like where are they supposed to go? In the case of a tenant with their own database (ByoDB) it is owned there as well? I just want to understand better." After the lead's answer in chat (delivery exists for the command log only, through `std.space.attestTo`; a tenant that owns its database can edit its own log, so a copy outside both matters more there), the owner: "alright. That works. We can add those as well."
+
+The lead's account, not the owner's words: it extends the delivery that exists. It stays off until a destination is set, as attestation is today. The owner then asked whether a request endpoint exists too; that is answered in chat and not ruled here.
+
+## A request op for the security log; Ordo adds the ops, the app developer delivers them (2027-01-02)
+
+The lead recommended, with the delivery outside the deployment, a matching request op for the security log's signed markers and proof, as `std.space.chainProof` is for the command log, and asked whether to include it. The owner first asked: "in case of a tenant that owns their own DB, can they extract it from their own tenant? And is the command log per tenant? Correct?" and then ruled: "Yeah okay. Lets implement these features. A deployment owned tenant also needs a way to get them to the user, so as long as we addthe functionality the app dev can deliver it however they choose."
+
+The lead's account, not the owner's words: Ordo provides the ops and builds no page for them. Who may call them follows the access profile, as for other ops, so the app developer chooses who sees the proof and how it reaches them. A function cannot call a built-in op today (task `a-function-cannot-call-a-built-in-op`), which limits delivery by a function until that is decided.
+
+## Which built-in ops a function may call (2027-01-02)
+
+Task `a-function-cannot-call-a-built-in-op`. In chat the owner said: "They are management ops so generally no. Maybe security validty related ones are different? A third category?" and "We must make sure none of the ops provide particularly sensitive information that could provide exploitable details. How can we account for that?" The lead then put 4 asks, and the owner answered "Yes" to each:
+
+1. "Should a Fable agent read what every built-in op returns and class each answer: nothing sensitive, the space's own record, or internals?"
+2. "Should a function be allowed to call read-only evidence ops about its own space, such as the log proofs, when the app developer names them in `uses`?" Recommended: yes, after the audit in ask 1.
+3. "Should a function be allowed to call the generated data ops, such as `put` on an entity, when named in `uses`?"
+4. "Should a deployment setting be able to turn off all built-in ops for functions?"
+
+The lead's account, not the owner's words: management ops and ops that change membership stay closed to functions. The class of each op's answer becomes a column in the ops table, and a test holds the rule that a function may call an op only if it reads, is about its own space, needs no confirmation from a person, and reveals no internals. The generated data ops are writes and fall under ask 3, with the caller's rights.
+
+## TLS to Postgres: the default, and an address that says require (2027-01-02)
+
+Task `moving-ordo-to-post-quantum-cryptography-what`.
+
+5. "A database address that says `sslmode=require` was ignored until now. Should Ordo now refuse to start when that server offers no TLS?" The owner: "refuse by default . Default but we don't own the circumstances. Testing environments, other reasons we cannot forsee"
+6. "Should TLS to Postgres stay "try it, fall back to plain" by default, or be required by default?" The owner: "it should simply be toggleable and automatically test and see if the fallback would work."
+
+The lead's account, not the owner's words: on 5, the refusal is the default and the deployment owner can always loosen it, so the refusal names the setting and the value (`sslmode=prefer`) that lets it start. On 6, the default tries TLS and falls back to plain by itself, and `ORDO_PG_SSLMODE` switches it. Both match what PR 336 builds. The lead said this reading back to the owner in chat the same day.
+
+## Built-in op answers: fix the leaks found (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`, ask 1: "Should findings 1 to 8 be fixed now, with a test that sweeps every op's refusals for internal words?" The owner: "yes". Ask 2 (tenant owners seeing the deployment's limits and the program's version) is not ruled; the owner asked what that data looks like: "It can show too much about the deployment itself so i want to know what that data and shape looks like".
+
+## TLS to Postgres is required by default; plain is the deployment owner's explicit choice (2027-01-02)
+
+Task `moving-ordo-to-post-quantum-cryptography-what`, ask 6. The lead read the owner's first answer ("it should simply be toggleable and automatically test and see if the fallback would work.") as: try TLS, fall back to plain by itself. The owner corrected it in chat: "No not exactly. I mean if TLS fails then the deployment owner MUST change the settings to allow plaintext. But it can try plaintext for 1 transaction to see if it works at all."
+
+So the default is `require`. When TLS fails, Ordo refuses and says whether a connection without TLS would work, naming the setting and value that allow it. This replaces the lead's reading recorded above on the same day.
+
+The lead's account, not the owner's words: the one plain attempt is a probe that sends no password and runs no statement, so a credential never crosses in the clear before the deployment owner has allowed it. This can refuse a setup that booted before; the owner chose it knowingly (ask 5: "refuse by default . Default but we don't own the circumstances."), and no deployment exists yet to upgrade.
+
+## Tenant owners may see limits that are specific to their tenant (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`, ask 2: "Tenant owners can see the deployment's limits and the program's version (finding 9). Keep that?" After the lead described the data in chat (values in force, the range the tenant may choose within, which layer set each, the admission ceiling, the program version), the owner: "As long as the values are specific to that tenant, and the app dev exposes them - then yes"
+
+The lead's account, not the owner's words: two conditions. The value is about that tenant, and the op is reachable only where the app's access profile exposes it. Fields that describe the deployment and not the tenant (which layer set a value, the exact program version) are checked against the first condition before anything is trimmed.
+
+## The rotation runbooks are rehearsed in CI; the page merges before the rehearsal (2027-01-02)
+
+Task `rehearse-the-rotation-runbooks-on-a`. The owner asked in chat: "plan to run tests on the docker compose." The lead put 2 asks with recommendations: run the rehearsal in CI, started by hand and when the page or the compose file changes, and not on the owner's machine; and do not hold PR 330 for it, merge the page once its 7 wrong commands are fixed, with a line saying it is not yet rehearsed. The owner, in chat: "Okay continue with those reccomendations".
+
+The lead's account, not the owner's words: this settles how the page and the rehearsal are ordered. It is not a go to merge PR 330; that question is asked in chat when the page is ready.
+
+## A key change must not be noticeable, at any number of tenants (2027-01-02)
+
+Task `cmdlog-key-change-stops-checkpoints`. A review at large scale found the key-change pass fit its period only to about 1,000 tenants. The owner: "1000 can be counted as a company with only 1000 customers That is an unacceptable boundary". Then, on what matters:
+
+"the important things to consider in terms of usability:
+- An app dev should be able to get tenants up and running without noticeable effects ASAP.
+- Performance is included in that noticeable effects
+- Tenant should assured that the new keys are in place and functional
+If a tenant desires their space can wait for their pass to be done before continuing on, but ideally it shouldnt be neccesary."
+
+The lead's account, not the owner's words: nothing in the key change may have a boundary in the number of tenants or the length of a log. Active logs link themselves in normal signing and the pass reaches idle ones. A tenant's owner can read that their space is on the new key. A tenant may ask for its own link now; it is never required.
+
+## Op answers: ticket tries, deployment fields, and closing 5 ops (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`.
+
+3. "One first-password ticket lets a tenant owner test any number of sign-in identifiers for "taken". Should a ticket allow only a few tries?" Recommended: 5 tries per ticket as a setting, then the ticket is spent. The owner: "Okay"
+4. "These answers also say which layer set a value (deployment, app or tenant) and the program's exact version. Hide those from everyone but the deployment owner?" The owner: "Yes"
+5. "The app developer cannot close 5 of these ops today (admission, origins, touches, version, recovery policy). Should the access template be able to?" The owner: "Yes"
+
+The lead's account, not the owner's words: "Okay" on 3 is read as agreement with the recommendation. On 4, the value in force and the range a tenant may choose within stay visible. On 5, the default stays as today.

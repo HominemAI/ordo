@@ -82,6 +82,7 @@ node --test scripts/web-coverage.test.mjs >/dev/null 2>&1 || fail "web-coverage.
 
 step "The board and the roadmap checklist agree"
 node scripts/board-agrees.mjs || fail board-agrees
+python3 scripts/board_test.py >/dev/null 2>&1 || fail "board_test (python3 scripts/board_test.py)"
 
 step "Layers: each crate states its layer, none reaches up, unit cycles only shrink"
 node scripts/layers.mjs || fail "layers (node scripts/layers.mjs; AGENTS.md rule 12)"

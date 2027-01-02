@@ -1928,10 +1928,28 @@ pub static REGISTRY: &[Setting] = &[
         r#"60 to 86400"#,
     ),
     s(
+        "ORDO_IDENTITY_KEY_CHECK_SECS",
+        "Sign-in and sessions",
+        r#"10 s"#,
+        r#"1 to 600"#,
+    ),
+    s(
         "ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS",
         "Sign-in and sessions",
         r#"60 s"#,
         r#"10 to 3600"#,
+    ),
+    s(
+        "ORDO_IDENTITY_KEY_RESTORED_SECS",
+        "Sign-in and sessions",
+        r#"60 s"#,
+        r#"10 to 3600"#,
+    ),
+    s(
+        "ORDO_IDENTITY_KEY_TRIES",
+        "Sign-in and sessions",
+        r#"4"#,
+        r#"1 to 10"#,
     ),
     s(
         "ORDO_IDENTITY_FETCH_TIMEOUT_SECS",

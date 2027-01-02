@@ -439,6 +439,9 @@
     "crates/ordo-host/src/worker.rs",
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-hostpattern/src/lib.rs",
+    "crates/ordo-identity-keys/src/lib.rs",
+    "crates/ordo-identity-keys/src/settings.rs",
+    "crates/ordo-identity-keys/src/tests.rs",
     "crates/ordo-identity-service/src/audit.rs",
     "crates/ordo-identity-service/src/cli.rs",
     "crates/ordo-identity-service/src/commands.rs",
@@ -3481,10 +3484,10 @@
     {
       "kind": "route-candidate",
       "file": "crates/ordo-identity-service/src/routes.rs",
-      "expression": "\"/.well-known/jwks.json\", get(jwks)",
-      "path": "\"/.well-known/jwks.json\"",
+      "expression": "JWKS_PATH, get(jwks)",
+      "path": "JWKS_PATH",
       "handler": "get(jwks)",
-      "id": "crates/ordo-identity-service/src/routes.rs:route-candidate:\"/.well-known/jwks.json\", get(jwks)"
+      "id": "crates/ordo-identity-service/src/routes.rs:route-candidate:JWKS_PATH, get(jwks)"
     },
     {
       "kind": "route-candidate",

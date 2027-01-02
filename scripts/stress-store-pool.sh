@@ -72,7 +72,8 @@ if [ "$tcp" = 1 ]; then
     { echo "the cluster did not start: $logs/cluster.log" >&2; exit 1; }
   until "$pgbin/pg_isready" -h localhost -p "$ORDO_PG_PORT" -q; do sleep 0.2; done
   "$pgbin/createdb" -h /tmp/ordo-pg -p "$ORDO_PG_PORT" -U ordo "$ORDO_PG_DB" 2>/dev/null || true
-  export ORDO_PG_HOST=localhost ORDO_PG_PASSWORD=ordo PGPASSWORD=ordo
+  # The cluster has no TLS, and the default refuses that.
+  export ORDO_PG_HOST=localhost ORDO_PG_SSLMODE=prefer ORDO_PG_PASSWORD=ordo PGPASSWORD=ordo
 else
   bash "$repo/scripts/conformance-pg.sh" start >"$logs/cluster.log" 2>&1 ||
     { echo "the cluster did not start: $logs/cluster.log" >&2; exit 1; }

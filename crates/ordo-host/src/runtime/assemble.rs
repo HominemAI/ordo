@@ -676,7 +676,7 @@ async fn open_pools(cfg: &RuntimeConfig, metrics: &Arc<Metrics>) -> Result<Pools
     // rather than on the first request.
     let pool = Pool::connect(cfg.pg.clone())
         .await
-        .map_err(|e| connect_refusal(&e.to_string(), &cfg.pg.host, cfg.pg.port))?;
+        .map_err(|e| connect_refusal(&e, &cfg.pg.host, cfg.pg.port))?;
     pool.ensure_platform_tables()
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
@@ -712,7 +712,7 @@ async fn open_pools(cfg: &RuntimeConfig, metrics: &Arc<Metrics>) -> Result<Pools
         &cfg.pg,
     )?)
     .await
-    .map_err(|e| connect_refusal(&e.to_string(), &cfg.pg.host, cfg.pg.port))?;
+    .map_err(|e| connect_refusal(&e, &cfg.pg.host, cfg.pg.port))?;
     // Every sign-in depends on this pool. When a store is turned
     // away as busy, the log names the store holding it, for how long, and
     // whether it is dialling or holding it (board task
@@ -2813,6 +2813,7 @@ fn platform_state(
     // shown is not the record their space keeps.
     .with_pools(spaces.pools().clone())
     .with_access_unread(access.clone())
+    .with_identity_keys(access.identity_keys().cloned())
     // 17t: `/health/ready`'s "blob store, when the program needs one"
     // check asks whether one is *attached*, not whether `ORDO_BLOB_STORE`
     // parsed — `blob_label` is `Some` only once `blob_from_env` produced a
@@ -3377,13 +3378,17 @@ impl Runtime {
             self.space.0
         );
         println!(
-            "  database    {}@{}:{}/{}  pool={}  acquire={}ms  tls=off",
+            "  database    {}@{}:{}/{}  pool={}  acquire={}ms  tls={}",
             self.pg.user,
             self.pg.host,
             self.pg.port,
             self.pg.db,
             self.pg.size,
-            self.pg.acquire_timeout.as_millis()
+            self.pg.acquire_timeout.as_millis(),
+            match self.pg.encrypted() {
+                Some(true) => "on",
+                _ => "off",
+            }
         );
         let epoch = self
             .keys

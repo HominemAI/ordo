@@ -181,7 +181,8 @@ id_url="host=$pg_host port=$pg_port user=$pg_user dbname=${db}_identity"
 [ -n "${ORDO_PG_PASSWORD:-}" ] && id_url="$id_url password=$ORDO_PG_PASSWORD"
 mkdir -p "$state/id-data"
 (
-  for v in $(compgen -e | grep '^ORDO_' || true); do unset "$v"; done
+  # How this run's Postgres is reached stays: CI's has no TLS.
+  for v in $(compgen -e | grep '^ORDO_' | grep -vx ORDO_PG_SSLMODE || true); do unset "$v"; done
   export ORDO_IDENTITY_DATABASE_URL="$id_url"
   export ORDO_IDENTITY_ORIGIN="$id_origin"
   export ORDO_IDENTITY_LISTEN="127.0.0.1:$id_port"

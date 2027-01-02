@@ -16,7 +16,8 @@
 # needs a clean server to itself.
 #
 # Writes the server's address as ORDO_PG_HOST to $GITHUB_ENV (or prints it
-# outside Actions).
+# outside Actions), and ORDO_PG_SSLMODE=prefer: these servers have no TLS, and
+# the default refuses that.
 #
 # Settings:
 #   ORDO_CI_PG_SERVERS  how many servers there are (default 8)
@@ -53,9 +54,11 @@ if [ "${ORDO_CI_PG_LOCAL:-}" = 1 ]; then
   echo "Started local postgres:17 on 127.0.0.1"
   if [ -n "${GITHUB_ENV:-}" ]; then
     echo "ORDO_PG_HOST=127.0.0.1" >>"$GITHUB_ENV"
+    echo "ORDO_PG_SSLMODE=prefer" >>"$GITHUB_ENV"
     echo "PGHOST=127.0.0.1" >>"$GITHUB_ENV"
   else
     echo "ORDO_PG_HOST=127.0.0.1"
+    echo "ORDO_PG_SSLMODE=prefer"
   fi
   exit 0
 fi
@@ -142,7 +145,9 @@ echo "$host is $addr"
 
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "ORDO_PG_HOST=$addr" >>"$GITHUB_ENV"
+  echo "ORDO_PG_SSLMODE=prefer" >>"$GITHUB_ENV"
   echo "PGHOST=$addr" >>"$GITHUB_ENV"
 else
   echo "ORDO_PG_HOST=$addr"
+  echo "ORDO_PG_SSLMODE=prefer"
 fi

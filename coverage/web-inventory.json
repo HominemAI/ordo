@@ -441,6 +441,7 @@
     "crates/ordo-host/src/worker.rs",
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-hostpattern/src/lib.rs",
+    "crates/ordo-identity-keys/src/health.rs",
     "crates/ordo-identity-keys/src/lib.rs",
     "crates/ordo-identity-keys/src/settings.rs",
     "crates/ordo-identity-keys/src/tests.rs",
@@ -558,6 +559,7 @@
     "crates/ordo-pool/src/shape.rs",
     "crates/ordo-pool/src/stored_key.rs",
     "crates/ordo-pool/src/sync_pg.rs",
+    "crates/ordo-pool/src/tls.rs",
     "crates/ordo-pool/src/usage.rs",
     "crates/ordo-schema/src/auth.rs",
     "crates/ordo-schema/src/check.rs",
@@ -914,6 +916,14 @@
       "path": "\"/d/{handle}/api/door/health\"",
       "handler": "get(door_health_route)",
       "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/health\", get(door_health_route)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-console/src/server.rs",
+      "expression": "\"/d/{handle}/api/health\", get(own_health_route)",
+      "path": "\"/d/{handle}/api/health\"",
+      "handler": "get(own_health_route)",
+      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/health\", get(own_health_route)"
     },
     {
       "kind": "route-candidate",

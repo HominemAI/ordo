@@ -113,7 +113,8 @@ pids="$pids $!"
 
 # ── 4. The console ────────────────────────────────────────────────────────
 (
-  for v in $(compgen -e | grep '^ORDO_' || true); do unset "$v"; done
+  # How this run's Postgres is reached stays: CI's has no TLS.
+  for v in $(compgen -e | grep '^ORDO_' | grep -vx ORDO_PG_SSLMODE || true); do unset "$v"; done
   export ORDO_CONSOLE_DATABASE_URL="$console_url"
   export ORDO_CONSOLE_ORIGIN="$origin"
   export ORDO_CONSOLE_LISTEN="127.0.0.1:$port"

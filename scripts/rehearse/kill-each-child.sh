@@ -39,6 +39,7 @@ docker run -d --name "$name" --network "$net" \
   -e ORDO_CONSOLE_DATABASE_URL=postgres://ordo:ordo@$name-db:5432/ordo_console \
   -e ORDO_CONSOLE_ORIGIN=http://localhost:8081 \
   -e ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true \
+  -e ORDO_PG_SSLMODE=prefer \
   -e ORDO_PG_HOST=$name-db -e ORDO_PG_USER=ordo -e ORDO_PG_DB=postgres -e ORDO_PG_PASSWORD=ordo \
   -e ORDO_SPACE=rehearse -e ORDO_KEY_PROVIDER=test -e ORDO_DEV_UNSAFE_TEST_KEYS=1 \
   -e ORDO_TOKEN_KEY=1111111111111111111111111111111111111111111111111111111111111111 \

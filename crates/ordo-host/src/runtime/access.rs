@@ -179,6 +179,11 @@ impl SwappableAccess {
         }
     }
 
+    /// The identity service's keys, when wired.
+    pub fn identity_keys(&self) -> Option<&Arc<crate::identity_keys::IdentityKeys>> {
+        self.identity_keys.get()
+    }
+
     /// The door for other deployments, when wired.
     pub fn peer(&self) -> Option<&Arc<crate::peer_door::PeerDoor>> {
         self.peer.get()

@@ -132,6 +132,22 @@ pub async fn append(
     e: &Entry<'_>,
     now: u64,
 ) -> Result<u64, IdentityError> {
+    append_signing(tx, handle, &|| keys.audit_signer(), e, now).await
+}
+
+/// What signs a checkpoint, asked only when one is due.
+pub(crate) type Signs<'a> =
+    &'a (dyn Fn() -> Result<ordo_commandlog::Ed25519Signer, IdentityError> + Sync);
+
+/// [`append`], with `signer` in place of the keys held: for the change that
+/// makes the audit key, which nothing holds before it is committed.
+pub(crate) async fn append_signing(
+    tx: &TxConn,
+    handle: &str,
+    signer: Signs<'_>,
+    e: &Entry<'_>,
+    now: u64,
+) -> Result<u64, IdentityError> {
     lock(tx, handle).await?;
     let (last, prev) = head(tx, handle).await?;
     let seq = last + 1;
@@ -152,7 +168,7 @@ pub async fn append(
     ))
     .await?;
     if seq % CHECKPOINT_EVERY == 0 {
-        write_checkpoint(tx, handle, keys, seq, hash, now).await?;
+        write_checkpoint(tx, handle, signer, seq, hash, now).await?;
     }
     Ok(seq)
 }
@@ -175,12 +191,12 @@ pub async fn record(
 async fn write_checkpoint(
     tx: &TxConn,
     handle: &str,
-    keys: &KeyRing,
+    signer: Signs<'_>,
     upto: u64,
     head: ChainHash,
     now: u64,
 ) -> Result<(), IdentityError> {
-    let signer = keys.audit_signer()?;
+    let signer = signer()?;
     let bytes = Checkpoint::signed_bytes(&space(handle), upto, head, Timestamp(now));
     let signature = signer.sign(&bytes);
     tx.rows(&format!(
@@ -227,7 +243,7 @@ pub async fn checkpoint_if_due(
     };
     let due = last > upto && now.saturating_sub(since) >= CHECKPOINT_SECS;
     if due {
-        write_checkpoint(&tx, handle, keys, last, hash, now).await?;
+        write_checkpoint(&tx, handle, &|| keys.audit_signer(), last, hash, now).await?;
     }
     tx.commit().await?;
     Ok(due)

@@ -1491,6 +1491,18 @@ pub static REGISTRY: &[Setting] = &[
     ),
     s("ORDO_PG_SCHEMA", "Databases and pools", r#"public"#, r#""#),
     s(
+        "ORDO_PG_SSLMODE",
+        "Databases and pools",
+        r#"require"#,
+        r#"`disable`, `prefer`, `require`, `verify-ca` or `verify-full`"#,
+    ),
+    s(
+        "ORDO_PG_SSLROOTCERT",
+        "Databases and pools",
+        r#"none"#,
+        r#""#,
+    ),
+    s(
         "ORDO_PEER_<NAME>_URL",
         "Databases and pools",
         r#"none, required per peer block"#,
@@ -1992,6 +2004,12 @@ pub static REGISTRY: &[Setting] = &[
         "Sign-in and sessions",
         r#"4"#,
         r#"1 to 10"#,
+    ),
+    s(
+        "ORDO_IDENTITY_KEY_AGE_WARN_SECS",
+        "Sign-in and sessions",
+        r#"60 s"#,
+        r#"10 to 86400"#,
     ),
     s(
         "ORDO_IDENTITY_FETCH_TIMEOUT_SECS",

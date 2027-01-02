@@ -54,9 +54,9 @@ use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenErr
 use ordo_identity::jose::JoseError;
 use ordo_identity::origin::Origin;
 use ordo_identity_keys::{
-    KeySetClient, KeySetLimits, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN,
-    RESTORED_AFTER_SECS, RESTORED_AFTER_SECS_MAX, RESTORED_AFTER_SECS_MIN, TRIES, TRIES_MAX,
-    TRIES_MIN,
+    KeySetClient, KeySetHealth, KeySetLimits, AGE_WARN_SECS, AGE_WARN_SECS_MAX, AGE_WARN_SECS_MIN,
+    KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN, RESTORED_AFTER_SECS,
+    RESTORED_AFTER_SECS_MAX, RESTORED_AFTER_SECS_MIN, TRIES, TRIES_MAX, TRIES_MIN,
 };
 pub use ordo_identity_keys::{DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV, URL_ENV};
 use serde_json::Value;
@@ -146,6 +146,15 @@ pub const KEY_TRIES: Bounds = Bounds {
     min: TRIES_MIN,
     max: TRIES_MAX,
 };
+/// How old the key set held may be before the Health screen warns of it.
+pub const KEY_AGE_WARN_ENV: &str = "ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS";
+/// [`KEY_AGE_WARN_ENV`]: 60 seconds, 10 to 86400. One shorter than 3 checks
+/// counts as those.
+pub const KEY_AGE_WARN_SECS: Bounds = Bounds {
+    default: AGE_WARN_SECS,
+    min: AGE_WARN_SECS_MIN,
+    max: AGE_WARN_SECS_MAX,
+};
 /// How long one key fetch or one management call may take.
 pub const CALL_TIMEOUT_ENV: &str = "ORDO_CONSOLE_IDENTITY_CALL_TIMEOUT_SECS";
 /// [`CALL_TIMEOUT_ENV`]: 5 seconds, 1 to 60. A fetch blocks a sign-in, so
@@ -186,6 +195,7 @@ pub struct IdentityLimits {
     pub unknown_kid_gap_secs: u64,
     pub key_restored_secs: u64,
     pub key_tries: u64,
+    pub key_age_warn_secs: u64,
 }
 
 impl Default for IdentityLimits {
@@ -201,6 +211,7 @@ impl Default for IdentityLimits {
             unknown_kid_gap_secs: UNKNOWN_KID_GAP_SECS.default,
             key_restored_secs: KEY_RESTORED_SECS.default,
             key_tries: KEY_TRIES.default,
+            key_age_warn_secs: KEY_AGE_WARN_SECS.default,
         }
     }
 }
@@ -234,6 +245,7 @@ impl IdentityLimits {
             )?,
             key_restored_secs: bounded(get, KEY_RESTORED_ENV, KEY_RESTORED_SECS, "seconds")?,
             key_tries: bounded(get, KEY_TRIES_ENV, KEY_TRIES, "calls")?,
+            key_age_warn_secs: bounded(get, KEY_AGE_WARN_ENV, KEY_AGE_WARN_SECS, "seconds")?,
         })
     }
 }
@@ -244,9 +256,12 @@ impl IdentityLimits {
         KeySetLimits {
             refresh: self.refresh,
             check: self.key_check,
+            check_setting: KEY_CHECK_ENV,
             unknown_kid_gap_secs: self.unknown_kid_gap_secs,
             restored_after_secs: self.key_restored_secs,
             tries: self.key_tries,
+            age_warn_secs: self.key_age_warn_secs,
+            age_warn_setting: KEY_AGE_WARN_ENV,
             timeout: self.call_timeout,
             timeout_setting: CALL_TIMEOUT_ENV,
             max_bytes: self.key_set_max_bytes,
@@ -412,6 +427,11 @@ impl IdentityClient {
                 leeway_secs: deployment_token::DEFAULT_LEEWAY_SECS,
             },
         )
+    }
+
+    /// How the key set held stands ([`KeySetClient::health`]).
+    pub fn key_set_health(&self) -> KeySetHealth {
+        self.keys.health()
     }
 
     /// Follow the service's key set for as long as the console runs
@@ -752,6 +772,7 @@ mod tests {
         assert_eq!(l.key_check, Duration::from_secs(10));
         assert_eq!(l.unknown_kid_gap_secs, 60);
         assert_eq!((l.key_restored_secs, l.key_tries), (60, 4));
+        assert_eq!(l.key_age_warn_secs, 60);
         let l = IdentitySettings::from_vars(
             &identity_vars(&[
                 (CALL_TIMEOUT_ENV, "9"),
@@ -764,6 +785,7 @@ mod tests {
                 (UNKNOWN_KID_GAP_ENV, "15"),
                 (KEY_RESTORED_ENV, "90"),
                 (KEY_TRIES_ENV, "2"),
+                (KEY_AGE_WARN_ENV, "300"),
             ]),
             "main",
         )
@@ -778,6 +800,7 @@ mod tests {
         assert_eq!(l.key_check, Duration::from_secs(3));
         assert_eq!(l.unknown_kid_gap_secs, 15);
         assert_eq!((l.key_restored_secs, l.key_tries), (90, 2));
+        assert_eq!(l.key_age_warn_secs, 300);
     }
 
     #[test]
@@ -808,6 +831,7 @@ mod tests {
             (UNKNOWN_KID_GAP_ENV, "9", "3601", "from 10 to 3600"),
             (KEY_RESTORED_ENV, "9", "3601", "from 10 to 3600"),
             (KEY_TRIES_ENV, "0", "11", "from 1 to 10"),
+            (KEY_AGE_WARN_ENV, "9", "86401", "from 10 to 86400"),
         ] {
             for bad in [below, above, "soon"] {
                 let r = IdentitySettings::from_vars(&identity_vars(&[(name, bad)]), "main");

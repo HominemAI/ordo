@@ -6,8 +6,7 @@ license.workspace = true
 
 # The dependency blast radius of an HTTP client and a TLS stack, contained
 # to one crate on purpose. Before this crate the workspace had **no** HTTP
-# client and no TLS at all — Postgres is dialled `NoTls` and the only wire
-# format anywhere is axum's — so `rustls` and its roots are a genuinely new
+# client and no TLS at all, so `rustls` and its roots were a genuinely new
 # dependency axis. Keeping them here means none of the compiler crates
 # (`ordo-syntax`, `ordo-schema`, `ordo-sema`, `ordo-plan`) can ever reach
 # them, and `ordo-wasm`, which builds the compiler for the browser, is

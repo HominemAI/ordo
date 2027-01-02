@@ -180,6 +180,10 @@ EOF
   publish="[\"127.0.0.1:$cport:$cport\", \"127.0.0.1:$dport:$dport\"]"
 fi
 
+# ORDO_PG_SSLMODE is not set here, on purpose. Ordo refuses a Postgres without
+# TLS unless the deployment owner said so, and a live compose file that does
+# not say it is refused here as it would be live. Add it to the live file.
+#
 # The override: the image of the stage, no published ports but the
 # proxy's, every service on the internal network, and the database URL
 # files on a volume with the owner and mode the image expects.

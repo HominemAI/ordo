@@ -388,7 +388,7 @@ pub const IDENTITY_REFRESH: Number = Number::new(
 .at_least(60)
 .at_most(DAY);
 pub const IDENTITY_KEY_CHECK: Number = Number::new(
-    "ORDO_IDENTITY_KEY_CHECK_SECS",
+    ordo_signin::identity_keys::CHECK_ENV,
     Unit::Secs,
     ordo_signin::identity_keys::KEY_SET_CHECK_SECS,
 )
@@ -415,6 +415,13 @@ pub const IDENTITY_KEY_TRIES: Number = Number::new(
 )
 .at_least(ordo_signin::identity_keys::TRIES_MIN)
 .at_most(ordo_signin::identity_keys::TRIES_MAX);
+pub const IDENTITY_KEY_AGE_WARN: Number = Number::new(
+    ordo_signin::identity_keys::AGE_WARN_ENV,
+    Unit::Secs,
+    ordo_signin::identity_keys::AGE_WARN_SECS,
+)
+.at_least(ordo_signin::identity_keys::AGE_WARN_SECS_MIN)
+.at_most(ordo_signin::identity_keys::AGE_WARN_SECS_MAX);
 pub const IDENTITY_FETCH_TIMEOUT: Number = Number::new(
     ordo_signin::identity_keys::FETCH_TIMEOUT_ENV,
     Unit::Secs,
@@ -536,6 +543,7 @@ pub static NUMBERS: &[Number] = &[
     IDENTITY_UNKNOWN_KEY_GAP,
     IDENTITY_KEY_RESTORED,
     IDENTITY_KEY_TRIES,
+    IDENTITY_KEY_AGE_WARN,
     IDENTITY_FETCH_TIMEOUT,
     IDENTITY_KEY_SET_MAX,
     PROMOTION_MAX_ANSWER,
@@ -613,6 +621,7 @@ pub fn check(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BadSetting> {
         name: KEY_ABBREVIATIONS_ENV,
         detail,
     })?;
+    ordo_exec::tls::check(env)?;
     key_exchange(env(tls::KEY_EXCHANGE_ENV), tls::KeyExchange::parse)?;
     ordo_evolution::branches::idle_from(env(ordo_evolution::branches::IDLE_ENV).as_deref())
         .map(|_| ())

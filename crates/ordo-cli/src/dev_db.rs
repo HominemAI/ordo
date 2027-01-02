@@ -189,6 +189,7 @@ impl OwnedCluster {
             size: 4,
             acquire_timeout: Duration::from_secs(5),
             schema: ordo_exec::schema_from_env(),
+            tls: Default::default(),
         }
     }
 }

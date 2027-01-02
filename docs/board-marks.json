@@ -27,6 +27,14 @@
   "mark": "done",
   "at": "2026-10-30T08:55:45+00:00"
  },
+ "a-door-keeps-accepting-a-retired:1": {
+  "mark": "questions",
+  "at": "2027-01-02T00:43:06+00:00"
+ },
+ "a-door-keeps-accepting-a-retired:2": {
+  "mark": "done",
+  "at": "2027-01-02T00:43:39+00:00"
+ },
  "a-page-write-can-lose-to-a-run:1": {
   "mark": "done",
   "at": "2026-12-31T04:13:40+00:00"
@@ -666,6 +674,14 @@
  "closing-a-whole-share-window-no:1": {
   "mark": "done",
   "at": "2026-10-22T02:39:41+00:00"
+ },
+ "cmdlog-key-change-stops-checkpoints:1": {
+  "mark": "done",
+  "at": "2027-01-02T00:42:41+00:00"
+ },
+ "cmdlog-key-change-stops-checkpoints:2": {
+  "mark": "questions",
+  "at": "2027-01-02T00:42:40+00:00"
  },
  "command-log-compatibility:1": {
   "mark": "questions",

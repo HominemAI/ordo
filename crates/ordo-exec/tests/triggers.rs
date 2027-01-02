@@ -830,6 +830,13 @@ async fn draining_the_log_wakes_only_matching_listeners() {
             Actor::Source("hub".into()),
             "cg_3",
         ),
+        // What a changed signing key writes: no routine's business.
+        group(
+            "$checkpoints",
+            &[("3:ab:1", CommandKind::Create)],
+            Actor::System("checkpoint".into()),
+            "cg_4",
+        ),
     ] {
         let tx = pool.begin().await.unwrap();
         tx.append_group(&g).await.unwrap();
@@ -843,8 +850,8 @@ async fn draining_the_log_wakes_only_matching_listeners() {
     let read = triggers::drain_listener(&pool, &store, &sp, &ingests, 100, 500)
         .await
         .unwrap();
-    assert_eq!(read, 3, "the drain read the whole chain");
-    assert_eq!(triggers::cursor(&pool, &sp, &ingests).await.unwrap(), 3);
+    assert_eq!(read, 4, "the drain read the whole chain");
+    assert_eq!(triggers::cursor(&pool, &sp, &ingests).await.unwrap(), 4);
 
     let b = batches(&pool).await;
     assert_eq!(b.len(), 1);
@@ -868,7 +875,7 @@ async fn draining_the_log_wakes_only_matching_listeners() {
     // re-registering never moves an existing cursor in either direction.
     let writes = Listener {
         routine: "auditAll".into(),
-        ..listener("market.*.written", "")
+        ..listener("*.*.*", "")
     };
     triggers::register_listener(&pool, &sp, &writes, 0, 0)
         .await
@@ -879,8 +886,9 @@ async fn draining_the_log_wakes_only_matching_listeners() {
     let b = batches(&pool).await;
     let audit = b.iter().find(|(k, _)| k == &writes.key()).unwrap();
     for row in ["task_6", "task_1", "note_9"] {
-        assert!(audit.1.contains(row), "`*.written` sees {row}");
+        assert!(audit.1.contains(row), "`*.*.*` sees {row}");
     }
+    assert!(!audit.1.contains("3:ab:1"), "{}", audit.1);
 }
 
 /// The clock: fires-once per schedule, per its **own** period.

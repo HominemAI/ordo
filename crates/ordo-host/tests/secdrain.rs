@@ -674,7 +674,8 @@ async fn the_checkpoint_pass_signs_the_head_on_its_own_schedule_once_per_period(
     );
     assert_eq!(checkpoint_rows(&pool).await, vec![4]);
 
-    // Its own row, and nothing else's.
+    // Its own rows, and nothing else's: the other is the pass that looks for
+    // streams an earlier key signed.
     let names: Vec<String> = pool
         .rows("SELECT \"name\" FROM \"$schedules\" ORDER BY \"name\"")
         .await
@@ -684,7 +685,10 @@ async fn the_checkpoint_pass_signs_the_head_on_its_own_schedule_once_per_period(
         .collect();
     assert_eq!(
         names,
-        vec!["secevent.checkpoint".to_string()],
+        vec![
+            "secevent.checkpoint".to_string(),
+            "secevent.key-change:sec-checkpoint".to_string()
+        ],
         "the checkpoint pass must claim its own row and must not touch \
          `secevent.retention`: two cadences through one row is the bug \
          `cadence.rs` was written to prevent"
@@ -1298,4 +1302,136 @@ async fn a_leaked_earlier_security_key_forges_only_while_it_is_listed() {
         .await
         .unwrap();
     assert_eq!(audit.failure, None, "not prevented");
+}
+
+/// One entry per key change, however many replicas look at once: one takes
+/// the pass and writes it. And should several sign one stream together, by a
+/// worker and a command, each finds the entry the first one wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_that_start_together_write_one_key_change_entry() {
+    use ordo_exec::secevent::{checkpoint_scope, KEY_CHANGED_ACT};
+    use ordo_host::key_needs::KeyChange;
+    let (pool, cfg) = fresh("ordo_sec_key_replicas").await;
+    let sec = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let key = |id: &str, byte: u8| ordo_commandlog::Ed25519Signer::from_seed(id, &[byte; 32]);
+    let old = key("sec-rep-a", 3);
+    let both = || key("sec-rep-b", 4).with_earlier(vec![old.verifier()]);
+    seed_entries(&sec, &scope(), 0..3).await;
+    let now = 2_000_000u64;
+    checkpoint_scope(&sec, &scope(), &old, Timestamp(now))
+        .await
+        .unwrap();
+
+    let hour = Duration::from_secs(3600);
+    let replica = || async {
+        let pool = Pool::connect(cfg.clone()).await.expect("a pool of its own");
+        ordo_host::secdrain::Checkpointer::new(
+            pool,
+            Arc::new(Metrics::new()),
+            Arc::new(ordo_host::secdrain::DrainHealth::default()),
+            Arc::new(both()),
+            hour,
+        )
+        .with_key_change(KeyChange::new(Duration::ZERO, hour))
+    };
+    ordo_exec::secevent::register_checkpoint_schedule(&pool, hour, now as i64)
+        .await
+        .expect("schedule");
+    let (a, b) = (replica().await, replica().await);
+    let (x, y) = tokio::join!(a.pass(now), b.pass(now));
+    let mut done = [x.unwrap(), y.unwrap()];
+    done.sort();
+    assert_eq!(done, [None, Some(1)], "one of them took it");
+    // A new leader, in the same hour.
+    assert_eq!(replica().await.pass(now + 60).await.unwrap(), None);
+
+    let entries = || async {
+        let sql = format!("SELECT count(*) FROM \"$secevents\" WHERE \"op\" = '{KEY_CHANGED_ACT}'");
+        pool.rows(&sql).await.unwrap()[0][0].clone().unwrap()
+    };
+    assert_eq!(entries().await, "1");
+
+    // The next change, with no schedule between them.
+    let next = || key("sec-rep-c", 5).with_earlier(vec![key("sec-rep-b", 4).verifier()]);
+    let (n1, n2, n3) = (next(), next(), next());
+    let (at, stream) = (Timestamp(now + 1), scope());
+    let all = tokio::join!(
+        checkpoint_scope(&sec, &stream, &n1, at),
+        checkpoint_scope(&sec, &stream, &n2, at),
+        checkpoint_scope(&sec, &stream, &n3, at),
+    );
+    for done in [all.0, all.1, all.2] {
+        done.expect("a pass");
+    }
+    assert_eq!(entries().await, "2");
+    let audit = ordo_exec::secevent::audit_stream(&sec, &scope(), Some(&n1.verifier()))
+        .await
+        .unwrap();
+    assert_eq!((audit.failure, audit.end), (None, 5));
+}
+
+/// Someone who can write to the database and holds no key appends an entry
+/// that looks like ours and names a marker of their own. Nothing is signed
+/// over it, whatever its plain columns say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_security_key_change_entry_is_never_signed_over() {
+    use ordo_exec::secevent::{
+        checkpoint_scope, CheckpointRefusal, StreamCheckpointed, KEY_CHANGED_ACT,
+    };
+    let (pool, _cfg) = fresh("ordo_sec_forged_entry").await;
+    let sec = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let key = |id: &str, byte: u8| ordo_commandlog::Ed25519Signer::from_seed(id, &[byte; 32]);
+    let (ours, stranger) = (key("sec-forge-a", 3), key("stranger", 9));
+    seed_entries(&sec, &scope(), 0..4).await;
+    checkpoint_scope(&sec, &scope(), &ours, Timestamp(4_000))
+        .await
+        .unwrap();
+    let head = sec.try_entries(&scope(), 1, 1).await.unwrap()[0].hash;
+    let action = format!("{KEY_CHANGED_ACT} to=sec-forge-a marker=2:{head}:5000");
+    sec.try_append(&StreamEntry::single(
+        scope(),
+        Subject::platform("checkpoint"),
+        KEY_CHANGED_ACT,
+        EventKind::CustodyAction { action },
+        Timestamp(5_000),
+        CorrelationId("cor_forged".into()),
+    ))
+    .await
+    .unwrap();
+
+    let refused = || async {
+        let done = checkpoint_scope(&sec, &scope(), &ours, Timestamp(6_000))
+            .await
+            .unwrap();
+        let StreamCheckpointed::Refused(why) = done else {
+            panic!("signed over a forged entry: {done:?}")
+        };
+        assert!(
+            matches!(why, CheckpointRefusal::WouldVouchForAnUnknownMarker { .. }),
+            "{why}"
+        );
+        let said = why.to_string();
+        assert!(
+            said.contains("ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS"),
+            "{said}"
+        );
+    };
+    refused().await;
+    pool.rows(
+        "UPDATE \"$secevents\" SET \"op\" = 'openTasks', \"kind\" = 'denied' WHERE \"idx\" = 4",
+    )
+    .await
+    .unwrap();
+    refused().await;
+    put_marker(&pool, &stranger, 2, head).await;
+    refused().await;
+    assert_eq!(checkpoint_rows(&pool).await, vec![2, 4], "nothing signed");
+
+    let accepted = key("sec-forge-a", 3).with_earlier(vec![stranger.verifier()]);
+    assert!(matches!(
+        checkpoint_scope(&sec, &scope(), &accepted, Timestamp(6_001))
+            .await
+            .unwrap(),
+        StreamCheckpointed::Signed(_)
+    ));
 }

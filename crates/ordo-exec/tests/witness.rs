@@ -450,3 +450,117 @@ async fn a_leaked_earlier_key_can_forge_only_while_it_is_listed() {
         .await
         .expect("not prevented: this is why the key is removed at once");
 }
+
+/// **The witness never names an entry that was rolled back.** The checkpoint
+/// row is refused after the witness took its own, on the pass that writes the
+/// key-change entry. The entry is committed by then, so the witness names a
+/// head the chain holds, and the next pass signs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_change_whose_signature_fails_is_signed_by_the_next_pass() {
+    let pool = fresh("ordo_witness_key_change_fails").await;
+    let w = Witness::new(pool.clone());
+    let both = Ed25519Signer::from_seed("witness-key-2", &[72u8; 32])
+        .with_earlier(vec![signer().verifier()]);
+    append_n(&pool, 0..3).await;
+    undo::sign_checkpoint(&pool, &space(), &signer(), Timestamp(600), &w)
+        .await
+        .expect("signed by the earlier key");
+
+    for sql in [
+        "CREATE OR REPLACE FUNCTION no_checkpoint() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'the disk is full'; END $$",
+        "DROP TRIGGER IF EXISTS no_checkpoint ON \"$checkpoints\"",
+        "CREATE TRIGGER no_checkpoint BEFORE INSERT ON \"$checkpoints\" \
+         FOR EACH ROW EXECUTE FUNCTION no_checkpoint()",
+    ] {
+        pool.rows(sql).await.unwrap();
+    }
+    let e = undo::sign_checkpoint(&pool, &space(), &both, Timestamp(700), &w).await;
+    pool.rows("DROP TRIGGER no_checkpoint ON \"$checkpoints\"")
+        .await
+        .unwrap();
+    assert!(matches!(e, Err(undo::CheckpointFailure::Store(_))), "{e:?}");
+    let seen = w.latest_checkpoint(&space()).await.unwrap().expect("a row");
+    assert_eq!((seen.upto, seen.head), (4, hash_at(&pool, 3).await));
+
+    let sid = space();
+    let boot = || undo::continuity(Db::Pool(&pool), &w, &sid);
+    assert!(matches!(boot().await.unwrap(), Continuity::Intact));
+    let Ok(Checkpointed::Signed(cp)) =
+        undo::sign_checkpoint(&pool, &space(), &both, Timestamp(701), &w).await
+    else {
+        panic!("the next pass signs")
+    };
+    assert_eq!(
+        (cp.upto, cp.key_id.as_str()),
+        (4, "witness-key-2"),
+        "1 entry"
+    );
+    assert!(matches!(boot().await.unwrap(), Continuity::Intact));
+}
+
+/// Someone who can write to the database and holds no key appends an entry
+/// that looks like ours and names a checkpoint of their own. Nothing is
+/// signed over it, whatever its plain columns say, until the checkpoint it
+/// names is stored and verifies under an accepted key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_key_change_entry_is_never_signed_over() {
+    let pool = fresh("ordo_witness_forged_entry").await;
+    let w = Witness::new(pool.clone());
+    append_n(&pool, 0..4).await;
+    undo::sign_checkpoint(&pool, &space(), &signer(), Timestamp(600), &w)
+        .await
+        .expect("honest, at 4");
+    append_n(&pool, 4..6).await;
+
+    let stranger = Ed25519Signer::from_seed("stranger", &[9u8; 32]);
+    let (head, at) = (hash_at(&pool, 2).await, Timestamp(601));
+    let mut forged = group(7);
+    forged.actor = Actor::System("checkpoint".into());
+    forged.commands[0].entity = "$checkpoints".into();
+    forged.commands[0].row_id = format!("3:{head}:601");
+    append(&pool, &forged).await;
+
+    let refused = |signer: Ed25519Signer| {
+        let (pool, w) = (pool.clone(), w.clone());
+        async move {
+            let e = undo::sign_checkpoint(&pool, &space(), &signer, Timestamp(700), &w)
+                .await
+                .expect_err("nothing vouches for what it names");
+            let said = e.to_string();
+            assert!(
+                matches!(
+                    e,
+                    undo::CheckpointFailure::WouldVouchForAnUnknownCheckpoint(_)
+                ),
+                "{said}"
+            );
+            assert!(said.contains("ORDO_CHECKPOINT_EARLIER_PUBKEYS"), "{said}");
+        }
+    };
+    refused(signer()).await;
+    // The plain column says otherwise, to be put right after the signature.
+    pool.rows("UPDATE \"$commandlog\" SET \"actor\" = 'user:usr_7' WHERE \"idx\" = 6")
+        .await
+        .unwrap();
+    refused(signer()).await;
+    // Stored now, by a key nobody accepts.
+    let cp = Checkpoint {
+        space: space(),
+        upto: 3,
+        head,
+        at,
+        key_id: stranger.key_id().into(),
+        signature: stranger.sign(&Checkpoint::signed_bytes(&space(), 3, head, at)),
+    };
+    let tx = pool.begin().await.unwrap();
+    tx.put_checkpoint(&cp).await.unwrap();
+    tx.commit().await.unwrap();
+    refused(signer()).await;
+
+    // The deployment owner says the key is theirs: then it is no forgery.
+    let accepted = signer().with_earlier(vec![stranger.verifier()]);
+    undo::sign_checkpoint(&pool, &space(), &accepted, Timestamp(701), &w)
+        .await
+        .expect("it verifies under an accepted key");
+}

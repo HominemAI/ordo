@@ -534,7 +534,7 @@ impl SecurityDrain {
                 health: health.clone(),
                 signer: s.clone(),
                 period: cfg.checkpoint_tick,
-                looked: Arc::default(),
+                key_change: crate::key_needs::KeyChange::new(Duration::ZERO, cfg.checkpoint_tick),
             }),
             _ => None,
         };
@@ -786,8 +786,7 @@ pub struct Checkpointer {
     health: Arc<DrainHealth>,
     signer: Arc<Ed25519Signer>,
     period: Duration,
-    /// Whether this process has looked for streams an earlier key signed.
-    looked: Arc<AtomicBool>,
+    key_change: crate::key_needs::KeyChange,
 }
 
 impl Checkpointer {
@@ -811,39 +810,51 @@ impl Checkpointer {
             health,
             signer,
             period,
-            looked: Arc::default(),
+            key_change: crate::key_needs::KeyChange::new(Duration::ZERO, period),
         }
     }
 
-    /// The first pass of this process, whatever the schedule says. While an
-    /// earlier key is accepted it signs every stream that still needs it, so
-    /// a changed key does not wait an hour. A stream that needs a key nobody
-    /// listed is named in the log.
-    async fn first_pass(&self, at: u64) -> Option<u64> {
-        if self.looked.swap(true, Ordering::Relaxed) {
-            return None;
-        }
+    /// The same checkpointer, its key-change pass paced by the settings.
+    pub fn with_key_change(mut self, key_change: crate::key_needs::KeyChange) -> Checkpointer {
+        self.key_change = key_change;
+        self
+    }
+
+    /// The pass after the key was changed, if this replica takes it
+    /// ([`KeyChange`](crate::key_needs::KeyChange)), whatever the checkpoint
+    /// schedule says: while an earlier key is accepted it signs every stream
+    /// that still needs it, so a changed key does not wait an hour. A stream
+    /// that needs a key nobody listed is named in the log.
+    async fn key_pass(&self, at: u64) -> Result<Option<u64>, PoolError> {
         let pools = self.router.pools.as_ref();
         let log = crate::key_needs::Log::Security;
         let signer = self.signer.as_ref();
-        let current = ordo_commandlog::Signer::key_id(signer);
-        let found = crate::key_needs::everywhere(&self.pool, pools, log, Some(current)).await;
         let held = signer.verifier();
+        let taken = self.key_change.take(&self.pool, log, &held, at).await?;
+        if taken.is_none() {
+            return Ok(None);
+        }
+        let walk = crate::key_needs::Walk {
+            pause: self.key_change.pause,
+            until: None,
+        };
+        let current = Some(held.key_id());
+        let found = crate::key_needs::everywhere(&self.pool, pools, log, current, walk).await;
         if let Some(line) = crate::key_needs::unmet(log, &found, |id| held.holds(id)) {
             eprintln!("worker secevent.checkpoint: {line}");
         }
         if !found.needs.iter().any(|n| held.holds(&n.key_id)) {
-            return None;
+            return Ok(None);
         }
         let sweep = checkpoint_everywhere(&self.pool, pools, signer, Timestamp(at)).await;
-        Some(swept(&self.metrics, &self.health, sweep))
+        Ok(Some(swept(&self.metrics, &self.health, sweep)))
     }
 
     /// Claim the checkpoint tick and, if this replica won it, sign every
     /// scope's head. `None` is "not due, or another replica claimed it";
     /// `Some(n)` is markers signed.
     pub async fn pass(&self, at: u64) -> Result<Option<u64>, PoolError> {
-        if let Some(signed) = self.first_pass(at).await {
+        if let Some(signed) = self.key_pass(at).await? {
             return Ok(Some(signed));
         }
         checkpoint_once(

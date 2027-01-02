@@ -317,6 +317,7 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
     let new_sec = Ed25519Signer::from_seed("sec-new", &[19u8; 32]);
     ops.log_keys = LogKeys {
         earlier: vec![signer().verifier()],
+        within: Duration::from_secs(30),
         command: Some("chk-new".into()),
         security: Some("sec-new".into()),
     };
@@ -337,6 +338,27 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
         .await
         .expect_err("the deployment's own space alone");
     assert_eq!(e.code, ErrorCode::NotFound);
+
+    // Out of time is no clean answer, and says what to set.
+    ops.log_keys.within = Duration::ZERO;
+    let report = ops
+        .execute(CHECKPOINT_KEYS, HOME, &none, OWNER)
+        .await
+        .expect("a report");
+    let said = format!("{:?}", report.rows);
+    assert!(said.contains("ORDO_CHECKPOINT_KEYS_SECS"), "{said}");
+    ops.log_keys.within = Duration::from_secs(30);
+
+    // One id, one key: a caller's key does not hide the deployment's.
+    let other = Ed25519Signer::from_seed("chk-log-ops", &[99u8; 32]).verifier();
+    let shadow = params(json!({
+        "tenant": TENANT, "keyId": "chk-log-ops", "publicKey": other.public_hex(),
+    }));
+    let e = ops
+        .execute(PRUNE_LOG, HOME, &shadow, OWNER)
+        .await
+        .expect_err("two keys under one id");
+    assert!(e.message.contains("two different public keys"), "{e:?}");
 
     // Every checkpoint and entry of the earlier key's time, as stored.
     let old_rows = || {

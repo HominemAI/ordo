@@ -212,7 +212,7 @@ fn trusted_key(flags: &Flags) -> Result<Option<CheckpointVerifier>, String> {
         .map(|(id, hex)| CheckpointVerifier::from_public_hex(id, hex))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("--key is not an Ed25519 public key: {e:?}"))?;
-    Ok(CheckpointVerifier::of(keys))
+    CheckpointVerifier::of(keys).map_err(|e| format!("--key and --key-id: {e}"))
 }
 
 const USAGE: &str = "\

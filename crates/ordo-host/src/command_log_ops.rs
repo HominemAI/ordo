@@ -43,6 +43,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
@@ -252,15 +253,30 @@ impl Standing {
 }
 
 /// The checkpoint keys besides the one a prune is checked with.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LogKeys {
     /// The command log's earlier keys, which a caller's own key is joined
     /// with (`ORDO_CHECKPOINT_EARLIER_PUBKEYS`).
     pub earlier: Vec<CheckpointVerifier>,
+    /// How long [`CHECKPOINT_KEYS`] may take (`ORDO_CHECKPOINT_KEYS_SECS`).
+    pub within: Duration,
     /// The id of the key that signs the command logs now.
     pub command: Option<String>,
     /// The id of the key that signs the security streams now.
     pub security: Option<String>,
+}
+
+impl Default for LogKeys {
+    /// No keys, and the setting's own default.
+    fn default() -> LogKeys {
+        let keys = crate::settings_declared::CHECKPOINT_KEYS;
+        LogKeys {
+            earlier: Vec::new(),
+            within: keys.duration(keys.default()),
+            command: None,
+            security: None,
+        }
+    }
 }
 
 /// What the nine ops need.
@@ -407,13 +423,18 @@ impl CommandLogOps {
     /// and one for each database that could not be read. None is the answer
     /// that lets an earlier key be removed.
     async fn checkpoint_keys(&self) -> Vec<Value> {
-        use crate::key_needs::{everywhere, Log};
+        use crate::key_needs::{everywhere, Log, Walk};
+        // One budget for both logs: a person waits for this answer.
+        let walk = Walk {
+            pause: Duration::ZERO,
+            until: Some(tokio::time::Instant::now() + self.log_keys.within),
+        };
         let mut rows = Vec::new();
         for (log, current) in [
             (Log::Command, self.log_keys.command.as_deref()),
             (Log::Security, self.log_keys.security.as_deref()),
         ] {
-            let found = everywhere(&self.control, self.pools.as_ref(), log, current).await;
+            let found = everywhere(&self.control, self.pools.as_ref(), log, current, walk).await;
             rows.extend(found.needs.into_iter().map(|n| {
                 json!({
                     "log": n.log.word(),
@@ -423,6 +444,15 @@ impl CommandLogOps {
                 })
             }));
             let unread = found.unread.into_iter();
+            let mut unread: Vec<String> = unread.collect();
+            if !unread.is_empty() && walk.until.is_some_and(|at| at.elapsed() > Duration::ZERO) {
+                unread.push(format!(
+                    "the answer stopped after {} s. Give it longer with {}",
+                    self.log_keys.within.as_secs(),
+                    crate::settings_declared::CHECKPOINT_KEYS.name
+                ));
+            }
+            let unread = unread.into_iter();
             rows.extend(unread.map(|why| json!({ "log": log.word(), "unread": why })));
         }
         rows
@@ -443,12 +473,10 @@ impl CommandLogOps {
                 )
             }),
             (id, hex) if !id.is_empty() && !hex.is_empty() => {
+                let deployment = self.verifier.iter().chain(&self.log_keys.earlier);
                 CheckpointVerifier::from_public_hex(id, hex)
-                    .map(|v| {
-                        v.with_earlier(self.verifier.iter().cloned().collect())
-                            .with_earlier(self.log_keys.earlier.clone())
-                    })
-                    .map_err(|e| invalid(e.to_string()))
+                    .and_then(|v| v.joined(deployment.cloned().collect()))
+                    .map_err(|e| invalid(format!("`$keyId` and `$publicKey`: {e}")))
             }
             _ => Err(invalid(
                 "`$keyId` and `$publicKey` are given together, or neither is",

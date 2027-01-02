@@ -179,6 +179,12 @@ impl Signer for Ed25519Signer {
     }
 }
 
+/// A key id as it is compared everywhere: spaces around it not counted, since
+/// a list of ids cannot carry them.
+pub fn bare_id(key_id: &str) -> &str {
+    key_id.trim()
+}
+
 /// The verifying half: a key id and 32 public bytes. Everything a receiver
 /// needs, and nothing that could sign.
 ///
@@ -212,14 +218,43 @@ impl CheckpointVerifier {
     }
 
     /// One verifier over several keys, the first the current one. `None` for
-    /// no keys.
-    pub fn of(keys: Vec<CheckpointVerifier>) -> Option<CheckpointVerifier> {
+    /// no keys. See [`joined`](Self::joined) for an id given twice.
+    pub fn of(keys: Vec<CheckpointVerifier>) -> Result<Option<CheckpointVerifier>, SignerError> {
         let mut keys = keys.into_iter();
-        let current = keys.next()?;
-        Some(current.with_earlier(keys.collect()))
+        let Some(current) = keys.next() else {
+            return Ok(None);
+        };
+        current.joined(keys.collect()).map(Some)
     }
 
-    /// The same verifier, accepting these earlier keys too.
+    /// The same verifier, accepting `keys` and the keys those accept. One id
+    /// names one key: a second key under an id already held is refused, since
+    /// whichever came first would hide the other. The same key given again
+    /// adds nothing.
+    pub fn joined(
+        mut self,
+        keys: Vec<CheckpointVerifier>,
+    ) -> Result<CheckpointVerifier, SignerError> {
+        for mut key in keys {
+            let more = std::mem::take(&mut key.earlier);
+            match self.named(&key.key_id) {
+                None => self.earlier.push(key),
+                Some(held) if held.verifying == key.verifying => {}
+                Some(_) => {
+                    return Err(SignerError::BadKey(format!(
+                        "two different public keys are given for key id `{}`: one id names one \
+                         key, so leave out the one that is wrong",
+                        bare_id(&key.key_id)
+                    )))
+                }
+            }
+            self = self.joined(more)?;
+        }
+        Ok(self)
+    }
+
+    /// The same verifier, accepting these earlier keys too. For keys already
+    /// checked against each other ([`earlier_from`](Self::earlier_from)).
     pub fn with_earlier(mut self, keys: Vec<CheckpointVerifier>) -> CheckpointVerifier {
         self.earlier.extend(keys);
         self
@@ -248,7 +283,7 @@ impl CheckpointVerifier {
         for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             let (id, hex) = entry
                 .rsplit_once(':')
-                .map(|(id, hex)| (id.trim(), hex))
+                .map(|(id, hex)| (bare_id(id), hex))
                 .filter(|(id, _)| !id.is_empty())
                 .ok_or_else(|| {
                     SignerError::BadKey(format!(
@@ -256,7 +291,7 @@ impl CheckpointVerifier {
                          `{entry}` is not that"
                     ))
                 })?;
-            if current.is_some_and(|c| c.trim() == id) {
+            if current.is_some_and(|c| bare_id(c) == id) {
                 return Err(SignerError::BadKey(format!(
                     "{var} lists key `{id}`, which is the current key's id: one id names one \
                      key, so give the new key an id of its own"
@@ -284,10 +319,14 @@ impl CheckpointVerifier {
         std::iter::once(self).chain(&self.earlier)
     }
 
-    /// The key held for `key_id`, spaces around an id not counted: a list
-    /// of ids cannot carry them.
+    /// The key held for `key_id`.
     fn named(&self, key_id: &str) -> Option<&CheckpointVerifier> {
-        self.keys().find(|k| k.key_id.trim() == key_id.trim())
+        self.keys().find(|k| k.is_current(key_id))
+    }
+
+    /// Whether `key_id` is the current key's id.
+    pub fn is_current(&self, key_id: &str) -> bool {
+        bare_id(&self.key_id) == bare_id(key_id)
     }
 
     /// Every id held, the current one first.
@@ -401,5 +440,23 @@ mod vectors {
             let verifier = CheckpointVerifier::from_public_hex("k", public).unwrap();
             assert!(verifier.verify(msg, &signed));
         }
+    }
+
+    /// One id names one key, whoever gives them and however it is spaced.
+    #[test]
+    fn two_keys_under_one_id_are_refused_and_one_key_twice_is_one_key() {
+        let key = |id: &str, byte: u8| Ed25519Signer::from_seed(id, &[byte; 32]).verifier();
+        let of = CheckpointVerifier::of;
+        assert_eq!(of(vec![]).unwrap(), None);
+        let same = of(vec![key("a", 1), key("b", 2), key(" a ", 1)]).unwrap();
+        assert_eq!(same.unwrap().key_ids(), ["a", "b"]);
+        for second in ["a", " a"] {
+            let e = of(vec![key("a", 1), key(second, 2)]).expect_err("which one?");
+            assert!(e.to_string().contains("`a`"), "{e}");
+        }
+        // Inside what is joined, too.
+        let list = key("b", 2).with_earlier(vec![key("a", 3)]);
+        assert!(key("a", 1).joined(vec![list]).is_err());
+        assert!(key(" a", 1).is_current("a "));
     }
 }

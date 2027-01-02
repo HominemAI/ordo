@@ -96,7 +96,7 @@ fn verifier_from(f: &Flags, n: &KeyNames) -> Result<Option<CheckpointVerifier>, 
             .map_err(|e| e.to_string())?,
         );
     }
-    Ok(CheckpointVerifier::of(keys))
+    CheckpointVerifier::of(keys).map_err(|e| format!("`{}` and `{}`: {e}", n.id_flag, n.key_flag))
 }
 
 /// The command log's verifying keys.

@@ -58,6 +58,7 @@ them before an upgrade; `ordo-host check-config` names the first bad one.
 
 - Workers: `ORDO_RESEAL_CHUNK`, `ORDO_RESEAL_PAUSE_MS`, `ORDO_BLOB_GC_SECS`,
   `ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS`, `ORDO_CHECKPOINT_KEY_CHANGE_SECS`,
+  `ORDO_CHECKPOINT_KEYS_SECS`,
   `ORDO_BOOTSTRAP_TIMEOUT_SECS`, `ORDO_ACCESS_REFRESH_SECS`,
   `ORDO_SESSION_REFRESH_SECS`, `ORDO_TRIGGERS_IDLE_MAX_SECS`,
   `ORDO_TENANT_CATCHUP_SECS`, `ORDO_ERASED_FINISH_SECS`,
@@ -405,8 +406,9 @@ what a provider can make the deployment read) and the group name limit of 120
 | `ORDO_CHECKPOINT_EARLIER_PUBKEYS` | Public keys the command log was signed with before the key was changed, as `<key id>:<public key hex>`, separated by commas. Signing, pruning and `ordo verify` accept what they signed. One that does not read refuses the boot. So does an id listed twice, or the current key's. Remove a key when `ordo checkpoint --keys` lists no log that needs it, at once if its seed leaked. Keep its public key elsewhere: old checkpoints are never signed again (`howto-audit.md`, "Changing the key that signs checkpoints") | none | built | sets | | | | commandlog/sign.rs; cli/deployment/checkpoint_keys.rs |
 | `ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS` | The same for the security stream's key | none | built | sets | | | | secevent/store.rs; cli/deployment/checkpoint_keys.rs |
 | `ORDO_SECURITY_CHECKPOINT_KEY`, `ORDO_SECURITY_CHECKPOINT_KEY_ID`, `ORDO_SECURITY_CHECKPOINT_PUBKEY` | Signs and verifies the security stream. The key may be given as `ORDO_SECURITY_CHECKPOINT_KEY_FILE`. Unset, the first boot makes one, sealed under the master key in `$securitykey`, and prints the key id and public key to verify with; set always wins | none | built | sets | | | | secevent/store.rs:113-127; host/security_key.rs |
-| `ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS` | Pause between 2 spaces while the command logs an earlier key signed get their key-change entry. 0 to 60000; 0 is no pause | 250 ms | built | sets | | | | host/workers.rs (`KeyChange`) |
-| `ORDO_CHECKPOINT_KEY_CHANGE_SECS` | How often spaces still on an earlier command-log key are looked for, while one is in `ORDO_CHECKPOINT_EARLIER_PUBKEYS`. The first look is at start. 60 or more | 3600 s | built | sets | | | | host/workers.rs (`KeyChange`) |
+| `ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS` | Pause between 2 databases while the logs an earlier key signed are looked for, and between 2 spaces while the command logs among them get their key-change entry. 0 to 60000; 0 is no pause | 250 ms | built | sets | | | | secstream/key_needs.rs (`KeyChange`) |
+| `ORDO_CHECKPOINT_KEY_CHANGE_SECS` | How often logs still on an earlier key are looked for, while one is listed for that log. 1 server looks, whichever leads. A changed key or list is looked at right after the start. 60 or more | 3600 s | built | sets | | | | secstream/key_needs.rs (`KeyChange`) |
+| `ORDO_CHECKPOINT_KEYS_SECS` | How long `ordo checkpoint --keys` (`std.deployment.checkpointKeys`) may take. It reads every tenant's database, one after the other. Databases not read by then are listed as unread, so the answer is not clean. 1 to 3600 | 30 s | built | sets | | | | host/command_log_ops.rs |
 | `ORDO_RESEAL_CHUNK` | Rows re-sealed per step after a key rotation, in the control database or in a tenant's own, and values per step of what Ordo keeps sealed for itself and of a tenant's sign-in connections. A step is 1 transaction. 1 to 10000 | 256 | built | sets | | | | host/workers.rs:820,829 |
 | `ORDO_RESEAL_PAUSE_MS` | Pause between re-seal steps. The spaces with an open pass take turns, one step each. 0 to 3600000 (1 hour); 0 is no pause | 250 ms | built | sets | | | | host/workers.rs:821,834 |
 | `ORDO_DECRYPT_SEEN_SECS` | How often changed "last decrypted" entries are written to the control database, and once more at graceful shutdown | 60 | built | sets | | | | host/decrypt_seen.rs (FLUSH_SETTING); host/runtime.rs |

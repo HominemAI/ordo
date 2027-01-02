@@ -18,6 +18,7 @@ use ordo_exec::triggers;
 use ordo_exec::usage;
 
 use crate::auth::store_failure::auth_fault;
+pub use crate::key_needs::KeyChange;
 use crate::metrics::{Metrics, UsageCounters};
 use crate::quotas::PgQuotas;
 use crate::set_aside::{is_the_rows, SetAside};
@@ -429,59 +430,37 @@ pub struct CommandlogCheckpoint {
     pub key_change: KeyChange,
 }
 
-/// The pass after the signing key was changed: every space whose log needs an
-/// earlier key is signed by the current one, the quiet ones included, so the
-/// earlier key can be removed.
-///
-/// It runs at the worker's first tick, and while an earlier key is accepted
-/// again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS`: a space could not be reached,
-/// or was put back from a backup. With no earlier key it looks once, and
-/// names the spaces that need one nobody listed.
-pub struct KeyChange {
-    /// `ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS`, between two spaces.
-    pub pause: Duration,
-    /// `ORDO_CHECKPOINT_KEY_CHANGE_SECS`.
-    pub every: Duration,
-    due: std::sync::atomic::AtomicU64,
-}
-
-impl KeyChange {
-    pub fn new(pause: Duration, every: Duration) -> KeyChange {
-        KeyChange {
-            pause,
-            every,
-            due: Default::default(),
-        }
-    }
-
-    /// From the settings, checked at boot.
-    pub fn from_env() -> KeyChange {
-        KeyChange::new(
-            settings_declared::KEY_CHANGE_PAUSE.checked_duration(),
-            settings_declared::KEY_CHANGE.checked_duration(),
-        )
-    }
+/// [`KeyChange`] from the settings, checked at boot.
+pub fn key_change_from_env() -> KeyChange {
+    KeyChange::new(
+        settings_declared::KEY_CHANGE_PAUSE.checked_duration(),
+        settings_declared::KEY_CHANGE.checked_duration(),
+    )
 }
 
 impl CommandlogCheckpoint {
-    /// One [`KeyChange`] pass, when it is due. Answers how many were signed.
-    async fn change_key(&self, ctx: &WorkerCtx, now: u64) -> u64 {
-        use crate::key_needs::{everywhere, unmet, Log};
-        use std::sync::atomic::Ordering;
-        if now < self.key_change.due.load(Ordering::Relaxed) {
-            return 0;
-        }
-        let next = if self.signer.has_earlier() {
-            now + self.key_change.every.as_secs()
-        } else {
-            u64::MAX
-        };
-        self.key_change.due.store(next, Ordering::Relaxed);
-
-        let current = ordo_commandlog::Signer::key_id(self.signer.as_ref());
-        let pools = self.pools.as_ref();
-        let found = everywhere(&ctx.pool, pools, Log::Command, Some(current)).await;
+    /// One [`KeyChange`] pass, if it is due and this server takes it. Answers
+    /// how many were signed.
+    async fn change_key(&self, ctx: &WorkerCtx, now: u64) -> Result<u64, WorkerError> {
+        use crate::key_needs::{everywhere, unmet, Log, Walk};
         let held = self.signer.verifier();
+        let taken = self.key_change.take(&ctx.pool, Log::Command, &held, now);
+        let Some(taken) = taken.await? else {
+            return Ok(0);
+        };
+        let pools = self.pools.as_ref();
+        let walk = Walk {
+            pause: self.key_change.pause,
+            until: None,
+        };
+        let current = Some(held.key_id());
+        let found = tokio::select! {
+            found = everywhere(&ctx.pool, pools, Log::Command, current, walk) => found,
+            _ = ctx.cancel.sleep(Duration::MAX) => {
+                KeyChange::give_back(&ctx.pool, taken, now).await?;
+                return Ok(0);
+            }
+        };
         let mut said = found.unread.clone();
         said.extend(unmet(Log::Command, &found, |id| held.holds(id)));
         let mut signed = 0;
@@ -491,6 +470,7 @@ impl CommandlogCheckpoint {
         needs.dedup_by(|a, b| a.space == b.space);
         for need in &needs {
             if ctx.cancel.is_cancelled() {
+                KeyChange::give_back(&ctx.pool, taken, now).await?;
                 break;
             }
             let space = LogSpace(need.space.clone());
@@ -516,7 +496,7 @@ impl CommandlogCheckpoint {
         for line in said {
             eprintln!("worker commandlog.checkpoint: {line}");
         }
-        signed
+        Ok(signed)
     }
 }
 
@@ -538,7 +518,7 @@ impl Worker for CommandlogCheckpoint {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let now = ctx.now();
-            let changed = self.change_key(ctx, now).await;
+            let changed = self.change_key(ctx, now).await?;
             if changed > 0 {
                 return Ok(Progress::did(changed));
             }

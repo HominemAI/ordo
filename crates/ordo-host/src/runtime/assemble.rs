@@ -378,6 +378,7 @@ async fn assemble_program(
             ordo_commandlog::sign::EARLIER_PUBKEYS_ENV,
             ordo_env::text("ORDO_CHECKPOINT_KEY_ID").as_deref(),
         )?,
+        within: crate::settings_declared::CHECKPOINT_KEYS.read_duration()?,
         command: signer_for_workers
             .as_deref()
             .map(|s| ordo_commandlog::Signer::key_id(s).to_string())

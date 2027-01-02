@@ -104,8 +104,17 @@ Then, straight away:
    <id>` with the new key for each space step 5 lists.
 5. Run `ordo checkpoint --keys --host <url> --home <space>`. It lists every
    command log and security stream the server still needs an earlier key for. It
-   exits 0 when there is none.
+   exits 0 when there is none. It reads every tenant's database, for
+   `ORDO_CHECKPOINT_KEYS_SECS` (30 s) at most. What it did not reach is listed as
+   unread, and the exit is not 0.
 6. Remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
+
+**For the security log, step 6 has a cost.** The server can then read no marker
+the old key signed. Someone who can write to the database can delete the new
+key's markers and the end of the stream. What is left ends in markers the server
+cannot read, and it passes over those: it signs the shorter stream, and reports
+no missing entries. While the old key is listed, the same deletion is refused as
+long as one of its markers is above the new end.
 
 **Nothing the old key signed is signed again.** The new entry names the old
 key's last checkpoint, and the one a pruned log begins at. Both stay as they
@@ -123,6 +132,15 @@ record.
   it, and removing the old key later does not undo that. The copies of command
   log checkpoints in the control database catch this unless they are rewritten
   too. The security log has no such copy.
+- **One server does step 4**, whichever leads. It looks once for each list of
+  keys, right after the start, and again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS`
+  (1 hour) while an old key is listed. Another restart does not make it look
+  sooner.
+- **A signature refused for an entry this deployment did not write.** Before a
+  log is signed, each checkpoint that a new key-change entry names must be stored
+  and must verify under a listed key. Otherwise the log is not signed, and the
+  refusal names the checkpoint. If the entry is yours, list the key that signed
+  that checkpoint. If not, someone wrote to your database.
 - **If you remove the old key too early**, the server starts, and its log names
   each space that still needs the key. Those spaces are refused their next
   checkpoint until you list it again.
@@ -138,8 +156,10 @@ record.
 - **With several replicas**, one that has not restarted yet refuses to sign over
   the new key's checkpoint. It works again when it restarts. Nothing is lost.
 - **Give each key an id of its own.** An id listed twice, or equal to the
-  current one, refuses the start. An id with a comma in it cannot be listed.
-  Spaces around an id are ignored.
+  current one, refuses the start, and the refusal names the setting. This holds
+  for the security key made at first boot too. An id with a comma in it cannot be
+  listed. Spaces around an id are ignored. Two different keys given under one id,
+  by flags or to `ordo prune`, are refused too.
 - **A key that is not listed is refused**, on signing, on pruning and by
   `ordo verify`. On the command log, Ordo never passes over a checkpoint it
   cannot check. The security log has one exception, below.
@@ -363,7 +383,7 @@ The security log then signs the shorter stream. It happens when entries were
 removed from the end and the marker over them is by a key that is not listed,
 or is not genuine. With the old key listed, the same stream is refused and the
 missing entries are reported. This is one more reason to run step 5 before you
-remove the key. `ordo verify` with only the new key prints a note that the
+remove the key, and step 6 says what it means afterwards. `ordo verify` with only the new key prints a note that the
 marker's key was not supplied.
 
 ### What signs the marker

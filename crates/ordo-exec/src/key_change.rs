@@ -9,6 +9,15 @@
 //! is written only while the earlier key is accepted and the checkpoints
 //! verify under it.
 //!
+//! **Nobody else may write one.** Whoever can write to the database can append
+//! an entry that looks like ours, and the next signature would cover it. So
+//! before a log is signed, every checkpoint an unsigned key-change entry names
+//! has to be stored and to verify under an accepted key ([`unvouched`]);
+//! otherwise nothing is signed, and the refusal says which.
+//!
+//! The entry is committed before its head is signed. A signature that then
+//! fails leaves the entry, and the next pass finds it and signs.
+//!
 //! So signing goes on without the earlier key, and where a log begins is
 //! vouched for. A checkpoint no such entry names still needs the key that
 //! signed it: otherwise write access to the database would be enough to
@@ -17,7 +26,8 @@
 //! How an entry names a checkpoint, and where a log keeps its entries, is
 //! each log's own ([`SignedLog`]). The rules are here.
 
-use ordo_commandlog::{ChainHash, CheckpointVerifier};
+use ordo_commandlog::sign::bare_id;
+use ordo_commandlog::{ChainHash, CheckpointVerifier, Timestamp};
 
 use crate::PoolError;
 
@@ -25,6 +35,7 @@ use crate::PoolError;
 pub(crate) trait Marker {
     fn upto(&self) -> u64;
     fn head(&self) -> ChainHash;
+    fn at(&self) -> Timestamp;
     fn key_id(&self) -> &str;
     fn verifies(&self, verifier: &CheckpointVerifier) -> bool;
 }
@@ -36,11 +47,49 @@ pub(crate) trait SignedLog {
     async fn holds_head(&self, cp: &Self::Marker) -> Result<bool, PoolError>;
     /// Whether a key-change entry before index `before` names `cp`.
     async fn names(&self, cp: &Self::Marker, before: u64) -> Result<bool, PoolError>;
+    /// The checkpoints stored at position `upto`.
+    async fn stored_at(&self, upto: u64) -> Result<Vec<Self::Marker>, PoolError>;
 }
 
-/// How an entry spells a checkpoint: its position and head.
+/// How an entry spells a checkpoint: all that its signature covers, which is
+/// its position, head and time.
 pub(crate) fn spelling(cp: &impl Marker) -> String {
-    format!("{}:{}", cp.upto(), cp.head())
+    format!("{}:{}:{}", cp.upto(), cp.head(), cp.at().0)
+}
+
+/// The first of `named`, the checkpoints unsigned key-change entries name,
+/// that is not stored or does not verify under an accepted key. Signing over
+/// it would vouch for a checkpoint nobody checked.
+pub(crate) async fn unvouched<L: SignedLog>(
+    log: &L,
+    named: &[String],
+    verifier: &CheckpointVerifier,
+) -> Result<Option<String>, PoolError> {
+    for name in named {
+        let upto = name.split(':').next().and_then(|n| n.parse().ok());
+        let stored = match upto {
+            Some(upto) => log.stored_at(upto).await?,
+            None => Vec::new(),
+        };
+        if !stored
+            .iter()
+            .any(|cp| spelling(cp) == *name && cp.verifies(verifier))
+        {
+            return Ok(Some(name.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Why a log with such an entry is not signed. `setting` lists earlier keys.
+pub(crate) fn unvouched_why(name: &str, setting: &str) -> String {
+    format!(
+        "an entry no checkpoint covers yet says the signing key was changed and names the \
+         checkpoint `{name}` (position, head, time), which is not stored or does not verify \
+         under an accepted key. If this deployment wrote the entry, add the key that signed \
+         that checkpoint to {setting}. If it did not, someone with write access to the \
+         database did"
+    )
 }
 
 /// Whether `cp` may be relied on: it verifies, or its key is not accepted any
@@ -79,7 +128,7 @@ pub(crate) async fn to_name<L: SignedLog>(
         .map(|cp| (cp, true))
         .chain(latest.into_iter().map(|cp| (cp, false)))
     {
-        if cp.key_id() != verifier.key_id()
+        if !verifier.is_current(cp.key_id())
             && cp.verifies(verifier)
             && out.last().is_none_or(|seen| seen.upto() != cp.upto())
             && (is_base || log.holds_head(&cp).await?)
@@ -103,9 +152,10 @@ pub(crate) async fn needing<L: SignedLog>(
     let Some(latest) = latest else {
         return Ok(Vec::new());
     };
-    let signed = latest.key_id() == current;
+    let is_current = |cp: &L::Marker| bare_id(cp.key_id()) == bare_id(current);
+    let signed = is_current(&latest);
     let mut out = Vec::new();
-    if let Some(cp) = base.filter(|b| b.upto() != latest.upto() && b.key_id() != current) {
+    if let Some(cp) = base.filter(|b| b.upto() != latest.upto() && !is_current(b)) {
         if !signed || !log.names(&cp, latest.upto()).await? {
             out.push(cp);
         }

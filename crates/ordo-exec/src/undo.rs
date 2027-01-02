@@ -956,6 +956,10 @@ pub struct Verified {
     /// Not a failure, and not "all clear": they were hashed and not
     /// understood, so a caller says so apart from its green answer.
     pub unread: Unread,
+    /// The checkpoints that key-change entries in the walk name, as they
+    /// spell them (`key_change::spelling`). From the bodies that recomputed,
+    /// never from a plain column, which could be changed after a signature.
+    pub(crate) key_changes: Vec<String>,
 }
 
 /// Why verification did not come back green.
@@ -1107,7 +1111,7 @@ const CHECKPOINT_COMPONENT: &str = "checkpoint";
 
 /// What a key-change entry's commands are about. A platform table and not an
 /// entity, so a revert of the entry is refused, as for `$opaccess`.
-const CHECKPOINTS: &str = "$checkpoints";
+pub(crate) const CHECKPOINTS: &str = "$checkpoints";
 
 /// One space's log, for the rules of a changed key.
 struct Chain<'a> {
@@ -1121,6 +1125,9 @@ impl key_change::Marker for Checkpoint {
     }
     fn head(&self) -> ChainHash {
         self.head
+    }
+    fn at(&self) -> Timestamp {
+        self.at
     }
     fn key_id(&self) -> &str {
         &self.key_id
@@ -1156,15 +1163,23 @@ impl key_change::SignedLog for Chain<'_> {
             .filter_map(|row| bytea_of(row.first()?.as_ref()))
             .filter_map(|body| read_group(&body).ok())
             .any(|stored| match stored {
-                StoredGroup::Known(g) => {
-                    g.actor == actor
-                        && g.commands
-                            .iter()
-                            .any(|c| c.entity == CHECKPOINTS && c.row_id == name)
-                }
+                StoredGroup::Known(g) => checkpoints_named(&g).any(|n| *n == name),
                 StoredGroup::Opaque(_) => false,
             }))
     }
+
+    async fn stored_at(&self, upto: u64) -> Result<Vec<Checkpoint>, PoolError> {
+        let mut all = stored_checkpoints(self.db, self.space).await?;
+        all.retain(|cp| cp.upto == upto);
+        Ok(all)
+    }
+}
+
+/// The checkpoints `group` names as a key-change entry. None for any other.
+fn checkpoints_named(group: &CommandGroup) -> impl Iterator<Item = &String> {
+    let ours = matches!(&group.actor, Actor::System(c) if c == CHECKPOINT_COMPONENT);
+    let named = group.commands.iter().filter(|c| c.entity == CHECKPOINTS);
+    named.filter(move |_| ours).map(|c| &c.row_id)
 }
 
 /// The entry that says the signing key changed to `to` and names `earlier`,
@@ -1358,6 +1373,7 @@ pub async fn verify(
                     discontinuities: Vec::new(),
                     orphaned_checkpoints: judge_orphans(db, space, None).await?,
                     unread: Unread::default(),
+                    key_changes: Vec::new(),
                 }),
                 None => Err(tamper(0, TamperKind::Unreadable)),
                 // The anchor IS the head: the checkpoint covers everything
@@ -1370,6 +1386,7 @@ pub async fn verify(
                     discontinuities: Vec::new(),
                     orphaned_checkpoints: judge_orphans(db, space, Some(last)).await?,
                     unread: Unread::default(),
+                    key_changes: Vec::new(),
                 }),
                 // **Truncation.** The checkpoint's signature says the chain
                 // reached `base`; it does not. This is the one rewrite a
@@ -1398,6 +1415,7 @@ pub async fn verify(
     let mut checked = 0usize;
     let mut head: Option<(usize, ChainHash)> = None;
     let mut discontinuities = Vec::new();
+    let mut key_changes = Vec::new();
     let mut unread = Unread::default();
     loop {
         let batch = match window(db, space, next, VERIFY_BATCH).await {
@@ -1430,6 +1448,7 @@ pub async fn verify(
                 if let Some(marker) = group.restore.clone() {
                     discontinuities.push(Discontinuity { idx, marker });
                 }
+                key_changes.extend(checkpoints_named(group).cloned());
             }
             Ok(stored.newer_form())
         })
@@ -1453,6 +1472,7 @@ pub async fn verify(
         discontinuities,
         orphaned_checkpoints,
         unread,
+        key_changes,
     })
 }
 
@@ -1557,6 +1577,10 @@ pub enum CheckpointFailure {
     /// no restore marker says so. Signing here would witness the rewind as
     /// current history and put the deployment's own signature on it.
     WouldWitnessARewind(Continuity),
+    /// An unsigned entry names, as an earlier key's, a checkpoint that is not
+    /// stored or does not verify. Signing over it would let whoever can write
+    /// to the database choose where the log begins (`key_change`).
+    WouldVouchForAnUnknownCheckpoint(String),
     Store(PoolError),
 }
 
@@ -1581,6 +1605,11 @@ impl std::fmt::Display for CheckpointFailure {
                 f,
                 "refusing to sign a checkpoint over a chain that has moved backwards: {c} — \
                  record the restore (`ordo restore --record`) or restore the missing history"
+            ),
+            CheckpointFailure::WouldVouchForAnUnknownCheckpoint(name) => write!(
+                f,
+                "refusing to sign a checkpoint: {}",
+                key_change::unvouched_why(name, ordo_commandlog::sign::EARLIER_PUBKEYS_ENV)
             ),
             CheckpointFailure::Store(e) => write!(f, "{e}"),
         }
@@ -1649,6 +1678,15 @@ impl ordo_fault::Faulty for CheckpointFailure {
 /// ([`CheckpointFailure::WouldWitnessARewind`]) rather than witnessed as
 /// current, which is the one way a rewind could otherwise acquire the
 /// deployment's own signature.
+///
+/// # After the key was changed
+///
+/// One entry names what the earlier key signed last (`key_change`), so a
+/// space nobody writes to stops needing that key too. It is committed in a
+/// transaction of its own, and the head it makes is signed in the next one.
+/// In one transaction, a failure after the witness write would leave the
+/// witness naming an entry that was rolled back, and the space would read as
+/// rewound from then on.
 pub async fn sign_checkpoint(
     pool: &Pool,
     space: &SpaceId,
@@ -1656,6 +1694,23 @@ pub async fn sign_checkpoint(
     at: Timestamp,
     witness: &crate::witness::Witness,
 ) -> Result<Checkpointed, CheckpointFailure> {
+    if let Some(done) = checkpoint_step(pool, space, signer, at, witness, true).await? {
+        return Ok(done);
+    }
+    let signed = checkpoint_step(pool, space, signer, at, witness, false).await?;
+    signed.ok_or_else(|| CheckpointFailure::Store(PoolError::db("the signing step did not sign")))
+}
+
+/// One transaction of [`sign_checkpoint`]. `None` is a key-change entry
+/// written and nothing signed yet, which happens only with `may_name`.
+async fn checkpoint_step(
+    pool: &Pool,
+    space: &SpaceId,
+    signer: &Ed25519Signer,
+    at: Timestamp,
+    witness: &crate::witness::Witness,
+    may_name: bool,
+) -> Result<Option<Checkpointed>, CheckpointFailure> {
     let tx = pool
         .begin_for(OpClass::AddressedWrite)
         .await
@@ -1685,37 +1740,39 @@ pub async fn sign_checkpoint(
     let (anchor, anchor_hash) = choose_anchor(db, space, Some(&verifier))
         .await
         .map_err(CheckpointFailure::WouldAnchorTamperedHistory)?;
-    verify(db, space, anchor, anchor_hash)
+    let verified = verify(db, space, anchor, anchor_hash)
         .await
         .map_err(CheckpointFailure::WouldAnchorTamperedHistory)?;
 
-    let Some((mut last, mut head)) = head_of(db, space).await.map_err(CheckpointFailure::Store)?
-    else {
+    let Some((last, head)) = head_of(db, space).await.map_err(CheckpointFailure::Store)? else {
         return Err(CheckpointFailure::EmptyChain(space.clone()));
     };
 
-    // The key was changed: one entry names what the earlier key signed last,
-    // and the head signed below covers it, so a space nobody writes to stops
-    // needing that key too. In this transaction, so the entry is never there
-    // without the signature. See `key_change`.
-    let base = base_checkpoint(db, space)
-        .await
-        .map_err(CheckpointFailure::Store)?;
-    let newest = newest_agreeing(db, space)
-        .await
-        .map_err(CheckpointFailure::Store)?;
     let chain = Chain { db, space };
-    let earlier = key_change::to_name(&chain, base, newest, &verifier, last as u64 + 1)
+    if let Some(name) = key_change::unvouched(&chain, &verified.key_changes, &verifier)
         .await
-        .map_err(CheckpointFailure::Store)?;
-    if !earlier.is_empty() {
-        let entry = key_change_entry(space, &earlier, verifier.key_id(), at);
-        head = tx
-            .append_group(&entry)
+        .map_err(CheckpointFailure::Store)?
+    {
+        return Err(CheckpointFailure::WouldVouchForAnUnknownCheckpoint(name));
+    }
+    if may_name {
+        let base = base_checkpoint(db, space)
             .await
-            .map_err(|e| CheckpointFailure::Store(PoolError::db(format!("{e}"))))?
-            .hash;
-        last += 1;
+            .map_err(CheckpointFailure::Store)?;
+        let newest = newest_agreeing(db, space)
+            .await
+            .map_err(CheckpointFailure::Store)?;
+        let earlier = key_change::to_name(&chain, base, newest, &verifier, last as u64 + 1)
+            .await
+            .map_err(CheckpointFailure::Store)?;
+        if !earlier.is_empty() {
+            let entry = key_change_entry(space, &earlier, verifier.key_id(), at);
+            tx.append_group(&entry)
+                .await
+                .map_err(|e| CheckpointFailure::Store(PoolError::db(format!("{e}"))))?;
+            tx.commit().await.map_err(CheckpointFailure::Store)?;
+            return Ok(None);
+        }
     }
     let upto = last as u64 + 1;
     // **`AlreadyAt` means the head is already signed, not that the position
@@ -1731,7 +1788,7 @@ pub async fn sign_checkpoint(
         .iter()
         .any(|cp| cp.upto == upto && cp.head == head)
     {
-        return Ok(Checkpointed::AlreadyAt(upto));
+        return Ok(Some(Checkpointed::AlreadyAt(upto)));
     }
     let cp = Checkpoint {
         space: space.clone(),
@@ -1753,7 +1810,7 @@ pub async fn sign_checkpoint(
         .await
         .map_err(CheckpointFailure::Store)?;
     tx.commit().await.map_err(CheckpointFailure::Store)?;
-    Ok(Checkpointed::Signed(cp))
+    Ok(Some(Checkpointed::Signed(cp)))
 }
 
 // ── record a restore (`plan-production-ops.md` R2c) ──────────────────────

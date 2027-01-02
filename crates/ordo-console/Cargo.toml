@@ -27,6 +27,8 @@ ordo-exec = { path = "../ordo-exec" }
 ordo-fault = { path = "../ordo-fault" }
 # The one list of settings that hold a secret, shared with `ordo-host`.
 ordo-env = { path = "../ordo-env" }
+# The key exchange the door client offers (`ordo_egress::tls`).
+ordo-egress = { path = "../ordo-egress" }
 # The one client to the supervisor's socket, its typed error and the
 # revision it is handed (`src/runtime/`, `plan-identity-service.md` 3.2).
 ordo-supervisor = { path = "../ordo-supervisor" }

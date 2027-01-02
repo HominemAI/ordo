@@ -111,8 +111,8 @@ jobs:
           shared-key: release-${{ matrix.target }}
 
       # Native runners per target rather than cross-compilation. The
-      # workspace is pure Rust with no C dependencies — no OpenSSL, no
-      # bindgen — so cross would work; native is chosen because a binary
+      # workspace needs a C compiler (`aws-lc-rs`, outgoing TLS) and
+      # nothing else: no OpenSSL, no CMake, no bindgen. Cross would work; native is chosen because a binary
       # built on the platform it runs on is a binary whose linkage nobody
       # has to reason about, and the matrix costs three short jobs.
       - name: Build

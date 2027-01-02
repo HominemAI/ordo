@@ -89,6 +89,10 @@ fn main() {
         }
         None => {}
     }
+    if let Err(e) = ordo_host::settings_declared::install_tls_settings() {
+        eprintln!("ordo: {e}");
+        exit(2);
+    }
     let Some((cmd, rest)) = args.split_first() else {
         usage()
     };

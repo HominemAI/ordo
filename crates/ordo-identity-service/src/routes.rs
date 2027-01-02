@@ -2,7 +2,7 @@
 //!
 //! | Route | Caller | What |
 //! |---|---|---|
-//! | `GET /health/live`, `/health/ready` | anyone | liveness; readiness with the database |
+//! | `GET /health/live`, `/health/ready` | anyone | liveness; readiness with the database, 503 while the signing keys are too old to use |
 //! | `GET /.well-known/jwks.json` | anyone | the token keys, `max-age=600` |
 //! | `GET /.well-known/ordo-audit-keys.json` | anyone | the audit checkpoint keys |
 //! | `POST /join/begin`, `/join/finish` | invite holder | sign up by invite link (5.3) |
@@ -246,17 +246,25 @@ async fn live() -> Json<Value> {
     Json(json!({ "status": "live" }))
 }
 
-async fn ready(State(s): State<Service>) -> Json<Value> {
+async fn ready(State(s): State<Service>) -> Response {
+    // A replica that publishes and signs nothing is not one to send people to.
+    if let Err(e) = s.keys().fresh() {
+        return e.into_response();
+    }
     let db = tokio::time::timeout(Duration::from_secs(1), s.store().pool().rows("SELECT 1")).await;
     let database = match db {
         Ok(Ok(_)) => "ok",
         _ => "unreachable",
     };
-    Json(json!({ "status": "ready", "identityDatabase": database }))
+    Json(json!({ "status": "ready", "identityDatabase": database })).into_response()
 }
 
 async fn jwks(State(s): State<Service>) -> Response {
-    let mut res = Json(s.keys().jwks()).into_response();
+    let keys = match s.keys().jwks() {
+        Ok(keys) => keys,
+        Err(e) => return e.into_response(),
+    };
+    let mut res = Json(keys).into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("max-age={JWKS_MAX_AGE_SECS}")) {
         res.headers_mut().insert(CACHE_CONTROL, v);
     }

@@ -893,10 +893,10 @@ async fn the_host_commands_invite_break_glass_rotate_and_verify() {
     .await;
     assert_eq!(code, 1);
 
-    let before = h.svc.keys().jwks()["keys"][0]["kid"].clone();
+    let before = h.svc.keys().jwks().unwrap()["keys"][0]["kid"].clone();
     let (code, out) = commands::run(&h.svc, &args(&["rotate-keys", "--now"]), "tester").await;
     assert_eq!(code, 0, "{out}");
-    let after = h.svc.keys().jwks();
+    let after = h.svc.keys().jwks().unwrap();
     assert_eq!(after["keys"].as_array().unwrap().len(), 1);
     assert_ne!(after["keys"][0]["kid"], before);
 

@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 use ordo_crypto::SpaceId;
 
 use crate::spacedb::{self, DbAttachment};
-use crate::{Pool, PoolConfig, PoolError};
+use crate::{Password, Pool, PoolConfig, PoolError};
 
 /// What [`PoolResolver::resolve`] returns.
 pub type Resolving<'a> = Pin<Box<dyn Future<Output = Result<Pool, PoolError>> + Send + 'a>>;
@@ -83,7 +83,7 @@ pub const OWN_CREDENTIAL: &str = "$deployment";
 /// the check.
 pub struct WithOwnCredential {
     inner: Arc<dyn DbCredentials>,
-    own: Option<String>,
+    own: Option<Password>,
 }
 
 impl WithOwnCredential {
@@ -91,13 +91,16 @@ impl WithOwnCredential {
     /// authenticates without one (a local socket, peer auth, an IAM
     /// sidecar) — which is legitimate and is why the type is `Option`
     /// rather than a string that might be empty.
-    pub fn wrapping(inner: Arc<dyn DbCredentials>, own: Option<String>) -> Arc<dyn DbCredentials> {
+    pub fn wrapping(
+        inner: Arc<dyn DbCredentials>,
+        own: Option<Password>,
+    ) -> Arc<dyn DbCredentials> {
         Arc::new(WithOwnCredential { inner, own })
     }
 }
 
 impl DbCredentials for WithOwnCredential {
-    fn password(&self, label: &str) -> Result<Option<String>, String> {
+    fn password(&self, label: &str) -> Result<Option<Password>, String> {
         if label == OWN_CREDENTIAL {
             // The deployment's own password, when it holds one, so an owner
             // states the database password once. A deployment that holds
@@ -249,13 +252,13 @@ pub trait DbCredentials: Send + Sync {
     /// `Ok(Some(password))`; `Ok(None)` for a label installed with no
     /// password (peer, trust or certificate authentication); `Err` for a
     /// label this node does not hold.
-    fn password(&self, label: &str) -> Result<Option<String>, String>;
+    fn password(&self, label: &str) -> Result<Option<Password>, String>;
 }
 
 /// Credentials installed as a map, from whatever configuration the
 /// deployment reads.
 #[derive(Default)]
-pub struct Installed(HashMap<String, Option<String>>);
+pub struct Installed(HashMap<String, Option<Password>>);
 
 impl Installed {
     pub fn new() -> Self {
@@ -268,7 +271,11 @@ impl Installed {
         self
     }
 
-    pub fn with_password(mut self, label: impl Into<String>, password: impl Into<String>) -> Self {
+    pub fn with_password(
+        mut self,
+        label: impl Into<String>,
+        password: impl Into<Password>,
+    ) -> Self {
         self.0.insert(label.into(), Some(password.into()));
         self
     }
@@ -287,7 +294,7 @@ impl Installed {
 }
 
 impl DbCredentials for Installed {
-    fn password(&self, label: &str) -> Result<Option<String>, String> {
+    fn password(&self, label: &str) -> Result<Option<Password>, String> {
         self.0.get(label).cloned().ok_or_else(|| {
             format!("no database credential is installed under `{label}` on this node")
         })
@@ -303,7 +310,7 @@ impl DbCredentials for Installed {
 pub struct Unconfigured;
 
 impl DbCredentials for Unconfigured {
-    fn password(&self, label: &str) -> Result<Option<String>, String> {
+    fn password(&self, label: &str) -> Result<Option<Password>, String> {
         Err(format!(
             "no credential provider is configured, so nothing answers the label `{label}`: \
              set ORDO_TENANT_CREDENTIALS=dir and ORDO_TENANT_CREDENTIALS_DIR"

@@ -191,6 +191,33 @@ pub fn secret_from(
     }
 }
 
+/// Reads the secret setting `name` again from the file its `_FILE` form
+/// names, for a secret that is changed while the process runs. `None` when
+/// the setting is not in the file form: a variable cannot change under a
+/// running process.
+pub fn secret_again(
+    name: &str,
+) -> Option<impl Fn() -> Result<String, SecretError> + Send + Sync + 'static> {
+    secret_again_from(name, &|k| std::env::var(k).ok())
+}
+
+/// [`secret_again`] over any variable source.
+pub fn secret_again_from(
+    name: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<impl Fn() -> Result<String, SecretError> + Send + Sync + 'static> {
+    let (name, var) = (name.to_string(), format!("{name}_FILE"));
+    let path = get(&var).filter(|p| !p.trim().is_empty())?;
+    Some(move || {
+        let file = |k: &str| (k == var).then(|| path.clone());
+        let held = secret_from(&name, &file, &|p| std::fs::read_to_string(p))?;
+        held.ok_or_else(|| SecretError::Empty {
+            var: var.clone(),
+            path: path.clone(),
+        })
+    })
+}
+
 // ── on/off settings ──────────────────────────────────────────────────────
 
 /// The spellings an on/off setting takes for on, in any case.

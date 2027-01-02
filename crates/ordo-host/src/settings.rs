@@ -1565,6 +1565,12 @@ pub static REGISTRY: &[Setting] = &[
     ),
     s("ORDO_PG_PASSWORD", "Databases and pools", r#"none"#, r#""#),
     s(
+        "ORDO_PG_PASSWORD_READ_TIMEOUT_MS",
+        "Databases and pools",
+        r#"2000"#,
+        r#""#,
+    ),
+    s(
         "ORDO_PG_POOL_SIZE",
         "Databases and pools",
         r#"cores, clamped to 2..8"#,

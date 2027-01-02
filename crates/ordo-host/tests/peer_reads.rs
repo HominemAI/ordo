@@ -255,7 +255,7 @@ impl Ids {
             c.host, c.port, c.user
         );
         if let Some(p) = &c.password {
-            url.push_str(&format!(" password={p}"));
+            url.push_str(&format!(" password={}", p.reveal()));
         }
         let dir = std::env::temp_dir().join(format!("ordo-peerr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -299,6 +299,10 @@ impl Ids {
             .await
             .expect("registered");
         }
+        // As a running service does: without it the keys count as too old
+        // after ORDO_IDENTITY_KEY_MAX_AGE_SECS.
+        let follower = svc.clone();
+        tokio::spawn(async move { follower.follow_keys().await });
         let app = svc
             .router()
             .into_make_service_with_connect_info::<std::net::SocketAddr>();

@@ -220,14 +220,6 @@ pub fn secret_again_from(
 
 // ── on/off settings ──────────────────────────────────────────────────────
 
-/// The text setting `name` from the environment, trimmed. Empty is unset.
-pub fn text(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
 /// The spellings an on/off setting takes for on, in any case.
 pub const SWITCH_ON: &[&str] = &["on", "true", "yes", "1"];
 /// The spellings an on/off setting takes for off, in any case.

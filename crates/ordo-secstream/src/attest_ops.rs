@@ -127,6 +127,8 @@ pub struct AttestOps {
     /// the chain and its attestations live with the space's rows.
     pub pools: Arc<dyn PoolResolver>,
     pub policy: LogPolicy,
+    /// The key that signs the command logs now, with the earlier ones.
+    pub log_key: Option<ordo_commandlog::CheckpointVerifier>,
     /// The security-event stream `attestTo` records into. `None` in an
     /// embedding with no stream — and then the record is the one thing
     /// missing, which is worth a deployment's attention.
@@ -415,7 +417,7 @@ impl AttestOps {
             .await
             .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::Internal, e.to_string()))?
             .len();
-        let row = match sink {
+        let mut row = match sink {
             Some(s) => json!({
                 "space": space,
                 "destination": s.destination,
@@ -433,11 +435,47 @@ impl AttestOps {
                 "deadLetters": dead,
             }),
         };
+        self.say_key(&sid, &mut row).await;
         Ok(ExecResult {
             position: None,
             rows: vec![row],
             next_cursor: None,
         })
+    }
+
+    /// Which key signs this space's log, for its owner: `signingKeyId` now,
+    /// `signedBy`, `signedUpto` and `signedAt` of the newest signature, checked
+    /// here, and `keyChange`:
+    ///
+    /// - `none`: no earlier key signed this log.
+    /// - `waiting`: `earlierKeyIds` are still needed. Nothing waits for it.
+    /// - `linked`: the log has the entry that names what the earlier key
+    ///   signed, and the current key signed it at `linkedUpto`, `linkedAt`.
+    /// - `unknown`: the space's database did not answer. The rest of the row
+    ///   is from the control database and is still true.
+    async fn say_key(&self, space: &LogSpaceId, row: &mut serde_json::Value) {
+        let read = async {
+            let pool = self.chain_pool(&space.0).await.ok()?;
+            let key = self.log_key.as_ref()?;
+            let db = ordo_exec::undo::Db::Pool(&pool);
+            ordo_exec::undo::key_standing(db, space, key).await.ok()
+        };
+        let standing = read.await;
+        row["signingKeyId"] = json!(self.log_key.as_ref().map(|key| key.key_id()));
+        row["keyChange"] = json!(match &standing {
+            None => "unknown",
+            Some(s) if !s.needs.is_empty() => "waiting",
+            Some(s) if s.linked.is_some() => "linked",
+            Some(_) => "none",
+        });
+        let s = standing.unwrap_or_default();
+        let (signed, linked) = (s.signed.as_ref(), s.linked.as_ref());
+        row["signedBy"] = json!(signed.map(|cp| &cp.key_id));
+        row["signedUpto"] = json!(signed.map(|cp| cp.upto));
+        row["signedAt"] = json!(signed.map(|cp| cp.at.0));
+        row["earlierKeyIds"] = json!(s.needs);
+        row["linkedUpto"] = json!(linked.map(|cp| cp.upto));
+        row["linkedAt"] = json!(linked.map(|cp| cp.at.0));
     }
 
     /// `std.space.attestationDeadLetters`: one row per delivery that ran out
@@ -890,6 +928,14 @@ pub fn specs() -> Vec<OpSpec> {
                 "setAt",
                 "watchingFrom",
                 "deadLetters",
+                "signingKeyId",
+                "signedBy",
+                "signedUpto",
+                "signedAt",
+                "keyChange",
+                "earlierKeyIds",
+                "linkedUpto",
+                "linkedAt",
             ]
             .iter()
             .map(|f| FieldSpec::new(*f))

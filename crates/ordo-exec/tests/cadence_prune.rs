@@ -1300,3 +1300,56 @@ async fn a_pin_planted_above_the_checkpoint_is_not_the_latest_checkpoint() {
     let latest = store.try_latest_checkpoint(&space()).await.unwrap();
     assert_eq!(latest.map(|cp| cp.upto), Some(2));
 }
+
+/// Whoever writes to a log waits for its append lock, so a signature reads the
+/// log before it takes the lock and not under it. Seen by changing an entry
+/// while the signer waits for the lock: it was read already, and only what is
+/// written after that is read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_reads_the_log_before_it_takes_the_append_lock() {
+    let pool = fresh("ordo_5f_lock_order").await;
+    let old = signer();
+    for n in 0..8 {
+        let tx = pool.begin().await.unwrap();
+        tx.append_group(&group_at(n, 1_000)).await.unwrap();
+        tx.commit().await.unwrap();
+        if n == 1 {
+            let witness = Witness::new(pool.clone());
+            undo::sign_checkpoint(&pool, &space(), &old, Timestamp(1_000), &witness)
+                .await
+                .unwrap();
+        }
+    }
+    let writer = pool.begin().await.unwrap();
+    writer.append_group(&group_at(8, 1_000)).await.unwrap();
+    let signing = tokio::spawn({
+        let pool = pool.clone();
+        let new = Ed25519Signer::from_seed("chain-key-2027", &[12u8; 32])
+            .with_earlier(vec![old.verifier()]);
+        async move {
+            let witness = Witness::new(pool.clone());
+            undo::sign_checkpoint(&pool, &space(), &new, Timestamp(2_000), &witness).await
+        }
+    });
+    let waits = "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                 WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted";
+    let mut waiting = false;
+    for _ in 0..200 {
+        waiting = pool.rows(waits).await.unwrap()[0][0].as_deref() == Some("1");
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "the signer waits for the writer");
+    pool.rows("UPDATE \"$commandlog\" SET \"body\" = '\\x00' WHERE \"idx\" = 5")
+        .await
+        .unwrap();
+    writer.commit().await.unwrap();
+    let done = signing.await.unwrap().expect("signed");
+    let undo::Checkpointed::Signed(cp) = done else {
+        panic!("{done:?}")
+    };
+    // The writer's entry, the one that names the old checkpoint, and no more.
+    assert_eq!(cp.upto, 10);
+}

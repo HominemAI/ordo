@@ -1002,6 +1002,68 @@ fn head_of_payload(body: &[u8]) -> String {
     v["head"].as_str().expect("head").to_string()
 }
 
+/// A tenant's owner sees which key signs their log, and after a key change
+/// whether the log is linked to it, without asking the deployment owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_sees_that_its_log_is_on_the_new_key() {
+    use ordo_commandlog::Ed25519Signer;
+    let pool = fresh("ordo_attest_key_standing").await;
+    let witness = ordo_exec::witness::Witness::new(pool.clone());
+    witness.ensure_table().await.unwrap();
+    pool.rows("TRUNCATE \"$chainwitness\"").await.unwrap();
+    append_n(&pool, 3, 1_000).await;
+    let old = || Ed25519Signer::from_seed("log-old", &[41u8; 32]);
+    let new =
+        || Ed25519Signer::from_seed("log-new", &[42u8; 32]).with_earlier(vec![old().verifier()]);
+    let mut ops = attest_ops(&pool, Arc::new(ordo_secevent::Recorder::default()));
+    let sp = space().0;
+    macro_rules! standing {
+        () => {
+            ops.attestation(&sp).await.expect("read").rows[0].clone()
+        };
+    }
+    assert_eq!(
+        standing!()["keyChange"],
+        "unknown",
+        "this server names no key"
+    );
+
+    ops.log_key = Some(old().verifier());
+    let sign = |signer: Ed25519Signer, at: u64| {
+        let (pool, witness) = (pool.clone(), witness.clone());
+        async move {
+            let at = Timestamp(at);
+            ordo_exec::undo::sign_checkpoint(&pool, &space(), &signer, at, &witness)
+                .await
+                .expect("signed");
+        }
+    };
+    sign(old(), 5_000).await;
+    let row = standing!();
+    assert_eq!(row["keyChange"], "none", "{row}");
+    assert_eq!(
+        (&row["signedBy"], &row["signedUpto"]),
+        (&"log-old".into(), &3.into())
+    );
+
+    ops.log_key = Some(new().verifier());
+    let row = standing!();
+    assert_eq!(row["keyChange"], "waiting", "{row}");
+    assert_eq!(row["signingKeyId"], "log-new");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!(["log-old"]));
+    assert_eq!(row["linkedAt"], serde_json::Value::Null);
+
+    sign(new(), 6_000).await;
+    let row = standing!();
+    assert_eq!(row["keyChange"], "linked", "{row}");
+    assert_eq!(row["signedBy"], "log-new");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!([]));
+    assert_eq!(
+        (&row["linkedUpto"], &row["linkedAt"]),
+        (&4.into(), &6_000.into())
+    );
+}
+
 // ── the off switch and the read-backs (owner ruling 2026-10-05) ──────────
 
 fn attest_ops(
@@ -1012,6 +1074,7 @@ fn attest_ops(
         pool: pool.clone(),
         pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
         policy: LogPolicy::DEFAULT,
+        log_key: None,
         stream: Some(stream),
         mint_secret: Arc::new(|| vec![7u8; 32]),
         now: Arc::new(|| 1_757_000_000),

@@ -368,6 +368,7 @@ fn with_exit_and_attest(
             pool: w.pool.clone(),
             pools,
             policy: ordo_exec::cadence::LogPolicy::DEFAULT,
+            log_key: w.log_keys.command.clone(),
             stream: Some(stream.clone()),
             mint_secret: Arc::new(|| {
                 let mut secret = vec![0u8; 32];

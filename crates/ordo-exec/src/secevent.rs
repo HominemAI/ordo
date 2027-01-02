@@ -1311,8 +1311,8 @@ impl Stream<'_> {
     /// Append the entry that says the key changed to `to` and names `earlier`,
     /// unless the stream has one: another replica may have written it since
     /// this one looked. Looked at again under the stream's append lock, so
-    /// every entry written before this one is there to be read. Those are at
-    /// `unsigned` or after: the caller found none below it.
+    /// every entry written before this one is there to be read, and only what
+    /// came after the caller's walk, from `unsigned` on, is searched.
     async fn name_earlier(
         &self,
         earlier: &[StreamCheckpoint],
@@ -1842,10 +1842,9 @@ async fn checkpoint_step(
     // earlier one signed, and sign the head that makes. Once for a change,
     // and again only when retention moves the base to another of them.
     if may_name && verifier.has_earlier() {
-        let unsigned = latest.as_ref().map_or(0, |cp| cp.upto);
         let unnamed = key_change::to_name(&log, at_base, latest, &verifier, upto).await?;
         if !unnamed.is_empty() {
-            log.name_earlier(&unnamed, unsigned, verifier.key_id(), at)
+            log.name_earlier(&unnamed, upto, verifier.key_id(), at)
                 .await?;
             return Ok(Step::Named(Walked { base, upto, head }));
         }

@@ -1257,6 +1257,74 @@ async fn key_changes_stored(
     Ok(out)
 }
 
+/// The newest signed head the log agrees with, a checkpoint or an attestation.
+/// `None` for a log nobody signed, and for one whose newest checkpoint does
+/// not verify.
+async fn newest_signed(
+    db: Db<'_>,
+    space: &SpaceId,
+    verifier: &CheckpointVerifier,
+) -> Result<Option<Checkpoint>, PoolError> {
+    let newest = newest_agreeing(db, space).await?;
+    let verifies = |cp: &Checkpoint| key_change::Marker::verifies(cp, verifier);
+    if newest.as_ref().is_some_and(|cp| !verifies(cp)) {
+        return Ok(None);
+    }
+    if !has_attestations(db).await? {
+        return Ok(newest);
+    }
+    let tail = format!(
+        "AND \"at\" <> {} ORDER BY \"upto\" DESC LIMIT 1",
+        Checkpoint::PIN_TIME.0
+    );
+    let attested = signed_heads_where(db, ATTESTATIONS, space, &tail).await?;
+    let attested = attested.into_iter().next().filter(verifies);
+    let below = newest.as_ref().map_or(0, |cp| cp.upto);
+    match attested.filter(|a| a.upto > below) {
+        Some(a) if agreement(db, space, a.upto, a.head).await? == Agreement::Current => Ok(Some(a)),
+        _ => Ok(newest),
+    }
+}
+
+/// How a log stands with the key that signs it now, for its tenant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyStanding {
+    /// The newest signed head, if it verifies.
+    pub signed: Option<Checkpoint>,
+    /// The key ids the log still needs besides the current one.
+    pub needs: Vec<String>,
+    /// The current key's first checkpoint above one of an earlier key: it
+    /// covers the entry that names that one.
+    pub linked: Option<Checkpoint>,
+}
+
+/// See [`KeyStanding`]. A few indexed reads, whatever the length of the log.
+pub async fn key_standing(
+    db: Db<'_>,
+    space: &SpaceId,
+    verifier: &CheckpointVerifier,
+) -> Result<KeyStanding, PoolError> {
+    let needs = checkpoints_needing_another_key(db, space, Some(verifier)).await?;
+    let (id, pin) = (sql_lit(verifier.key_id()), Checkpoint::PIN_TIME.0);
+    let tail = format!(
+        "AND \"at\" <> {pin} AND \"key_id\" = {id} AND \"upto\" > \
+           (SELECT min(\"upto\") FROM \"$checkpoints\" \
+            WHERE \"space\" = {} AND \"at\" <> {pin} AND \"key_id\" <> {id}) \
+         ORDER BY \"upto\" LIMIT 1",
+        sql_lit(&space.0)
+    );
+    let linked = checkpoints_where(db, space, &tail)
+        .await?
+        .into_iter()
+        .next();
+    let verifies = |cp: &Checkpoint| key_change::Marker::verifies(cp, verifier);
+    Ok(KeyStanding {
+        signed: newest_signed(db, space, verifier).await?,
+        linked: linked.filter(|cp| needs.is_empty() && verifies(cp)),
+        needs: needs.into_iter().map(|cp| cp.key_id).collect(),
+    })
+}
+
 /// Why this log may not be signed, if an unsigned key-change entry names a
 /// checkpoint nobody vouches for. For a report.
 ///
@@ -1268,27 +1336,10 @@ pub async fn refusal(
     space: &SpaceId,
     verifier: &CheckpointVerifier,
 ) -> Result<Option<String>, PoolError> {
-    let newest = newest_agreeing(db, space).await?;
-    let verifies = |cp: &Checkpoint| key_change::Marker::verifies(cp, verifier);
-    if newest.as_ref().is_some_and(|cp| !verifies(cp)) {
-        return Ok(None);
-    }
-    let mut signed = newest.map(|cp| cp.upto);
-    if has_attestations(db).await? {
-        let tail = format!(
-            "AND \"at\" <> {} ORDER BY \"upto\" DESC LIMIT 1",
-            Checkpoint::PIN_TIME.0
-        );
-        let attested = signed_heads_where(db, ATTESTATIONS, space, &tail).await?;
-        if let Some(a) = attested.first().filter(|a| verifies(a)) {
-            if agreement(db, space, a.upto, a.head).await? == Agreement::Current {
-                signed = signed.max(Some(a.upto));
-            }
-        }
-    }
-    let Some(signed) = signed else {
+    let Some(signed) = newest_signed(db, space, verifier).await? else {
         return Ok(None);
     };
+    let signed = signed.upto;
     let end = head_of(db, space)
         .await?
         .map_or(0, |(idx, _)| idx as u64 + 1);
@@ -1895,6 +1946,7 @@ pub(crate) async fn signable_head(
         Anchor::Genesis => 0,
         Anchor::Checkpoint { upto, .. } => *upto as u64,
     };
+    let walked = matches!(checked, Some(Checked::Walked(..)));
     let checked = checked.and_then(|c| match c {
         Checked::Signed(a) => key_change::Marker::verifies(a, verifier)
             .then(|| (a.upto, a.head, a.at, a.key_id.clone())),
@@ -1911,6 +1963,8 @@ pub(crate) async fn signable_head(
                 at: signed_at,
                 key_id,
             };
+        } else if walked {
+            return Err(changed_meanwhile());
         }
     }
     let verified = verify_judging(db, space, anchor, anchor_hash, Judged::SinceAnchor)
@@ -1929,12 +1983,21 @@ pub(crate) async fn signable_head(
     }
 }
 
+/// The log no longer holds what was read a moment ago: it was restored.
+fn changed_meanwhile() -> CheckpointFailure {
+    CheckpointFailure::Store(PoolError::db(
+        "the log changed while it was read, so it was not signed. The next try reads it again",
+    ))
+}
+
 /// Sign a checkpoint at the current head.
 ///
-/// Three things happen under the space's **append lock**, and the lock is
-/// why they mean anything together:
+/// The suffix since the last verified checkpoint is verified first, **without
+/// a lock**, so nobody who writes waits while it is read. Then three things
+/// happen under the space's **append lock**, and the lock is why they mean
+/// anything together:
 ///
-/// 1. the suffix since the last verified checkpoint is verified,
+/// 1. the few entries added meanwhile are verified,
 /// 2. the head is read,
 /// 3. the marker is signed over that head and inserted.
 ///
@@ -1943,8 +2006,8 @@ pub(crate) async fn signable_head(
 /// that verifies and anchors nothing. It is the *same* lock the append path
 /// takes (`pg_advisory_xact_lock`, transaction-scoped), so a writer waits
 /// rather than forking, and the commit that ends the checkpoint releases
-/// it. The critical section is bounded by the checkpoint interval, not by
-/// the length of history: verification starts at the previous checkpoint.
+/// it. The critical section is bounded by what was written while the suffix
+/// was read, not by the suffix or the length of history.
 ///
 /// That last clause is the honest limit, and it is worth stating rather
 /// than leaving to be discovered. A checkpoint over a space that already
@@ -1958,7 +2021,7 @@ pub(crate) async fn signable_head(
 /// # The witness, and why the parameter is not optional
 ///
 /// Ruled 2026-09-19 (`restore-witness`). Every signed head is also recorded
-/// in the control database, **before** the checkpoint row and inside this
+/// in the control database, **before** the checkpoint row and inside the
 /// critical section, so that no stored checkpoint exists without a witness
 /// row. An unwitnessed checkpoint is exactly the artifact the ruling
 /// removes, so there is no shape of this call that produces one: a witness
@@ -1967,7 +2030,9 @@ pub(crate) async fn signable_head(
 /// witness is a handle on the same pool; it is still written, because the
 /// reading is the same and the deployment may grow a control plane later.
 ///
-/// [`continuity`] runs before anything is signed. A chain restored under a
+/// [`continuity`] runs before anything is signed, without the lock. Under it,
+/// the chain still has to hold the head that was read and the newest witnessed
+/// one. A chain restored under a
 /// running process is then refused a checkpoint at the next tick
 /// ([`CheckpointFailure::WouldWitnessARewind`]) rather than witnessed as
 /// current, which is the one way a rewind could otherwise acquire the
@@ -1988,49 +2053,7 @@ pub async fn sign_checkpoint(
     at: Timestamp,
     witness: &crate::witness::Witness,
 ) -> Result<Checkpointed, CheckpointFailure> {
-    let (upto, head) = match checkpoint_step(pool, space, signer, at, witness, None).await? {
-        Step::Done(done) => return Ok(done),
-        Step::Named(upto, head) => (upto, head),
-    };
-    let walked = Some(Checked::Walked(upto, head));
-    match checkpoint_step(pool, space, signer, at, witness, walked).await? {
-        Step::Done(done) => Ok(done),
-        Step::Named(..) => Err(CheckpointFailure::Store(PoolError::db(
-            "the signing step did not sign",
-        ))),
-    }
-}
-
-/// What one transaction of [`sign_checkpoint`] did.
-enum Step {
-    Done(Checkpointed),
-    /// A key-change entry was written, after the head given here. Nothing is
-    /// signed yet.
-    Named(u64, ChainHash),
-}
-
-/// One transaction of [`sign_checkpoint`]. With `walked`, where the one before
-/// it ended, it walks only what came after and writes no key-change entry.
-async fn checkpoint_step(
-    pool: &Pool,
-    space: &SpaceId,
-    signer: &Ed25519Signer,
-    at: Timestamp,
-    witness: &crate::witness::Witness,
-    walked: Option<Checked<'_>>,
-) -> Result<Step, CheckpointFailure> {
-    let tx = pool
-        .begin_for(OpClass::AddressedWrite)
-        .await
-        .map_err(CheckpointFailure::Store)?;
-    let db = Db::Tx(&tx);
-    tx.rows(&format!(
-        "SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
-        space_lock_key(space)
-    ))
-    .await
-    .map_err(CheckpointFailure::Store)?;
-
+    let db = Db::Pool(pool);
     match continuity(db, witness, space)
         .await
         .map_err(CheckpointFailure::Store)?
@@ -2038,34 +2061,30 @@ async fn checkpoint_step(
         c @ Continuity::Rewound { .. } => return Err(CheckpointFailure::WouldWitnessARewind(c)),
         Continuity::Intact | Continuity::Explained { .. } => {}
     }
-
     // The signer verifies through its own public half, so a checkpointer
-    // can check the previous marker without any extra configuration —
+    // can check the previous marker without any extra configuration,
     // and a marker it cannot check is not used as an anchor. The earlier
     // keys the signer was given are in it, so a changed key goes on from the
     // checkpoint the last one signed.
     let verifier = signer.verifier();
-    let (upto, head) = signable_head(db, space, &verifier, walked, at).await?;
-    let chain = Chain { db, space };
-    if walked.is_none() && verifier.has_earlier() {
-        let base = base_checkpoint(db, space)
-            .await
-            .map_err(CheckpointFailure::Store)?;
-        let newest = newest_agreeing(db, space)
-            .await
-            .map_err(CheckpointFailure::Store)?;
-        let earlier = key_change::to_name(&chain, base, newest, &verifier, upto)
-            .await
-            .map_err(CheckpointFailure::Store)?;
+    let mut walked = signable_head(db, space, &verifier, None, at).await?;
+    if verifier.has_earlier() {
+        let to_name = async {
+            let base = base_checkpoint(db, space).await?;
+            let newest = newest_agreeing(db, space).await?;
+            key_change::to_name(&Chain { db, space }, base, newest, &verifier, walked.0).await
+        };
+        let earlier = to_name.await.map_err(CheckpointFailure::Store)?;
         if !earlier.is_empty() {
-            let entry = key_change_entry(space, &earlier, verifier.key_id(), at);
-            tx.append_group(&entry)
-                .await
-                .map_err(|e| CheckpointFailure::Store(PoolError::db(format!("{e}"))))?;
-            tx.commit().await.map_err(CheckpointFailure::Store)?;
-            return Ok(Step::Named(upto, head));
+            walked = name_earlier(pool, space, &verifier, &earlier, walked, at).await?;
         }
     }
+
+    let tx = append_locked(pool, space).await?;
+    let db = Db::Tx(&tx);
+    not_restored_since(db, space, witness).await?;
+    let checked = Some(Checked::Walked(walked.0, walked.1));
+    let (upto, head) = signable_head(db, space, &verifier, checked, at).await?;
     // **`AlreadyAt` means the head is already signed, not that the position
     // is taken.** After a restore the chain grows again through positions an
     // orphaned checkpoint already holds, and a row there signed over the
@@ -2073,13 +2092,13 @@ async fn checkpoint_step(
     // chain agrees with says the work is done; an orphan is left where it is
     // and the new checkpoint is stored beside it, which is what the
     // `(space, upto, head)` key admits (`checkpoint-key`, 2026-09-20).
-    if stored_checkpoints(db, space)
+    if checkpoints_where(db, space, &format!("AND \"upto\" = {upto}"))
         .await
         .map_err(CheckpointFailure::Store)?
         .iter()
-        .any(|cp| cp.upto == upto && cp.head == head)
+        .any(|cp| cp.head == head)
     {
-        return Ok(Step::Done(Checkpointed::AlreadyAt(upto)));
+        return Ok(Checkpointed::AlreadyAt(upto));
     }
     let cp = Checkpoint {
         space: space.clone(),
@@ -2101,7 +2120,93 @@ async fn checkpoint_step(
         .await
         .map_err(CheckpointFailure::Store)?;
     tx.commit().await.map_err(CheckpointFailure::Store)?;
-    Ok(Step::Done(Checkpointed::Signed(cp)))
+    Ok(Checkpointed::Signed(cp))
+}
+
+/// A transaction that holds the append lock of `space`.
+async fn append_locked(pool: &Pool, space: &SpaceId) -> Result<TxConn, CheckpointFailure> {
+    let tx = pool
+        .begin_for(OpClass::AddressedWrite)
+        .await
+        .map_err(CheckpointFailure::Store)?;
+    tx.rows(&format!(
+        "SELECT pg_advisory_xact_lock({APPEND_LOCK_NS}, {})",
+        space_lock_key(space)
+    ))
+    .await
+    .map_err(CheckpointFailure::Store)?;
+    Ok(tx)
+}
+
+/// Refuse if the chain lost the newest witnessed head since [`continuity`]
+/// read it. A restore that is explained has a row of its own, newer than every
+/// head it discarded.
+async fn not_restored_since(
+    db: Db<'_>,
+    space: &SpaceId,
+    witness: &crate::witness::Witness,
+) -> Result<(), CheckpointFailure> {
+    let newest = witness
+        .newest(space)
+        .await
+        .map_err(CheckpointFailure::Store)?;
+    let Some(w) = newest.filter(|w| w.kind == crate::witness::WitnessKind::Checkpoint) else {
+        return Ok(());
+    };
+    let stored = agreement(db, space, w.upto, w.head).await;
+    if stored.map_err(CheckpointFailure::Store)? != Agreement::Orphaned {
+        return Ok(());
+    }
+    // An orphan a marker in the chain explains, as `continuity` has it.
+    match continuity(db, witness, space)
+        .await
+        .map_err(CheckpointFailure::Store)?
+    {
+        c @ Continuity::Rewound { .. } => Err(CheckpointFailure::WouldWitnessARewind(c)),
+        Continuity::Intact | Continuity::Explained { .. } => Ok(()),
+    }
+}
+
+/// Append the entry that names `earlier`, unless the log was given one since
+/// it was `walked`, and answer how far the log is walked. Under the append
+/// lock, so every entry written before this one is there to be read, and only
+/// what came after the walk is searched.
+async fn name_earlier(
+    pool: &Pool,
+    space: &SpaceId,
+    verifier: &CheckpointVerifier,
+    earlier: &[Checkpoint],
+    walked: (u64, ChainHash),
+    at: Timestamp,
+) -> Result<(u64, ChainHash), CheckpointFailure> {
+    let tx = append_locked(pool, space).await?;
+    let db = Db::Tx(&tx);
+    let unnamed = async {
+        let end = head_of(db, space).await?;
+        let end = end.map_or(0, |(idx, _)| idx as u64 + 1);
+        let chain = Chain { db, space };
+        let mut unnamed = Vec::new();
+        for cp in earlier {
+            if !key_change::SignedLog::names(&chain, cp, walked.0, end).await? {
+                unnamed.push(cp.clone());
+            }
+        }
+        Ok(unnamed)
+    };
+    let unnamed: Vec<Checkpoint> = unnamed.await.map_err(CheckpointFailure::Store)?;
+    if unnamed.is_empty() {
+        return Ok(walked);
+    }
+    let held = agreement(db, space, walked.0, walked.1).await;
+    if held.map_err(CheckpointFailure::Store)? != Agreement::Current {
+        return Err(changed_meanwhile());
+    }
+    let entry = key_change_entry(space, &unnamed, verifier.key_id(), at);
+    tx.append_group(&entry)
+        .await
+        .map_err(|e| CheckpointFailure::Store(PoolError::db(format!("{e}"))))?;
+    tx.commit().await.map_err(CheckpointFailure::Store)?;
+    Ok(walked)
 }
 
 // ── record a restore (`plan-production-ops.md` R2c) ──────────────────────

@@ -144,7 +144,11 @@ record.
   while an old key is listed. With no old key listed it does not look at all.
 - **Only step 6 waits for step 4.** While the old key is listed, signing,
   pruning, attestations and `ordo verify` go on as before, for the logs that
-  were not reached yet too.
+  were not reached yet too. Nobody who uses an app waits for it. A log is read
+  before it is locked, and writes to it wait only while the entry and its
+  signature are written.
+- **A tenant's owner can see that its space is done**, with
+  `std.space.attestation` ("Reading it back", below).
 - **A signature refused for an entry this deployment did not write.** Before a
   log is signed, each checkpoint that a new key-change entry names must be stored
   and must verify under a listed key. Otherwise the log is not signed, and the
@@ -561,7 +565,14 @@ Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.
 
 - `std.space.attestation` shows the destination that is set, its key id, when
   it was set, `watchingFrom`, and how many deliveries gave up. It never shows
-  the secret. With no destination, every field but `deadLetters` is null.
+  the secret. With no destination, those fields but `deadLetters` are null.
+- It also shows which key signs the space's log: `signingKeyId` now, and
+  `signedBy`, `signedUpto` and `signedAt` of the newest signature, which is
+  checked for the answer. `keyChange` is `none`, `waiting` (`earlierKeyIds` are
+  still needed), `linked` (the new key signed the entry that names what the old
+  one signed, at `linkedUpto` and `linkedAt`), or `unknown` when the space's
+  database does not answer. So a tenant sees for itself that a new key is in
+  place and works.
 - `std.space.attestTo` with no `destination` removes it. Deliveries still
   waiting for it are dropped, and the removal is recorded in the tenant's
   security stream as `attestation_destination_removed`. With nothing set, the

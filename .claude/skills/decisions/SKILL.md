@@ -64,6 +64,7 @@ python3 scripts/board.py answers            what Adam wrote since the last read
 python3 scripts/board.py answers --peek     the same, without marking it read
 python3 scripts/board.py ls --needs         tasks waiting on him
 python3 scripts/board.py ls --blocked       tasks that are blocked
+python3 scripts/board.py ls --recent 10     the 10 tasks touched last, newest first (default 20)
 python3 scripts/board.py ls --grep passkey  find a task
 python3 scripts/board.py get <id> [field]   one task, or one field of it
 python3 scripts/board.py set <id> sub="..." status=ok:Done explain=@/path/to/file.html
@@ -142,6 +143,25 @@ python3 scripts/board.py ls --work queued
 `built` it is where the work is. For `building` it is what is done and what
 remains. For `none` it is where the decision is recorded. A task that is
 decided and unbuilt is `queued`, never left reading Ruled alone.
+
+### When a task was last touched
+
+`board.py` stamps `touched` on a task whenever its words, status, work, asks,
+answers or marks change, from the command line or the page. Moving a task, or
+reading its answers, stamps nothing. A task not written since 2027-01-01 has
+no stamp of its own: its latest answer or mark dates it, and with neither it
+sorts last. `ls --recent` takes the other filters as well, such as
+`ls --recent 5 --work building`.
+
+### What the page shows
+
+- **Where we are** is one block that opens and closes: the summary, the
+  tiles, the tasks to look at, and the documents with their own search. Closed,
+  it still shows the Needs you and Blocked counts.
+- **Above the tasks**: search, sort, and the filters. The search reads what
+  `ls --grep` reads, and looks across Now and Future.
+- **Recently touched** sorts all tasks into one list, newest first, with no
+  group headings. The page remembers the sort and whether the block is open.
 
 ### Blocked work
 
@@ -358,14 +378,15 @@ it is read. Sizes measured 2026-09-29:
 | Read the summary | `summary` | about 800 characters |
 | See what waits on the owner | `ls --needs` | about 400 characters |
 | Find a task | `ls --grep <text>` | one line per match |
+| See what changed lately | `ls --recent` | one line per task, 20 at most |
 | Check a task exists | `similar "<text>"` | about 470 characters |
 | Read one field | `get <id> asks` | that field alone |
 | Read a task | `get <id>` | about 2,000 characters |
 | Change a task | `set <id> field="..."` | nothing; send the new value only |
 
 - **Ask for the field, not the task**, when one field is what is needed.
-- **Never run `ls` bare.** It returns 16,000 characters. Use `--needs` or
-  `--grep`.
+- **Never run `ls` bare.** It returns 16,000 characters. Use `--needs`,
+  `--recent` or `--grep`.
 - **Never read a task in order to change it.** `set` and `task --update`
   replace the parts given and keep the rest.
 - **`docs/decisions.html` is prose only**, 30,000 characters. Find the
@@ -384,6 +405,7 @@ it is read. Sizes measured 2026-09-29:
 | Each ask's mark: done, questions, close, asking (`board.py marks`) | `docs/board-marks.json` | yes |
 | Adam's note on each of those rows (`board.py grief`, skill `grief-remediation`) | `docs/grief-notes.json` | yes |
 | Server and command line | `scripts/board.py` | yes |
+| Their tests | `scripts/board_test.py` | yes |
 | Working database | `~/.board/ordo.db` | no |
 | Launcher | `~/scripts/board` | no |
 | Embedding model, for finding similar questions | `~/.board/model-1024`, `~/.board/lib` | no |

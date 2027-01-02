@@ -13028,3 +13028,14 @@ The lead's account, not the owner's words: it extends the delivery that exists. 
 The lead recommended, with the delivery outside the deployment, a matching request op for the security log's signed markers and proof, as `std.space.chainProof` is for the command log, and asked whether to include it. The owner first asked: "in case of a tenant that owns their own DB, can they extract it from their own tenant? And is the command log per tenant? Correct?" and then ruled: "Yeah okay. Lets implement these features. A deployment owned tenant also needs a way to get them to the user, so as long as we addthe functionality the app dev can deliver it however they choose."
 
 The lead's account, not the owner's words: Ordo provides the ops and builds no page for them. Who may call them follows the access profile, as for other ops, so the app developer chooses who sees the proof and how it reaches them. A function cannot call a built-in op today (task `a-function-cannot-call-a-built-in-op`), which limits delivery by a function until that is decided.
+
+## Which built-in ops a function may call (2027-01-02)
+
+Task `a-function-cannot-call-a-built-in-op`. In chat the owner said: "They are management ops so generally no. Maybe security validty related ones are different? A third category?" and "We must make sure none of the ops provide particularly sensitive information that could provide exploitable details. How can we account for that?" The lead then put 4 asks, and the owner answered "Yes" to each:
+
+1. "Should a Fable agent read what every built-in op returns and class each answer: nothing sensitive, the space's own record, or internals?"
+2. "Should a function be allowed to call read-only evidence ops about its own space, such as the log proofs, when the app developer names them in `uses`?" Recommended: yes, after the audit in ask 1.
+3. "Should a function be allowed to call the generated data ops, such as `put` on an entity, when named in `uses`?"
+4. "Should a deployment setting be able to turn off all built-in ops for functions?"
+
+The lead's account, not the owner's words: management ops and ops that change membership stay closed to functions. The class of each op's answer becomes a column in the ops table, and a test holds the rule that a function may call an op only if it reads, is about its own space, needs no confirmation from a person, and reveals no internals. The generated data ops are writes and fall under ask 3, with the caller's rights.

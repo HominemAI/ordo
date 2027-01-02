@@ -150,10 +150,13 @@ impl DoorReads {
     ) -> Result<String, PeerReadFail> {
         let settings =
             crate::peer_settings::PeerSettings::from_vars(&*self.var).map_err(|why| {
-                PeerReadFail::refused(format!(
-                "a peer read for a person needs this deployment's sign-in connection to Ordo's \
-                 identity service: {why}"
-            ))
+                // The caller is a person of a tenant; what to set is the
+                // deployment owner's, in their log.
+                eprintln!("ordo: a call to another deployment for a person was refused: {why}");
+                PeerReadFail::refused(
+                    "a peer read for a person needs this deployment's sign-in connection to \
+                     Ordo's identity service, and it has none",
+                )
             })?;
         let prefix = format!("oidc:{}:", settings.connection);
         let rows = match &principal {
@@ -214,14 +217,19 @@ impl DoorReads {
             .subject_of(directory, Some(principal.to_string()))
             .await
             .map_err(|e| {
-                ExecError::new(
+                let why = crate::peer_settings::PeerSettings::from_vars(&*self.var).err();
+                let refused = ExecError::new(
                     if e.code == PeerReadFail::UNAVAILABLE {
                         ErrorCode::ServerBusy
                     } else {
                         ErrorCode::ApplyRefused
                     },
                     e.message,
-                )
+                );
+                match why {
+                    Some(why) => refused.with_deployment_note(why),
+                    None => refused,
+                }
             })?;
         let mut granter = self.client.granter(peer).map_err(|e| e.to_caller_error())?;
         granter.space = space.to_string();

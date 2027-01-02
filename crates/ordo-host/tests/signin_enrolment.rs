@@ -140,6 +140,7 @@ async fn harness(db: &str) -> H {
         session_max_secs: 12 * 3600,
         allow_temporary: true,
         ticket_tries: ordo_signin::tickets::PASSWORD_TRIES,
+        issuer_tries: ordo_signin::tickets::ISSUER_TRIES,
         control: pool.clone(),
         after_redeem: Default::default(),
     });

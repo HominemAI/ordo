@@ -344,6 +344,7 @@ async fn a_logout_takes_away_access_that_worked() {
         AccessDecision::Allow {
             principal: claims.principal.0.clone(),
             agent: None,
+            deployment: false,
         },
         "a member's token opens the op it is allowed"
     );

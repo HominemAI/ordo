@@ -631,8 +631,13 @@ impl IdentityAccess {
                     Some(member) => AccessDecision::Allow {
                         principal: member,
                         agent: Some(claims.sub.clone()),
+                        deployment: false,
                     },
-                    None => AccessDecision::allow(claims.sub.clone()),
+                    None => AccessDecision::Allow {
+                        principal: claims.sub.clone(),
+                        agent: None,
+                        deployment: deployment_access::speaks_for_owner(&claims),
+                    },
                 }
             }
             Realm::PresenceRequired => refused(RecordedDecision::StepUpStale),
@@ -802,6 +807,7 @@ impl IdentityAccess {
                         AccessDecision::Allow {
                             principal: member,
                             agent: Some(peer_door::agent(&grantee)),
+                            deployment: false,
                         }
                     }
                     Decision::Deny { reason, .. } => {
@@ -1490,6 +1496,7 @@ impl AccessChecker for IdentityAccess {
                 return AccessDecision::Allow {
                     principal: member,
                     agent: Some(claims.principal.0.clone()),
+                    deployment: false,
                 };
             }
         }
@@ -1570,6 +1577,7 @@ impl AccessChecker for IdentityAccess {
                     Some(d) => AccessDecision::Allow {
                         principal: member(&d.delegator),
                         agent: Some(member(&claims.principal)),
+                        deployment: false,
                     },
                     None => AccessDecision::allow(member(&claims.principal)),
                 }

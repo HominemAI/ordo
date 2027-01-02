@@ -250,6 +250,7 @@ async fn build_with(
             session_max_secs: 12 * 3600,
             allow_temporary: false,
             ticket_tries: ordo_signin::tickets::PASSWORD_TRIES,
+            issuer_tries: ordo_signin::tickets::ISSUER_TRIES,
             control: pool.clone(),
             after_redeem: Default::default(),
         });
@@ -634,10 +635,11 @@ async fn with_the_setting_off_the_ops_and_begin_name_it() {
     let (status, out) = add(&h, &h.idp.issuer()).await;
     assert_ne!(status, StatusCode::OK);
     assert_eq!(code(&out), "tenant_refused", "{out}");
-    assert!(out["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("ORDO_AUTH_TENANT_PROVIDERS=on"));
+    // The setting is the deployment owner's: the tenant's owner is told only
+    // that it is off.
+    let said = out["error"]["message"].as_str().unwrap();
+    assert!(said.contains("are off on this deployment"), "{said}");
+    assert!(!said.contains("ORDO_"), "{said}");
     let (status, out) = begin(&h, &h.space, json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(code(&out), "tenant_providers_off");

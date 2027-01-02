@@ -124,8 +124,8 @@ std.space.setOrigins Write (origins) 67397fdc9fe8ed31
 std.space.origins Read () 1864c44be617bfe2
 std.space.setGrantee Write (grantee,from,on) b6457254f646f8c2
 std.space.grantees Read () b6245b93a1a323e0
-std.space.createPerson Write (display,role,purpose) 68c788905f2c280c
-std.space.resetCredential Write (member) 10fd13eb1b36ea07
+std.space.createPerson Write (display,role,purpose) 4ac79af205d0b4b0
+std.space.resetCredential Write (member) 84ae36739688b6cd
 std.space.setTemporaryPassword Write (member,identifier,password) 81a637bd40185690
 std.identity.recover Write (principal,evidence,reference) eaeaf3297f7d4a3b
 std.identity.approveRecovery Write (case) 9144b266fb0e9b89

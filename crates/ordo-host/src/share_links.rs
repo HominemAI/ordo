@@ -691,10 +691,10 @@ impl ShareLinks {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         if !self.settings.enabled {
-            return Err(refused(format!(
-                "share_links_off: this deployment has switched share links off. Set {LINKS_ENV}=on \
-                 to turn them on"
-            )));
+            return Err(
+                refused("share_links_off: this deployment has switched share links off")
+                    .with_deployment_note(format!("Set {LINKS_ENV}=on to turn them on")),
+            );
         }
         let wiring = self.share.accept.as_ref().ok_or_else(|| {
             refused(
@@ -755,7 +755,7 @@ impl ShareLinks {
                 max_secs: layers.cap,
             },
         )
-        .map_err(|r| refused(r.to_string()))?;
+        .map_err(crate::share_ops::refused)?;
 
         // A link that lists a `std.<entity>.get` carries `std.$blob.get`
         // too: `validate` adds it (`share_ops::carry_files`).

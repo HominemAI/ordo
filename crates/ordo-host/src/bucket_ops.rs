@@ -326,9 +326,11 @@ impl BucketOps {
                 ErrorCode::BucketRefused,
                 "a plaintext endpoint is a development convenience and this deployment is \
                  not in development mode: the object bytes are sealed but the SigV4 \
-                 credential is not, and a captured signature is a valid request. Set \
-                 ORDO_DEV_UNSAFE_BUCKET_ENDPOINT=1 if that is genuinely what you want. \
-                 Nothing was attached",
+                 credential is not, and a captured signature is a valid request. Nothing was \
+                 attached",
+            )
+            .with_deployment_note(
+                "Set ORDO_DEV_UNSAFE_BUCKET_ENDPOINT=1 if that is genuinely what you want",
             ));
         }
         Ok(())

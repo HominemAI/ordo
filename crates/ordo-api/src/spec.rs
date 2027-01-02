@@ -1009,6 +1009,11 @@ pub enum AccessDecision {
         /// guard. It reaches the command log, so a delegated write is
         /// recorded as `agent:<agent> on behalf of user:<principal>`.
         agent: Option<String>,
+        /// The token speaks for the deployment owner: a deployment person's,
+        /// or a machine key's with the deployment's grant. Reaches the
+        /// executor as [`crate::DEPLOYMENT_PARAM`], so an op that tells the
+        /// deployment owner more asks the door's decision and not a name.
+        deployment: bool,
     },
     Deny,
 }
@@ -1019,6 +1024,7 @@ impl AccessDecision {
         AccessDecision::Allow {
             principal: principal.into(),
             agent: None,
+            deployment: false,
         }
     }
 }

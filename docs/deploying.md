@@ -1263,7 +1263,7 @@ that is not for this person.
 
 | route | body | answer |
 |---|---|---|
-| `/auth/password/redeem` | `{"ticket", "identifier", "password"}` | `204`. A person an administrator created gets a first password with the ticket the administrator handed over. `409 identifier_taken` is told to the holder of a valid ticket only. It says how many tries the ticket has left, 5 by default (`ORDO_PASSWORD_TICKET_TRIES`); the last one spends the ticket. Everything else is the one refusal. |
+| `/auth/password/redeem` | `{"ticket", "identifier", "password"}` | `204`. A person an administrator created gets a first password with the ticket the administrator handed over. `409 identifier_taken` is told to the holder of a valid ticket only. It says how many tries the ticket has left, 5 by default (`ORDO_PASSWORD_TICKET_TRIES`); the last one spends the ticket. Everything else is the one refusal, and so is any ticket of an issuer whose tickets reached `ORDO_PASSWORD_TICKET_ISSUER_TRIES` taken identifiers in the last hour. |
 | `/auth/password/change` | `{"identifier", "password", "new_password"}` | `204`. The current password proves who is asking. Every session the person had ends, so they sign in again. This is how a temporary password is replaced. |
 | `GET /auth/methods` (`?tenant=<id>` adds that tenant's providers) | none | `{passkey, password, email, guest, humanCheck, connections}`: the ways in this deployment serves, for a page to build its sign-in screen. Public, cached for 60 seconds, no secret or client id. `howto-sign-in.md` §3 |
 

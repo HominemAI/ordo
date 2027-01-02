@@ -68,12 +68,18 @@ pub fn enabled_from_vars(var: &dyn Fn(&str) -> Option<String>) -> Result<bool, S
     ordo_env::switch_from(var(SETTING).as_deref(), false).map_err(|e| format!("{SETTING}: {e}"))
 }
 
-/// The refusal while the setting is off. Names the setting and the value.
+const OFF: &str = "tenant-owned sign-in providers are off on this deployment";
+
+/// The door's refusal while the setting is off. Names the setting and the
+/// value.
 pub fn off_message() -> String {
-    format!(
-        "tenant-owned sign-in providers are off on this deployment; the app developer sets \
-         {SETTING}=on to allow them"
-    )
+    format!("{OFF}; the app developer sets {SETTING}=on to allow them")
+}
+
+/// An op's refusal while the setting is off: the deployment owner is told
+/// the setting.
+pub fn off() -> ExecError {
+    refused(OFF).with_deployment_note(format!("Set {SETTING}=on to allow them"))
 }
 
 pub fn refused(msg: impl Into<String>) -> ExecError {

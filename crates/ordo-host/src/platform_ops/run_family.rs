@@ -502,10 +502,7 @@ impl PlatformOps {
     async fn tenant_providers_family(&self, c: Call<'_>) -> Result<ExecResult, ExecError> {
         match self.tenant_connections.get() {
             Some(tc) => tc.execute(c.name, c.space, c.bound, c.caller).await,
-            None => Err(ExecError::new(
-                ordo_api::ErrorCode::TenantRefused,
-                crate::tenant_providers::off_message(),
-            )),
+            None => Err(crate::tenant_providers::off()),
         }
     }
 

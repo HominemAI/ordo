@@ -838,14 +838,29 @@ Nothing is exposed by default.
 ### What a tenant is not told
 
 A tenant's owner reads the value in force, their own choice and the range they
-may choose within. Two things go to the deployment owner only (owner,
-2027-01-02):
+may choose within. **Which layer set a value** goes to the deployment owner only
+(owner, 2027-01-02): the deployment, the app or the tenant. A refusal gives a
+tenant the range. It does not name the setting or the `std.deployment.*` op
+behind it; `docs/settings.md` does.
 
-- **Which layer set a value**: the deployment, the app or the tenant. A refusal
-  gives a tenant the range. It does not name the setting or the
-  `std.deployment.*` op behind it; `docs/settings.md` does.
-- **The program's exact version**: `std.space.version` tells a tenant whether
-  its version is revoked, and `std.space.moveOffRevoked` that it moved.
+The deployment owner here is a person signed in through Ordo's identity service,
+or a machine key with the `deployment` grant.
+
+### First-password tickets that stop working
+
+A first-password ticket tells its holder when an identifier is taken, 5 times
+(`ORDO_PASSWORD_TICKET_TRIES`). All the tickets one person issued in one space
+share a second count, 50 in any hour (`ORDO_PASSWORD_TICKET_ISSUER_TRIES`).
+
+- Past it, every ticket they issued there answers "that ticket cannot be used",
+  for a free identifier too.
+- The security log has one `password-tickets-paused` entry with the issuer and
+  `until`, the time the tickets work again. Nothing needs doing.
+- `std.space.createPerson` and `std.space.resetCredential` still work, and answer
+  `ticketsPausedUntil` while it lasts.
+- Many people with taken identifiers at once: raise the setting, up to 1000.
+- In `$ticket`, `exhausted_at` marks a ticket its tries spent. `redeemed_at`
+  alone is one a person used.
 
 ## When a Person Loses Their Passkey
 

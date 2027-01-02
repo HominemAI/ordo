@@ -206,17 +206,21 @@ pub fn decide(
 /// (`std.deployment.tenants`, `yourDeploymentOps`). `sub` is a verified
 /// token's. A machine key has none of these: its grants are its own.
 pub fn tenant_ops_of(sub: &str) -> &'static [&'static str] {
-    if is_person_sub(sub) {
-        &TENANT_OPS_OPEN
-    } else {
-        &[]
+    match Kind::of_sub(sub) {
+        Some(Kind::Person | Kind::Breakglass) => &TENANT_OPS_OPEN,
+        Some(Kind::Machine) | None => &[],
     }
 }
 
-/// Does a verified deployment token of `sub` stand for a person, and not a
-/// machine key?
-pub fn is_person_sub(sub: &str) -> bool {
-    matches!(Kind::of_sub(sub), Some(Kind::Person | Kind::Breakglass))
+/// Does this token speak for the deployment owner: a person's, or a machine
+/// key's with the deployment's grant? A machine key that may only import
+/// does not. Said once, on the door's decision
+/// (`ordo_api::AccessDecision::Allow`).
+pub fn speaks_for_owner(claims: &DeploymentClaims) -> bool {
+    match claims.kind {
+        Kind::Person | Kind::Breakglass => true,
+        Kind::Machine => claims.holds(ordo_identity::deployment_token::GRANT_DEPLOYMENT),
+    }
 }
 
 /// **A person opening a staging clone** (`plan-versions.md` §3.4, owner
@@ -495,6 +499,15 @@ mod tests {
         };
         let both = key(&[GRANT_DEPLOYMENT, GRANT_IMPORT]);
         let only_import = key(&[GRANT_IMPORT]);
+        // Who reads what only the deployment owner is told.
+        for (who, is) in [
+            (&person(None), true),
+            (&both, true),
+            (&only_import, false),
+            (&key(&[]), false),
+        ] {
+            assert_eq!(speaks_for_owner(who), is, "{:?}", who.grants);
+        }
         let only_deployment = key(&[GRANT_DEPLOYMENT]);
         let none = key(&[]);
         assert_eq!(d(&both, "t1", import), Realm::Allow);

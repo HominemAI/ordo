@@ -225,6 +225,7 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
     for op in internals::specs(&program) {
         let (_, method) = ordo_api::router::method_for(op.kind);
         let mut saw = Vec::new();
+        let mut last = String::new();
         let mut told = std::collections::BTreeSet::new();
         for actor in ["viewer", "manager", "owner"] {
             let a = w.actor(actor);
@@ -245,7 +246,11 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                 *answers
                     .entry(format!("{} {}", answer.status, answer.code()))
                     .or_default() += 1;
+                if answer.status >= 500 {
+                    eprintln!("{what}: {} {}", answer.status, answer.text());
+                }
                 if actor == "owner" {
+                    last = answer.text();
                     saw.push(format!("{}/{}", answer.status, answer.code()));
                     if !shape.contains(&saw[saw.len() - 1].as_str()) {
                         told.insert(format!("{} {}", answer.status, answer.text()));
@@ -284,7 +289,7 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                 "driven {name}: it ran, saw {saw:?}; take it off `NOT_DRIVEN`"
             )),
             None if quiet => v.surprises.push(format!(
-                "driven {}: no fill reached its work, saw {saw:?}. Give it a real object in \
+                "driven {}: no fill reached its work, saw {saw:?}, the last {last}. Give it a real object in \
                  `internals::name_real_ones`, or name it in `NOT_DRIVEN` with the reason",
                 op.name
             )),
@@ -292,6 +297,91 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
         }
     }
     eprintln!("driven cells by answer: {answers:#?}");
+}
+
+/// The callers who hold less than a seat, and where they call: each runs
+/// every op the door admits them to, with every fill. An own fill names what
+/// was shared, and must be answered, so the cells cannot go quiet.
+fn narrow_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
+    let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
+    for op in internals::specs(&program) {
+        let (_, method) = ordo_api::router::method_for(op.kind);
+        for actor in ["guest", "link", "link_password", "agent", "anonymous"] {
+            let a = w.actor(actor);
+            let (space, admitted) = if actor == "anonymous" {
+                // The public path serves the deployment's own space only.
+                let public = op.public != ordo_api::PublicMode::default();
+                (authz_support::HOME, public)
+            } else {
+                let (expect, _) = policy::expect_op_in(&op.name, op.kind, actor, &a.space);
+                (a.space.as_str(), expect == Expect::Pass)
+            };
+            if !admitted {
+                continue;
+            }
+            let token = a.token.clone().unwrap_or_default();
+            for fill in internals::FILLS {
+                let mut params = internals::params(&op, *fill, w);
+                if matches!(fill, internals::Fill::Own) && params.get("id").is_some() {
+                    params["id"] = json!(w.var(match actor {
+                        "guest" => "NOTE_SHARED",
+                        "agent" => "NOTE_A",
+                        _ => "NOTE_LINKED",
+                    }));
+                }
+                let answer = actors::op(d, space, &token, method, &op.name, &params);
+                let what = format!("driven {} [{actor}] {fill:?}", op.name);
+                v.read(
+                    &what,
+                    hidden.leaks(actor, space, &params.to_string(), &answer),
+                );
+                v.read(&what, internals::layers_told(actor, &op.name, &answer));
+                v.cells += 1;
+                let door = ["access_denied", "unauthenticated", "token_missing"];
+                if matches!(fill, internals::Fill::Own)
+                    && (answer.status == 401 || door.contains(&answer.code().as_str()))
+                {
+                    v.surprises.push(format!(
+                        "{what}: the door admits this caller and did not run the op, saw {} {}",
+                        answer.status,
+                        answer.text()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The deployment owner, as a person and as a machine key with the
+/// deployment's grant, still reads every field the sweep finds nobody else
+/// told. A machine key has no tenant, so it asks in the home space.
+fn owner_cells(d: &Deployment, w: &World, v: &mut Verdict) {
+    let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
+    let specs = internals::specs(&program);
+    for name in internals::layered() {
+        let op = specs.iter().find(|s| s.name == name).expect("an op's spec");
+        let (_, method) = ordo_api::router::method_for(op.kind);
+        for actor in ["deployment_admin", "machine_key"] {
+            let token = w.actor(actor).token.clone().unwrap_or_default();
+            let mut saw = Vec::new();
+            let mut told = None;
+            for fill in internals::FILLS {
+                let params = internals::params(op, *fill, w);
+                let answer = actors::op(d, authz_support::HOME, &token, method, name, &params);
+                v.cells += 1;
+                told = told.or(internals::left_out(name, &answer));
+                saw.push(format!("{} {}", answer.status, answer.text()));
+            }
+            let known = internals::NOT_ANSWERED.iter().find(|(n, _)| *n == name);
+            match (told, known) {
+                (Some(missing), None) if missing.is_empty() => {}
+                (None, Some((_, why))) => eprintln!("not answered: {name} [{actor}]: {why}"),
+                (told, _) => v.surprises.push(format!(
+                    "{name} [{actor}]: the deployment owner is not told {told:?}; saw {saw:#?}"
+                )),
+            }
+        }
+    }
 }
 
 /// Every mounted route other than the op door, probed by every actor.
@@ -419,7 +509,8 @@ async fn authorization_matrix() {
     // The identity service's keys, ahead of the boot: the door fetches them
     // when it starts.
     let issuer = authz_support::identity::Issuer::start();
-    let settings = issuer.settings();
+    let mut settings = issuer.settings();
+    settings.extend(authz_support::every_op_served("ordo_authz_matrix"));
     let extra: Vec<(&str, &str)> = settings.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let mut d = Deployment::boot_with("ordo_authz_matrix", &extra).await;
     let mut w = actors::build(&mut d, &issuer);
@@ -436,21 +527,7 @@ async fn authorization_matrix() {
     route_cells(&d, &w, &hidden, &mut v);
     header_cells(&d, &w, &mut v);
 
-    // The deployment owner still reads what the sweep finds nobody else
-    // told.
-    let told = actors::op(
-        &d,
-        w.var("T1"),
-        w.actor("deployment_admin")
-            .token
-            .as_deref()
-            .expect("a token"),
-        "GET",
-        "std.space.admission",
-        &json!({}),
-    );
-    assert_eq!(told.status, 200, "{}", told.text());
-    assert!(told.text().contains("\"ceiling\""), "{}", told.text());
+    owner_cells(&d, &w, &mut v);
 
     // Rows: the extension point for replayed catalog attacks. Each row's
     // request is filled from the world and judged by its own `Expect`.
@@ -475,6 +552,7 @@ async fn authorization_matrix() {
         });
     }
 
+    narrow_cells(&d, &w, &hidden, &mut v);
     driven_cells(&d, &w, &hidden, &mut v);
 
     report(&v);

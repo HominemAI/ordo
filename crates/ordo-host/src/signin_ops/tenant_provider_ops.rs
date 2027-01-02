@@ -23,7 +23,7 @@ use ordo_identity::oauth2::valid_connection_name;
 use ordo_identity::oidc::TransportFactory;
 use ordo_identity::{AuthenticatorId, CeremonyStore, DirectoryStore};
 use ordo_signin::tenant_providers::{
-    list, no_originating_admin, off_message, refused, Kind, Resolved, Row, Settings,
+    list, no_originating_admin, off, refused, Kind, Resolved, Row, Settings,
     TenantProviderResolver, Without, ADD, DEFAULT_LOCK_WAIT_MS, LIST, RETIRE, UPDATE,
 };
 use serde_json::{json, Map, Value};
@@ -286,13 +286,14 @@ impl TenantConnections {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         if !self.enabled {
-            return Err(refused(off_message()));
+            return Err(off());
         }
         if space == self.home {
             return Err(refused(
-                "the deployment's own space signs in through the app developer's settings \
-                 (ORDO_AUTH_METHODS and ORDO_AUTH_<NAME>_*), not through a tenant's connection",
-            ));
+                "the deployment's own space signs in through the app developer's settings, not \
+                 through a tenant's connection",
+            )
+            .with_deployment_note("They are ORDO_AUTH_METHODS and ORDO_AUTH_<NAME>_*"));
         }
         let op = ProviderOp::named(op)
             .ok_or_else(|| ExecError::internal(format!("`{op}` is not a tenant connection op")))?;

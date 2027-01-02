@@ -113,6 +113,11 @@ pub trait CredentialStore: Send + Sync {
     /// caller may do it.
     fn put(&self, identifier: &str, hash: &str) -> Result<(), CredentialStoreError>;
 
+    /// Enroll `identifier` under `hash` **only if nothing is enrolled under
+    /// it**, in one step. `false` is somebody else's: nothing was written.
+    /// For a first password, where two people may choose one name at once.
+    fn put_new(&self, identifier: &str, hash: &str) -> Result<bool, CredentialStoreError>;
+
     /// Remove any credential under `identifier`. Removing one that is not
     /// there is success: the postcondition is "nothing is enrolled", and a
     /// caller that retries a delete must not get an error the second time.
@@ -166,6 +171,15 @@ impl CredentialStore for MemoryCredentialStore {
             .expect("credential store")
             .insert(identifier.to_string(), hash.to_string());
         Ok(())
+    }
+
+    fn put_new(&self, identifier: &str, hash: &str) -> Result<bool, CredentialStoreError> {
+        let mut rows = self.rows.write().expect("credential store");
+        if rows.contains_key(identifier) {
+            return Ok(false);
+        }
+        rows.insert(identifier.to_string(), hash.to_string());
+        Ok(true)
     }
 
     fn remove(&self, identifier: &str) -> Result<(), CredentialStoreError> {

@@ -213,6 +213,32 @@ pub const PASSWORD_TRIES: u64 = 5;
 pub const PASSWORD_TRIES_MIN: u64 = 1;
 pub const PASSWORD_TRIES_MAX: u64 = 20;
 
+/// Taken identifiers all the password tickets of one issuer may be told of
+/// in any [`ISSUER_WINDOW_SECS`]. `ORDO_PASSWORD_TICKET_ISSUER_TRIES`,
+/// declared in the host. The cap bounds the issuer's row, which holds one
+/// time per miss.
+pub const ISSUER_TRIES: u64 = 50;
+pub const ISSUER_TRIES_MIN: u64 = 1;
+pub const ISSUER_TRIES_MAX: u64 = 1000;
+/// The sliding window those are counted in: one hour.
+pub const ISSUER_WINDOW_SECS: u64 = 3600;
+
+/// Who issued a ticket: the member, and the tenant they did it in.
+#[derive(Debug, Clone, Copy)]
+pub struct Issuer<'a> {
+    pub space: &'a str,
+    pub member: &'a str,
+}
+
+impl TicketRecord {
+    pub fn issuer(&self) -> Issuer<'_> {
+        Issuer {
+            space: self.space.as_deref().unwrap_or(""),
+            member: &self.issued_by,
+        }
+    }
+}
+
 /// What [`Tickets::miss`] counted.
 #[derive(Debug, Clone)]
 pub struct Missed {
@@ -255,7 +281,8 @@ pub trait TicketStore: Send + Sync {
     }
 
     /// Count one failed try against a ticket [`TicketStore::take`] would
-    /// have taken, and spend it at the `allowed`th. One atomic step, so
+    /// have taken, and spend it at the `allowed`th, kept as spent by tries
+    /// and not as redeemed. One atomic step, so
     /// tries made at once never exceed `allowed`. Returns the ticket and its
     /// count, or `None` when it could not have been taken.
     fn miss(
@@ -265,6 +292,30 @@ pub trait TicketStore: Send + Sync {
         _want: &Want<'_>,
         _allowed: u64,
     ) -> Result<Option<(TicketRecord, u64)>, StoreFault> {
+        Err("this ticket store cannot count tries".into())
+    }
+
+    /// Count one failed try against the ticket's issuer, unless `allowed`
+    /// were already counted in the window that ends at `now`. One atomic
+    /// step. Returns how many the window now holds, or `None` when it was
+    /// full and nothing was counted.
+    fn issuer_miss(
+        &self,
+        _issuer: Issuer<'_>,
+        _now: u64,
+        _allowed: u64,
+    ) -> Result<Option<u64>, StoreFault> {
+        Err("this ticket store cannot count tries".into())
+    }
+
+    /// When the issuer's window is full at `now`: the time it has room
+    /// again. `None` when it has room.
+    fn issuer_paused(
+        &self,
+        _issuer: Issuer<'_>,
+        _now: u64,
+        _allowed: u64,
+    ) -> Result<Option<u64>, StoreFault> {
         Err("this ticket store cannot count tries".into())
     }
 
@@ -527,10 +578,40 @@ impl Tickets {
             .miss(&hash_of(ticket), (self.now)(), want, allowed)
             .map_err(TicketError::Unavailable)?
             .ok_or(TicketError::Refused)?;
-        Ok(Missed {
-            ticket,
-            left: allowed.saturating_sub(tries),
-        })
+        let left = allowed.saturating_sub(tries);
+        if let (0, Some(stream)) = (left, &self.stream) {
+            crate::enrolment::record(
+                stream,
+                &crate::enrolment::Act {
+                    act: "ticket-exhausted",
+                    detail: format!(
+                        "purpose={} ticket={} tries={tries}",
+                        ticket.purpose.as_str(),
+                        &ticket.hash[..8],
+                    ),
+                    by: None,
+                    tenant: None,
+                    deployment: true,
+                    at: (self.now)(),
+                },
+            );
+        }
+        Ok(Missed { ticket, left })
+    }
+
+    /// Count one failed try against the ticket's issuer. `None`: their
+    /// window was already full.
+    pub fn issuer_miss(&self, issuer: Issuer<'_>, allowed: u64) -> Result<Option<u64>, StoreFault> {
+        self.store.issuer_miss(issuer, (self.now)(), allowed)
+    }
+
+    /// When the issuer's tickets work again, if their window is full.
+    pub fn issuer_paused(
+        &self,
+        issuer: Issuer<'_>,
+        allowed: u64,
+    ) -> Result<Option<u64>, StoreFault> {
+        self.store.issuer_paused(issuer, (self.now)(), allowed)
     }
 
     /// Make a ticket spent at `spent_at` redeemable again, when what it was
@@ -621,6 +702,8 @@ pub struct MemoryTicketStore {
     declined: Mutex<BTreeMap<String, u64>>,
     /// Failed tries, by hash.
     misses: Mutex<BTreeMap<String, u64>>,
+    /// The times of failed tries, oldest first, by issuer.
+    issuers: Mutex<BTreeMap<(String, String), Vec<u64>>>,
 }
 
 impl MemoryTicketStore {
@@ -672,6 +755,41 @@ impl TicketStore for MemoryTicketStore {
             }
             _ => Ok(None),
         }
+    }
+
+    fn issuer_miss(
+        &self,
+        issuer: Issuer<'_>,
+        now: u64,
+        allowed: u64,
+    ) -> Result<Option<u64>, StoreFault> {
+        let mut issuers = self.issuers.lock().expect("ticket store");
+        let at = issuers
+            .entry((issuer.space.to_string(), issuer.member.to_string()))
+            .or_default();
+        at.retain(|t| t + ISSUER_WINDOW_SECS > now);
+        if at.len() as u64 >= allowed {
+            return Ok(None);
+        }
+        at.push(now);
+        Ok(Some(at.len() as u64))
+    }
+
+    fn issuer_paused(
+        &self,
+        issuer: Issuer<'_>,
+        now: u64,
+        allowed: u64,
+    ) -> Result<Option<u64>, StoreFault> {
+        let issuers = self.issuers.lock().expect("ticket store");
+        let key = (issuer.space.to_string(), issuer.member.to_string());
+        Ok(issuers.get(&key).and_then(|at| {
+            at.iter()
+                .rev()
+                .map(|t| t + ISSUER_WINDOW_SECS)
+                .filter(|until| *until > now)
+                .nth(allowed.saturating_sub(1) as usize)
+        }))
     }
 
     fn give_back(&self, hash: &str, _spent_at: u64) -> Result<bool, StoreFault> {
@@ -798,6 +916,10 @@ impl TicketStore for MemoryTicketStore {
             .lock()
             .expect("ticket store")
             .retain(|hash, _| rows.contains_key(hash));
+        self.issuers
+            .lock()
+            .expect("ticket store")
+            .retain(|_, at| at.last().is_some_and(|t| t + ISSUER_WINDOW_SECS > now));
         Ok(unused)
     }
 }
@@ -818,6 +940,7 @@ pub const TICKET_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$ticket" (
   "payload"     text   NOT NULL DEFAULT '',
   "declined_at" bigint,
   "misses"      bigint NOT NULL DEFAULT 0,
+  "exhausted_at" bigint,
   PRIMARY KEY ("hash")
 )"#;
 
@@ -837,7 +960,22 @@ const TICKET_DECLINED_DDL: &str =
 const TICKET_MISSES_DDL: &str =
     r#"ALTER TABLE "$ticket" ADD COLUMN IF NOT EXISTS "misses" bigint NOT NULL DEFAULT 0"#;
 
-/// Create `$ticket`, retry-once for the reason the other platform tables
+/// When failed tries spent the ticket, beside `redeemed_at` as `declined_at`
+/// is: a row with this set was never redeemed. Added for
+/// [`TICKET_MISSES_DDL`]'s reason.
+const TICKET_EXHAUSTED_DDL: &str =
+    r#"ALTER TABLE "$ticket" ADD COLUMN IF NOT EXISTS "exhausted_at" bigint"#;
+
+/// The times of failed tries against one issuer's tickets, oldest first and
+/// at most [`ISSUER_TRIES_MAX`] of them.
+pub const ISSUER_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$ticketissuer" (
+  "space"  text     NOT NULL,
+  "member" text     NOT NULL,
+  "at"     bigint[] NOT NULL,
+  PRIMARY KEY ("space","member")
+)"#;
+
+/// Create `$ticket` and `$ticketissuer`, retry-once for the reason the other platform tables
 /// do.
 pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
     if pool.rows(TICKET_DDL).await.is_err() {
@@ -851,6 +989,11 @@ pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
     }
     if pool.rows(TICKET_MISSES_DDL).await.is_err() {
         pool.rows(TICKET_MISSES_DDL).await?;
+    }
+    for ddl in [TICKET_EXHAUSTED_DDL, ISSUER_DDL] {
+        if pool.rows(ddl).await.is_err() {
+            pool.rows(ddl).await?;
+        }
     }
     Ok(())
 }
@@ -951,7 +1094,8 @@ impl TicketStore for PgTicketStore {
         let also = and_want(want);
         let rows = self.db.sql(&format!(
             r#"UPDATE "$ticket" SET "misses" = "misses" + 1,
-                 "redeemed_at" = CASE WHEN "misses" + 1 >= {allowed} THEN {now} END
+                 "redeemed_at" = CASE WHEN "misses" + 1 >= {allowed} THEN {now} END,
+                 "exhausted_at" = CASE WHEN "misses" + 1 >= {allowed} THEN {now} END
                WHERE "hash" = {} AND "redeemed_at" IS NULL AND "expires_at" > {now}{also}
                RETURNING "purpose","principal","display","space","role","issued_by","issued_at","expires_at","payload","misses""#,
             sql_lit(hash),
@@ -966,10 +1110,67 @@ impl TicketStore for PgTicketStore {
         Ok(Some((record_of(hash, r)?, tries)))
     }
 
+    fn issuer_miss(
+        &self,
+        issuer: Issuer<'_>,
+        now: u64,
+        allowed: u64,
+    ) -> Result<Option<u64>, StoreFault> {
+        // The conflict locks the issuer's row, so tries made at once are
+        // counted one after another and never pass `allowed`.
+        let since = now.saturating_sub(ISSUER_WINDOW_SECS);
+        let live = format!(
+            r#"ARRAY(SELECT t FROM unnest("$ticketissuer"."at") t WHERE t > {since} ORDER BY t)"#
+        );
+        let rows = self.db.sql(&format!(
+            r#"INSERT INTO "$ticketissuer" ("space","member","at")
+               VALUES ({}, {}, ARRAY[{now}]::bigint[])
+               ON CONFLICT ("space","member") DO UPDATE SET "at" = {live} || {now}::bigint
+                 WHERE cardinality({live}) < {allowed}
+               RETURNING cardinality("at")"#,
+            sql_lit(issuer.space),
+            sql_lit(issuer.member),
+        ))?;
+        let Some(r) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(cell(r, 0).and_then(|s| s.parse().ok()).ok_or(
+            "the ticket issuer table answered no count of tries",
+        )?))
+    }
+
+    fn issuer_paused(
+        &self,
+        issuer: Issuer<'_>,
+        now: u64,
+        allowed: u64,
+    ) -> Result<Option<u64>, StoreFault> {
+        // The `allowed`th newest is the one whose leaving makes room.
+        let since = now.saturating_sub(ISSUER_WINDOW_SECS);
+        let rows = self.db.sql(&format!(
+            r#"SELECT t + {ISSUER_WINDOW_SECS}
+               FROM "$ticketissuer", unnest("at") t
+               WHERE "space" = {} AND "member" = {} AND t > {since}
+               ORDER BY t DESC OFFSET {} LIMIT 1"#,
+            sql_lit(issuer.space),
+            sql_lit(issuer.member),
+            allowed.saturating_sub(1),
+        ))?;
+        let Some(r) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            cell(r, 0)
+                .and_then(|s| s.parse().ok())
+                .ok_or("the ticket issuer table answered no time")?,
+        ))
+    }
+
     fn give_back(&self, hash: &str, spent_at: u64) -> Result<bool, StoreFault> {
         let rows = self.db.sql(&format!(
             r#"UPDATE "$ticket" SET "redeemed_at" = NULL
                WHERE "hash" = {} AND "redeemed_at" = {spent_at} AND "declined_at" IS NULL
+                 AND "exhausted_at" IS NULL
                RETURNING 1"#,
             sql_lit(hash),
         ))?;
@@ -1121,6 +1322,10 @@ impl TicketStore for PgTicketStore {
     }
 
     fn sweep(&self, now: u64) -> Result<u64, StoreFault> {
+        self.db.sql(&format!(
+            r#"DELETE FROM "$ticketissuer" WHERE "at"[cardinality("at")] <= {}"#,
+            now.saturating_sub(ISSUER_WINDOW_SECS)
+        ))?;
         let rows = self.db.sql(&format!(
             r#"WITH d AS (DELETE FROM "$ticket" WHERE "expires_at" <= {now} RETURNING "redeemed_at")
                SELECT COUNT(*) FROM d WHERE "redeemed_at" IS NULL"#

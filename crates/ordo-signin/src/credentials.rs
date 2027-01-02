@@ -309,6 +309,19 @@ impl CredentialStore for PgCredentialStore {
         Ok(())
     }
 
+    fn put_new(&self, identifier: &str, hash: &str) -> Result<bool, CredentialStoreError> {
+        let at = (self.now)();
+        let rows = self.sql(&format!(
+            r#"INSERT INTO "$credential" ("identifier", "hash", "enrolled_at", "updated_at")
+               VALUES ({}, {}, {at}, {at})
+               ON CONFLICT ("identifier") DO NOTHING
+               RETURNING 1"#,
+            sql_lit(identifier),
+            sql_lit(hash)
+        ))?;
+        Ok(!rows.is_empty())
+    }
+
     fn remove(&self, identifier: &str) -> Result<(), CredentialStoreError> {
         self.sql(&format!(
             r#"DELETE FROM "$credential" WHERE "identifier" = {}"#,

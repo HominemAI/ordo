@@ -83,6 +83,7 @@ async fn harness(db: &str, allow_temporary: bool) -> Harness {
         "$principal",
         "$credential",
         "$ticket",
+        "$ticketissuer",
         "$managed",
         "$temporarypassword",
         "$principalepoch",
@@ -196,6 +197,7 @@ async fn harness(db: &str, allow_temporary: bool) -> Harness {
         session_max_secs: SESSION_MAX,
         allow_temporary,
         ticket_tries: ordo_signin::tickets::PASSWORD_TRIES,
+        issuer_tries: ordo_signin::tickets::ISSUER_TRIES,
         control: pool.clone(),
         after_redeem: Default::default(),
     });
@@ -602,15 +604,10 @@ async fn a_temporary_password_is_refused_unless_the_deployment_allows_it_and_is_
     .await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert_eq!(code(&body), "tenant_refused");
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("does not allow"));
-    // Audit 31: the refusal names the setting and the value.
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("ORDO_AUTH_TEMPORARY_PASSWORDS=on"));
+    // The setting is the deployment owner's to read (owner, 2027-01-02).
+    let said = body["error"]["message"].as_str().unwrap();
+    assert!(said.contains("does not allow"), "{said}");
+    assert!(!said.contains("ORDO_"), "{said}");
     let hash = off
         .ops
         .credentials
@@ -835,6 +832,154 @@ async fn a_password_ticket_is_spent_by_its_last_taken_identifier() {
             .await,
         taken_with(4, &space)
     );
+}
+
+/// A ticket the fixture's owner issued for `principal`.
+fn ticket_for(h: &Harness, principal: &str) -> String {
+    h.ops
+        .tickets
+        .issue(ordo_host::tickets::TicketSpec {
+            purpose: ordo_host::tickets::Purpose::Password,
+            principal: Some(PrincipalId(principal.into())),
+            display: String::new(),
+            space: Some(h.space.clone()),
+            role: None,
+            issued_by: OWNER.into(),
+            ttl_secs: 0,
+        })
+        .expect("issued")
+        .ticket
+}
+
+/// **Two tickets race for one identifier and one wins it.** The loser is
+/// told it is taken, the winner's password stands, and the loser's ticket
+/// still works for another identifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_tickets_racing_on_one_identifier_never_overwrite_the_first() {
+    let h = harness("ordo_cred_race", false).await;
+    let (ana, _) = person(&h, "Ana", "ana@example.test", "anas").await;
+    let (ben, _) = person(&h, "Ben", "ben@example.test", "bens").await;
+    for round in 0..12 {
+        let wanted = format!("wanted{round}@example.test");
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tries = Vec::new();
+        for who in [&ana, &ben] {
+            let (ops, gate, wanted) = (h.ops.clone(), gate.clone(), wanted.clone());
+            let (ticket, who) = (ticket_for(&h, who), who.clone());
+            tries.push(tokio::spawn(async move {
+                gate.wait().await;
+                let got = ops.redeem_password(&ticket, &wanted, &who).await;
+                (who, ticket, got)
+            }));
+        }
+        let mut won = Vec::new();
+        for t in tries {
+            let (who, ticket, got) = t.await.expect("task");
+            match got {
+                Ok(p) => won.push(p.0),
+                lost => {
+                    assert_eq!(lost, taken_with(4, &h.space));
+                    let other = format!("{who}{round}@example.test");
+                    h.ops
+                        .redeem_password(&ticket, &other, "pw")
+                        .await
+                        .expect("the loser's ticket is not spent");
+                }
+            }
+        }
+        assert_eq!(won.len(), 1, "round {round}: {won:?}");
+        let hash = h.ops.credentials.hash_for(&wanted).unwrap().unwrap();
+        assert!(Argon2idHasher::weak_for_tests().verify(&won[0], &hash));
+        let linked = h
+            .ops
+            .directory
+            .principal_for(&ordo_identity::AuthenticatorId(format!(
+                "password:{wanted}"
+            )))
+            .unwrap();
+        assert_eq!(linked.map(|p| p.0), Some(won[0].clone()));
+    }
+}
+
+/// **Minting more tickets buys no more answers.** Once the issuer's tickets
+/// were told of as many taken identifiers as the setting allows, each of
+/// them, a new one too, answers the plain refusal for a taken and for a
+/// free identifier. The issuer is told when it ends, and may still create
+/// people.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issuer_past_their_count_gets_the_plain_refusal_from_every_ticket() {
+    let h = harness("ordo_cred_issuer", false).await;
+    let ops = CredentialOps {
+        members: h.ops.members.clone(),
+        directory: h.ops.directory.clone(),
+        credentials: h.ops.credentials.clone(),
+        hasher: h.ops.hasher.clone(),
+        tickets: h.ops.tickets.clone(),
+        managed: ManagedStore::new(h.pool.clone()),
+        revocations: h.ops.revocations.clone(),
+        session_max_secs: SESSION_MAX,
+        allow_temporary: false,
+        ticket_tries: 5,
+        issuer_tries: 7,
+        control: h.pool.clone(),
+        after_redeem: Default::default(),
+    };
+    let (ana, _) = person(&h, "Ana", "ana@example.test", "anas").await;
+    let created = || {
+        let bound = |v: Value| ordo_api::BoundParams(v.as_object().unwrap().clone());
+        let bound = bound(json!({"display": "Gil", "role": "viewer"}));
+        let (ops, space) = (&ops, h.space.clone());
+        async move {
+            ops.execute(
+                ordo_host::credential_ops::CREATE_PERSON,
+                &space,
+                &bound,
+                OWNER,
+            )
+            .await
+            .expect("creating people is not limited")
+            .rows[0]
+                .clone()
+        }
+    };
+    assert_eq!(created().await["ticketsPausedUntil"], Value::Null);
+
+    let (one, two) = (ticket_for(&h, &ana), ticket_for(&h, &ana));
+    for (ticket, left) in [(&one, 4), (&one, 3), (&one, 2), (&one, 1), (&one, 0)]
+        .into_iter()
+        .chain([(&two, 4), (&two, 3)])
+    {
+        assert_eq!(
+            ops.redeem_password(ticket, "ana@example.test", "pw").await,
+            taken_with(left, &h.space)
+        );
+    }
+    let new = ticket_for(&h, &ana);
+    for ticket in [&two, &new] {
+        for identifier in ["ana@example.test", "free@example.test"] {
+            assert_eq!(
+                ops.redeem_password(ticket, identifier, "pw").await,
+                Err(RedeemError::IssuerPaused)
+            );
+        }
+    }
+    let until = created().await["ticketsPausedUntil"]
+        .as_u64()
+        .expect("a time");
+    assert!(until > now() && until <= now() + 3600, "{until}");
+    let audit = h.access.current().take_audit().join("\n");
+    // Once for the deployment and once for the tenant.
+    let said = audit.matches("enrol.password-tickets-paused").count();
+    assert_eq!(said, 2, "{audit}");
+
+    // An hour on, the same tickets work.
+    h.pool
+        .rows(r#"UPDATE "$ticketissuer" SET "at" = ARRAY(SELECT t - 3600 FROM unnest("at") t)"#)
+        .await
+        .unwrap();
+    ops.redeem_password(&new, "free@example.test", "pw")
+        .await
+        .expect("the window passed");
 }
 
 /// The store, on its own: every session started at or before an instant,

@@ -488,9 +488,7 @@ impl Family {
                 const OPS: &[OpDecl] = &[
                     write(admission::SET_ADMISSION, Owner, Membership)
                         .deployment_only(&["ceiling"]),
-                    read(admission::ADMISSION, Owner)
-                        .while_paused()
-                        .deployment_only(&["ceiling"]),
+                    read(admission::ADMISSION, Owner).while_paused(),
                 ];
                 OPS
             }

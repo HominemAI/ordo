@@ -452,6 +452,7 @@ impl PermissiveAccess for FakeAccess {
         AccessDecision::Allow {
             principal: principal.into(),
             agent: None,
+            deployment: false,
         }
     }
 

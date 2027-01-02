@@ -81,6 +81,9 @@ impl Internals {
         }
         for key in ["MEMBER", "PRINCIPAL", "NAME", "IDENTIFIER"] {
             let text = w.var(&format!("OUTSIDER_{key}")).to_string();
+            // An empty word is in every answer and in every request, so it
+            // would be looked for and never found.
+            assert!(!text.trim().is_empty(), "OUTSIDER_{key} is empty");
             tenants.push((w.var("T2").to_string(), text));
         }
         Internals { everyone, tenants }
@@ -146,15 +149,11 @@ const LAYERS: &[(&str, &[&str])] = &[
     ("std.space.setSessionPolicy", SOURCES),
     ("std.space.touches", &["level", "levelAsks", "decidedBy"]),
     ("std.space.setTouch", &["level", "levelAsks", "decidedBy"]),
-    ("std.space.admission", &["ceiling"]),
-    ("std.space.setAdmission", &["ceiling"]),
-    ("std.space.origins", &[]),
-    ("std.space.setOrigins", &[]),
     (
         "std.space.setShareLinkLifetime",
         &["source", "deploymentDefaultSecs"],
     ),
-    ("std.space.setPasswordSlowdown", LIMITS),
+    ("std.space.setPasswordSlowdown", SLOWDOWN),
     ("std.space.setLinkPasswordLimits", LIMITS),
     ("std.space.version", &["version", "ordinal", "label"]),
     (
@@ -176,22 +175,63 @@ const LIMITS: &[&str] = &[
     "lockSecsRangeFrom",
     "minLengthFrom",
     "minLengthRangeFrom",
+];
+const SLOWDOWN: &[&str] = &[
     "slowAfterFrom",
     "slowAfterRangeFrom",
     "slowCapSecsFrom",
     "slowCapSecsRangeFrom",
 ];
 
+/// Ops of [`LAYERS`] the matrix cannot make answer the deployment owner,
+/// and why. `families.rs` tests their rows.
+pub const NOT_ANSWERED: &[(&str, &str)] = &[
+    ("std.space.touches", NO_TOUCHES),
+    ("std.space.setTouch", NO_TOUCHES),
+    (
+        "std.space.moveOffRevoked",
+        "no version is revoked here, and the home space is no tenant",
+    ),
+];
+const NO_TOUCHES: &str = "the home space chooses none, and the op is not open to the deployment \
+                          owner in a tenant: they read `std.deployment.tenantTouches`";
+
+/// The deployment owner's own callers still read every field of [`LAYERS`]:
+/// what each op left out of its answer to `actor`. `None`: this caller did
+/// not get an answer with rows.
+pub fn left_out(op: &str, answer: &Answer) -> Option<Vec<String>> {
+    let (_, fields) = LAYERS.iter().find(|(name, _)| *name == op)?;
+    let json = answer.json();
+    if answer.status != 200 || json["rows"].as_array().is_none_or(Vec::is_empty) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    field_names(&json["rows"], &mut keys);
+    Some(
+        fields
+            .iter()
+            .filter(|f| !keys.iter().any(|k| k == *f))
+            .map(|f| f.to_string())
+            .collect(),
+    )
+}
+
+/// The ops of [`LAYERS`].
+pub fn layered() -> impl Iterator<Item = &'static str> {
+    LAYERS.iter().map(|(name, _)| *name)
+}
+
 /// What `op` told `actor` of the layers above their tenant: a field of
-/// [`LAYERS`], or a refusal naming a setting or an op of the deployment
-/// owner's. Nothing for the deployment owner's own actors.
+/// [`LAYERS`], or a refusal, of any op, naming a setting or an op of the
+/// deployment owner's. Nothing for the deployment owner's own actors.
 pub fn layers_told(actor: &str, op: &str, answer: &Answer) -> Vec<String> {
     if matches!(kind_of(actor), Kind::Deployment { .. } | Kind::Machine) {
         return Vec::new();
     }
-    let Some((_, fields)) = LAYERS.iter().find(|(name, _)| *name == op) else {
-        return Vec::new();
-    };
+    let fields = LAYERS
+        .iter()
+        .find(|(name, _)| *name == op)
+        .map_or(&[][..], |(_, fields)| *fields);
     let json = answer.json();
     let mut keys = Vec::new();
     field_names(&json["rows"], &mut keys);
@@ -252,6 +292,7 @@ fn order(op: &OpSpec) -> u8 {
     ];
     match op.name.as_str() {
         "std.space.leave" => 3,
+        "std.space.delete" => 4,
         n if LAST.contains(&n) => 2,
         _ if op.kind == ordo_api::OpKind::Read => 0,
         _ => 1,
@@ -413,12 +454,15 @@ fn text(name: &str, fill: Fill, w: &World) -> String {
         "role" => return "viewer".into(),
         "op" | "ops" => return "myNotes".into(),
         "entity" => return "notes".into(),
-        "expires" => return "1d".into(),
+        "expires" | "lifetime" => return "1d".into(),
         "level" => return "read".into(),
         "kind" => return "oidc".into(),
         "grantee" => return "viewer".into(),
         "situation" => return "membership".into(),
         "touch" => return "on".into(),
+        "region" if !matches!(fill, Fill::Odd) => return "us-east-1".into(),
+        "bucket" if !matches!(fill, Fill::Odd) => return "matrix-bucket".into(),
+        "keyPrefix" if !matches!(fill, Fill::Odd) => return "matrix".into(),
         _ => {}
     }
     match fill {
@@ -427,7 +471,7 @@ fn text(name: &str, fill: Fill, w: &World) -> String {
         Fill::Own => match name {
             "member" | "person" => w.var("MEMBER_RON").into(),
             "principal" | "to" => principal_of(&w.people["ron"].token),
-            "space" | "tenant" | "from" => w.var("T1").into(),
+            "space" | "tenant" | "from" | "confirm" => w.var("T1").into(),
             _ => w.var("NOTE_A").into(),
         },
         Fill::Theirs => match name {

@@ -2381,6 +2381,7 @@ async fn member_wiring<'a>(
                         .as_deref(),
                 )?,
                 ticket_tries: crate::settings_declared::PASSWORD_TICKET_TRIES.checked(),
+                issuer_tries: crate::settings_declared::PASSWORD_TICKET_ISSUER_TRIES.checked(),
             }),
             _ => None,
         },

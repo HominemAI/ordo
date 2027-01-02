@@ -2389,3 +2389,4 @@
 {"seq": 2392, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2393, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "yes, separate from the PQC work", "source": "record", "read": true}
 {"seq": 2394, "item": "audit-logs-what-the-adversarial-check", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "alright. That works. We can add those as well.", "source": "record", "read": true}
+{"seq": 2395, "item": "audit-logs-what-the-adversarial-check", "ask": 0, "at": "2027-01-02", "status": "decided", "text": "Yeah okay. Lets implement these features. A deployment owned tenant also needs a way to get them to the user, so as long as we addthe functionality the app dev can deliver it however they choose.", "source": "record", "read": true}

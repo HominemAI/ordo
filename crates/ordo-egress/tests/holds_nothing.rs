@@ -220,7 +220,7 @@ fn there_is_no_way_to_turn_certificate_validation_off() {
         "a `dangerous` rustls feature would make certificate validation \
          optional, and §7b says there is no opt-out at any deployment size"
     );
-    for file in ["src/client.rs", "src/lib.rs", "src/dest.rs"] {
+    for file in ["src/client.rs", "src/lib.rs", "src/dest.rs", "src/tls.rs"] {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
         let body = std::fs::read_to_string(&p).unwrap();
         assert!(
@@ -239,8 +239,9 @@ fn tls_below_one_two_is_not_expressible() {
     // 1.3 and a legitimate receiver would fail for a reason nobody predicted.
     let src = manifest();
     assert!(src.contains("\"tls12\""), "the TLS 1.2 floor is deliberate");
-    let client =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/client.rs"))
-            .unwrap();
-    assert!(!client.contains("with_protocol_versions"));
+    for file in ["src/client.rs", "src/tls.rs"] {
+        let src =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        assert!(!src.contains("with_protocol_versions"), "{file}");
+    }
 }

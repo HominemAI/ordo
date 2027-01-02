@@ -11,6 +11,7 @@
 //! [`NUMBERS`]. `node scripts/settings-reader.mjs` refuses one read from the
 //! environment any other way.
 
+use ordo_egress::tls;
 use ordo_env::{BadSetting, Number, Unit};
 use ordo_schema::json::JsonLimits;
 use ordo_schema::KeyTable;
@@ -564,6 +565,7 @@ pub fn check(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BadSetting> {
         name: KEY_ABBREVIATIONS_ENV,
         detail,
     })?;
+    key_exchange(env(tls::KEY_EXCHANGE_ENV), tls::KeyExchange::parse)?;
     ordo_evolution::branches::idle_from(env(ordo_evolution::branches::IDLE_ENV).as_deref())
         .map(|_| ())
         .map_err(|detail| BadSetting {
@@ -593,6 +595,24 @@ pub fn install_language_settings() {
         max_depth: JSON_MAX_DEPTH.checked() as usize,
     });
     ordo_schema::list_limit::install(LIST_MAX_ELEMENTS.checked() as usize);
+}
+
+/// Give outgoing TLS the key exchange it offers (`ORDO_TLS_KEY_EXCHANGE`).
+/// A server, `ordo` and the playground call it before they dial anything.
+pub fn install_tls_settings() -> Result<(), BadSetting> {
+    key_exchange(ordo_env::text(tls::KEY_EXCHANGE_ENV), tls::install)
+}
+
+fn key_exchange(
+    raw: Option<String>,
+    read: impl FnOnce(Option<&str>) -> Result<tls::KeyExchange, String>,
+) -> Result<(), BadSetting> {
+    read(raw.as_deref())
+        .map(|_| ())
+        .map_err(|detail| BadSetting {
+            name: tls::KEY_EXCHANGE_ENV,
+            detail,
+        })
 }
 
 #[cfg(test)]

@@ -462,11 +462,45 @@ serve side by side during the rollout.
   another. Those it has not finished by then are run by a new replica too.
 - Such a run executes twice. None is lost.
 
-**No TLS, in either direction.** The binary serves plain HTTP and expects a
-proxy or an ingress to terminate; `ORDO_HOST_ADDR=0.0.0.0:8080` on a public
-interface with no proxy is serving bearer tokens in the clear. The pool
-dials Postgres with `NoTls`, so a managed Postgres that requires TLS is one
-this deployment cannot reach yet. Both are named limits, not oversights.
+**No TLS for incoming traffic, and none to Postgres.** The binary serves
+plain HTTP and expects a proxy or an ingress to terminate TLS;
+`ORDO_HOST_ADDR=0.0.0.0:8080` on a public interface with no proxy is serving
+bearer tokens in the clear. The pool dials Postgres with `NoTls`, so a managed
+Postgres that requires TLS is one this deployment cannot reach yet.
+
+**What outgoing TLS offers** (owner, 2027-01-02). Sign-in providers,
+webhooks, mail, file storage, functions and other deployments are reached
+over TLS 1.2 or 1.3.
+
+- Ordo offers post-quantum hybrid key exchange first: X25519 with
+  ML-KEM-768 (X25519MLKEM768). Traffic recorded today then stays private from
+  a later quantum computer.
+- The classical groups are still offered, so a server without the hybrid
+  connects as before.
+- The hybrid needs TLS 1.3. A TLS 1.2 server gets a classical group.
+- `ORDO_TLS_KEY_EXCHANGE=hybrid-1024` prefers the larger set.
+- `ORDO_TLS_KEY_EXCHANGE=classical` turns the hybrid off. Use it if
+  connections to one server start to time out or reset in the handshake. The
+  hybrid's first message is about 1,200 bytes larger, and some old network
+  devices drop it.
+
+**What your proxy should offer for incoming traffic.** Ordo does not see the
+browser's TLS, so post-quantum protection for visitors is a setting on the
+proxy, ingress or load balancer in front of it.
+
+- Turn on TLS 1.3, and keep TLS 1.2 for older clients.
+- Prefer the group X25519MLKEM768, then X25519 and P-256. Current browsers
+  offer it.
+- A proxy built on OpenSSL needs OpenSSL 3.5 or later for this group. With
+  nginx the setting is
+  `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;`.
+- A managed load balancer or CDN has its own policy: choose the one that
+  names X25519MLKEM768.
+- Check it from outside with OpenSSL 3.5 or later:
+  `openssl s_client -connect app.example.com:443 -groups X25519MLKEM768`.
+  The handshake completes only when the proxy has the group.
+- The hop from the proxy to Ordo is plain HTTP. Keep it on the same machine
+  or a private network.
 
 **Serve the door over HTTP/2 at the proxy** (owner, 2026-10-21). Over
 HTTP/1.1 a browser opens at most 6 connections to one host, shared by every

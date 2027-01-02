@@ -241,6 +241,14 @@ pub fn parse_switch(raw: &str) -> Option<bool> {
     }
 }
 
+/// The setting `name` whose value is a word or a path, trimmed. `None` when
+/// unset or blank. Whoever owns the setting reads the word.
+pub fn text(name: &str) -> Option<String> {
+    let v = std::env::var(name).ok()?;
+    let v = v.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
 /// The on/off setting `name` from the environment. Unset or empty is
 /// `default`. A value that is neither is refused, and the refusal names
 /// the accepted values, for the boot to refuse with the setting's name.

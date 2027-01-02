@@ -13072,3 +13072,15 @@ The lead's account, not the owner's words: two conditions. The value is about th
 Task `rehearse-the-rotation-runbooks-on-a`. The owner asked in chat: "plan to run tests on the docker compose." The lead put 2 asks with recommendations: run the rehearsal in CI, started by hand and when the page or the compose file changes, and not on the owner's machine; and do not hold PR 330 for it, merge the page once its 7 wrong commands are fixed, with a line saying it is not yet rehearsed. The owner, in chat: "Okay continue with those reccomendations".
 
 The lead's account, not the owner's words: this settles how the page and the rehearsal are ordered. It is not a go to merge PR 330; that question is asked in chat when the page is ready.
+
+## A key change must not be noticeable, at any number of tenants (2027-01-02)
+
+Task `cmdlog-key-change-stops-checkpoints`. A review at large scale found the key-change pass fit its period only to about 1,000 tenants. The owner: "1000 can be counted as a company with only 1000 customers That is an unacceptable boundary". Then, on what matters:
+
+"the important things to consider in terms of usability:
+- An app dev should be able to get tenants up and running without noticeable effects ASAP.
+- Performance is included in that noticeable effects
+- Tenant should assured that the new keys are in place and functional
+If a tenant desires their space can wait for their pass to be done before continuing on, but ideally it shouldnt be neccesary."
+
+The lead's account, not the owner's words: nothing in the key change may have a boundary in the number of tenants or the length of a log. Active logs link themselves in normal signing and the pass reaches idle ones. A tenant's owner can read that their space is on the new key. A tenant may ask for its own link now; it is never required.

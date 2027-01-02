@@ -13039,3 +13039,30 @@ Task `a-function-cannot-call-a-built-in-op`. In chat the owner said: "They are m
 4. "Should a deployment setting be able to turn off all built-in ops for functions?"
 
 The lead's account, not the owner's words: management ops and ops that change membership stay closed to functions. The class of each op's answer becomes a column in the ops table, and a test holds the rule that a function may call an op only if it reads, is about its own space, needs no confirmation from a person, and reveals no internals. The generated data ops are writes and fall under ask 3, with the caller's rights.
+
+## TLS to Postgres: the default, and an address that says require (2027-01-02)
+
+Task `moving-ordo-to-post-quantum-cryptography-what`.
+
+5. "A database address that says `sslmode=require` was ignored until now. Should Ordo now refuse to start when that server offers no TLS?" The owner: "refuse by default . Default but we don't own the circumstances. Testing environments, other reasons we cannot forsee"
+6. "Should TLS to Postgres stay "try it, fall back to plain" by default, or be required by default?" The owner: "it should simply be toggleable and automatically test and see if the fallback would work."
+
+The lead's account, not the owner's words: on 5, the refusal is the default and the deployment owner can always loosen it, so the refusal names the setting and the value (`sslmode=prefer`) that lets it start. On 6, the default tries TLS and falls back to plain by itself, and `ORDO_PG_SSLMODE` switches it. Both match what PR 336 builds. The lead said this reading back to the owner in chat the same day.
+
+## Built-in op answers: fix the leaks found (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`, ask 1: "Should findings 1 to 8 be fixed now, with a test that sweeps every op's refusals for internal words?" The owner: "yes". Ask 2 (tenant owners seeing the deployment's limits and the program's version) is not ruled; the owner asked what that data looks like: "It can show too much about the deployment itself so i want to know what that data and shape looks like".
+
+## TLS to Postgres is required by default; plain is the deployment owner's explicit choice (2027-01-02)
+
+Task `moving-ordo-to-post-quantum-cryptography-what`, ask 6. The lead read the owner's first answer ("it should simply be toggleable and automatically test and see if the fallback would work.") as: try TLS, fall back to plain by itself. The owner corrected it in chat: "No not exactly. I mean if TLS fails then the deployment owner MUST change the settings to allow plaintext. But it can try plaintext for 1 transaction to see if it works at all."
+
+So the default is `require`. When TLS fails, Ordo refuses and says whether a connection without TLS would work, naming the setting and value that allow it. This replaces the lead's reading recorded above on the same day.
+
+The lead's account, not the owner's words: the one plain attempt is a probe that sends no password and runs no statement, so a credential never crosses in the clear before the deployment owner has allowed it. This can refuse a setup that booted before; the owner chose it knowingly (ask 5: "refuse by default . Default but we don't own the circumstances."), and no deployment exists yet to upgrade.
+
+## Tenant owners may see limits that are specific to their tenant (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`, ask 2: "Tenant owners can see the deployment's limits and the program's version (finding 9). Keep that?" After the lead described the data in chat (values in force, the range the tenant may choose within, which layer set each, the admission ceiling, the program version), the owner: "As long as the values are specific to that tenant, and the app dev exposes them - then yes"
+
+The lead's account, not the owner's words: two conditions. The value is about that tenant, and the op is reachable only where the app's access profile exposes it. Fields that describe the deployment and not the tenant (which layer set a value, the exact program version) are checked against the first condition before anything is trimmed.

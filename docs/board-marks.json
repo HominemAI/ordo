@@ -583,6 +583,14 @@
   "mark": "done",
   "at": "2026-10-05T08:19:59+00:00"
  },
+ "built-in-op-answers-2-medium-and:1": {
+  "mark": "done",
+  "at": "2027-01-02T03:08:24+00:00"
+ },
+ "built-in-op-answers-2-medium-and:2": {
+  "mark": "questions",
+  "at": "2027-01-02T03:08:13+00:00"
+ },
  "bulk-unchained:1": {
   "mark": "done",
   "at": "2026-10-04T03:37:01+00:00"
@@ -2002,6 +2010,14 @@
  "moving-ordo-to-post-quantum-cryptography-what:4": {
   "mark": "done",
   "at": "2027-01-02T01:43:58+00:00"
+ },
+ "moving-ordo-to-post-quantum-cryptography-what:5": {
+  "mark": "done",
+  "at": "2027-01-02T03:06:31+00:00"
+ },
+ "moving-ordo-to-post-quantum-cryptography-what:6": {
+  "mark": "done",
+  "at": "2027-01-02T03:06:41+00:00"
  },
  "nine-unit-coverage-floors-read-below:1": {
   "mark": "done",

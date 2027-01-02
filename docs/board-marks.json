@@ -35,6 +35,22 @@
   "mark": "done",
   "at": "2027-01-02T00:43:39+00:00"
  },
+ "a-function-cannot-call-a-built-in-op:1": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:03+00:00"
+ },
+ "a-function-cannot-call-a-built-in-op:2": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:05+00:00"
+ },
+ "a-function-cannot-call-a-built-in-op:3": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:09+00:00"
+ },
+ "a-function-cannot-call-a-built-in-op:4": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:25+00:00"
+ },
  "a-page-write-can-lose-to-a-run:1": {
   "mark": "done",
   "at": "2026-12-31T04:13:40+00:00"

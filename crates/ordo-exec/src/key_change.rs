@@ -45,10 +45,20 @@ pub(crate) trait SignedLog {
     /// Whether the entry `cp` was signed over is stored with its head.
     async fn holds_head(&self, cp: &Self::Marker) -> Result<bool, PoolError>;
     /// Whether a key-change entry before index `before` names `cp`.
+    ///
+    /// The entries are found by an index, however much was written between one
+    /// and its signature, and counted only for what their hashed bodies say. A
+    /// plain column is what the index holds, so whoever can write to the
+    /// database can hide an entry: the log is then given one more, which is
+    /// found.
     async fn names(&self, cp: &Self::Marker, before: u64) -> Result<bool, PoolError>;
     /// The checkpoints stored at position `upto`.
     async fn stored_at(&self, upto: u64) -> Result<Vec<Self::Marker>, PoolError>;
 }
+
+/// How many entries one statement searches, so that no search of a long log
+/// reaches the statement timeout. The size of a batch, and no limit.
+pub(crate) const SEARCHED_AT_ONCE: u64 = 50_000;
 
 /// How an entry spells a checkpoint: all that its signature covers, which is
 /// its position, head and time.

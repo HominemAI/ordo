@@ -1011,7 +1011,7 @@ async fn checkpoint_attest_prune_and_reseal_still_run() {
                     policy,
                     witness: witness.clone(),
                     pools: h.spaces.pools().clone(),
-                    key_change: KeyChange::new(Duration::ZERO, Duration::from_secs(3600)),
+                    key_change: KeyChange::new(Duration::ZERO, Duration::from_secs(3600), 1),
                 }),
                 Arc::new(CommandlogAttest::new(
                     signer,

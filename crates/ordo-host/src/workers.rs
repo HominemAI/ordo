@@ -19,6 +19,7 @@ use ordo_exec::usage;
 
 use crate::auth::store_failure::auth_fault;
 pub use crate::key_needs::KeyChange;
+use crate::key_needs::Signing;
 use crate::metrics::{Metrics, UsageCounters};
 use crate::quotas::PgQuotas;
 use crate::set_aside::{is_the_rows, SetAside};
@@ -435,67 +436,62 @@ pub fn key_change_from_env() -> KeyChange {
     KeyChange::new(
         settings_declared::KEY_CHANGE_PAUSE.checked_duration(),
         settings_declared::KEY_CHANGE.checked_duration(),
+        settings_declared::KEY_CHANGE_AT_ONCE.checked() as usize,
     )
+    .timed(crate::key_needs::Times {
+        round: settings_declared::KEY_CHANGE_ROUND.checked_duration(),
+        taken: settings_declared::KEY_CHANGE_TAKEN.checked_duration(),
+        again: settings_declared::KEY_CHANGE_AGAIN.checked_duration(),
+    })
 }
 
-impl CommandlogCheckpoint {
-    /// One [`KeyChange`] pass, if it is due and this server takes it. Answers
-    /// how many were signed.
-    async fn change_key(&self, ctx: &WorkerCtx, now: u64) -> Result<u64, WorkerError> {
-        use crate::key_needs::{everywhere, unmet, Log, Walk};
-        let held = self.signer.verifier();
-        let taken = self.key_change.take(&ctx.pool, Log::Command, &held, now);
-        let Some(taken) = taken.await? else {
-            return Ok(0);
-        };
-        let pools = self.pools.as_ref();
-        let walk = Walk {
-            pause: self.key_change.pause,
-            until: None,
-        };
-        let found = tokio::select! {
-            found = everywhere(&ctx.pool, pools, Log::Command, Some(&held), walk) => found,
-            _ = ctx.cancel.sleep(Duration::MAX) => {
-                KeyChange::give_back(&ctx.pool, taken, now).await?;
-                return Ok(0);
-            }
-        };
-        let mut said = found.unread.clone();
-        said.extend(unmet(Log::Command, &found, |id| held.holds(id)));
-        let mut signed = 0;
-        let mut needs = found.needs;
-        needs.retain(|n| held.holds(&n.key_id));
-        // One signing answers every need of a space.
-        needs.dedup_by(|a, b| a.space == b.space);
-        for need in &needs {
-            if ctx.cancel.is_cancelled() {
-                KeyChange::give_back(&ctx.pool, taken, now).await?;
-                break;
-            }
-            let space = LogSpace(need.space.clone());
-            let id = ordo_crypto::SpaceId(need.space.clone());
-            let done = match pools.resolve_to_sweep(&id).await {
-                Ok(pool) => ordo_exec::undo::sign_checkpoint(
-                    &pool,
-                    &space,
-                    &self.signer,
-                    Timestamp(now),
-                    &self.witness,
-                )
-                .await
-                .map_err(WorkerError::of),
-                Err(e) => Err(WorkerError::from(e)),
+/// One [`KeyChange`] round over the command logs.
+async fn change_key(
+    ctx: &WorkerCtx,
+    change: &KeyChange,
+    pools: &dyn route::PoolResolver,
+    signing: Signing<'_>,
+) -> Result<crate::key_needs::Round, WorkerError> {
+    let stopped = ctx.cancel.sleep(Duration::MAX);
+    let round = change.round(&ctx.pool, pools, signing, ctx.now(), stopped);
+    let round = round.await?;
+    for line in &round.said {
+        eprintln!("worker commandlog: {line}");
+    }
+    Ok(round)
+}
+
+/// Looks for what still needs an earlier key where the server holds no key to
+/// sign with, so that `ordo checkpoint --keys` can say which logs to sign by
+/// hand.
+pub struct CommandlogKeys {
+    pub keys: ordo_commandlog::CheckpointVerifier,
+    pub pools: Arc<dyn route::PoolResolver>,
+    pub key_change: KeyChange,
+}
+
+impl Worker for CommandlogKeys {
+    fn name(&self) -> &'static str {
+        "commandlog.keys"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_secs(5))
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            let signing = Signing::Nothing {
+                log: crate::key_needs::Log::Command,
+                keys: &self.keys,
             };
-            match done {
-                Ok(_) => signed += 1,
-                Err(e) => said.push(format!("{space} still needs key `{}`: {e}", need.key_id)),
-            }
-            ctx.cancel.sleep(self.key_change.pause).await;
-        }
-        for line in said {
-            eprintln!("worker commandlog.checkpoint: {line}");
-        }
-        Ok(signed)
+            let round = change_key(ctx, &self.key_change, self.pools.as_ref(), signing).await?;
+            Ok(Progress {
+                units: round.looked,
+                more: round.more,
+            })
+        })
     }
 }
 
@@ -517,14 +513,22 @@ impl Worker for CommandlogCheckpoint {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let now = ctx.now();
-            let changed = self.change_key(ctx, now).await?;
-            if changed > 0 {
-                return Ok(Progress::did(changed));
+            let signing = Signing::Command {
+                signer: &self.signer,
+                witness: &self.witness,
+            };
+            let round = change_key(ctx, &self.key_change, self.pools.as_ref(), signing).await?;
+            let did = |signed: u64| Progress {
+                units: round.signed + signed,
+                more: round.more,
+            };
+            if round.stopped {
+                return Ok(did(0));
             }
             if !ordo_exec::cadence::claim_checkpoint_tick(&ctx.pool, &self.policy, now as i64)
                 .await?
             {
-                return Ok(Progress::idle());
+                return Ok(did(0));
             }
             let space = LogSpace(ctx.space.0.clone());
             match ordo_exec::cadence::checkpoint_due(
@@ -536,8 +540,8 @@ impl Worker for CommandlogCheckpoint {
             )
             .await
             {
-                Ok(ordo_exec::undo::Checkpointed::AlreadyAt(_)) => Ok(Progress::idle()),
-                Ok(_) => Ok(Progress::did(1)),
+                Ok(ordo_exec::undo::Checkpointed::AlreadyAt(_)) => Ok(did(0)),
+                Ok(_) => Ok(did(1)),
                 Err(e) => {
                     let claimed = now + self.policy.checkpoint.as_secs();
                     ctx.give_back(CHECKPOINT_SCHEDULE, claimed as i64).await;
@@ -709,12 +713,16 @@ impl CommandlogAttest {
                         break;
                     }
                     Err(ordo_exec::PoolError::db(format!(
-                        "not signed within {} s ({}). A long log with no checkpoint is read in \
-                         full before its first signature: give it longer, or sign a checkpoint \
-                         with `ordo checkpoint --direct --space {}`",
+                        "not signed within {} s ({}). The entries since this log's last \
+                         signature are read first, which a long log that was never signed can \
+                         take longer over. Sign it once with `ordo checkpoint --direct --space \
+                         {}`, which has no such limit, and the next try goes on from there. \
+                         Writes to the log wait while that runs. Or set {} higher ({})",
                         self.wait.as_secs(),
                         crate::attestdrain::DATABASE_WAIT.name,
-                        space.0
+                        space.0,
+                        crate::attestdrain::DATABASE_WAIT.name,
+                        crate::attestdrain::DATABASE_WAIT.range().unwrap_or_default()
                     )))
                 }
             };
@@ -865,16 +873,13 @@ impl Worker for SecEventCheckpoint {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let stopped = ctx.cancel.sleep(Duration::MAX);
-            Ok(
-                match self.checkpointer.pass_until(ctx.now(), stopped).await? {
-                    // Zero is `Progress::idle()` and not `did(0)`: a claimed tick
-                    // on which every stream's head was already signed is a quiet
-                    // period, and a supervisor that counted it as work would
-                    // report a deployment with no security traffic as busy.
-                    Some(signed) if signed > 0 => Progress::did(signed),
-                    _ => Progress::idle(),
-                },
-            )
+            let (signed, more) = self.checkpointer.pass_until(ctx.now(), stopped).await?;
+            // No unit for a claimed tick on which every stream's head was
+            // already signed: that is a quiet period, and a supervisor that
+            // counted it as work would report a deployment with no security
+            // traffic as busy.
+            let units = signed.unwrap_or(0);
+            Ok(Progress { units, more })
         })
     }
 }

@@ -78,49 +78,127 @@ pub(super) async fn checkpoint(flags: Flags) -> Outcome {
 /// `std.deployment.checkpointKeys`. Exit 0 is the answer that lets every
 /// earlier key leave the server's settings; 1 is not yet. Checking what an
 /// earlier key signed takes its public key for good.
+///
+/// The server answers with what it found when it last looked. `--fresh` has it
+/// look now, at one space.
 async fn checkpoint_keys(flags: Flags) -> Outcome {
-    if let Err(e) = flags.only(&["--keys", "--host", "--token", "--home"]) {
+    if let Err(e) = flags.only(&[
+        "--keys", "--fresh", "--space", "--host", "--token", "--home",
+    ]) {
         return Outcome::usage(e);
     }
     let (host, home) = match tenant_door(&flags) {
         Ok(v) => v,
         Err(o) => return o,
     };
-    let params = serde_json::json!({});
-    let rows = match door_rows_in(&host, &flags, &home, CHECKPOINT_KEYS, params, false).await {
-        Ok(rows) => rows,
-        Err(o) => return o,
-    };
+    let mut params = serde_json::json!({});
+    if let Some(space) = flags.named_value("--space") {
+        params["tenant"] = space.into();
+    }
+    if flags.has("--fresh") {
+        if params["tenant"].is_null() {
+            return Outcome::usage(
+                "`--fresh` looks at one space now: name it with `--space`".to_string(),
+            );
+        }
+        params["fresh"] = true.into();
+    }
+    // Page after page, until one has no finding with a place in the order.
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    loop {
+        let asked = params.clone();
+        let page = match door_rows_in(&host, &flags, &home, CHECKPOINT_KEYS, asked, false).await {
+            Ok(page) => page,
+            Err(o) => return o,
+        };
+        let last = page.iter().rev().find_map(|row| row["after"].as_str());
+        let last = last.map(String::from);
+        // The first page says how each log stands, and a later one only where
+        // that changed: the last word stands.
+        rows.retain(|row| {
+            let same = |p: &serde_json::Value| p["state"].is_string() && p["log"] == row["log"];
+            row["state"].is_null() || !page.iter().any(same)
+        });
+        rows.extend(page);
+        match last {
+            Some(after) => params["after"] = after.into(),
+            None => break,
+        }
+    }
     key_report(&rows)
 }
 
 /// What `checkpoint --keys` prints of the op's rows.
 fn key_report(rows: &[serde_json::Value]) -> Outcome {
-    if rows.is_empty() {
-        return Outcome::ok(
-            "CLEAN   the server needs no earlier key to sign on: it can leave the \
-             settings. Keep its public key: nothing it signed is signed again, so `ordo verify` \
-             and `ordo prune` still take it for old checkpoints\n"
-                .into(),
-        );
-    }
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_string();
+    let (states, found): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r["state"].is_string());
     let mut out = String::new();
-    for row in rows {
+    let mut known = !states.is_empty();
+    let all_unlisted = known && states.iter().all(|row| row["state"] == "nothingListed");
+    for row in states {
+        let (log, setting) = (text(&row["log"]), text(&row["setting"]));
+        let when = || {
+            let at = row["lookedAt"].as_u64().unwrap_or_default();
+            crate::signin::utc(at)
+        };
+        out.push_str(&match row["state"].as_str() {
+            Some("fresh") => format!("LOOKED  {log} log: now\n"),
+            Some("complete") => format!(
+                "LOOKED  {log} logs: every database since the keys changed, none longer ago than \
+                 {}\n",
+                when()
+            ),
+            Some("underway") => {
+                known = false;
+                format!(
+                    "WAITING {log} logs: the server has {} database(s) still to look at. What it \
+                     found so far is below. Ask again later\n",
+                    row["left"]
+                )
+            }
+            Some("stopped") => {
+                known = false;
+                format!(
+                    "STOPPED {log} logs: {} database(s) were not looked at, and {setting} lists \
+                     no earlier key, so none is. List the earlier key there again, or look at \
+                     one space with `--space <id> --fresh`\n",
+                    row["left"]
+                )
+            }
+            Some("nothingListed") => format!(
+                "NOTHING {log} logs: no earlier key is listed, so there is nothing to do. If the \
+                 signing key was changed, list the one before it in {setting}\n"
+            ),
+            _ => {
+                known = false;
+                format!(
+                    "UNKNOWN {log} logs: the server has not looked with its present keys. It \
+                     looks while {setting} lists an earlier key and the settings name the \
+                     current one, and starts within a minute. To look at one space now, add \
+                     `--space <id> --fresh`\n"
+                )
+            }
+        });
+    }
+    for row in &found {
         let log = text(&row["log"]);
+        let space = text(&row["space"]);
         let said = (row["unread"].as_str(), row["refused"].as_str());
         out.push_str(&match said {
-            (Some(why), _) => format!("UNREAD  {log} log: {why}\n"),
-            (_, Some(why)) => format!("REFUSED {log} log of {}: {why}\n", text(&row["space"])),
+            (Some(why), _) => format!("UNREAD  {log} log of {space}: {why}\n"),
+            (_, Some(why)) => format!("REFUSED {log} log of {space}: {why}\n"),
             _ => format!(
-                "NEEDS   key `{}` · {log} log of {} · checkpoint at {}\n",
+                "NEEDS   key `{}` · {log} log of {space} · checkpoint at {}{}\n",
                 text(&row["keyId"]),
-                text(&row["space"]),
                 row["position"],
+                match row["failed"].as_str() {
+                    Some(why) => format!(" · not signed: {why}"),
+                    None => String::new(),
+                },
             ),
         });
     }
-    if rows.iter().any(|row| row["keyId"].is_string()) {
+    if found.iter().any(|row| row["keyId"].is_string()) {
         out.push_str(
             "Keep each key named here in ORDO_CHECKPOINT_EARLIER_PUBKEYS (command) or \
          ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS (security). The server signs these logs with \
@@ -129,7 +207,18 @@ fn key_report(rows: &[serde_json::Value]) -> Outcome {
          id: give the current key a new id, then list the other one\n",
         );
     }
-    Outcome::failed(out)
+    if !known || !found.is_empty() {
+        return Outcome::failed(out);
+    }
+    if all_unlisted {
+        return Outcome::ok(out);
+    }
+    out.push_str(
+        "CLEAN   the server needs no earlier key to sign on: it can leave the settings. Keep its \
+         public key: nothing it signed is signed again, so `ordo verify` and `ordo prune` still \
+         take it for old checkpoints\n",
+    );
+    Outcome::ok(out)
 }
 
 /// `ordo checkpoint --security [--space <spc> | --deployment]` — sign a
@@ -254,10 +343,16 @@ mod tests {
 
     #[test]
     fn the_key_report_says_which_log_is_refused_and_why() {
+        let state = |state: &str| {
+            serde_json::json!({
+                "log": "command", "state": state, "lookedAt": 1_800_000_000_u64,
+                "setting": "ORDO_CHECKPOINT_EARLIER_PUBKEYS",
+            })
+        };
         let refused = serde_json::json!({
             "log": "command", "space": "spc_ada", "refused": "refusing to sign: a forged entry",
         });
-        let said = key_report(std::slice::from_ref(&refused));
+        let said = key_report(&[state("complete"), refused.clone()]);
         assert_eq!(said.code, 1);
         assert!(said
             .report
@@ -266,10 +361,29 @@ mod tests {
 
         let needs = serde_json::json!({
             "log": "command", "space": "spc_bea", "keyId": "chk-old", "position": 4,
+            "failed": "no witness",
         });
-        let said = key_report(&[refused, needs]).report;
+        let said = key_report(&[state("complete"), refused, needs]).report;
         assert!(said.contains("NEEDS   key `chk-old`"), "{said}");
+        assert!(said.contains("not signed: no witness"), "{said}");
         assert!(said.contains("Keep each key"), "{said}");
-        assert_eq!(key_report(&[]).code, 0);
+
+        // Nothing found is clean only when every database was looked at.
+        for (rows, code) in [
+            (vec![state("complete"), state("fresh")], 0),
+            (vec![state("complete"), state("underway")], 1),
+            (vec![state("never")], 1),
+            (vec![state("complete"), state("stopped")], 1),
+            (vec![state("nothingListed"), state("complete")], 0),
+            (vec![], 1),
+        ] {
+            let said = key_report(&rows);
+            assert_eq!(said.code, code, "{}", said.report);
+            assert_eq!(said.report.contains("CLEAN"), code == 0, "{}", said.report);
+        }
+        let said = key_report(&[state("nothingListed"), state("nothingListed")]);
+        assert_eq!(said.code, 0, "{}", said.report);
+        assert!(said.report.contains("no earlier key is listed"));
+        assert!(!said.report.contains("CLEAN"), "{}", said.report);
     }
 }

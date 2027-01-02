@@ -128,8 +128,7 @@ docker compose -f docker/compose.one.yml exec -u 65531 \
   - `ORDO_IDENTITY_KEY_MAX_AGE_SECS` is 0. A replica cut off from its database keeps using the old key. Stop it.
 - **Stops working.** Every token signed by the old key.
 - **Browser sessions** carry on. Nobody signs in again there.
-- **The CLI** may answer `token_refused` once. Run `ordo login`.
-<!-- revisit when the CLI refreshes on token_refused -->
+- **The CLI** carries on. When a call is refused it gets a new token from its session once, by itself.
 - **Keeps working.** Sign-in sessions at the identity service. See [CLI and console sessions](#cli-and-console-sessions).
 - **Confirm.** `<identity address>/.well-known/jwks.json` lists only the new key.
 

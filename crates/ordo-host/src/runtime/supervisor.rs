@@ -644,6 +644,13 @@ async fn checkpoint_workers(rt: &Runtime, census: &mut Census) -> Result<(), Boo
             ] {
                 disabled.push((w.into(), "ORDO_CHECKPOINT_KEY is not set".into()));
             }
+            if let Some(keys) = prune_verifier().filter(|keys| keys.has_earlier()) {
+                workers.push(Arc::new(CommandlogKeys {
+                    keys,
+                    pools: rt.spaces.pools().clone(),
+                    key_change: key_change_from_env(),
+                }));
+            }
         }
     }
     Ok(())

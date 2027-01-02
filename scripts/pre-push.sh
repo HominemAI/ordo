@@ -87,6 +87,10 @@ python3 scripts/board_test.py >/dev/null 2>&1 || fail "board_test (python3 scrip
 step "Layers: each crate states its layer, none reaches up, unit cycles only shrink"
 node scripts/layers.mjs || fail "layers (node scripts/layers.mjs; AGENTS.md rule 12)"
 
+step "One cryptographic library: ring is not compiled"
+{ node --test scripts/no-ring.test.mjs >/dev/null && node scripts/no-ring.mjs; } ||
+  fail "no-ring (node scripts/no-ring.mjs)"
+
 step "Settings: each is read by ordo-env, the list of the rest only shrinks"
 { node --test scripts/settings-reader.test.mjs >/dev/null && node scripts/settings-reader.mjs; } ||
   fail "settings-reader (node scripts/settings-reader.mjs; AGENTS.md rule 9)"

@@ -277,6 +277,15 @@ pub struct ConsoleConfig {
 impl ConsoleConfig {
     /// From the process environment.
     pub fn from_env() -> Result<ConsoleConfig, ConsoleError> {
+        use ordo_egress::tls;
+        tls::install(ordo_env::text(tls::KEY_EXCHANGE_ENV).as_deref()).map_err(|problem| {
+            ConsoleError::Setting {
+                setting: tls::KEY_EXCHANGE_ENV,
+                problem,
+                fix: "set one of the words above, or unset it".into(),
+                cause: None,
+            }
+        })?;
         let mut cfg = ConsoleConfig::from_vars(&|k| std::env::var(k).ok())?;
         if std::env::var(DOOR_SPACE_ENV).is_err() {
             if let Ok(space) = std::env::var("ORDO_DEPLOYMENT_SPACE") {

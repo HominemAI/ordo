@@ -300,11 +300,11 @@ impl Jwk {
         match (&self.key, alg) {
             (Material::Rsa { n, e }, Alg::RS256 | Alg::PS256) => {
                 let params = if alg == Alg::RS256 {
-                    &ring::signature::RSA_PKCS1_2048_8192_SHA256
+                    &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256
                 } else {
-                    &ring::signature::RSA_PSS_2048_8192_SHA256
+                    &aws_lc_rs::signature::RSA_PSS_2048_8192_SHA256
                 };
-                ring::signature::RsaPublicKeyComponents { n, e }
+                aws_lc_rs::signature::RsaPublicKeyComponents { n, e }
                     .verify(params, message, sig)
                     .map_err(|_| bad)
             }
@@ -545,7 +545,7 @@ pub mod testing {
     pub enum Signer {
         Es256(p256::ecdsa::SigningKey),
         Ed25519(ed25519_dalek::SigningKey),
-        Rsa(ring::signature::RsaKeyPair),
+        Rsa(aws_lc_rs::signature::RsaKeyPair),
     }
 
     impl Signer {
@@ -562,7 +562,7 @@ pub mod testing {
 
         /// RSA from a PKCS#8 DER private key.
         pub fn rsa(pkcs8: &[u8]) -> Signer {
-            Signer::Rsa(ring::signature::RsaKeyPair::from_pkcs8(pkcs8).expect("an RSA key"))
+            Signer::Rsa(aws_lc_rs::signature::RsaKeyPair::from_pkcs8(pkcs8).expect("an RSA key"))
         }
 
         /// The algorithm this key signs with by default.
@@ -586,7 +586,7 @@ pub mod testing {
                 Signer::Ed25519(k) => serde_json::json!({"kty": "OKP", "crv": "Ed25519",
                     "kid": kid, "x": b64url_encode(k.verifying_key().as_bytes())}),
                 Signer::Rsa(k) => {
-                    use ring::signature::KeyPair as _;
+                    use aws_lc_rs::signature::KeyPair as _;
                     let public = k.public_key();
                     let (n, e) = rsa_components(public.as_ref());
                     serde_json::json!({"kty": "RSA", "kid": kid, "use": "sig",
@@ -610,14 +610,14 @@ pub mod testing {
                     k.sign(input.as_bytes()).to_bytes().to_vec()
                 }
                 Signer::Rsa(k) => {
-                    let pad: &'static dyn ring::signature::RsaEncoding = match alg {
-                        Alg::PS256 => &ring::signature::RSA_PSS_SHA256,
-                        _ => &ring::signature::RSA_PKCS1_SHA256,
+                    let pad: &'static dyn aws_lc_rs::signature::RsaEncoding = match alg {
+                        Alg::PS256 => &aws_lc_rs::signature::RSA_PSS_SHA256,
+                        _ => &aws_lc_rs::signature::RSA_PKCS1_SHA256,
                     };
-                    let mut sig = vec![0u8; k.public().modulus_len()];
+                    let mut sig = vec![0u8; k.public_modulus_len()];
                     k.sign(
                         pad,
-                        &ring::rand::SystemRandom::new(),
+                        &aws_lc_rs::rand::SystemRandom::new(),
                         input.as_bytes(),
                         &mut sig,
                     )

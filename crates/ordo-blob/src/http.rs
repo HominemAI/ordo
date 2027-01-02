@@ -35,7 +35,6 @@
 //!   bytes that come back must be the bytes that went in.
 
 use std::pin::Pin;
-use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -140,21 +139,6 @@ impl Response {
     }
 }
 
-fn tls_config() -> Arc<tokio_rustls::rustls::ClientConfig> {
-    use std::sync::OnceLock;
-    static CFG: OnceLock<Arc<tokio_rustls::rustls::ClientConfig>> = OnceLock::new();
-    CFG.get_or_init(|| {
-        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(
-            tokio_rustls::rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    })
-    .clone()
-}
-
 async fn connect(e: &Endpoint) -> Result<Conn, BlobError> {
     let tcp = tokio::net::TcpStream::connect((e.host.as_str(), e.port))
         .await
@@ -165,7 +149,7 @@ async fn connect(e: &Endpoint) -> Result<Conn, BlobError> {
     }
     let name = tokio_rustls::rustls::pki_types::ServerName::try_from(e.host.clone())
         .map_err(|_| BlobError::Config(format!("{:?} is not a TLS server name", e.host)))?;
-    let stream = tokio_rustls::TlsConnector::from(tls_config())
+    let stream = tokio_rustls::TlsConnector::from(ordo_egress::tls::web_pki_client())
         .connect(name, tcp)
         .await
         .map_err(|err| BlobError::network(format!("tls {}", e.host), err))?;

@@ -28,7 +28,6 @@ use ordo_identity::{MemoryCeremonyStore, ProviderRegistry, TokenKey};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
 const CA: &[u8] = include_bytes!("fixture/ca.der");
 const LEAF: &[u8] = include_bytes!("fixture/localhost.der");
@@ -66,13 +65,7 @@ impl FakeSiteverify {
             }
         }
         let seen: Forms = Arc::default();
-        let cert = rustls::pki_types::CertificateDer::from(LEAF.to_vec());
-        let key = rustls::pki_types::PrivateKeyDer::try_from(LEAF_KEY.to_vec()).expect("key");
-        let cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .expect("server config");
-        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+        let acceptor = ordo_egress::tls::acceptor_for_tests(LEAF, LEAF_KEY);
         for tcp in listeners {
             let (acceptor, seen) = (acceptor.clone(), seen.clone());
             tokio::spawn(async move {

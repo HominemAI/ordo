@@ -54,6 +54,7 @@ use tokio_rustls::TlsConnector;
 use crate::dest::PinnedDestination;
 use crate::refusal::Refusal;
 use crate::sign::{self, SinkSecret, SIGNATURE_HEADER, TIMESTAMP_HEADER};
+use crate::tls;
 
 /// The whole attempt: DNS is already done, so this covers connect, handshake,
 /// write and read.
@@ -78,9 +79,7 @@ pub struct TlsRoots(Arc<ClientConfig>);
 impl TlsRoots {
     /// Mozilla's root program, via `webpki-roots`.
     pub fn webpki() -> TlsRoots {
-        let mut store = RootCertStore::empty();
-        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        TlsRoots::from_store(store)
+        TlsRoots(tls::web_pki_client())
     }
 
     /// A deployment's own anchors, DER-encoded.
@@ -101,32 +100,15 @@ impl TlsRoots {
     /// that holds no certificate, or a certificate that is not a usable
     /// anchor, so a wrong file is a boot refusal and never a silent no-op.
     pub fn webpki_and_pem(pem: &[u8]) -> Result<TlsRoots, String> {
-        use rustls::pki_types::pem::PemObject;
-        let mut store = RootCertStore::empty();
-        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut added = 0usize;
-        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
-            let cert = cert.map_err(|e| format!("not PEM certificate text: {e}"))?;
-            store
-                .add(cert)
-                .map_err(|e| format!("not a usable trust anchor: {e}"))?;
-            added += 1;
-        }
-        if added == 0 {
-            return Err("holds no PEM CERTIFICATE block".into());
-        }
+        let mut store = tls::web_pki_roots();
+        tls::add_pem(&mut store, pem)?;
         Ok(TlsRoots::from_store(store))
     }
 
     fn from_store(store: RootCertStore) -> TlsRoots {
-        // `with_safe_defaults` in rustls 0.23 is the builder's only path:
-        // there is no cipher-suite or version knob reachable from here, which
-        // is the point. TLS 1.2 is the floor because rustls has no code below
-        // it.
-        let cfg = ClientConfig::builder()
-            .with_root_certificates(store)
-            .with_no_client_auth();
-        TlsRoots(Arc::new(cfg))
+        // No cipher-suite or version knob is reachable from here. TLS 1.2 is
+        // the floor because rustls has no code below it.
+        TlsRoots(tls::client_config(store))
     }
 }
 

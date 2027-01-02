@@ -19,8 +19,7 @@ ordo-fault = { path = "../ordo-fault" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 # `testing` only: the stand-in relay and API are real TLS listeners.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true }
 
 [features]
 # `ordo_mail::testing`: a fake SMTP relay and a fake mail API on loopback,
@@ -28,7 +27,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # `test-pin`, which lets a mailer reach loopback. Never enabled by a
 # deployment's build: `ordo-host` turns it on in `[dev-dependencies]` only.
 test-support = [
-  "dep:rustls",
   "dep:tokio-rustls",
   "ordo-egress/test-pin",
   "tokio/io-util",

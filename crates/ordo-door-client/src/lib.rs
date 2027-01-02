@@ -721,24 +721,9 @@ impl fmt::Debug for DoorClient {
     }
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    use std::sync::OnceLock;
-    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CFG.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    })
-    .clone()
-}
-
 impl DoorClient {
     pub fn new(url: DoorUrl) -> DoorClient {
-        let tls = url.https.then(tls_config);
+        let tls = url.https.then(ordo_egress::tls::web_pki_client);
         DoorClient {
             url,
             tls,

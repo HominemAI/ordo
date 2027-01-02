@@ -26,13 +26,7 @@ const LEAF_KEY: &[u8] = include_bytes!("fixture/leaf-key.der");
 const NAME: &str = "egress.test.invalid";
 
 fn acceptor() -> TlsAcceptor {
-    let cert = rustls::pki_types::CertificateDer::from(LEAF.to_vec());
-    let key = rustls::pki_types::PrivateKeyDer::try_from(LEAF_KEY.to_vec()).expect("pkcs8 key");
-    let cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server config");
-    TlsAcceptor::from(Arc::new(cfg))
+    ordo_egress::tls::acceptor_for_tests(LEAF, LEAF_KEY)
 }
 
 /// A listener that answers `response` to every request, counts the

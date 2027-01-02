@@ -196,24 +196,61 @@ pub const NOT_ANSWERED: &[(&str, &str)] = &[
 const NO_TOUCHES: &str = "the home space chooses none, and the op is not open to the deployment \
                           owner in a tenant: they read `std.deployment.tenantTouches`";
 
-/// The deployment owner's own callers still read every field of [`LAYERS`]:
-/// what each op left out of its answer to `actor`. `None`: this caller did
-/// not get an answer with rows.
+/// The deployment owner's own callers still read every field of [`LAYERS`],
+/// with its value: what the answer left out or said wrongly. `None`: this
+/// caller did not get an answer with rows.
 pub fn left_out(op: &str, answer: &Answer) -> Option<Vec<String>> {
     let (_, fields) = LAYERS.iter().find(|(name, _)| *name == op)?;
     let json = answer.json();
     if answer.status != 200 || json["rows"].as_array().is_none_or(Vec::is_empty) {
         return None;
     }
-    let mut keys = Vec::new();
-    field_names(&json["rows"], &mut keys);
+    let row = &json["rows"][0];
     Some(
         fields
             .iter()
-            .filter(|f| !keys.iter().any(|k| k == *f))
-            .map(|f| f.to_string())
+            .filter(|f| !is_its_value(f, &row[*f]))
+            .map(|f| format!("{f}={}", row[*f]))
             .collect(),
     )
+}
+
+/// Is `v` what the home space's field holds? The layer that set a value is
+/// named by its word, and the version by what the deployment runs. A missing
+/// field reads as null.
+fn is_its_value(field: &str, v: &Value) -> bool {
+    match field {
+        "deploymentDefaultSecs" => {
+            v.as_u64() == Some(ordo_host::settings_declared::SHARE_LINK_DEFAULT.default())
+        }
+        "version" => v.as_str().is_some_and(|s| !s.is_empty()),
+        "ordinal" => v.as_u64() == Some(1),
+        "label" => v.as_str() == Some(HOME_LABEL),
+        _ => v
+            .as_str()
+            .is_some_and(|w| ["deployment", "app", "tenant"].contains(&w)),
+    }
+}
+
+/// The label [`super::super::owner_cells`] gives the version the home space
+/// runs, so its field has a value to read.
+pub const HOME_LABEL: &str = "matrix-label";
+
+/// Ops that say what a tenant may choose within, and the field that does:
+/// their owner reads it in the write's answer as in the read's.
+const RANGES: &[(&str, &str)] = &[
+    ("std.space.admission", "ceiling"),
+    ("std.space.setAdmission", "ceiling"),
+];
+
+/// A range of [`RANGES`] that an answer with rows kept from its tenant.
+pub fn range_kept_back(op: &str, answer: &Answer) -> Option<String> {
+    let (_, field) = RANGES.iter().find(|(name, _)| *name == op)?;
+    let json = answer.json();
+    let row = json["rows"].as_array()?.first()?;
+    row[field]
+        .is_null()
+        .then(|| format!("{op}: its owner is not told `{field}`"))
 }
 
 /// The ops of [`LAYERS`].

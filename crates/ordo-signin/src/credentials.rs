@@ -87,6 +87,74 @@ pub async fn ensure_table(pool: &Pool) -> Result<(), PoolError> {
     Ok(())
 }
 
+/// What [`enroll_linked`] does with the person's other passwords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Others {
+    Keep,
+    Replace,
+}
+
+/// Enroll `identifier` under `hash` **and link it to `principal`, in one
+/// transaction**, only if nobody holds it. `false`: somebody does, and
+/// nothing changed, the person's other passwords included.
+///
+/// With [`Others::Replace`] a credential no link names counts as absent. It
+/// signs nobody in: a process that stopped between the two writes left it,
+/// before they were one.
+pub async fn enroll_linked(
+    pool: &Pool,
+    principal: &str,
+    identifier: &str,
+    hash: &str,
+    at: u64,
+    others: Others,
+) -> Result<bool, PoolError> {
+    let (who, name) = (sql_lit(principal), sql_lit(identifier));
+    let link = sql_lit(&format!("password:{identifier}"));
+    let tx = pool.begin().await?;
+    if others == Others::Replace {
+        // Two replacements for one person run one after the other.
+        tx.rows(&format!(
+            r#"SELECT 1 FROM "$principal" WHERE "id" = {who} FOR UPDATE"#
+        ))
+        .await?;
+        tx.rows(&format!(
+            r#"WITH gone AS (
+                 DELETE FROM "$authenticator"
+                 WHERE "principal" = {who} AND "authenticator" LIKE 'password:%'
+                 RETURNING "authenticator")
+               DELETE FROM "$credential" c USING gone
+               WHERE gone."authenticator" = 'password:' || c."identifier""#
+        ))
+        .await?;
+        tx.rows(&format!(
+            r#"DELETE FROM "$credential" WHERE "identifier" = {name} AND NOT EXISTS
+                 (SELECT 1 FROM "$authenticator" WHERE "authenticator" = {link})"#
+        ))
+        .await?;
+    }
+    for insert in [
+        format!(
+            r#"INSERT INTO "$credential" ("identifier", "hash", "enrolled_at", "updated_at")
+               VALUES ({name}, {}, {at}, {at})
+               ON CONFLICT ("identifier") DO NOTHING RETURNING 1"#,
+            sql_lit(hash)
+        ),
+        format!(
+            r#"INSERT INTO "$authenticator" ("authenticator", "principal", "linked_at")
+               VALUES ({link}, {who}, {at})
+               ON CONFLICT ("authenticator") DO NOTHING RETURNING 1"#
+        ),
+    ] {
+        if tx.rows(&insert).await?.is_empty() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// One statement handed to the store's own thread, and where its answer
 /// goes.
 struct Job {
@@ -307,19 +375,6 @@ impl CredentialStore for PgCredentialStore {
             sql_lit(hash)
         ))?;
         Ok(())
-    }
-
-    fn put_new(&self, identifier: &str, hash: &str) -> Result<bool, CredentialStoreError> {
-        let at = (self.now)();
-        let rows = self.sql(&format!(
-            r#"INSERT INTO "$credential" ("identifier", "hash", "enrolled_at", "updated_at")
-               VALUES ({}, {}, {at}, {at})
-               ON CONFLICT ("identifier") DO NOTHING
-               RETURNING 1"#,
-            sql_lit(identifier),
-            sql_lit(hash)
-        ))?;
-        Ok(!rows.is_empty())
     }
 
     fn remove(&self, identifier: &str) -> Result<(), CredentialStoreError> {

@@ -571,13 +571,15 @@ async fn an_issuers_tries_are_counted_in_one_sliding_window() {
         );
     }
 
-    // Rows whose last try left the window go with the sweep.
-    a.sweep(T0 + ISSUER_WINDOW_SECS).expect("sweep");
+    // A count takes the rows whose last try left the window with it.
+    let last = T0 + ISSUER_WINDOW_SECS;
+    a.issuer_miss(issuer("t_three"), last, 2).expect("count");
     let kept = pool
-        .rows(r#"SELECT "space" FROM "$ticketissuer""#)
+        .rows(r#"SELECT "space" FROM "$ticketissuer" ORDER BY "space""#)
         .await
         .expect("read");
-    assert_eq!(kept, [[Some("t_one".to_string())]]);
+    let here = |s: &str| [Some(s.to_string())];
+    assert_eq!(kept, [here("t_one"), here("t_three")]);
 }
 
 fn issuer(space: &'static str) -> Issuer<'static> {

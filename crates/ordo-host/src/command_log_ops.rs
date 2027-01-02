@@ -865,14 +865,12 @@ impl CommandLogOps {
         let words = |d: &triggers::DeadLetter| {
             use crate::direct_uses::clean;
             format!(
-                "space={} run={} listener={} attempts={} dead_since={} reason={} result=queued",
+                "space={} run={} listener={} attempts={} dead_since={}",
                 clean(&tenant.0),
                 clean(&d.run_key),
                 clean(&d.listener),
                 d.attempts,
                 d.at,
-                // The letter goes, and a run that gives up again has another.
-                clean(&d.reason)
             )
         };
         // The deployment's record is in the database the letters are in, so
@@ -880,7 +878,11 @@ impl CommandLogOps {
         let entries = |all: &Vec<triggers::DeadLetter>| {
             let recorder = ordo_secevent::Recorder::default();
             for d in all {
-                observe_here(&recorder, REPLAY_ACT, caller, words(d), now);
+                // The letter goes, and a run that gives up again has another,
+                // so the deployment's record keeps its reason.
+                let reason = crate::direct_uses::clean(&d.reason);
+                let detail = format!("{} reason={reason} result=queued", words(d));
+                observe_here(&recorder, REPLAY_ACT, caller, detail, now);
             }
             recorder.drain_all(Timestamp(now))
         };
@@ -898,7 +900,9 @@ impl CommandLogOps {
                     stream,
                     &crate::enrolment::Act {
                         act: REPLAY_ACT,
-                        detail: words(d),
+                        // Without the reason: it may be a lower layer's
+                        // text, and this record is the tenant's to read.
+                        detail: format!("{} result=queued", words(d)),
                         by: Some(caller),
                         tenant: Some(&tenant.0),
                         deployment: false,

@@ -764,6 +764,7 @@ impl TicketStore for MemoryTicketStore {
         allowed: u64,
     ) -> Result<Option<u64>, StoreFault> {
         let mut issuers = self.issuers.lock().expect("ticket store");
+        issuers.retain(|_, at| at.last().is_some_and(|t| t + ISSUER_WINDOW_SECS > now));
         let at = issuers
             .entry((issuer.space.to_string(), issuer.member.to_string()))
             .or_default();
@@ -916,10 +917,6 @@ impl TicketStore for MemoryTicketStore {
             .lock()
             .expect("ticket store")
             .retain(|hash, _| rows.contains_key(hash));
-        self.issuers
-            .lock()
-            .expect("ticket store")
-            .retain(|_, at| at.last().is_some_and(|t| t + ISSUER_WINDOW_SECS > now));
         Ok(unused)
     }
 }
@@ -1116,20 +1113,27 @@ impl TicketStore for PgTicketStore {
         now: u64,
         allowed: u64,
     ) -> Result<Option<u64>, StoreFault> {
+        let (space, member) = (sql_lit(issuer.space), sql_lit(issuer.member));
         // The conflict locks the issuer's row, so tries made at once are
         // counted one after another and never pass `allowed`.
         let since = now.saturating_sub(ISSUER_WINDOW_SECS);
         let live = format!(
             r#"ARRAY(SELECT t FROM unnest("$ticketissuer"."at") t WHERE t > {since} ORDER BY t)"#
         );
+        // Issuers whose last try left the window go in the same statement, so
+        // the table holds the last hour's and no more. A row somebody else
+        // is writing is left to them.
         let rows = self.db.sql(&format!(
-            r#"INSERT INTO "$ticketissuer" ("space","member","at")
-               VALUES ({}, {}, ARRAY[{now}]::bigint[])
+            r#"WITH gone AS (DELETE FROM "$ticketissuer" WHERE ("space","member") IN (
+                 SELECT "space","member" FROM "$ticketissuer"
+                 WHERE "at"[cardinality("at")] <= {since}
+                   AND ("space","member") <> ({space}, {member})
+                 FOR UPDATE SKIP LOCKED))
+               INSERT INTO "$ticketissuer" ("space","member","at")
+               VALUES ({space}, {member}, ARRAY[{now}]::bigint[])
                ON CONFLICT ("space","member") DO UPDATE SET "at" = {live} || {now}::bigint
                  WHERE cardinality({live}) < {allowed}
-               RETURNING cardinality("at")"#,
-            sql_lit(issuer.space),
-            sql_lit(issuer.member),
+               RETURNING cardinality("at")"#
         ))?;
         let Some(r) = rows.first() else {
             return Ok(None);
@@ -1322,10 +1326,6 @@ impl TicketStore for PgTicketStore {
     }
 
     fn sweep(&self, now: u64) -> Result<u64, StoreFault> {
-        self.db.sql(&format!(
-            r#"DELETE FROM "$ticketissuer" WHERE "at"[cardinality("at")] <= {}"#,
-            now.saturating_sub(ISSUER_WINDOW_SECS)
-        ))?;
         let rows = self.db.sql(&format!(
             r#"WITH d AS (DELETE FROM "$ticket" WHERE "expires_at" <= {now} RETURNING "redeemed_at")
                SELECT COUNT(*) FROM d WHERE "redeemed_at" IS NULL"#

@@ -901,13 +901,13 @@ async fn two_tickets_racing_on_one_identifier_never_overwrite_the_first() {
     }
 }
 
-/// **Minting more tickets buys no more answers.** Once the issuer's tickets
-/// were told of as many taken identifiers as the setting allows, each of
-/// them, a new one too, answers the plain refusal for a taken and for a
-/// free identifier. The issuer is told when it ends, and may still create
-/// people.
+/// **Past the issuer's count, one taken identifier costs one ticket.** Once
+/// the issuer's tickets were told of as many taken identifiers as the setting
+/// allows, each of them, a new one too, is spent by its first. A free
+/// identifier redeems as always. The issuer is told when it ends, and may
+/// still create people.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_issuer_past_their_count_gets_the_plain_refusal_from_every_ticket() {
+async fn past_the_issuers_count_a_taken_identifier_spends_a_ticket_and_a_free_one_redeems() {
     let h = harness("ordo_cred_issuer", false).await;
     let ops = CredentialOps {
         members: h.ops.members.clone(),
@@ -954,15 +954,22 @@ async fn an_issuer_past_their_count_gets_the_plain_refusal_from_every_ticket() {
             taken_with(left, &h.space)
         );
     }
+    // `two` has 3 tries left and `new` all 5.
     let new = ticket_for(&h, &ana);
     for ticket in [&two, &new] {
-        for identifier in ["ana@example.test", "free@example.test"] {
-            assert_eq!(
-                ops.redeem_password(ticket, identifier, "pw").await,
-                Err(RedeemError::IssuerPaused)
-            );
-        }
+        assert_eq!(
+            ops.redeem_password(ticket, "ana@example.test", "pw").await,
+            taken_with(0, &h.space)
+        );
+        assert_eq!(
+            ops.redeem_password(ticket, "free@example.test", "pw").await,
+            Err(RedeemError::Refused),
+            "it is spent"
+        );
     }
+    ops.redeem_password(&ticket_for(&h, &ana), "free@example.test", "pw")
+        .await
+        .expect("a free identifier redeems while the issuer is paused");
     let until = created().await["ticketsPausedUntil"]
         .as_u64()
         .expect("a time");
@@ -972,14 +979,66 @@ async fn an_issuer_past_their_count_gets_the_plain_refusal_from_every_ticket() {
     let said = audit.matches("enrol.password-tickets-paused").count();
     assert_eq!(said, 2, "{audit}");
 
-    // An hour on, the same tickets work.
+    // An hour on, a ticket has all its tries again.
     h.pool
         .rows(r#"UPDATE "$ticketissuer" SET "at" = ARRAY(SELECT t - 3600 FROM unnest("at") t)"#)
         .await
         .unwrap();
-    ops.redeem_password(&new, "free@example.test", "pw")
-        .await
-        .expect("the window passed");
+    assert_eq!(
+        ops.redeem_password(&ticket_for(&h, &ana), "ana@example.test", "pw")
+            .await,
+        taken_with(4, &h.space)
+    );
+}
+
+/// **A temporary password replaces the old one in one step.** A credential
+/// that names nobody (a process stopped before its link) is no reason to
+/// refuse. Losing an identifier to somebody else leaves the person the
+/// password they had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_password_takes_an_unlinked_row_and_a_lost_race_changes_nothing() {
+    use ordo_host::credentials::{enroll_linked, Others};
+    let h = harness("ordo_cred_temp_step", true).await;
+    let (ana, member) = person(&h, "Ana", "ana@example.test", "anas").await;
+    let (ben, _) = person(&h, "Ben", "ben@example.test", "bens").await;
+    let weak = Argon2idHasher::weak_for_tests();
+    let holds = |who: &str, identifier: &str, password: &str| {
+        let hash = h.ops.credentials.hash_for(identifier).unwrap();
+        let link = ordo_identity::AuthenticatorId(format!("password:{identifier}"));
+        let linked = h.ops.directory.principal_for(&link).unwrap();
+        hash.is_some_and(|hash| weak.verify(password, &hash)) && linked.is_some_and(|p| p.0 == who)
+    };
+
+    // Ben took the identifier after the op looked and before it wrote.
+    let won = enroll_linked(
+        &h.pool,
+        &ana,
+        "ben@example.test",
+        &weak.hash("typed"),
+        now(),
+        Others::Replace,
+    )
+    .await
+    .unwrap();
+    assert!(!won);
+    assert!(holds(&ana, "ana@example.test", "anas"), "Ana keeps hers");
+    assert!(holds(&ben, "ben@example.test", "bens"), "and Ben his");
+
+    h.ops.credentials.put("left@example.test", "half").unwrap();
+    for identifier in ["left@example.test", "left@example.test"] {
+        let (status, body) = command(
+            &h,
+            &h.space,
+            ordo_host::credential_ops::SET_TEMPORARY_PASSWORD,
+            &owner_token(),
+            json!({"member": member, "identifier": identifier, "password": "typed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(holds(&ana, identifier, "typed"));
+    }
+    let old = h.ops.credentials.hash_for("ana@example.test").unwrap();
+    assert_eq!(old, None, "the password before it is gone");
 }
 
 /// The store, on its own: every session started at or before an instant,

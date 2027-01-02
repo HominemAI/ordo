@@ -65,6 +65,7 @@ use ordo_identity::provider::{AuthenticatorId, PasswordHasher};
 use ordo_identity::session::SessionRevocations;
 use serde_json::json;
 
+use crate::credentials::{enroll_linked, Others};
 use crate::member_ops::{MemberOps, ROLES};
 use crate::tickets::{Issuer, Purpose, TicketError, TicketRecord, TicketSpec, Tickets, Want};
 
@@ -258,10 +259,6 @@ pub enum RedeemError {
     /// valid ticket, because they must choose another, and only as often as
     /// the ticket allows.
     IdentifierTaken(TakenTry),
-    /// Whoever issued the ticket has reached their own count of taken
-    /// identifiers. The same answer as [`RedeemError::Refused`] on the wire;
-    /// the log tells them apart.
-    IssuerPaused,
     /// A store did not answer, with its typed class.
     Unavailable(ordo_identity::StoreFault),
 }
@@ -315,7 +312,7 @@ pub struct CredentialOps {
     /// may be told of before it is spent.
     pub ticket_tries: u64,
     /// `ORDO_PASSWORD_TICKET_ISSUER_TRIES`: the same across every ticket of
-    /// one issuer, in any hour.
+    /// one issuer, in any hour. Past it one taken identifier spends a ticket.
     pub issuer_tries: u64,
     /// The control database, for the credential and link rows.
     pub control: Pool,
@@ -519,8 +516,8 @@ impl CredentialOps {
                 // The only time the ticket exists in the clear.
                 "ticket": issued.ticket,
                 "expiresAt": issued.expires_at,
-                // Null unless taken identifiers hold the caller's
-                // tickets back.
+                // Null unless one taken identifier now spends the
+                // caller's tickets.
                 "ticketsPausedUntil": self.tickets_paused_until(space, caller),
                 "outcome": "created",
                 "door": door,
@@ -548,16 +545,6 @@ impl CredentialOps {
             ..Default::default()
         };
         let held = self.tickets.peek(ticket, &want).map_err(ticket_error)?;
-        // Before the identifier is looked at, and for a free one too, so a
-        // paused issuer's tickets say nothing of either.
-        if self
-            .tickets
-            .issuer_paused(held.issuer(), self.issuer_tries)
-            .map_err(redeem_unavailable)?
-            .is_some()
-        {
-            return Err(RedeemError::IssuerPaused);
-        }
         let authenticator = AuthenticatorId(format!("password:{identifier}"));
         let taken = self
             .credentials
@@ -586,10 +573,16 @@ impl CredentialOps {
             .map_err(redeem_unavailable)?
             .ok_or(RedeemError::Refused)?;
         let hash = self.hasher.hash(password);
-        if !self
-            .credentials
-            .put_new(identifier, &hash)
-            .map_err(redeem_unavailable)?
+        if !enroll_linked(
+            &self.control,
+            &known.id.0,
+            identifier,
+            &hash,
+            self.members.at(),
+            Others::Keep,
+        )
+        .await
+        .map_err(redeem_unavailable)?
         {
             // Somebody chose it between the look and here. The ticket bought
             // nothing, so it is given back and the try counted as any other.
@@ -598,9 +591,6 @@ impl CredentialOps {
                 .map_err(ticket_error)?;
             return Err(self.taken_try(ticket, &want, &held));
         }
-        self.directory
-            .insert_link(&authenticator, &known, Timestamp(self.members.at()))
-            .map_err(redeem_unavailable)?;
         // Choosing their own password ends any temporary one.
         let _ = self.managed.clear_temporary(&principal.0).await;
         // The reset is complete. Every second factor goes with it, so a factor
@@ -633,15 +623,16 @@ impl CredentialOps {
         Ok(principal)
     }
 
-    /// Count a taken identifier: against the issuer first, so a ticket of an
-    /// issuer with none left answers nothing, then against the ticket.
+    /// Count a taken identifier, against the issuer and then against the
+    /// ticket. An issuer with none left is paused: one taken identifier then
+    /// spends a ticket, so asking again costs them one more ticket. A free
+    /// identifier never comes here and redeems as always.
     fn taken_try(&self, ticket: &str, want: &Want<'_>, held: &TicketRecord) -> RedeemError {
         let counted = match self.tickets.issuer_miss(held.issuer(), self.issuer_tries) {
-            Ok(Some(n)) => n,
-            Ok(None) => return RedeemError::IssuerPaused,
+            Ok(counted) => counted,
             Err(e) => return redeem_unavailable(e),
         };
-        if counted >= self.issuer_tries {
+        if let Some(counted) = counted.filter(|n| *n >= self.issuer_tries) {
             // Only the record names the time: the answer goes to whoever
             // holds the ticket, who is not the issuer.
             let until = self
@@ -661,7 +652,8 @@ impl CredentialOps {
                 ),
             );
         }
-        match self.tickets.miss(ticket, want, self.ticket_tries) {
+        let allowed = counted.map_or(1, |_| self.ticket_tries);
+        match self.tickets.miss(ticket, want, allowed) {
             Ok(missed) => RedeemError::IdentifierTaken(TakenTry {
                 left: missed.left,
                 issued_by: missed.ticket.issued_by,
@@ -671,8 +663,8 @@ impl CredentialOps {
         }
     }
 
-    /// When the tickets `caller` issues in `space` work again, if taken
-    /// identifiers have paused them. For the answer that hands one over, which
+    /// Until when one taken identifier spends a ticket `caller` issues in
+    /// `space`, if they are paused. For the answer that hands one over, which
     /// is the only time the ticket is shown, so a store that cannot say is
     /// left out and never a failure.
     fn tickets_paused_until(&self, space: &str, caller: &str) -> Option<u64> {
@@ -842,8 +834,8 @@ impl CredentialOps {
                 "member": member,
                 "ticket": issued.ticket,
                 "expiresAt": issued.expires_at,
-                // Null unless taken identifiers hold the caller's
-                // tickets back.
+                // Null unless one taken identifier now spends the
+                // caller's tickets.
                 "ticketsPausedUntil": self.tickets_paused_until(space, caller),
                 "outcome": "reset",
             })],
@@ -894,25 +886,22 @@ impl CredentialOps {
             .principal(&PrincipalId(principal.clone()))
             .map_err(unavailable)?
             .ok_or_else(|| ExecError::new(ErrorCode::NotFound, "this space has no such member"))?;
-        // Written only where nobody has enrolled, so a person choosing this
-        // identifier at the same moment keeps theirs. A new identifier is
-        // written before the old password goes, so a refusal changes nothing.
+        // A person choosing this identifier at the same moment keeps theirs,
+        // and then nothing of this person's changed.
         let hash = self.hasher.hash(password);
-        let enroll = || match self.credentials.put_new(identifier, &hash) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(refused(IDENTIFIER_UNUSABLE)),
-            Err(e) => Err(unavailable(e)),
-        };
-        if owner.is_none() {
-            enroll()?;
+        if !enroll_linked(
+            &self.control,
+            &known.id.0,
+            identifier,
+            &hash,
+            self.members.at(),
+            Others::Replace,
+        )
+        .await
+        .map_err(unavailable)?
+        {
+            return Err(refused(IDENTIFIER_UNUSABLE));
         }
-        self.remove_passwords(&principal).await?;
-        if owner.is_some() {
-            enroll()?;
-        }
-        self.directory
-            .insert_link(&authenticator, &known, Timestamp(self.members.at()))
-            .map_err(unavailable)?;
         self.managed
             .set_temporary(&principal, caller, self.members.at())
             .await

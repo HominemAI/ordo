@@ -486,8 +486,7 @@ impl Family {
             // E4. How open a space is, is the owner's to decide, and to read.
             Family::Admission => {
                 const OPS: &[OpDecl] = &[
-                    write(admission::SET_ADMISSION, Owner, Membership)
-                        .deployment_only(&["ceiling"]),
+                    write(admission::SET_ADMISSION, Owner, Membership),
                     read(admission::ADMISSION, Owner).while_paused(),
                 ];
                 OPS

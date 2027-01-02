@@ -822,7 +822,10 @@ impl ShareLinks {
                 Ok(()) => written.push(row.clone()),
                 Err(e) => {
                     undo_seat(written).await;
-                    self.note_refusal(space, caller, &e.to_string(), now);
+                    // As the door would answer it: the record is the
+                    // tenant's to read.
+                    let why = ordo_api::error::caller_safe(&e.message, e.words);
+                    self.note_refusal(space, caller, &why, now);
                     // A busy database refuses nothing: asking again may
                     // write the row.
                     if e.code == ordo_api::ErrorCode::ServerBusy {

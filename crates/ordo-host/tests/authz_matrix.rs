@@ -92,6 +92,14 @@ struct Verdict {
     questions: std::collections::BTreeMap<String, Vec<String>>,
     /// Answers that carry the deployment's internals.
     leaks: Vec<String>,
+    /// Ops a narrow caller may call that no fill got to work for them, each
+    /// with what it answered: their real refusals went unread.
+    not_reached: Vec<String>,
+    /// How many were reached.
+    reached: usize,
+    /// The narrow callers' cells, and how many stopped short of the op.
+    cells_narrow: usize,
+    cells_short: usize,
 }
 
 impl Verdict {
@@ -250,6 +258,8 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                     eprintln!("{what}: {} {}", answer.status, answer.text());
                 }
                 if actor == "owner" {
+                    v.surprises
+                        .extend(internals::range_kept_back(&op.name, &answer));
                     last = answer.text();
                     saw.push(format!("{}/{}", answer.status, answer.code()));
                     if !shape.contains(&saw[saw.len() - 1].as_str()) {
@@ -320,6 +330,7 @@ fn narrow_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                 continue;
             }
             let token = a.token.clone().unwrap_or_default();
+            let mut saw = Vec::new();
             for fill in internals::FILLS {
                 let mut params = internals::params(&op, *fill, w);
                 if matches!(fill, internals::Fill::Own) && params.get("id").is_some() {
@@ -347,6 +358,19 @@ fn narrow_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                         answer.text()
                     ));
                 }
+                saw.push(format!("{}/{}", answer.status, answer.code()));
+            }
+            // A 400 or a 404 says something of the request and nothing of
+            // the caller, and a 401 or a 403 is the door's.
+            let short = |s: &&String| ["400", "401", "403", "404"].contains(&&s[..3]);
+            let stopped = saw.iter().filter(short).count();
+            v.cells_short += stopped;
+            v.cells_narrow += saw.len();
+            if stopped == saw.len() {
+                v.not_reached
+                    .push(format!("{} [{actor}]: {saw:?}", op.name));
+            } else {
+                v.reached += 1;
             }
         }
     }
@@ -358,6 +382,23 @@ fn narrow_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
 fn owner_cells(d: &Deployment, w: &World, v: &mut Verdict) {
     let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
     let specs = internals::specs(&program);
+    // A label on the version that runs, so every field has a value.
+    let admin = w
+        .actor("deployment_admin")
+        .token
+        .clone()
+        .unwrap_or_default();
+    let run = |method: &str, name: &str, sent: serde_json::Value| {
+        let a = actors::op(d, authz_support::HOME, &admin, method, name, &sent);
+        assert_eq!(a.status, 200, "{name}: {}", a.text());
+        a.json()
+    };
+    let here = run("GET", "std.space.version", json!({}));
+    run(
+        "POST",
+        "std.deployment.label",
+        json!({"version": here["rows"][0]["version"], "label": internals::HOME_LABEL}),
+    );
     for name in internals::layered() {
         let op = specs.iter().find(|s| s.name == name).expect("an op's spec");
         let (_, method) = ordo_api::router::method_for(op.kind);
@@ -562,7 +603,16 @@ async fn authorization_matrix() {
         v.leaks.len(),
         v.leaks.join("\n")
     );
-    eprintln!("matrix: {} cells in {:?}", v.cells, t0.elapsed());
+    eprintln!(
+        "matrix: {} cells in {:?}; narrow callers: {} ops reached, {} not; {} of \
+         their {} cells not reached",
+        v.cells,
+        t0.elapsed(),
+        v.reached,
+        v.not_reached.len(),
+        v.cells_short,
+        v.cells_narrow
+    );
     assert!(
         v.surprises.is_empty(),
         "{} surprise(s):\n{}",
@@ -573,6 +623,10 @@ async fn authorization_matrix() {
 
 fn report(v: &Verdict) {
     eprintln!("\n=== {} cells ===", v.cells);
+    eprintln!("\nNOT REACHED by a narrow caller:");
+    for op in &v.not_reached {
+        eprintln!("  {op}");
+    }
     if !v.defects.is_empty() {
         eprintln!("\nKNOWN_DEFECT:");
         for (id, cells) in &v.defects {

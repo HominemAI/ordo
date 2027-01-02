@@ -1777,10 +1777,6 @@ pub async fn password_redeem(
             auth.record_refusal("auth.password.redeem", "ticket-refused", now);
             refused()
         }
-        Err(RedeemError::IssuerPaused) => {
-            auth.record_refusal("auth.password.redeem", "ticket-issuer-paused", now);
-            refused()
-        }
         Err(RedeemError::Unavailable(why)) => {
             auth.record_refusal("auth.password.redeem", "store-unavailable", now);
             StoreFailure::from(why).into_response()

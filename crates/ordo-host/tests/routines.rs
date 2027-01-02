@@ -5664,6 +5664,8 @@ async fn a_dead_letter_replayed_by_2_callers_runs_once_and_is_recorded() {
         heard.drain_all(ordo_commandlog::Timestamp(1_900_000_000))
     );
     assert!(heard.contains("dead-letter-replayed"), "{heard}");
+    // The tenant reads that one, and a run's reason may be a lower layer's.
+    assert!(!heard.contains("the_reason"), "{heard}");
 }
 
 /// What a replay would only skip stays a dead letter: a run whose routine the

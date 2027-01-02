@@ -2628,3 +2628,104 @@ async fn a_seven_character_link_password_is_refused_and_an_older_short_one_still
         "{words}"
     );
 }
+
+/// An acl write that fails as `.0` says, with a note for the deployment
+/// owner on it.
+struct FailingAcl(fn() -> ordo_api::ExecError);
+
+impl ordo_host::share_accept::AclRunner for FailingAcl {
+    fn grant<'a>(
+        &'a self,
+        _space: &'a str,
+        _entity: &'a str,
+        _row: &'a str,
+        _member: &'a str,
+        _level: &'a str,
+        _caller: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<(), ordo_api::ExecError>> {
+        let e = (self.0)().with_deployment_note("Set ORDO_NOTE_FOR_THE_OWNER");
+        Box::pin(async move { Err(e) })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        _space: &'a str,
+        _entity: &'a str,
+        _row: &'a str,
+        _member: &'a str,
+        _caller: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<(), ordo_api::ExecError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// **A tenant's own security record never carries the database's words or a
+/// note for the deployment owner.** A link and an accepted share each fail on
+/// the row they open, once with the database's words and once with a refusal
+/// of Ordo's own. The record says why in the second case only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_row_is_recorded_without_lower_words_or_a_deployment_note() {
+    let _one = SERIAL.lock().await;
+    let h = harness("ordo_links_record", on()).await;
+    let database: fn() -> ordo_api::ExecError = || {
+        ordo_api::ExecError::new(
+            ordo_api::ErrorCode::SpaceUnavailable,
+            "ERROR: relation \"boardsAccess\" does not exist at db.internal:5432",
+        )
+        .with_words(ordo_fault::Words::Database)
+    };
+    let own: fn() -> ordo_api::ExecError =
+        || ordo_api::ExecError::new(ordo_api::ErrorCode::AccessDenied, "you may not open it");
+    for (fails, told) in [(database, None), (own, Some("you_may_not_open_it"))] {
+        let live = h.engine.clone();
+        let share = Arc::new(ShareOps {
+            tickets: h.share.tickets.clone(),
+            stream: h.share.stream.clone(),
+            now: h.share.now.clone(),
+            max_secs: h.share.max_secs,
+            grants: h.share.grants.clone(),
+            members: h.share.members.clone(),
+            accept: Some(ordo_host::share_accept::AcceptWiring {
+                engine: Arc::new(move || live.clone()),
+                acl: Arc::new(FailingAcl(fails)),
+            }),
+        });
+        let links = ShareLinks::new(share.clone(), on()).with_home(DEFAULT_SPACE);
+        let bound = |pairs: Value| BoundParams(pairs.as_object().unwrap().clone());
+        let asked = bound(json!({"ops": "boardList", "rows": ROWS, "expires": "1d"}));
+        links
+            .execute(&h.engine, SHARE_LINK, DEFAULT_SPACE, &asked, ANA)
+            .await
+            .expect_err("the row is refused");
+        let shared = share
+            .execute(
+                &h.engine,
+                ordo_host::share_ops::SHARE,
+                DEFAULT_SPACE,
+                &asked,
+                ANA,
+            )
+            .await
+            .expect("a ticket");
+        let ticket = shared.rows[0]["ticket"].as_str().expect("ticket");
+        share
+            .accept(ticket, "usr_gil_record", "Gil")
+            .await
+            .expect_err("the row is refused");
+
+        let mut acts = Vec::new();
+        for e in h.recorder.drain_all(ordo_commandlog::Timestamp(NOW + 10)) {
+            let said = format!("{:?}", e.kind);
+            for word in ["relation", "db.internal", "ERROR", "ORDO_"] {
+                assert!(!said.contains(word), "`{word}` in {said}");
+            }
+            if let EventKind::Enrolment { act, detail } = &e.kind {
+                if act.ends_with("-refused") && e.scope != ordo_secevent::Scope::Deployment {
+                    assert!(told.is_none_or(|t| detail.contains(t)), "{detail}");
+                    acts.push(act.clone());
+                }
+            }
+        }
+        assert_eq!(acts, ["link-refused", "share-refused"]);
+    }
+}

@@ -838,10 +838,14 @@ Nothing is exposed by default.
 ### What a tenant is not told
 
 A tenant's owner reads the value in force, their own choice and the range they
-may choose within. **Which layer set a value** goes to the deployment owner only
-(owner, 2027-01-02): the deployment, the app or the tenant. A refusal gives a
-tenant the range. It does not name the setting or the `std.deployment.*` op
-behind it; `docs/settings.md` does.
+may choose within. Two things go to the deployment owner only (owner,
+2027-01-02):
+
+- **Which layer set a value**: the deployment, the app or the tenant. A refusal
+  gives a tenant the range. It does not name the setting or the
+  `std.deployment.*` op behind it; `docs/settings.md` does.
+- **The program's exact version**: `std.space.version` tells a tenant whether
+  its version is revoked, and `std.space.moveOffRevoked` that it moved.
 
 The deployment owner here is a person signed in through Ordo's identity service,
 or a machine key with the `deployment` grant.
@@ -852,10 +856,11 @@ A first-password ticket tells its holder when an identifier is taken, 5 times
 (`ORDO_PASSWORD_TICKET_TRIES`). All the tickets one person issued in one space
 share a second count, 50 in any hour (`ORDO_PASSWORD_TICKET_ISSUER_TRIES`).
 
-- Past it, every ticket they issued there answers "that ticket cannot be used",
-  for a free identifier too.
+- Past it the issuer is paused: 1 taken identifier spends a ticket, where it
+  took 5. A free identifier still works, so most people notice nothing.
+- Whoever's ticket was spent is told so, and to ask for a new one.
 - The security log has one `password-tickets-paused` entry with the issuer and
-  `until`, the time the tickets work again. Nothing needs doing.
+  `until`, the time a ticket has all its tries again. Nothing needs doing.
 - `std.space.createPerson` and `std.space.resetCredential` still work, and answer
   `ticketsPausedUntil` while it lasts.
 - Many people with taken identifiers at once: raise the setting, up to 1000.
@@ -1621,6 +1626,6 @@ It is refused, and the dead letter stays, in these cases:
 - The space's version does not declare the routine. The message names the version. Apply a version that has it, or leave the dead letter.
 - The routine is there and its trigger has changed since. Nothing would wake it the old way.
 
-**The record.** Each replay is `dead-letter-replayed` in the space's security stream and in the deployment's: who asked, when, the run's key and the reason it had given up. A refused one is recorded too, with `result=refused`, or `result=failed` when a database did not answer. When the space is unknown or its database cannot be found, only the deployment's stream has it. Not recorded: a call the door refused, and one that names neither a run nor a routine, or both. Whether the run then committed is in the command log.
+**The record.** Each replay is `dead-letter-replayed` in the space's security stream and in the deployment's: who asked, when and the run's key. The deployment's also has the reason it had given up. A refused one is recorded too, with `result=refused`, or `result=failed` when a database did not answer. When the space is unknown or its database cannot be found, only the deployment's stream has it. Not recorded: a call the door refused, and one that names neither a run nor a routine, or both. Whether the run then committed is in the command log.
 
 It needs the deployment owner and a reauth, as retiring a listener does. `/health/deep` has the newest dead letters of the deployment's own space under `supervisor.dead_letters`. A tenant's are in the service log, by key.

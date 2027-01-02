@@ -2952,13 +2952,6 @@ fn a_store_that_cannot_answer_is_not_a_wrong_password() {
         fn put(&self, _i: &str, _h: &str) -> Result<(), crate::credentials::CredentialStoreError> {
             Err(crate::credentials::CredentialStoreError("no route".into()))
         }
-        fn put_new(
-            &self,
-            _i: &str,
-            _h: &str,
-        ) -> Result<bool, crate::credentials::CredentialStoreError> {
-            Err(crate::credentials::CredentialStoreError("no route".into()))
-        }
         fn remove(&self, _i: &str) -> Result<(), crate::credentials::CredentialStoreError> {
             Err(crate::credentials::CredentialStoreError("no route".into()))
         }

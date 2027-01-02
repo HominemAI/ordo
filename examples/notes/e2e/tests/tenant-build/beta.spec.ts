@@ -17,6 +17,14 @@
  * A regression looks like Ada moved back to main by the apply, Bob served the
  * branch, or a pin by hand that moves a build's tenant.
  *
+ * A second test revokes a version (plan-versions.md §1.11). The developer
+ * stores one beside the served version, pins Cal's tenant to it, and revokes
+ * it. `ordo versions revoked` names Cal's tenant, `ordo versions move` takes
+ * it back to the served version, a pin to the revoked one is refused, and
+ * Cal's page keeps working with his notes. A regression looks like a revoked
+ * version no report names, a tenant the move leaves on it, or a note missing
+ * after the move.
+ *
  * Every version number rises, and `branch` stores 0.5.x, so it runs after
  * `branch`, last. Locally,
  * `--project=tenant-build --no-deps` applies v3 and runs alone. Chromium only.
@@ -28,11 +36,14 @@ import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { developer, door, type Developer } from '../developer.js';
 import { owner } from '../people.js';
-import { addNote, applyProgram, ensureServing, noteInList, servingVersion, stack, unique, OFF_THE_GRANT } from '../support.js';
+import { addNote, applyProgram, ensureServing, nextVersion, noteInList, servingVersion, signedIn, stack, unique, OFF_THE_GRANT } from '../support.js';
 
 test.describe.configure({ mode: 'serial' });
 
 let dev: Developer | null = null;
+
+/** The version the branch and main are made from: empty until a test sets it. */
+let base = '';
 
 test.afterAll(async () => {
   await dev?.close();
@@ -110,6 +121,7 @@ test('a beta tenant serves the branch while the rest serve main', async ({ brows
     applyProgram(stack().programV3);
   }
   const from = servingVersion() ?? '';
+  base = from;
   const beta = servedPlus(from, '0.6.0', 'betaNotes');
   const main = servedPlus(from, '0.6.1', 'mainNotes');
   const d = await developer(browser);
@@ -186,5 +198,73 @@ test('a beta tenant serves the branch while the rest serve main', async ({ brows
   } finally {
     await ada.close();
     await bob.close();
+  }
+});
+
+test('a revoked version is reported, its tenant moves back, and the person keeps their notes', async ({
+  browser,
+  request,
+}, testInfo) => {
+  testInfo.setTimeout(420_000);
+  // Run alone, v3 is applied and it is what the revoked version is made from.
+  if (!base) {
+    ensureServing(stack().programV2, '0.2.2');
+    applyProgram(stack().programV3);
+    base = servingVersion() ?? '';
+  }
+  const served = servingVersion() ?? '';
+  const bad = nextVersion('0.6');
+  const d = await developer(browser);
+  dev = d;
+  const cal = await owner(unique('Cal'));
+  try {
+    const session = watchSession(cal.page);
+    const note = unique('Cal revoke ');
+    await addNote(cal.page, note, 'Written before the revoke.');
+    const who = () => session();
+    const tenant = who().space;
+
+    await test.step(`${bad} is stored, and Cal's tenant is pinned to it`, async () => {
+      expect(ok(d.ordo(['apply', servedPlus(base, bad, 'revokedNotes'), '--no-activate', ...door()]))).toContain(bad);
+      expect(ok(d.ordo(['versions', 'pin', tenant, bad, ...door()]))).toContain(`pinned     ${tenant} to`);
+      await expect
+        .poll(async () => (await read(request, who(), 'revokedNotes')).status, { timeout: 60_000 })
+        .toBe(200);
+    });
+
+    await test.step(`${bad} is revoked, and reported with Cal's tenant on it`, () => {
+      expect(ok(d.ordo(['versions', 'revoke', bad, '--reason', 'it leaks a field', ...door()]))).toMatch(
+        new RegExp(`revoked +#\\d+ · ${bad.replace(/\./g, '\\.')} +"it leaks a field"`),
+      );
+      const report = ok(d.ordo(['versions', 'revoked', ...door()]));
+      expect(report).toContain('REVOKED (1)');
+      expect(report).toContain(bad);
+      expect(report).toContain('"it leaks a field"');
+      expect(report).toContain('tenants pinned: 1');
+      expect(report).toContain(tenant);
+    });
+
+    await test.step(`the tenant is moved to ${served}; Cal keeps working and sees his notes`, async () => {
+      const moved = ok(d.ordo(['versions', 'move', tenant, ...door()]));
+      expect(moved).toContain(`moved      ${tenant} off revoked ${bad} to`);
+      expect(moved).toContain(served);
+      await expect
+        .poll(async () => (await read(request, who(), 'revokedNotes')).status, { timeout: 60_000 })
+        .not.toBe(200);
+      await cal.page.reload();
+      await signedIn(cal.page);
+      await expect(noteInList(cal.page, note)).toBeVisible({ timeout: 30_000 });
+      const after = unique('After the revoke ');
+      await addNote(cal.page, after, 'Written after the move.');
+      await expect(cal.page.getByRole('alert')).toHaveCount(0);
+      const report = ok(d.ordo(['versions', 'revoked', ...door()]));
+      expect(report).toContain('tenants pinned: 0');
+      expect(report).not.toContain(tenant);
+      const back = d.ordo(['versions', 'pin', tenant, bad, ...door()]);
+      expect(back.code).not.toBe(0);
+      expect(`${back.out}${back.err}`).toContain(`ordo versions unrevoke ${bad}`);
+    });
+  } finally {
+    await cal.close();
   }
 });

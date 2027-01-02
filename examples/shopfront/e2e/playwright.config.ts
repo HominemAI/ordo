@@ -8,6 +8,8 @@ export default defineConfig({
   projects: [
     { name: 'browser', testMatch: /browser\/.*\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
     { name: 'firefox', testMatch: /browser\/.*\.spec\.ts/, use: { ...devices['Desktop Firefox'] } },
+    // Last: it applies another version of the shop.
+    { name: 'api', testMatch: /api\/.*\.spec\.ts/, use: { ...devices['Desktop Chrome'] } },
   ],
   webServer: {
     command: 'bash stack.sh', url: shop, reuseExistingServer: false, timeout: 300_000,

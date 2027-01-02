@@ -28,9 +28,24 @@ test('diag: how long a reload takes while people sign up', async () => {
     }
     more = false;
   })();
+  const headers: Record<string, string> = { Origin: stack().page };
+  bo.page.on('request', (r) => {
+    const h = r.headers();
+    if (new URL(r.url()).pathname.startsWith('/op/') && h.authorization && h['x-ordo-space']) {
+      headers.Authorization = h.authorization;
+      headers['X-Ordo-Space'] = h['x-ordo-space'];
+    }
+  });
   const took: number[] = [];
   const slow: string[] = [];
-  while (more || took.length < 60) {
+  while (more || took.length < 30) {
+    // What the last isolation tests do just before the teardown: refused
+    // reads, then about 9 s with nothing asked.
+    if (headers.Authorization) {
+      for (const [op, space] of [['myNotes', 'spc_00000000000000000000000000'], ['noSuchOp', headers['X-Ordo-Space']!]])
+        await bo.context.request.get(`${stack().door}/op/${op}`, { headers: { ...headers, 'X-Ordo-Space': space! } });
+      await bo.page.waitForTimeout(9_000);
+    }
     trail = []; open.clear(); start = Date.now();
     await bo.page.goto(stack().pageV2);
     const box = bo.page.getByLabel('New note', { exact: true });

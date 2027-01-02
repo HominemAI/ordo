@@ -174,10 +174,15 @@ impl DatabaseSettings {
                 DatabaseUrlError::NoUser => {
                     format!("Add the console's own database role to {DATABASE_URL_ENV}")
                 }
+                DatabaseUrlError::SslMode(_) => format!(
+                "Set sslmode in {DATABASE_URL_ENV} to disable, prefer, require, verify-ca or verify-full"
+            ),
             };
             ConsoleError::setting_caused(DATABASE_URL_ENV, e.to_string(), fix, e)
         })?;
         let pool = ordo_exec::dburl::follow_password(pool, DATABASE_URL_ENV, get);
+        pool.check_tls(get)
+            .map_err(|e| ConsoleError::setting(e.name, e.detail, format!("Correct {}", e.name)))?;
         refuse_deployment_database(&pool, get)?;
         Ok(DatabaseSettings { pool })
     }
@@ -278,14 +283,11 @@ impl ConsoleConfig {
     /// From the process environment.
     pub fn from_env() -> Result<ConsoleConfig, ConsoleError> {
         use ordo_egress::tls;
-        tls::install(ordo_env::text(tls::KEY_EXCHANGE_ENV).as_deref()).map_err(|problem| {
-            ConsoleError::Setting {
-                setting: tls::KEY_EXCHANGE_ENV,
-                problem,
-                fix: "set one of the words above, or unset it".into(),
-                cause: None,
-            }
-        })?;
+        let bad = |name, problem: String| {
+            ConsoleError::setting(name, problem, format!("Correct {name}, or unset it"))
+        };
+        tls::install(ordo_env::text(tls::KEY_EXCHANGE_ENV).as_deref())
+            .map_err(|e| bad(tls::KEY_EXCHANGE_ENV, e))?;
         let mut cfg = ConsoleConfig::from_vars(&|k| std::env::var(k).ok())?;
         if std::env::var(DOOR_SPACE_ENV).is_err() {
             if let Ok(space) = std::env::var("ORDO_DEPLOYMENT_SPACE") {

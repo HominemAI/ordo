@@ -1437,6 +1437,18 @@ pub static REGISTRY: &[Setting] = &[
     ),
     s("ORDO_PG_SCHEMA", "Databases and pools", r#"public"#, r#""#),
     s(
+        "ORDO_PG_SSLMODE",
+        "Databases and pools",
+        r#"require"#,
+        r#"`disable`, `prefer`, `require`, `verify-ca` or `verify-full`"#,
+    ),
+    s(
+        "ORDO_PG_SSLROOTCERT",
+        "Databases and pools",
+        r#"none"#,
+        r#""#,
+    ),
+    s(
         "ORDO_PEER_<NAME>_URL",
         "Databases and pools",
         r#"none, required per peer block"#,

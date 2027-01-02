@@ -556,6 +556,7 @@
     "crates/ordo-pool/src/shape.rs",
     "crates/ordo-pool/src/stored_key.rs",
     "crates/ordo-pool/src/sync_pg.rs",
+    "crates/ordo-pool/src/tls.rs",
     "crates/ordo-pool/src/usage.rs",
     "crates/ordo-schema/src/auth.rs",
     "crates/ordo-schema/src/check.rs",

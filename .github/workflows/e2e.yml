@@ -243,6 +243,8 @@ jobs:
       RUNS: ${{ needs.changes.outputs.notes_mode == 'groups' }}
       CI: '1'
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_PASSWORD: ordo
@@ -444,6 +446,8 @@ jobs:
       # stack.sh uses this Postgres instead of starting its own. The door
       # reads ORDO_PG_PASSWORD; psql reads PGPASSWORD (stack.sh sets it).
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_PASSWORD: ordo
@@ -720,6 +724,8 @@ jobs:
       REACHED: ${{ needs.changes.outputs.authz }}
       CI: '1'
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_PASSWORD: ordo

@@ -476,6 +476,24 @@ impl PoolError {
         matches!(self.sqlstate(), Some("28P01" | "28000"))
     }
 
+    /// Why TLS to the database stopped the connection, if that is what did:
+    /// the mode in force, and the setting it came from.
+    pub fn tls_refused(&self) -> Option<&crate::tls::Refused> {
+        self.detail()?.cause()?.downcast_ref()
+    }
+
+    /// Nothing answered, or the connection broke: the driver's error, with the
+    /// socket's under it. Not a server's answer, and not a TLS refusal.
+    pub fn is_unreachable(&self) -> bool {
+        let driver = self
+            .detail()
+            .and_then(DbDetail::cause)
+            .and_then(|c| c.downcast_ref::<tokio_postgres::Error>());
+        driver
+            .and_then(std::error::Error::source)
+            .is_some_and(|s| s.is::<std::io::Error>())
+    }
+
     /// This error as a store's fault: its class, its words, and itself as
     /// the cause. For a store whose words may name what it was asked
     /// (an identifier), build the fault by hand and keep the cause only

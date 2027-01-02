@@ -5,7 +5,7 @@ use crate::settings_needed as needed;
 use std::sync::Arc;
 
 use ordo_crypto::{KeyProvider, SpaceId};
-use ordo_exec::{Pool, PoolConfig};
+use ordo_exec::{Pool, PoolConfig, PoolError};
 
 use crate::metrics::Metrics;
 
@@ -473,19 +473,16 @@ pub(super) fn with_password_hint(text: &str) -> String {
 
 /// The boot refusal for a pool that would not dial. When the server could
 /// not be reached at all, the text names `ORDO_PG_HOST:ORDO_PG_PORT` with
-/// their values (never the password) and what to check. This is the one
-/// place the host turns a connect error into its boot message.
-pub(super) fn connect_refusal(text: &str, host: &str, port: u16) -> BootRefusal {
-    let unreachable = [
-        "error connecting",
-        "refused",
-        "timed out",
-        "resolve",
-        "lookup",
-    ]
-    .iter()
-    .any(|k| text.to_lowercase().contains(k));
-    let text = with_password_hint(text);
+/// their values (never the password) and what to check. A TLS refusal says
+/// what to do itself. This is the one place the host turns a connect error
+/// into its boot message.
+pub(super) fn connect_refusal(e: &PoolError, host: &str, port: u16) -> BootRefusal {
+    let text = e.to_string();
+    if e.tls_refused().is_some() {
+        return BootRefusal::Database(text);
+    }
+    let unreachable = e.is_unreachable();
+    let text = with_password_hint(&text);
     if unreachable {
         BootRefusal::Database(format!(
             "{text}\n  could not reach ORDO_PG_HOST:ORDO_PG_PORT, which is {host}:{port}. \
@@ -501,14 +498,22 @@ pub(super) fn connect_refusal(text: &str, host: &str, port: u16) -> BootRefusal 
 mod connect_refusal_tests {
     use super::*;
 
-    #[test]
-    fn an_unreachable_database_names_host_and_port() {
-        let r = connect_refusal(
-            "db: error connecting to server: Connection refused",
-            "deployment-db",
-            5432,
-        );
-        let m = r.to_string();
+    /// A real refusal: nothing listens on a port that was just given back.
+    #[tokio::test]
+    async fn an_unreachable_database_names_host_and_port() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("address").port()
+        };
+        let cfg = ordo_exec::PoolConfig {
+            host: "127.0.0.1".into(),
+            port,
+            ..ordo_exec::PoolConfig::from_env()
+        };
+        let Err(e) = ordo_exec::Pool::connect(cfg).await else {
+            panic!("nothing listens there");
+        };
+        let m = connect_refusal(&e, "deployment-db", 5432).to_string();
         assert!(m.contains("ORDO_PG_HOST:ORDO_PG_PORT"), "{m}");
         assert!(m.contains("deployment-db:5432"), "{m}");
         assert!(m.contains("Check that Postgres is running"), "{m}");
@@ -516,7 +521,7 @@ mod connect_refusal_tests {
 
     #[test]
     fn other_database_errors_are_left_alone() {
-        let m = connect_refusal("db: relation is missing", "h", 1).to_string();
+        let m = connect_refusal(&PoolError::db("the relation refused"), "h", 1).to_string();
         assert!(!m.contains("ORDO_PG_HOST"), "{m}");
     }
 }

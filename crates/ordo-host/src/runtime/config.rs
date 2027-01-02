@@ -1206,6 +1206,7 @@ fn database_from_env() -> Result<PoolConfig, BootRefusal> {
         acquire_timeout: Duration::from_millis(acquire_ms),
         password: PoolConfig::from_env().password,
         schema,
+        tls: Default::default(),
     };
     Ok(pg)
 }

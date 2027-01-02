@@ -158,7 +158,7 @@ const INERT = [
   /^\.claude\//,
   /\.md$/,
   /^(LICENSE[^/]*|NOTICE|\.gitignore|clean-build-artifacts\.sh)$/,
-  /^scripts\/(board\.py|board-agrees\.mjs|pre-push\.sh|ai-guide\.sh|watch-ci\.sh|clean-test-clusters\.sh|reap-test-dbs\.sh|stress-store-pool\.sh|two-instances\.sh|guard-index-bench\.sh|make-secrets-test\.sh|make-secrets\.sh|check-sql-corpus\.py|check-sql-corpus-probes\.txt|build-fn-engine\.sh|build-wasm\.sh)$/,
+  /^scripts\/(board(_test)?\.py|board-agrees\.mjs|pre-push\.sh|ai-guide\.sh|watch-ci\.sh|clean-test-clusters\.sh|reap-test-dbs\.sh|stress-store-pool\.sh|two-instances\.sh|guard-index-bench\.sh|make-secrets-test\.sh|make-secrets\.sh|check-sql-corpus\.py|check-sql-corpus-probes\.txt|build-fn-engine\.sh|build-wasm\.sh)$/,
   /^scripts\/rehearse\//,
 ];
 

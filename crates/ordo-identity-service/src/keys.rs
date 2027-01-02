@@ -17,7 +17,8 @@
 //! `rotate-keys`:
 //!
 //! 1. A new pair is published at once and signs from [`ACTIVATE_AFTER_SECS`]
-//!    later, so every verifier's cache (10 minutes) has it first.
+//!    later, so every verifier has read it first (10 minutes at most, by
+//!    default).
 //! 2. The pair it replaces keeps verifying until 24 hours after the last
 //!    token it signed expired ([`RETIRE_AFTER_SECS`] past the new key's
 //!    start plus the token life), then is retired. A retired key is out of
@@ -50,6 +51,7 @@ use ordo_identity::webauthn::b64url_encode;
 use ordo_pool::jobs::{keep_listening, Heard};
 use ordo_pool::{sql_lit, Pool, TextRow, TxConn};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, Entry};
 use crate::config::KEY_FILE_ENV;
@@ -404,6 +406,18 @@ impl KeyRing {
             .map(|p| public_jwk(&p.kid, &p.signing.verifying_key()))
             .collect();
         Ok(json!({ "keys": keys }))
+    }
+
+    /// The `ETag` of a [`KeyRing::jwks`]: the same for the same keys on every
+    /// replica, in whatever order each holds them.
+    pub fn revision(jwks: &Value) -> String {
+        let keys = jwks["keys"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut keys: Vec<String> = keys.iter().map(Value::to_string).collect();
+        keys.sort();
+        format!(
+            "\"{}\"",
+            b64url_encode(&Sha256::digest(keys.join("\n").as_bytes()))
+        )
     }
 
     /// The audit keys' public halves, for `audit verify` elsewhere.

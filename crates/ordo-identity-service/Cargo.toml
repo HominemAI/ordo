@@ -43,6 +43,10 @@ rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 ordo-identity = { path = "../ordo-identity", features = ["test-support"] }
+# The client every door and console reads the key set with, in front of a
+# rotation (`tests/key_rotation.rs`).
+ordo-identity-keys = { path = "../ordo-identity-keys" }
+ordo-door-client = { path = "../ordo-door-client" }
 # `tests/one_image.rs` builds the service's settings the way the one image's
 # supervisor does, from the console's alone.
 ordo-supervisor = { path = "../ordo-supervisor" }

@@ -34,6 +34,21 @@ use sha2::{Digest, Sha256};
 use crate::jose::{self, Alg, Jwks};
 use crate::webauthn::b64url_encode;
 
+// What the service that publishes the keys and every client of the set agree
+// on (`ordo-identity-keys` is that client).
+
+/// The path the service publishes its token keys at.
+pub const JWKS_PATH: &str = "/.well-known/jwks.json";
+/// How often a door or a console reads the key set whole, by default.
+pub const KEY_SET_REFRESH_SECS: u64 = 600;
+/// How often it asks whether the set changed, by default. 6 calls a minute
+/// from each, answered 304 from memory with no body and no query, so 100
+/// doors are 10 calls a second. `rotate-keys --now` prints the bound this
+/// gives.
+pub const KEY_SET_CHECK_SECS: u64 = 10;
+/// How long one call for the set may take, by default.
+pub const KEY_SET_FETCH_SECS: u64 = 5;
+
 /// The header's `typ`.
 pub const TYP: &str = "ordo-deployment+jwt";
 /// What every `aud` starts with.

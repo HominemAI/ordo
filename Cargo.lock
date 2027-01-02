@@ -1426,6 +1426,7 @@ dependencies = [
  "ordo-fault",
  "ordo-host",
  "ordo-identity",
+ "ordo-identity-keys",
  "ordo-secevent",
  "ordo-supervisor",
  "rustix",
@@ -1679,6 +1680,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordo-identity-keys"
+version = "0.5.2"
+dependencies = [
+ "async-trait",
+ "ed25519-dalek",
+ "ordo-door-client",
+ "ordo-fault",
+ "ordo-identity",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ordo-identity-service"
 version = "0.5.2"
 dependencies = [
@@ -1686,9 +1700,11 @@ dependencies = [
  "ed25519-dalek",
  "ordo-commandlog",
  "ordo-crypto",
+ "ordo-door-client",
  "ordo-env",
  "ordo-fault",
  "ordo-identity",
+ "ordo-identity-keys",
  "ordo-pool",
  "ordo-supervisor",
  "rustix",
@@ -1857,6 +1873,7 @@ dependencies = [
 name = "ordo-signin"
 version = "0.5.2"
 dependencies = [
+ "async-trait",
  "axum",
  "ed25519-dalek",
  "futures",
@@ -1871,6 +1888,7 @@ dependencies = [
  "ordo-exec",
  "ordo-fault",
  "ordo-identity",
+ "ordo-identity-keys",
  "ordo-mail",
  "ordo-secevent",
  "serde_json",

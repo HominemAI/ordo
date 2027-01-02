@@ -1,0 +1,28 @@
+[package]
+name = "ordo-identity-keys"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The one client to the identity service's key set, and its one typed error
+# (AGENTS.md rule 9). The door (`ordo-signin`) and the console both verify
+# deployment tokens with it. The console links no part of a deployment's
+# sign-in, so this lives under both and not in `ordo-signin`.
+
+[package.metadata.ordo]
+layer = "service"
+
+[dependencies]
+async-trait = "0.1.92"
+ed25519-dalek = "3"
+ordo-door-client = { path = "../ordo-door-client" }
+ordo-fault = { path = "../ordo-fault" }
+ordo-identity = { path = "../ordo-identity" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

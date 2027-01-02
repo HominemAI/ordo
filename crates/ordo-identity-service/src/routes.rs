@@ -3,7 +3,7 @@
 //! | Route | Caller | What |
 //! |---|---|---|
 //! | `GET /health/live`, `/health/ready` | anyone | liveness; readiness with the database, 503 while the signing keys are too old to use |
-//! | `GET /.well-known/jwks.json` | anyone | the token keys, `max-age=600` |
+//! | `GET /.well-known/jwks.json` | anyone | the token keys, with an `ETag`; 304 to an `If-None-Match` that names it |
 //! | `GET /.well-known/ordo-audit-keys.json` | anyone | the audit checkpoint keys |
 //! | `POST /join/begin`, `/join/finish` | invite holder | sign up by invite link (5.3) |
 //! | `POST /sign-up/begin`, `/sign-up/finish` | anyone | `{deployment}`: open sign-up into a deployment whose mode is `open`; an app member of it only |
@@ -47,13 +47,14 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, ORIGIN,
-    SET_COOKIE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    LOCATION, ORIGIN, SET_COOKIE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use ordo_identity::deployment_token::JWKS_PATH;
 use ordo_identity::origin::Origin;
 use ordo_identity::webauthn::b64url_decode;
 use ordo_identity::{ChallengeId, CompleteRequest};
@@ -62,9 +63,10 @@ use serde_json::{json, Value};
 use crate::cli::Redeemed;
 use crate::error::IdentityError;
 use crate::flows::{Caller, Registration};
+use crate::keys::KeyRing;
 use crate::oidc::{self, Authorized};
 use crate::page::PAGE_CSP;
-use crate::server::{Service, JWKS_MAX_AGE_SECS};
+use crate::server::Service;
 use crate::sessions::Opened;
 use crate::throttle::Source;
 use crate::token::Issued;
@@ -174,7 +176,7 @@ pub(crate) fn routes() -> Router<Service> {
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
-        .route("/.well-known/jwks.json", get(jwks))
+        .route(JWKS_PATH, get(jwks))
         .route("/.well-known/ordo-audit-keys.json", get(audit_keys))
         .route(oidc::DISCOVERY_PATH, get(discovery))
         .route(oidc::AUTHORIZE_PATH, get(authorize))
@@ -259,16 +261,39 @@ async fn ready(State(s): State<Service>) -> Response {
     Json(json!({ "status": "ready", "identityDatabase": database })).into_response()
 }
 
-async fn jwks(State(s): State<Service>) -> Response {
+/// The token keys. `no-cache`, so a proxy or a verifier that keeps the
+/// answer asks again before each use: a key retired by `rotate-keys --now`
+/// must not live on in a cache. Asking is cheap: with the `ETag` it holds,
+/// it is answered 304 from memory.
+async fn jwks(State(s): State<Service>, headers: HeaderMap) -> Response {
     let keys = match s.keys().jwks() {
         Ok(keys) => keys,
         Err(e) => return e.into_response(),
     };
-    let mut res = Json(keys).into_response();
-    if let Ok(v) = HeaderValue::from_str(&format!("max-age={JWKS_MAX_AGE_SECS}")) {
-        res.headers_mut().insert(CACHE_CONTROL, v);
+    let tag = KeyRing::revision(&keys);
+    let mut res = if names(&headers, &tag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(keys).into_response()
+    };
+    let h = res.headers_mut();
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(v) = HeaderValue::from_str(&tag) {
+        h.insert(ETAG, v);
     }
     res
+}
+
+/// Does `If-None-Match` name `tag` (RFC 9110, 13.1.2)? A weak form counts: a
+/// proxy that compresses makes an `ETag` weak.
+fn names(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
 }
 
 async fn audit_keys(State(s): State<Service>) -> Response {

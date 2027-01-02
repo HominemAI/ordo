@@ -439,6 +439,7 @@ fn install_limits(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BootRefusa
     // The door's identity key fetch (ORDO_IDENTITY_*) and the step door
     // (ORDO_PROMOTION_*): owner, 2026-12-24, a fixed number is a setting.
     let key_refresh = number(env, declared::IDENTITY_REFRESH)?;
+    let key_check = number(env, declared::IDENTITY_KEY_CHECK)?;
     let key_gap = number(env, declared::IDENTITY_UNKNOWN_KEY_GAP)?;
     let key_fetch = number(env, declared::IDENTITY_FETCH_TIMEOUT)?;
     let key_bytes = number(env, declared::IDENTITY_KEY_SET_MAX)?;
@@ -446,7 +447,7 @@ fn install_limits(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BootRefusa
     let step_read = number(env, declared::PROMOTION_READ_TIMEOUT)?;
     let step_clone = number(env, declared::PROMOTION_CLONE_TIMEOUT)?;
     ordo_identity::set_handoff_ttl_secs(handoff);
-    crate::identity_keys::set_limits(key_refresh, key_gap, key_fetch, key_bytes);
+    crate::identity_keys::set_limits(key_refresh, key_check, key_gap, key_fetch, key_bytes);
     crate::step_door::set_limits(step_bytes, step_read, step_clone);
     crate::federation::set_fetch_timeout_secs(request);
     ordo_egress::smtp::set_caps(subject as usize, text as usize);
@@ -1763,10 +1764,12 @@ mod fetch_limit_tests {
     /// One test, because the limits are process-wide.
     fn unset_installs_the_defaults() {
         install_limits(&|_: &str| None).unwrap();
-        assert_eq!(crate::identity_keys::refresh_secs(), 600);
-        assert_eq!(crate::identity_keys::unknown_kid_gap_secs(), 60);
-        assert_eq!(crate::identity_keys::fetch_timeout().as_secs(), 5);
-        assert_eq!(crate::identity_keys::max_set_bytes(), 64 * 1024);
+        let keys = crate::identity_keys::limits();
+        assert_eq!(keys.refresh.as_secs(), 600);
+        assert_eq!(keys.check.as_secs(), 10);
+        assert_eq!(keys.unknown_kid_gap_secs, 60);
+        assert_eq!(keys.timeout.as_secs(), 5);
+        assert_eq!(keys.max_bytes, 64 * 1024);
         assert_eq!(crate::step_door::max_answer_bytes(), 4 * 1024 * 1024);
         assert_eq!(crate::step_door::read_secs(), 30);
         assert_eq!(crate::step_door::clone_secs(), 300);
@@ -1776,6 +1779,7 @@ mod fetch_limit_tests {
     fn each_is_refused_outside_its_range_naming_the_setting() {
         for (var, floor_ok, below, cap_ok, above) in [
             ("ORDO_IDENTITY_REFRESH_SECS", "60", "59", "86400", "86401"),
+            ("ORDO_IDENTITY_KEY_CHECK_SECS", "1", "0", "600", "601"),
             (
                 "ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS",
                 "10",

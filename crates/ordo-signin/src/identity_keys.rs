@@ -7,20 +7,16 @@
 //!
 //! # What it does
 //!
-//! - Fetches the set at boot, and again every [`REFRESH_SECS`].
-//! - Fetches again when a token names a `kid` it does not hold, at most
-//!   once per [`UNKNOWN_KID_GAP_SECS`], so a stream of forged `kid`s cannot
-//!   turn the door into a client that hammers the service.
-//! - Writes every set it fetched to `$identitykeys` in the control
-//!   database, and reads it back at boot. So a door that restarts while the
-//!   service is down still verifies the tokens already issued: the thing
-//!   that manages the deployment must not be a dependency of it (owner,
-//!   2026-10-27). Only new sign-ins wait for the service.
-//! - A key is kept only when its `kid` is its RFC 7638 thumbprint, the id
-//!   the service gives it ([`ordo_identity::deployment_token::key_id`]).
-//! - A set fetched replaces the one held whole. A key the service retired
-//!   is gone from the set, so it verifies nothing here after the next
-//!   fetch.
+//! - Holds and follows the set through the one client the console uses too
+//!   ([`ordo_identity_keys::KeySetClient`]): a check every
+//!   `ORDO_IDENTITY_KEY_CHECK_SECS`, a full read every
+//!   `ORDO_IDENTITY_REFRESH_SECS`, and one when a token names a `kid` it
+//!   does not hold.
+//! - Writes every set it read to `$identitykeys` in the control database,
+//!   and reads it back at boot. So a door that restarts while the service is
+//!   down still verifies the tokens already issued: the thing that manages
+//!   the deployment must not be a dependency of it (owner, 2026-10-27). Only
+//!   new sign-ins wait for the service.
 //!
 //! # Where it reaches
 //!
@@ -30,31 +26,32 @@
 //! fetched in the clear can be swapped on the way. It is the deployment
 //! owner's own sibling service, so it is reached directly and not through
 //! the egress kernel, which is for hosts a customer names. The bytes go
-//! through the one client to such an address ([`DoorClient::pass`]).
+//! through the one client to such an address (`ordo-door-client`).
 //!
 //! # One error
 //!
-//! Every failure is [`IdentityKeysError`], which keeps its cause and says
+//! Every failure is [`KeySetError`], which keeps its cause and says
 //! whether a retry can help. The door never fails a request on it: a door
 //! with no keys refuses deployment tokens, with the reason in the security
 //! record.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use ordo_door_client::DoorUrl;
-use ordo_door_client::{DoorClient, DoorError};
 use ordo_exec::{sql_lit, Pool};
 use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenError, Expect};
 use ordo_identity::jose::{self, Alg, JoseError, Jwks};
 use ordo_identity::origin::Origin;
 use ordo_identity::StoreFault;
-use serde_json::Value;
+use ordo_identity_keys::{usable_set, KeepSet, KeySetClient, Now};
+pub use ordo_identity_keys::{
+    KeySetError, KeySetLimits, JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX,
+    KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES, UNKNOWN_KID_GAP_SECS, URL_ENV,
+};
 
-/// Where the door reaches the identity service.
-pub const URL_ENV: &str = "ORDO_IDENTITY_URL";
 /// The `iss` the door expects: the service's public origin.
 pub const ISSUER_ENV: &str = "ORDO_IDENTITY_ORIGIN";
 /// The handle the door's tokens name in `aud`.
@@ -69,56 +66,53 @@ pub use ordo_env::HOW_TO_TURN_ON_IDENTITY as HOW_TO_TURN_ON;
 /// service's `main`.
 pub const DEFAULT_DEPLOYMENT: &str = "main";
 
-/// How often the set is fetched again by default: the service's `max-age`
-/// (`ORDO_IDENTITY_REFRESH_SECS`, 60 to 86400).
-pub const REFRESH_SECS: u64 = 600;
-/// The least time between two fetches an unknown `kid` causes, by default
-/// (`ORDO_IDENTITY_UNKNOWN_KEY_GAP_SECS`, 10 to 3600).
-pub const UNKNOWN_KID_GAP_SECS: u64 = 60;
-/// How long one fetch may take, by default
-/// (`ORDO_IDENTITY_FETCH_TIMEOUT_SECS`, 1 to 60).
-pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// The largest set the door reads, by default. A real one is well under
-/// 2 KiB (`ORDO_IDENTITY_KEY_SET_MAX_BYTES`, 1 KiB to 4 MiB).
-pub const MAX_SET_BYTES: usize = 64 * 1024;
+/// How often the set is read whole by default (`ORDO_IDENTITY_REFRESH_SECS`,
+/// 60 to 86400).
+pub const REFRESH_SECS: u64 = deployment_token::KEY_SET_REFRESH_SECS;
+/// How long one call may take, by default ([`FETCH_TIMEOUT_ENV`], 1 to 60).
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(deployment_token::KEY_SET_FETCH_SECS);
+/// The setting behind [`FETCH_TIMEOUT`].
+pub const FETCH_TIMEOUT_ENV: &str = "ORDO_IDENTITY_FETCH_TIMEOUT_SECS";
+/// The setting behind [`MAX_SET_BYTES`], 1 KiB to 4 MiB.
+pub const MAX_SET_BYTES_ENV: &str = "ORDO_IDENTITY_KEY_SET_MAX_BYTES";
 
 static REFRESH: AtomicU64 = AtomicU64::new(REFRESH_SECS);
+static CHECK: AtomicU64 = AtomicU64::new(KEY_SET_CHECK_SECS);
 static KID_GAP: AtomicU64 = AtomicU64::new(UNKNOWN_KID_GAP_SECS);
 static FETCH_SECS: AtomicU64 = AtomicU64::new(FETCH_TIMEOUT.as_secs());
 static SET_BYTES: AtomicU64 = AtomicU64::new(MAX_SET_BYTES as u64);
 
-/// Set the four fetch limits from the deployment's settings: the refresh
-/// period, the gap between fetches an unknown `kid` causes, the time one
-/// fetch may take and the largest set read. Called once at boot, like
-/// `federation::set_fetch_timeout_secs`; the host checks the ranges.
-pub fn set_limits(refresh_secs: u64, unknown_kid_gap_secs: u64, fetch_secs: u64, max_bytes: u64) {
+/// Set the five limits from the deployment's settings: the time between two
+/// full reads, between two checks for a change and between two reads an
+/// unknown `kid` causes, the time one call may take and the largest set
+/// read. Called once at boot, like `federation::set_fetch_timeout_secs`; the
+/// host checks the ranges.
+pub fn set_limits(
+    refresh_secs: u64,
+    check_secs: u64,
+    unknown_kid_gap_secs: u64,
+    fetch_secs: u64,
+    max_bytes: u64,
+) {
     REFRESH.store(refresh_secs, Ordering::Relaxed);
+    CHECK.store(check_secs, Ordering::Relaxed);
     KID_GAP.store(unknown_kid_gap_secs, Ordering::Relaxed);
     FETCH_SECS.store(fetch_secs, Ordering::Relaxed);
     SET_BYTES.store(max_bytes, Ordering::Relaxed);
 }
 
-/// The refresh period in force, in seconds.
-pub fn refresh_secs() -> u64 {
-    REFRESH.load(Ordering::Relaxed)
+/// The limits in force.
+pub fn limits() -> KeySetLimits {
+    KeySetLimits {
+        refresh: Duration::from_secs(REFRESH.load(Ordering::Relaxed)),
+        check: Duration::from_secs(CHECK.load(Ordering::Relaxed)),
+        unknown_kid_gap_secs: KID_GAP.load(Ordering::Relaxed),
+        timeout: Duration::from_secs(FETCH_SECS.load(Ordering::Relaxed)),
+        timeout_setting: FETCH_TIMEOUT_ENV,
+        max_bytes: SET_BYTES.load(Ordering::Relaxed) as usize,
+        max_bytes_setting: MAX_SET_BYTES_ENV,
+    }
 }
-
-/// The gap in force between fetches an unknown `kid` causes, in seconds.
-pub fn unknown_kid_gap_secs() -> u64 {
-    KID_GAP.load(Ordering::Relaxed)
-}
-
-/// The fetch time limit in force.
-pub fn fetch_timeout() -> Duration {
-    Duration::from_secs(FETCH_SECS.load(Ordering::Relaxed))
-}
-
-/// The largest set in force, in bytes.
-pub fn max_set_bytes() -> usize {
-    SET_BYTES.load(Ordering::Relaxed) as usize
-}
-/// The path the service publishes its token keys at.
-pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 
 // ── settings ─────────────────────────────────────────────────────────────
 
@@ -225,103 +219,6 @@ impl IdentitySettings {
     }
 }
 
-// ── the one error ────────────────────────────────────────────────────────
-
-/// Why the keys could not be fetched or kept. Every variant names the
-/// address, keeps its cause, and says whether a retry can help.
-#[derive(Debug)]
-pub enum IdentityKeysError {
-    /// No connection: the service is down or the address is wrong.
-    Unreachable { url: String, cause: std::io::Error },
-    /// The service did not answer in [`FETCH_TIMEOUT`].
-    TimedOut { url: String, secs: u64 },
-    /// The TLS handshake failed: a certificate the door does not trust, or
-    /// a host name it does not match.
-    Tls {
-        url: String,
-        cause: Box<dyn std::error::Error + Send + Sync>,
-    },
-    /// The HTTP exchange broke.
-    Protocol {
-        url: String,
-        cause: Box<dyn std::error::Error + Send + Sync>,
-    },
-    /// The service answered with a status other than 200.
-    Answered { url: String, status: u16 },
-    /// The answer is not a key set the door can use: not JSON, too large,
-    /// or holding no Ed25519 key whose `kid` is its thumbprint.
-    Unusable { url: String, why: &'static str },
-    /// `$identitykeys` could not be read or written.
-    Store(StoreFault),
-}
-
-impl IdentityKeysError {
-    /// Can the same fetch succeed later with nothing changed here?
-    pub fn retryable(&self) -> bool {
-        match self {
-            IdentityKeysError::Unreachable { .. }
-            | IdentityKeysError::TimedOut { .. }
-            | IdentityKeysError::Protocol { .. } => true,
-            IdentityKeysError::Answered { status, .. } => *status >= 500 || *status == 429,
-            IdentityKeysError::Store(f) => f.class().may_retry(),
-            IdentityKeysError::Tls { .. } | IdentityKeysError::Unusable { .. } => false,
-        }
-    }
-}
-
-impl fmt::Display for IdentityKeysError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            IdentityKeysError::Unreachable { url, cause } => write!(
-                f,
-                "the identity service at {url} could not be reached ({cause}); check that it \
-                 runs and that {URL_ENV} names it"
-            ),
-            IdentityKeysError::TimedOut { url, secs } => {
-                write!(
-                    f,
-                    "the identity service at {url} did not answer in {secs} s"
-                )
-            }
-            IdentityKeysError::Tls { url, cause } => write!(
-                f,
-                "TLS to the identity service at {url} failed ({cause}); check its certificate \
-                 and {URL_ENV}"
-            ),
-            IdentityKeysError::Protocol { url, cause } => {
-                write!(f, "the exchange with {url} broke: {cause}")
-            }
-            IdentityKeysError::Answered { url, status } => write!(
-                f,
-                "the identity service at {url} answered {status} for its keys; check that \
-                 {URL_ENV} names the identity service"
-            ),
-            IdentityKeysError::Unusable { url, why } => write!(
-                f,
-                "the identity service at {url} answered no key set the door can use ({why})"
-            ),
-            IdentityKeysError::Store(fault) => {
-                write!(
-                    f,
-                    "the identity service's keys could not be stored: {fault}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for IdentityKeysError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            IdentityKeysError::Unreachable { cause, .. } => Some(cause),
-            IdentityKeysError::Tls { cause, .. } => Some(cause.as_ref()),
-            IdentityKeysError::Protocol { cause, .. } => Some(cause.as_ref()),
-            IdentityKeysError::Store(f) => Some(f),
-            _ => None,
-        }
-    }
-}
-
 // ── the stored copy ──────────────────────────────────────────────────────
 
 const DDL: &str = r#"CREATE TABLE IF NOT EXISTS "$identitykeys" (
@@ -411,208 +308,116 @@ impl IdentityKeyStore {
     }
 }
 
+#[async_trait::async_trait]
+impl KeepSet for IdentityKeyStore {
+    async fn keep(&self, source: &str, jwks: &str, at: u64) -> Result<(), StoreFault> {
+        self.save(source, jwks, at).await
+    }
+}
+
 // ── the set ──────────────────────────────────────────────────────────────
 
-/// Keep only the Ed25519 keys whose `kid` is their RFC 7638 thumbprint,
-/// and parse what is left. The answer is the set and its canonical text,
-/// which is what gets stored.
-pub fn usable_set(bytes: &[u8]) -> Result<(Jwks, String), &'static str> {
-    let v: Value = serde_json::from_slice(bytes).map_err(|_| "not JSON")?;
-    let list = v
-        .get("keys")
-        .and_then(Value::as_array)
-        .ok_or("no `keys` array")?;
-    let kept: Vec<Value> = list
-        .iter()
-        .filter(|k| {
-            let text = |n: &str| k.get(n).and_then(Value::as_str);
-            let (Some("OKP"), Some("Ed25519"), Some(x), Some(kid)) =
-                (text("kty"), text("crv"), text("x"), text("kid"))
-            else {
-                return false;
-            };
-            ordo_identity::webauthn::b64url_decode(x)
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                .and_then(|b| ed25519_dalek::VerifyingKey::from_bytes(&b).ok())
-                .is_some_and(|key| deployment_token::key_id(&key) == kid)
-        })
-        .cloned()
-        .collect();
-    if kept.is_empty() {
-        return Err("no Ed25519 key whose kid is its thumbprint");
-    }
-    let text = serde_json::json!({ "keys": kept }).to_string();
-    let jwks = Jwks::parse(text.as_bytes()).map_err(|e| e.0)?;
-    Ok((jwks, text))
+/// Where the set comes from.
+enum Source {
+    /// The identity service, and the copy kept of its last answer.
+    Service {
+        set: Arc<KeySetClient>,
+        store: IdentityKeyStore,
+    },
+    /// [`ProcessIssuer`]'s one key, which nothing serves: it is never read
+    /// again and never stored.
+    Process(Arc<Jwks>),
 }
 
-#[derive(Default)]
-struct Held {
-    jwks: Option<Arc<Jwks>>,
-    /// When the set held was fetched, by the door's clock.
-    fetched_at: u64,
-    /// When an unknown `kid` last caused a fetch.
-    last_kid_fetch: Option<u64>,
-}
-
-/// Where a set comes from again: the service, and the copy kept of its last
-/// answer.
-struct Service {
-    store: IdentityKeyStore,
-    client: DoorClient,
-}
-
-/// The one client. Share it as an `Arc`.
+/// The door's keys. Share it as an `Arc`.
 pub struct IdentityKeys {
     /// The `iss` and `aud` every token must carry.
     issuer: String,
     audience: String,
-    /// `None` for [`ProcessIssuer`]'s one key, which nothing serves: it is
-    /// never fetched and never stored.
-    service: Option<Service>,
-    held: RwLock<Held>,
-    /// One fetch at a time.
-    fetching: tokio::sync::Mutex<()>,
-    /// Fetches tried, so a caller that waited out another's fetch does not
-    /// fetch again.
-    fetches: AtomicU64,
-    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    source: Source,
 }
 
 impl fmt::Debug for IdentityKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.service {
-            Some(s) => write!(f, "IdentityKeys({})", s.client.url().display()),
-            None => write!(f, "IdentityKeys(this process)"),
+        match &self.source {
+            Source::Service { set, .. } => write!(f, "IdentityKeys({})", set.source()),
+            Source::Process(_) => write!(f, "IdentityKeys(this process)"),
         }
     }
 }
 
 impl IdentityKeys {
-    pub fn new(
+    /// Under the limits in force ([`limits`]).
+    pub fn new(settings: IdentitySettings, store: IdentityKeyStore, now: Now) -> IdentityKeys {
+        IdentityKeys::with_limits(settings, store, now, limits())
+    }
+
+    /// Under limits of the caller's own.
+    pub fn with_limits(
         settings: IdentitySettings,
         store: IdentityKeyStore,
-        now: Arc<dyn Fn() -> u64 + Send + Sync>,
+        now: Now,
+        limits: KeySetLimits,
     ) -> IdentityKeys {
+        let set = KeySetClient::new("identity keys", settings.url, limits, now)
+            .keeping(Arc::new(store.clone()));
         IdentityKeys {
             issuer: settings.issuer,
             audience: settings.audience,
-            service: Some(Service {
+            source: Source::Service {
+                set: Arc::new(set),
                 store,
-                client: DoorClient::new(settings.url),
-            }),
-            held: RwLock::new(Held::default()),
-            fetching: tokio::sync::Mutex::new(()),
-            fetches: AtomicU64::new(0),
-            now,
+            },
         }
     }
 
     /// Is the key trusted here this process's own ([`ProcessIssuer`])? Only
     /// `ordo dev` makes one.
     pub fn of_this_process(&self) -> bool {
-        self.service.is_none()
+        matches!(self.source, Source::Process(_))
+    }
+
+    /// The set to verify with.
+    fn held(&self) -> Option<Arc<Jwks>> {
+        match &self.source {
+            Source::Service { set, .. } => set.held(),
+            Source::Process(jwks) => Some(jwks.clone()),
+        }
     }
 
     /// How many keys the door holds now.
     pub fn held_keys(&self) -> usize {
-        self.held
-            .read()
-            .expect("identity keys")
-            .jwks
-            .as_ref()
-            .map_or(0, |j| j.len())
+        self.held().map_or(0, |j| j.len())
     }
 
     /// At boot: the stored set first, so the door verifies even when the
-    /// service is down, then a fetch. A failed fetch is answered, not
-    /// fatal; the caller logs it. A failed read of the store is answered
-    /// the same way, after the fetch was tried.
-    pub async fn boot(&self) -> Result<(), IdentityKeysError> {
-        let Some(service) = &self.service else {
+    /// service is down, then a read of the service's. A failed read is
+    /// answered, not fatal; the caller logs it. A failed read of the store
+    /// is answered the same way, after the service was asked.
+    pub async fn boot(&self) -> Result<(), KeySetError> {
+        let Source::Service { set, store } = &self.source else {
             return Ok(());
         };
-        let stored = service.store.load(&service.client.url().display()).await;
+        let stored = store.load(&set.source()).await;
         if let Ok(Some((text, at))) = &stored {
-            if let Ok((jwks, _)) = usable_set(text.as_bytes()) {
-                let mut held = self.held.write().expect("identity keys");
-                held.jwks = Some(Arc::new(jwks));
-                held.fetched_at = *at;
-            }
+            set.hold_copy(text, *at);
         }
-        self.refresh().await?;
-        stored.map(|_| ()).map_err(IdentityKeysError::Store)
+        set.refresh().await?;
+        stored.map(|_| ()).map_err(KeySetError::Store)
     }
 
-    /// Fetch the set, hold it, and store it. One fetch at a time; a caller
-    /// that waited for another's fetch does not fetch again.
-    pub async fn refresh(&self) -> Result<(), IdentityKeysError> {
-        let seen = self.fetches.load(Ordering::SeqCst);
-        let _one = self.fetching.lock().await;
-        if self.fetches.load(Ordering::SeqCst) != seen {
-            return Ok(());
+    /// Read the set whole, hold it, and store it ([`KeySetClient::refresh`]).
+    pub async fn refresh(&self) -> Result<(), KeySetError> {
+        match &self.source {
+            Source::Service { set, .. } => set.refresh().await,
+            Source::Process(_) => Ok(()),
         }
-        let answer = self.fetch_and_keep().await;
-        self.fetches.fetch_add(1, Ordering::SeqCst);
-        answer
     }
 
-    /// How many fetches were tried since boot, ok or not.
-    pub fn fetches(&self) -> u64 {
-        self.fetches.load(Ordering::SeqCst)
-    }
-
-    async fn fetch_and_keep(&self) -> Result<(), IdentityKeysError> {
-        let Some(service) = &self.service else {
-            return Ok(());
-        };
-        let at = (self.now)();
-        let url = service.client.url().display();
-        let body = read_set(&service.client, max_set_bytes(), fetch_timeout()).await?;
-        let (jwks, text) = usable_set(&body).map_err(|why| IdentityKeysError::Unusable {
-            url: url.clone(),
-            why,
-        })?;
-        {
-            let mut held = self.held.write().expect("identity keys");
-            held.jwks = Some(Arc::new(jwks));
-            held.fetched_at = at;
-        }
-        service
-            .store
-            .save(&url, &text, at)
-            .await
-            .map_err(IdentityKeysError::Store)
-    }
-
-    /// Before a token is checked: if it names a `kid` the door does not
-    /// hold, fetch once, unless an unknown `kid` already caused a fetch in
-    /// the last [`UNKNOWN_KID_GAP_SECS`]. Never fails the request: a fetch
-    /// that fails leaves the set as it was.
+    /// Before a token is checked ([`KeySetClient::prepare`]).
     pub async fn prepare(&self, token: &str) {
-        let Ok(header) = jose::peek_header(token, &[Alg::EdDSA]) else {
-            return;
-        };
-        let Some(kid) = header.kid else {
-            return;
-        };
-        let now = (self.now)();
-        {
-            let mut held = self.held.write().expect("identity keys");
-            if held.jwks.as_ref().is_some_and(|j| j.has(&kid)) {
-                return;
-            }
-            if held
-                .last_kid_fetch
-                .is_some_and(|t| now < t.saturating_add(unknown_kid_gap_secs()))
-            {
-                return;
-            }
-            held.last_kid_fetch = Some(now);
-        }
-        if let Err(e) = self.refresh().await {
-            eprintln!("identity keys: a token named an unknown key, and the fetch failed: {e}");
+        if let Source::Service { set, .. } = &self.source {
+            set.prepare(token).await;
         }
     }
 
@@ -620,7 +425,7 @@ impl IdentityKeys {
     /// `kid`, then `iss`, `aud`, `exp` (`deployment_token::verify`). No set
     /// held is a refusal, `no-keys`.
     pub fn verify(&self, token: &str, now: u64) -> Result<DeploymentClaims, DeploymentTokenError> {
-        let jwks = self.held.read().expect("identity keys").jwks.clone();
+        let jwks = self.held();
         let Some(jwks) = jwks else {
             return Err(DeploymentTokenError::Unverifiable(JoseError("no-keys")));
         };
@@ -646,7 +451,7 @@ impl IdentityKeys {
         expect: &ordo_identity::peer_token::Expect<'_>,
     ) -> Result<ordo_identity::peer_token::PeerClaims, ordo_identity::peer_token::PeerTokenError>
     {
-        let jwks = self.held.read().expect("identity keys").jwks.clone();
+        let jwks = self.held();
         let Some(jwks) = jwks else {
             return Err(ordo_identity::peer_token::PeerTokenError::Unverifiable(
                 JoseError("no-keys"),
@@ -657,21 +462,20 @@ impl IdentityKeys {
 
     /// Whether the service signed `token`, whatever it says.
     pub fn signature_holds(&self, token: &str) -> bool {
-        let jwks = self.held.read().expect("identity keys").jwks.clone();
+        let jwks = self.held();
         jwks.is_some_and(|j| jose::verify_with_jwks(token, &j, &[Alg::EdDSA]).is_ok())
     }
 
-    /// Fetch every [`REFRESH_SECS`] for as long as the door runs.
-    pub fn spawn_refresher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let keys = self.clone();
+    /// Follow the service's set for as long as the door runs
+    /// ([`KeySetClient::follow`]).
+    pub fn spawn_refresher(&self) -> tokio::task::JoinHandle<()> {
+        let set = match &self.source {
+            Source::Service { set, .. } => Some(set.clone()),
+            Source::Process(_) => None,
+        };
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(refresh_secs()));
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                if let Err(e) = keys.refresh().await {
-                    eprintln!("identity keys: the scheduled fetch failed: {e}");
-                }
+            if let Some(set) = set {
+                set.follow().await;
             }
         })
     }
@@ -747,7 +551,7 @@ impl ProcessIssuer {
 
     /// The set a door in this process verifies with: this key's public half,
     /// held from the start.
-    pub fn keys(&self, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> IdentityKeys {
+    pub fn keys(&self) -> IdentityKeys {
         let set = serde_json::json!({
             "keys": [deployment_token::public_jwk(&self.kid(), &self.key.verifying_key())]
         });
@@ -755,69 +559,13 @@ impl ProcessIssuer {
         IdentityKeys {
             issuer: self.issuer(),
             audience: deployment_token::audience(DEV_DEPLOYMENT),
-            service: None,
-            held: RwLock::new(Held {
-                jwks: Some(Arc::new(jwks)),
-                fetched_at: now(),
-                last_kid_fetch: None,
-            }),
-            fetching: tokio::sync::Mutex::new(()),
-            fetches: AtomicU64::new(0),
-            now,
+            source: Source::Process(Arc::new(jwks)),
         }
     }
 }
 
 /// The handle `ordo dev`'s own tokens name.
 const DEV_DEPLOYMENT: &str = "dev";
-
-/// `GET` the set, at most `max` bytes of it, in at most `limit`. A status
-/// other than 200 is [`IdentityKeysError::Answered`].
-async fn read_set(
-    client: &DoorClient,
-    max: usize,
-    limit: Duration,
-) -> Result<Vec<u8>, IdentityKeysError> {
-    let accept = [("accept".to_string(), b"application/json".to_vec())];
-    let answer = client
-        .clone()
-        .with_max_answer(max)
-        .pass("GET", JWKS_PATH, &accept, Vec::new(), limit)
-        .await
-        .map_err(|e| not_fetched(client.url().url(JWKS_PATH), e))?;
-    if answer.status != 200 {
-        return Err(IdentityKeysError::Answered {
-            url: client.url().url(JWKS_PATH),
-            status: answer.status,
-        });
-    }
-    Ok(answer.body)
-}
-
-/// The client's error as this one, which speaks of the identity service and
-/// names its settings.
-fn not_fetched(url: String, e: DoorError) -> IdentityKeysError {
-    match e {
-        DoorError::Unreachable { cause, .. } => IdentityKeysError::Unreachable { url, cause },
-        DoorError::TimedOut { secs, .. } => IdentityKeysError::TimedOut { url, secs },
-        DoorError::Tls { cause, .. } => IdentityKeysError::Tls { url, cause },
-        DoorError::TooLarge { .. } => IdentityKeysError::Unusable {
-            url,
-            why: "the answer is larger than ORDO_IDENTITY_KEY_SET_MAX_BYTES",
-        },
-        DoorError::Request { .. } => IdentityKeysError::Unusable {
-            url,
-            why: "the request could not be built",
-        },
-        DoorError::Protocol { cause, .. } => IdentityKeysError::Protocol { url, cause },
-        // `pass` answers every status whole, so none of the cases that read
-        // one comes from it.
-        e => IdentityKeysError::Protocol {
-            url,
-            cause: Box::new(e),
-        },
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -829,53 +577,6 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| map.get(k).cloned()
-    }
-
-    /// One connection answered with `raw`, then closed.
-    async fn answering(raw: String) -> DoorClient {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 1024];
-            let _ = socket.read(&mut request).await;
-            let _ = socket.write_all(raw.as_bytes()).await;
-        });
-        DoorClient::new(DoorUrl::parse(&url).unwrap())
-    }
-
-    /// An answer cut off part way can be read whole next time. It was
-    /// answered as "larger than ORDO_IDENTITY_KEY_SET_MAX_BYTES", which no
-    /// retry helps and which names a setting that is not at fault.
-    #[tokio::test]
-    async fn an_answer_cut_off_part_way_is_worth_a_retry() {
-        let client = answering("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{".into()).await;
-        let e = read_set(&client, 1024, FETCH_TIMEOUT).await.unwrap_err();
-        assert!(matches!(e, IdentityKeysError::Protocol { .. }), "{e}");
-        assert!(e.retryable());
-    }
-
-    #[tokio::test]
-    async fn a_set_past_the_limit_names_its_setting_and_a_status_is_kept() {
-        let long = "x".repeat(2000);
-        let client = answering(format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: 2000\r\n\r\n{long}"
-        ))
-        .await;
-        let e = read_set(&client, 1024, FETCH_TIMEOUT).await.unwrap_err();
-        assert!(
-            e.to_string().contains("ORDO_IDENTITY_KEY_SET_MAX_BYTES"),
-            "{e}"
-        );
-        assert!(!e.retryable());
-
-        let client = answering("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".into()).await;
-        let e = read_set(&client, 1024, FETCH_TIMEOUT).await.unwrap_err();
-        assert!(
-            matches!(e, IdentityKeysError::Answered { status: 404, .. }),
-            "{e}"
-        );
     }
 
     #[test]
@@ -936,22 +637,5 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(e.0, DEPLOYMENT_ENV);
-    }
-
-    #[test]
-    fn a_key_whose_kid_is_not_its_thumbprint_is_dropped() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-        let kid = deployment_token::key_id(&key.verifying_key());
-        let good = deployment_token::public_jwk(&kid, &key.verifying_key());
-        let liar = deployment_token::public_jwk("chosen-by-me", &key.verifying_key());
-        let body = serde_json::json!({ "keys": [good, liar] }).to_string();
-        let (jwks, text) = usable_set(body.as_bytes()).unwrap();
-        assert_eq!(jwks.len(), 1);
-        assert!(jwks.has(&kid) && !jwks.has("chosen-by-me"));
-        assert!(usable_set(text.as_bytes()).is_ok());
-        let only_liar = serde_json::json!({
-            "keys": [deployment_token::public_jwk("x", &key.verifying_key())]
-        });
-        assert!(usable_set(only_liar.to_string().as_bytes()).is_err());
     }
 }

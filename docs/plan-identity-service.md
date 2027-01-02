@@ -273,11 +273,13 @@ space.
   for audit checkpoints, seals the private halves with
   `ORDO_IDENTITY_KEY_FILE` and stores them in `signing_keys`.
 - `GET /.well-known/jwks.json` publishes the public halves with `kid`,
-  `use: sig`, `alg: EdDSA`, plus `Cache-Control: max-age=600`.
-- The door and the console each hold 1 client to the service
-  (`identity_keys.rs` in each, the one typed error `IdentityKeysError`, per
-  AGENTS.md rule 9). It fetches the JWKS at boot, refreshes every 10
-  minutes, and once at most per minute on an unknown `kid`. The door also
+  `use: sig`, `alg: EdDSA`, plus an `ETag` and `Cache-Control: no-cache`.
+  A request whose `If-None-Match` names that `ETag` gets a 304.
+- The door and the console read it with 1 shared client (the crate
+  `ordo-identity-keys`, the one typed error `KeySetError`, per AGENTS.md rule
+  9). It reads the JWKS at boot, asks every 10 seconds whether it changed
+  (owner, 2027-01-01), reads it whole every 10 minutes, and once at most per
+  minute on an unknown `kid`. The door also
   writes the set to `$identitykeys` in the control database and reads it at
   boot, so a restart with the service down still verifies. Issued tokens
   keep working while the service is down; only new sign-ins and renewals
@@ -291,7 +293,8 @@ space.
   replica takes it up when notified or at its next re-read, and one that
   cannot read the keys stops signing and publishing after
   `ORDO_IDENTITY_KEY_MAX_AGE_SECS`; a door or a console takes it up at its
-  next fetch of the set. With the defaults that is 695 s in all.
+  next check of the set. With the defaults that is about 17 s, and 105 s at
+  the latest.
 - The database decides which keys are live. A replica re-reads them under
   the keys' lock before it rotates or retires, so N replicas make 1 key.
 

@@ -1902,9 +1902,7 @@ async fn wire_identity_service(
     {
         None => {
             match dev_issuer {
-                Some(issuer) => {
-                    access.wire_identity_keys(Arc::new(issuer.keys(Arc::new(now_secs))))
-                }
+                Some(issuer) => access.wire_identity_keys(Arc::new(issuer.keys())),
                 None => eprintln!(
                     "  {} is unset: the door accepts no deployment token",
                     crate::identity_keys::URL_ENV

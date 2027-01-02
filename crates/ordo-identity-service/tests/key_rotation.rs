@@ -4,15 +4,20 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+use ordo_door_client::DoorUrl;
 use ordo_identity::clock::Clock;
-use ordo_identity::deployment_token::{self, Expect};
+use ordo_identity::deployment_token::{self, Expect, JWKS_PATH};
+use ordo_identity_keys::{KeySetClient, KeySetLimits};
 use ordo_identity_service::audit;
 use ordo_identity_service::commands;
 use ordo_identity_service::config::*;
-use ordo_identity_service::keys::{all_token_kids, ACTIVATE_AFTER_SECS, RETIRE_AFTER_SECS};
+use ordo_identity_service::keys::{
+    all_token_kids, KeyRing, ACTIVATE_AFTER_SECS, RETIRE_AFTER_SECS,
+};
 use ordo_identity_service::Service;
 use serde_json::Value;
 use support::*;
@@ -101,10 +106,11 @@ async fn rotate_now_from_a_host_command_reaches_the_running_service() {
     let (code, out) = commands::run(&command, &args(&["rotate-keys", "--now"]), "tester").await;
     assert_eq!(code, 0, "{out}");
     // What it says is what the settings make true: a limit of 3 times 300,
-    // the 600 between 2 fetches of a door, and the 5 one may take.
+    // the 10 between 2 checks of a door, and the 5 one may take.
     assert!(out.contains("again within 600 seconds"), "{out}");
     assert!(out.contains("publishing within 900 seconds"), "{out}");
-    assert!(out.contains("accepted 1505 seconds from now"), "{out}");
+    assert!(out.contains("accepted 915 seconds from now"), "{out}");
+    assert!(out.contains("With every replica told, it is 17."), "{out}");
 
     caught_up(&h.svc).await;
     let after = h.svc.token(&s.secret, AUD).await.unwrap();
@@ -118,6 +124,96 @@ async fn rotate_now_from_a_host_command_reaches_the_running_service() {
         "kid-unknown",
         "the retired key verifies nothing"
     );
+}
+
+/// The whole path of a breach: a host command retires the key, the replica
+/// hears of it, and a door's client, which checks it, refuses the key. No
+/// full read is due for 10 minutes.
+#[tokio::test]
+async fn a_key_retired_by_rotate_now_is_refused_by_a_doors_client_at_its_next_check() {
+    let h = boot_with("rotate-door", &[RARELY]).await;
+    let _following = follow(&h.svc);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = h.svc.router();
+    let _serving = Serving(tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serves");
+    }));
+    let door = Arc::new(KeySetClient::new(
+        "door",
+        DoorUrl::parse(&url).unwrap(),
+        KeySetLimits {
+            refresh: Duration::from_secs(600),
+            check: Duration::from_millis(200),
+            unknown_kid_gap_secs: 60,
+            timeout: Duration::from_secs(5),
+            timeout_setting: "",
+            max_bytes: 64 * 1024,
+            max_bytes_setting: "",
+        },
+        Arc::new(|| START),
+    ));
+    door.refresh().await.expect("the boot's read");
+    let stolen = published(&h.svc);
+    assert!(door.held().unwrap().has(&stolen[0]));
+    let checks = door.clone();
+    let _checking = Serving(tokio::spawn(async move { checks.follow().await }));
+
+    let command = reboot(&h.vars, &h.clock).await.expect("the command boots");
+    let (code, out) = commands::run(&command, &args(&["rotate-keys", "--now"]), "tester").await;
+    assert_eq!(code, 0, "{out}");
+    let begun = Instant::now();
+    while door.held().unwrap().has(&stolen[0]) {
+        assert!(
+            begun.elapsed() < SOON,
+            "the door goes on with the stolen key"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(door.held().unwrap().has(&published(&h.svc)[0]));
+}
+
+#[tokio::test]
+async fn the_key_set_answers_304_to_its_own_tag_until_a_key_changes() {
+    let h = boot_with("rotate-etag", &[]).await;
+    let ask = |tag: String| {
+        let h = &h;
+        async move {
+            let named = [("if-none-match", tag.as_str())];
+            let (status, v, headers) = h.call("GET", JWKS_PATH, &named, Value::Null).await;
+            // Or a cache on the way keeps a retired key.
+            assert_eq!(headers["cache-control"], "no-cache");
+            let tag = headers["etag"].to_str().unwrap().to_string();
+            (status, v.is_null(), tag)
+        }
+    };
+    let (status, _, tag) = ask("\"other\"".into()).await;
+    assert_eq!(status, StatusCode::OK);
+    for named in [
+        tag.clone(),
+        format!("W/{tag}"),
+        format!("\"a\", {tag}"),
+        "*".into(),
+    ] {
+        let (status, empty, again) = ask(named.clone()).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{named}");
+        assert!(empty && again == tag);
+    }
+    // Every replica says the same, or a door behind several reads for nothing.
+    let b = reboot(&h.vars, &h.clock).await.expect("a second replica");
+    let of = |s: &Service| KeyRing::revision(&s.keys().jwks().unwrap());
+    assert_eq!(of(&b), tag);
+
+    let pool = h.svc.store().pool();
+    h.svc
+        .keys()
+        .rotate(pool, h.now(), false, "t")
+        .await
+        .unwrap();
+    let (status, empty, new) = ask(tag.clone()).await;
+    assert!(status == StatusCode::OK && !empty && new != tag);
+    b.keys().reload(pool).await.unwrap();
+    assert_eq!(of(&b), new);
 }
 
 #[tokio::test]

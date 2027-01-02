@@ -222,10 +222,6 @@ impl Supervisor {
                     &cfg.container_env
                         .iter()
                         .filter(|(k, _)| spec::is_deployment_var(k))
-                        // Taken where the revision sets none.
-                        .filter(|(k, _)| {
-                            !split.shared_tls.contains_key(k) || r.spec.settings.contains_key(k)
-                        })
                         .cloned()
                         .collect::<Vec<_>>(),
                 );
@@ -558,7 +554,7 @@ fn live_or_fallback(
 
 /// The deployment's environment from its revision's: every name a
 /// deployment setting may hold ([`spec::check_name`]), then the container's
-/// `shared_tls` where the revision sets none, then the identity wiring and
+/// `shared_tls`, then the identity wiring and
 /// the revision label on top. The wiring always overwrites: a
 /// revision never chooses which identity service the door trusts. A
 /// revision saved before that rule may still hold such a name, so the
@@ -580,7 +576,7 @@ fn deployment_env(
         }
     }
     for (k, v) in shared_tls {
-        out.entry(k.clone()).or_insert_with(|| v.clone());
+        out.insert(k.clone(), v.clone());
     }
     for (k, v) in wiring {
         out.insert(k.clone(), v.clone());
@@ -1226,22 +1222,35 @@ mod tests {
         );
     }
 
-    /// A revision saved before this setting existed has no value for it. The
-    /// container's is what lets a deployment whose Postgres has no TLS start.
+    /// How databases are reached is the container's to say, for all 3
+    /// children alike: a revision keeps none of it, so removing the line
+    /// changes the deployment as it does the other two.
     #[test]
-    fn the_containers_tls_settings_reach_a_revision_that_sets_none() {
-        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-            let own = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
-            own.collect()
+    fn removing_a_shared_tls_line_from_the_container_changes_all_3() {
+        let start = |line: Option<&str>, rev: Option<Revision>| {
+            let mut env = vec![("ORDO_PG_HOST".to_string(), "db".to_string())];
+            env.extend(line.map(|v| ("ORDO_PG_SSLMODE".to_string(), v.to_string())));
+            let rev = rev.unwrap_or_else(|| Revision::from_container(&env, 1));
+            let refused = |_: &Path| Err(std::io::Error::other("no file"));
+            let s = children::split(&env, &refused, 0);
+            let (out, _) = deployment_env(
+                rev.spec.settings.clone(),
+                &s.shared_tls,
+                &BTreeMap::new(),
+                &rev,
+            );
+            assert!(rev.spec.ignored_container_vars(&env[..1]).is_empty());
+            let of = |m: &BTreeMap<String, String>| m.get("ORDO_PG_SSLMODE").cloned();
+            let modes = [of(&s.console.settings), of(&s.identity.settings), of(&out)];
+            (modes, rev)
         };
-        let rev = Revision::from_container(&[], 1);
-        let shared = map(&[("ORDO_PG_SSLMODE", "prefer")]);
-        let none = BTreeMap::new();
-        let (out, _) = deployment_env(map(&[("ORDO_PG_HOST", "db")]), &shared, &none, &rev);
-        assert_eq!(out["ORDO_PG_SSLMODE"], "prefer");
-        let set = map(&[("ORDO_PG_SSLMODE", "verify-full")]);
-        let (out, _) = deployment_env(set, &shared, &none, &rev);
-        assert_eq!(out["ORDO_PG_SSLMODE"], "verify-full", "the revision wins");
+        let (set, rev) = start(Some("prefer"), None);
+        assert_eq!(set, [(); 3].map(|()| Some("prefer".to_string())));
+        assert!(!rev.spec.settings.contains_key("ORDO_PG_SSLMODE"));
+        let (gone, _) = start(None, Some(rev));
+        assert_eq!(gone, [None, None, None]);
+        let e = spec::check_name("ORDO_PG_SSLMODE").unwrap_err().to_string();
+        assert!(e.contains("set it on the container"), "{e}");
     }
 
     #[test]

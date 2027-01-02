@@ -255,6 +255,13 @@ jobs:
           df -h /
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # So the smokes run with Ordo's default, ORDO_PG_SSLMODE=require.
+      - name: The Postgres service serves TLS
+        run: bash scripts/ci-pg-service-tls.sh "${{ job.services.postgres.id }}"
+
+      - name: The compose file's Postgres servers serve TLS
+        run: bash scripts/ci-compose-pg-tls.sh
+
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GHCR
@@ -354,7 +361,6 @@ jobs:
             -e ORDO_CONSOLE_ORIGIN=http://localhost:8081 \
             -e ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true \
             -e ORDO_PG_HOST=localhost \
-            -e ORDO_PG_SSLMODE=prefer \
             -e ORDO_PG_PORT=5432 \
             -e ORDO_PG_USER=ordo \
             -e ORDO_PG_DB=postgres \
@@ -467,7 +473,6 @@ jobs:
             -e ORDO_CONSOLE_DATABASE_URL=postgres://ordo:ordo@localhost:5432/ordo_console \
             -e ORDO_CONSOLE_ORIGIN=http://localhost:8081 \
             -e ORDO_PG_HOST=localhost \
-            -e ORDO_PG_SSLMODE=prefer \
             -e ORDO_PG_USER=ordo \
             -e ORDO_PG_DB=postgres \
             ordo:smoke > refuse.log 2>&1
@@ -549,6 +554,10 @@ jobs:
           df -h /
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # So the smokes run with Ordo's default, ORDO_PG_SSLMODE=require.
+      - name: The Postgres service serves TLS
+        run: bash scripts/ci-pg-service-tls.sh "${{ job.services.postgres.id }}"
+
       # Increment 0c landed `ORDO_PLAYGROUND_ADDR` in `main.rs`, so this
       # probe now finds it on every run. Kept for the same reason the host
       # probe is: one `grep` against a regression that would otherwise ship
@@ -613,7 +622,6 @@ jobs:
             --network host \
             -e ORDO_PSQL=/usr/bin/psql \
             -e ORDO_PG_HOST=localhost \
-            -e ORDO_PG_SSLMODE=prefer \
             -e ORDO_PG_PORT=5432 \
             -e ORDO_PG_USER=ordo \
             -e PGPASSWORD=ordo \

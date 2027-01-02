@@ -20,6 +20,7 @@ use ordo_identity::sealing::SealingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::children::SHARED_TLS;
 use crate::config::KEY_FILE_ENV;
 use crate::error::SupervisorError;
 
@@ -215,12 +216,14 @@ impl Revision {
 }
 
 /// Whether a container variable is the deployment's: `ORDO_*`, and not the
-/// console's, the identity service's or the supervisor's.
+/// console's, the identity service's or the supervisor's, nor one every child
+/// takes from the container at each start ([`SHARED_TLS`]).
 pub fn is_deployment_var(k: &str) -> bool {
     k.starts_with("ORDO_")
         && !k.starts_with("ORDO_CONSOLE_")
         && !k.starts_with("ORDO_IDENTITY_")
         && !k.starts_with("ORDO_SUPERVISOR_")
+        && !SHARED_TLS.contains(&k)
 }
 
 /// One secret in an `apply`: a value, a file, or the live one kept.
@@ -297,6 +300,12 @@ pub fn check_name(name: &str) -> Result<(), SupervisorError> {
                 "{name} is {whose}; it cannot be set on the deployment"
             )));
         }
+    }
+    if SHARED_TLS.contains(&name) {
+        return Err(refuse(format!(
+            "{name} is one value for the deployment, the console and the identity service; \
+             set it on the container"
+        )));
     }
     if name == REVISION_ENV || name == APPLIED_BY_ENV {
         return Err(refuse(format!(

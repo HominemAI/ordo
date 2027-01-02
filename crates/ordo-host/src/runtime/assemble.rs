@@ -658,7 +658,7 @@ async fn open_pools(cfg: &RuntimeConfig, metrics: &Arc<Metrics>) -> Result<Pools
     // rather than on the first request.
     let pool = Pool::connect(cfg.pg.clone())
         .await
-        .map_err(|e| connect_refusal(&e.to_string(), &cfg.pg.host, cfg.pg.port))?;
+        .map_err(|e| connect_refusal(&e, &cfg.pg.host, cfg.pg.port))?;
     pool.ensure_platform_tables()
         .await
         .map_err(|e| BootRefusal::Database(e.to_string()))?;
@@ -694,7 +694,7 @@ async fn open_pools(cfg: &RuntimeConfig, metrics: &Arc<Metrics>) -> Result<Pools
         &cfg.pg,
     )?)
     .await
-    .map_err(|e| connect_refusal(&e.to_string(), &cfg.pg.host, cfg.pg.port))?;
+    .map_err(|e| connect_refusal(&e, &cfg.pg.host, cfg.pg.port))?;
     // Every sign-in depends on this pool. When a store is turned
     // away as busy, the log names the store holding it, for how long, and
     // whether it is dialling or holding it (board task

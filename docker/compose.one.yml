@@ -39,9 +39,32 @@
 
 name: ordo-one
 
+# Each Postgres makes itself a certificate when its container is made, and
+# serves TLS with it, so Ordo's default (ORDO_PG_SSLMODE=require) holds here
+# with nothing to set. Nobody vouches for that certificate: for a Postgres
+# across a network, use one of your own and `verify-full`
+# (docs/deploying.md, "TLS to Postgres"). The image starts as root, and its
+# own entrypoint then switches to `postgres`, which must own the key.
+x-postgres-with-tls: &postgres-with-tls
+  image: postgres:17
+  entrypoint:
+    - bash
+    - -euc
+    - |
+      tls=/var/lib/postgresql/tls
+      if [ ! -s "$$tls/server.crt" ]; then
+        install -d -o postgres -g postgres -m 0700 "$$tls"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+          -subj "/CN=$$(hostname)" -keyout "$$tls/server.key" -out "$$tls/server.crt"
+        chown postgres:postgres "$$tls/server.key" "$$tls/server.crt"
+        chmod 0600 "$$tls/server.key"
+      fi
+      exec docker-entrypoint.sh postgres -c ssl=on \
+        -c ssl_cert_file="$$tls/server.crt" -c ssl_key_file="$$tls/server.key"
+
 services:
   deployment-db:
-    image: postgres:17
+    <<: *postgres-with-tls
     environment:
       POSTGRES_USER: ordo
       POSTGRES_DB: ordo
@@ -54,7 +77,7 @@ services:
       retries: 20
 
   console-db:
-    image: postgres:17
+    <<: *postgres-with-tls
     environment:
       POSTGRES_USER: console
       POSTGRES_DB: ordo_console
@@ -132,11 +155,6 @@ services:
       ORDO_IDENTITY_DATABASE_URL_FILE: /run/secrets/identity-database-url
       # The deployment, revision 1. Every setting is in docs/deploying.md.
       ORDO_PG_HOST: deployment-db
-      # The two Postgres here have no TLS, and are reached on this file's own
-      # network, on this machine. Ordo refuses that unless it is said. For a
-      # Postgres anywhere else, delete this line and turn TLS on there
-      # (docs/deploying.md, "TLS to Postgres"). It is for all 3 children.
-      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: "5432"
       ORDO_PG_USER: ordo
       ORDO_PG_DB: ordo

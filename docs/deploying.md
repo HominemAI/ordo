@@ -500,11 +500,12 @@ server without TLS is refused, and you choose whether to allow it.
   `sslrootcert` in `ORDO_CONSOLE_DATABASE_URL` or
   `ORDO_IDENTITY_DATABASE_URL` win for that database. They are checked at
   boot, and a refusal names the setting the value came from.
-- In the one image, set them on the container. The deployment takes the
-  container's value unless its own settings have one, and a value applied
-  from the console is such a value. It changes the deployment alone.
-- `docker/compose.one.yml` sets `prefer`: its two Postgres have no TLS and are
-  on its own network. Delete the line when you use a Postgres elsewhere.
+- In the one image, set them on the container, and `ORDO_TLS_KEY_EXCHANGE`
+  too. The deployment, the console and the identity service all take the
+  container's value at each start. Change or remove the line and all 3
+  change. They cannot be set on the deployment from the console.
+- `docker/compose.one.yml` sets neither. Its two Postgres make themselves a
+  certificate and serve TLS, so the default works there.
 - A tenant's database has no mode of its own. It takes the deployment's.
 - A Unix socket never uses TLS.
 - `prefer` tries once more without TLS when the handshake fails or the server
@@ -513,9 +514,9 @@ server without TLS is refused, and you choose whether to allow it.
   dials, or 4 when the password is read again from its file. `require` and
   above never log in without TLS.
 
-**What the refusal looks like.** When the server has no TLS, or the handshake
-fails, Ordo asks it once whether it would take the connection without TLS,
-and says what it answered:
+**What the refusal looks like.** When the server says it has no TLS, and the
+mode is `require`, Ordo asks it once whether it would take the connection
+without, and says what it answered:
 
 ```
 TLS to the database at db.internal:5432: the server offers no TLS, and the
@@ -528,9 +529,14 @@ ORDO_PG_SSLMODE=prefer
   `set sslmode=prefer in ORDO_CONSOLE_DATABASE_URL`.
 - When plain would not work either, it says
   `The server did not answer without TLS either:` and the cause.
-- The question names the user and the database, as every login does. It sends
-  no password and runs nothing. It is asked once for each server until Ordo
-  restarts.
+- The question names the user and the database in plain text, because
+  `pg_hba.conf` decides by both. It sends no password and runs nothing. A
+  definite answer is kept until Ordo restarts. When there was none, Ordo asks
+  again after 60 seconds.
+- **Ordo sends nothing in plain text in any other case**: after a handshake
+  that failed, after a certificate that did not verify, and under `verify-ca`
+  and `verify-full`. The refusal then says what to check: the certificate,
+  the file in `ORDO_PG_SSLROOTCERT`, or the host's name.
 - If this server had TLS before, find out why it stopped before you allow
   `prefer`. Someone between Ordo and the server can cause the same refusal.
 
@@ -576,6 +582,9 @@ logged, nor a host whose every address is loopback.
   - turn TLS on at your Postgres (`ssl = on`, with a certificate and key). A
     managed Postgres has it on already, and then nothing needs setting.
   - set `ORDO_PG_SSLMODE=prefer`, where the network between is your own.
+- **You run `docker/compose.one.yml`, or a copy of it**: take the new file's
+  `x-postgres-with-tls` block and the two services that use it. The data
+  volumes are not touched.
 - This holds for the deployment's database, each tenant's server, the
   console's and the identity service's. A tenant's own server takes the
   deployment's mode too: one server without TLS needs `prefer` for all.

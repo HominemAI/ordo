@@ -99,10 +99,9 @@ const CONSOLE_RUNTIME: [&str; 6] = [
 const DEPLOYMENT_DB: [&str; 3] = ["ORDO_PG_HOST", "ORDO_PG_PORT", "ORDO_PG_DB"];
 
 /// What outgoing TLS offers, and how Postgres is reached with it. Every child
-/// dials, so every child is given them. The deployment takes the container's
-/// where its revision sets none ([`Split::shared_tls`]): a deployment owner
-/// whose Postgres has no TLS can then say so on the container, beside the
-/// image that asks for it.
+/// dials, so every child is given the container's values at each start, and no
+/// deployment revision holds one: one place says how this container reaches
+/// its databases, and changing or removing the line there changes all 3.
 pub(crate) const SHARED_TLS: [&str; 3] = [
     "ORDO_TLS_KEY_EXCHANGE",
     "ORDO_PG_SSLMODE",
@@ -125,8 +124,8 @@ pub struct Split {
     pub console: Spec,
     /// The identity wiring the door and the console read.
     pub wiring: BTreeMap<String, String>,
-    /// The container's values of the settings every child shares, for a
-    /// deployment whose revision sets none.
+    /// The container's values of the settings every child shares, for
+    /// the deployment.
     pub shared_tls: BTreeMap<String, String>,
     pub filled: Vec<Filled>,
     /// What the deployment owner should know: a file the supervisor could

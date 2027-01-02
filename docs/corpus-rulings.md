@@ -13094,3 +13094,11 @@ Task `built-in-op-answers-2-medium-and`.
 5. "The app developer cannot close 5 of these ops today (admission, origins, touches, version, recovery policy). Should the access template be able to?" The owner: "Yes"
 
 The lead's account, not the owner's words: "Okay" on 3 is read as agreement with the recommendation. On 4, the value in force and the range a tenant may choose within stay visible. On 5, the default stays as today.
+
+## First-password tickets: no limit on issuing, count the "taken" answers (2027-01-02)
+
+Task `built-in-op-answers-2-medium-and`, ask 7: "A tenant admin can issue any number of first-password tickets, and each ticket can test 1 identifier. Limit tickets issued per admin per hour, as a setting?"
+
+The owner, in chat: "hmmmm... I'm thinking of a situation where a company is issuing 1st time credentials for their whole teams - maybe thousands.... But they're likely to have SSO of some sort". The lead then changed its recommendation to: no limit on issuing tickets; keep counting "taken" answers per admin (built in PR 338: after 50 in an hour each ticket gets 1 try); accept that an admin can still learn about 1 identifier per ticket, each one logged. The owner: "Okay make that ruling and finish it up"
+
+The lead's account, not the owner's words: an honest company issues thousands of tickets and almost never hits a taken identifier, so issuing is the wrong thing to count. A company with SSO uses no tickets. Nothing more is built for this ask.

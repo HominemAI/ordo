@@ -575,6 +575,14 @@ encrypted. The first connection to another machine that is not encrypted is
 logged once for each server, with the setting to change. A socket is not
 logged, nor a host whose every address is loopback.
 
+`/metrics` has two series for it. Neither names a server or a tenant:
+
+- `ordo_postgres_unencrypted_servers{on_this_machine}`: how many servers are
+  on that list now. Alert when `on_this_machine="false"` is above 0.
+- `ordo_postgres_tls_refused_total{kind}`: connections refused for a TLS
+  reason. `kind` is `no_tls_offered`, `handshake_failed`,
+  `certificate_not_verified`, `host_name_mismatch` or `no_channel_binding`.
+
 **When you upgrade to this version:**
 
 - **A Postgres without TLS is refused.** Earlier versions never used TLS and

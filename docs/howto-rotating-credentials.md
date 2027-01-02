@@ -64,7 +64,7 @@ docker compose -f docker/compose.one.yml restart ordo
 
 ## Identity service signing key
 
-No restart. With the default settings the old key is refused after 695 s, on the conditions below.
+No restart. With the default settings the old key is refused after about 17 s, and 105 s at the latest, on the conditions below.
 
 - **What.** The key that signs tokens for deployment people and machine keys.
 - **Where.** The identity service's database, sealed with `identity.key`.
@@ -84,14 +84,14 @@ docker compose -f docker/compose.one.yml exec -u 65531 \
 - **How long `--now` takes.**
   - Identity service replicas: a second or 2. A replica that missed the notice reads the keys again within `ORDO_IDENTITY_KEY_REREAD_SECS` (30 s), or 60 s if that read is slow.
   - A replica that cannot read the keys: it stops signing and publishing after `ORDO_IDENTITY_KEY_MAX_AGE_SECS` (90 s). It answers 503 until it reads them again.
-  - Doors and consoles: up to 605 s more. They fetch every 600 s (`ORDO_IDENTITY_REFRESH_SECS` on the door, `ORDO_CONSOLE_IDENTITY_REFRESH_SECS` on the console), and a fetch may take 5 s.
-  - Apps that sign people in through this service: up to 600 s.
-- **The command prints the total** (695 s). It holds only if:
+  - Doors and consoles: up to 15 s more. They ask every 10 s whether the key set changed (`ORDO_IDENTITY_KEY_CHECK_SECS` on the door, `ORDO_CONSOLE_IDENTITY_KEY_CHECK_SECS` on the console), and a call may take 5 s.
+  - Apps that sign people in through this service: they are told not to cache the key set. One that ignores that keeps its own schedule.
+- **The command prints the totals**: about 17 s, and 105 s at the latest if a replica is cut off from its database. They hold only if:
   - Every replica and the command have the same settings.
-  - Every door and console has the default refresh and reaches the service.
+  - Every door and console has the default check period and reaches the service.
 - **It does not hold when:**
-  - A caching proxy sits in front of the service. Add up to 600 s.
-  - A door or console gets no key set. It keeps the old one until a fetch works.
+  - A caching proxy sits in front of the service and ignores `no-cache`. Add its cache time.
+  - A door or console gets no answer. It keeps the old key set until a check works.
   - `ORDO_IDENTITY_KEY_MAX_AGE_SECS` is 0. A replica cut off from its database keeps using the old key. Stop it.
 - **Stops working.** Every token signed by the old key. Nobody has to sign in again.
 - **Keeps working.** Sign-in sessions at the identity service. See [CLI and console sessions](#cli-and-console-sessions).

@@ -44,8 +44,6 @@ use crate::people::Actor;
 use crate::sessions::Lifetimes;
 use crate::store::{dep, Store};
 
-/// The JWKS's cache life: what a verifier may hold it for (4.2).
-pub const JWKS_MAX_AGE_SECS: u64 = 600;
 /// How often the service checks for a due rotation, retirement or
 /// checkpoint.
 pub const TICK_SECS: u64 = 60;

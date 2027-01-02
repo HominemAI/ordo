@@ -307,7 +307,7 @@ impl H {
             .call("GET", "/.well-known/jwks.json", &[], Value::Null)
             .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers["cache-control"], "max-age=600");
+        assert_eq!(headers["cache-control"], "no-cache");
         Jwks::parse(v.to_string().as_bytes()).expect("a JWKS")
     }
 

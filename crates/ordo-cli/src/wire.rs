@@ -454,10 +454,15 @@ pub async fn apply_over_the_wire(
             match (wait, crate::deployment::served_version(&report)) {
                 (Some(limit), Some(version)) => {
                     let ask = format!("/health/deploy?version={version}");
+                    // Signed, so the door names the nodes to the deployment
+                    // owner. Read after the apply, which may have renewed
+                    // the token. Without one the answer is the anonymous one.
+                    let reader = self::token(flags).await.ok();
+                    let reader = reader.as_deref();
                     // A door that has no `/health/deploy` (one built before it,
                     // or a test door without it) cannot say when it serves the
                     // version, so there is nothing to wait on.
-                    if let Err(e) = get(host, &ask).await {
+                    if let Err(e) = get(host, flags, &ask, reader).await {
                         if e.status() == Some(404) {
                             return Outcome::ok(
                             out + "waited   not at all: this door has no /health/deploy, so it cannot say when it serves the version\n",
@@ -467,7 +472,9 @@ pub async fn apply_over_the_wire(
                     match crate::deploy_wait::until_served(&version, limit, || {
                         let ask = ask.clone();
                         async move {
-                            let body = get(host, &ask).await.map_err(|e| match e.status() {
+                            let body = get(host, flags, &ask, reader).await.map_err(|e| match e
+                                .status()
+                            {
                                 Some(status) if e.answered() => {
                                     format!("{} answered {status}", host.url(&ask))
                                 }
@@ -489,11 +496,16 @@ pub async fn apply_over_the_wire(
     }
 }
 
-/// A plain GET with no credential, for `/health/deploy`.
-async fn get(host: &Host, path: &str) -> Result<Value, DoorError> {
-    host.client()
-        .send(host.request(DoorRequest::get(path)))
-        .await
+/// `GET /health/deploy`, with the caller's token when there is one.
+async fn get(
+    host: &Host,
+    flags: &Flags,
+    path: &str,
+    token: Option<&str>,
+) -> Result<Value, DoorError> {
+    let mut asked = DoorRequest::get(path);
+    asked.bearer = token;
+    send_signed(flags, host.client(), host.request(asked)).await
 }
 
 /// What to do about a door refusal, for the classes a person signed in
@@ -1676,7 +1688,8 @@ mod tests {
         });
         let mut host = Host::parse(&format!("http://{addr}")).unwrap();
         host.timeout = Some(Duration::from_secs(1));
-        let e = get(&host, "/health/deep").await.unwrap_err();
+        let asked = host.request(DoorRequest::get("/health/deep"));
+        let e = host.client().send(asked).await.unwrap_err();
         assert!(matches!(e, DoorError::TimedOut { secs: 1, .. }), "{e}");
         let out = door_failure(&e);
         assert!(

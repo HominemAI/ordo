@@ -209,3 +209,34 @@ fn branch_refuses_the_flags_it_cannot_take_and_a_missing_door() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A running door that tells this caller only whether it has settled, as it
+/// tells an anonymous one: the apply must not read that as 0 nodes. One
+/// that takes the caller's token names them, and the apply counts them.
+#[test]
+fn a_health_answer_with_no_nodes_is_not_read_as_no_node_running() {
+    let dir = temp("served");
+    let file = dir.join("notes.ordo");
+    std::fs::write(&file, SOURCE).unwrap();
+    for knows_the_caller in [false, true] {
+        let door = serve(move |c| {
+            if !c.path.starts_with("/health/deploy") {
+                return row(report(&[]));
+            }
+            let mut body = json!({ "status": "settled", "settled": true });
+            if knows_the_caller && c.bearer.as_deref() == Some("t") {
+                body["nodes"] = json!([{ "node": "a" }, { "node": "b" }]);
+            }
+            (200, body)
+        });
+        let out = apply(&door, &file, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        assert!(!out.report.contains("no node is running"), "{}", out.report);
+        let said = if knows_the_caller {
+            "on 2 node(s)"
+        } else {
+            "did not say how many nodes run"
+        };
+        assert!(out.report.contains(said), "{}", out.report);
+    }
+}

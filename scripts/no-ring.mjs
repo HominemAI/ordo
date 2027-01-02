@@ -6,7 +6,8 @@
 // lists `ring`, as an optional dependency of `rustls-webpki`, so the lock
 // file cannot answer. `cargo tree` can: it resolves features.
 //
-// Compiles nothing, about half a second.
+// With every feature of every workspace crate on, so one that is off by
+// default is checked too. Compiles nothing, about half a second.
 //
 //   node scripts/no-ring.mjs     check, exit 1 on a refusal
 
@@ -38,7 +39,7 @@ export function ringRefusal({ status, stdout, stderr }) {
 function main() {
   const run = spawnSync(
     'cargo',
-    ['tree', '-i', 'ring', '--workspace', '--locked', '-e', 'features,all', '--target', 'all'],
+    ['tree', '-i', 'ring', '--workspace', '--all-features', '--locked', '-e', 'features,all', '--target', 'all'],
     { cwd: join(dirname(fileURLToPath(import.meta.url)), '..'), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
   );
   if (run.error) throw run.error;

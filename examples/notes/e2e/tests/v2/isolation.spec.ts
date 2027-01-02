@@ -33,12 +33,16 @@ async function opened(a: Pick<Actor, 'page' | 'headers'>) {
  * Erasing does not remove the tenant's database, which the next deploy's
  * catch-up still visits, so this file keeps its tenant count down by
  * sharing Ada and Bo across its tests (the worker fixtures below).
+ *
+ * It uses the page as the tests left it: a touch needs the page's origin and
+ * a token, both of which are there. It loads nothing, because it runs after
+ * the last test, where Playwright keeps no trace and `expect` no longer has
+ * the config's timeout (it falls back to 5 s).
  */
 async function erase(a: Actor) {
   const space = a.headers['X-Ordo-Space'];
   const token = (a.headers.Authorization ?? '').replace(/^Bearer /, '');
   expect(space && token, 'the person has a tenant and a session to erase it with').toBeTruthy();
-  await opened(a);
   const fresh = await touch(a.page, token);
   const erased = await a.context.request.delete(`${stack().door}/op/std.space.delete`, {
     headers: { ...a.headers, Authorization: `Bearer ${fresh}`, 'Idempotency-Key': unique('erase-') },

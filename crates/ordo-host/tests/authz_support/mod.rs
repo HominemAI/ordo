@@ -11,6 +11,7 @@
 pub mod actors;
 pub mod catalog;
 pub mod identity;
+pub mod internals;
 pub mod policy;
 pub mod routes;
 #[path = "../test_ports/mod.rs"]
@@ -249,6 +250,32 @@ pub struct Deployment {
 /// A `begin` builds the redirect without calling the provider, so no
 /// stand-in server is needed for the rows that stop there.
 pub const OUTSIDE_RETURN: &str = "http://localhost:4981";
+
+/// What the ops that wait for a setting need to be served: export and
+/// import directories, a checkpoint signer, and buckets a tenant attaches.
+pub fn every_op_served(db: &str) -> Vec<(&'static str, String)> {
+    let dir = |what: &str| {
+        let path =
+            std::env::temp_dir().join(format!("ordo-authz-{what}-{db}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("a directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        }
+        path.to_str().expect("utf-8 path").to_string()
+    };
+    vec![
+        ("ORDO_EXIT_BUNDLE_DIR", dir("exit")),
+        ("ORDO_IMPORT_BUNDLE_DIR", dir("import")),
+        ("ORDO_CHECKPOINT_KEY", "42".repeat(32)),
+        ("ORDO_CHECKPOINT_KEY_ID", "matrix-checkpoint".to_string()),
+        ("ORDO_TENANT_CREDENTIALS", "dir".to_string()),
+        ("ORDO_TENANT_CREDENTIALS_DIR", dir("credentials")),
+        ("ORDO_BLOB_ROUTING", "attached".to_string()),
+        ("ORDO_SHARE_LINK_TENANT_LIFETIME", "on".to_string()),
+    ]
+}
 
 impl Deployment {
     pub async fn boot(db: &str) -> Deployment {

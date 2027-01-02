@@ -325,15 +325,16 @@ deployment owner to lower `ORDO_SHARE_LINK_PASSWORD_MIN_LENGTH_LIMIT`.
 The value in force is the tenant's, else yours, else the deployment's. A
 tenant chooses inside your range, or inside the deployment's limits when you
 set none. A value outside is refused, `link_password_limit_out_of_range`,
-naming the range and who sets it. `default` clears a value and `none` a
+naming the range. `default` clears a value and `none` a
 range. `tries` takes a number or `off` (stored and answered as 0). A range
 that starts above 0, such as `triesRange=2-10`, stops tenants turning the
-lock off. Each setter answers the values in force, where each came from, and
-the range a tenant may choose from.
+lock off. Each setter answers the values in force and the range a
+tenant may choose from. Yours also says which layer each came from.
 
 To stop tenants changing their own, close the op in the access template:
 `ORDO_ACCESS_TEMPLATE="std.space.setLinkPasswordLimits="`. The owner is then
-told which line opens it, as with `std.space.setSessionPolicy`.
+told the app developer closed it, as with `std.space.setSessionPolicy`. Write
+`=owner` in that line to open it again.
 
 ### Opening one, as the reader
 

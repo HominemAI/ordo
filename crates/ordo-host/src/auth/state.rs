@@ -422,6 +422,11 @@ impl AuthState {
         self.enrolment.get()
     }
 
+    /// The tickets, for the sweep.
+    pub fn tickets(&self) -> Option<Arc<crate::tickets::Tickets>> {
+        self.enrolment()?.tickets.clone()
+    }
+
     /// Give the state the typed passkey provider.
     pub fn with_passkey(mut self, passkey: Arc<ordo_identity::PasskeyProvider>) -> AuthState {
         self.passkey = Some(passkey);

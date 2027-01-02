@@ -1722,7 +1722,8 @@ fn password_change_required() -> Response {
 ///
 /// A ticket that is unknown, spent, expired, malformed or for something else
 /// is the one refusal. An identifier that is already taken is told to the
-/// holder of a valid ticket only, and does not spend it.
+/// holder of a valid ticket only, and as often as the ticket allows
+/// (`ORDO_PASSWORD_TICKET_TRIES`): the last try spends it.
 pub async fn password_redeem(
     State(auth): State<Option<SharedAuth>>,
     Json(body): Json<Value>,
@@ -1748,11 +1749,27 @@ pub async fn password_redeem(
         .await
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(RedeemError::IdentifierTaken) => {
-            auth.record_refusal("auth.password.redeem", "identifier-taken", now);
+        Err(RedeemError::IdentifierTaken(tried)) => {
+            auth.record_refusal(
+                "auth.password.redeem",
+                &format!(
+                    "identifier-taken: ticket issued-by={} space={} tries-left={}",
+                    tried.issued_by,
+                    tried.space.as_deref().unwrap_or("-"),
+                    tried.left
+                ),
+                now,
+            );
+            let next = match tried.left {
+                0 => "that was the ticket's last try and it is now spent. Ask whoever gave you \
+                      the ticket for a new one (an owner of the space issues it)"
+                    .to_string(),
+                1 => "choose another. The ticket is not spent and has 1 try left".to_string(),
+                n => format!("choose another. The ticket is not spent and has {n} tries left"),
+            };
             EdgeError::new(
                 EdgeCode::IdentifierTaken,
-                "that identifier is taken; choose another, the ticket is not spent",
+                format!("that identifier is taken; {next}"),
             )
             .into_response()
         }

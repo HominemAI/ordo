@@ -422,7 +422,10 @@ keys objects `<space>/<hex handle>` and the export builds the readable
 layout from the `$blobref` rows, which carry the entity and the field.
 Delivering the bundle to a caller (a presigned URL, a stream, a CLI
 `--into`) also remains: the op writes to a deployment-configured directory
-and returns the path.
+and returns the bundle's name there (`bundle`, such as `0001`), not the
+server's path. The bundle is at `ORDO_EXIT_BUNDLE_DIR/<space>/<bundle>`, and
+`std.deployment.backups` gives the deployment owner the whole path as
+`location`.
 
 ---
 

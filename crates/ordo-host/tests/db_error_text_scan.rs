@@ -641,3 +641,136 @@ fn the_typed_store_sites_stay_typed() {
         over.join("\n")
     );
 }
+
+/// An op's error built around a lower failure's text says whose words they
+/// are (owner, 2027-01-02): `ExecError::of_store(&e, ..)`, or
+/// `.with_words(..)`, so the one strip at the edge
+/// (`ordo_api::error::caller_safe`) decides and never guesses. Read over the
+/// crates whose code answers ops; what is left is listed with its reason, and
+/// only shrinks.
+#[test]
+fn an_op_error_that_quotes_a_failure_says_whose_words() {
+    const LEFT: &[(&str, usize, &str)] = &[
+        (
+            "ordo-host/src/bucket_ops.rs",
+            4,
+            "the caller's own endpoint, prefix and target; a probe's closed answer",
+        ),
+        (
+            "ordo-host/src/evolution_ops/deploy_ops.rs",
+            2,
+            "a program's parse, for the deployment owner",
+        ),
+        (
+            "ordo-host/src/tenant_ops/exit_ops.rs",
+            3,
+            "a program's compile errors",
+        ),
+        (
+            "ordo-signin/src/contact_email.rs",
+            1,
+            "a setting's own sentence",
+        ),
+        (
+            "ordo-secstream/src/attest_ops.rs",
+            6,
+            "a setting's parse, a confirmation's sentence",
+        ),
+        (
+            "ordo-peer/src/grant_keys.rs",
+            1,
+            "its store case is marked above it",
+        ),
+        (
+            "ordo-evolution/src/evolve.rs",
+            1,
+            "the deployment owner's op",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut met = 0;
+    for (file, body) in sources() {
+        let answers_ops = [
+            "ordo-host/",
+            "ordo-signin/",
+            "ordo-secstream/",
+            "ordo-peer/",
+            "ordo-evolution/",
+        ];
+        if !answers_ops.iter().any(|c| file.starts_with(c)) {
+            continue;
+        }
+        let found = unmarked(&code_lines(&body).join("\n"));
+        let may = LEFT.iter().find(|(f, _, _)| *f == file).map_or(0, |l| l.1);
+        met += usize::from(may > 0);
+        if found.len() != may {
+            wrong.push(format!(
+                "{file}: {} found, {may} listed: {found:#?}",
+                found.len()
+            ));
+        }
+    }
+    assert_eq!(
+        met,
+        LEFT.len(),
+        "a listed file is gone; take it off the list"
+    );
+    assert!(
+        wrong.is_empty(),
+        "an op's error quotes a failure without saying whose words they are; use \
+         `ExecError::of_store(&e, code, text)` or `.with_words(..)`:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Each `ExecError::{new, internal, of_fault}(..)` whose arguments quote a
+/// caught error and that no `.with_words(` follows.
+fn unmarked(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for call in ["new(", "internal(", "of_fault("] {
+        let call = format!("ExecError::{call}");
+        for (at, _) in code.match_indices(&call) {
+            let from = at + call.len();
+            let mut depth = 1usize;
+            let Some(len) = code[from..].find(|c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            }) else {
+                continue;
+            };
+            let args = &code[from..from + len];
+            let quotes = [
+                "{e}",
+                "{err}",
+                "(e.to_string()",
+                " e.to_string()",
+                "err.to_string()",
+            ]
+            .iter()
+            .any(|q| args.contains(q))
+                || args.starts_with("e.to_string()");
+            let marked = code[from + len + 1..]
+                .trim_start()
+                .starts_with(".with_words(");
+            if quotes && !marked {
+                out.push(args.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_scan_sees_an_unmarked_quote() {
+    let hit = needle(&["ExecError::", "internal(format!(\"x: {e}\"))"]);
+    assert_eq!(unmarked(&hit).len(), 1);
+    assert_eq!(unmarked(&format!("{hit}\n    .with_words(w)")).len(), 0);
+    assert_eq!(
+        unmarked(&needle(&["ExecError::", "internal(\"x\")"])).len(),
+        0
+    );
+}

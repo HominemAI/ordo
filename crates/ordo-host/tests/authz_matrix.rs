@@ -16,10 +16,19 @@
 //! - **Header variations** ([`header_cells`]): one op, with `X-Ordo-Space`
 //!   naming the other tenant, a foreign `Origin`, a missing bearer, a
 //!   garbled bearer, and a bearer from another deployment's key.
+//! - **Another space** ([`other_space_cells`]): every op again, by the owner
+//!   of one tenant naming the other's. The door's one refusal, each time.
+//! - **Driven** ([`driven_cells`]): every op run for real by an owner, a
+//!   manager and a viewer, with parameters that name nobody, another
+//!   tenant's people, and text a store must quote.
 //! - **Rows** ([`ROWS`]): hand-written attack requests built from actors and
-//!   objects, each with a safe answer. The extension point for a pen
-//!   tester's catalog; empty today, and the format is in `rows.rs` once
-//!   there is one to replay.
+//!   objects, each with a safe answer, and the pen tester's catalog
+//!   (`authz_support/catalog.rs`).
+//!
+//! **No internals** (owner, 2027-01-02): every answer of the op, route,
+//! other-space and driven cells is read for what the deployment keeps to
+//! itself (`authz_support/internals.rs`), unless the caller is the
+//! deployment owner.
 //!
 //! Every cell names its expected outcome ([`policy::Expect`]) and a mark
 //! ([`policy::Mark`]): `Holds` for documented behaviour, `KnownDefect` for a
@@ -34,14 +43,15 @@
 //! ops the program and platform serve. A route or op with no policy fails
 //! the suite, so a new one cannot ship untested.
 //!
-//! It boots one deployment and builds the world once (~20 s) and runs in
-//! about 40 s, so it is `#[ignore]` and CI runs it by name
+//! It boots one deployment and builds the world once (~35 s) and runs in
+//! about 2 minutes, so it is `#[ignore]` and CI runs it by name
 //! (`scripts/authz-matrix.sh`). Needs its own Postgres cluster
 //! (`ORDO_PGDATA=$HOME/.ordo-pg/authz-matrix`, see the script).
 
 mod authz_support;
 
 use authz_support::actors::{self, World};
+use authz_support::internals::{self, Internals};
 use authz_support::policy::{self, Expect, Mark};
 use authz_support::{routes, Answer, Deployment, FOREIGN, PAGE};
 use serde_json::json;
@@ -80,9 +90,24 @@ struct Verdict {
     surprises: Vec<String>,
     defects: std::collections::BTreeMap<String, Vec<String>>,
     questions: std::collections::BTreeMap<String, Vec<String>>,
+    /// Answers that carry the deployment's internals.
+    leaks: Vec<String>,
+    /// Ops a narrow caller may call that no fill got to work for them, each
+    /// with what it answered: their real refusals went unread.
+    not_reached: Vec<String>,
+    /// How many were reached.
+    reached: usize,
+    /// The narrow callers' cells, and how many stopped short of the op.
+    cells_narrow: usize,
+    cells_short: usize,
 }
 
 impl Verdict {
+    fn read(&mut self, what: &str, leaks: Vec<String>) {
+        self.leaks
+            .extend(leaks.into_iter().map(|l| format!("{what}: {l}")));
+    }
+
     fn judge(&mut self, cell: Cell) {
         self.cells += 1;
         let ok = cell.matches();
@@ -123,7 +148,7 @@ impl Verdict {
 }
 
 /// Every op the door may serve, probed by every actor in its own space.
-fn op_cells(d: &Deployment, w: &World, v: &mut Verdict) {
+fn op_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
     let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
     for (op, kind) in routes::ops(&program) {
         let (_, method) = ordo_api::router::method_for(kind);
@@ -141,8 +166,11 @@ fn op_cells(d: &Deployment, w: &World, v: &mut Verdict) {
                 let answer =
                     actors::op(d, space, &token, method, &op, &json!({"zzAuthzProbe": "1"}));
                 let (expect, mark) = policy::expect_op_in(&op, kind, actor, space);
+                let what = format!("op {op} [{actor}] in {space}");
+                v.read(&what, hidden.leaks(actor, space, "", &answer));
+                v.read(&what, internals::layers_told(actor, &op, &answer));
                 v.judge(Cell {
-                    what: format!("op {op} [{actor}] in {space}"),
+                    what,
                     expect,
                     mark,
                     answer,
@@ -152,8 +180,235 @@ fn op_cells(d: &Deployment, w: &World, v: &mut Verdict) {
     }
 }
 
+/// Every op, by the owner of one tenant naming the other's: no op answers a
+/// caller from another space, and none says more than the door's one refusal.
+fn other_space_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
+    let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
+    for (op, kind) in routes::ops(&program) {
+        let (_, method) = ordo_api::router::method_for(kind);
+        for (actor, theirs) in [("owner", "T2"), ("t2_owner", "T1")] {
+            let a = w.actor(actor);
+            let space = w.var(theirs);
+            let token = a.token.clone().unwrap_or_default();
+            let answer = actors::op(d, space, &token, method, &op, &json!({"zzAuthzProbe": "1"}));
+            let what = format!("op {op} [{actor}] in another space");
+            v.read(&what, hidden.leaks(actor, &a.space, space, &answer));
+            v.read(&what, internals::layers_told(actor, &op, &answer));
+            v.judge(Cell {
+                what,
+                expect: Expect::Denied,
+                mark: Mark::Holds,
+                answer,
+            });
+        }
+    }
+}
+
+/// The tenant ops no fill gets past their first lookup, and why. Printed by
+/// every run. Their refusals are read all the same.
+const NOT_DRIVEN: &[(&str, &str)] = &[];
+
+/// Every op run for real, for what its answer and its refusals say. Run
+/// last: some of these land and change the tenant.
+///
+/// A cell is judged only for internals: other suites say what each op does.
+/// So the sweep cannot go quiet, each op must also be shown to have run:
+///
+/// - An op of the deployment's own refuses a tenant's owner in one sentence,
+///   the same whatever the parameters say, so it read none of them.
+/// - Any other op the owner may call must, for one fill, succeed or refuse
+///   with something other than the door's refusal, the parameter check's or
+///   `not_found`. One that does not is in [`NOT_DRIVEN`] with its reason.
+fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
+    let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
+    let mut answers = std::collections::BTreeMap::<String, usize>::new();
+    let shape = [
+        "400/bound_violation",
+        "400/invalid_param",
+        "400/param_type_mismatch",
+    ];
+    let olga = &w.people["olga"];
+    // A session kept since the world was built may be past its touch.
+    let owner = actors::step_up(d, &olga.device, &olga.token);
+    for op in internals::specs(&program) {
+        let (_, method) = ordo_api::router::method_for(op.kind);
+        let mut saw = Vec::new();
+        let mut last = String::new();
+        let mut told = std::collections::BTreeSet::new();
+        for actor in ["viewer", "manager", "owner"] {
+            let a = w.actor(actor);
+            let token = match actor {
+                "owner" => owner.clone(),
+                _ => a.token.clone().unwrap_or_default(),
+            };
+            for fill in internals::FILLS {
+                let mut params = internals::params(&op, *fill, w);
+                if actor == "owner" && matches!(fill, internals::Fill::Own) {
+                    internals::name_real_ones(d, w, olga, &owner, &op, &mut params);
+                }
+                let answer = actors::op(d, &a.space, &token, method, &op.name, &params);
+                let what = format!("driven {} [{actor}] {fill:?}", op.name);
+                let sent = params.to_string();
+                v.read(&what, hidden.leaks(actor, &a.space, &sent, &answer));
+                v.read(&what, internals::layers_told(actor, &op.name, &answer));
+                *answers
+                    .entry(format!("{} {}", answer.status, answer.code()))
+                    .or_default() += 1;
+                if answer.status >= 500 {
+                    eprintln!("{what}: {} {}", answer.status, answer.text());
+                }
+                if actor == "owner" {
+                    v.surprises.extend(internals::kept_back(&op.name, &answer));
+                    last = answer.text();
+                    saw.push(format!("{}/{}", answer.status, answer.code()));
+                    if !shape.contains(&saw[saw.len() - 1].as_str()) {
+                        told.insert(format!("{} {}", answer.status, answer.text()));
+                    }
+                }
+                v.cells += 1;
+            }
+        }
+        let class = policy::op_class(&op.name).expect("the guard checked every op has a class");
+        let (expect, _) = policy::expect_op_in(&op.name, op.kind, "owner", w.var("T1"));
+        if expect != Expect::Pass {
+            continue;
+        }
+        if policy::the_deployments_own(&op.name, class) {
+            if told.len() != 1 || saw.iter().any(|s| s.starts_with("200")) {
+                v.surprises.push(format!(
+                    "driven {}: the deployment's own op answers a tenant's owner more than one \
+                     refusal: {told:?}",
+                    op.name
+                ));
+            }
+            continue;
+        }
+        let door = [
+            "0/",
+            "403/access_denied",
+            "403/presence_required",
+            "404/not_found",
+        ];
+        let quiet = saw
+            .iter()
+            .all(|s| door.contains(&s.as_str()) || shape.contains(&s.as_str()));
+        match NOT_DRIVEN.iter().find(|(name, _)| *name == op.name) {
+            Some((name, why)) if quiet => eprintln!("not driven: {name}: {why}"),
+            Some((name, _)) => v.surprises.push(format!(
+                "driven {name}: it ran, saw {saw:?}; take it off `NOT_DRIVEN`"
+            )),
+            None if quiet => v.surprises.push(format!(
+                "driven {}: no fill reached its work, saw {saw:?}, the last {last}. Give it a real object in \
+                 `internals::name_real_ones`, or name it in `NOT_DRIVEN` with the reason",
+                op.name
+            )),
+            None => {}
+        }
+    }
+    eprintln!("driven cells by answer: {answers:#?}");
+}
+
+/// The callers who hold less than a seat, and where they call: each runs
+/// every op the door admits them to, with every fill. An own fill names what
+/// was shared, and must be answered, so the cells cannot go quiet.
+fn narrow_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
+    let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
+    for op in internals::specs(&program) {
+        let (_, method) = ordo_api::router::method_for(op.kind);
+        for actor in ["guest", "link", "link_password", "agent", "anonymous"] {
+            let a = w.actor(actor);
+            let (space, admitted) = if actor == "anonymous" {
+                // The public path serves the deployment's own space only.
+                let public = op.public != ordo_api::PublicMode::default();
+                (authz_support::HOME, public)
+            } else {
+                let (expect, _) = policy::expect_op_in(&op.name, op.kind, actor, &a.space);
+                (a.space.as_str(), expect == Expect::Pass)
+            };
+            if !admitted {
+                continue;
+            }
+            let token = a.token.clone().unwrap_or_default();
+            let mut saw = Vec::new();
+            for fill in internals::FILLS {
+                let mut params = internals::params(&op, *fill, w);
+                if matches!(fill, internals::Fill::Own) && params.get("id").is_some() {
+                    params["id"] = json!(w.var(match actor {
+                        "guest" => "NOTE_SHARED",
+                        "agent" => "NOTE_A",
+                        _ => "NOTE_LINKED",
+                    }));
+                }
+                let answer = actors::op(d, space, &token, method, &op.name, &params);
+                let what = format!("driven {} [{actor}] {fill:?}", op.name);
+                v.read(
+                    &what,
+                    hidden.leaks(actor, space, &params.to_string(), &answer),
+                );
+                v.read(&what, internals::layers_told(actor, &op.name, &answer));
+                v.cells += 1;
+                let door = ["access_denied", "unauthenticated", "token_missing"];
+                if matches!(fill, internals::Fill::Own)
+                    && (answer.status == 401 || door.contains(&answer.code().as_str()))
+                {
+                    v.surprises.push(format!(
+                        "{what}: the door admits this caller and did not run the op, saw {} {}",
+                        answer.status,
+                        answer.text()
+                    ));
+                }
+                saw.push(format!("{}/{}", answer.status, answer.code()));
+            }
+            // A 400 or a 404 says something of the request and nothing of
+            // the caller, and a 401 or a 403 is the door's.
+            let short = |s: &&String| ["400", "401", "403", "404"].contains(&&s[..3]);
+            let stopped = saw.iter().filter(short).count();
+            v.cells_short += stopped;
+            v.cells_narrow += saw.len();
+            if stopped == saw.len() {
+                v.not_reached
+                    .push(format!("{} [{actor}]: {saw:?}", op.name));
+            } else {
+                v.reached += 1;
+            }
+        }
+    }
+}
+
+/// The deployment owner, as a person and as a machine key with the
+/// deployment's grant, still reads every field the sweep finds nobody else
+/// told. A machine key has no tenant, so it asks in the home space.
+fn owner_cells(d: &Deployment, w: &World, v: &mut Verdict) {
+    let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
+    let specs = internals::specs(&program);
+    for name in internals::layered() {
+        let op = specs.iter().find(|s| s.name == name).expect("an op's spec");
+        let (_, method) = ordo_api::router::method_for(op.kind);
+        for actor in ["deployment_admin", "machine_key"] {
+            let token = w.actor(actor).token.clone().unwrap_or_default();
+            let mut saw = Vec::new();
+            let mut told = None;
+            for fill in internals::FILLS {
+                let params = internals::params(op, *fill, w);
+                let answer = actors::op(d, authz_support::HOME, &token, method, name, &params);
+                v.cells += 1;
+                told = told.or(internals::left_out(name, &answer));
+                saw.push(format!("{} {}", answer.status, answer.text()));
+            }
+            let known = internals::NOT_ANSWERED.iter().find(|(n, _)| *n == name);
+            match (told, known) {
+                (Some(missing), None) if missing.is_empty() => {}
+                (None, Some((_, why))) => eprintln!("not answered: {name} [{actor}]: {why}"),
+                (told, _) => v.surprises.push(format!(
+                    "{name} [{actor}]: the deployment owner is not told {told:?}; saw {saw:#?}"
+                )),
+            }
+        }
+    }
+}
+
 /// Every mounted route other than the op door, probed by every actor.
-fn route_cells(d: &Deployment, w: &World, v: &mut Verdict) {
+fn route_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
     for r in routes::mounted() {
         if r.path == "/op/{name}" {
             continue;
@@ -186,8 +441,10 @@ fn route_cells(d: &Deployment, w: &World, v: &mut Verdict) {
             };
             let answer = d.raw(&method, &path, &headers, body);
             let (expect, mark) = policy::expect_route(&r.method, &r.path, actor);
+            let what = format!("{} {} [{actor}]", r.method, r.path);
+            v.read(&what, hidden.leaks(actor, &a.space, &path, &answer));
             v.judge(Cell {
-                what: format!("{} {} [{actor}]", r.method, r.path),
+                what,
                 expect,
                 mark,
                 answer,
@@ -275,7 +532,8 @@ async fn authorization_matrix() {
     // The identity service's keys, ahead of the boot: the door fetches them
     // when it starts.
     let issuer = authz_support::identity::Issuer::start();
-    let settings = issuer.settings();
+    let mut settings = issuer.settings();
+    settings.extend(authz_support::every_op_served("ordo_authz_matrix"));
     let extra: Vec<(&str, &str)> = settings.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let mut d = Deployment::boot_with("ordo_authz_matrix", &extra).await;
     let mut w = actors::build(&mut d, &issuer);
@@ -284,10 +542,27 @@ async fn authorization_matrix() {
 
     guard_every_route_and_op_is_in_the_policy(&w);
 
+    // An expired ticket, which the running host's own sweep removes.
+    let pool = ordo_exec::Pool::connect(authz_support::cfg(&d.db))
+        .await
+        .expect("pool");
+    let expired = r#""$ticket" WHERE "hash" = 'matrix-expired'"#;
+    pool.rows(
+        r#"INSERT INTO "$ticket" ("hash","purpose","issued_at","expires_at")
+           VALUES ('matrix-expired', 'password', 0, 1)"#,
+    )
+    .await
+    .expect("an expired ticket");
+
     let mut v = Verdict::default();
-    op_cells(&d, &w, &mut v);
-    route_cells(&d, &w, &mut v);
+    let hidden = Internals::of(&d, &w, &issuer);
+    hidden.sees_a_leak(w.var("T1"), w.var("T2"));
+    op_cells(&d, &w, &hidden, &mut v);
+    other_space_cells(&d, &w, &hidden, &mut v);
+    route_cells(&d, &w, &hidden, &mut v);
     header_cells(&d, &w, &mut v);
+
+    owner_cells(&d, &w, &mut v);
 
     // Rows: the extension point for replayed catalog attacks. Each row's
     // request is filled from the world and judged by its own `Expect`.
@@ -312,8 +587,32 @@ async fn authorization_matrix() {
         });
     }
 
+    narrow_cells(&d, &w, &hidden, &mut v);
+    driven_cells(&d, &w, &hidden, &mut v);
+
+    // The sweep runs each minute, and the cells take longer.
+    let left = pool.rows(&format!("SELECT 1 FROM {expired}")).await;
+    if !left.expect("the tickets").is_empty() {
+        v.surprises.push("an expired ticket was not swept".into());
+    }
+
     report(&v);
-    eprintln!("matrix: {} cells in {:?}", v.cells, t0.elapsed());
+    assert!(
+        v.leaks.is_empty(),
+        "{} answer(s) carry internals:\n{}",
+        v.leaks.len(),
+        v.leaks.join("\n")
+    );
+    eprintln!(
+        "matrix: {} cells in {:?}; narrow callers: {} ops reached, {} not; {} of \
+         their {} cells not reached",
+        v.cells,
+        t0.elapsed(),
+        v.reached,
+        v.not_reached.len(),
+        v.cells_short,
+        v.cells_narrow
+    );
     assert!(
         v.surprises.is_empty(),
         "{} surprise(s):\n{}",
@@ -324,6 +623,10 @@ async fn authorization_matrix() {
 
 fn report(v: &Verdict) {
     eprintln!("\n=== {} cells ===", v.cells);
+    eprintln!("\nNOT REACHED by a narrow caller:");
+    for op in &v.not_reached {
+        eprintln!("  {op}");
+    }
     if !v.defects.is_empty() {
         eprintln!("\nKNOWN_DEFECT:");
         for (id, cells) in &v.defects {
@@ -387,10 +690,8 @@ fn guard_every_route_and_op_is_in_the_policy(w: &World) {
     );
 }
 
-/// A row builds one request from the world. Empty today: the place a later
-/// session adds a pen tester's catalog entries (see this file's head and
-/// `rows.rs` once one exists). Each returns what `raw` needs plus its
-/// policy.
+/// A row builds one request from the world. Each returns what `raw` needs
+/// plus its policy.
 /// What a row returns: its name, method, path, headers, body, expected
 /// answer and mark.
 type Row = (

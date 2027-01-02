@@ -111,7 +111,7 @@ async fn nothing_exposed_means_a_tenant_changes_nothing() {
         assert_eq!(e.code, ErrorCode::TenantRefused, "{}", e.message);
         assert!(e.message.contains("exposed as none"), "{}", e.message);
         assert!(
-            e.message
+            e.to_string()
                 .contains(&format!("ordo touches expose {situation}")),
             "{}",
             e.message
@@ -271,7 +271,8 @@ async fn a_raise_only_exposure_refuses_a_lowering() {
     assert_eq!(e.code, ErrorCode::TenantRefused);
     assert!(e.message.contains("exposed as raise"), "{}", e.message);
     assert!(
-        e.message.contains("ordo touches expose membership lower"),
+        e.to_string()
+            .contains("ordo touches expose membership lower"),
         "{}",
         e.message
     );

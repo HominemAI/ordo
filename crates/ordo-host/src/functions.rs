@@ -1161,18 +1161,25 @@ impl CallerBlobs {
     }
 }
 
-/// The blob door's answer as the function sees it. The door's own words
-/// are kept as the cause.
+/// A refusal's words as function code may read them. Function code is a
+/// caller, and no envelope is built on its path, so the one strip runs here
+/// (owner, 2027-01-02).
+fn guest_words(message: &str, words: Words) -> String {
+    ordo_api::error::caller_safe(message, words).into_owned()
+}
+
+/// The blob door's answer as the function sees it. The door's words are
+/// kept as the cause ([`guest_words`]).
 fn blob_error(e: ordo_api::ApiError) -> BlobError {
     match e.code {
         ErrorCode::NotFound | ErrorCode::AccessDenied | ErrorCode::AccessGuard => {
             BlobError::NotFound
         }
         ErrorCode::ServerBusy | ErrorCode::SpaceUnavailable => BlobError::Unavailable {
-            cause: format!("{}: {}", e.code.as_str(), e.message),
+            cause: format!("{}: {}", e.code.as_str(), guest_words(&e.message, e.words)),
         },
         _ => BlobError::Failed {
-            cause: format!("{}: {}", e.code.as_str(), e.message),
+            cause: format!("{}: {}", e.code.as_str(), guest_words(&e.message, e.words)),
         },
     }
 }
@@ -1237,7 +1244,7 @@ impl OpGate {
         crate::pause::gate(&self.spaces, op, &self.space).map_err(|e| OpError::Refused {
             op: op.to_string(),
             code: e.code.as_str().to_string(),
-            message: e.message,
+            message: guest_words(&e.message, e.words),
             retry: false,
         })
     }
@@ -1290,14 +1297,14 @@ impl CallerOps {
 }
 
 /// The door's answer to an op call, as the function sees it. The door's
-/// class and words are kept.
+/// class is kept, and its words as any caller reads them ([`guest_words`]).
 fn op_error(op: &str, e: ordo_api::ApiError) -> OpError {
     match e.code {
         ErrorCode::AccessDenied => OpError::Denied { op: op.to_string() },
         code => OpError::Refused {
             op: op.to_string(),
             code: code.as_str().to_string(),
-            message: e.message,
+            message: guest_words(&e.message, e.words),
             retry: matches!(code, ErrorCode::ServerBusy | ErrorCode::SpaceUnavailable),
         },
     }
@@ -1370,7 +1377,7 @@ impl FnOps for WokenOps {
             op: op.to_string(),
             retry: matches!(e.code, ErrorCode::ServerBusy | ErrorCode::SpaceUnavailable),
             code: e.code.as_str().to_string(),
-            message: e.message,
+            message: guest_words(&e.message, e.words),
         };
         let bound = self
             .gate
@@ -2321,4 +2328,26 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// A function reads an op's refusal as any caller does: the database's
+    /// words are gone, the class and Ordo's own words are kept.
+    #[test]
+    fn an_ops_refusal_reaches_a_function_without_the_databases_words() {
+        let refusal = |message: &str, words| {
+            let e = ordo_api::ApiError::new(ErrorCode::SpaceUnavailable, message).with_words(words);
+            match op_error("addNote", e) {
+                OpError::Refused { code, message, .. } => (code, message),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (code, said) = refusal("relation \"notes\" is missing", Words::Database);
+        assert_eq!(code, ErrorCode::SpaceUnavailable.as_str());
+        assert_eq!(said, ordo_api::error::DATABASE_WORDS_HIDDEN);
+        assert_eq!(refusal("try at noon", Words::Own).1, "try at noon");
+    }
 }

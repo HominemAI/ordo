@@ -291,6 +291,7 @@ async fn a_passkey_ceremony_mints_a_token_that_passes_step_up() {
         AccessDecision::Allow {
             principal: principal.0.clone(),
             agent: None,
+            deployment: false,
         },
         "presence from the passkey satisfies the gated op"
     );

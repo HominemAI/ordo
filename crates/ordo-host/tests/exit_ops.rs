@@ -550,7 +550,13 @@ async fn an_owners_export_writes_a_bundle_and_reports_it() {
     assert_eq!(row["version"], "v_exit");
     assert_eq!(row["sealed"], "ciphertext");
 
-    let dir = std::path::Path::new(row["bundle"].as_str().expect("a bundle path"));
+    // The bundle's name under the space's own directory, never the server's
+    // path to it (owner, 2027-01-02).
+    assert_eq!(row["bundle"], "0001");
+    let server_path = h.bundles.display().to_string();
+    assert!(!body.to_string().contains(&server_path), "{body}");
+    let space_dir = h.bundles.join(DEFAULT_SPACE);
+    let dir = space_dir.join(row["bundle"].as_str().expect("a bundle name"));
     for member in row["members"].as_array().expect("members") {
         let name = member.as_str().expect("a name");
         assert!(
@@ -570,12 +576,11 @@ async fn an_owners_export_writes_a_bundle_and_reports_it() {
     // the one time it is not is the time somebody is still reading the
     // older one.
     let (_, second) = export(&h.state, Some(&token(OWNER, Some(NOW)))).await;
-    let other = second["rows"][0]["bundle"].as_str().expect("a path");
+    let other = second["rows"][0]["bundle"].as_str().expect("a name");
     assert_ne!(other, row["bundle"].as_str().unwrap());
     assert_eq!(
         std::fs::read_to_string(dir.join("data/orders.jsonl")).expect("first"),
-        std::fs::read_to_string(std::path::Path::new(other).join("data/orders.jsonl"))
-            .expect("second"),
+        std::fs::read_to_string(space_dir.join(other).join("data/orders.jsonl")).expect("second"),
         "two exports of one unchanged space differ"
     );
     assert!(h.bundles.join(DEFAULT_SPACE).join("0001").exists());
@@ -621,7 +626,10 @@ async fn an_owners_export_reports_the_bundle_digest() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let row = &body["rows"][0];
 
-    let dir = std::path::Path::new(row["bundle"].as_str().expect("a bundle path"));
+    let dir = h
+        .bundles
+        .join(DEFAULT_SPACE)
+        .join(row["bundle"].as_str().expect("a bundle name"));
     let manifest_bytes = std::fs::read(dir.join("manifest.json")).expect("a manifest on disk");
     let expected = ordo_exec::export::bundle_digest(&manifest_bytes);
 

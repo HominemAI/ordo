@@ -666,7 +666,7 @@ impl ExitOps {
                 "space": report.space,
                 "version": report.version,
                 "sealed": report.sealed,
-                "bundle": dir.display().to_string(),
+                "bundle": bundle_name(&dir),
                 "members": report.members,
                 "entities": report.entities.iter().map(|(n, c)| json!({
                     "entity": n, "rows": c,
@@ -1325,6 +1325,15 @@ fn step_back(
     })
 }
 
+/// The name a bundle is answered under: its directory's own name, under
+/// `ORDO_EXIT_BUNDLE_DIR/<space>/`. The whole path is the deployment
+/// owner's, in the bundle's record (`std.deployment.backups`).
+fn bundle_name(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// The bundle directory could not be made or read: the caller is not told
 /// the server's paths.
 fn bundle_dir_fault(path: &std::path::Path, e: std::io::Error) -> ExecError {
@@ -1345,11 +1354,26 @@ fn export_refusal(e: ExportError) -> ExecError {
         ExportError::PlacesMoved { .. } => ExecError::new(ErrorCode::SpaceUnavailable, message),
         // Custody could not open what the platform holds. The same fact
         // `sealed_open_failed` already names, reached from the other side.
-        ExportError::SealedUnopened { .. } | ExportError::KeyRelease(_) => {
-            ExecError::new(ErrorCode::SealedOpenFailed, message)
+        ExportError::SealedUnopened { .. } => ExecError::new(ErrorCode::SealedOpenFailed, message),
+        // Custody's own words, and the disk's below, may name a server or a
+        // path: they stay in the log.
+        ExportError::KeyRelease(_) => {
+            eprintln!("exit ops: {message}");
+            ExecError::new(
+                ErrorCode::SealedOpenFailed,
+                "custody would not release a read lease for this space, so no sealed field can \
+                 be opened. Try again; if it fails the same way, tell the deployment owner, \
+                 whose log has the cause",
+            )
         }
         ExportError::Store(e) => store_fault("the space's database", e.class(), &message),
-        ExportError::Bundle(_) => ExecError::internal(message),
+        ExportError::Bundle(_) => {
+            eprintln!("exit ops: {message}");
+            ExecError::internal(
+                "the export bundle could not be written. Try again; if it fails the same way, \
+                 tell the deployment owner, whose log has the cause",
+            )
+        }
         _ => ExecError::internal(message),
     }
 }

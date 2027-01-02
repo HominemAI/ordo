@@ -691,10 +691,10 @@ impl ShareLinks {
         caller: &str,
     ) -> Result<ExecResult, ExecError> {
         if !self.settings.enabled {
-            return Err(refused(format!(
-                "share_links_off: this deployment has switched share links off. Set {LINKS_ENV}=on \
-                 to turn them on"
-            )));
+            return Err(
+                refused("share_links_off: this deployment has switched share links off")
+                    .with_deployment_note(format!("Set {LINKS_ENV}=on to turn them on")),
+            );
         }
         let wiring = self.share.accept.as_ref().ok_or_else(|| {
             refused(
@@ -755,7 +755,7 @@ impl ShareLinks {
                 max_secs: layers.cap,
             },
         )
-        .map_err(|r| refused(r.to_string()))?;
+        .map_err(crate::share_ops::refused)?;
 
         // A link that lists a `std.<entity>.get` carries `std.$blob.get`
         // too: `validate` adds it (`share_ops::carry_files`).
@@ -822,7 +822,10 @@ impl ShareLinks {
                 Ok(()) => written.push(row.clone()),
                 Err(e) => {
                     undo_seat(written).await;
-                    self.note_refusal(space, caller, &e.to_string(), now);
+                    // As the door would answer it: the record is the
+                    // tenant's to read.
+                    let why = ordo_api::error::caller_safe(&e.message, e.words);
+                    self.note_refusal(space, caller, &why, now);
                     // A busy database refuses nothing: asking again may
                     // write the row.
                     if e.code == ordo_api::ErrorCode::ServerBusy {
@@ -1073,8 +1076,9 @@ impl ShareLinks {
         if !self.settings.tenant_choice {
             return Err(refused(
                 "share_link_lifetime_not_exposed: the app developer has not given tenants a \
-                 choice of link lifetime. Set ORDO_SHARE_LINK_TENANT_LIFETIME=on to expose it",
-            ));
+                 choice of link lifetime",
+            )
+            .with_deployment_note(format!("Set {TENANT_LIFETIME_ENV}=on to expose it")));
         }
         let word = text(bound, "lifetime")
             .ok_or_else(|| ExecError::internal("`$lifetime` did not reach the op"))?;

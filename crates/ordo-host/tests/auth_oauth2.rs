@@ -153,6 +153,7 @@ async fn a_discord_sign_in_through_a_real_tls_listener_mints_a_token_the_door_ac
         AccessDecision::Allow {
             principal: claims.principal.0.clone(),
             agent: None,
+            deployment: false,
         }
     );
     assert_eq!(door.check(token, SPACE, GATED), AccessDecision::Deny);

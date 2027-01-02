@@ -372,6 +372,18 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_PASSWORD_TICKET_TRIES",
+        "Sign-in and sessions",
+        r#"5"#,
+        r#"1 to 20"#,
+    ),
+    s(
+        "ORDO_PASSWORD_TICKET_ISSUER_TRIES",
+        "Sign-in and sessions",
+        r#"50"#,
+        r#"1 to 1000"#,
+    ),
+    s(
         "ORDO_AUTH_SECOND_FACTOR",
         "Sign-in and sessions",
         r#"`enabled`"#,

@@ -57,6 +57,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::auth::store_failure::IntoFault as _;
 use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
@@ -700,7 +701,7 @@ impl Ceremony {
             .resolve(space)
             .await
             .map(|b| b.view.fixture.clone())
-            .map_err(|e| ExecError::of_fault(e.class(), ErrorCode::SpaceUnavailable, e.to_string()))
+            .map_err(crate::executor::space_refusal)
     }
 
     /// Whether `op` may be granted through this ceremony, and if not, why,
@@ -1170,7 +1171,7 @@ impl DelegationSurface for Ceremony {
         if self.rows(&claim).await.map_err(unavailable)?.is_empty() {
             return Err(not_found());
         }
-        let fail = |why: String| async move {
+        let fail = |why: ordo_identity::StoreFault| async move {
             let _ = self
                 .rows(&format!(
                     r#"UPDATE "$delegation_request" SET "status" = 'failed' WHERE "request_id" = {}"#,
@@ -1185,7 +1186,7 @@ impl DelegationSurface for Ceremony {
         let mut replaced = Vec::new();
         let live = match self.delegations.live_in(&ispace, Timestamp(now)).await {
             Ok(l) => l,
-            Err(e) => return Err(fail(e.to_string()).await),
+            Err(e) => return Err(fail(e.fault()).await),
         };
         for d in live
             .iter()
@@ -1196,7 +1197,7 @@ impl DelegationSurface for Ceremony {
                 .revoke(&ispace, &d.id, Timestamp(now))
                 .await
             {
-                return Err(fail(e.to_string()).await);
+                return Err(fail(e.fault()).await);
             }
             self.revoke_grant_of(space, &d.id.0, now).await;
             replaced.push(d.id.0.clone());
@@ -1238,7 +1239,7 @@ impl DelegationSurface for Ceremony {
             })
             .await
         {
-            return Err(fail(e.to_string()).await);
+            return Err(fail(e.fault()).await);
         }
         // Both records land, or neither stands (plan M3).
         if let Err(e) = self
@@ -1258,7 +1259,7 @@ impl DelegationSurface for Ceremony {
                 .delegations
                 .revoke(&ispace, &DelegationId(delegation.clone()), Timestamp(now))
                 .await;
-            return Err(fail(e.to_string()).await);
+            return Err(fail(e.fault()).await);
         }
         Ok(json!({
             "request": request,

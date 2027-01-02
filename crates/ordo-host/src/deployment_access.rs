@@ -212,6 +212,17 @@ pub fn tenant_ops_of(sub: &str) -> &'static [&'static str] {
     }
 }
 
+/// Does this token speak for the deployment owner: a person's, or a machine
+/// key's with the deployment's grant? A machine key that may only import
+/// does not. Said once, on the door's decision
+/// (`ordo_api::AccessDecision::Allow`).
+pub fn speaks_for_owner(claims: &DeploymentClaims) -> bool {
+    match claims.kind {
+        Kind::Person | Kind::Breakglass => true,
+        Kind::Machine => claims.holds(ordo_identity::deployment_token::GRANT_DEPLOYMENT),
+    }
+}
+
 /// **A person opening a staging clone** (`plan-versions.md` §3.4, owner
 /// ruling 2026-11-23, Q12): the caller found the tenant is a clone and the
 /// person may open it (`clones::CloneAccess`). A person with a touch in the
@@ -488,6 +499,15 @@ mod tests {
         };
         let both = key(&[GRANT_DEPLOYMENT, GRANT_IMPORT]);
         let only_import = key(&[GRANT_IMPORT]);
+        // Who reads what only the deployment owner is told.
+        for (who, is) in [
+            (&person(None), true),
+            (&both, true),
+            (&only_import, false),
+            (&key(&[]), false),
+        ] {
+            assert_eq!(speaks_for_owner(who), is, "{:?}", who.grants);
+        }
         let only_deployment = key(&[GRANT_DEPLOYMENT]);
         let none = key(&[]);
         assert_eq!(d(&both, "t1", import), Realm::Allow);

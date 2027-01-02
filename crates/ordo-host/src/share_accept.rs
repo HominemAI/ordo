@@ -411,7 +411,10 @@ impl ShareOps {
                 // A busy database refuses nothing: asking again may answer.
                 Err(e) if e.is_busy() => return Err(unavailable(e)),
                 Err(e) => {
-                    let why = format!("`{}` has no acl table here ({e})", row.entity);
+                    // The record is the tenant's to read, so the database's
+                    // own words go to the log.
+                    eprintln!("ordo: a share's row was refused in {space}: {e}");
+                    let why = format!("`{}` has no acl table here", row.entity);
                     self.note_refusal(&space, guest, &why, now);
                     return Err(ShareFailure::Refused("row-refused"));
                 }
@@ -431,7 +434,9 @@ impl ShareOps {
                 Ok(()) => written.push(row),
                 Err(e) => {
                     let busy = e.code == ordo_api::ErrorCode::ServerBusy;
-                    let why = e.to_string();
+                    // As the door would answer it: the record is the
+                    // tenant's to read.
+                    let why = ordo_api::error::caller_safe(&e.message, e.words).into_owned();
                     // A seat this accept minted had no rows before it, so
                     // what was written for it is exactly what to take back.
                     if seat_new {

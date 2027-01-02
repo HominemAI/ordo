@@ -32,6 +32,8 @@ export interface Stack {
   readonly ordo: string;
   /** The previous Ordo release's tag when the stack runs 2 images (tests/two-images); empty otherwise. */
   readonly previousRelease: string;
+  /** Where the door writes exports (ORDO_EXIT_BUNDLE_DIR): `<dir>/<tenant>/<bundle>`. */
+  readonly bundles: string;
   readonly logs: string;
 }
 

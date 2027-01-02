@@ -344,6 +344,7 @@ async fn a_logout_takes_away_access_that_worked() {
         AccessDecision::Allow {
             principal: claims.principal.0.clone(),
             agent: None,
+            deployment: false,
         },
         "a member's token opens the op it is allowed"
     );
@@ -1344,11 +1345,13 @@ async fn a_tenant_value_outside_the_range_is_refused_naming_the_range_and_who_se
         .await
         .expect_err("outside the range");
     assert!(e.message.contains("300-1800"), "{}", e.message);
-    assert!(e.message.contains("app developer"), "{}", e.message);
+    // Who set it, and with what, is beside the message: the deployment
+    // owner's to read (owner, 2027-01-02).
+    assert!(!e.message.contains("std.deployment."), "{}", e.message);
+    assert!(e.to_string().contains("app developer"), "{e}");
     assert!(
-        e.message.contains("std.deployment.setSessionPolicy"),
-        "{}",
-        e.message
+        e.to_string().contains("std.deployment.setSessionPolicy"),
+        "{e}"
     );
 
     // With no range, the deployment's limit, named by its setting. A tenant
@@ -1373,11 +1376,8 @@ async fn a_tenant_value_outside_the_range_is_refused_naming_the_range_and_who_se
         )
         .await
         .expect_err("past the deployment's limit");
-    assert!(
-        e.message.contains("ORDO_SESSION_SECS_LIMIT"),
-        "{}",
-        e.message
-    );
+    assert!(!e.message.contains("ORDO_"), "{}", e.message);
+    assert!(e.to_string().contains("ORDO_SESSION_SECS_LIMIT"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

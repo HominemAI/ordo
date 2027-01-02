@@ -191,7 +191,12 @@ impl H {
             .await
             .expect("exported");
         let row = r.rows.into_iter().next().unwrap();
-        (PathBuf::from(row["bundle"].as_str().unwrap()), row)
+        let dir = self
+            .root
+            .join("exports")
+            .join(space)
+            .join(row["bundle"].as_str().unwrap());
+        (dir, row)
     }
 
     /// Stage `bundle` for `space` under `name`, with every source member

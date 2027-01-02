@@ -38,6 +38,7 @@ impl PermissiveAccess for Access {
         AccessDecision::Allow {
             principal: "usr_ok".into(),
             agent: None,
+            deployment: false,
         }
     }
 }

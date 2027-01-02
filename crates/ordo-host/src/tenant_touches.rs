@@ -203,15 +203,18 @@ impl TouchRefusal {
                     ErrorCode::TenantRefused,
                     format!(
                         "the app developer has not let tenants turn the {w} touch {way}: it is \
-                         exposed as {} ({EXPOSE}). The deployment owner allows it with `ordo \
-                         touches expose {w} {need}` (or both)",
+                         exposed as {}",
                         exposed_word(*exposed)
                     ),
                 )
+                .with_deployment_note(format!(
+                    "The deployment owner allows it with `ordo touches expose {w} {need}` (or \
+                     both), which is {EXPOSE}"
+                ))
             }
             TouchRefusal::WrongSpace(why) => ExecError::new(ErrorCode::NotFound, *why),
-            TouchRefusal::Store(e) => ExecError::of_fault(
-                e.class(),
+            TouchRefusal::Store(e) => ExecError::of_store(
+                e,
                 ErrorCode::SpaceUnavailable,
                 format!("the touch settings could not be read or written: {e}"),
             ),
@@ -654,7 +657,7 @@ impl TouchOps {
         if !deployment && space == self.home {
             return Err(TouchRefusal::WrongSpace(
                 "the deployment's own space chooses no touches: its touches are \
-                 ORDO_SECURITY_LEVEL's. Call this op bound to a tenant",
+                 those of its security level. Call this op bound to a tenant",
             ));
         }
         match op {
@@ -712,7 +715,7 @@ impl TouchOps {
                     other => {
                         return Err(TouchRefusal::BadValue(format!(
                             "`{other}` is not a touch. Write on, off, or default (the \
-                             deployment's, ORDO_SECURITY_LEVEL)"
+                             deployment's own)"
                         )))
                     }
                 };
@@ -929,7 +932,9 @@ mod tests {
     #[test]
     fn nothing_exposed_refuses_every_choice_naming_the_command() {
         let e = check_choice(&Exposure::new(), Situation::Membership, false).unwrap_err();
-        let m = e.to_exec_error().message;
+        let e = e.to_exec_error();
+        assert!(!e.message.contains("ordo touches"), "{}", e.message);
+        let m = e.to_string();
         assert!(m.contains("exposed as none"), "{m}");
         assert!(m.contains("ordo touches expose membership lower"), "{m}");
     }

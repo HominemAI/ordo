@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { cp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { expect } from '@playwright/test';
 import { test } from '../owner-session.js';
@@ -47,8 +47,10 @@ test('a tenant exports real data and imports a staged bundle without duplicating
     ]);
     const exported = (await exportResponse.json()).rows[0];
     await expect(ownerPage.getByRole('status')).toContainText('Export prepared.');
-    const path = resolve(exported.bundle);
-    expect(path.startsWith(`${resolve(state, 'exports', source)}${sep}`)).toBe(true);
+    // The answer is the bundle's name, never the server's path. The stack
+    // gave the directory, as a deployment owner does.
+    expect(exported.bundle).toMatch(/^\d+$/);
+    const path = resolve(state, 'exports', source, exported.bundle);
     const stage = resolve(state, 'imports', destination, 'roundtrip');
     await mkdir(resolve(stage, '..'), { recursive: true });
     // This is the documented operator staging boundary; export and import
@@ -125,7 +127,7 @@ test('a tenant exports real data and imports a staged bundle without duplicating
     // The deployment owner lists the bundles Ordo took, this export among them.
     const listed = (await rows(await request.get(`${stack().door}/op/std.deployment.backups`, { headers: admin })))[0].backups;
     expect(listed.filter((b: { digest: string }) => b.digest === exported.manifest_sha256)).toEqual([
-      expect.objectContaining({ kind: 'export', space: source, location: exported.bundle }),
+      expect.objectContaining({ kind: 'export', space: source, location: path }),
     ]);
     // Nobody else may: with no token it looks like an op that does not exist.
     const noOne = { Origin: stack().page, 'X-Ordo-Space': 'system' };

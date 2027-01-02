@@ -150,10 +150,13 @@ impl DoorReads {
     ) -> Result<String, PeerReadFail> {
         let settings =
             crate::peer_settings::PeerSettings::from_vars(&*self.var).map_err(|why| {
-                PeerReadFail::refused(format!(
-                "a peer read for a person needs this deployment's sign-in connection to Ordo's \
-                 identity service: {why}"
-            ))
+                // The caller is a person of a tenant; what to set is the
+                // deployment owner's, in their log.
+                eprintln!("ordo: a call to another deployment for a person was refused: {why}");
+                PeerReadFail::refused(
+                    "a peer read for a person needs this deployment's sign-in connection to \
+                     Ordo's identity service, and it has none",
+                )
             })?;
         let prefix = format!("oidc:{}:", settings.connection);
         let rows = match &principal {
@@ -214,16 +217,21 @@ impl DoorReads {
             .subject_of(directory, Some(principal.to_string()))
             .await
             .map_err(|e| {
-                ExecError::new(
+                let why = crate::peer_settings::PeerSettings::from_vars(&*self.var).err();
+                let refused = ExecError::new(
                     if e.code == PeerReadFail::UNAVAILABLE {
                         ErrorCode::ServerBusy
                     } else {
                         ErrorCode::ApplyRefused
                     },
                     e.message,
-                )
+                );
+                match why {
+                    Some(why) => refused.with_deployment_note(why),
+                    None => refused,
+                }
             })?;
-        let mut granter = self.client.granter(peer).map_err(|e| e.to_exec_error())?;
+        let mut granter = self.client.granter(peer).map_err(|e| e.to_caller_error())?;
         granter.space = space.to_string();
         let token = self
             .client
@@ -234,24 +242,27 @@ impl DoorReads {
                 from,
             )
             .await
-            .map_err(|e| e.to_exec_error())?;
+            .map_err(|e| e.to_caller_error())?;
         let grantee = self.client.handle().unwrap_or_default().to_string();
         let params = json!({ "grantee": grantee, "from": from, "on": on });
         self.client
             .call_with(&granter, &token, SET_GRANTEE, Method::Write, &params)
             .await
-            .map_err(|e| e.to_exec_error())
+            .map_err(|e| e.to_caller_error())
     }
 }
 
+/// The database's own words stay in the log: this message goes to whoever
+/// called the op that read through the peer.
 fn busy(e: ordo_exec::PoolError) -> PeerReadFail {
+    eprintln!("peer: reading who the caller is at the identity service: {e}");
     PeerReadFail {
         code: if e.is_busy() {
             "server_busy"
         } else {
             PeerReadFail::UNAVAILABLE
         },
-        message: format!("reading who the caller is at the identity service: {e}"),
+        message: "who the caller is at the identity service could not be read; try again".into(),
     }
 }
 
@@ -261,7 +272,7 @@ fn fail(e: PeerClientError) -> PeerReadFail {
             Action::Retry => PeerReadFail::UNAVAILABLE,
             Action::Refuse | Action::FixInput => PeerReadFail::REFUSED,
         },
-        message: e.to_string(),
+        message: e.told_to_caller(),
     }
 }
 

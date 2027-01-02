@@ -1313,8 +1313,14 @@ async fn a_space_on_an_unreachable_database_is_refused_and_others_are_not() {
         "an unreachable database is refused at resolve"
     );
 
-    let (st, _) = put_scan(&h.app, "doc_1", TWIN, TWIN_OWNER).await;
-    assert_eq!(st, 500, "the twin's upload cannot be served from anywhere");
+    let (st, body) = put_scan(&h.app, "doc_1", TWIN, TWIN_OWNER).await;
+    assert_eq!(st, 503, "the twin's upload cannot be served from anywhere");
+    let said = body.to_string();
+    assert!(said.contains("space_unavailable"), "{said}");
+    assert!(
+        !said.contains("127.0.0.1") && !said.contains("nowhere"),
+        "the answer names no database: {said}"
+    );
     assert_eq!(
         scan_of(&h.pool, TWIN, "doc_1").await,
         None,

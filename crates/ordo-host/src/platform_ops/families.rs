@@ -127,8 +127,23 @@ pub struct OpDecl {
     /// takes access away (`crate::pause::answers_while_paused`).
     pub while_paused: bool,
     pub shown_once: Option<ShownOnce>,
+    /// Fields of the answer, at any depth, that only the deployment owner is
+    /// told: which layer set a value, and the program's exact version
+    /// (owner, 2027-01-02). [`super::PlatformOps::execute`] leaves them out
+    /// of anyone else's answer.
+    pub deployment_only: &'static [&'static str],
     pub needs: Needs,
 }
+
+/// Which layer each value of a session policy came from.
+const SESSION_SOURCES: &[&str] = &[
+    "tokenSecsSource",
+    "maxSecsSource",
+    "rememberSource",
+    "rememberSecsSource",
+    "rememberMaxSecsSource",
+];
+const TOUCH_LAYERS: &[&str] = &["level", "levelAsks", "decidedBy"];
 
 const fn read(name: &'static str, who: Who) -> OpDecl {
     OpDecl {
@@ -138,6 +153,7 @@ const fn read(name: &'static str, who: Who) -> OpDecl {
         never_asks: None,
         while_paused: false,
         shown_once: None,
+        deployment_only: &[],
         needs: Needs::Nothing,
     }
 }
@@ -180,6 +196,13 @@ impl OpDecl {
     const fn shown_once(self, secret: ShownOnce) -> OpDecl {
         OpDecl {
             shown_once: Some(secret),
+            ..self
+        }
+    }
+
+    const fn deployment_only(self, fields: &'static [&'static str]) -> OpDecl {
+        OpDecl {
+            deployment_only: fields,
             ..self
         }
     }
@@ -389,7 +412,8 @@ impl Family {
             // are.
             Family::RevokedMoves => {
                 const OPS: &[OpDecl] = &[
-                    version_move(revoked_moves::MOVE_SELF, Granted(revoked_moves::ROLES_ENV)),
+                    version_move(revoked_moves::MOVE_SELF, Granted(revoked_moves::ROLES_ENV))
+                        .deployment_only(&["chosenBy"]),
                     read(revoked_moves::VERSION_SELF, Manager),
                 ];
                 OPS
@@ -568,8 +592,9 @@ impl Family {
             Family::SessionPolicy => {
                 const OPS: &[OpDecl] = &[
                     write(session_policy::SET_APP, Owner, Deploying),
-                    write(session_policy::SET_TENANT, Owner, Membership),
-                    read(session_policy::READ_TENANT, Manager),
+                    write(session_policy::SET_TENANT, Owner, Membership)
+                        .deployment_only(SESSION_SOURCES),
+                    read(session_policy::READ_TENANT, Manager).deployment_only(SESSION_SOURCES),
                 ];
                 OPS
             }
@@ -577,7 +602,8 @@ impl Family {
             Family::GuessLimits => {
                 const OPS: &[OpDecl] = &[
                     write(guess_limits::SET_APP, Owner, Deploying),
-                    write(guess_limits::SET_TENANT, Owner, Membership),
+                    write(guess_limits::SET_TENANT, Owner, Membership)
+                        .deployment_only(crate::guess_limits::LAYER_FIELDS),
                 ];
                 OPS
             }
@@ -589,8 +615,9 @@ impl Family {
                 const OPS: &[OpDecl] = &[
                     read(tenant_touches::TOUCHES, Owner),
                     write(tenant_touches::EXPOSE, Owner, Deploying),
-                    read(tenant_touches::SPACE_TOUCHES, Manager),
-                    write(tenant_touches::SET_TOUCH, Owner, AccountSecurity),
+                    read(tenant_touches::SPACE_TOUCHES, Manager).deployment_only(TOUCH_LAYERS),
+                    write(tenant_touches::SET_TOUCH, Owner, AccountSecurity)
+                        .deployment_only(TOUCH_LAYERS),
                 ];
                 OPS
             }
@@ -612,10 +639,12 @@ impl Family {
                     }),
                     write(share_links::REVOKE_LINK, Manager, Membership).while_paused(),
                     read(share_links::LINKS, Manager).while_paused(),
-                    write(share_links::SET_LINK_LIFETIME, Owner, Membership),
+                    write(share_links::SET_LINK_LIFETIME, Owner, Membership)
+                        .deployment_only(&["source", "deploymentDefaultSecs"]),
                     write(share_links::SET_LINK_PASSWORD, Manager, Membership),
                     write(share_links::SET_LINK_MAX_OPENS, Manager, Membership),
-                    write(share_links::SET_PASSWORD_LIMITS, Owner, Membership),
+                    write(share_links::SET_PASSWORD_LIMITS, Owner, Membership)
+                        .deployment_only(crate::link_password::LAYER_FIELDS),
                     write(share_links::SET_APP_PASSWORD_LIMITS, Owner, Deploying),
                 ];
                 OPS
@@ -976,6 +1005,48 @@ mod tests {
             SecurityLevel::Low,
             "std.deployment.somethingNew"
         ));
+    }
+
+    /// Each field held back is one the op answers, so a renamed field is not
+    /// told to a tenant by mistake. `std.space.touches` nests 2 of its own.
+    #[test]
+    fn a_field_held_back_is_one_the_op_answers() {
+        for (f, d) in rows().filter(|(_, d)| !d.deployment_only.is_empty()) {
+            let spec = super::super::specs::of_family(f)
+                .into_iter()
+                .find(|s| s.name == d.name)
+                .expect("each row has a spec");
+            let answers: BTreeSet<&str> =
+                spec.output_fields.iter().map(|f| f.name.as_str()).collect();
+            for field in d.deployment_only {
+                let nested = d.deployment_only == TOUCH_LAYERS && *field != "level";
+                assert!(nested || answers.contains(field), "{}: {field}", d.name);
+            }
+        }
+    }
+
+    /// The layered limits name every field that says where a value came from.
+    #[test]
+    fn every_layer_word_is_held_back() {
+        use crate::layered_limits::Family as _;
+        for (fields, words) in [
+            (
+                crate::guess_limits::LAYER_FIELDS,
+                crate::guess_limits::Field::ALL
+                    .iter()
+                    .flat_map(|f| [f.def().from_word, f.def().range_from_word])
+                    .collect::<BTreeSet<_>>(),
+            ),
+            (
+                crate::link_password::LAYER_FIELDS,
+                crate::link_password::Field::ALL
+                    .iter()
+                    .flat_map(|f| [f.def().from_word, f.def().range_from_word])
+                    .collect(),
+            ),
+        ] {
+            assert_eq!(fields.iter().copied().collect::<BTreeSet<_>>(), words);
+        }
     }
 
     /// The SDK mints no `Idempotency-Key` for an op the door refuses one on.

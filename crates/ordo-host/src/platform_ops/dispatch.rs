@@ -33,7 +33,18 @@ impl PlatformOps {
             caller,
         };
         match found {
-            Ok((family, _)) => self.run_family(family, call),
+            Ok((family, decl)) => Box::pin(async move {
+                let answer = self.run_family(family, call).await;
+                if bound.0.get(ordo_api::DEPLOYMENT_PARAM) == Some(&json!(true)) {
+                    return answer.map_err(ExecError::for_deployment);
+                }
+                answer.map(|mut told| {
+                    for row in &mut told.rows {
+                        leave_out(row, decl.deployment_only);
+                    }
+                    told
+                })
+            }),
             Err(e) => Box::pin(async move { Err(e) }),
         }
     }
@@ -187,11 +198,12 @@ impl PlatformOps {
             .callers_of(&space, target, now)
             .await
             .map_err(|e| {
-                ExecError::internal(format!(
+                crate::people_ops::unanswered(
+                    e,
                     "the grant registry could not answer, so `callersOf` would have been \
                      exhaustive only in the role columns; refusing rather than answering \
-                     partially: {e}"
-                ))
+                     partially",
+                )
             })?;
 
         // The delegation column, on the same terms as the token one: a
@@ -201,11 +213,12 @@ impl PlatformOps {
         // omit the callers hardest to notice by any other means.
         let delegations = match &self.delegations {
             Some(reg) => reg.live_in(&space, now).await.map_err(|e| {
-                ExecError::internal(format!(
+                crate::people_ops::unanswered(
+                    e,
                     "the delegation registry could not answer, so `callersOf` would have \
                      omitted every caller acting on somebody else's behalf; refusing rather \
-                     than answering partially: {e}"
-                ))
+                     than answering partially",
+                )
             })?,
             None => Vec::new(),
         };
@@ -242,6 +255,21 @@ impl PlatformOps {
     }
 }
 
+/// Take `fields` out of an answer's row, at any depth.
+fn leave_out(row: &mut serde_json::Value, fields: &[&str]) {
+    if fields.is_empty() {
+        return;
+    }
+    match row {
+        serde_json::Value::Object(map) => {
+            map.retain(|k, _| !fields.contains(&k.as_str()));
+            map.values_mut().for_each(|v| leave_out(v, fields));
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| leave_out(v, fields)),
+        _ => {}
+    }
+}
+
 /// The person behind `caller`, the member id the door proved in `space`. A
 /// caller with no membership there (a capability token, or a person the
 /// own space's opening let in) is the person as it arrived.
@@ -250,4 +278,16 @@ pub(super) fn person(engine: &AccessEngine, space: &str, caller: &str) -> Princi
         .principal_of_member(&SpaceId(space.to_string()), caller)
         .cloned()
         .unwrap_or_else(|| PrincipalId(caller.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_is_left_out_at_any_depth_and_nothing_else_is() {
+        let mut row = json!({"level": "high", "window": 5, "items": [{"level": 1, "op": "x"}]});
+        leave_out(&mut row, &["level"]);
+        assert_eq!(row, json!({"window": 5, "items": [{"op": "x"}]}));
+    }
 }

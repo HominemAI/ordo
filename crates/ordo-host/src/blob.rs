@@ -525,11 +525,8 @@ impl BlobPort for PlatformBlobs {
         // which is exactly the kind of agreement that stops holding the
         // day a second tenant exists.
         let bound = self.spaces.resolve(&req.space).await.map_err(|e| {
-            if e.is_busy() {
-                ApiError::server_busy()
-            } else {
-                internal(&e.to_string())
-            }
+            let e = crate::executor::space_refusal(e);
+            ApiError::new(e.code, e.message).with_words(e.words)
         })?;
         let schema = &bound.live.fixture.schema;
         let tier = tier_of(schema, entity, field)?;

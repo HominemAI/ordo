@@ -562,7 +562,9 @@ async fn blob_gate(
         }
     }
     match state.access.check(token, &space, &op) {
-        AccessDecision::Allow { principal, agent } => Ok((space, principal, agent)),
+        AccessDecision::Allow {
+            principal, agent, ..
+        } => Ok((space, principal, agent)),
         AccessDecision::Deny => Err(access_refusal(state, token, &space, &op)),
     }
 }
@@ -1337,6 +1339,8 @@ struct Gate {
     /// The principal presenting the token when it acts for `principal`
     /// under a delegation ([`AccessDecision::Allow`]). Never a guard input.
     agent: Option<String>,
+    /// Whether the caller speaks for the deployment owner.
+    deployment: bool,
     /// Another deployment's call: the deployments it passed through, the
     /// caller last ([`AccessChecker::peer_chain`]). Empty otherwise.
     chain: Vec<String>,
@@ -1410,6 +1414,11 @@ impl Gate {
                 .0
                 .insert(AGENT_PARAM.into(), serde_json::Value::String(agent.clone()));
         }
+        if self.deployment {
+            bound
+                .0
+                .insert(DEPLOYMENT_PARAM.into(), serde_json::Value::Bool(true));
+        }
         if !self.chain.is_empty() {
             bound.0.insert(
                 CHAIN_PARAM.into(),
@@ -1470,6 +1479,11 @@ pub const CHAIN_PARAM: &str = "$chain";
 /// `std.space.setGrantee`, so a person lets in only the space they call
 /// from; no guard or op body can name it, and a client cannot send it.
 pub const PEER_FROM_PARAM: &str = "$peerFrom";
+
+/// The reserved key that says the door's decision was made for the
+/// deployment owner ([`crate::AccessDecision::Allow`]'s `deployment`). Bound
+/// only when true; a client cannot send it, as no `$`-key.
+pub const DEPLOYMENT_PARAM: &str = "$deployment";
 
 /// Method enforcement → envelope split → space bind → access check.
 ///
@@ -1533,7 +1547,12 @@ fn gate(
         Some(home) if unnamed => home,
         _ => bind_space(op, headers, envelope.space_raw)?,
     };
-    let (principal, agent, checked_space) = check_access(state, op, &space, headers)?;
+    let Caller {
+        principal,
+        agent,
+        deployment,
+        space: checked_space,
+    } = check_access(state, op, &space, headers)?;
     let chain = bearer(headers)
         .map(|t| state.access.peer_chain(t))
         .unwrap_or_default();
@@ -1560,6 +1579,7 @@ fn gate(
         checked_space,
         principal,
         agent,
+        deployment,
         chain,
         from,
         peer_spaces,
@@ -1882,6 +1902,14 @@ fn bind_page_token(
     }
 }
 
+/// Whom the door let in, and the space it decided for.
+pub(crate) struct Caller {
+    pub principal: String,
+    pub agent: Option<String>,
+    pub deployment: bool,
+    pub space: String,
+}
+
 /// The one check at the door. Returns the principal the checker resolved —
 /// the idempotency cache keys on it (SH-17), and the token is interpreted
 /// nowhere else — together with the space the decision was made **against**,
@@ -1892,7 +1920,7 @@ pub(crate) fn check_access(
     op: &OpSpec,
     space: &str,
     headers: &HeaderMap,
-) -> Result<(String, Option<String>, String), ApiError> {
+) -> Result<Caller, ApiError> {
     let token = bearer(headers);
     match token {
         // The anonymous door (`design-public-path.md` §1): a tokenless call
@@ -1909,7 +1937,12 @@ pub(crate) fn check_access(
             || (op.public.is_write() && op.kind == OpKind::Write) =>
         {
             match state.access.anonymous_space() {
-                Some(home) if home == space => Ok((ANONYMOUS.to_string(), None, home)),
+                Some(home) if home == space => Ok(Caller {
+                    principal: ANONYMOUS.to_string(),
+                    agent: None,
+                    deployment: false,
+                    space: home,
+                }),
                 _ => Err(door_refusal(
                     state,
                     &op.name,
@@ -1927,7 +1960,16 @@ pub(crate) fn check_access(
             DoorRefusal::TokenMissing,
         )),
         Some(token) => match state.access.check(token, space, &op.name) {
-            AccessDecision::Allow { principal, agent } => Ok((principal, agent, space.to_string())),
+            AccessDecision::Allow {
+                principal,
+                agent,
+                deployment,
+            } => Ok(Caller {
+                principal,
+                agent,
+                deployment,
+                space: space.to_string(),
+            }),
             AccessDecision::Deny => Err(access_refusal(state, token, space, &op.name)),
         },
     }

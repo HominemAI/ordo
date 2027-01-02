@@ -2934,7 +2934,7 @@
   "ordo-host::versions_background an_idle_version_is_unloaded_and_a_signed_in_request_loads_it_again": 3.8,
   "ordo-host::versions_background every_answer_names_the_tenants_version_and_a_missing_op_says_so": 1.7,
   "ordo-host::versions_background min_residency_counts_from_when_the_last_tenant_left": 10.7,
-  "ordo-host::versions_background the_tenant_admin_reads_its_versions_label": 1.6,
+  "ordo-host::versions_background the_tenant_admin_reads_whether_its_version_is_revoked": 1.6,
   "ordo-host::versions_background the_version_a_node_booted_on_stays_loaded_for_min_residency": 2.8,
   "ordo-host::versions_background wake_wait_sets_how_long_a_waking_request_waits": 6.6,
   "ordo-host::versions_labels a_bad_label_is_refused_before_anything_is_applied": 0.3,

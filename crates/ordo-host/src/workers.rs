@@ -2828,6 +2828,8 @@ pub struct CeremonySweep {
     /// The emailed-code counters and device markers (`$authrate`), when
     /// `email` is a method. Swept on the same tick.
     pub email: Option<Arc<dyn crate::email_code::EmailCodeStore>>,
+    /// Expired tickets (`$ticket`), on the same tick.
+    pub tickets: Option<Arc<crate::tickets::Tickets>>,
     pub every: Duration,
 }
 
@@ -2848,11 +2850,15 @@ impl Worker for CeremonySweep {
             // thread.
             let store = self.store.clone();
             let email = self.email.clone();
+            let tickets = self.tickets.clone();
             let now = ordo_identity::Timestamp(crate::runtime::now_secs());
             let swept = tokio::task::spawn_blocking(move || {
                 let mut n = store.sweep(now).map_err(|e| e.0)?;
                 if let Some(email) = email {
                     n += email.sweep(now.0).map_err(|e| e.0)?;
+                }
+                if let Some(tickets) = tickets {
+                    n += tickets.sweep()?;
                 }
                 Ok::<u64, StoreFault>(n)
             })

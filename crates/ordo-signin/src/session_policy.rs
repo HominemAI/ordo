@@ -89,7 +89,7 @@ pub const TENANT_SETTERS: [&str; 3] = [
 pub fn closed_by_template(
     template: &crate::access_template::AccessTemplate,
     role: Option<ordo_identity::principal::Role>,
-) -> Option<String> {
+) -> Option<ExecError> {
     closed_by_template_for(SET_TENANT, template, role)
 }
 
@@ -98,16 +98,20 @@ pub fn closed_by_template_for(
     op: &str,
     template: &crate::access_template::AccessTemplate,
     role: Option<ordo_identity::principal::Role>,
-) -> Option<String> {
+) -> Option<ExecError> {
     let roles = template.roles_for(op)?;
     if role.is_some_and(|r| roles.contains(&r)) {
         return None;
     }
-    Some(format!(
-        "the app developer has closed {op} to this tenant's roles: the deployment owner \
-         allows it with {}=\"{op}=owner\"",
-        crate::access_template::ENV
-    ))
+    Some(
+        refused(format!(
+            "the app developer has closed {op} to this tenant's roles"
+        ))
+        .with_deployment_note(format!(
+            "The deployment owner allows it with {}=\"{op}=owner\"",
+            crate::access_template::ENV
+        )),
+    )
 }
 
 pub const TOKEN_LIMIT_ENV: &str = "ORDO_SESSION_SECS_LIMIT";
@@ -502,6 +506,24 @@ fn refused(why: impl Into<String>) -> ExecError {
     ExecError::new(ErrorCode::TenantRefused, why.into())
 }
 
+/// A value outside the range it may take. Who set the range, and with what,
+/// is the deployment owner's to read.
+fn outside(field: &str, v: impl std::fmt::Display, (lo, hi): Range, why: &str) -> ExecError {
+    refused(format!(
+        "{field} {v} is outside {lo}-{hi}, the range it may take here"
+    ))
+    .with_deployment_note(format!("That is {why}"))
+}
+
+/// A tenant or an app that turns renewals on where the deployment has none.
+fn no_renewals() -> ExecError {
+    refused("remember on: this deployment keeps nobody signed in across a reload")
+        .with_deployment_note(format!(
+            "The deployment owner sets {}=on to allow it",
+            crate::renewal::SETTING
+        ))
+}
+
 fn unavailable(e: impl crate::store_failure::Faulty) -> ExecError {
     crate::store_failure::op_store_unavailable(e)
 }
@@ -562,10 +584,12 @@ fn overall_check(v: u64, range: Option<(Range, String)>) -> Result<(), ExecError
     } else {
         v.to_string()
     };
-    Err(refused(match range {
-        Some(((lo, hi), why)) => format!("rememberMaxSecs {shown} is outside {lo}-{hi}, {why}"),
-        None => format!("rememberMaxSecs {shown} is below the floor of {TOKEN_FLOOR} seconds"),
-    }))
+    Err(match range {
+        Some((range, why)) => outside("rememberMaxSecs", &shown, range, &why),
+        None => refused(format!(
+            "rememberMaxSecs {shown} is below the floor of {TOKEN_FLOOR} seconds"
+        )),
+    })
 }
 
 fn remember_change(bound: &BoundParams) -> Result<Change<bool>, ExecError> {
@@ -1058,10 +1082,7 @@ impl SessionPolicies {
             let why = format!("the deployment's limit ({})", f.limit_env());
             if let Some(v) = f.of(&a.values) {
                 if v < lo || v > hi {
-                    return Err(refused(format!(
-                        "{} {v} is outside {lo}-{hi}, {why}",
-                        f.param()
-                    )));
+                    return Err(outside(f.param(), v, (lo, hi), &why));
                 }
             }
             if let Some((rlo, rhi)) = f.range(&a.ranges) {
@@ -1074,11 +1095,7 @@ impl SessionPolicies {
             }
         }
         if a.values.remember == Some(true) && !d.remember {
-            return Err(refused(format!(
-                "remember on: this deployment keeps nobody signed in across a reload; the \
-                 deployment owner sets {}=on to allow it",
-                crate::renewal::SETTING
-            )));
+            return Err(no_renewals());
         }
         let now = (self.now)();
         if !matches!(bound.0.len(), 0) {
@@ -1121,19 +1138,12 @@ impl SessionPolicies {
             if let Some(v) = f.of(&t) {
                 let ((lo, hi), why) = tenant_range(&self.deployment, &app, f);
                 if v < lo || v > hi {
-                    return Err(refused(format!(
-                        "{} {v} is outside {lo}-{hi}, {why}",
-                        f.param()
-                    )));
+                    return Err(outside(f.param(), v, (lo, hi), &why));
                 }
             }
         }
         if t.remember == Some(true) && !self.deployment.remember {
-            return Err(refused(format!(
-                "remember on: this deployment keeps nobody signed in across a reload; the \
-                 deployment owner sets {}=on to allow it",
-                crate::renewal::SETTING
-            )));
+            return Err(no_renewals());
         }
         let now = (self.now)();
         self.set_tenant(space, &t, caller, now)

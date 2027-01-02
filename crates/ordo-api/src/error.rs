@@ -1494,6 +1494,30 @@ fn reads_like_the_database(message: &str) -> bool {
         || message.contains("FATAL: ")
 }
 
+/// Does `message` read like any layer below Ordo's own: the database
+/// ([`reads_like_the_database`]), its client, or the operating system? For
+/// the sweep over every op's answers (`ordo-host/tests/authz_matrix.rs`),
+/// which fails on one. Nothing is hidden by it: a deployment owner's op may
+/// quote the system's text.
+pub fn reads_like_a_lower_layer(message: &str) -> bool {
+    reads_like_the_database(message)
+        || [
+            "(os error ",
+            "SQLSTATE",
+            "error connecting to server",
+            "error communicating with the server",
+            "duplicate key value",
+            "violates foreign key",
+            "violates unique",
+            "violates not-null",
+            "violates check",
+            "syntax error at or near",
+            "panicked at",
+        ]
+        .iter()
+        .any(|words| message.contains(words))
+}
+
 /// The one place at the edge where a message becomes a body: the
 /// database's own words are logged and replaced
 /// ([`DATABASE_WORDS_HIDDEN`]). Every envelope ([`ApiError`],

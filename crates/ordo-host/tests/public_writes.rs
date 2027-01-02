@@ -721,8 +721,8 @@ async fn a_tenant_lists_its_own_origins_when_the_deployment_allows_it() {
         ]
     };
 
-    // The shipped default: no tenant may list origins, and the refusal says
-    // which setting allows it.
+    // The shipped default: no tenant may list origins, and the refusal
+    // does not name the setting to a tenant's owner.
     let app = ordo_host::runtime::door(&rt);
     let a = call(
         &app,
@@ -734,7 +734,7 @@ async fn a_tenant_lists_its_own_origins_when_the_deployment_allows_it() {
     .await;
     assert_eq!(a.code(), "tenant_refused", "{}", a.text());
     assert!(
-        a.text().contains("ORDO_CORS_TENANT_ORIGINS_MAX=10"),
+        a.text().contains("lets no tenant list its own origins") && !a.text().contains("ORDO_"),
         "{}",
         a.text()
     );

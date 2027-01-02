@@ -107,6 +107,8 @@ pub enum ShareRefusal {
     BeyondSharer(String),
     BadRows(String),
     BadExpiry(String),
+    /// Longer than the deployment's ceiling, in seconds.
+    OverCeiling(u64),
     /// `$to` names nobody who holds a seat here.
     UnknownRecipient,
 }
@@ -123,7 +125,7 @@ impl ShareRefusal {
             }
             ShareRefusal::BeyondSharer(_) => "share_beyond_sharer",
             ShareRefusal::BadRows(_) => "share_bad_rows",
-            ShareRefusal::BadExpiry(_) => "share_bad_expiry",
+            ShareRefusal::BadExpiry(_) | ShareRefusal::OverCeiling(_) => "share_bad_expiry",
             ShareRefusal::UnknownRecipient => "share_unknown_recipient",
         }
     }
@@ -163,6 +165,11 @@ impl std::fmt::Display for ShareRefusal {
             ),
             ShareRefusal::BadRows(why) => write!(f, "{code}: {why}"),
             ShareRefusal::BadExpiry(why) => write!(f, "{code}: {why}"),
+            ShareRefusal::OverCeiling(secs) => write!(
+                f,
+                "{code}: this deployment allows a share to last at most {secs} seconds. Ask for \
+                 a shorter share"
+            ),
             ShareRefusal::UnknownRecipient => write!(
                 f,
                 "{code}: `$to` names nobody who holds a seat in this tenant; leave it out and \
@@ -304,11 +311,7 @@ pub fn validate(
         ));
     }
     if let Some(max_secs) = max_secs.filter(|m| lifetime_secs > *m) {
-        return Err(ShareRefusal::BadExpiry(format!(
-            "this deployment allows a share to last at most {max_secs} seconds \
-             (ORDO_SHARE_MAX_SECS={max_secs}). Ask for a shorter share, or raise \
-             ORDO_SHARE_MAX_SECS"
-        )));
+        return Err(ShareRefusal::OverCeiling(max_secs));
     }
     let mut pins = BTreeMap::new();
     let mut basis = BTreeMap::new();
@@ -411,8 +414,15 @@ fn carry_files(
     }
 }
 
-fn refused(r: ShareRefusal) -> ExecError {
-    ExecError::new(ErrorCode::TenantRefused, r.to_string())
+/// A share's refusal as an op's, for a share and a share link alike.
+pub(crate) fn refused(r: ShareRefusal) -> ExecError {
+    let e = ExecError::new(ErrorCode::TenantRefused, r.to_string());
+    match r {
+        ShareRefusal::OverCeiling(secs) => e.with_deployment_note(format!(
+            "ORDO_SHARE_MAX_SECS={secs} is the ceiling; raise it to allow more"
+        )),
+        _ => e,
+    }
 }
 
 fn text<'a>(bound: &'a BoundParams, name: &str) -> Option<&'a str> {
@@ -547,10 +557,11 @@ impl ShareOps {
                 Some(payload),
             )
             .map_err(|e| {
-                ExecError::of_fault(
-                    e.class(),
+                let f = crate::auth::store_failure::IntoFault::fault(e);
+                ExecError::of_store(
+                    &f,
                     ErrorCode::Internal,
-                    format!("the ticket could not be stored: {e}"),
+                    format!("the ticket could not be stored: {f}"),
                 )
             })?;
         if let Some(stream) = &self.stream {

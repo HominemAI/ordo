@@ -1829,7 +1829,9 @@ async fn an_import_across_a_rescale_writes_no_amount_at_the_old_places() {
         .await
         .expect("exports");
     std::fs::rename(
-        row(&out)["bundle"].as_str().expect("a directory"),
+        exports
+            .join("acme")
+            .join(row(&out)["bundle"].as_str().expect("a name")),
         staging.join("acme").join("b"),
     )
     .expect("staged");
@@ -1973,10 +1975,9 @@ async fn an_import_stopped_by_an_additive_move_names_the_way_back() {
         .export("acme", &bound(serde_json::json!({})), "mem_a")
         .await
         .expect("exports");
-    let bundle = row(&out)["bundle"]
-        .as_str()
-        .expect("a directory")
-        .to_string();
+    let bundle = exports
+        .join("acme")
+        .join(row(&out)["bundle"].as_str().expect("a name"));
     std::fs::rename(bundle, staging.join("acme").join("b")).expect("staged");
     // Another node writes under a newer pin while the first batch lands.
     p.tpg
@@ -2055,13 +2056,15 @@ async fn the_own_space_is_exported_on_the_version_its_pin_names() {
     );
     let bound = |v: serde_json::Value| BoundParams(v.as_object().unwrap().clone());
     let export = |to: &'static str| {
-        let (ops, staging) = (&ops, &staging);
+        let (ops, staging, exports) = (&ops, &staging, &exports);
         async move {
             let out = ops
                 .export("home", &bound(serde_json::json!({})), "mem_a")
                 .await
                 .unwrap_or_else(|e| panic!("{to}: {}", e.message));
-            let from = row(&out)["bundle"].as_str().unwrap().to_string();
+            let from = exports
+                .join("home")
+                .join(row(&out)["bundle"].as_str().unwrap());
             std::fs::rename(from, staging.join("home").join(to)).expect("staged");
         }
     };

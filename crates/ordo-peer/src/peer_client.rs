@@ -303,6 +303,63 @@ pub enum Action {
     FixInput,
 }
 
+/// Who was asked: a name any caller may read, and the address, which is the
+/// deployment owner's ([`PeerClientError::caller_words`] leaves it out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Party {
+    pub who: String,
+    pub at: Option<String>,
+}
+
+impl Party {
+    fn at(who: impl Into<String>, address: String) -> Party {
+        Party {
+            who: who.into(),
+            at: Some(address),
+        }
+    }
+}
+
+impl<T: Into<String>> From<T> for Party {
+    fn from(who: T) -> Party {
+        Party {
+            who: who.into(),
+            at: None,
+        }
+    }
+}
+
+impl fmt::Display for Party {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.at {
+            Some(at) => write!(f, "{} at {at}", self.who),
+            None => f.write_str(&self.who),
+        }
+    }
+}
+
+/// Why a party was not reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// A sentence written for whoever reads it, such as what the other door
+    /// answered.
+    Said(String),
+    /// A client's own error text: the connection's or the database's. It
+    /// can name hosts, so only the deployment's log has it.
+    Beneath(String),
+    /// A limit this deployment set, naming the setting: for the deployment
+    /// owner and the log. Who called cannot change it.
+    Limit(String),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cause::Said(text) | Cause::Beneath(text) | Cause::Limit(text) => f.write_str(text),
+        }
+    }
+}
+
 /// Why a call to a granter, or a request to the identity service for one,
 /// failed. Each variant names the address or the setting and keeps its
 /// cause.
@@ -316,8 +373,8 @@ pub enum PeerClientError {
     /// `retry_after` is the wait the granter asked for, in seconds, when
     /// it answered busy with `Retry-After`.
     Unreachable {
-        what: String,
-        cause: String,
+        what: Party,
+        cause: Cause,
         retry_after: Option<u64>,
     },
     /// The identity service did not take this deployment's client
@@ -352,7 +409,10 @@ pub enum PeerClientError {
         public: String,
     },
     /// An answer that is not what the protocol promises.
-    Answer { what: String, why: String },
+    Answer { what: Party, why: String },
+    /// An answer longer than this deployment reads ([`MAX_ANSWER_BYTES_ENV`]).
+    /// `why` names the setting, for the deployment owner and the log.
+    TooLarge { what: Party, why: String },
     /// The key could not be derived from custody.
     Custody(String),
 }
@@ -370,7 +430,8 @@ impl PeerClientError {
             PeerClientError::TokenRefused { .. }
             | PeerClientError::GranterRefused { .. }
             | PeerClientError::RegistrationRefused { .. }
-            | PeerClientError::Answer { .. } => Action::Refuse,
+            | PeerClientError::Answer { .. }
+            | PeerClientError::TooLarge { .. } => Action::Refuse,
         }
     }
 
@@ -398,8 +459,76 @@ impl PeerClientError {
         }
     }
 
-    /// The door's answer for it, at the one edge a door op has. A granter's
-    /// `Retry-After` goes on to the caller.
+    /// What a person who is not the deployment owner reads: who was asked
+    /// and what to do, with no address, no setting's value and no client's
+    /// own error text (owner, 2027-01-02). `Display` has all of it, for the
+    /// log and for the deployment owner's ops.
+    pub fn caller_words(&self) -> String {
+        match self {
+            PeerClientError::Unreachable {
+                what,
+                cause,
+                retry_after,
+            } => {
+                let why = match cause {
+                    Cause::Said(text) => format!(" ({text})"),
+                    Cause::Beneath(_) | Cause::Limit(_) => String::new(),
+                };
+                let wait = match retry_after {
+                    Some(secs) => format!(" in {secs} s"),
+                    None => String::new(),
+                };
+                format!("{} could not be reached{why}; try again{wait}", what.who)
+            }
+            PeerClientError::Answer { what, why } => format!("{} answered {why}", what.who),
+            PeerClientError::TooLarge { what, .. } => format!(
+                "{} answered with more than this deployment reads at once. Ask for less, or \
+                 tell the deployment owner, whose log has the limit",
+                what.who
+            ),
+            PeerClientError::Setting { setting, .. } => format!(
+                "{setting} is unset or cannot be used on this deployment. Fix: the deployment \
+                 owner sets it; the deployment's log says what is wrong with it"
+            ),
+            PeerClientError::KeyNotRegistered { .. } => "the identity service did not take this \
+                 deployment's grantee key. Fix: the deployment owner registers it with \
+                 `std.peer.registerKey`"
+                .into(),
+            PeerClientError::KeyLost { .. } => "the identity service holds another grantee key \
+                 for this deployment. Fix: the deployment owner replaces it as the deployment's \
+                 log says"
+                .into(),
+            PeerClientError::Custody(_) => "this deployment's grantee key could not be derived. \
+                 Fix: tell the deployment owner, whose log has the cause"
+                .into(),
+            // The other door's own answer, which passed its own edge.
+            PeerClientError::TokenRefused { .. }
+            | PeerClientError::GranterRefused { .. }
+            | PeerClientError::RegistrationRefused { .. } => self.to_string(),
+        }
+    }
+
+    /// [`Self::caller_words`], with the whole error in the log when they
+    /// leave something out.
+    pub fn told_to_caller(&self) -> String {
+        let told = self.caller_words();
+        let whole = self.to_string();
+        if told != whole {
+            eprintln!("peer: the caller got less: {whole}");
+        }
+        told
+    }
+
+    /// The door's answer for an op whose caller is not the deployment owner.
+    pub fn to_caller_error(&self) -> ExecError {
+        ExecError {
+            message: self.told_to_caller(),
+            ..self.to_exec_error()
+        }
+    }
+
+    /// The door's answer for it, at the one edge a deployment owner's op
+    /// has. A granter's `Retry-After` goes on to the caller.
     pub fn to_exec_error(&self) -> ExecError {
         let code = match self.action() {
             Action::Retry => ErrorCode::ServerBusy,
@@ -470,7 +599,9 @@ impl fmt::Display for PeerClientError {
                  command that rotates the index key signs the new key with the old one, so \
                  this is not needed after it"
             ),
-            PeerClientError::Answer { what, why } => write!(f, "{what} answered {why}"),
+            PeerClientError::Answer { what, why } | PeerClientError::TooLarge { what, why } => {
+                write!(f, "{what} answered {why}")
+            }
             PeerClientError::Custody(why) => write!(
                 f,
                 "the grantee key could not be derived from this deployment's custody: {why}"
@@ -1005,8 +1136,8 @@ impl PeerClient {
             200 => Ok(serde_json::from_slice(&answer).unwrap_or(Value::Null)),
             s if s >= 500 => Err(PeerClientError::Unreachable {
                 retry_after: None,
-                what: format!("the identity service at {}", self.service()?.url.display()),
-                cause: format!("it answered {s}"),
+                what: Party::at("the identity service", self.service()?.url.display()),
+                cause: Cause::Said(format!("it answered {s}")),
             }),
             s => Err(PeerClientError::RegistrationRefused {
                 status: s,
@@ -1137,8 +1268,8 @@ impl PeerClient {
                 }),
             s if s >= 500 => Err(PeerClientError::Unreachable {
                 retry_after: None,
-                what: format!("the identity service at {}", self.service()?.url.display()),
-                cause: format!("it answered {s}"),
+                what: Party::at("the identity service", self.service()?.url.display()),
+                cause: Cause::Said(format!("it answered {s}")),
             }),
             _ if code == "invalid_client" => Err(PeerClientError::KeyNotRegistered {
                 handle: s.handle.clone(),
@@ -1180,7 +1311,7 @@ impl PeerClient {
         params: &Value,
     ) -> Result<Value, PeerClientError> {
         let limits = self.limits()?;
-        let what = format!("peer `{}` at {}", granter.peer, granter.address());
+        let what = Party::at(format!("peer `{}`", granter.peer), granter.address());
         let request = match method {
             Method::Read => {
                 ordo_door_client::DoorRequest::get(ordo_door_client::op_path(op, params))
@@ -1253,8 +1384,8 @@ impl PeerClient {
             .token_until(&granter.handle, Acting::AsItself, &[], None)
             .await?;
         let limits = self.limits()?;
-        let what = format!("peer `{}` at {}", granter.peer, granter.address());
-        let unreachable = |cause: String| PeerClientError::Unreachable {
+        let what = Party::at(format!("peer `{}`", granter.peer), granter.address());
+        let unreachable = |cause: Cause| PeerClientError::Unreachable {
             retry_after: None,
             what: what.clone(),
             cause,
@@ -1275,12 +1406,12 @@ impl PeerClient {
         )
         .await
         .map_err(|_| {
-            unreachable(format!(
+            unreachable(Cause::Limit(format!(
                 "no answer in {} seconds, the setting {TIMEOUT_ENV}",
                 limits.timeout.as_secs()
-            ))
+            )))
         })?
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(|e| unreachable(Cause::Beneath(e.to_string())))?;
         let retry_after = opened.retry_after();
         let mut body = opened.body;
         if opened.status != 200 {
@@ -1292,8 +1423,9 @@ impl PeerClient {
                 }
                 answer.extend_from_slice(&chunk);
             }
-            let read = ordo_door_client::answer(&what, opened.status, retry_after, &answer)
-                .map_err(|e| granter_error(&granter, op, &what, &limits, e));
+            let read =
+                ordo_door_client::answer(&what.to_string(), opened.status, retry_after, &answer)
+                    .map_err(|e| granter_error(&granter, op, &what, &limits, e));
             let e = match read {
                 Ok(_) => PeerClientError::Answer {
                     what,
@@ -1312,17 +1444,17 @@ impl PeerClient {
                     } else {
                         format!("{} ms", self.live_silence.as_millis())
                     };
-                    return Err(unreachable(format!(
+                    return Err(unreachable(Cause::Said(format!(
                         "its live stream was silent for {said}"
-                    )));
+                    ))));
                 }
                 Ok(None) => return Ok(Ended::Again("it closed the stream".into())),
-                Ok(Some(Err(e))) => return Err(unreachable(e.to_string())),
+                Ok(Some(Err(e))) => return Err(unreachable(Cause::Beneath(e.to_string()))),
                 Ok(Some(Ok(chunk))) => chunk,
             };
             buf.extend_from_slice(&chunk);
             if buf.len() > limits.max_answer_bytes {
-                return Err(PeerClientError::Answer {
+                return Err(PeerClientError::TooLarge {
                     what,
                     why: format!(
                         "a live frame of more than {} bytes. Fix: raise \
@@ -1361,10 +1493,10 @@ impl PeerClient {
                     }
                     // The granter's own space was paused: it comes back.
                     Some("space_paused") => {
-                        return Err(unreachable(format!(
+                        return Err(unreachable(Cause::Said(format!(
                             "its own space is paused: {}",
                             message_of(data.as_bytes())
-                        )))
+                        ))))
                     }
                     // A heartbeat, or a frame this client does not use.
                     _ => {}
@@ -1488,11 +1620,11 @@ impl GranterGrant {
             .as_array()
             .and_then(|r| r.first())
             .ok_or_else(|| PeerClientError::Answer {
-                what: format!("peer `{peer}`"),
+                what: format!("peer `{peer}`").into(),
                 why: "no row for its grant".into(),
             })?;
         GranterGrant::from_row(row).map_err(|why| PeerClientError::Answer {
-            what: format!("peer `{peer}`"),
+            what: format!("peer `{peer}`").into(),
             why,
         })
     }
@@ -1582,7 +1714,7 @@ fn store_error(e: ordo_exec::PoolError) -> PeerClientError {
     PeerClientError::Unreachable {
         retry_after: None,
         what: "the control database, which keeps the grantee key's version".into(),
-        cause: e.to_string(),
+        cause: Cause::Beneath(e.to_string()),
     }
 }
 
@@ -1610,14 +1742,14 @@ fn timeout_from(var: &dyn Fn(&str) -> Option<String>) -> Result<Duration, PeerCl
 fn granter_error(
     granter: &Granter,
     op: &str,
-    what: &str,
+    what: &Party,
     limits: &Limits,
     e: ordo_door_client::DoorError,
 ) -> PeerClientError {
     use ordo_door_client::DoorError;
-    let unreachable = |cause: String| PeerClientError::Unreachable {
+    let unreachable = |cause: Cause| PeerClientError::Unreachable {
         retry_after: None,
-        what: format!("{what} at {}", granter.url.display()),
+        what: what.clone(),
         cause,
     };
     match e {
@@ -1656,32 +1788,32 @@ fn granter_error(
             ..
         } => PeerClientError::Unreachable {
             retry_after: retry_after.map(|d| d.as_secs().max(1)),
-            what: what.to_string(),
-            cause: format!("it is busy: {message}"),
+            what: what.clone(),
+            cause: Cause::Said(format!("it is busy: {message}")),
         },
         DoorError::Failed {
             status, message, ..
         } => PeerClientError::Unreachable {
             retry_after: None,
-            what: what.to_string(),
-            cause: format!("it answered {status}: {message}"),
+            what: what.clone(),
+            cause: Cause::Said(format!("it answered {status}: {message}")),
         },
         DoorError::Unreadable { status, .. } => PeerClientError::Answer {
-            what: what.to_string(),
+            what: what.clone(),
             why: format!("{status} with something that is not JSON"),
         },
-        DoorError::TooLarge { .. } => PeerClientError::Answer {
-            what: format!("{what} at {}", granter.url.display()),
+        DoorError::TooLarge { .. } => PeerClientError::TooLarge {
+            what: what.clone(),
             why: format!(
                 "more than {} bytes. Fix: raise {MAX_ANSWER_BYTES_ENV} on this deployment",
                 limits.max_answer_bytes
             ),
         },
-        DoorError::TimedOut { .. } => unreachable(format!(
+        DoorError::TimedOut { .. } => unreachable(Cause::Limit(format!(
             "no answer in {} seconds, the setting {TIMEOUT_ENV}",
             limits.timeout.as_secs()
-        )),
-        other => unreachable(other.to_string()),
+        ))),
+        other => unreachable(Cause::Beneath(other.to_string())),
     }
 }
 
@@ -1760,8 +1892,8 @@ async fn send(
     let limits = limits?;
     let timeout = limits.timeout;
     use futures::StreamExt;
-    let shown = format!("{what} at {}", url.display());
-    let unreachable = |cause: String| PeerClientError::Unreachable {
+    let shown = Party::at(what, url.display());
+    let unreachable = |cause: Cause| PeerClientError::Unreachable {
         retry_after: None,
         what: shown.clone(),
         cause,
@@ -1784,14 +1916,14 @@ async fn send(
             },
         )
         .await
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(|e| unreachable(Cause::Beneath(e.to_string())))?;
         let status = response.status;
         let mut out = Vec::new();
         let mut stream = response.body;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| unreachable(e.to_string()))?;
+            let chunk = chunk.map_err(|e| unreachable(Cause::Beneath(e.to_string())))?;
             if out.len() + chunk.len() > limits.max_answer_bytes {
-                return Err(PeerClientError::Answer {
+                return Err(PeerClientError::TooLarge {
                     what: shown.clone(),
                     why: format!(
                         "more than {} bytes. Fix: raise {MAX_ANSWER_BYTES_ENV} on this \
@@ -1806,10 +1938,10 @@ async fn send(
     };
     match tokio::time::timeout(timeout, exchange).await {
         Ok(r) => r,
-        Err(_) => Err(unreachable(format!(
+        Err(_) => Err(unreachable(Cause::Limit(format!(
             "no answer in {} seconds, the setting {TIMEOUT_ENV}",
             timeout.as_secs()
-        ))),
+        )))),
     }
 }
 
@@ -1999,7 +2131,7 @@ mod tests {
             retry: None,
         };
         for status in [429u16, 503] {
-            let e = granter_error(&granter, "list", "a read", &limits, busy(status));
+            let e = granter_error(&granter, "list", &"a read".into(), &limits, busy(status));
             assert!(e.retryable(), "{e}");
             assert_eq!(e.retry_after(), Some(7), "{e}");
             let x = e.to_exec_error();
@@ -2015,7 +2147,7 @@ mod tests {
             setting: None,
             retry: None,
         };
-        let e = granter_error(&granter, "list", "a read", &limits, none);
+        let e = granter_error(&granter, "list", &"a read".into(), &limits, none);
         assert_eq!(e.to_exec_error().retry_after, None);
     }
 
@@ -2024,7 +2156,7 @@ mod tests {
         let busy = PeerClientError::Unreachable {
             retry_after: None,
             what: "x".into(),
-            cause: "y".into(),
+            cause: Cause::Said("y".into()),
         };
         assert!(busy.retryable());
         let refused = PeerClientError::GranterRefused {
@@ -2044,6 +2176,48 @@ mod tests {
             message: "m".into(),
         };
         assert!(key.to_string().contains("std.peer.registerKey"));
+    }
+
+    /// A caller who is not the deployment owner reads who was asked and what
+    /// to do, never an address, a setting's value or the client's own text
+    /// (owner, 2027-01-02). The log line (`Display`) keeps all of it.
+    #[test]
+    fn a_callers_words_hold_no_address_and_no_transport_cause() {
+        let down = |cause| PeerClientError::Unreachable {
+            what: Party::at("the identity service", "http://10.0.0.7:4900".into()),
+            cause,
+            retry_after: Some(7),
+        };
+        let beneath = down(Cause::Beneath("tcp connect 10.0.0.7: refused".into()));
+        assert!(beneath.to_string().contains("10.0.0.7:4900"));
+        let said = beneath.to_caller_error();
+        assert_eq!(
+            said.message,
+            "the identity service could not be reached; try again in 7 s"
+        );
+        assert_eq!(
+            (said.code, said.retry_after),
+            (ErrorCode::ServerBusy, Some(7))
+        );
+        // A limit of this deployment is the owner's to change.
+        let slow = down(Cause::Limit(format!(
+            "no answer in 3 seconds, the setting {TIMEOUT_ENV}"
+        )));
+        assert!(slow.to_string().contains(TIMEOUT_ENV));
+        assert_eq!(slow.caller_words(), beneath.caller_words());
+        let long = PeerClientError::TooLarge {
+            what: Party::at("peer `notes`", "http://10.0.0.7:4900".into()),
+            why: format!("more than 2048 bytes. Fix: raise {MAX_ANSWER_BYTES_ENV}"),
+        };
+        assert!(long.to_string().contains(MAX_ANSWER_BYTES_ENV));
+        let words = long.caller_words();
+        assert!(!words.contains(MAX_ANSWER_BYTES_ENV) && !words.contains("2048"));
+        let setting = PeerClientError::Setting {
+            setting: "ORDO_PEER_NOTES_URL".into(),
+            why: "is `ftp://10.0.0.7`, which is not scheme://host".into(),
+        };
+        let words = setting.caller_words();
+        assert!(words.contains("ORDO_PEER_NOTES_URL") && !words.contains("10.0.0.7"));
     }
 
     /// A door that gives a token to any request and opens every live read

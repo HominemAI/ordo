@@ -271,6 +271,7 @@ async fn a_hand_off_gives_the_subdomain_its_own_session_for_the_same_person() {
         AccessDecision::Allow {
             principal: sub.principal.0.clone(),
             agent: None,
+            deployment: false,
         }
     );
 

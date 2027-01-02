@@ -283,7 +283,13 @@ fn refusal_of(m: &str) -> ExecError {
     {
         return refused(m.to_string());
     }
-    unavailable(m)
+    // Anything else is the write protocol's own text, and says nothing the
+    // caller can act on.
+    eprintln!("group ops: a change was not made: {m}");
+    unavailable(
+        "the change was not made. Send it again; if it fails the same way, tell the \
+         deployment owner, whose log has the cause",
+    )
 }
 
 /// The role words, in their fixed order.
@@ -328,7 +334,11 @@ impl ProfileOps {
 
     /// The ops a profile in this tenant can list: the program's own.
     async fn program(&self, space: &str) -> Result<BTreeSet<String>, ExecError> {
-        let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
+        let bound = self
+            .spaces
+            .resolve(space)
+            .await
+            .map_err(crate::executor::space_refusal)?;
         Ok(crate::build_specs(&bound.view.fixture)
             .into_iter()
             .map(|s| s.name)
@@ -431,7 +441,11 @@ impl ProfileOps {
         let mut tries = 0;
         loop {
             tries += 1;
-            let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
+            let bound = self
+                .spaces
+                .resolve(space)
+                .await
+                .map_err(crate::executor::space_refusal)?;
             Self::ensure_tables(&bound.view.exec.pool).await?;
             let f = bound.view.fixture.clone();
             let work = work.clone();
@@ -547,7 +561,11 @@ impl ProfileOps {
         // to whichever default roles do not hold it now, and drops the
         // groups (which only narrows).
         let writes = {
-            let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
+            let bound = self
+                .spaces
+                .resolve(space)
+                .await
+                .map_err(crate::executor::space_refusal)?;
             crate::build_specs(&bound.view.fixture)
                 .iter()
                 .find(|s| s.name == op)

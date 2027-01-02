@@ -1229,6 +1229,8 @@ fn the_app_developer_closes_the_session_setter_and_keeps_the_read() {
         Some(ordo_identity::principal::Role::Owner),
     )
     .expect("closed to the owner");
+    assert!(!why.message.contains("ORDO_"), "{}", why.message);
+    let why = why.to_string();
     assert!(why.contains("ORDO_ACCESS_TEMPLATE"), "{why}");
     assert!(why.contains("std.space.setSessionPolicy=owner"), "{why}");
     assert!(why.contains("app developer"), "{why}");

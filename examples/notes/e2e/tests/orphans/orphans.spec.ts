@@ -163,8 +163,9 @@ test('attachments.size is orphaned by v3: exported and erased with Ada, then pru
 
     await test.step("Ada's export carries her orphaned size", async () => {
       const done = await op(request, fresh, 'std.space.export', {});
+      // The bundle's name; the door never answers a server path.
       const bundle = String(done['bundle']);
-      const size = readFileSync(join(bundle, 'orphans', 'attachments.size.jsonl'), 'utf8');
+      const size = readFileSync(join(stack().bundles, fresh.space, bundle, 'orphans', 'attachments.size.jsonl'), 'utf8');
       expect(size).toContain('"size": 11');
     });
 

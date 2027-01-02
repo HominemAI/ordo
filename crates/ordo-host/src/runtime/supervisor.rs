@@ -333,6 +333,7 @@ fn auth_workers(rt: &Runtime, census: &mut Census) {
                         .or_else(|| a.contact().and_then(|c| c.codes().cloned()))
                 })
                 .map(|e| e.store()),
+            tickets: rt.platform.auth.as_ref().and_then(|a| a.tickets()),
             every: Duration::from_secs(crate::workers::CeremonySweep::DEFAULT_SECS),
         })),
         None => disabled.push((

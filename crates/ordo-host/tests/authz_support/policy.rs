@@ -10,9 +10,8 @@
 //! 2. **What each mounted route answers** ([`route_rule`]): every route
 //!    `runtime::door` serves, other than the op door, with the answer a
 //!    probe gets from it.
-//! 3. **Rows** (`authz_matrix.rs`, `ROWS`): one request each, with an id,
-//!    built from actors and objects, and the safe answer. Empty for now: the
-//!    extension point for replayed catalog entries.
+//! 3. **Rows** (`authz_matrix.rs`, `ROWS`, and `catalog.rs`): one request
+//!    each, with an id, built from actors and objects, and the safe answer.
 //!
 //! A cell whose real answer is a defect is marked [`Mark::KnownDefect`] with
 //! the defect's id ([`DEFECTS`]), so the suite still passes and the list of
@@ -283,12 +282,11 @@ pub enum OpClass {
     /// The deployment's own: the door lets the owner of a tenant through
     /// (the role profile is deployment-wide, `lib.rs` §8r) and the op
     /// answers only in the deployment's own space, where the door refuses
-    /// every app session. The rows in `rows.rs` call the reads for real in a
-    /// tenant.
+    /// every app session. `authz_matrix.rs` (`driven_cells`) calls each for
+    /// real in a tenant.
     Deployment,
-    /// Served to nobody here: not wired in this configuration (exit,
-    /// import, attestation, buckets) or closed to every role until the app
-    /// developer names one (`ORDO_TENANT_PAUSE_ROLES`, `howto-pause.md`).
+    /// Served to nobody here: closed to every role until the app developer
+    /// names one (`ORDO_TENANT_PAUSE_ROLES`, `howto-pause.md`).
     Nobody,
 }
 
@@ -379,17 +377,17 @@ pub fn op_class(name: &str) -> Option<OpClass> {
         | "std.space.approveMemberRecovery"
         | "std.space.recoverMember"
         | "std.space.objectToCase" => Admin,
-        // Not wired here, or closed by default.
+        "std.space.chainProof" => Admin,
         "std.space.attachBucket"
         | "std.space.detachBucket"
         | "std.space.attestTo"
         | "std.space.attestation"
         | "std.space.attestationDeadLetters"
-        | "std.space.chainProof"
         | "std.space.export"
         | "std.space.import"
-        | "std.space.delete"
-        | "std.space.download"
+        | "std.space.delete" => OwnerOnly,
+        // Closed by default.
+        "std.space.download"
         | "std.space.pause"
         | "std.space.resume"
         | "std.space.moveOffRevoked" => Nobody,
@@ -439,7 +437,7 @@ fn role_reaches(class: OpClass, role: Role) -> bool {
 
 /// An act on the deployment, not on a space. `std.peer.setGrantee` is a
 /// space owner's own, and runs in the space the person is in.
-fn the_deployments_own(name: &str, class: OpClass) -> bool {
+pub fn the_deployments_own(name: &str, class: OpClass) -> bool {
     class == OpClass::Deployment && name != "std.peer.setGrantee"
         || [
             "std.space.create",
@@ -455,20 +453,6 @@ pub fn expect_op(name: &str, kind: ordo_api::OpKind, actor: &str) -> (Expect, Ma
     expect_op_in(name, kind, actor, HOME)
 }
 
-/// The ops no caller reaches in this configuration because they are not
-/// registered: the op door's uniform denial comes before any access check.
-const NOT_SERVED_HERE: &[&str] = &[
-    "std.space.attachBucket",
-    "std.space.detachBucket",
-    "std.space.attestTo",
-    "std.space.attestation",
-    "std.space.attestationDeadLetters",
-    "std.space.chainProof",
-    "std.space.export",
-    "std.space.import",
-    "std.space.delete",
-];
-
 /// The realm table (`plan-identity-service.md` 4.3) for a deployment
 /// token on `name`, probed in the home space or in a tenant.
 ///
@@ -480,13 +464,6 @@ fn deployment_op(name: &str, kind: ordo_api::OpKind, who: Kind, home: bool) -> E
     // has no class; it is a read, so no class rule applies to it.
     let class = op_class(name).unwrap_or(OpClass::Deployment);
     if !routes::platform_op_names().contains(name) {
-        return Expect::Denied;
-    }
-    // Registered nowhere in this configuration (exit, import, attestation,
-    // buckets): the op door refuses every caller before any access check,
-    // so the realm is never asked. A stale person gets `access_denied`,
-    // not `presence_required`, which proves it.
-    if NOT_SERVED_HERE.contains(&name) {
         return Expect::Denied;
     }
     let (person, fresh) = match who {
@@ -559,14 +536,9 @@ pub fn expect_op_in(
                 return holds(Expect::Denied);
             }
             // A stale person is told a touch is owed (a passkey, or a
-            // fresh sign-in for a person with none; owner, 2026-11-05),
-            // where the op is served at all.
+            // fresh sign-in for a person with none; owner, 2026-11-05).
             if !fresh && needs_presence(name, class, kind) {
-                return holds(if NOT_SERVED_HERE.contains(&name) {
-                    Expect::Denied
-                } else {
-                    Expect::Code(403, "presence_required")
-                });
+                return holds(Expect::Code(403, "presence_required"));
             }
             holds(Expect::Pass)
         }

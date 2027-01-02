@@ -370,7 +370,9 @@ async fn prepare(
             continue;
         }
         match state.access.check(token, &space, &op.name) {
-            AccessDecision::Allow { principal, agent } => {
+            AccessDecision::Allow {
+                principal, agent, ..
+            } => {
                 if let Some((p, _)) = &who {
                     if *p != principal {
                         return Err(ApiError::new(

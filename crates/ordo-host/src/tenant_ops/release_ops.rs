@@ -630,7 +630,11 @@ impl ReleaseOps {
             return Ok(None);
         };
         let own = self.own_tenant(space, principal).await?;
-        let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
+        let bound = self
+            .spaces
+            .resolve(space)
+            .await
+            .map_err(crate::executor::space_refusal)?;
         let f = bound.view.fixture.clone();
         let tx = bound.view.exec.pool.begin().await.map_err(unavailable)?;
         let handle = tokio::runtime::Handle::current();
@@ -647,7 +651,10 @@ impl ReleaseOps {
             (out, db.tx)
         })
         .await
-        .map_err(|e| ExecError::internal(format!("release read: {e}")))?;
+        .map_err(|e| {
+            eprintln!("release: the read did not come back: {e}");
+            ExecError::internal("the release could not be read; send it again")
+        })?;
         let _ = tx.rollback().await;
         // A store error's class decides, from its type; the words stay.
         out.map_err(|e| unavailable(ordo_exec::ExecFail::of_write(&e)))
@@ -723,7 +730,11 @@ impl ReleaseOps {
         let mut tries = 0;
         let decided = loop {
             tries += 1;
-            let bound = self.spaces.resolve(space).await.map_err(unavailable)?;
+            let bound = self
+                .spaces
+                .resolve(space)
+                .await
+                .map_err(crate::executor::space_refusal)?;
             let slot: Arc<Mutex<Option<Verdict>>> = Arc::new(Mutex::new(None));
             // Whether the release's writes were refused by a foreign key or
             // a unique constraint, from the database's typed error
@@ -940,7 +951,13 @@ fn refusal_of(m: &str, constraint: bool) -> ExecError {
     if m == ordo_write::write::NOT_FOUND {
         return ExecError::new(ErrorCode::NotFound, "this tenant has no such member");
     }
-    unavailable(m)
+    // Anything else is the write protocol's own text, and says nothing the
+    // member can act on.
+    eprintln!("release ops: a leave was not carried out: {m}");
+    unavailable(
+        "the leave was not carried out, and nothing changed. Send it again; if it fails the \
+         same way, tell the deployment owner, whose log has the cause",
+    )
 }
 
 fn answer(member: &str, status: &str, rule: &str, effects: Value, door: &str) -> ExecResult {

@@ -1934,6 +1934,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 10"#,
     ),
     s(
+        "ORDO_IDENTITY_KEY_AGE_WARN_SECS",
+        "Sign-in and sessions",
+        r#"60 s"#,
+        r#"10 to 86400"#,
+    ),
+    s(
         "ORDO_IDENTITY_FETCH_TIMEOUT_SECS",
         "Sign-in and sessions",
         r#"5 s"#,

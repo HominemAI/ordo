@@ -222,13 +222,12 @@ impl KeyRing {
             }
             let pair = self.insert(&tx, purpose, now, now).await?;
             live.add(pair.clone());
-            // Before the commit: the row below may sign a checkpoint. A
-            // failure here fails the boot, and this ring with it.
-            self.hold(live.clone());
-            audit::append(
+            // The row may sign a checkpoint, by a key nothing holds before
+            // the commit.
+            audit::append_signing(
                 &tx,
                 &self.handle,
-                self,
+                &|| audit_signer(&live.pairs),
                 &Entry {
                     actor: "boot",
                     action: "key.made",
@@ -446,12 +445,7 @@ impl KeyRing {
 
     /// The audit key, as `ordo_commandlog`'s signer.
     pub fn audit_signer(&self) -> Result<Ed25519Signer, IdentityError> {
-        self.pairs()
-            .into_iter()
-            .filter(|p| p.purpose == Purpose::Audit)
-            .max_by_key(|p| (p.active_from, p.created_at))
-            .map(|p| Ed25519Signer::from_seed(p.kid, &p.signing.to_bytes()))
-            .ok_or_else(|| IdentityError::Internal("no audit key is held".into()))
+        audit_signer(&self.pairs())
     }
 
     /// The JWKS: every live token key, oldest first.
@@ -718,6 +712,16 @@ impl KeyRing {
         self.committed(live);
         Ok(rotated)
     }
+}
+
+/// The newest audit key of `pairs`, as a signer.
+fn audit_signer(pairs: &[Pair]) -> Result<Ed25519Signer, IdentityError> {
+    pairs
+        .iter()
+        .filter(|p| p.purpose == Purpose::Audit)
+        .max_by_key(|p| (p.active_from, p.created_at))
+        .map(|p| Ed25519Signer::from_seed(p.kid.clone(), &p.signing.to_bytes()))
+        .ok_or_else(|| IdentityError::Internal("no audit key is held".into()))
 }
 
 /// Every token key ever made, public halves only: for tests and a later

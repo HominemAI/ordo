@@ -27,7 +27,7 @@ use ordo_exec::{Pool, PoolConfig};
 use ordo_host::deploy::Deployment;
 use ordo_host::metrics::Metrics;
 use ordo_host::serve::{platform_router, PlatformState};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tower::util::ServiceExt;
 
 /// One blob field, not inline, so it needs a store — `blob_door.rs`'s and
@@ -116,6 +116,61 @@ async fn get_path(app: axum::Router, path: &str, token: Option<&str>) -> (u16, V
         .unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, body)
+}
+
+/// A door cut off from the identity service for a day serves on with the
+/// keys it holds. The deployment owner is told on `/health/deep`, and no
+/// load balancer on `/health/ready`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_key_set_is_on_deep_health_and_not_on_readiness() {
+    use ordo_host::identity_keys::{
+        service_url, IdentityKeyStore, IdentityKeys, IdentitySettings, DEFAULT_LIMITS,
+    };
+    use ordo_identity::deployment_token::{key_id, public_jwk};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const READ: u64 = 1_000_000;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let set = json!({ "keys": [public_jwk(&key_id(&key), &key)] }).to_string();
+    // Nothing listens there.
+    let url = service_url("http://127.0.0.1:9", false).unwrap();
+    let store = IdentityKeyStore::memory();
+    store.save(&url.display(), &set, READ).await.unwrap();
+    let now = Arc::new(AtomicU64::new(READ + 30));
+    let clock = now.clone();
+    let keys = Arc::new(IdentityKeys::with_limits(
+        IdentitySettings {
+            url,
+            issuer: "https://ids.example".into(),
+            audience: "ordo-deployment:main".into(),
+        },
+        store,
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        DEFAULT_LIMITS,
+    ));
+    keys.boot().await.expect_err("the service is down");
+
+    let (platform, _) = platform_over("ordo_health_old_keys", FIXTURE).await;
+    let app = platform_router(platform.with_identity_keys(Some(keys.clone())));
+    let deep = || get_path(app.clone(), "/health/deep", Some("owner"));
+    let (_, body) = deep().await;
+    assert_eq!(body["identity_keys"]["age_secs"], 30, "{body}");
+    assert_eq!(body["identity_keys"]["keys"], 1);
+    assert_eq!(body["identity_keys"]["last_error"]["class"], "retryable");
+    assert_eq!(body["warnings"], json!([]));
+
+    now.store(READ + 86_400, Ordering::SeqCst);
+    let (status, body) = deep().await;
+    assert_eq!((status, &body["status"]), (200, &json!("degraded")));
+    let warning = &body["warnings"][0];
+    assert_eq!(warning["setting"], "ORDO_IDENTITY_KEY_AGE_WARN_SECS");
+    let said = warning["message"].as_str().unwrap();
+    assert!(said.contains("86400 s ago"), "{said}");
+    assert_eq!(keys.held_keys(), 1, "and it verifies on");
+
+    let (status, body) = get_ready(app.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.to_string().contains("identity"), "{body}");
 }
 
 /// Readiness as the deployment owner, who reads the detail.

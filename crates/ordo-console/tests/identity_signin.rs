@@ -469,6 +469,27 @@ async fn a_retired_key_is_refused_within_the_consoles_check() {
     assert!(h.issuer.hits() > read);
 }
 
+/// A console cut off from the identity service verifies on with the keys it
+/// holds, and says so where the deployment owner looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_health_screen_warns_of_an_old_key_set() {
+    let h = boot("old_keys").await;
+    let t = h.person(Some(0));
+    let a = h.get("door/health", Some(&t)).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body["console"]["identity_keys"]["keys"], 1);
+    assert_eq!(a.body["console"]["warnings"], json!([]));
+
+    h.clock.advance(61);
+    let a = h.get("door/health", Some(&t)).await;
+    assert_eq!(a.status, StatusCode::OK, "still signed in: {}", a.body);
+    assert_eq!(a.body["console"]["identity_keys"]["age_secs"], 61);
+    assert_eq!(
+        a.body["console"]["warnings"][0]["setting"],
+        "ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_console_calls_the_door_as_the_person_with_their_own_token() {
     let h = boot("as_person").await;

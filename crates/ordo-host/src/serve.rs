@@ -177,6 +177,9 @@ pub struct PlatformState {
     /// 2026-11-02), listed under `warnings` on `/health/deep`, which the
     /// console's Health screen shows. Empty is the ordinary answer.
     pub warnings: Vec<crate::tightened::Tightened>,
+    /// The identity service's keys the door verifies with, for their age on
+    /// `/health/deep`. `None` with no identity service.
+    pub identity_keys: Option<Arc<crate::identity_keys::IdentityKeys>>,
 }
 
 /// The `/auth` routes extract this rather than the whole [`PlatformState`],
@@ -230,6 +233,7 @@ impl PlatformState {
             credential_labels: None,
             pools: None,
             warnings: Vec::new(),
+            identity_keys: None,
         }
     }
 
@@ -336,6 +340,16 @@ impl PlatformState {
     /// the deployment does.
     pub fn with_pools(mut self, pools: Arc<dyn ordo_exec::route::PoolResolver>) -> PlatformState {
         self.pools = Some(pools);
+        self
+    }
+
+    /// Attach the keys the door verifies with, never a second client: what
+    /// health says of their age has to be what the door uses.
+    pub fn with_identity_keys(
+        mut self,
+        keys: Option<Arc<crate::identity_keys::IdentityKeys>>,
+    ) -> PlatformState {
+        self.identity_keys = keys;
         self
     }
 
@@ -989,7 +1003,17 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
             .any(|n| Some(&n.node) != me.as_ref() && !n.failing_jobs().is_empty());
     let stale_lists = sup.map_or(json!([]), |s| s.stale_lists());
     let jobs_ok = !failing && stale_lists.as_array().is_none_or(|l| l.is_empty());
-    let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none() && jobs_ok;
+    // A door cut off from the identity service accepts a key retired since.
+    // It serves on by design, so this too is nothing on `/health/ready`.
+    let key_set = state.identity_keys.as_ref().and_then(|k| k.health());
+    let old_keys = key_set.as_ref().and_then(|k| k.warning());
+    let healthy = db_ok
+        && epoch.is_some()
+        && audit_ok
+        && setup_ok
+        && busy.is_none()
+        && jobs_ok
+        && old_keys.is_none();
     (
         StatusCode::OK,
         Json(json!({
@@ -1012,7 +1036,16 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
             // running deployment still sets, each naming the setting and
             // the fix. It does not colour the status: the deployment
             // serves correctly, and the ruling is that it keeps serving.
-            "warnings": state.warnings.iter().map(|w| w.json()).collect::<Vec<_>>(),
+            // And the identity service's keys past their age, which does.
+            "warnings": state
+                .warnings
+                .iter()
+                .map(|w| w.json())
+                .chain(old_keys)
+                .collect::<Vec<_>>(),
+            // The set the door verifies deployment tokens with. `null` with
+            // no identity service.
+            "identity_keys": key_set.map(|k| k.json()),
             // P3: how many people hold a tenant of their own, `null` when
             // the registry cannot be read.
             "own_tenants": crate::self_serve::count_own_tenants(&state.pool).await,

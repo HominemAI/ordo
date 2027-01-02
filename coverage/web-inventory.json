@@ -438,6 +438,7 @@
     "crates/ordo-host/src/worker.rs",
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-hostpattern/src/lib.rs",
+    "crates/ordo-identity-keys/src/health.rs",
     "crates/ordo-identity-keys/src/lib.rs",
     "crates/ordo-identity-keys/src/settings.rs",
     "crates/ordo-identity-keys/src/tests.rs",

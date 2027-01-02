@@ -60,16 +60,17 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ordo_door_client::{DoorClient, DoorError, DoorUrl};
-use ordo_fault::StoreFault;
+use ordo_fault::{FaultClass, StoreFault};
 use ordo_identity::deployment_token;
 pub use ordo_identity::deployment_token::{
     JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_FETCH_SECS, KEY_SET_MARK_HEADER, KEY_SET_REFRESH_SECS,
 };
 use ordo_identity::jose::{self, Alg, Jwks};
 use serde_json::Value;
-use tokio::time::MissedTickBehavior;
 
+mod health;
 mod settings;
+pub use health::KeySetHealth;
 pub use settings::{
     service_url, service_url_from, IdentitySettings, SettingRefused, DEPLOYMENT_ENV, ISSUER_ENV,
     PLAIN_HTTP_ENV, URL_ENV,
@@ -104,6 +105,20 @@ pub const TRIES: u64 = 4;
 pub const TRIES_MIN: u64 = 1;
 /// The most: each is a connection, and all share one `timeout`.
 pub const TRIES_MAX: u64 = 10;
+/// How long ago the service may last have confirmed the set held before
+/// health warns of it, by default. One shorter than [`AGE_WARN_CHECKS`]
+/// checks counts as those.
+pub const AGE_WARN_SECS: u64 = 60;
+/// The least a setting may ask for.
+pub const AGE_WARN_SECS_MIN: u64 = 10;
+/// The most: a day on a key that may be retired.
+pub const AGE_WARN_SECS_MAX: u64 = 86_400;
+/// So that one check that failed is no warning.
+const AGE_WARN_CHECKS: u32 = 3;
+/// The wait before a read asks again, doubled at each try up to
+/// [`PAUSE_MAX`].
+const PAUSE: Duration = Duration::from_millis(50);
+const PAUSE_MAX: Duration = Duration::from_secs(1);
 /// The largest set read, by default. A real one is well under 2 KiB.
 pub const MAX_SET_BYTES: usize = 64 * 1024;
 
@@ -115,12 +130,18 @@ pub struct KeySetLimits {
     /// Between two checks for a change. One longer than `refresh` counts as
     /// `refresh`.
     pub check: Duration,
+    /// The setting that holds `check`.
+    pub check_setting: &'static str,
     /// Between two reads that unknown `kid`s cause.
     pub unknown_kid_gap_secs: u64,
     /// See [`RESTORED_AFTER_SECS`].
     pub restored_after_secs: u64,
     /// Calls in one read, the first among them. See [`TRIES`].
     pub tries: u64,
+    /// See [`AGE_WARN_SECS`].
+    pub age_warn_secs: u64,
+    /// The setting that holds `age_warn_secs`.
+    pub age_warn_setting: &'static str,
     /// For one read, whatever it takes.
     pub timeout: Duration,
     /// The setting that holds `timeout`, named when a call hits it.
@@ -128,6 +149,56 @@ pub struct KeySetLimits {
     pub max_bytes: usize,
     /// The setting that holds `max_bytes`.
     pub max_bytes_setting: &'static str,
+}
+
+impl KeySetLimits {
+    /// Between two checks: never longer than between two full reads.
+    fn check_every(&self) -> Duration {
+        self.check.min(self.refresh)
+    }
+
+    /// The age past which health warns.
+    fn warn_after_secs(&self) -> u64 {
+        let checks = self.check_every().saturating_mul(AGE_WARN_CHECKS);
+        self.age_warn_secs.max(checks.as_secs())
+    }
+
+    /// What to say at boot of a read that may take as long as the time
+    /// between two checks. It is allowed: a deployment may have raised the
+    /// one before the other existed.
+    pub fn timeout_note(&self) -> Option<String> {
+        let (check, timeout) = (self.check_every().as_secs(), self.timeout.as_secs());
+        (timeout >= check).then(|| {
+            format!(
+                "WARNING: {timeout_setting} is {timeout} and the keys are checked every {check} s \
+                 ({check_setting}), so while the identity service is slow each check begins as \
+                 the last one ends. Set {timeout_setting} below {check_setting}",
+                timeout_setting = self.timeout_setting,
+                check_setting = self.check_setting,
+            )
+        })
+    }
+}
+
+/// A random part of `of`, from none to just under the whole.
+fn part(of: Duration) -> Duration {
+    let draw = u32::from_le_bytes(ordo_identity::codes::random_bytes());
+    of.mul_f64(f64::from(draw) / (f64::from(u32::MAX) + 1.0))
+}
+
+/// A period cut short by up to a tenth, so that clients that began or
+/// recovered together do not go on asking together. Never longer: how soon a
+/// retired key is refused is counted from the whole period.
+fn spread(period: Duration) -> Duration {
+    period - part(period / 10)
+}
+
+/// The wait after try number `tried`, the first being 1: from half to the
+/// whole of a window that doubles.
+fn pause(tried: u64) -> Duration {
+    let doubled = 1u32 << tried.saturating_sub(1).min(10);
+    let half = PAUSE.saturating_mul(doubled).min(PAUSE_MAX) / 2;
+    half + part(half)
 }
 
 // ── the one error ────────────────────────────────────────────────────────
@@ -148,6 +219,14 @@ impl KeySetError {
         match self {
             KeySetError::Service { error, .. } => error.retryable(),
             KeySetError::Store(f) => f.class().may_retry(),
+        }
+    }
+
+    /// The house class of it.
+    pub fn class(&self) -> FaultClass {
+        match self {
+            KeySetError::Service { error, .. } => error.class(),
+            KeySetError::Store(f) => f.class(),
         }
     }
 }
@@ -350,6 +429,8 @@ struct Held {
     /// When the service last said the set held is its set, by the caller's
     /// clock.
     confirmed_at: u64,
+    /// The last read that failed: its class, and when.
+    failed: Option<(FaultClass, u64)>,
     /// When an unknown `kid` may cause a read again.
     kid_read_from: u64,
 }
@@ -450,33 +531,44 @@ impl KeySetClient {
         self.store().await
     }
 
-    /// One read, in at most `timeout` whatever it takes: asked again at once,
-    /// up to `tries` times, when a replica that is behind or too busy
-    /// answered.
+    /// One read, in at most `timeout` whatever it takes: asked again after a
+    /// short [`pause`], or the wait the service asked for, up to `tries`
+    /// times, when a replica that is behind or too busy answered.
     async fn read(&self, whole: bool) -> Result<(), KeySetError> {
         let url = self.client.url().url(JWKS_PATH);
+        let end = tokio::time::Instant::now() + self.limits.timeout;
         let tries = async {
             let mut tried = 1;
             loop {
                 match self.ask(whole).await {
-                    Err(Failed { again: true, .. }) if tried < self.limits.tries => tried += 1,
+                    Err(Failed { error, again: true }) if tried < self.limits.tries => {
+                        let wait = pause(tried).max(error.retry_after().unwrap_or_default());
+                        // No time to ask again: the next check does.
+                        if tokio::time::Instant::now() + wait >= end {
+                            return Err(error);
+                        }
+                        tokio::time::sleep(wait).await;
+                        tried += 1;
+                    }
                     Err(Failed { error, .. }) => return Err(error),
                     Ok(()) => return Ok(()),
                 }
             }
         };
-        let answer = tokio::time::timeout(self.limits.timeout, tries).await;
+        let answer = tokio::time::timeout_at(end, tries).await;
         let late = || DoorError::TimedOut {
             url: url.clone(),
             secs: self.limits.timeout.as_secs(),
             setting: Some(self.limits.timeout_setting.to_string()),
         };
-        answer
-            .unwrap_or_else(|_| Err(late()))
-            .map_err(|error| KeySetError::Service {
+        answer.unwrap_or_else(|_| Err(late())).map_err(|error| {
+            let failed = Some((error.class(), (self.now)()));
+            self.held.write().expect("identity keys").failed = failed;
+            KeySetError::Service {
                 url: url.clone(),
                 error,
-            })
+            }
+        })
     }
 
     /// One call and what it changes: `GET` the set, unless it is still the
@@ -532,8 +624,9 @@ impl KeySetClient {
             return Ok(());
         }
         if answer.status != 200 {
+            let wait = header("retry-after").and_then(|v| ordo_door_client::retry_after(&v));
             return Err(
-                match ordo_door_client::answer(&url, answer.status, None, &answer.body) {
+                match ordo_door_client::answer(&url, answer.status, wait, &answer.body) {
                     Err(e) => {
                         let busy = matches!(e, DoorError::Busy { .. });
                         failed(e, busy)
@@ -653,43 +746,61 @@ impl KeySetClient {
         }
     }
 
-    /// Between two checks: never longer than between two full reads.
     fn check_every(&self) -> Duration {
-        self.limits.check.min(self.limits.refresh)
+        self.limits.check_every()
+    }
+
+    /// How the set held stands, for a health page.
+    pub fn health(&self) -> KeySetHealth {
+        let held = self.held.read().expect("identity keys");
+        KeySetHealth {
+            who: self.who,
+            service: self.source(),
+            keys: held.jwks.as_ref().map_or(0, |j| j.len()),
+            changes: held.mark.map(|m| m.changes),
+            confirmed_at: held.jwks.as_ref().map(|_| held.confirmed_at),
+            now: (self.now)(),
+            failed: held.failed,
+            warn_after_secs: self.limits.warn_after_secs(),
+            setting: self.limits.age_warn_setting,
+        }
     }
 
     /// Keep the set held the same as the service's for as long as the caller
     /// runs: a check on the short period, a full read on the long one. Never
     /// returns. Begin it after the boot's own read.
     pub async fn follow(&self) {
+        if let Some(note) = self.limits.timeout_note() {
+            eprintln!("{}: {note}", self.who);
+        }
         tokio::join!(self.follow_service(), self.follow_store());
     }
 
     async fn follow_service(&self) {
-        // A late tick moves the ones after it, so a slow service is not asked
-        // twice in a row to catch up.
-        let every = |period| {
-            let mut t = tokio::time::interval(period);
-            t.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            t
-        };
-        let (mut full, mut check) = (every(self.limits.refresh), every(self.check_every()));
-        // The first tick of each is at once, and the boot has just read.
-        full.tick().await;
-        check.tick().await;
+        use tokio::time::Instant;
+        // The boot has just read. Those that booted together ask at times
+        // spread over the whole first period.
+        let mut full = Instant::now() + spread(self.limits.refresh);
+        let mut check = Instant::now() + part(self.check_every());
         let mut failing = false;
         loop {
-            let whole = tokio::select! {
-                biased;
-                _ = full.tick() => {
-                    check.reset();
-                    true
-                }
-                _ = check.tick() => false,
-            };
+            tokio::time::sleep_until(full.min(check)).await;
+            // Counted from the beginning of this one, so that a period and
+            // one read bound how late a change is known.
+            let begun = Instant::now();
+            let whole = begun >= full;
+            if whole {
+                full = begun + spread(self.limits.refresh);
+            }
+            check = begun + spread(self.check_every());
             let read = self.read(whole).await;
             self.taken.notify_one();
             self.say(&mut failing, read, whole);
+            // One that outlasted the period would be followed at once, by
+            // every client the same slow service held.
+            if Instant::now() >= check {
+                check = Instant::now() + part(self.check_every() / 10);
+            }
         }
     }
 

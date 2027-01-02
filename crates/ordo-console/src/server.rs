@@ -927,7 +927,8 @@ async fn door_status(
     })))
 }
 
-/// Health from the door (`plan-console.md` 4.1).
+/// Health from the door (`plan-console.md` 4.1), and under `console` how old
+/// the keys are that the console checks people's tokens with.
 async fn door_health(
     c: &Console,
     call: &mut Call,
@@ -936,5 +937,11 @@ async fn door_health(
     let who = c.who(call, headers, Need::Signed).await?;
     let mut out = who.door(c)?.health().await;
     out["door"] = json!(deployment_door(c)?.client().url().display());
+    // The console verifies with a key set of its own, whatever the door has.
+    let keys = c.0.identity.key_set_health();
+    out["console"] = json!({
+        "identity_keys": keys.json(),
+        "warnings": keys.warning().into_iter().collect::<Vec<_>>(),
+    });
     Ok(Reply::json(out))
 }

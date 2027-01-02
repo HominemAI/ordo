@@ -3,18 +3,46 @@ import { ConsoleCallError, explain, get, ready, SIGNED_OUT, type DoorOnly, type 
 import { Jobs, type JobsHealth } from './Jobs';
 import { LogLines, StatusFacts } from './runtimeParts';
 
+interface Warning {
+  setting: string;
+  value: string;
+  since: string;
+  message: string;
+}
+
 /** Health from the deployment's door (docs/plan-console.md 4.1). */
 interface DoorHealth {
   ready: { status?: string; error?: string; message?: string };
   deep: JobsHealth & {
     status?: string;
     boot?: { revision?: string | null; applied_by?: string | null };
-    /** Settings an upgrade tightened that this running deployment still sets (owner, 2026-11-02). */
-    warnings?: { setting: string; value: string; since: string; message: string }[];
+    /**
+     * Settings an upgrade tightened that this running deployment still sets (owner, 2026-11-02), and the identity
+     * service's keys when the door has not had them confirmed for too long.
+     */
+    warnings?: Warning[];
     error?: string;
     message?: string;
   };
   deploy: { nodes?: unknown[]; error?: string; message?: string };
+  /** What the console says of itself: the keys it checks tokens with. */
+  console?: { warnings?: Warning[] };
+}
+
+function Warnings(props: { label: string; warnings?: Warning[] }) {
+  if (!props.warnings || props.warnings.length === 0) return null;
+  return (
+    <div className="note" role="status" aria-label={props.label}>
+      <h3>Warnings</h3>
+      <ul>
+        {props.warnings.map((w) => (
+          <li key={w.setting}>
+            <strong>{w.setting}</strong>: {w.message}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 function DoorPart(props: { label: string; part: { status?: string; error?: string; message?: string } }) {
@@ -140,18 +168,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
             <dt>Nodes</dt>
             <dd>{door.deploy.error ? <span className="error">{door.deploy.message}</span> : (door.deploy.nodes?.length ?? 0)}</dd>
           </dl>
-          {door.deep.warnings && door.deep.warnings.length > 0 && (
-            <div className="note" role="status" aria-label="Warnings from the deployment">
-              <h3>Warnings</h3>
-              <ul>
-                {door.deep.warnings.map((w) => (
-                  <li key={w.setting}>
-                    <strong>{w.setting}</strong>: {w.message}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+          <Warnings label="Warnings from the deployment" warnings={door.deep.warnings} />
         </>
       )}
       {door && <Jobs health={door.deep} />}
@@ -162,6 +179,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
             Its database is {console_.consoleDatabase === 'ok' ? 'reachable' : 'unreachable'}. The console keeps
             answering while the deployment is down.
           </p>
+          <Warnings label="Warnings from the console" warnings={door?.console?.warnings} />
         </>
       )}
     </section>

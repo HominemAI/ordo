@@ -2066,6 +2066,10 @@ them takes on the regulatory and financial obligations that come with it.
 - Point `ORDO_PG_*` at the database; the pool dials at boot and fails loud.
 - Set the page key, the token key, and the `KeyProvider` from real secret
   material, not defaults.
+- With 2 or more replicas of the identity service, route them on its
+  `GET /health/ready`. A door kept on a replica that is cut off from its
+  database goes on accepting a key that `rotate-keys --now` retired
+  (`howto-identity.md`, section 8).
 - If a browser page on another origin will call the deployment, set
   `ORDO_CORS_ORIGINS` (§5b). Unset, that page cannot read any answer.
 - Watch for `Saturated`: it means the deployment is at its declared

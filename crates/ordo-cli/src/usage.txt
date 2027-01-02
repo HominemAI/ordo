@@ -448,11 +448,13 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       because its signing key is kept apart from the server on purpose.
       The use is recorded in the control database, and on the security
       log at the next boot.
-  ordo checkpoint --keys --host <h> --home <s>
+  ordo checkpoint --keys [--space <spc> [--fresh]] --host <h> --home <s>
       after a signing key was changed: every command log and security
       stream, across the deployment, that the server still needs an
-      earlier key to sign on. Exits 0 when there is none, and then the
-      earlier keys can leave the server's settings; 1 when there is one.
+      earlier key to sign on, as it last found them. Exits 0 when there is
+      none and every database was looked at since the change, and then the
+      earlier keys can leave the server's settings; 1 otherwise. --space
+      asks about one space, and --fresh looks at it now.
       Keep their public keys: old checkpoints are never signed again.
   ordo checkpoint --direct --security (--space <spc> | --deployment)
       the same act for the SECURITY stream, under its own key

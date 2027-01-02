@@ -103,11 +103,12 @@ Then, straight away:
    too. Where the server holds no key, run `ordo checkpoint --direct --space
    <id>` with the new key for each space step 5 lists.
 5. Run `ordo checkpoint --keys --host <url> --home <space>`. It lists every
-   command log and security stream the server still needs an earlier key for, and
-   every one it refuses to sign because of an entry nobody vouches for. It
-   exits 0 when there is none. It reads every tenant's database, for
-   `ORDO_CHECKPOINT_KEYS_SECS` (30 s) at most. What it did not reach is listed as
-   unread, and the exit is not 0.
+   command log and security stream the server still needs an earlier key for,
+   every one it refuses to sign because of an entry nobody vouches for, and every
+   database it could not read. It exits 0 when there is none and every database
+   was looked at since the keys changed. It answers with what the server found
+   in step 4, and says when that was. To look at one space now, add
+   `--space <id> --fresh`.
 6. Remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
 
 **For the security log, step 6 has a cost.** The server can then read no marker
@@ -137,9 +138,13 @@ record.
   the same key: step 5 then lists that id as still needed, and the log is not
   signed.
 - **One server does step 4**, whichever leads. It looks right after the start,
-  and again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS` (1 hour) while an old key is
-  listed. Another restart does not make it look sooner. With no old key listed
-  it does not look at all.
+  at 8 databases at a time (`ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE`). After a
+  restart or under another leader it goes on where it stopped. A log that could
+  not be signed is tried again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS` (1 hour)
+  while an old key is listed. With no old key listed it does not look at all.
+- **Only step 6 waits for step 4.** While the old key is listed, signing,
+  pruning, attestations and `ordo verify` go on as before, for the logs that
+  were not reached yet too.
 - **A signature refused for an entry this deployment did not write.** Before a
   log is signed, each checkpoint that a new key-change entry names must be stored
   and must verify under a listed key. Otherwise the log is not signed, and the
@@ -518,12 +523,15 @@ nothing is signed and `std.space.attestTo` is not offered.
   names a checkpoint nobody vouches for. Before this release, attestations
   went on. The tenant is set aside, `not_done` has the reason, and signing goes
   on once the log is put right.
+- Each signature reads the entries since the last one, and not the whole log.
+  So its cost does not grow with the log.
 - A log with neither is read in full before its first attestation. That read has
   to end within `ORDO_ATTEST_DATABASE_WAIT_SECS` (20 s, 600 at most), and it
-  starts over at each try. A debug build on a laptop read about 20,000 small
-  entries a second. Give a very long log a checkpoint first, with
-  `ordo checkpoint --direct --space <id>`: that has no such limit, and the
-  attestation then starts there.
+  starts over at each try. A release build on a laptop read about 80,000 small
+  entries a second. For a longer log, sign a checkpoint once with
+  `ordo checkpoint --direct --space <id>`. That has no such limit, and the
+  attestation then starts there. Writes to that log wait while it runs. Raising
+  the setting works too, up to what is read in 600 s.
 - A delivery that waits for a tenant's database is tried again after 2, 4, 8
   seconds and on, up to 15 minutes (`ORDO_ATTEST_DATABASE_RETRY_MAX_SECS`).
   This uses up none of its attempts. After 1 day

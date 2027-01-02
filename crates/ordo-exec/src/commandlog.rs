@@ -663,9 +663,10 @@ impl PgStore {
             .pool
             .rows(&format!(
                 "SELECT \"upto\", \"head\", \"at\", \"key_id\", \"signature\" \
-                 FROM \"$checkpoints\" WHERE \"space\" = {} \
+                 FROM \"$checkpoints\" WHERE \"space\" = {} AND \"at\" <> {} \
                  ORDER BY \"upto\" DESC, \"head\" DESC",
-                sql_lit(&space.0)
+                sql_lit(&space.0),
+                Checkpoint::PIN_TIME.0
             ))
             .await?;
         for row in &rows {

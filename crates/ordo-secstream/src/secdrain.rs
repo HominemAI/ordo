@@ -543,7 +543,11 @@ impl SecurityDrain {
                 health: health.clone(),
                 signer: s.clone(),
                 period: cfg.checkpoint_tick,
-                key_change: crate::key_needs::KeyChange::new(Duration::ZERO, cfg.checkpoint_tick),
+                key_change: crate::key_needs::KeyChange::new(
+                    Duration::ZERO,
+                    cfg.checkpoint_tick,
+                    1,
+                ),
             }),
             _ => None,
         };
@@ -820,7 +824,7 @@ impl Checkpointer {
             health,
             signer,
             period,
-            key_change: crate::key_needs::KeyChange::new(Duration::ZERO, period),
+            key_change: crate::key_needs::KeyChange::new(Duration::ZERO, period, 1),
         }
     }
 
@@ -830,72 +834,49 @@ impl Checkpointer {
         self
     }
 
-    /// The pass after the key was changed, if this replica takes it
-    /// ([`KeyChange`](crate::key_needs::KeyChange)), whatever the checkpoint
-    /// schedule says: while an earlier key is accepted it signs every stream
-    /// that still needs it, so a changed key does not wait an hour. A stream
-    /// that needs a key nobody listed is named in the log.
-    ///
-    /// `stopped` ends it part way and hands it back, for the next leader:
-    /// each log is signed in its own transaction, so none is left half done.
-    async fn key_pass(
-        &self,
-        at: u64,
-        stopped: impl std::future::Future<Output = ()>,
-    ) -> Result<Option<u64>, PoolError> {
-        let log = crate::key_needs::Log::Security;
-        let signer = self.signer.as_ref();
-        let held = signer.verifier();
-        let Some(taken) = self.key_change.take(&self.pool, log, &held, at).await? else {
-            return Ok(None);
-        };
-        tokio::select! {
-            signed = self.sign_needing(&held, at) => Ok(signed),
-            _ = stopped => {
-                crate::key_needs::KeyChange::give_back(&self.pool, taken, at).await?;
-                Ok(Some(0))
-            }
-        }
-    }
-
-    /// The work of [`key_pass`](Self::key_pass).
-    async fn sign_needing(&self, held: &CheckpointVerifier, at: u64) -> Option<u64> {
-        let pools = self.router.pools.as_ref();
-        let log = crate::key_needs::Log::Security;
-        let signer = self.signer.as_ref();
-        let walk = crate::key_needs::Walk {
-            pause: self.key_change.pause,
-            until: None,
-        };
-        let found = crate::key_needs::everywhere(&self.pool, pools, log, Some(held), walk).await;
-        if let Some(line) = crate::key_needs::unmet(log, &found, |id| held.holds(id)) {
-            eprintln!("worker secevent.checkpoint: {line}");
-        }
-        if !found.needs.iter().any(|n| held.holds(&n.key_id)) {
-            return None;
-        }
-        let sweep = checkpoint_everywhere(&self.pool, pools, signer, Timestamp(at)).await;
-        Some(swept(&self.metrics, &self.health, sweep))
-    }
-
     /// Claim the checkpoint tick and, if this replica won it, sign every
     /// scope's head. `None` is "not due, or another replica claimed it";
     /// `Some(n)` is markers signed.
     pub async fn pass(&self, at: u64) -> Result<Option<u64>, PoolError> {
-        self.pass_until(at, std::future::pending()).await
+        self.pass_until(at, std::future::pending())
+            .await
+            .map(|(signed, _)| signed)
     }
 
-    /// [`pass`](Self::pass), for a caller that may have to stop: see
-    /// [`key_pass`](Self::key_pass).
+    /// [`pass`](Self::pass), for a caller that may have to stop, and whether
+    /// there is more to do at once.
+    ///
+    /// Before the schedule is asked, a round of
+    /// [`KeyChange`](crate::key_needs::KeyChange): while an earlier key is
+    /// accepted it signs every stream that still needs it, so a changed key
+    /// does not wait an hour. `stopped` ends it part way.
     pub async fn pass_until(
         &self,
         at: u64,
         stopped: impl std::future::Future<Output = ()>,
-    ) -> Result<Option<u64>, PoolError> {
-        if let Some(signed) = self.key_pass(at, stopped).await? {
-            return Ok(Some(signed));
+    ) -> Result<(Option<u64>, bool), PoolError> {
+        let signing = crate::key_needs::Signing::Security {
+            signer: self.signer.as_ref(),
+        };
+        let pools = self.router.pools.as_ref();
+        let round = self
+            .key_change
+            .round(&self.pool, pools, signing, at, stopped)
+            .await?;
+        for line in &round.said {
+            eprintln!("worker secevent.checkpoint: {line}");
         }
-        checkpoint_once(
+        let changed = (round.signed > 0).then(|| {
+            let sweep = CheckpointSweep {
+                signed: round.signed,
+                ..CheckpointSweep::default()
+            };
+            swept(&self.metrics, &self.health, sweep)
+        });
+        if round.stopped {
+            return Ok((changed, false));
+        }
+        let due = checkpoint_once(
             &self.pool,
             &self.router,
             &self.metrics,
@@ -904,7 +885,12 @@ impl Checkpointer {
             self.period,
             at,
         )
-        .await
+        .await?;
+        let signed = match (changed, due) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
+        Ok((signed, round.more))
     }
 }
 

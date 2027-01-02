@@ -555,10 +555,10 @@ async fn a_forged_key_change_entry_is_never_signed_over() {
         panic!("attested over a forged entry")
     };
     assert!(why.contains("ordo restore --record"), "{why}");
-    let refusing = undo::logs_refusing(Db::Pool(&pool), &ours.verifier())
+    let why = undo::refusal(Db::Pool(&pool), &sid, &ours.verifier())
         .await
         .unwrap();
-    assert_eq!(refusing.len(), 1, "{refusing:?}");
+    assert!(why.is_some_and(|why| why.contains("ordo restore --record")));
     // A door's head pin is signed without that question, so it must count for
     // nothing where a checkpoint or an attestation is stored.
     let (head_7, pin_time) = (hash_at(&pool, 6).await, Checkpoint::PIN_TIME);

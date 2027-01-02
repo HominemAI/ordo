@@ -4643,7 +4643,8 @@ async fn a_changed_security_key_goes_on_from_the_last_ones_markers() {
 }
 
 /// `ordo checkpoint --keys`: exit 1 and the logs that still need a key other
-/// than the current one, exit 0 when none does, and the door alone.
+/// than the current one, exit 0 when none does, and the door alone. A server
+/// that never looked is not one that found none.
 #[test]
 fn checkpoint_keys_lists_the_logs_an_earlier_key_signed() {
     use support::door::{serve, tenant_door, token, DEP_MANAGER, DEP_OWNER};
@@ -4651,12 +4652,29 @@ fn checkpoint_keys_lists_the_logs_an_earlier_key_signed() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let pool = rt.block_on(fresh_with_stream(db));
     let addr = rt.block_on(serve(db));
-    let ask = |who: &str| {
+    rt.block_on(async {
+        use ordo_host::tenants;
+        tenants::ensure_table(&pool).await.unwrap();
+        let (id, by) = ("conformance", "usr_ada");
+        tenants::reserve(&pool, id, "Keys", by, 1, None)
+            .await
+            .unwrap();
+    });
+    let ask = |who: &str, more: &[&str]| {
         let mut args = vec!["checkpoint".to_string(), "--keys".into()];
+        args.extend(more.iter().map(|a| a.to_string()));
         args.extend(tenant_door(addr, &token(who)));
         ordo(&args.iter().map(String::as_str).collect::<Vec<_>>())
     };
-    let (out, err, code) = ask(DEP_OWNER);
+    let (out, err, code) = ask(DEP_OWNER, &[]);
+    assert_eq!(code, 1, "{out}{err}");
+    let said = format!("{out}{err}");
+    assert!(said.contains("UNKNOWN command logs"), "{said}");
+    assert!(!said.contains("CLEAN"), "{said}");
+    let (_, err, code) = ask(DEP_OWNER, &["--fresh"]);
+    assert_eq!(code, 2, "{err}");
+    let fresh = ["--space", "conformance", "--fresh"];
+    let (out, err, code) = ask(DEP_OWNER, &fresh);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("CLEAN"), "{out}");
     // Clean is about the server's setting, not about old history.
@@ -4677,14 +4695,14 @@ fn checkpoint_keys_lists_the_logs_an_earlier_key_signed() {
         .await
         .expect("signed");
     });
-    let (out, err, code) = ask(DEP_OWNER);
+    let (out, err, code) = ask(DEP_OWNER, &fresh);
     assert_eq!(code, 1, "{out}{err}");
     let said = format!("{out}{err}");
     assert!(
         said.contains("key `chk-a` · command log of") && said.contains("checkpoint at 1"),
         "{said}"
     );
-    let (_, err, code) = ask(DEP_MANAGER);
+    let (_, err, code) = ask(DEP_MANAGER, &[]);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("[access_denied]"), "{err}");
 

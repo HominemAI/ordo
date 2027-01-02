@@ -45,6 +45,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::key_needs::{kept, look, Finding, Log, Page, Reach, Why};
 use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
@@ -196,7 +197,12 @@ impl LogOp {
             }
             LogOp::CheckpointKeys => {
                 params.clear();
-                fields.extend(["log", "space", "keyId", "position", "unread", "refused"]);
+                params.push(param("tenant", text(128), false));
+                params.push(param("fresh", ParamTy::Bool, false));
+                params.push(param("after", text(20), false));
+                fields.extend(["log", "state", "lookedAt", "setting"]);
+                fields.extend(["space", "keyId", "position", "failed", "unread", "refused"]);
+                fields.push("after");
                 OpKind::Read
             }
         };
@@ -258,7 +264,7 @@ pub struct LogKeys {
     /// The command log's earlier keys, which a caller's own key is joined
     /// with (`ORDO_CHECKPOINT_EARLIER_PUBKEYS`).
     pub earlier: Vec<CheckpointVerifier>,
-    /// How long [`CHECKPOINT_KEYS`] may take (`ORDO_CHECKPOINT_KEYS_SECS`).
+    /// How long [`CHECKPOINT_KEYS`] may take with `$fresh` (`ORDO_CHECKPOINT_KEYS_SECS`).
     pub within: Duration,
     /// The key that signs the command logs now, with the earlier ones.
     pub command: Option<CheckpointVerifier>,
@@ -277,6 +283,30 @@ impl Default for LogKeys {
             security: None,
         }
     }
+}
+
+/// The most findings one answer of [`CHECKPOINT_KEYS`] holds.
+const KEYS_PAGE: u32 = 500;
+
+/// One finding, as [`CHECKPOINT_KEYS`] answers it.
+fn finding(f: Finding) -> Value {
+    let mut row = json!({ "log": f.log.word(), "space": f.space });
+    match f.why {
+        Why::Needs {
+            key_id,
+            position,
+            failed,
+        } => {
+            row["keyId"] = json!(key_id);
+            row["position"] = json!(position);
+            if let Some(why) = failed {
+                row["failed"] = json!(why);
+            }
+        }
+        Why::Refused(why) => row["refused"] = json!(why),
+        Why::Unread(why) => row["unread"] = json!(why),
+    }
+    row
 }
 
 /// What the nine ops need.
@@ -341,7 +371,7 @@ impl CommandLogOps {
         if let LogOp::CheckpointKeys = op {
             return Ok(ExecResult {
                 position: None,
-                rows: self.checkpoint_keys().await,
+                rows: self.checkpoint_keys(bound).await?,
                 next_cursor: None,
             });
         }
@@ -419,50 +449,96 @@ impl CommandLogOps {
         Ok(floor_json(&floor, &policy))
     }
 
-    /// A row for each checkpoint a log needs that is not by the current key,
-    /// one for each log that is refused a signature for a key-change entry
-    /// nobody vouches for, and one for each database that could not be read.
-    /// None is the answer that lets an earlier key be removed.
-    async fn checkpoint_keys(&self) -> Vec<Value> {
-        use crate::key_needs::{everywhere, Log, Walk};
-        // One budget for both logs: a person waits for this answer.
-        let walk = Walk {
-            pause: Duration::ZERO,
-            until: Some(tokio::time::Instant::now() + self.log_keys.within),
+    /// What the server still needs an earlier key for: for each log 1 row with
+    /// `state`, then a page of what was found, each row with the `after` that
+    /// asks for the next page.
+    ///
+    /// It answers with what the looks kept ([`key_needs`](crate::key_needs)),
+    /// so its cost is that of a page whatever the number of tenants. `$fresh`
+    /// looks now, at 1 tenant.
+    async fn checkpoint_keys(&self, bound: &BoundParams) -> Result<Vec<Value>, ExecError> {
+        let tenant = Some(given(bound, "tenant")).filter(|t| !t.is_empty());
+        let fresh = bound.0.get("fresh").and_then(Value::as_bool) == Some(true);
+        let after = match given(bound, "after") {
+            "" => 0,
+            n => n
+                .parse::<i64>()
+                .map_err(|_| invalid("`$after` is the `after` of a row of the last answer"))?,
         };
-        let mut rows = Vec::new();
-        for (log, current) in [
+        let logs = [
             (Log::Command, self.log_keys.command.as_ref()),
             (Log::Security, self.log_keys.security.as_ref()),
-        ] {
-            let found = everywhere(&self.control, self.pools.as_ref(), log, current, walk).await;
-            rows.extend(found.needs.into_iter().map(|n| {
-                json!({
-                    "log": n.log.word(),
-                    "space": n.space,
-                    "keyId": n.key_id,
-                    "position": n.position,
-                })
+        ];
+        if fresh {
+            let tenant = tenant.ok_or_else(|| {
+                invalid("`$fresh` looks at 1 tenant's database now: name it in `$tenant`")
+            })?;
+            return self.fresh_keys(tenant, logs).await;
+        }
+        let (mut states, mut rows) = (Vec::new(), Vec::new());
+        for (log, keys) in logs {
+            let page = Page {
+                after,
+                limit: KEYS_PAGE,
+                space: tenant,
+            };
+            let (reach, found) = kept(&self.control, log, keys, page)
+                .await
+                .map_err(crate::op_store_unavailable)?;
+            let (state, looked) = match reach {
+                Reach::Never => ("never", None),
+                Reach::Underway => ("underway", None),
+                Reach::Complete { since } => ("complete", Some(since)),
+            };
+            states.push(json!({
+                "log": log.word(), "state": state, "lookedAt": looked, "setting": log.setting(),
             }));
-            let refusing = found.refusing.into_iter();
-            rows.extend(
-                refusing.map(
-                    |(space, why)| json!({ "log": log.word(), "space": space, "refused": why }),
-                ),
-            );
-            let unread = found.unread.into_iter();
-            let mut unread: Vec<String> = unread.collect();
-            if !unread.is_empty() && walk.until.is_some_and(|at| at.elapsed() > Duration::ZERO) {
-                unread.push(format!(
-                    "the answer stopped after {} s. Give it longer with {}",
+            rows.extend(found);
+        }
+        // Both logs in one order, so that one `after` stands for the page.
+        rows.sort_by_key(|(seq, _)| *seq);
+        rows.truncate(KEYS_PAGE as usize);
+        let found = rows.into_iter().map(|(seq, f)| {
+            let mut row = finding(f);
+            row["after"] = json!(seq.to_string());
+            row
+        });
+        Ok(states.into_iter().chain(found).collect())
+    }
+
+    /// [`checkpoint_keys`](Self::checkpoint_keys) of `tenant`, from its own
+    /// database and now.
+    async fn fresh_keys(
+        &self,
+        tenant: &str,
+        logs: [(Log, Option<&CheckpointVerifier>); 2],
+    ) -> Result<Vec<Value>, ExecError> {
+        let pool = self.log_of(&SpaceId(tenant.to_string())).await?;
+        let (mut states, mut rows) = (Vec::new(), Vec::new());
+        let until = tokio::time::Instant::now() + self.log_keys.within;
+        for (log, keys) in logs {
+            states.push(json!({
+                "log": log.word(), "state": "fresh", "lookedAt": (self.now)(),
+                "setting": log.setting(),
+            }));
+            let unread = |why: String| Finding {
+                log,
+                space: tenant.to_string(),
+                why: Why::Unread(why),
+            };
+            let found = match tokio::time::timeout_at(until, look(&pool, log, keys)).await {
+                Ok(Ok(found)) => found,
+                Ok(Err(e)) => vec![unread(e.to_string())],
+                Err(_) => vec![unread(format!(
+                    "it was not read within {} s. Give it longer with {}",
                     self.log_keys.within.as_secs(),
                     crate::settings_declared::CHECKPOINT_KEYS.name
-                ));
-            }
-            let unread = unread.into_iter();
-            rows.extend(unread.map(|why| json!({ "log": log.word(), "unread": why })));
+                ))],
+            };
+            rows.extend(found.into_iter().filter(|f| f.space == tenant).map(finding));
         }
-        rows
+        states.extend(rows);
+        Ok(states)
     }
 
     /// The key the cut is checked with: the caller's, or the deployment's.

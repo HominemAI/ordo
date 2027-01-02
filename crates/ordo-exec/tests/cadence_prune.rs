@@ -1170,3 +1170,133 @@ async fn a_prune_by_age_stops_at_an_entry_a_newer_ordo_wrote() {
         ["3", "4", "5", "6"]
     );
 }
+
+/// Rows of `$commandlog` that `work` reads, on connections of its own: they
+/// give their counts when they close.
+async fn log_rows_read<F: std::future::Future<Output = ()>>(
+    db: &str,
+    counting: &Pool,
+    work: impl FnOnce(Pool) -> F,
+) -> i64 {
+    let count = || async {
+        let sql = "SELECT seq_tup_read + coalesce(idx_tup_fetch, 0) FROM pg_stat_user_tables \
+                   WHERE relname = '$commandlog'";
+        let rows = counting.rows(sql).await.unwrap();
+        rows[0][0].as_ref().unwrap().parse::<i64>().unwrap()
+    };
+    let before = count().await;
+    let pool = Pool::connect_without_ddl(PoolConfig {
+        db: db.to_string(),
+        size: 4,
+        ..PoolConfig::from_env()
+    })
+    .await
+    .unwrap();
+    work(pool).await;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if count().await > before {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    count().await - before
+}
+
+/// What a signature reads depends on the entries since the last one, and not
+/// on the length of the log: an attestation, a checkpoint after the key was
+/// changed, and the look for what still needs the earlier key.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_reads_the_entries_since_the_last_signature_and_not_the_log() {
+    const DB: &str = "ordo_5f_signing_reads";
+    const LONG: usize = 4_000;
+    let pool = fresh(DB).await;
+    let old = signer();
+    let witness = Witness::new(pool.clone());
+    let tx = pool.begin().await.unwrap();
+    for n in 0..LONG {
+        tx.append_group(&group_at(n, 1_000)).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    undo::sign_checkpoint(&pool, &space(), &old, Timestamp(1_000), &witness)
+        .await
+        .unwrap();
+    for n in LONG..LONG + 10 {
+        let tx = pool.begin().await.unwrap();
+        tx.append_group(&group_at(n, 1_001)).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    pool.rows("VACUUM ANALYZE").await.unwrap();
+
+    let new = || Ed25519Signer::from_seed("chain-key-2027", &[12u8; 32]);
+    let both = || new().with_earlier(vec![old.verifier()]);
+    let attested = log_rows_read(DB, &pool, |pool| async move {
+        let policy = LogPolicy::DEFAULT;
+        let now = Timestamp(2_000_000);
+        let done = cadence::attest_due(&pool, &space(), &both(), &policy, now).await;
+        assert!(matches!(done.unwrap(), Attested::Signed(_)));
+    });
+    let attested = attested.await;
+    let signed = log_rows_read(DB, &pool, |pool| async move {
+        let witness = Witness::new(pool.clone());
+        undo::sign_checkpoint(&pool, &space(), &both(), Timestamp(2_000_001), &witness)
+            .await
+            .unwrap();
+    });
+    let signed = signed.await;
+    let looked = log_rows_read(DB, &pool, |pool| async move {
+        let (db, keys) = (Db::Pool(&pool), both().verifier());
+        assert_eq!(undo::signed_spaces(db).await.unwrap(), [space()]);
+        let needs = undo::checkpoints_needing_another_key(db, &space(), Some(&keys)).await;
+        assert!(needs.unwrap().is_empty());
+        assert_eq!(undo::refusal(db, &space(), &keys).await.unwrap(), None);
+    });
+    let looked = looked.await;
+    for (what, rows) in [("attest", attested), ("sign", signed), ("look", looked)] {
+        assert!(0 < rows && rows < 200, "{what} read {rows} rows of {LONG}");
+    }
+    let entries = pool
+        .rows("SELECT \"idx\" FROM \"$commandlog\" WHERE \"actor\" = 'system:checkpoint'")
+        .await
+        .unwrap();
+    assert_eq!(entries, [[Some((LONG + 10).to_string())]], "1 entry");
+}
+
+/// A door's head pin above the checkpoint does not take its place in a proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_planted_above_the_checkpoint_is_not_the_latest_checkpoint() {
+    use ordo_commandlog::Signer as _;
+    let pool = fresh("ordo_5f_pin_above").await;
+    for n in 0..3 {
+        let tx = pool.begin().await.unwrap();
+        tx.append_group(&group_at(n, 1_000)).await.unwrap();
+        tx.commit().await.unwrap();
+        if n == 1 {
+            undo::sign_checkpoint(
+                &pool,
+                &space(),
+                &signer(),
+                Timestamp(1_000),
+                &Witness::new(pool.clone()),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let store = PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let (ours, at) = (signer(), Checkpoint::PIN_TIME);
+    let head = store.try_entries(&space(), 2, 1).await.unwrap()[0].hash;
+    let pin = Checkpoint {
+        space: space(),
+        upto: 3,
+        head,
+        at,
+        key_id: ours.key_id().into(),
+        signature: ours.sign(&Checkpoint::signed_bytes(&space(), 3, head, at)),
+    };
+    let tx = pool.begin().await.unwrap();
+    tx.put_checkpoint(&pin).await.unwrap();
+    tx.commit().await.unwrap();
+    let latest = store.try_latest_checkpoint(&space()).await.unwrap();
+    assert_eq!(latest.map(|cp| cp.upto), Some(2));
+}

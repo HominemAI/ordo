@@ -99,16 +99,24 @@ pub const RESEAL_CHUNK: Number = Number::new("ORDO_RESEAL_CHUNK", Unit::Count, 2
 /// The most is 1 hour: past it a pass looks stuck.
 pub const RESEAL_PAUSE: Number =
     Number::new("ORDO_RESEAL_PAUSE_MS", Unit::Millis, 250).at_most(3_600_000);
-/// While the logs an earlier signing key signed are looked for, between two
-/// databases, and between two spaces while they are signed.
+/// After each database that is looked at for an earlier signing key, before
+/// the next one in its place. The most is 5 s: past it 100,000 databases take
+/// most of a day.
 pub const KEY_CHANGE_PAUSE: Number =
-    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS", Unit::Millis, 250).at_most(60_000);
-/// How often spaces still on an earlier signing key are looked for. The
-/// least is a minute, because a look visits every tenant's database.
-pub const KEY_CHANGE: Number =
-    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_SECS", Unit::Secs, 3_600).at_least(60);
-/// How long `std.deployment.checkpointKeys` may take. It visits every
-/// tenant's database while a person waits.
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS", Unit::Millis, 25).at_most(5_000);
+/// How many databases are looked at together. The default and the most are
+/// those of the tenant dials, which hold it too.
+pub const KEY_CHANGE_AT_ONCE: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE", Unit::Count, 8)
+        .at_least(1)
+        .at_most(64);
+/// How often a log still on an earlier signing key is tried again. The most
+/// is a day.
+pub const KEY_CHANGE: Number = Number::new("ORDO_CHECKPOINT_KEY_CHANGE_SECS", Unit::Secs, 3_600)
+    .at_least(60)
+    .at_most(DAY);
+/// How long `std.deployment.checkpointKeys` may take with `$fresh`, which
+/// reads 1 tenant's database while a person waits.
 pub const CHECKPOINT_KEYS: Number = Number::new("ORDO_CHECKPOINT_KEYS_SECS", Unit::Secs, 30)
     .at_least(1)
     .at_most(3_600);
@@ -422,6 +430,7 @@ pub static NUMBERS: &[Number] = &[
     RESEAL_CHUNK,
     RESEAL_PAUSE,
     KEY_CHANGE_PAUSE,
+    KEY_CHANGE_AT_ONCE,
     KEY_CHANGE,
     CHECKPOINT_KEYS,
     ordo_exec::replay_cache::WINDOW,

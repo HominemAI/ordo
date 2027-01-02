@@ -280,6 +280,15 @@ async fn the_ops_answer_at_home_about_a_tenant_that_is_there() {
     }
 }
 
+/// What each log's first row says of the looks.
+fn states(rows: &[Value]) -> Vec<&str> {
+    rows.iter().filter_map(|r| r["state"].as_str()).collect()
+}
+
+fn joined(now: &Ed25519Signer, earlier: &Ed25519Signer) -> ordo_commandlog::CheckpointVerifier {
+    now.verifier().joined(vec![earlier.verifier()]).unwrap()
+}
+
 /// A changed key, from both logs of a quiet, pruned tenant still needing the
 /// earlier one to that key being removed: the report names them, the workers'
 /// first pass signs them, the report is clean, and the new key alone verifies
@@ -318,15 +327,24 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
     ops.log_keys = LogKeys {
         earlier: vec![signer().verifier()],
         within: Duration::from_secs(30),
-        command: Some(new.verifier()),
-        security: Some(new_sec.verifier()),
+        command: Some(joined(&new, &signer())),
+        security: Some(joined(&new_sec, &old_sec)),
     };
+    // Nobody looked yet, which is not "nothing found".
     let report = ops
         .execute(CHECKPOINT_KEYS, HOME, &none, OWNER)
         .await
         .expect("a report");
+    assert_eq!(states(&report.rows), ["never", "never"]);
+    assert_eq!(report.rows.len(), 2, "{:?}", report.rows);
+    let now = params(json!({ "tenant": TENANT, "fresh": true }));
+    let report = ops
+        .execute(CHECKPOINT_KEYS, HOME, &now, OWNER)
+        .await
+        .expect("a report");
+    assert_eq!(states(&report.rows), ["fresh", "fresh"]);
     assert_eq!(
-        report.rows,
+        report.rows[2..],
         [
             json!({ "log": "command", "space": TENANT, "keyId": "chk-log-ops", "position": 4 }),
             json!({ "log": "command", "space": TENANT, "keyId": "chk-log-ops", "position": 6 }),
@@ -342,7 +360,7 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
     // Out of time is no clean answer, and says what to set.
     ops.log_keys.within = Duration::ZERO;
     let report = ops
-        .execute(CHECKPOINT_KEYS, HOME, &none, OWNER)
+        .execute(CHECKPOINT_KEYS, HOME, &now, OWNER)
         .await
         .expect("a report");
     let said = format!("{:?}", report.rows);
@@ -419,7 +437,7 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
                     policy: ordo_exec::cadence::LogPolicy::DEFAULT,
                     witness,
                     pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
-                    key_change: KeyChange::new(Duration::ZERO, hour),
+                    key_change: KeyChange::new(Duration::ZERO, hour, 2),
                 }),
                 Arc::new(SecEventCheckpoint {
                     checkpointer: ordo_host::secdrain::Checkpointer::new(
@@ -447,14 +465,25 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
             .await
             .expect("a report")
             .rows;
-        if left.is_empty() {
+        if states(&left) == ["complete", "complete"] && left.len() == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let health = sup.health();
     sup.shutdown(Duration::from_secs(5)).await;
-    assert!(left.is_empty(), "{left:?}: {health}");
+    assert_eq!(
+        states(&left),
+        ["complete", "complete"],
+        "{left:?}: {health}"
+    );
+    assert_eq!(left.len(), 2, "{left:?}: {health}");
+    // It stands once the earlier keys are out of the settings, and not for
+    // another current key.
+    ops.log_keys.command = Some(new.verifier());
+    ops.log_keys.security = Some(signer().verifier());
+    let after = ops.execute(CHECKPOINT_KEYS, HOME, &none, OWNER).await;
+    assert_eq!(states(&after.unwrap().rows), ["complete", "never"]);
 
     assert_eq!(old_rows().await, before, "nothing old is signed again");
     // 1 entry, which names both checkpoints, and 1 signature over it.
@@ -495,30 +524,40 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
     assert_eq!(cut.rows[0]["pruned"], true, "{:?}", cut.rows);
 }
 
-/// With 1 key and no earlier one nothing is looked for and nothing is
-/// claimed. A log that is refused a signature is named whatever its keys, and
-/// another key under the current one's id is not the current key.
+/// With 1 key and no earlier one nothing is looked for and nothing is kept. A
+/// log that is refused a signature is named whatever its keys, and another key
+/// under the current one's id is not the current key.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_key_report_names_a_refusing_log_and_a_reused_id() {
-    use ordo_host::key_needs::{KeyChange, Log};
+    use ordo_host::key_needs::{KeyChange, Log, Signing};
     let pool = tenant("ordo_clo_key_report").await;
     let (mut ops, _) = ops(&pool, true);
-    let none = params(json!({}));
+    let now = params(json!({ "tenant": TENANT, "fresh": true }));
     let report = |ops: CommandLogOps| {
-        let none = none.clone();
+        let now = now.clone();
         async move {
-            let rows = ops.execute(CHECKPOINT_KEYS, HOME, &none, OWNER).await;
-            (ops, rows.expect("a report").rows)
+            let rows = ops.execute(CHECKPOINT_KEYS, HOME, &now, OWNER).await;
+            (ops, rows.expect("a report").rows.split_off(2))
         }
     };
     let hour = std::time::Duration::from_secs(3600);
-    let claims = "SELECT \"name\" FROM \"$schedules\" WHERE \"name\" LIKE '%key-change%'";
     for log in [Log::Command, Log::Security] {
-        let one = signer().verifier();
-        let taken = KeyChange::new(hour, hour).take(&pool, log, &one, NOW).await;
-        assert!(taken.expect("no error").is_none(), "{log:?}");
+        let keys = &signer().verifier();
+        let signing = Signing::Nothing { log, keys };
+        let round = KeyChange::new(hour, hour, 1)
+            .round(
+                &pool,
+                ops.pools.as_ref(),
+                signing,
+                NOW,
+                std::future::pending(),
+            )
+            .await
+            .expect("no error");
+        assert_eq!(round.looked, 0, "{log:?}");
     }
-    assert!(pool.rows(claims).await.unwrap().is_empty());
+    let kept = "SELECT to_regclass('\"$keylooks\"') IS NULL";
+    assert_eq!(pool.rows(kept).await.unwrap()[0][0].as_deref(), Some("t"));
 
     ops.log_keys.command = Some(signer().verifier());
     let (mut ops, rows) = report(ops).await;
@@ -543,4 +582,88 @@ async fn the_key_report_names_a_refusing_log_and_a_reused_id() {
     assert_eq!(rows[0]["space"], TENANT);
     let why = rows[0]["refused"].as_str().expect("a reason");
     assert!(why.contains("ordo restore --record"), "{why}");
+}
+
+/// 60 tenants: no look is made twice for a server that stops and another that
+/// goes on, an unfinished pass is not a clean one, and what was found comes in
+/// pages, or for 1 tenant.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are() {
+    use ordo_host::key_needs::{kept, KeyChange, Log, Page, Reach, Signing};
+    use std::time::Duration;
+    let pool = tenant("ordo_clo_key_looks").await;
+    let (ops, _) = ops(&pool, true);
+    ordo_exec::spacedb::ensure_table(&pool).await.unwrap();
+    // Each in a database of its own by name, all of them this one: a log that
+    // needs a key is found in each.
+    pool.rows(
+        "INSERT INTO \"$spacedb\" SELECT 'spc_' || n, 'h', 1, 'u', 'd' || n, 'c', 'platform', 0, 'x' \
+         FROM generate_series(1, 60) n",
+    )
+    .await
+    .unwrap();
+    let new = Ed25519Signer::from_seed("chk-new", &[9u8; 32]);
+    let keys = joined(&new, &signer());
+    let signing = Signing::Nothing {
+        log: Log::Command,
+        keys: &keys,
+    };
+    let round = |pause: u64, now: u64, stop: u64| {
+        let (pool, pools) = (pool.clone(), ops.pools.clone());
+        async move {
+            let change =
+                KeyChange::new(Duration::from_millis(pause), Duration::from_secs(3_600), 2);
+            let stop = tokio::time::sleep(Duration::from_millis(stop));
+            let done = change
+                .round(&pool, pools.as_ref(), signing, now, stop)
+                .await;
+            done.expect("a round")
+        }
+    };
+    let all = Page {
+        limit: 50,
+        ..Page::default()
+    };
+    let first = round(100, NOW, 1_000).await;
+    assert!(
+        first.stopped && first.looked > 0 && first.looked < 61,
+        "{first:?}"
+    );
+    let (reach, _) = kept(&pool, Log::Command, Some(&keys), all).await.unwrap();
+    assert_eq!(reach, Reach::Underway);
+
+    let rest = round(0, NOW + 5, 60_000).await;
+    assert!(!rest.stopped && !rest.more, "{rest:?}");
+    // Those under way at the stop are looked at again, 1 for each lane.
+    let total = first.looked + rest.looked;
+    assert!((61..=63).contains(&total), "{total}");
+    assert!(rest.said.len() <= 12, "{:?}", rest.said);
+    assert_eq!(round(0, NOW + 6, 60_000).await.looked, 0);
+
+    let (reach, found) = kept(&pool, Log::Command, Some(&keys), all).await.unwrap();
+    assert!(matches!(reach, Reach::Complete { .. }), "{reach:?}");
+    assert_eq!(found.len(), 50);
+    let next = Page {
+        after: found[49].0,
+        ..all
+    };
+    let (_, found) = kept(&pool, Log::Command, Some(&keys), next).await.unwrap();
+    assert_eq!(found.len(), 11);
+    let one = Page {
+        space: Some("spc_7"),
+        ..all
+    };
+    let (reach, found) = kept(&pool, Log::Command, Some(&keys), one).await.unwrap();
+    assert!(matches!(reach, Reach::Complete { .. }), "{reach:?}");
+    assert!(found.is_empty(), "its own log needs none: {found:?}");
+
+    // What still needs a key is tried again after the setting's hour.
+    assert_eq!(round(0, NOW + 3_700, 60_000).await.looked, 61);
+    // Another list of keys starts a pass of its own.
+    let more = keys.clone().with_earlier(vec![
+        signer().verifier(),
+        Ed25519Signer::from_seed("chk-older", &[3u8; 32]).verifier(),
+    ]);
+    let (reach, found) = kept(&pool, Log::Command, Some(&more), all).await.unwrap();
+    assert_eq!((reach, found.len()), (Reach::Never, 0));
 }

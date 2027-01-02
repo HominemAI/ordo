@@ -347,6 +347,12 @@ impl CheckpointVerifier {
         self.keys().map(|k| k.key_id.as_str()).collect()
     }
 
+    /// Every key held, the current one first, as `<key id>:<public key hex>`.
+    pub fn public_keys(&self) -> Vec<String> {
+        let one = |k: &CheckpointVerifier| format!("{}:{}", k.key_id, k.public_hex());
+        self.keys().map(one).collect()
+    }
+
     /// Whether a key is held for `key_id`. A signature naming one that is not
     /// cannot be read, which is a different finding from a wrong one.
     pub fn holds(&self, key_id: &str) -> bool {

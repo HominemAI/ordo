@@ -673,18 +673,60 @@ pub(crate) async fn get_lines(
     let token = token(flags).await.map_err(Outcome::usage)?;
     let mut asked = DoorRequest::get(path).bearer(&token);
     asked.lines = true;
-    match host.client().send(host.request(asked)).await {
+    match send_signed(flags, host.client(), host.request(asked)).await {
         Ok(Value::Array(records)) => Ok(records),
         Ok(_) => Ok(Vec::new()),
         Err(e) => Err(door_failure(&e)),
     }
 }
 
+/// **The one way a call with the caller's token goes to the door.**
+///
+/// The door answers a token whose key is retired as it answers a missing
+/// permission, `access_denied`, so the key id tells them apart: the session
+/// is asked for a new token ([`crate::signin::renewed_token`]), and only
+/// one signed by another key sends the call once more. The same key would
+/// be the same answer.
+///
+/// Sending again repeats nothing: the door refuses the token at its access
+/// check, before it reserves the `Idempotency-Key` or runs the op.
+async fn send_signed(
+    flags: &Flags,
+    client: DoorClient,
+    request: DoorRequest<'_>,
+) -> Result<Value, DoorError> {
+    let refused = match client.send(request.clone()).await {
+        Err(e) if e.door_code() == Some("access_denied") => e,
+        other => return other,
+    };
+    let Some(sent) = request.bearer else {
+        return Err(refused);
+    };
+    let ctx = flags.sign_in_ctx();
+    let new = crate::signin::renewed_token(&ctx, flags.named_value("--token"), None, sent)
+        .await
+        .filter(|new| crate::signin::key_id_of(new) != crate::signin::key_id_of(sent));
+    match new {
+        Some(new) => {
+            let mut again = request.clone();
+            again.bearer = Some(&new);
+            client.send(again).await
+        }
+        None => Err(refused),
+    }
+}
+
 /// A read op through the door, bound to `space`: a read answers only as a
 /// `GET`. A failure is rendered for a person ([`door_failure`]).
-async fn get_json_in(host: &Host, path: &str, token: &str, space: &str) -> Result<Value, Outcome> {
-    host.client()
-        .send(host.request(DoorRequest::get(path).bearer(token).space(space)))
+async fn get_json_in(
+    host: &Host,
+    flags: &Flags,
+    path: &str,
+    token: &str,
+    space: &str,
+) -> Result<Value, Outcome> {
+    let asked = DoorRequest::get(path).bearer(token).space(space);
+    send_signed(flags, host.client(), host.request(asked))
         .await
         .map_err(|e| door_failure(&e))
 }
@@ -720,7 +762,7 @@ async fn post_touching(
             ))
         }
     };
-    let first: DoorError = match post(host, path, token, space, body, idempotency).await {
+    let first: DoorError = match post(host, flags, path, token, space, body, idempotency).await {
         Ok(v) => return Ok(v),
         Err(e) => e,
     };
@@ -731,7 +773,7 @@ async fn post_touching(
     match crate::signin::touch_if_interactive(&ctx, flags.named_value("--token"), None).await {
         Ok(true) => {
             let token = self::token(flags).await.map_err(Outcome::usage)?;
-            post(host, path, &token, space, body, idempotency)
+            post(host, flags, path, &token, space, body, idempotency)
                 .await
                 .map_err(failed)
         }
@@ -748,6 +790,7 @@ async fn post_touching(
 /// the check that catches a client that built one of them wrong.
 async fn post(
     host: &Host,
+    flags: &Flags,
     path: &str,
     token: &str,
     space: &str,
@@ -758,9 +801,8 @@ async fn post(
         Some(key) => host.client().with_idempotency_key(key),
         None => host.client(),
     };
-    client
-        .send(host.request(DoorRequest::post(path, body).bearer(token).space(space)))
-        .await
+    let asked = DoorRequest::post(path, body).bearer(token).space(space);
+    send_signed(flags, client, host.request(asked)).await
 }
 
 /// `ordo import --bundle <b> --name <n> --host <h> --token <t> --space <s>`:
@@ -983,7 +1025,7 @@ pub async fn list_secrets_over_the_wire(flags: &Flags) -> Outcome {
         Err(o) => return o,
     };
     let op_path = format!("/op/{}", ordo_host::secrets::LIST);
-    let value = match get_json_in(&host, &op_path, &token, &space).await {
+    let value = match get_json_in(&host, flags, &op_path, &token, &space).await {
         Ok(v) => v,
         Err(o) => return o,
     };
@@ -1051,7 +1093,7 @@ pub async fn list_fn_runs_over_the_wire(
     if !query.is_empty() {
         op_path = format!("{op_path}?{}", query.join("&"));
     }
-    let value = match get_json_in(&host, &op_path, &token, &space).await {
+    let value = match get_json_in(&host, flags, &op_path, &token, &space).await {
         Ok(v) => v,
         Err(o) => return o,
     };
@@ -1131,7 +1173,7 @@ pub async fn show_fn_run_over_the_wire(flags: &Flags, seq: u64) -> Outcome {
         Err(o) => return o,
     };
     let op_path = format!("/op/{}?seq={seq}", ordo_host::fn_runs::RUN);
-    let value = match get_json_in(&host, &op_path, &token, &space).await {
+    let value = match get_json_in(&host, flags, &op_path, &token, &space).await {
         Ok(v) => v,
         Err(o) => return o,
     };
@@ -1248,7 +1290,7 @@ pub async fn diff_over_the_wire(
         query_escape(a),
         query_escape(b),
     );
-    let value = match get_json_in(host, &op_path, &token, &space).await {
+    let value = match get_json_in(host, flags, &op_path, &token, &space).await {
         Ok(v) => v,
         Err(o) => return o,
     };
@@ -1304,7 +1346,7 @@ pub(crate) async fn door_rows_in(
         post_touching(host, &path, flags, &token, &space, &body, None, "").await?
     } else {
         let path = ordo_door_client::op_path(op, &params);
-        get_json_in(host, &path, &token, &space).await?
+        get_json_in(host, flags, &path, &token, &space).await?
     };
     Ok(value["rows"].as_array().cloned().unwrap_or_default())
 }

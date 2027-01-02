@@ -8,12 +8,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ordo_cli::deployment::Outcome;
 use ordo_cli::signin::{self, claims_of, parse_query, Ctx, SessionFile};
 use ordo_exec::PoolConfig;
 use ordo_identity::clock::Clock;
+use ordo_identity::deployment_token::{self, Expect};
+use ordo_identity::jose::Jwks;
+use ordo_identity_service::commands;
 use ordo_identity_service::config::{
     BASE_PATH_ENV, CLIENT_ORIGINS_ENV, DATABASE_URL_ENV, DATA_DIR_ENV, ORIGIN_ENV, RP_ID_ENV,
 };
@@ -30,6 +34,10 @@ struct World {
     origin: String,
     person: String,
     dir: PathBuf,
+    /// The service's settings, for a host command beside it.
+    vars: HashMap<String, String>,
+    /// How many tokens the service was asked for.
+    token_asks: Arc<AtomicUsize>,
 }
 
 fn temp(name: &str) -> PathBuf {
@@ -47,6 +55,11 @@ async fn world(name: &str) -> World {
 /// through at `/identity` (`ORDO_IDENTITY_BASE_PATH`). `World::origin` is
 /// then the whole address the CLI is given, path included.
 async fn world_at(name: &str, base: &str) -> World {
+    world_from(name, base, START).await
+}
+
+/// [`world_at`], with the service's clock starting at `start`.
+async fn world_from(name: &str, base: &str, start: u64) -> World {
     let c = PoolConfig::from_env();
     let db = format!("ordo_cli_login_{name}");
     ordo_exec::drop_database(&c, &db).await.expect("drop");
@@ -76,7 +89,7 @@ async fn world_at(name: &str, base: &str) -> World {
     }
     let origin = format!("{origin}{base}");
     let cfg = IdentityConfig::from_vars(&|k| vars.get(k).cloned()).expect("config");
-    let clock = Clock::manual(START);
+    let clock = Clock::manual(start);
     let svc = Service::boot(
         cfg,
         BootOptions {
@@ -90,8 +103,18 @@ async fn world_at(name: &str, base: &str) -> World {
     // after ORDO_IDENTITY_KEY_MAX_AGE_SECS.
     let follower = svc.clone();
     tokio::spawn(async move { follower.follow_keys().await });
+    let token_asks = Arc::new(AtomicUsize::new(0));
+    let asks = token_asks.clone();
     let app = svc
         .router()
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                if req.uri().path().ends_with("/token") {
+                    asks.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req)
+            },
+        ))
         .into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -102,7 +125,7 @@ async fn world_at(name: &str, base: &str) -> World {
         id: "boot",
         client: "",
     };
-    let p = people::add(&tx, svc.handle(), svc.keys(), "Adam", by, START)
+    let p = people::add(&tx, svc.handle(), svc.keys(), "Adam", by, start)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -112,6 +135,8 @@ async fn world_at(name: &str, base: &str) -> World {
         origin,
         person: p.id,
         dir: dir.join("config"),
+        vars,
+        token_asks,
     }
 }
 
@@ -208,6 +233,8 @@ impl Fake {
             origin: self.origin.clone(),
             person: self.person.clone(),
             dir: PathBuf::new(),
+            vars: HashMap::new(),
+            token_asks: Default::default(),
         };
         let (base, query) = url.split_once('?').expect("a query");
         assert_eq!(base, format!("{}/cli", self.origin));
@@ -544,4 +571,213 @@ async fn login_under_the_consoles_identity_path() {
     let out = w.run(&ctx, &format!("logout {}", w.origin)).await;
     ok(&out);
     assert!(stored(&w.dir, &w.origin).is_none());
+}
+
+/// The key ids the service publishes now.
+fn kids(svc: &Service) -> Vec<String> {
+    svc.keys().jwks().unwrap()["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap().to_string())
+        .collect()
+}
+
+impl World {
+    /// `rotate-keys --now` from a host command, once the running service
+    /// has heard of it.
+    async fn rotate_now(&self) {
+        let old = kids(&self.svc);
+        let cfg = IdentityConfig::from_vars(&|k| self.vars.get(k).cloned()).expect("config");
+        let command = Service::boot(
+            cfg,
+            BootOptions {
+                clock: self.clock.clone(),
+                ..BootOptions::default()
+            },
+        )
+        .await
+        .expect("the command boots");
+        let args = ["rotate-keys".to_string(), "--now".to_string()];
+        let (code, out) = commands::run(&command, &args, "tester").await;
+        assert_eq!(code, 0, "{out}");
+        for _ in 0..400 {
+            if kids(&self.svc).iter().all(|k| !old.contains(k)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the running service still publishes a retired key");
+    }
+
+    /// The deployment owner ends this person's sessions: `people end`, by
+    /// another admin.
+    async fn end_person(&self) {
+        let pool = self.svc.store().pool();
+        let by = Actor {
+            id: "boot",
+            client: "",
+        };
+        let now = self.clock.now();
+        let tx = pool.begin().await.unwrap();
+        people::add(&tx, self.svc.handle(), self.svc.keys(), "Other", by, now)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        people::end(
+            pool,
+            self.svc.handle(),
+            self.svc.keys(),
+            &self.person,
+            by,
+            now,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn asked(&self) -> usize {
+        self.token_asks.load(Ordering::SeqCst)
+    }
+}
+
+/// A door that takes a token the identity service's published keys verify,
+/// and answers any other `access_denied`, as the real door does. With
+/// `deny`, it refuses every call, as for a missing permission. It counts
+/// the calls.
+async fn door(w: &World, deny: bool) -> (String, Arc<AtomicUsize>) {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse as _;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (seen, svc, clock) = (calls.clone(), w.svc.clone(), w.clock.clone());
+    let issuer = w.origin.clone();
+    let answer = move |headers: HeaderMap| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let token = headers["authorization"]
+            .to_str()
+            .unwrap()
+            .trim_start_matches("Bearer ")
+            .to_string();
+        let jwks = Jwks::parse(svc.keys().jwks().unwrap().to_string().as_bytes()).unwrap();
+        let expect = Expect {
+            issuer: &issuer,
+            audience: "ordo-deployment:main",
+            now: clock.now(),
+            leeway_secs: 30,
+        };
+        let verified = deployment_token::verify(&token, &jwks, &expect).is_ok();
+        let out = if verified && !deny {
+            (StatusCode::OK, axum::Json(json!({ "rows": [] }))).into_response()
+        } else {
+            let refused =
+                json!({ "error": { "code": "access_denied", "message": "not permitted" } });
+            (StatusCode::FORBIDDEN, axum::Json(refused)).into_response()
+        };
+        std::future::ready(out)
+    };
+    let app = axum::Router::new().route("/op/{op}", axum::routing::any(answer));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (url, calls)
+}
+
+/// The `ordo` binary against `door`, with the session in `w`'s folder.
+async fn ordo(w: &World, door: &str, words: &[&str]) -> (bool, String) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ordo"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("ORDO_")) {
+        cmd.env_remove(k);
+    }
+    cmd.env("ORDO_CONFIG_DIR", &w.dir)
+        .args(words)
+        .args(["--host", door, "--space", "system"]);
+    let out = tokio::task::spawn_blocking(move || cmd.output().expect("ordo runs"))
+        .await
+        .unwrap();
+    let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
+    said.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), said)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A key retired by `--now` refuses the stored token long before it
+/// expires. The session gives a new one, once, and the call goes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_whose_key_was_rotated_away_is_replaced_without_a_new_sign_in() {
+    // The binary reads the system's clock, so the service starts there.
+    let w = world_from("rotated", "", now()).await;
+    let (ctx, opened) = w.ctx(&[], Browser::Approve);
+    ok(&w.run(&ctx, &format!("login {}", w.origin)).await);
+    let token = || stored(&w.dir, &w.origin).unwrap().token.unwrap();
+    let (host, calls) = door(&w, false).await;
+
+    // The identity service's own calls.
+    w.rotate_now().await;
+    let (before, asked) = (token(), w.asked());
+    ok(&w.run(&ctx, "people list").await);
+    assert_ne!(token(), before, "the new token is stored");
+    assert_eq!(w.asked(), asked + 1, "one new token");
+
+    // A read and a write at the door.
+    for words in [&["secret", "ls"][..], &["secret", "rm", "A"][..]] {
+        w.rotate_now().await;
+        let (before, asked, called) = (token(), w.asked(), calls.load(Ordering::SeqCst));
+        let (_, said) = ordo(&w, &host, words).await;
+        assert!(!said.contains("access_denied"), "{said}");
+        assert_ne!(token(), before, "the new token is stored: {said}");
+        assert_eq!(w.asked(), asked + 1, "one new token");
+        assert_eq!(calls.load(Ordering::SeqCst), called + 2, "one more try");
+    }
+    assert_eq!(opened.lock().unwrap().len(), 1, "no new sign-in");
+}
+
+/// A refusal that a new token cannot change is not sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_permission_is_not_retried() {
+    let w = world_from("denied", "", now()).await;
+    let (ctx, _) = w.ctx(&[], Browser::Approve);
+    ok(&w.run(&ctx, &format!("login {}", w.origin)).await);
+    let (host, calls) = door(&w, true).await;
+    let asked = w.asked();
+
+    let (done, said) = ordo(&w, &host, &["secret", "ls"]).await;
+    assert!(!done && said.contains("access_denied"), "{said}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "sent once");
+    assert_eq!(w.asked(), asked + 1, "the key is looked at once");
+}
+
+/// The deployment owner ended the person's sessions: no new token comes,
+/// and the advice is to sign in, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_session_is_still_told_to_sign_in() {
+    let w = world_from("ended", "", now()).await;
+    let (ctx, _) = w.ctx(&[], Browser::Approve);
+    ok(&w.run(&ctx, &format!("login {}", w.origin)).await);
+    let (host, calls) = door(&w, false).await;
+    w.end_person().await;
+    w.rotate_now().await;
+    let before = stored(&w.dir, &w.origin).unwrap().token;
+
+    let asked = w.asked();
+    let out = w.run(&ctx, "people list").await;
+    assert_eq!(out.code, 1, "{}", out.report);
+    assert!(out.report.contains("ordo login"), "{}", out.report);
+    assert_eq!(w.asked(), asked + 1);
+
+    let (done, said) = ordo(&w, &host, &["secret", "ls"]).await;
+    assert!(!done && said.contains("ordo login"), "{said}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "sent once");
+    assert_eq!(w.asked(), asked + 2);
+    assert_eq!(stored(&w.dir, &w.origin).unwrap().token, before);
 }

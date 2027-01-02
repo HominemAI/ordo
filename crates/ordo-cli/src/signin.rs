@@ -1593,9 +1593,7 @@ pub async fn credential(
     let now = ctx.clock.now();
     let fresh = s.token.is_some() && s.token_exp > now + REFRESH_MARGIN_SECS;
     if !fresh {
-        refresh(&client, &mut s, &ctx.clock).await?;
-        file.sessions.insert(s.origin.clone(), s.clone());
-        file.save()?;
+        refresh_stored(&client, &mut file, &mut s, &ctx.clock).await?;
     }
     Ok(Credential {
         token: s.token.clone().unwrap_or_default(),
@@ -1603,6 +1601,39 @@ pub async fn credential(
         origin: Some(s.origin.clone()),
         session_ends_at: Some(s.ends_at),
     })
+}
+
+/// **The session's token, after a call that sent `refused` was turned
+/// away**: the stored one when it already differs, else a new one from the
+/// session, stored. A key retired by `rotate-keys --now` refuses a token
+/// long before it expires, while the session goes on.
+///
+/// `None` when there is nothing else to send: the token did not come from
+/// `ordo login` (`--token`, `ORDO_TOKEN`, a machine key), or the service
+/// gives no new one (the session ended, say). The caller then answers with
+/// the refusal it has. It is asked once for a call, and the call is sent
+/// again at most once.
+pub async fn renewed_token(
+    ctx: &Ctx,
+    flag: Option<&str>,
+    identity: Option<&str>,
+    refused: &str,
+) -> Option<String> {
+    let given = flag.is_some_and(|t| !t.trim().is_empty()) || ctx.var(TOKEN_ENV).is_some();
+    if given || machine_secret(ctx).ok()?.is_some() {
+        return None;
+    }
+    let named = named_origin(ctx, identity).ok()?;
+    let mut file = SessionFile::load(&ctx.dir().ok()?).ok()?;
+    let mut s = file.pick(named.as_deref()).ok()?.clone();
+    if s.token.as_deref().is_none_or(|t| t == refused) {
+        let url = identity_url(&s.origin, true).ok()?;
+        let client = IdentityClient::new(url, identity_limits(ctx).ok()?);
+        refresh_stored(&client, &mut file, &mut s, &ctx.clock)
+            .await
+            .ok()?;
+    }
+    s.token.filter(|t| t != refused)
 }
 
 /// **A token for another deployment, from the same sign-in**: the session
@@ -1627,6 +1658,18 @@ pub async fn token_for_deployment(ctx: &Ctx, handle: &str) -> Result<String, Sig
         )
         .await?;
     Ok(field(&answer, "token", &client)?.to_string())
+}
+
+/// [`refresh`] the session `s` and keep the result in the session file.
+async fn refresh_stored(
+    client: &IdentityClient,
+    file: &mut SessionFile,
+    s: &mut Stored,
+    clock: &Clock,
+) -> Result<(), SignInError> {
+    refresh(client, s, clock).await?;
+    file.sessions.insert(s.origin.clone(), s.clone());
+    file.save()
 }
 
 /// Ask the service for a token from the session.
@@ -1715,6 +1758,13 @@ pub fn claims_of(token: &str) -> Value {
         .and_then(|p| b64url_decode(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null)
+}
+
+/// The id of the key a token says signed it, read as [`claims_of`] reads.
+pub fn key_id_of(token: &str) -> Option<String> {
+    let header = b64url_decode(token.split('.').next()?).ok()?;
+    let header: Value = serde_json::from_slice(&header).ok()?;
+    header["kid"].as_str().map(str::to_string)
 }
 
 /// `at` as a date, and how far off it is.

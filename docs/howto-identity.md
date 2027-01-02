@@ -213,6 +213,12 @@ The session is kept in `sessions.json` in your Ordo config folder (or
 unused (168, 7 days) and `ORDO_IDENTITY_SESSION_MAX_HOURS` at most (720,
 30 days).
 
+A token lasts 10 minutes. `ordo` takes a new one from the session when the
+stored one is about to end, or when a call refuses it because its key was
+retired (`rotate-keys --now`). It then sends that call once more, and you
+stay signed in. The refused call ran nothing. If the session has ended,
+the refusal says to run `ordo login`.
+
 | Command | What it does |
 |---|---|
 | `ordo login [<url>]` | signs this computer in |

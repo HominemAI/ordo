@@ -13016,3 +13016,9 @@ The lead's account, not the owner's words: the adversarial check does agree with
 4. "Should TLS to Postgres (item 7) be built now, apart from the post-quantum work?" The owner: "yes, separate from the PQC work"
 
 The lead's account, not the owner's words: "Agreed." is read as agreement with each recommendation. The guidance behind this came from web research on 2027-01-02 that the lead did not check against the sources. Old Ed25519 signatures keep verifying; a move to a new algorithm is a key change, and by the ruling of 2027-01-01 a key change re-signs nothing.
+
+## Security log heads, restores and key changes are delivered outside the deployment (2027-01-02)
+
+Task `audit-logs-what-the-adversarial-check`, ask 3: "Should security log heads, restores and key changes be delivered outside the deployment, with the receiver's receipt stored?" The owner first asked on the board: "isnt this a feature already? Like where are they supposed to go? In the case of a tenant with their own database (ByoDB) it is owned there as well? I just want to understand better." After the lead's answer in chat (delivery exists for the command log only, through `std.space.attestTo`; a tenant that owns its database can edit its own log, so a copy outside both matters more there), the owner: "alright. That works. We can add those as well."
+
+The lead's account, not the owner's words: it extends the delivery that exists. It stays off until a destination is set, as attestation is today. The owner then asked whether a request endpoint exists too; that is answered in chat and not ruled here.

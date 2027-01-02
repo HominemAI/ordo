@@ -2388,3 +2388,4 @@
 {"seq": 2391, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
 {"seq": 2392, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2393, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "yes, separate from the PQC work", "source": "record", "read": true}
+{"seq": 2394, "item": "audit-logs-what-the-adversarial-check", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "alright. That works. We can add those as well.", "source": "record", "read": true}

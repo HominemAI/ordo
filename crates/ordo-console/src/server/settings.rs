@@ -67,9 +67,13 @@ async fn settings_get(
 }
 
 /// The variables the supervisor sets on the deployment itself for each
-/// start: the revision label and the identity wiring. Never drift.
+/// start: the revision label, the identity wiring and the container's TLS
+/// settings, which no revision holds. Never drift.
 fn console_own(name: &str) -> bool {
-    name == REVISION_ENV || name == APPLIED_BY_ENV || name.starts_with("ORDO_IDENTITY_")
+    name == REVISION_ENV
+        || name == APPLIED_BY_ENV
+        || name.starts_with("ORDO_IDENTITY_")
+        || ordo_supervisor::spec::is_the_containers(name)
 }
 
 /// What the console's revision gives a setting, for the screen. A secret
@@ -366,5 +370,10 @@ mod tests {
         let door = vec![door_row(REVISION_ENV, "environment", Some("4"), false)];
         let rows = merge(Some(&door), Some(&spec(&[], &[])));
         assert!(find(&rows, REVISION_ENV)["drift"].is_null());
+        // The container's, which no revision can hold.
+        let tls = "ORDO_PG_SSLMODE";
+        let door = vec![door_row(tls, "environment", Some("prefer"), false)];
+        let rows = merge(Some(&door), Some(&spec(&[], &[])));
+        assert!(find(&rows, tls)["drift"].is_null());
     }
 }

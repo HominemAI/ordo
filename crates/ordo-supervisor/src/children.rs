@@ -8,12 +8,12 @@
 //!
 //! - The identity service: `ORDO_IDENTITY_*`, the proxy settings it shares
 //!   with the door, and the deployment's database address (it refuses to
-//!   share that database). Its database URL and the console's are
+//!   share that database), and what outgoing TLS offers. Its database URL and the console's are
 //!   secrets: it refuses to share the console's database, and makes its own
 //!   on that server when `ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true`.
 //! - The console: `ORDO_CONSOLE_*` without the runtime settings it no
 //!   longer reads, the identity wiring, and the deployment's database
-//!   address. Its database URL is a secret.
+//!   address, and what outgoing TLS offers. Its database URL is a secret.
 //! - The deployment: its live revision ([`crate::spec`]), plus the identity
 //!   wiring when the revision does not set it.
 //!
@@ -98,6 +98,16 @@ const CONSOLE_RUNTIME: [&str; 6] = [
 /// service read it only to refuse to share that database.
 const DEPLOYMENT_DB: [&str; 3] = ["ORDO_PG_HOST", "ORDO_PG_PORT", "ORDO_PG_DB"];
 
+/// What outgoing TLS offers, and how Postgres is reached with it. Every child
+/// dials, so every child is given the container's values at each start, and no
+/// deployment revision holds one: one place says how this container reaches
+/// its databases, and changing or removing the line there changes all 3.
+pub(crate) const SHARED_TLS: [&str; 3] = [
+    "ORDO_TLS_KEY_EXCHANGE",
+    "ORDO_PG_SSLMODE",
+    "ORDO_PG_SSLROOTCERT",
+];
+
 /// One value the supervisor filled, and what it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filled {
@@ -114,6 +124,9 @@ pub struct Split {
     pub console: Spec,
     /// The identity wiring the door and the console read.
     pub wiring: BTreeMap<String, String>,
+    /// The container's values of the settings every child shares, for
+    /// the deployment.
+    pub shared_tls: BTreeMap<String, String>,
     pub filled: Vec<Filled>,
     /// What the deployment owner should know: a file the supervisor could
     /// not read, a setting it overrode.
@@ -356,6 +369,10 @@ pub fn split(
         })
     };
 
+    let shared_tls: BTreeMap<String, String> = SHARED_TLS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), get(k)?)))
+        .collect();
     let mut wiring = BTreeMap::new();
     wiring.insert(
         IDENTITY_URL.to_string(),
@@ -379,6 +396,7 @@ pub fn split(
             || k == "ORDO_PROXY_HEADER"
             || k == "ORDO_PROXY_TRUSTED"
             || DEPLOYMENT_DB.contains(&k.as_str())
+            || SHARED_TLS.contains(&k.as_str())
         {
             identity.settings.insert(k.clone(), v.clone());
         }
@@ -404,6 +422,7 @@ pub fn split(
         }
         if k.starts_with("ORDO_CONSOLE_")
             || DEPLOYMENT_DB.contains(&k.as_str())
+            || SHARED_TLS.contains(&k.as_str())
             || k == "ORDO_DEPLOYMENT_SPACE"
         {
             console.settings.insert(k.clone(), v.clone());
@@ -454,6 +473,7 @@ pub fn split(
             identity,
             console,
             wiring,
+            shared_tls,
             filled,
             notes,
             identity_enabled: false,
@@ -473,6 +493,7 @@ pub fn split(
         identity,
         console,
         wiring,
+        shared_tls,
         filled,
         notes,
         identity_enabled,
@@ -588,6 +609,9 @@ mod tests {
             (IDENTITY_URL, "https://auth.hominem.ai"),
             (IDENTITY_ORIGIN, "https://auth.hominem.ai"),
             (IDENTITY_DEPLOYMENT, "hal"),
+            (SHARED_TLS[0], "as set"),
+            (SHARED_TLS[1], "as set"),
+            (SHARED_TLS[2], "as set"),
             (
                 IDENTITY_DATABASE_URL,
                 "postgres://identity@db/ordo_identity",
@@ -603,6 +627,11 @@ mod tests {
         assert_eq!(s.console.settings[IDENTITY_URL], "https://auth.hominem.ai");
         assert_eq!(s.console.settings[IDENTITY_DEPLOYMENT], "hal");
         assert!(!s.console.settings.contains_key(IDENTITY_BASE_PATH));
+        for name in SHARED_TLS {
+            assert_eq!(s.console.settings[name], "as set");
+            assert_eq!(s.identity.settings[name], "as set");
+            assert_eq!(s.shared_tls[name], "as set");
+        }
         assert!(s.notes.iter().any(|n| n.contains("not started here")));
         assert!(
             s.notes.iter().any(|n| n.contains("is not read")),

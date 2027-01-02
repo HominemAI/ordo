@@ -608,6 +608,50 @@ fn the_local_provider_is_refused_for_a_new_deployment() {
     );
 }
 
+/// A boot against a Postgres without TLS, with `ORDO_PG_SSLMODE` unset,
+/// exits with what happened, the setting, and both ways on. The server is a
+/// stand-in: it answers "no TLS", and asks a login without TLS for a password.
+#[test]
+fn a_boot_against_a_postgres_without_tls_exits_and_names_both_fixes() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let pg = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for socket in listener.incoming() {
+            let Ok(mut s) = socket else { continue };
+            // A driver goes on to hang up; each message is answered once.
+            let mut len = [0; 4];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let mut body = vec![0; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            if s.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let _ = match body == 80_877_103_u32.to_be_bytes() {
+                true => s.write_all(b"N"),
+                false => s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]),
+            };
+            let _ = s.read(&mut [0; 1]);
+        }
+    });
+    let mut c = host("ordo_rt_host_never_dialled", free_port());
+    c.env("ORDO_PG_HOST", "127.0.0.1")
+        .env("ORDO_PG_PORT", pg.to_string())
+        .env_remove("ORDO_PG_SSLMODE")
+        .env_remove("ORDO_PG_SSLROOTCERT");
+    let ran = run_to_completion(c);
+    assert_ne!(ran.code, 0, "it booted: {}", ran.stderr);
+    for part in [
+        "the server offers no TLS, and the mode is require (ORDO_PG_SSLMODE is unset)",
+        "Turn TLS on at the server",
+        "To allow that, set ORDO_PG_SSLMODE=prefer",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {}", ran.stderr);
+    }
+    assert!(!ran.stderr.contains("firewall"), "{}", ran.stderr);
+}
+
 /// Owner ruling 2026-11-02: "Upgrade should affect nothing." A deployment
 /// that already holds keys under `local` keeps serving after the upgrade
 /// that refuses it, warns at startup with the refusal's own text, and

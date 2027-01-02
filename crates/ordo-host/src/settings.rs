@@ -1063,6 +1063,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 1000"#,
     ),
     s(
+        "ORDO_TLS_KEY_EXCHANGE",
+        "Custody and keys",
+        r#"hybrid-768"#,
+        r#"`hybrid-768`, `hybrid-1024` or `classical`"#,
+    ),
+    s(
         "ORDO_KEY_PROVIDER",
         "Custody and keys",
         r#"none, required"#,
@@ -1484,6 +1490,18 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s("ORDO_PG_SCHEMA", "Databases and pools", r#"public"#, r#""#),
+    s(
+        "ORDO_PG_SSLMODE",
+        "Databases and pools",
+        r#"require"#,
+        r#"`disable`, `prefer`, `require`, `verify-ca` or `verify-full`"#,
+    ),
+    s(
+        "ORDO_PG_SSLROOTCERT",
+        "Databases and pools",
+        r#"none"#,
+        r#""#,
+    ),
     s(
         "ORDO_PEER_<NAME>_URL",
         "Databases and pools",

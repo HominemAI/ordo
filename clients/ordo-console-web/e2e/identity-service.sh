@@ -11,12 +11,13 @@
 # machine key `provisioner` of it (`examples/e2e-common/deployment-owner.mjs`
 # makes the key and signs in with it). Returns once /health/ready answers.
 # Sets `identity_pid`, for the caller to stop. Every ORDO_* variable of the
-# caller is cleared first.
+# caller is cleared first but ORDO_PG_SSLMODE, which says how its Postgres is
+# reached.
 start_identity() {
   local bin="$1" db="$2" port="$3" client="$4" dir="$5" key="${6:-}" tries=0
   mkdir -p "$dir/id-data"
   (
-    for v in $(env | sed -n 's/^\(ORDO_[A-Z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+    for v in $(env | sed -n 's/^\(ORDO_[A-Z0-9_]*\)=.*/\1/p' | grep -vx ORDO_PG_SSLMODE); do unset "$v"; done
     export ORDO_IDENTITY_DATABASE_URL="$db"
     export ORDO_IDENTITY_ORIGIN="http://localhost:$port"
     export ORDO_IDENTITY_LISTEN="127.0.0.1:$port"

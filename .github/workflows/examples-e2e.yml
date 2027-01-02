@@ -125,6 +125,8 @@ jobs:
       REACHED: ${{ needs.changes-marketing.outputs.reached }}
       CI: '1'
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_PASSWORD: ordo
@@ -329,6 +331,8 @@ jobs:
       REACHED: ${{ (needs.changes-marketing.outputs.runs_reached == 'true' || inputs.runs_repeat) && 'true' || 'false' }}
       CI: '1'
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_PASSWORD: ordo
@@ -469,6 +473,8 @@ jobs:
       REACHED: ${{ needs.changes-teamspace.outputs.reached }}
       CI: '1'
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_PASSWORD: ordo
@@ -651,6 +657,8 @@ jobs:
       REACHED: ${{ needs.changes-shopfront.outputs.reached }}
       CI: '1'
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_PASSWORD: ordo

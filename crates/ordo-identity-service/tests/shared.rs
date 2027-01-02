@@ -441,6 +441,8 @@ async fn the_binary_boots_alone_with_its_own_settings() {
     };
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ordo-identity-service"))
         .env_clear()
+        // The test database has no TLS, and the default refuses that.
+        .env("ORDO_PG_SSLMODE", "prefer")
         .env("ORDO_IDENTITY_DATABASE_URL", &url)
         .env("ORDO_IDENTITY_ORIGIN", format!("http://localhost:{port}"))
         .env("ORDO_IDENTITY_LISTEN", format!("127.0.0.1:{port}"))

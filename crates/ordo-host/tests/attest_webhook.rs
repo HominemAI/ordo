@@ -37,7 +37,6 @@ use ordo_host::metrics::Metrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio_rustls::TlsAcceptor;
 
 const CA: &[u8] = include_bytes!("fixture/ca.der");
 /// A leaf for `localhost`, signed by the test CA above.
@@ -184,13 +183,7 @@ async fn listener_answering(
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let cert = rustls::pki_types::CertificateDer::from(LEAF.to_vec());
-    let key = rustls::pki_types::PrivateKeyDer::try_from(LEAF_KEY.to_vec()).expect("key");
-    let cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server config");
-    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let acceptor = ordo_egress::tls::acceptor_for_tests(LEAF, LEAF_KEY);
     // Bound where the delivery will connect. The sink names `localhost`,
     // which answers both loopbacks in an order the resolver does not promise,
     // and the egress client pins the first address it is given; binding

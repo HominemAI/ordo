@@ -13108,3 +13108,13 @@ The lead's account, not the owner's words: an honest company issues thousands of
 Task `built-in-op-answers-2-medium-and`, ask 6: "The program's version is on every answer as a header the SDK reads, and in export. Hiding it in one op hides nothing. Keep the version visible to callers?" Recommended: yes, keep it visible; which layer set a value stays hidden. The owner: "Yes"
 
 This narrows the ruling on ask 4 of the same day ("Hide those from everyone but the deployment owner?" "Yes"), which had covered the version too. The lead's account, not the owner's words: it is the app's own version, not Ordo's, and the SDK needs it to notice a change. PR 338 shows `version`, `ordinal` and `label` to callers again; the layer fields stay hidden.
+
+## Release 0.5.2 waits for federation, evolution and today's threads (2027-01-02)
+
+The owner, in chat, answering the lead's list of what comes next: "Release 5.2 won't be until fed, evo, and 1 are completed so we can knowck that down". "1" was the lead's group 1: PR 338, the access template closing 5 ops, functions calling built-in ops, rehearsal steps 2 and 3, and the 3 defects filed that day. Recorded as a comment on `what-the-first-release-still-holds`.
+
+On the same message: the audit log strengthening and the post-quantum signing work are to be measured before they start ("I want to measure the work"), and the syntax additions go back to the owner with a refresher ("open the related tickets for me / put them on me").
+
+## A door stops accepting tokens when it cannot refresh the key set: a setting, off by default (2027-01-02)
+
+Task `a-door-keeps-accepting-a-retired`, ask 1: "Should a door that cannot refresh the key set stop accepting identity tokens after a set time?" Recommended: yes, as a setting, off by default. The owner, on the board: "yes". The lead had reported this ask as open for a day; it was answered on 2027-01-02 and is now recorded.

@@ -474,7 +474,7 @@ libpq's words and meanings.
 | `disable` | never | |
 | `prefer` (default) | when the server has it | not checked |
 | `require` | always | checked only if `ORDO_PG_SSLROOTCERT` names a file, as `verify-ca` |
-| `verify-ca` | always | a trusted root issued it |
+| `verify-ca` | always | a CA in `ORDO_PG_SSLROOTCERT` issued it. Without that file the boot is refused |
 | `verify-full` | always | a trusted root issued it, and it names the host |
 
 - **Use `verify-full` across any network you do not control.** `prefer` hides
@@ -488,15 +488,37 @@ libpq's words and meanings.
 - Name the CA that issued the server's certificate, not the server's own
   certificate. The certificate must list the host under "subject
   alternative name".
-- Unset, `verify-ca` and `verify-full` trust the public root program.
+- Unset, `verify-full` trusts the public root program. `verify-ca` does not
+  check the name, and anyone can get a certificate from a public authority,
+  so it needs the file.
+- `prefer` and `disable` check no certificate. A file set with them is not
+  used, and the start says so once.
 - The two settings reach every connection: the deployment's database, each
   tenant's, the console's and the identity service's. `sslmode` and
   `sslrootcert` in `ORDO_CONSOLE_DATABASE_URL` or
-  `ORDO_IDENTITY_DATABASE_URL` win for that database.
+  `ORDO_IDENTITY_DATABASE_URL` win for that database. They are checked at
+  boot, and a refusal names the setting the value came from.
 - In the one image, set them on the container. A value applied to the
   deployment from the console changes the deployment alone.
 - A tenant's database has no mode of its own. It takes the deployment's.
 - A Unix socket never uses TLS.
+- `prefer` tries once more without TLS when the handshake fails or the server
+  refuses the login over TLS, as libpq does. This is for a `pg_hba.conf` with
+  different lines for `hostssl` and `hostnossl`. One connection is at most 2
+  dials, or 4 when the password is read again from its file. `require` and
+  above never connect without TLS.
+
+**What a connection string may hold** (`ORDO_CONSOLE_DATABASE_URL`,
+`ORDO_IDENTITY_DATABASE_URL`):
+
+- Used: the host, port, user, password and database, `sslmode`,
+  `sslrootcert` and `channel_binding`. Of several hosts, the first.
+- `channel_binding=require` needs TLS and a SCRAM password. Without them the
+  connection is refused.
+- Read and not used: `connect_timeout`, `options`, `application_name`,
+  `hostaddr`, `target_session_attrs`, `load_balance_hosts`, `sslnegotiation`,
+  `tcp_user_timeout` and the `keepalives` parameters.
+- Any other parameter refuses the boot, `sslcert` and `sslkey` among them.
 
 Example:
 
@@ -507,9 +529,19 @@ ORDO_PG_SSLROOTCERT=/etc/ordo/db-ca.pem
 
 **How to see it.** `/health/deep` answers `database.encrypted` and
 `database.sslmode` for the deployment's own database, and the startup block
-prints `tls=on` or `tls=off`. The first connection to another machine that is
-not encrypted is logged once for each server, with the setting to change. A
-socket or a loopback address is not logged.
+prints `tls=on` or `tls=off`. `database.not_encrypted` lists every server the
+replica last reached without encryption, tenants' own servers among them:
+
+```
+"not_encrypted": [
+  { "server": "db.internal:5432", "databases": 12, "on_this_machine": false }
+]
+```
+
+It holds no credential and no database name. It is empty when everything is
+encrypted. The first connection to another machine that is not encrypted is
+logged once for each server, with the setting to change. A socket is not
+logged, nor a host whose every address is loopback.
 
 **When you upgrade to this version:**
 
@@ -517,7 +549,9 @@ socket or a loopback address is not logged.
   with TLS is now reached over it.
 - `sslmode=require` in the console's or the identity service's connection
   string was read and ignored. It is now kept, so a server without TLS is
-  refused. Change it to `prefer` if that is what you have.
+  refused, and the refusal names the setting. Change it to `sslmode=prefer`
+  if that is what you have.
+- `channel_binding=require` there was ignored too, and is now kept.
 
 **Post-quantum key exchange to Postgres.** Ordo offers X25519MLKEM768 here
 too. The server takes it when it is Postgres 18 or later, built with OpenSSL

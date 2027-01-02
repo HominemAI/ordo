@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use ordo_pool::tls::{PgTls, RootCert, SslMode};
 use ordo_pool::{Pool, PoolConfig, PoolError};
+use tokio_postgres::config::ChannelBinding;
 
 fn server(tls: PgTls) -> Option<PoolConfig> {
     let var = |k: &str| std::env::var(k).ok();
@@ -41,6 +42,7 @@ fn with(mode: SslMode, root: bool) -> PgTls {
     PgTls {
         mode: Some(mode),
         root: root.then(|| RootCert::File(file().into())),
+        ..PgTls::default()
     }
 }
 
@@ -54,6 +56,11 @@ async fn every_kind_of_connection_is_encrypted_with_the_hybrid() {
         with(SslMode::VerifyCa, true),
         with(SslMode::Require, false),
         PgTls::default(),
+        // SCRAM bound to this TLS connection.
+        PgTls {
+            channel_binding: Some(ChannelBinding::Require),
+            ..with(SslMode::VerifyFull, true)
+        },
     ] {
         let Some(cfg) = server(tls.clone()) else {
             return;

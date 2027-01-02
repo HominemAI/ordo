@@ -16,17 +16,27 @@
 //! # `prefer` never refuses what plain text would reach
 //!
 //! When the server has no TLS, the connection goes on without it. When the
-//! handshake fails, or the server lets this role in only without TLS (a
-//! `hostnossl` line), the connection is tried once more without it. So
-//! `prefer` gives no protection from someone who can change the traffic.
+//! handshake fails, or the server refuses the login over TLS, the connection
+//! is tried once more without it: `pg_hba.conf` can have one line for TLS
+//! (`hostssl`) and another for none (`hostnossl`), with different methods and
+//! passwords. libpq does the same. So `prefer` gives no protection from
+//! someone who can change the traffic. No other mode ever goes on without.
 //!
 //! The first unencrypted connection to a server on another machine is logged,
 //! with the setting that would require TLS. [`crate::PoolConfig::encrypted`]
-//! says how the last one went.
+//! says how the last one went, and [`not_encrypted`] lists every server
+//! reached without.
+//!
+//! # A refusal names the setting
+//!
+//! [`Refused`] is the cause of every error here. It says which mode was in
+//! force and where that mode was set ([`SetBy`]), so its words name the
+//! setting to change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -41,11 +51,12 @@ use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio_postgres::config::ChannelBinding;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{Client, Connection, Socket};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::{driver_error, PoolConfig, PoolError};
+use crate::{driver_error, DbDetail, PoolConfig, PoolError};
 
 /// The deployment's mode, for every connection that names none.
 pub const SSLMODE_ENV: &str = "ORDO_PG_SSLMODE";
@@ -128,6 +139,12 @@ impl RootCert {
 pub struct PgTls {
     pub mode: Option<SslMode>,
     pub root: Option<RootCert>,
+    /// A connection string's `channel_binding`. `None` is the driver's
+    /// `prefer`. The deployment has no setting for it.
+    pub channel_binding: Option<ChannelBinding>,
+    /// The setting the connection string was read from, for a refusal to
+    /// name ([`crate::dburl::follow_password`]).
+    pub set_in: Option<&'static str>,
 }
 
 impl PgTls {
@@ -135,7 +152,7 @@ impl PgTls {
     pub fn mode(mode: SslMode) -> PgTls {
         PgTls {
             mode: Some(mode),
-            root: None,
+            ..PgTls::default()
         }
     }
 
@@ -153,34 +170,250 @@ impl PgTls {
                 ),
             })?;
         let root = text(SSLROOTCERT_ENV).map(|v| RootCert::parse(&v));
-        Ok(PgTls { mode, root })
+        Ok(PgTls {
+            mode,
+            root,
+            ..PgTls::default()
+        })
     }
 
-    /// This connection's own values over `below`'s.
-    fn over(&self, below: &PgTls) -> PgTls {
-        PgTls {
-            mode: self.mode.or(below.mode),
-            root: self.root.clone().or_else(|| below.root.clone()),
+    /// This connection's own values over the deployment's.
+    fn over(&self, deployment: &PgTls) -> InForce {
+        let own = SetBy::ConnectionString(self.set_in);
+        InForce {
+            mode: self.mode.or(deployment.mode).unwrap_or_default(),
+            mode_by: match (self.mode, deployment.mode) {
+                (Some(_), _) => own,
+                (None, Some(_)) => SetBy::Deployment,
+                (None, None) => SetBy::Default,
+            },
+            root: self.root.clone().or_else(|| deployment.root.clone()),
+            root_by: match self.root {
+                Some(_) => own,
+                None => SetBy::Deployment,
+            },
+            channel_binding: self.channel_binding,
         }
     }
 }
 
-/// Refuse settings no connection could be made with: an unknown mode, a root
-/// file that cannot be read or holds no certificate. For a boot, before it
-/// dials.
-pub fn check(get: &dyn Fn(&str) -> Option<String>) -> Result<(), BadSetting> {
-    let given = PgTls::from_vars(get)?;
-    if let Some(root @ RootCert::File(_)) = &given.root {
-        load(root).map_err(|detail| BadSetting {
-            name: SSLROOTCERT_ENV,
-            detail,
-        })?;
+/// Where a value in force was set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetBy {
+    /// Nowhere: the default.
+    Default,
+    /// The deployment's setting, [`SSLMODE_ENV`] or [`SSLROOTCERT_ENV`].
+    Deployment,
+    /// The connection string, read from this setting when it is known.
+    ConnectionString(Option<&'static str>),
+}
+
+impl SetBy {
+    /// Where `key` of a connection string, or the deployment's `env`, was set.
+    fn place(self, key: &str, env: &str) -> String {
+        match self {
+            SetBy::Default => format!("{env} is unset"),
+            SetBy::Deployment => env.to_string(),
+            SetBy::ConnectionString(Some(name)) => format!("{key} in {name}"),
+            SetBy::ConnectionString(None) => format!("{key} in the connection string"),
+        }
     }
-    Checks::of(&given).map_err(|detail| BadSetting {
-        name: SSLROOTCERT_ENV,
-        detail,
-    })?;
-    Ok(())
+
+    /// How to set the mode where it was set before.
+    fn with_mode(self, mode: SslMode) -> String {
+        let mode = mode.word();
+        match self {
+            SetBy::Default | SetBy::Deployment => format!("{SSLMODE_ENV}={mode}"),
+            SetBy::ConnectionString(name) => {
+                format!(
+                    "sslmode={mode} in {}",
+                    name.unwrap_or("the connection string")
+                )
+            }
+        }
+    }
+}
+
+/// What one connection is dialled with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InForce {
+    mode: SslMode,
+    mode_by: SetBy,
+    root: Option<RootCert>,
+    root_by: SetBy,
+    channel_binding: Option<ChannelBinding>,
+}
+
+/// Why a connection to Postgres was not made as its TLS settings ask. The
+/// cause of the [`PoolError`] that holds it ([`PoolError::tls_refused`]).
+#[derive(Debug)]
+pub struct Refused {
+    /// `host:port`. `None` for a deployment's settings, before any server.
+    pub server: Option<String>,
+    pub mode: SslMode,
+    pub mode_by: SetBy,
+    pub why: Why,
+    root_by: Option<SetBy>,
+    source: Option<tokio_postgres::Error>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// The mode requires TLS, and the server has none.
+    NoTlsOffered,
+    /// The handshake failed, as these words say.
+    Handshake(String),
+    /// `system` trusts anyone a public authority gave a certificate, so it
+    /// says nothing without the name. libpq's rule.
+    SystemWithoutTheName,
+    /// `verify-ca` with no root certificate named. The public authorities
+    /// would be `system` without the name, so they are not the default here.
+    NoRootNamed,
+    /// The root file cannot be used.
+    RootFile(String),
+    /// `channel_binding=require`, and the server did not use it.
+    NoChannelBinding,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(server) = &self.server {
+            write!(f, "TLS to the database at {server}: ")?;
+        }
+        let mode = format!(
+            "the mode is {} ({})",
+            self.mode.word(),
+            self.mode_by.place("sslmode", SSLMODE_ENV)
+        );
+        let set = |mode| self.mode_by.with_mode(mode);
+        let root = self
+            .root_by
+            .unwrap_or(SetBy::Deployment)
+            .place("sslrootcert", SSLROOTCERT_ENV);
+        match &self.why {
+            Why::NoTlsOffered => write!(
+                f,
+                "the server offers no TLS, and {mode}. Turn TLS on at the server, or set {} to \
+                 connect without it",
+                set(SslMode::Prefer)
+            ),
+            Why::Handshake(said) => {
+                write!(f, "the handshake failed: {said}. {}", capital(&mode))?;
+                match self.root_by {
+                    Some(_) => write!(f, ", and the trusted certificates are from {root}"),
+                    None if self.mode == SslMode::VerifyFull => write!(
+                        f,
+                        ", and {SSLROOTCERT_ENV} is unset, so the public certificate \
+                         authorities are the trusted ones"
+                    ),
+                    None => Ok(()),
+                }
+            }
+            Why::SystemWithoutTheName => write!(
+                f,
+                "`system` ({root}) needs the mode verify-full, and {mode}. Set {}, or name the \
+                 PEM file of your database's own certificate authority",
+                set(SslMode::VerifyFull)
+            ),
+            Why::NoRootNamed => write!(
+                f,
+                "{mode}, and no root certificate is named. Set {SSLROOTCERT_ENV}{} to the PEM \
+                 file of the certificate authority your database uses, or set {} to trust the \
+                 public ones",
+                match self.mode_by {
+                    SetBy::ConnectionString(_) => ", or sslrootcert beside that sslmode,",
+                    _ => "",
+                },
+                set(SslMode::VerifyFull)
+            ),
+            Why::RootFile(said) => write!(f, "{root}: {said}"),
+            Why::NoChannelBinding => write!(
+                f,
+                "the connection string says channel_binding=require, and the server did not \
+                 use it. It needs TLS and a SCRAM password ({mode}). Remove channel_binding to \
+                 connect without it"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_ref().map(|e| e as _)
+    }
+}
+
+impl From<Refused> for PoolError {
+    fn from(e: Refused) -> PoolError {
+        PoolError::Db(DbDetail::caused_by(e.to_string(), e))
+    }
+}
+
+fn capital(s: &str) -> String {
+    let (first, rest) = s.split_at(1);
+    first.to_uppercase() + rest
+}
+
+impl InForce {
+    fn refused(&self, why: Why) -> Refused {
+        Refused {
+            server: None,
+            mode: self.mode,
+            mode_by: self.mode_by,
+            why,
+            root_by: self.root.as_ref().map(|_| self.root_by),
+            source: None,
+        }
+    }
+
+    /// What is asked of the certificate, and the file it needs read.
+    fn usable(&self) -> Result<Checks, Refused> {
+        let checks = Checks::of(self)?;
+        if let Some(root @ RootCert::File(_)) = &self.root {
+            load(root).map_err(|e| self.refused(Why::RootFile(e)))?;
+        }
+        Ok(checks)
+    }
+
+    /// A root certificate no connection checks anything against.
+    fn unused_root(&self) -> Option<String> {
+        let unused = self.root.is_some() && self.mode < SslMode::Require;
+        unused.then(|| {
+            format!(
+                "database: {} is not used. The mode is {} ({}), which checks no certificate. Set \
+                 {} to check it",
+                self.root_by.place("sslrootcert", SSLROOTCERT_ENV),
+                self.mode.word(),
+                self.mode_by.place("sslmode", SSLMODE_ENV),
+                self.mode_by.with_mode(SslMode::VerifyFull)
+            )
+        })
+    }
+
+    /// For a boot: refuse what no connection could be made with, and say
+    /// once what is set and does nothing. `named` is the setting a refusal
+    /// is filed under.
+    fn check(&self, named: &'static str) -> Result<(), BadSetting> {
+        static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+        self.usable().map_err(|e| BadSetting {
+            name: named,
+            detail: e.to_string(),
+        })?;
+        if let Some(line) = self.unused_root() {
+            if lock(&SAID).insert(line.clone()) {
+                eprintln!("{line}");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Refuse settings no connection could be made with: an unknown mode, a root
+/// file that cannot be read or holds no certificate, a mode that needs one
+/// and has none. For a boot, before it dials.
+pub fn check(get: &dyn Fn(&str) -> Option<String>) -> Result<(), BadSetting> {
+    let deployment = PgTls::from_vars(get)?;
+    PgTls::default().over(&deployment).check(SSLROOTCERT_ENV)
 }
 
 /// The deployment's values, read once.
@@ -200,29 +433,18 @@ enum Checks {
 }
 
 impl Checks {
-    fn of(tls: &PgTls) -> Result<Checks, String> {
-        let mode = tls.mode.unwrap_or_default();
+    fn of(tls: &InForce) -> Result<Checks, Refused> {
         if tls.root == Some(RootCert::System)
-            && !matches!(mode, SslMode::Disable | SslMode::VerifyFull)
+            && !matches!(tls.mode, SslMode::Disable | SslMode::VerifyFull)
         {
-            // libpq's rule: anyone can get a certificate from a public
-            // authority, so trusting one without the name checks nothing.
-            return Err(format!(
-                "`system` needs the mode verify-full, and the mode is {}: set \
-                 {SSLMODE_ENV}=verify-full, or name the PEM file of your database's own \
-                 certificate authority",
-                mode.word()
-            ));
+            return Err(tls.refused(Why::SystemWithoutTheName));
         }
-        let root = || tls.root.clone().unwrap_or(RootCert::System);
-        Ok(match mode {
-            SslMode::Disable | SslMode::Prefer => Checks::Nothing,
-            SslMode::Require => match &tls.root {
-                Some(file) => Checks::Issuer(file.clone()),
-                None => Checks::Nothing,
-            },
-            SslMode::VerifyCa => Checks::Issuer(root()),
-            SslMode::VerifyFull => Checks::IssuerAndName(root()),
+        let root = tls.root.clone();
+        Ok(match (tls.mode, root) {
+            (SslMode::Disable | SslMode::Prefer, _) | (SslMode::Require, None) => Checks::Nothing,
+            (SslMode::Require | SslMode::VerifyCa, Some(root)) => Checks::Issuer(root),
+            (SslMode::VerifyCa, None) => return Err(tls.refused(Why::NoRootNamed)),
+            (SslMode::VerifyFull, root) => Checks::IssuerAndName(root.unwrap_or(RootCert::System)),
         })
     }
 }
@@ -412,29 +634,32 @@ impl TlsConnect<Socket> for Handshake {
 
 /// How one connection is dialled: its own values over the deployment's.
 pub(crate) struct Dialling {
-    mode: SslMode,
+    tls: InForce,
     inner: MakeRustlsConnect,
     within: Duration,
+    host: String,
     /// `host:port`, for the log and for what was seen.
     server: String,
-    /// On this machine: a socket, or a loopback address.
-    local: bool,
 }
 
 impl Dialling {
     pub(crate) fn of(cfg: &PoolConfig) -> Result<Dialling, PoolError> {
         let mut tls = cfg.tls.over(deployment()?);
         if on_a_socket(&cfg.host) {
-            tls.mode = Some(SslMode::Disable);
+            tls.mode = SslMode::Disable;
         }
-        let refuse = |e| PoolError::db(format!("TLS to the database at {}: {e}", server(cfg)));
+        let refuse = |mut e: Refused| {
+            e.server = Some(server(cfg));
+            PoolError::from(e)
+        };
         let checks = Checks::of(&tls).map_err(refuse)?;
+        let inner = connector(&checks).map_err(|e| refuse(tls.refused(Why::RootFile(e))))?;
         Ok(Dialling {
-            mode: tls.mode.unwrap_or_default(),
-            inner: connector(&checks).map_err(refuse)?,
+            tls,
+            inner,
             within: cfg.acquire_timeout,
+            host: cfg.host.clone(),
             server: server(cfg),
-            local: on_a_socket(&cfg.host) || crate::dburl::loopback(&cfg.host),
         })
     }
 
@@ -453,11 +678,17 @@ impl Dialling {
     }
 
     /// Open one connection with `dial`'s options. Under `prefer`, once more
-    /// without TLS when that may be what stood in the way.
+    /// without TLS when that may be what stood in the way. So at most 2
+    /// dials, and at most 4 for a caller that reads its password again after
+    /// a refusal ([`PoolConfig::open`]).
     pub(crate) async fn connect(&self, dial: &tokio_postgres::Config) -> Result<Opened, PoolError> {
         use tokio_postgres::config::SslMode as Driver;
         let mut dial = dial.clone();
-        dial.ssl_mode(match self.mode {
+        if let Some(binding) = self.tls.channel_binding {
+            dial.channel_binding(binding);
+        }
+        let db = dial.get_dbname().unwrap_or_default().to_string();
+        dial.ssl_mode(match self.tls.mode {
             SslMode::Disable => Driver::Disable,
             SslMode::Prefer => Driver::Prefer,
             _ => Driver::Require,
@@ -465,84 +696,148 @@ impl Dialling {
         let seen = Seen::default();
         let first = match Box::pin(dial.connect(self.noting(&seen))).await {
             Ok(open) => {
-                self.note(seen.finished(), "the server offers no TLS");
+                self.note(&db, seen.finished(), "the server offers no TLS")
+                    .await;
                 return Ok(open);
             }
             Err(e) => e,
         };
-        if self.mode != SslMode::Prefer || !plain_may_work(&first, &seen) {
+        if self.tls.mode != SslMode::Prefer || !plain_may_work(&first, &seen) {
             return Err(self.explained(first, &seen));
         }
         dial.ssl_mode(Driver::Disable);
         match Box::pin(dial.connect(self.noting(&Seen::default()))).await {
             Ok(open) => {
-                self.note(false, &format!("TLS did not work: {}", driver_error(first)));
+                let why = format!("TLS did not work: {}", driver_error(first));
+                self.note(&db, false, &why).await;
                 Ok(open)
             }
             // With TLS the server had already answered, and that answer is
             // the better one.
-            Err(_) if seen.finished() => Err(driver_error(first)),
+            Err(_) if seen.finished() => Err(self.explained(first, &seen)),
             Err(second) => Err(driver_error(second)),
         }
     }
 
-    /// A failed handshake is the one error here that a setting explains.
+    /// A driver error, as a [`Refused`] when a TLS setting explains it.
     fn explained(&self, e: tokio_postgres::Error, seen: &Seen) -> PoolError {
-        let none = e.as_db_error().is_none()
-            && std::error::Error::source(&e)
-                .is_some_and(|s| s.to_string() == "server does not support TLS");
-        if !none && !seen.failed() {
-            return driver_error(e);
-        }
-        let said = if none {
-            "the server offers no TLS".to_string()
+        let why = if cause_reads(&e, "server does not support TLS") {
+            Why::NoTlsOffered
+        } else if cause_reads(&e, "server did not use channel binding") {
+            Why::NoChannelBinding
+        } else if seen.failed() {
+            Why::Handshake(crate::described(&e))
         } else {
-            crate::described(&e)
+            return driver_error(e);
         };
-        let text = format!(
-            "TLS to the database at {} failed: {said}. The mode is {} ({SSLMODE_ENV}, or sslmode \
-             in the connection string), and the trusted certificates are {SSLROOTCERT_ENV}'s, or \
-             sslrootcert's",
-            self.server,
-            self.mode.word()
-        );
-        PoolError::from_driver(e, text)
+        PoolError::from(Refused {
+            server: Some(self.server.clone()),
+            source: Some(e),
+            ..self.tls.refused(why)
+        })
     }
 
     /// Keep how this connection went, and log the first unencrypted one to
     /// this server.
-    fn note(&self, encrypted: bool, why: &str) {
-        let before = lock(&LAST).insert(self.server.clone(), encrypted);
-        if encrypted || self.local || before == Some(false) {
+    async fn note(&self, db: &str, encrypted: bool, why: &str) {
+        let before = lock(&LAST).get(&self.server).cloned().unwrap_or_default();
+        // Asked only for the first: the answer does not change a connection.
+        let local = match (encrypted, before.encrypted) {
+            (false, None | Some(true)) => on_this_machine(&self.host, self.within).await,
+            _ => before.local,
+        };
+        {
+            let mut all = lock(&LAST);
+            let went = all.entry(self.server.clone()).or_default();
+            (went.encrypted, went.local) = (Some(encrypted), local);
+            match encrypted {
+                true => went.plain.remove(db),
+                false => went.plain.insert(db.to_string()),
+            };
+        }
+        if encrypted || local || before.encrypted == Some(false) {
             return;
         }
-        let why = match self.mode {
+        let why = match self.tls.mode {
             SslMode::Disable => "the mode is disable",
             _ => why,
         };
         eprintln!(
-            "database: the connection to {} is not encrypted ({why}). To require it, set \
-             {SSLMODE_ENV}=verify-full, and {SSLROOTCERT_ENV} to the PEM file of the \
-             certificate authority the server uses",
-            self.server
+            "database: the connection to {} is not encrypted ({why}). To require it, set {}, and \
+             {SSLROOTCERT_ENV} to the PEM file of the certificate authority the server uses",
+            self.server,
+            self.tls.mode_by.with_mode(SslMode::VerifyFull)
         );
     }
 }
 
-/// Whether the last connection to each server was encrypted.
-static LAST: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Mutex::default);
+/// Whether the driver's error has this cause. It has no type for these.
+fn cause_reads(e: &tokio_postgres::Error, text: &str) -> bool {
+    e.as_db_error().is_none() && std::error::Error::source(e).is_some_and(|s| s.to_string() == text)
+}
+
+/// How the connections to one server went.
+#[derive(Debug, Clone, Default)]
+struct Went {
+    /// The last one.
+    encrypted: Option<bool>,
+    /// On this machine, for a server reached without TLS.
+    local: bool,
+    /// The databases whose last connection was not encrypted.
+    plain: HashSet<String>,
+}
+
+/// A server this process reached without encryption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotEncrypted {
+    /// `host:port`. Never a credential.
+    pub server: String,
+    /// How many of its databases were last reached so.
+    pub databases: usize,
+    /// A socket or a loopback address: the traffic does not leave the machine.
+    pub on_this_machine: bool,
+}
+
+/// Every server this process last reached without encryption, by address.
+pub fn not_encrypted() -> Vec<NotEncrypted> {
+    let mut all: Vec<NotEncrypted> = lock(&LAST)
+        .iter()
+        .filter(|(_, w)| !w.plain.is_empty())
+        .map(|(server, w)| NotEncrypted {
+            server: server.clone(),
+            databases: w.plain.len(),
+            on_this_machine: w.local,
+        })
+        .collect();
+    all.sort_by(|a, b| a.server.cmp(&b.server));
+    all
+}
+
+/// How the connections to each server went, by `host:port`.
+static LAST: LazyLock<Mutex<HashMap<String, Went>>> = LazyLock::new(Mutex::default);
 
 impl PoolConfig {
     /// Whether the last connection opened to this server was encrypted.
     /// `None` before the first. Always false on a Unix socket, which does not
     /// leave the machine.
     pub fn encrypted(&self) -> Option<bool> {
-        lock(&LAST).get(&server(self)).copied()
+        lock(&LAST).get(&server(self))?.encrypted
     }
 
     /// The mode this config's connections are dialled with.
     pub fn sslmode(&self) -> Result<SslMode, PoolError> {
-        Dialling::of(self).map(|d| d.mode)
+        Dialling::of(self).map(|d| d.tls.mode)
+    }
+
+    /// [`check`], for this connection's own values over the deployment's in
+    /// `get`. For a boot that knows the connection string.
+    pub fn check_tls(&self, get: &dyn Fn(&str) -> Option<String>) -> Result<(), BadSetting> {
+        if on_a_socket(&self.host) {
+            return Ok(());
+        }
+        let own = self.tls.mode.is_some() || self.tls.root.is_some();
+        let named = self.tls.set_in.filter(|_| own).unwrap_or(SSLROOTCERT_ENV);
+        self.tls.over(&PgTls::from_vars(get)?).check(named)
     }
 }
 
@@ -554,13 +849,40 @@ fn on_a_socket(host: &str) -> bool {
     Path::new(host).is_absolute()
 }
 
+/// Whether `host` is this machine: a socket, or a name or address that is
+/// loopback wherever it leads. `localhost` can be another machine's address in
+/// a hosts file, so the name is not enough. One that does not resolve is not.
+async fn on_this_machine(host: &str, within: Duration) -> bool {
+    if on_a_socket(host) {
+        return true;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match tokio::time::timeout(within, tokio::net::lookup_host((host, 0))).await {
+        Ok(Ok(found)) => all_loopback(found.map(|a| a.ip())),
+        _ => false,
+    }
+}
+
+fn all_loopback(found: impl Iterator<Item = IpAddr>) -> bool {
+    let mut found = found.peekable();
+    found.peek().is_some() && found.all(|a| a.to_canonical().is_loopback())
+}
+
 /// Whether the same connection without TLS could get further: the handshake
 /// failed; the server dropped the connection at the question; or it refused
-/// the role over TLS with 28000, which is what no matching `pg_hba.conf` line
-/// answers. 28P01 is a wrong password, and no TLS would not make it right.
+/// the login over TLS.
+///
+/// After a handshake libpq goes on without TLS for any error the server
+/// answers before the login is complete, but 57P03 (`fe-connect.c`,
+/// `CONNECTION_AWAITING_RESPONSE`). Here it is the two that `pg_hba.conf`'s
+/// choice of line decides, 28000 and 28P01. The others say the same either
+/// way. A password asked for and not configured is one more, which libpq
+/// does not try: a `hostnossl` line may ask for none, and that worked before
+/// this version used TLS.
 fn plain_may_work(e: &tokio_postgres::Error, seen: &Seen) -> bool {
     if seen.finished() {
-        return e.code().is_some_and(|c| c.code() == "28000");
+        return matches!(e.code().map(|c| c.code()), Some("28000" | "28P01"))
+            || cause_reads(e, "password missing");
     }
     seen.failed() || dropped(e)
 }
@@ -579,8 +901,10 @@ pub(crate) const SSL_REQUEST: [u8; 4] = 80_877_103_i32.to_be_bytes();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dburl::{follow_password, parse_database_url};
     use crate::Password;
     use rustls::NamedGroup;
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -603,6 +927,17 @@ mod tests {
         Broken,
     }
 
+    /// The `pg_hba.conf` line a login meets.
+    #[derive(Clone, Copy)]
+    enum Hba {
+        /// None: 28000.
+        NoLine,
+        /// `trust`: no password is asked for.
+        Trust,
+        /// One that takes this password, and answers 28P01 to another.
+        Password(&'static str),
+    }
+
     /// One login the server saw.
     #[derive(Debug, PartialEq)]
     struct Login {
@@ -615,19 +950,28 @@ mod tests {
     struct Server {
         port: u16,
         logins: Arc<Mutex<Vec<Login>>>,
+        dials: Arc<AtomicUsize>,
     }
 
     impl Server {
-        /// `takes` is the password it accepts. `only_plain` refuses a login
-        /// over TLS with 28000, as a `hostnossl` line does.
-        async fn start(offers: Offers, takes: &'static str, only_plain: bool) -> Server {
+        /// `takes` is the password it accepts without TLS, `""` for a
+        /// `trust` line, and `over_tls`
+        /// what its `pg_hba.conf` does with a login over TLS.
+        async fn start(offers: Offers, takes: &'static str, over_tls: Hba) -> Server {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let port = listener.local_addr().expect("address").port();
             let logins = Arc::new(Mutex::new(Vec::new()));
             let seen = logins.clone();
+            let dials = Arc::new(AtomicUsize::new(0));
+            let dialled = dials.clone();
             let acceptor = client_tls::acceptor_for_tests(LEAF, LEAF_KEY);
+            let plain = match takes {
+                "" => Hba::Trust,
+                takes => Hba::Password(takes),
+            };
             tokio::spawn(async move {
                 while let Ok((mut socket, _)) = listener.accept().await {
+                    dialled.fetch_add(1, Ordering::SeqCst);
                     let (seen, acceptor) = (seen.clone(), acceptor.clone());
                     tokio::spawn(async move {
                         let mut first = body(&mut socket).await?;
@@ -640,17 +984,20 @@ mod tests {
                                     let tls = acceptor.accept(socket).await?;
                                     let group = tls.get_ref().1.negotiated_key_exchange_group();
                                     let group = Some(group.expect("a group").name());
-                                    return login(tls, None, group, &seen, !only_plain, takes)
-                                        .await;
+                                    return login(tls, None, group, &seen, over_tls).await;
                                 }
                                 Offers::No => first = body(&mut socket).await?,
                             }
                         }
-                        login(socket, Some(first), None, &seen, true, takes).await
+                        login(socket, Some(first), None, &seen, plain).await
                     });
                 }
             });
-            Server { port, logins }
+            Server {
+                port,
+                logins,
+                dials,
+            }
         }
 
         fn config(&self, tls: PgTls) -> PoolConfig {
@@ -665,6 +1012,10 @@ mod tests {
                 schema: crate::DEFAULT_SCHEMA.into(),
                 tls,
             }
+        }
+
+        fn dials(&self) -> usize {
+            self.dials.load(Ordering::SeqCst)
         }
 
         fn logins(&self) -> Vec<Login> {
@@ -684,14 +1035,18 @@ mod tests {
         startup: Option<Vec<u8>>,
         group: Option<NamedGroup>,
         seen: &Mutex<Vec<Login>>,
-        lets_in: bool,
-        takes: &str,
+        line: Hba,
     ) -> io::Result<()> {
         if startup.is_none() {
             body(&mut s).await?;
         }
         let mut refusal = Some("28000");
-        if lets_in {
+        if let Hba::Trust = line {
+            refusal = None;
+            let password = String::new();
+            lock(seen).push(Login { group, password });
+        }
+        if let Hba::Password(takes) = line {
             // AuthenticationCleartextPassword.
             s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).await?;
             s.read_u8().await?;
@@ -739,10 +1094,13 @@ mod tests {
                 found.map(|(_, v)| v.to_string())
             }
         };
+        let none = PgTls::default();
         let unset = PgTls::from_vars(&env(&[])).unwrap();
-        assert_eq!(unset, PgTls::default());
-        assert_eq!(Checks::of(&unset), Ok(Checks::Nothing));
-        assert_eq!(SslMode::default(), SslMode::Prefer);
+        assert_eq!(unset, none);
+        let default = none.over(&unset);
+        assert_eq!(default.mode, SslMode::Prefer);
+        assert_eq!(default.mode_by, SetBy::Default);
+        assert_eq!(Checks::of(&default).unwrap(), Checks::Nothing);
 
         let deployment = PgTls::from_vars(&env(&[
             (SSLMODE_ENV, " verify-full "),
@@ -750,17 +1108,20 @@ mod tests {
         ]))
         .unwrap();
         let file = RootCert::File("/etc/ca.pem".into());
-        assert_eq!(PgTls::default().over(&deployment), deployment);
+        let taken = none.over(&deployment);
+        assert_eq!(taken.mode, SslMode::VerifyFull);
+        assert_eq!(taken.mode_by, SetBy::Deployment);
         let own = PgTls::mode(SslMode::Disable).over(&deployment);
-        assert_eq!(own.mode, Some(SslMode::Disable));
+        assert_eq!(own.mode, SslMode::Disable);
+        assert_eq!(own.mode_by, SetBy::ConnectionString(None));
         assert_eq!(own.root, Some(file.clone()));
 
         // `require` with a root file checks the issuer, as in libpq.
         let require = PgTls::mode(SslMode::Require);
-        assert_eq!(Checks::of(&require), Ok(Checks::Nothing));
+        assert_eq!(Checks::of(&require.over(&none)).unwrap(), Checks::Nothing);
         assert_eq!(
-            Checks::of(&require.over(&deployment)),
-            Ok(Checks::Issuer(file))
+            Checks::of(&require.over(&deployment)).unwrap(),
+            Checks::Issuer(file)
         );
 
         let bad = PgTls::from_vars(&env(&[(SSLMODE_ENV, "on")])).unwrap_err();
@@ -782,11 +1143,82 @@ mod tests {
         let e = with("require", "system").unwrap_err();
         assert!(e.detail.contains("ORDO_PG_SSLMODE=verify-full"), "{e}");
         assert_eq!(with("verify-full", "system"), Ok(()));
+        // The public authorities are trusted with the name, never without.
+        assert_eq!(with("verify-full", ""), Ok(()));
+        let e = with("verify-ca", "").unwrap_err();
+        assert_eq!(e.name, SSLROOTCERT_ENV);
+        assert!(e.detail.contains("Set ORDO_PG_SSLROOTCERT to"), "{e}");
+    }
+
+    /// The console's and the identity service's boot: what the connection
+    /// string says is checked then, and the refusal names its setting.
+    #[test]
+    fn a_boot_refuses_a_connection_strings_own_values_and_names_its_setting() {
+        const URL: &str = "ORDO_CONSOLE_DATABASE_URL";
+        let with = |query: &str, deployment: &'static [(&str, &str)]| {
+            let get = move |k: &str| {
+                let found = deployment.iter().find(|(n, _)| *n == k);
+                found.map(|(_, v)| v.to_string())
+            };
+            let url = format!("postgres://u:p@db.example/x?{query}");
+            follow_password(parse_database_url(&url, 1).unwrap(), URL, &get).check_tls(&get)
+        };
+        for (query, deployment, says) in [
+            (
+                "sslmode=verify-full&sslrootcert=/no/such.pem",
+                &[][..],
+                "sslrootcert in ORDO_CONSOLE_DATABASE_URL: the file `/no/such.pem`",
+            ),
+            (
+                "sslmode=verify-ca",
+                &[],
+                "the mode is verify-ca (sslmode in ORDO_CONSOLE_DATABASE_URL)",
+            ),
+            (
+                "sslmode=require&sslrootcert=system",
+                &[],
+                "Set sslmode=verify-full in ORDO_CONSOLE_DATABASE_URL",
+            ),
+            (
+                "sslmode=require",
+                &[(SSLROOTCERT_ENV, "system")],
+                "Set sslmode=verify-full in ORDO_CONSOLE_DATABASE_URL",
+            ),
+        ] {
+            let e = with(query, deployment).unwrap_err();
+            assert_eq!(e.name, URL, "{e}");
+            assert!(e.detail.contains(says), "{query}: {e}");
+        }
+        // The deployment's own fault is filed under the deployment's setting.
+        let e = with("", &[(SSLMODE_ENV, "verify-ca")]).unwrap_err();
+        assert_eq!(e.name, SSLROOTCERT_ENV);
+        assert_eq!(with("sslmode=verify-full", &[]), Ok(()));
+        assert_eq!(with("sslmode=require", &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_root_file_no_connection_checks_against_is_said() {
+        let given = |mode| PgTls {
+            root: Some(ca()),
+            ..PgTls::mode(mode)
+        };
+        for (mode, said) in [
+            (SslMode::Disable, true),
+            (SslMode::Prefer, true),
+            (SslMode::Require, false),
+            (SslMode::VerifyFull, false),
+        ] {
+            let line = PgTls::default().over(&given(mode)).unused_root();
+            assert_eq!(line.is_some(), said, "{mode:?}");
+            if let Some(line) = line {
+                assert!(line.contains("Set ORDO_PG_SSLMODE=verify-full"), "{line}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn prefer_uses_tls_when_the_server_has_it_and_gets_the_hybrid() {
-        let s = Server::start(Offers::Yes, "right", false).await;
+        let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
         let cfg = s.config(PgTls::default());
         assert_eq!(cfg.encrypted(), None);
         open(&cfg).await.expect("opens");
@@ -797,12 +1229,12 @@ mod tests {
 
     #[tokio::test]
     async fn prefer_goes_on_without_tls_when_tls_is_what_stands_in_the_way() {
-        for (offers, only_plain) in [
-            (Offers::No, false),
-            (Offers::Broken, false),
-            (Offers::Yes, true),
+        for (offers, over_tls) in [
+            (Offers::No, Hba::NoLine),
+            (Offers::Broken, Hba::NoLine),
+            (Offers::Yes, Hba::NoLine),
         ] {
-            let s = Server::start(offers, "right", only_plain).await;
+            let s = Server::start(offers, "right", over_tls).await;
             let cfg = s.config(PgTls::default());
             open(&cfg).await.expect("opens");
             assert_eq!(s.logins(), plain("right"));
@@ -810,9 +1242,122 @@ mod tests {
         }
     }
 
+    /// `hostssl` with one password and `hostnossl` with another: 28P01 over
+    /// TLS, and the plain line takes what is configured.
+    #[tokio::test]
+    async fn prefer_goes_on_without_tls_when_the_login_over_tls_is_refused() {
+        let s = Server::start(Offers::Yes, "right", Hba::Password("other")).await;
+        let cfg = s.config(PgTls::default());
+        open(&cfg).await.expect("opens");
+        let logins = s.logins();
+        assert_eq!(logins.len(), 2, "{logins:?}");
+        assert!(logins[0].group.is_some());
+        assert_eq!(logins[1].group, None);
+        assert_eq!(cfg.encrypted(), Some(false));
+
+        // `hostssl` asks for a password, `hostnossl` is `trust`, and no
+        // password is configured.
+        let s = Server::start(Offers::Yes, "", Hba::Password("x")).await;
+        let mut cfg = s.config(PgTls::default());
+        cfg.password = None;
+        open(&cfg).await.expect("opens without a password");
+        assert_eq!(s.logins(), plain(""));
+        // `require` stays with the refusal.
+        cfg.tls = PgTls::mode(SslMode::Require);
+        let e = open(&cfg).await.expect_err("a password is asked for");
+        assert!(e.to_string().contains("password missing"), "{e}");
+        assert_eq!(s.logins(), []);
+    }
+
+    /// A wrong password costs 2 dials for each time it is tried: 4 in all.
+    #[tokio::test]
+    async fn a_password_read_again_is_at_most_4_dials() {
+        let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
+        let mut cfg = s.config(PgTls::default());
+        cfg.password = Some(Password::kept_in("a test", "old", || Ok("new".to_string())));
+        let e = open(&cfg).await.expect_err("neither password");
+        assert!(e.is_auth_failure(), "{e}");
+        let sent: Vec<(String, bool)> = s
+            .logins()
+            .into_iter()
+            .map(|l| (l.password, l.group.is_some()))
+            .collect();
+        let want = [("old", true), ("old", false), ("new", true), ("new", false)];
+        assert_eq!(sent, want.map(|(p, t)| (p.to_string(), t)));
+    }
+
+    #[tokio::test]
+    async fn require_and_above_never_log_in_without_tls() {
+        for mode in [SslMode::Require, SslMode::VerifyCa] {
+            for over_tls in [Hba::NoLine, Hba::Password("other")] {
+                let s = Server::start(Offers::Yes, "right", over_tls).await;
+                let cfg = s.config(PgTls {
+                    root: Some(ca()),
+                    ..PgTls::mode(mode)
+                });
+                let e = open(&cfg).await.expect_err("refused over TLS");
+                assert!(e.is_auth_failure(), "{e}");
+                assert_eq!(s.dials(), 1, "{mode:?}");
+                assert!(s.logins().iter().all(|l| l.group.is_some()), "{mode:?}");
+            }
+        }
+    }
+
+    /// A server that does no SCRAM cannot bind the login to the channel.
+    #[tokio::test]
+    async fn channel_binding_require_sends_no_password_without_it() {
+        for offers in [Offers::Yes, Offers::No] {
+            let s = Server::start(offers, "right", Hba::Password("right")).await;
+            let cfg = s.config(PgTls {
+                channel_binding: Some(ChannelBinding::Require),
+                ..PgTls::default()
+            });
+            let e = open(&cfg).await.expect_err("refused");
+            let why = &e.tls_refused().expect("a TLS refusal").why;
+            assert_eq!(*why, Why::NoChannelBinding);
+            assert_eq!(s.logins(), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_reached_without_encryption_is_listed_with_its_databases() {
+        let s = Server::start(Offers::No, "right", Hba::NoLine).await;
+        let mut cfg = s.config(PgTls::default());
+        let listed = || {
+            let server = format!("127.0.0.1:{}", s.port);
+            not_encrypted().into_iter().find(|n| n.server == server)
+        };
+        assert_eq!(listed(), None);
+        for (db, databases) in [("a", 1), ("b", 2), ("a", 2)] {
+            cfg.db = db.into();
+            open(&cfg).await.expect("opens");
+            let n = listed().expect("listed");
+            assert_eq!((n.databases, n.on_this_machine), (databases, true));
+        }
+        // An encrypted server is not.
+        let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
+        open(&s.config(PgTls::default())).await.expect("opens");
+        let server = format!("127.0.0.1:{}", s.port);
+        assert!(not_encrypted().iter().all(|n| n.server != server));
+    }
+
+    #[tokio::test]
+    async fn this_machine_is_decided_by_where_the_name_leads() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(all_loopback([ip("127.0.0.1"), ip("::1")].into_iter()));
+        assert!(all_loopback([ip("::ffff:127.0.0.1")].into_iter()));
+        // `localhost` in a hosts file that says otherwise.
+        assert!(!all_loopback([ip("127.0.0.1"), ip("10.0.0.5")].into_iter()));
+        assert!(!all_loopback([].into_iter()));
+        let within = Duration::from_secs(5);
+        assert!(on_this_machine("/var/run/postgresql", within).await);
+        assert!(on_this_machine("[::1]", within).await);
+        assert!(!on_this_machine("192.0.2.1", within).await);
+    }
+
     #[tokio::test]
     async fn disable_never_asks_for_tls() {
-        let s = Server::start(Offers::Yes, "right", false).await;
+        let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
         open(&s.config(PgTls::mode(SslMode::Disable)))
             .await
             .unwrap();
@@ -822,12 +1367,30 @@ mod tests {
     #[tokio::test]
     async fn require_sends_no_password_without_tls_and_names_the_setting() {
         for offers in [Offers::No, Offers::Broken] {
-            let s = Server::start(offers, "right", false).await;
-            let e = open(&s.config(PgTls::mode(SslMode::Require)))
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(e.contains("The mode is require (ORDO_PG_SSLMODE"), "{e}");
+            let s = Server::start(offers, "right", Hba::Password("right")).await;
+            let e = open(&s.config(PgTls {
+                set_in: Some("ORDO_CONSOLE_DATABASE_URL"),
+                ..PgTls::mode(SslMode::Require)
+            }))
+            .await
+            .unwrap_err();
+            let why = e.tls_refused().expect("a TLS refusal");
+            assert_eq!(
+                why.mode_by,
+                SetBy::ConnectionString(Some("ORDO_CONSOLE_DATABASE_URL"))
+            );
+            let e = e.to_string();
+            assert!(
+                e.contains("mode is require (sslmode in ORDO_CONSOLE_DATABASE_URL)"),
+                "{e}"
+            );
+            if offers == Offers::No {
+                assert!(e.contains("the server offers no TLS"), "{e}");
+                assert!(
+                    e.contains("set sslmode=prefer in ORDO_CONSOLE_DATABASE_URL"),
+                    "{e}"
+                );
+            }
             assert_eq!(s.logins(), []);
         }
     }
@@ -836,16 +1399,16 @@ mod tests {
     /// go to 127.0.0.1.
     #[tokio::test]
     async fn each_mode_checks_what_libpqs_does() {
-        let s = Server::start(Offers::Yes, "right", false).await;
+        let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
         let with = |mode, root| PgTls {
-            mode: Some(mode),
             root,
+            ..PgTls::mode(mode)
         };
         for (tls, refused_for) in [
             (with(SslMode::Require, None), None),
             (with(SslMode::Require, Some(ca())), None),
             (with(SslMode::VerifyCa, Some(ca())), None),
-            (with(SslMode::VerifyCa, None), Some("UnknownIssuer")),
+            (with(SslMode::VerifyCa, None), Some("no root certificate")),
             (
                 with(SslMode::VerifyFull, Some(RootCert::System)),
                 Some("UnknownIssuer"),
@@ -875,20 +1438,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_password_is_read_again_over_tls_and_a_failed_handshake_reads_nothing() {
-        use std::sync::atomic::AtomicUsize;
         let reads = Arc::new(AtomicUsize::new(0));
         let counted = reads.clone();
         let kept = Password::kept_in("a test", "old", move || {
             counted.fetch_add(1, Ordering::SeqCst);
             Ok("right".to_string())
         });
-        let s = Server::start(Offers::Yes, "right", false).await;
-        let mut cfg = s.config(PgTls::mode(SslMode::VerifyCa));
+        let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
+        let mut cfg = s.config(PgTls {
+            root: Some(RootCert::System),
+            ..PgTls::mode(SslMode::VerifyFull)
+        });
         cfg.password = Some(kept);
         open(&cfg).await.expect_err("no trusted root");
         assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-        cfg.tls.root = Some(ca());
+        cfg.tls = PgTls {
+            root: Some(ca()),
+            ..PgTls::mode(SslMode::VerifyCa)
+        };
         open(&cfg).await.expect("opens with the new password");
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         let logins = s.logins();

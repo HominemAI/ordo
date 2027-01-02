@@ -10,6 +10,8 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use tokio_postgres::config::ChannelBinding;
+
 use crate::tls::{PgTls, RootCert, SslMode};
 use crate::{Password, PoolConfig};
 
@@ -27,15 +29,17 @@ pub enum DatabaseUrlError {
 
 impl std::fmt::Display for DatabaseUrlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let DatabaseUrlError::SslMode(why) = self {
-            return write!(f, "has an sslmode Ordo does not know: {why}");
+        match self {
+            DatabaseUrlError::NotAConnectionString(_) => {
+                f.write_str("is not a Postgres connection string")
+            }
+            DatabaseUrlError::NoHost => f.write_str("names no host"),
+            DatabaseUrlError::NoDatabase => f.write_str("names no database"),
+            DatabaseUrlError::NoUser => f.write_str("names no user"),
+            DatabaseUrlError::SslMode(why) => {
+                write!(f, "has an sslmode Ordo does not know: {why}")
+            }
         }
-        f.write_str(match self {
-            DatabaseUrlError::NotAConnectionString(_) => "is not a Postgres connection string",
-            DatabaseUrlError::NoHost => "names no host",
-            DatabaseUrlError::NoDatabase => "names no database",
-            DatabaseUrlError::NoUser | DatabaseUrlError::SslMode(_) => "names no user",
-        })
     }
 }
 
@@ -142,11 +146,15 @@ fn percent_decoded(s: &str) -> String {
 }
 
 /// Read a connection string into a pool's settings, `size` connections.
-/// `sslmode` and `sslrootcert` in it win over the deployment's settings.
+/// `sslmode` and `sslrootcert` in it win over the deployment's settings, and
+/// `channel_binding` is kept. Other parameters the driver knows are read and
+/// not used (`docs/deploying.md`, "TLS to Postgres", lists them).
 pub fn parse_database_url(url: &str, size: usize) -> Result<PoolConfig, DatabaseUrlError> {
-    let (tls, url) = take_tls(url.trim())?;
+    let (mut tls, url) = take_tls(url.trim())?;
     let parsed =
         tokio_postgres::Config::from_str(&url).map_err(DatabaseUrlError::NotAConnectionString)?;
+    tls.channel_binding =
+        Some(parsed.get_channel_binding()).filter(|b| *b != ChannelBinding::Prefer);
     let host = match parsed.get_hosts().first() {
         Some(tokio_postgres::config::Host::Tcp(h)) => h.clone(),
         #[cfg(unix)]
@@ -182,7 +190,8 @@ pub fn parse_database_url(url: &str, size: usize) -> Result<PoolConfig, Database
 /// `cfg`, read from the connection string in the secret setting `name`, with
 /// its password read from the setting's file again when the server refuses
 /// it. Only the password follows the file: another host, database or user in
-/// it waits for a restart. Unchanged when the setting is not in the file form.
+/// it waits for a restart. A setting not in the file form has no password to
+/// read again. Either way a TLS refusal now names the setting.
 pub fn follow_password(
     cfg: PoolConfig,
     name: &'static str,
@@ -201,6 +210,10 @@ pub fn follow_password(
         password: cfg
             .password
             .map(|p| p.followed(format!("{name}_FILE"), read)),
+        tls: PgTls {
+            set_in: Some(name),
+            ..cfg.tls
+        },
         ..cfg
     }
 }
@@ -212,7 +225,7 @@ pub fn same_database(a_db: &str, a_host: &str, a_port: u16, b: &PoolConfig) -> b
 }
 
 /// Whether `host` is this machine's own loopback address.
-pub(crate) fn loopback(host: &str) -> bool {
+fn loopback(host: &str) -> bool {
     let h = host.trim().trim_end_matches('/');
     h.eq_ignore_ascii_case("localhost") || matches!(h, "127.0.0.1" | "::1" | "[::1]")
 }
@@ -237,6 +250,7 @@ mod tests {
         let tls = |mode, root: Option<&str>| PgTls {
             mode: Some(mode),
             root: root.map(RootCert::parse),
+            ..PgTls::default()
         };
         for (text, want) in [
             ("postgres://u:p@db/x", PgTls::default()),
@@ -269,6 +283,8 @@ mod tests {
         assert_eq!(c.unwrap().password, Some("p w".into()));
         let e = parse_database_url("postgres://u@db/x?sslmode=on", 1).unwrap_err();
         assert!(e.to_string().contains("verify-full"), "{e}");
+        let c = parse_database_url("postgres://u@db/x?channel_binding=require", 1).unwrap();
+        assert_eq!(c.tls.channel_binding, Some(ChannelBinding::Require));
         // What the driver refused before, it still refuses.
         assert!(matches!(
             parse_database_url("postgres://u@db/x?sslcert=a", 1),

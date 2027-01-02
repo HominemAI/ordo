@@ -1841,7 +1841,12 @@ async fn a_database_busy_past_the_setting_is_raised_once_shown_on_health_deep_an
         assert_eq!(st, 200, "{body}");
         json_of(&body)
     };
-    assert!(deep().await["database"]["busy"].is_null());
+    let at_rest = deep().await;
+    assert!(at_rest["database"]["busy"].is_null());
+    // The test cluster has no TLS, so its server is on the list, by address.
+    let plain = &at_rest["database"]["not_encrypted"][0];
+    assert!(plain["databases"].as_u64() >= Some(1), "{at_rest}");
+    assert!(plain["server"].as_str().is_some_and(|s| !s.contains('@')));
     let (ready, _) = http(addr, "GET", "/health/ready", None, "").await;
 
     let held = hold(&pool).await;

@@ -476,6 +476,12 @@ impl PoolError {
         matches!(self.sqlstate(), Some("28P01" | "28000"))
     }
 
+    /// Why TLS to the database stopped the connection, if that is what did:
+    /// the mode in force, and the setting it came from.
+    pub fn tls_refused(&self) -> Option<&crate::tls::Refused> {
+        self.detail()?.cause()?.downcast_ref()
+    }
+
     /// This error as a store's fault: its class, its words, and itself as
     /// the cause. For a store whose words may name what it was asked
     /// (an identifier), build the fault by hand and keep the cause only

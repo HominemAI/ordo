@@ -2198,7 +2198,9 @@ impl Canceller {
     /// ended, and do not give the connection back to the pool afterwards.
     pub async fn cancel(&self) -> Result<(), PoolError> {
         let tls = tls::Dialling::of(&self.cfg)?.connector();
-        match tokio::time::timeout(CANCEL_WITHIN, self.token.cancel_query(tls)).await {
+        // On the heap, as a dial is: it makes a handshake of its own.
+        let sent = Box::pin(self.token.cancel_query(tls));
+        match tokio::time::timeout(CANCEL_WITHIN, sent).await {
             Ok(sent) => sent.map_err(driver_error),
             Err(_) => Err(PoolError::db(format!(
                 "a cancel did not reach the database within {} s",

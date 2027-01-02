@@ -181,6 +181,8 @@ impl DatabaseSettings {
             ConsoleError::setting_caused(DATABASE_URL_ENV, e.to_string(), fix, e)
         })?;
         let pool = ordo_exec::dburl::follow_password(pool, DATABASE_URL_ENV, get);
+        pool.check_tls(get)
+            .map_err(|e| ConsoleError::setting(e.name, e.detail, format!("Correct {}", e.name)))?;
         refuse_deployment_database(&pool, get)?;
         Ok(DatabaseSettings { pool })
     }
@@ -286,7 +288,6 @@ impl ConsoleConfig {
         };
         tls::install(ordo_env::text(tls::KEY_EXCHANGE_ENV).as_deref())
             .map_err(|e| bad(tls::KEY_EXCHANGE_ENV, e))?;
-        ordo_exec::tls::check(&ordo_env::text).map_err(|e| bad(e.name, e.detail))?;
         let mut cfg = ConsoleConfig::from_vars(&|k| std::env::var(k).ok())?;
         if std::env::var(DOOR_SPACE_ENV).is_err() {
             if let Ok(space) = std::env::var("ORDO_DEPLOYMENT_SPACE") {

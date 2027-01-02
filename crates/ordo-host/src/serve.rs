@@ -1040,6 +1040,17 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
                 // (`ORDO_PG_SSLMODE`). A Unix socket is `disable`.
                 "encrypted": state.pool.config().encrypted(),
                 "sslmode": state.pool.config().sslmode().ok().map(|m| m.word()),
+                // Every server this replica last reached without
+                // encryption, a tenant's own among them: its address and
+                // how many databases, never a credential or a name.
+                "not_encrypted": ordo_exec::tls::not_encrypted()
+                    .into_iter()
+                    .map(|n| json!({
+                        "server": n.server,
+                        "databases": n.databases,
+                        "on_this_machine": n.on_this_machine,
+                    }))
+                    .collect::<Vec<_>>(),
                 // `null` unless the database has turned a worker away as
                 // busy for longer than `ORDO_WORKER_BUSY_RAISE_SECS`.
                 "busy": busy,

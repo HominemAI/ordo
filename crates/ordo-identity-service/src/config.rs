@@ -310,7 +310,6 @@ impl IdentityConfig {
         };
         tls::install(ordo_env::text(tls::KEY_EXCHANGE_ENV).as_deref())
             .map_err(|e| bad(tls::KEY_EXCHANGE_ENV, e))?;
-        ordo_pool::tls::check(&ordo_env::text).map_err(|e| bad(e.name, e.detail))?;
         IdentityConfig::from_vars(&|k| std::env::var(k).ok())
     }
 
@@ -375,6 +374,11 @@ impl IdentityConfig {
             }
         };
         refuse_shared_database(&database, console.as_ref(), get)?;
+        // The one this service dials. The console's own setting is refused
+        // by the console.
+        database
+            .check_tls(get)
+            .map_err(|e| IdentityError::setting(e.name, e.detail, format!("Correct {}", e.name)))?;
 
         let origin_text = get(ORIGIN_ENV)
             .map(|o| o.trim().to_string())

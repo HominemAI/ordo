@@ -12998,3 +12998,33 @@ The lead's account, not the owner's words: the fourth answer is a yes to plannin
 2. Task `a-door-keeps-accepting-a-retired`, the ask: "Should `rotate-keys --now` also tell doors to fetch at once, so a stolen key dies in seconds and not 10 minutes?" The owner: "yes."
 
 The lead's account, not the owner's words: "Agreed." is read as agreement with the recommendation, so the command log follows the 2026-09-26 ruling on the security log (`secevent-key-rotation`): a rotation must not restate the past. Verifying old history keeps needing the old public key. Two asks on the same tasks are not ruled: whether the security log refuses a marker it cannot verify past the stored end, and whether a door that cannot refresh stops accepting tokens; the owner marked both for a talk.
+
+## Audit log strengthening and the move to post-quantum cryptography (2027-01-02)
+
+**Audit logs.** After an adversarial check of the design that the owner asked for.
+
+1. Task `cmdlog-key-change-stops-checkpoints`, ask 2: "Should the security log get a second record of each signed marker, kept apart from it, as the command log has?" The owner: "Yes - as long as our adverserial agent agrees and doesnt change the plan." Earlier the same day, in chat: "The fact that x was signed with appropriate metadata should exist outside of the keys that signed that. That would improve the integrity of validity I think?"
+2. Task `audit-logs-what-the-adversarial-check`, ask 1 (build the 5 small strengthenings now): "Yes". Ask 2 (check and chain the second record's rows, sign restore records): "Yes". Ask 4 (separate the attestation key from the checkpoint key): "Roadmap."
+
+The lead's account, not the owner's words: the adversarial check does agree with the second record; it is its item 3, with one addition, that a deleted marker is treated like a spoiled one. Ask 3, delivery outside the deployment, is not ruled; the owner asked how it relates to what exists.
+
+**Post-quantum.** Task `moving-ordo-to-post-quantum-cryptography-what`.
+
+1. "Should new signatures be ML-DSA alone, or ML-DSA together with Ed25519 on each one?" Recommended: ML-DSA alone, with the algorithm named on every signature. The owner: "Agreed."
+2. "Which strength by default: ML-DSA-65 and ML-KEM-768, or the NSA suite's 87 and 1024?" Recommended: 65 and 768 by default, 87 and 1024 as a setting. The owner: "Agreed."
+3. "Should items 1 and 2 (outgoing TLS, and an algorithm name on every stored signature) be done before Ordo is published?" The owner: "Yes"
+4. "Should TLS to Postgres (item 7) be built now, apart from the post-quantum work?" The owner: "yes, separate from the PQC work"
+
+The lead's account, not the owner's words: "Agreed." is read as agreement with each recommendation. The guidance behind this came from web research on 2027-01-02 that the lead did not check against the sources. Old Ed25519 signatures keep verifying; a move to a new algorithm is a key change, and by the ruling of 2027-01-01 a key change re-signs nothing.
+
+## Security log heads, restores and key changes are delivered outside the deployment (2027-01-02)
+
+Task `audit-logs-what-the-adversarial-check`, ask 3: "Should security log heads, restores and key changes be delivered outside the deployment, with the receiver's receipt stored?" The owner first asked on the board: "isnt this a feature already? Like where are they supposed to go? In the case of a tenant with their own database (ByoDB) it is owned there as well? I just want to understand better." After the lead's answer in chat (delivery exists for the command log only, through `std.space.attestTo`; a tenant that owns its database can edit its own log, so a copy outside both matters more there), the owner: "alright. That works. We can add those as well."
+
+The lead's account, not the owner's words: it extends the delivery that exists. It stays off until a destination is set, as attestation is today. The owner then asked whether a request endpoint exists too; that is answered in chat and not ruled here.
+
+## A request op for the security log; Ordo adds the ops, the app developer delivers them (2027-01-02)
+
+The lead recommended, with the delivery outside the deployment, a matching request op for the security log's signed markers and proof, as `std.space.chainProof` is for the command log, and asked whether to include it. The owner first asked: "in case of a tenant that owns their own DB, can they extract it from their own tenant? And is the command log per tenant? Correct?" and then ruled: "Yeah okay. Lets implement these features. A deployment owned tenant also needs a way to get them to the user, so as long as we addthe functionality the app dev can deliver it however they choose."
+
+The lead's account, not the owner's words: Ordo provides the ops and builds no page for them. Who may call them follows the access profile, as for other ops, so the app developer chooses who sees the proof and how it reaches them. A function cannot call a built-in op today (task `a-function-cannot-call-a-built-in-op`), which limits delivery by a function until that is decided.

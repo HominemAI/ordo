@@ -56,6 +56,9 @@ async fn fresh(db: &str) -> (Pool, PoolConfig) {
     for t in ["$secevents", "$seccheckpoints", "$schedules"] {
         pool.rows(&format!("TRUNCATE TABLE \"{t}\"")).await.unwrap();
     }
+    pool.rows("DROP TABLE IF EXISTS \"$keychange\", \"$keylooks\", \"$keyfindings\"")
+        .await
+        .unwrap();
     (pool, cfg)
 }
 
@@ -1341,7 +1344,7 @@ async fn replicas_that_start_together_write_one_key_change_entry() {
             Arc::new(both()),
             hour,
         )
-        .with_key_change(KeyChange::new(Duration::ZERO, hour))
+        .with_key_change(KeyChange::new(Duration::ZERO, hour, 2))
     };
     ordo_exec::secevent::register_checkpoint_schedule(&pool, hour, now as i64)
         .await
@@ -1349,7 +1352,7 @@ async fn replicas_that_start_together_write_one_key_change_entry() {
     // One that is stopped part way hands the pass back.
     let stopped = replica().await;
     let none = stopped.pass_until(now, std::future::ready(())).await;
-    assert_eq!(none.unwrap(), Some(0));
+    assert_eq!(none.unwrap(), (None, false));
     assert_eq!(checkpoint_rows(&pool).await, vec![3]);
     let (a, b) = (replica().await, replica().await);
     let (x, y) = tokio::join!(a.pass(now), b.pass(now));

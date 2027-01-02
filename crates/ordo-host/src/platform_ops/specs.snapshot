@@ -3,7 +3,7 @@ std.space.export Write (ciphertext) 282390bfb9633d93
 std.space.import Write (bundle,name) f08815d3a34d6ed4
 std.space.delete Delete (confirm) 336479221735ed49
 std.space.attestTo Write (destination,ownerKeyId,ownerKey,signature) d1ecc531e0190e4c
-std.space.attestation Read () 4d189c08dca507e8
+std.space.attestation Read () 5381e1bfebb841f4
 std.space.attestationDeadLetters Read () e8954a187a851571
 std.space.chainProof Read (from,to) 20ef23c4f5a56a63
 std.space.attachBucket Write (endpoint,region,bucket,credential,platformSealed,pathStyle,keyPrefix) 1b3ecb12c7642389
@@ -182,7 +182,7 @@ std.deployment.routineRun Read (tenant,run) a5a43a692ae0c096
 std.deployment.planRevert Write (tenant,group,as) addc8714eba80e09
 std.deployment.revertGroup Write (tenant,group,as) d685b58d73d0727e
 std.deployment.replayDeadLetters Write (tenant,run,routine) 52bc22005b77b9e5
-std.deployment.checkpointKeys Read () 1446ea7b5297847d
+std.deployment.checkpointKeys Read (tenant,fresh,after) fd05537630d4e748
 std.deployment.tenants Read (includeReaped) 28a1757f6a32841e
 std.deployment.settings Read () b3e474aeba10a4a2
 std.deployment.quotas Read (space) 3346766b325d9ca2

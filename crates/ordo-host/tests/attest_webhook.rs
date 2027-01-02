@@ -1002,6 +1002,120 @@ fn head_of_payload(body: &[u8]) -> String {
     v["head"].as_str().expect("head").to_string()
 }
 
+/// A tenant's owner sees which key signs their log, and after a key change
+/// whether the log is linked to it, without asking the deployment owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_sees_that_its_log_is_on_the_new_key() {
+    use ordo_commandlog::Ed25519Signer;
+    let pool = fresh("ordo_attest_key_standing").await;
+    let witness = ordo_exec::witness::Witness::new(pool.clone());
+    witness.ensure_table().await.unwrap();
+    pool.rows("TRUNCATE \"$chainwitness\"").await.unwrap();
+    pool.rows("DROP TABLE IF EXISTS \"$keychange\", \"$keylooks\", \"$keyfindings\"")
+        .await
+        .unwrap();
+    append_n(&pool, 3, 1_000).await;
+    let old = || Ed25519Signer::from_seed("log-old", &[41u8; 32]);
+    let new =
+        || Ed25519Signer::from_seed("log-new", &[42u8; 32]).with_earlier(vec![old().verifier()]);
+    let mut ops = attest_ops(&pool, Arc::new(ordo_secevent::Recorder::default()));
+    let sp = space().0;
+    macro_rules! standing {
+        () => {
+            ops.attestation(&sp).await.expect("read").rows[0].clone()
+        };
+    }
+    assert_eq!(
+        standing!()["keyChange"],
+        "noKey",
+        "this server names no key"
+    );
+
+    ops.log_key = Some(old().verifier());
+    let sign = |signer: Ed25519Signer, at: u64| {
+        let (pool, witness) = (pool.clone(), witness.clone());
+        async move {
+            let at = Timestamp(at);
+            ordo_exec::undo::sign_checkpoint(&pool, &space(), &signer, at, &witness)
+                .await
+                .expect("signed");
+        }
+    };
+    sign(old(), 5_000).await;
+    let row = standing!();
+    assert_eq!(row["keyChange"], "none", "{row}");
+    assert_eq!(
+        (&row["signedBy"], &row["signedUpto"]),
+        (&"log-old".into(), &3.into())
+    );
+
+    ops.log_key = Some(new().verifier());
+    let row = standing!();
+    assert_eq!(row["keyChange"], "waiting", "{row}");
+    assert_eq!(row["signingKeyId"], "log-new");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!(["log-old"]));
+    assert_eq!(row["linkedAt"], serde_json::Value::Null);
+    assert_eq!(row["keyChangeLookedAt"], serde_json::Value::Null);
+
+    // The pass looked, and did not link it: this one holds no signing key.
+    use ordo_host::key_needs::{KeyChange, Log, Signing};
+    let hour = Duration::from_secs(3_600);
+    let keys = new().verifier();
+    let signing = Signing::Nothing {
+        log: Log::Command,
+        keys: &keys,
+    };
+    KeyChange::new(Duration::ZERO, hour, 1)
+        .round(
+            &pool,
+            ops.pools.as_ref(),
+            signing,
+            5_500,
+            std::future::pending(),
+        )
+        .await
+        .expect("looked");
+    let row = standing!();
+    assert_eq!(row["keyChange"], "retrying", "{row}");
+    assert!(row["keyChangeLookedAt"].as_u64() >= Some(5_500), "{row}");
+
+    // The key was changed and the one before it is not listed.
+    ops.log_key = Some(new().verifier().alone());
+    let row = standing!();
+    assert_eq!(row["keyChange"], "keyNotListed", "{row}");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!(["log-old"]));
+    ops.log_key = Some(new().verifier());
+
+    sign(new(), 6_000).await;
+    let row = standing!();
+    assert_eq!(row["keyChange"], "linked", "{row}");
+    assert_eq!(row["signedBy"], "log-new");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!([]));
+    assert_eq!(
+        (&row["linkedUpto"], &row["linkedAt"]),
+        (&4.into(), &6_000.into())
+    );
+    // It stands once the earlier key left the setting, and it is read from the
+    // log each time: with the entry gone there is nothing to show.
+    ops.log_key = Some(new().verifier().alone());
+    assert_eq!(standing!()["keyChange"], "linked");
+    pool.rows("UPDATE \"$commandlog\" SET \"hash\" = \"prev\" WHERE \"idx\" = 3")
+        .await
+        .unwrap();
+    let row = standing!();
+    assert_ne!(row["keyChange"], "linked", "the head is not the signed one");
+
+    pool.rows("ALTER TABLE \"$checkpoints\" RENAME TO \"$checkpoints_away\"")
+        .await
+        .unwrap();
+    let row = standing!();
+    pool.rows("ALTER TABLE \"$checkpoints_away\" RENAME TO \"$checkpoints\"")
+        .await
+        .unwrap();
+    assert_eq!(row["keyChange"], "unavailable", "{row}");
+    assert_eq!(row["signingKeyId"], "log-new", "{row}");
+}
+
 // ── the off switch and the read-backs (owner ruling 2026-10-05) ──────────
 
 fn attest_ops(
@@ -1012,6 +1126,7 @@ fn attest_ops(
         pool: pool.clone(),
         pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
         policy: LogPolicy::DEFAULT,
+        log_key: None,
         stream: Some(stream),
         mint_secret: Arc::new(|| vec![7u8; 32]),
         now: Arc::new(|| 1_757_000_000),

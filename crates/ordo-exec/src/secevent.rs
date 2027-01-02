@@ -655,7 +655,7 @@ impl PgSecurityStore {
     pub async fn try_scopes(&self) -> Result<Vec<Scope>, PoolError> {
         let rows = self
             .pool
-            .rows("SELECT DISTINCT \"scope\" FROM \"$secevents\" ORDER BY \"scope\"")
+            .rows(&crate::chain_agreement::distinct_sql("$secevents", "scope"))
             .await?;
         Ok(rows
             .into_iter()
@@ -730,8 +730,20 @@ impl PgSecurityStore {
         anchor: ChainHash,
         base_index: usize,
     ) -> Result<StreamWalk, TamperAt> {
+        self.walk(scope, anchor, base_index, 0).await
+    }
+
+    /// [`Self::try_verify_to_head`] past the first `skip` stored entries, where
+    /// `anchor` is the hash of the last of them.
+    async fn walk(
+        &self,
+        scope: &Scope,
+        anchor: ChainHash,
+        base_index: usize,
+        skip: usize,
+    ) -> Result<StreamWalk, TamperAt> {
         let mut expected = anchor;
-        let mut from = 0usize;
+        let mut from = skip;
         let mut walk = StreamWalk::default();
         loop {
             let batch = match self.try_rows(scope, from, VERIFY_BATCH).await {
@@ -1151,6 +1163,11 @@ impl key_change::Marker for StreamCheckpoint {
     }
 }
 
+/// Who a [`KEY_CHANGED_ACT`] entry is attributed to, and no other entry.
+fn key_change_subject() -> ordo_secevent::Subject {
+    ordo_secevent::Subject::platform("checkpoint")
+}
+
 /// How a [`KEY_CHANGED_ACT`] entry names a marker, before its spelling.
 const MARKER_WORD: &str = "marker=";
 
@@ -1167,8 +1184,34 @@ fn markers_named(entry: &StreamEntry) -> impl Iterator<Item = &str> {
         .filter_map(|w| w.strip_prefix(MARKER_WORD))
 }
 
+/// The SQL that finds what may be a key-change entry, by its stored body. A
+/// plain column can be changed by whoever writes to the database, and an entry
+/// hidden that way would be written again on every signing.
+fn names_a_marker() -> String {
+    let word = bytea_lit(KEY_CHANGED_ACT.as_bytes());
+    format!("position({word}::bytea in \"body\") > 0")
+}
+
+/// What each of `rows`, an index and a stored body, names as a key-change
+/// entry.
+fn named_in(rows: &[crate::TextRow]) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for row in rows {
+        let idx = row.first().and_then(|c| c.as_ref()?.parse().ok());
+        let body = crate::commandlog::bytea_of(row.get(1).and_then(|c| c.as_ref()));
+        let (Some(idx), Some(body)) = (idx, body) else {
+            continue;
+        };
+        if let Ok(StoredEntry::Known(e)) = ordo_secevent::read_entry(&body) {
+            out.extend(markers_named(&e).map(|m| (idx, m.to_string())));
+        }
+    }
+    out
+}
+
 impl Stream<'_> {
-    /// `SignedLog::names`, read through `db`.
+    /// `SignedLog::names`, read through `db`. `$secevents_subject` finds the
+    /// entries, which alone have this subject.
     async fn names_in(
         &self,
         db: Db<'_>,
@@ -1176,39 +1219,52 @@ impl Stream<'_> {
         before: u64,
     ) -> Result<bool, PoolError> {
         let name = key_change::spelling(cp);
-        let all = self.key_changes_stored(db, 0, before).await?;
-        Ok(all.iter().any(|(_, named)| *named == name))
+        let rows = db
+            .rows(&format!(
+                "SELECT \"idx\", \"body\" FROM \"$secevents\" \
+                 WHERE \"scope\" = {} AND \"subject\" = {} AND \"idx\" < {before} \
+                 AND position({}::bytea in \"body\") > 0",
+                sql_lit(&self.scope.key().0),
+                sql_lit(&key_change_subject().render()),
+                bytea_lit(name.as_bytes())
+            ))
+            .await?;
+        Ok(named_in(&rows).iter().any(|(_, named)| *named == name))
     }
 
-    /// Every marker a key-change entry in `from..before` names, with the
-    /// entry's index. Found by the stored body: a plain column can be changed
-    /// by whoever writes to the database, and an entry hidden that way would
-    /// be written again on every signing.
+    /// Every marker the key-change entries in `from..before` name, with the
+    /// entry's index.
     async fn key_changes_stored(
         &self,
         db: Db<'_>,
         from: u64,
         before: u64,
     ) -> Result<Vec<(u64, String)>, PoolError> {
-        let rows = db
+        let scope = sql_lit(&self.scope.key().0);
+        let last = db
             .rows(&format!(
-                "SELECT \"idx\", \"body\" FROM \"$secevents\" \
-                 WHERE \"scope\" = {} AND \"idx\" >= {from} AND \"idx\" < {before} \
-                 AND position({}::bytea in \"body\") > 0 ORDER BY \"idx\"",
-                sql_lit(&self.scope.key().0),
-                bytea_lit(KEY_CHANGED_ACT.as_bytes())
+                "SELECT \"idx\" FROM \"$secevents\" WHERE \"scope\" = {scope} \
+                 ORDER BY \"idx\" DESC LIMIT 1"
             ))
             .await?;
+        let last: Option<u64> = last
+            .first()
+            .and_then(|row| row.first()?.as_ref()?.parse().ok());
+        let before = before.min(last.map_or(0, |idx| idx + 1));
         let mut out = Vec::new();
-        for row in &rows {
-            let idx = row.first().and_then(|c| c.as_ref()?.parse().ok());
-            let body = crate::commandlog::bytea_of(row.get(1).and_then(|c| c.as_ref()));
-            let (Some(idx), Some(body)) = (idx, body) else {
-                continue;
-            };
-            if let Ok(StoredEntry::Known(e)) = ordo_secevent::read_entry(&body) {
-                out.extend(markers_named(&e).map(|m| (idx, m.to_string())));
-            }
+        let mut at = from;
+        while at < before {
+            let to = before.min(at.saturating_add(key_change::SEARCHED_AT_ONCE));
+            let rows = db
+                .rows(&format!(
+                    "SELECT \"idx\", \"body\" FROM \"$secevents\" \
+                     WHERE \"scope\" = {scope} AND \"idx\" >= {at} AND \"idx\" < {to} \
+                     AND {} ORDER BY \"idx\"",
+                    names_a_marker()
+                ))
+                .await?;
+            out.extend(named_in(&rows));
+            at = to;
         }
         Ok(out)
     }
@@ -1282,7 +1338,7 @@ impl Stream<'_> {
         }
         let entry = StreamEntry::single(
             self.scope.clone(),
-            ordo_secevent::Subject::platform("checkpoint"),
+            key_change_subject(),
             KEY_CHANGED_ACT,
             ordo_secevent::EventKind::CustodyAction { action },
             at,
@@ -1299,12 +1355,19 @@ impl key_change::SignedLog for Stream<'_> {
     type Marker = StreamCheckpoint;
 
     async fn holds_head(&self, cp: &StreamCheckpoint) -> Result<bool, PoolError> {
-        let base = self.store.try_base_index(self.scope).await? as u64;
-        let Some(at) = cp.upto.checked_sub(base + 1) else {
+        let Some(at) = cp.upto.checked_sub(1) else {
             return Ok(false);
         };
-        let entry = self.store.try_rows(self.scope, at as usize, 1).await?;
-        Ok(entry.first().is_some_and(|e| e.hash == cp.head))
+        let rows = self
+            .store
+            .pool
+            .rows(&format!(
+                "SELECT \"hash\" FROM \"$secevents\" WHERE \"scope\" = {} AND \"idx\" = {at}",
+                sql_lit(&self.scope.key().0)
+            ))
+            .await?;
+        let hash = rows.first().and_then(|row| row.first()?.as_ref());
+        Ok(crate::commandlog::chain_hash_of(hash) == Some(cp.head))
     }
 
     async fn names(&self, cp: &StreamCheckpoint, before: u64) -> Result<bool, PoolError> {
@@ -1329,12 +1392,12 @@ pub async fn stream_refusing(
 ) -> Result<Option<String>, PoolError> {
     let log = Stream { store, scope };
     let end = i64::MAX as u64;
-    // What a newest marker that verifies covers is signed, and not searched.
+    // What the newest marker covers is signed. One that does not verify is
+    // reported as needing its key, and the stream is not searched.
     let from = match store.try_latest_checkpoint(scope).await? {
-        Some(cp) if cp.verify(verifier) && key_change::SignedLog::holds_head(&log, &cp).await? => {
-            cp.upto
-        }
-        _ => 0,
+        Some(cp) if !cp.verify(verifier) => return Ok(None),
+        Some(cp) => cp.upto,
+        None => 0,
     };
     let named = (log.key_changes_stored(Db::Pool(&store.pool), from, end)).await?;
     let marker = log.unvouched(&named, end, verifier).await?;
@@ -1623,22 +1686,40 @@ pub async fn checkpoint_scope(
     signer: &ordo_commandlog::Ed25519Signer,
     at: Timestamp,
 ) -> Result<StreamCheckpointed, PoolError> {
-    if let Some(done) = checkpoint_step(store, scope, signer, at, true).await? {
-        return Ok(done);
+    let walked = match checkpoint_step(store, scope, signer, at, None).await? {
+        Step::Done(done) => return Ok(done),
+        Step::Named(walked) => walked,
+    };
+    match checkpoint_step(store, scope, signer, at, Some(walked)).await? {
+        Step::Done(done) => Ok(done),
+        Step::Named(_) => Err(PoolError::db("the signing step did not sign")),
     }
-    let done = checkpoint_step(store, scope, signer, at, false).await?;
-    done.ok_or_else(|| PoolError::db("the signing step did not sign"))
 }
 
-/// One pass of [`checkpoint_scope`]. `None` is a key-change entry written and
-/// nothing signed yet, which happens only with `may_name`.
+/// How far a [`checkpoint_step`] walked, from which base.
+struct Walked {
+    base: usize,
+    upto: u64,
+    head: ChainHash,
+}
+
+/// What one [`checkpoint_step`] did.
+enum Step {
+    Done(StreamCheckpointed),
+    /// A key-change entry was written, after the walk given here. Nothing is
+    /// signed yet.
+    Named(Walked),
+}
+
+/// One pass of [`checkpoint_scope`]. With `walked`, where the one before it
+/// ended, it walks only what came after and writes no key-change entry.
 async fn checkpoint_step(
     store: &PgSecurityStore,
     scope: &Scope,
     signer: &ordo_commandlog::Ed25519Signer,
     at: Timestamp,
-    may_name: bool,
-) -> Result<Option<StreamCheckpointed>, PoolError> {
+    walked: Option<Walked>,
+) -> Result<Step, PoolError> {
     // The signer's own public half. A checkpointer checks the markers
     // already on the stream without any extra configuration, exactly as
     // `undo::sign_checkpoint` does and for its stated reason: "a marker it
@@ -1668,7 +1749,7 @@ async fn checkpoint_step(
                 cp.head
             }
             other => {
-                return Ok(Some(StreamCheckpointed::Refused(
+                return Ok(Step::Done(StreamCheckpointed::Refused(
                     CheckpointRefusal::Unanchored {
                         base: base as u64,
                         nearest: other.map(|c| c.upto),
@@ -1678,16 +1759,24 @@ async fn checkpoint_step(
         }
     };
 
-    let (upto, head, walk) = match store.try_verify_to_head(scope, anchor, base).await {
+    let may_name = walked.is_none();
+    // From where the step before ended, unless retention moved the base since.
+    let (from, skip) = match walked {
+        Some(w) if w.base == base => (w.head, w.upto as usize - base),
+        _ => (anchor, 0),
+    };
+    let (upto, head, walk) = match store.walk(scope, from, base, skip).await {
         Ok(
             walk @ StreamWalk {
                 head: Some((upto, head)),
                 ..
             },
         ) => (upto, head, walk),
-        Ok(StreamWalk { head: None, .. }) => return Ok(Some(StreamCheckpointed::EmptyStream)),
+        Ok(StreamWalk { head: None, .. }) => {
+            return Ok(Step::Done(StreamCheckpointed::EmptyStream))
+        }
         Err(t) => {
-            return Ok(Some(StreamCheckpointed::Refused(
+            return Ok(Step::Done(StreamCheckpointed::Refused(
                 CheckpointRefusal::WouldAnchorTamperedHistory(t),
             )))
         }
@@ -1700,7 +1789,7 @@ async fn checkpoint_step(
     let latest = store.try_latest_checkpoint(scope).await?;
     if let Some(last) = latest.clone() {
         if last.upto > upto && last.verify(&verifier) {
-            return Ok(Some(StreamCheckpointed::Refused(
+            return Ok(Step::Done(StreamCheckpointed::Refused(
                 CheckpointRefusal::TailRemoved {
                     signed: last.upto,
                     stored: upto,
@@ -1709,7 +1798,7 @@ async fn checkpoint_step(
         }
         if last.upto == upto {
             if !last.verify(&verifier) {
-                return Ok(Some(StreamCheckpointed::Refused(
+                return Ok(Step::Done(StreamCheckpointed::Refused(
                     CheckpointRefusal::ForeignMarker {
                         upto,
                         key_id: last.key_id,
@@ -1717,7 +1806,7 @@ async fn checkpoint_step(
                 )));
             }
             if last.head != head {
-                return Ok(Some(StreamCheckpointed::Refused(
+                return Ok(Step::Done(StreamCheckpointed::Refused(
                     CheckpointRefusal::TwoHistories {
                         upto,
                         signed: last.head,
@@ -1730,7 +1819,7 @@ async fn checkpoint_step(
     }
 
     if let Some(marker) = log.unvouched(&walk.key_changes, upto, &verifier).await? {
-        return Ok(Some(StreamCheckpointed::Refused(
+        return Ok(Step::Done(StreamCheckpointed::Refused(
             CheckpointRefusal::WouldVouchForAnUnknownMarker { marker },
         )));
     }
@@ -1742,11 +1831,11 @@ async fn checkpoint_step(
         let unnamed = key_change::to_name(&log, at_base, latest, &verifier, upto).await?;
         if !unnamed.is_empty() {
             log.name_earlier(&unnamed, verifier.key_id(), at).await?;
-            return Ok(None);
+            return Ok(Step::Named(Walked { base, upto, head }));
         }
     }
     if signed {
-        return Ok(Some(StreamCheckpointed::AlreadyAt(upto)));
+        return Ok(Step::Done(StreamCheckpointed::AlreadyAt(upto)));
     }
 
     // One definition of what a stream checkpoint's bytes are, shared with
@@ -1755,7 +1844,7 @@ async fn checkpoint_step(
     let tx = store.pool.begin_for(crate::OpClass::AddressedWrite).await?;
     tx.put_security_checkpoint(&cp).await?;
     tx.commit().await?;
-    Ok(Some(StreamCheckpointed::Signed(cp)))
+    Ok(Step::Done(StreamCheckpointed::Signed(cp)))
 }
 
 // ── retention: the schedule, and the tick that runs it ───────────────────

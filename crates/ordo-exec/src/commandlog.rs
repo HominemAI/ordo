@@ -111,13 +111,15 @@ pub(crate) fn bytea_lit(bytes: &[u8]) -> String {
 
 /// Decode Postgres's text rendering of `bytea` (`\x0a1b…`).
 pub fn bytea_of(cell: Option<&String>) -> Option<Vec<u8>> {
-    let text = cell?.strip_prefix("\\x")?;
+    let text = cell?.strip_prefix("\\x")?.as_bytes();
     if text.len() % 2 != 0 {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+    let digit = |c: u8| (c as char).to_digit(16);
+    let (pairs, _) = text.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|[high, low]| Some((digit(*high)? << 4 | digit(*low)?) as u8))
         .collect()
 }
 
@@ -663,9 +665,10 @@ impl PgStore {
             .pool
             .rows(&format!(
                 "SELECT \"upto\", \"head\", \"at\", \"key_id\", \"signature\" \
-                 FROM \"$checkpoints\" WHERE \"space\" = {} \
+                 FROM \"$checkpoints\" WHERE \"space\" = {} AND \"at\" <> {} \
                  ORDER BY \"upto\" DESC, \"head\" DESC",
-                sql_lit(&space.0)
+                sql_lit(&space.0),
+                Checkpoint::PIN_TIME.0
             ))
             .await?;
         for row in &rows {

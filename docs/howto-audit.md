@@ -103,11 +103,14 @@ Then, straight away:
    too. Where the server holds no key, run `ordo checkpoint --direct --space
    <id>` with the new key for each space step 5 lists.
 5. Run `ordo checkpoint --keys --host <url> --home <space>`. It lists every
-   command log and security stream the server still needs an earlier key for, and
-   every one it refuses to sign because of an entry nobody vouches for. It
-   exits 0 when there is none. It reads every tenant's database, for
-   `ORDO_CHECKPOINT_KEYS_SECS` (30 s) at most. What it did not reach is listed as
-   unread, and the exit is not 0.
+   command log and security stream the server still needs an earlier key for,
+   every one it refuses to sign because of an entry nobody vouches for, and every
+   database it could not read. It exits 0 when there is none and every database
+   was looked at since the keys changed, tenants added since and databases put
+   back with `ordo restore --record` included. It answers with what the server
+   found in step 4, and says when that was. With no old key listed, and none
+   before, it says that there is nothing to do and exits 0. To look at one space now, add
+   `--space <id> --fresh`.
 6. Remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
 
 **For the security log, step 6 has a cost.** The server can then read no marker
@@ -137,9 +140,17 @@ record.
   the same key: step 5 then lists that id as still needed, and the log is not
   signed.
 - **One server does step 4**, whichever leads. It looks right after the start,
-  and again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS` (1 hour) while an old key is
-  listed. Another restart does not make it look sooner. With no old key listed
-  it does not look at all.
+  at 8 databases at a time (`ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE`). After a
+  restart or under another leader it goes on where it stopped. A log that could
+  not be signed is tried again every `ORDO_CHECKPOINT_KEY_CHANGE_SECS` (1 hour)
+  while an old key is listed. With no old key listed it does not look at all.
+- **Only step 6 waits for step 4.** While the old key is listed, signing,
+  pruning, attestations and `ordo verify` go on as before, for the logs that
+  were not reached yet too. Nobody who uses an app waits for it. A log is read
+  before it is locked, and writes to it wait only while the entry and its
+  signature are written.
+- **A tenant's owner can see that its space is done**, with
+  `std.space.attestation` ("Reading it back", below).
 - **A signature refused for an entry this deployment did not write.** Before a
   log is signed, each checkpoint that a new key-change entry names must be stored
   and must verify under a listed key. Otherwise the log is not signed, and the
@@ -147,6 +158,9 @@ record.
   that checkpoint. If not, someone wrote to your database: restore it to before
   that entry, then run `ordo restore --record`. Attestations of that log stop
   too, for the same reason. Step 5 lists it as `REFUSED`, whatever its keys.
+- **That check begins with the first checkpoint this version signs.** A
+  checkpoint that an earlier version signed stands as it is: nobody looked for
+  such an entry below it.
 - **If you remove the old key too early**, the server starts. Each space that
   still needs the key is refused its next checkpoint until you list it again.
   Step 5 names those spaces.
@@ -518,12 +532,15 @@ nothing is signed and `std.space.attestTo` is not offered.
   names a checkpoint nobody vouches for. Before this release, attestations
   went on. The tenant is set aside, `not_done` has the reason, and signing goes
   on once the log is put right.
+- Each signature reads the entries since the last one, and not the whole log.
+  So its cost does not grow with the log.
 - A log with neither is read in full before its first attestation. That read has
   to end within `ORDO_ATTEST_DATABASE_WAIT_SECS` (20 s, 600 at most), and it
-  starts over at each try. A debug build on a laptop read about 20,000 small
-  entries a second. Give a very long log a checkpoint first, with
-  `ordo checkpoint --direct --space <id>`: that has no such limit, and the
-  attestation then starts there.
+  starts over at each try. A release build on a laptop read about 80,000 small
+  entries a second. For a longer log, sign a checkpoint once with
+  `ordo checkpoint --direct --space <id>`. That has no such limit, and the
+  attestation then starts there. Writes to that log wait while it runs. Raising
+  the setting works too, up to what is read in 600 s.
 - A delivery that waits for a tenant's database is tried again after 2, 4, 8
   seconds and on, up to 15 minutes (`ORDO_ATTEST_DATABASE_RETRY_MAX_SECS`).
   This uses up none of its attempts. After 1 day
@@ -553,7 +570,24 @@ Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.
 
 - `std.space.attestation` shows the destination that is set, its key id, when
   it was set, `watchingFrom`, and how many deliveries gave up. It never shows
-  the secret. With no destination, every field but `deadLetters` is null.
+  the secret. With no destination, those fields but `deadLetters` are null.
+- It also shows which key signs the space's log: `signingKeyId` now, and
+  `signedBy`, `signedUpto` and `signedAt` of the newest signature, which is
+  checked for the answer. So a tenant sees for itself that a new key is in place
+  and works. `keyChange` is one of:
+  - `linked`: the new key signed the entry that names what the old one signed, at
+    `linkedUpto` and `linkedAt`. The entry and the signature are checked for the
+    answer.
+  - `none`: no old key signed anything the log still needs, so there is nothing
+    to link.
+  - `waiting`: `earlierKeyIds` are still needed, and the server has not come to
+    this space. Nothing waits for it.
+  - `retrying`: the server looked at `keyChangeLookedAt` and could not link the
+    log. It tries again within the hour.
+  - `keyNotListed`: `earlierKeyIds` signed the log and the deployment owner has
+    not listed one of them, so the server cannot link it.
+  - `noKey`: this server has no key for the command log, so it signs nothing.
+  - `unavailable`: a database did not answer just now. Ask again.
 - `std.space.attestTo` with no `destination` removes it. Deliveries still
   waiting for it are dropped, and the removal is recorded in the tenant's
   security stream as `attestation_destination_removed`. With nothing set, the

@@ -63,7 +63,7 @@ fn command_switches(cmd: &str) -> &'static [&'static str] {
     match cmd {
         "versions" => &["--source", "--schema", "--clear"],
         "windows" => &["--all"],
-        "checkpoint" => &["--keys"],
+        "checkpoint" => &["--keys", "--fresh"],
         "evolve" => &[
             "--run",
             "--list",

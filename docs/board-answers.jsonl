@@ -2394,3 +2394,7 @@
 {"seq": 2397, "item": "a-function-cannot-call-a-built-in-op", "ask": 2, "at": "2027-01-02T02:02:05Z", "status": "open", "text": "Yes", "source": "page", "read": true}
 {"seq": 2398, "item": "a-function-cannot-call-a-built-in-op", "ask": 3, "at": "2027-01-02T02:02:08Z", "status": "open", "text": "Yes", "source": "page", "read": true}
 {"seq": 2399, "item": "a-function-cannot-call-a-built-in-op", "ask": 4, "at": "2027-01-02T02:02:23Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2400, "item": "a-function-cannot-call-a-built-in-op", "ask": 1, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2401, "item": "a-function-cannot-call-a-built-in-op", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2402, "item": "a-function-cannot-call-a-built-in-op", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2403, "item": "a-function-cannot-call-a-built-in-op", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}

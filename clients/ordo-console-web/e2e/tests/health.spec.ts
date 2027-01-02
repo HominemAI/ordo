@@ -37,7 +37,9 @@ test.afterAll(async () => {
   await ctx.close();
 });
 
-test.afterEach(() => {
+test.afterEach(async () => {
+  // A test that failed part way leaves none of its answers to the next.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
   expect(problems, 'CSP refusals or page errors').toEqual([]);
 });
 
@@ -112,38 +114,44 @@ test("the console's own keys show while its call to the door fails", async () =>
       json: { error: 'deployment_not_answering', message: 'The deployment does not answer.' },
     }),
   );
-  // A service that has been down since the console started (ordo-identity-keys, health.rs).
+  await page.route('**/api/health', (route) =>
+    route.fulfill({ status: 500, json: { error: 'internal', message: 'It broke.' } }),
+  );
+  const unread = page.getByText("The console could not say how its identity service's keys stand.");
+  await expect(unread).toBeVisible({ timeout: 20_000 });
+  await page.unroute('**/api/health');
+  // A service that has been down for an hour (ordo-identity-keys, health.rs).
   await page.route('**/api/health', (route) =>
     route.fulfill({
       json: {
         identity_keys: {
           keys: 2,
           changes: 3,
-          age_secs: null,
-          last_check_worked_at: null,
-          stored_copy_from: 1_700_000_000,
-          last_error: { class: 'retryable', at: 1_700_000_100 },
+          age_secs: 3600,
+          last_check_worked_at: 1_700_000_000,
+          stored_copy_from: null,
+          last_error: { class: 'retryable', at: 1_700_003_590 },
         },
         warnings: [
           {
             setting: 'ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS',
             value: '60',
             since: '2023-11-14 22:13 UTC',
-            message: 'ordo-console has not confirmed its keys with the identity service since it started.',
+            message: 'ordo-console last confirmed its keys with the identity service at 2023-11-14 22:13 UTC.',
           },
         ],
       },
     }),
   );
   const facts = page.getByLabel('The console', { exact: true });
-  await expect(facts).toContainText('Not since it started. The stored copy is from', { timeout: 20_000 });
+  await expect(facts).toContainText('(3600 s ago)', { timeout: 20_000 });
+  await expect(unread).toHaveCount(0);
   await expect(facts).toContainText('2 held, 3 made or retired so far');
   await expect(facts).toContainText('Failed (retryable)');
   await expect(page.getByLabel("The deployment's door", { exact: true })).toHaveCount(0);
   await expect(page.getByRole('status', { name: 'Warnings from the console' })).toContainText(
-    'has not confirmed its keys',
+    'last confirmed its keys',
   );
-  await page.unroute('**/api/door/health');
-  await page.unroute('**/api/health');
-  await expect(facts).toContainText(/Keys last confirmed.*\(\d+ s ago\)/, { timeout: 20_000 });
+  await page.unrouteAll();
+  await expect(facts).not.toContainText('Failed (retryable)', { timeout: 20_000 });
 });

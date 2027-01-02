@@ -115,7 +115,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
   const [door, setDoor] = useState<DoorHealth | null>(null);
   const [doorNote, setDoorNote] = useState<string | null>(null);
   const [console_, setConsole] = useState<Ready | null>(null);
-  const [own, setOwn] = useState<OwnHealth | null>(null);
+  const [own, setOwn] = useState<OwnHealth | 'unread' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const signedOut = useRef(props.onSignedOut);
   signedOut.current = props.onSignedOut;
@@ -129,7 +129,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
           get<Runtime | DoorOnly>('runtime'),
           ready().catch(() => null),
           get<DoorHealth>('door/health').catch((e: unknown) => e),
-          get<OwnHealth>('health').catch(() => null),
+          get<OwnHealth>('health').catch(() => 'unread' as const),
         ]);
         if (!live) return;
         setRuntime(r);
@@ -233,7 +233,8 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
           answering while the deployment is down.
         </p>
       )}
-      {own && (
+      {own === 'unread' && <p>The console could not say how its identity service's keys stand.</p>}
+      {own && own !== 'unread' && (
         <>
           <dl className="facts" aria-label="The console">
             <KeyFacts set={own.identity_keys} />

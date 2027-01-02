@@ -119,6 +119,11 @@ const AGE_WARN_CHECKS: u32 = 3;
 /// [`PAUSE_MAX`].
 const PAUSE: Duration = Duration::from_millis(50);
 const PAUSE_MAX: Duration = Duration::from_secs(1);
+/// How far past the caller's own clock a mark's time counts. Without a bound a
+/// service that once said year 3000 would pin its set until then. A caller
+/// whose clock is this far behind refuses every new token anyway, as issued
+/// in the future.
+const MARK_AHEAD_MAX_SECS: u64 = 300;
 /// The longest a request that names an unknown key waits between tries, all
 /// of them together. Someone is signing in, and the next check is soon.
 const REQUEST_PAUSES_MAX: Duration = Duration::from_millis(250);
@@ -380,11 +385,15 @@ struct Failed {
 }
 
 impl Mark {
-    fn parse(text: &str) -> Option<Mark> {
+    /// `now` is the caller's clock: see [`MARK_AHEAD_MAX_SECS`].
+    fn parse(text: &str, now: u64) -> Option<Mark> {
         let (changes, as_of) = text.trim().split_once(' ')?;
         Some(Mark {
             changes: changes.parse().ok()?,
-            as_of: as_of.parse().ok()?,
+            as_of: as_of
+                .parse::<u64>()
+                .ok()?
+                .min(now.saturating_add(MARK_AHEAD_MAX_SECS)),
         })
     }
 
@@ -504,7 +513,7 @@ impl KeySetClient {
         if let Ok((jwks, text)) = usable_set(copy.as_bytes()) {
             let mark = serde_json::from_str::<Value>(copy)
                 .ok()
-                .and_then(|v| Mark::parse(v.get(COPY_MARK)?.as_str()?));
+                .and_then(|v| Mark::parse(v.get(COPY_MARK)?.as_str()?, (self.now)()));
             let mut held = self.held_mut();
             held.jwks = Some(Arc::new(jwks));
             held.text = text;
@@ -617,8 +626,8 @@ impl KeySetClient {
                 .map(|(_, v)| v.clone())
         };
         let tag = header("etag");
-        let mark =
-            header(KEY_SET_MARK_HEADER).and_then(|v| Mark::parse(std::str::from_utf8(&v).ok()?));
+        let mark = header(KEY_SET_MARK_HEADER)
+            .and_then(|v| Mark::parse(std::str::from_utf8(&v).ok()?, at));
         // The same tag with a whole set comes from behind a proxy that does
         // not pass the condition on.
         if known.is_some() && (answer.status == 304 || answer.status == 200 && known == tag) {
@@ -786,8 +795,9 @@ impl KeySetClient {
     /// runs: a check on the short period, a full read on the long one. Never
     /// returns. Begin it after the boot's own read.
     ///
-    /// Nothing ends the following, a panic included: it is logged, shows as
-    /// the last error, and the following begins again after one check period.
+    /// Nothing ends the checks or the storing, a panic included: it is logged,
+    /// and the one that ended begins again after one check period. Neither
+    /// stops the other. One that ended the checks shows as the last error.
     /// The caller does not exit instead, as the identity service does when
     /// its own following ends: what broke here may be an answer every caller
     /// gets, and all of them would go down together, again at each start.
@@ -795,25 +805,47 @@ impl KeySetClient {
         if let Some(note) = self.limits.timeout_note() {
             eprintln!("{}: {note}", self.who);
         }
+        let (checks, stores) = (self.clone(), self.clone());
+        tokio::join!(
+            self.keep_going("following", move |again| {
+                let client = checks.clone();
+                async move {
+                    if again {
+                        let at = (client.now)();
+                        client.held_mut().failed = Some((FaultClass::Broken, at));
+                    }
+                    client.follow_service().await
+                }
+            }),
+            self.keep_going("storing", move |_| {
+                let client = stores.clone();
+                async move { client.follow_store().await }
+            }),
+        );
+    }
+
+    /// Run `job` in a task of its own, and again one check period after it
+    /// ends. It is told whether it ended before. The task ends with this
+    /// future.
+    async fn keep_going<F>(&self, what: &str, job: impl Fn(bool) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut again = false;
         loop {
-            let (checks, stores) = (self.clone(), self.clone());
-            // Both end with this future.
-            let mut both = tokio::task::JoinSet::new();
-            both.spawn(async move { checks.follow_service().await });
-            both.spawn(async move { stores.follow_store().await });
-            let why = match both.join_next().await {
+            let mut task = tokio::task::JoinSet::new();
+            task.spawn(job(again));
+            let why = match task.join_next().await {
                 Some(Err(e)) => e.to_string(),
                 _ => "it returned".to_string(),
             };
-            drop(both);
+            again = true;
             let wait = self.check_every();
             eprintln!(
-                "{}: ERROR: following the identity service's keys stopped ({why}). It begins \
-                 again in {wait:?}",
+                "{}: ERROR: {what} the identity service's keys stopped ({why}). It begins again \
+                 in {wait:?}",
                 self.who
             );
-            let at = (self.now)();
-            self.held_mut().failed = Some((FaultClass::Broken, at));
             tokio::time::sleep(wait).await;
         }
     }

@@ -385,6 +385,56 @@ async fn a_store_that_hangs_holds_up_no_check() {
     until("the retired key is gone", || !has(&c, 1)).await;
 }
 
+/// A store that panics at each write.
+struct Broken;
+
+#[async_trait::async_trait]
+impl KeepSet for Broken {
+    async fn keep(&self, _: &str, _: &str, _: u64) -> Result<(), StoreFault> {
+        panic!("a broken store")
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_always_panics_stops_no_check() {
+    let s = Service::start(&[1, 2], Tags::Kept).await;
+    let c = s.client(NEVER);
+    // To be stored, so the first write comes before the first check.
+    c.refresh().await.unwrap();
+    let c = follow(c.keeping(Arc::new(Broken)));
+    s.state().answered.clear();
+    // Many periods, each with a store that broke again.
+    until("the checks", || s.state().answered.len() > 5).await;
+    s.state().seeds = vec![2];
+    until("the retired key is gone", || !has(&c, 1)).await;
+    assert_eq!(c.health().json()["last_error"], Value::Null);
+}
+
+/// The service once says a time far ahead. That holds the set until the
+/// bound has passed and not for good.
+#[tokio::test]
+async fn a_mark_from_the_far_future_does_not_pin_the_set() {
+    const MOST: &str = "18446744073709551615 18446744073709551615";
+    let s = Service::start(&[], Tags::Kept).await;
+    let now = Arc::new(AtomicU64::new(1000));
+    let clock = now.clone();
+    let c = KeySetClient::new(
+        "test",
+        DoorUrl::parse(&s.1).unwrap(),
+        limits(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    );
+    s.state().replicas = vec![(vec![1], MOST)];
+    c.refresh().await.unwrap();
+    s.state().replicas = vec![(vec![2], "3 1360")];
+    now.store(1360, Ordering::SeqCst);
+    c.refresh().await.expect_err("within the bound");
+    assert!(has(&c, 1));
+    s.state().replicas = vec![(vec![2], "3 1361")];
+    c.refresh().await.unwrap();
+    assert!(has(&c, 2) && !has(&c, 1));
+}
+
 #[tokio::test]
 async fn a_store_that_hangs_holds_a_request_no_longer_than_one_read_may_take() {
     let s = Service::start(&[1], Tags::Kept).await;
@@ -629,7 +679,7 @@ async fn a_wait_past_the_clocks_range_is_an_error_and_the_checks_go_on() {
     }
     until("the retired key is gone", || !has(&c, 1)).await;
     // Nor do the largest numbers a mark can have.
-    let most = Mark::parse(&format!("{0} {0}", u64::MAX)).unwrap();
+    let most = Mark::parse(&format!("{0} {0}", u64::MAX), u64::MAX).unwrap();
     assert!(!most.behind(most, u64::MAX));
 }
 

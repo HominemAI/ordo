@@ -19,7 +19,9 @@ use ordo_identity::deployment_token::DeploymentTokenError;
 use ordo_identity::AuthError;
 use ordo_pool::PoolError;
 
-use crate::config::{CLIENT_ORIGINS_ENV, DEPLOYMENT_ENV, SESSION_IDLE_ENV, SESSION_MAX_ENV};
+use crate::config::{
+    CLIENT_ORIGINS_ENV, DEPLOYMENT_ENV, KEY_MAX_AGE_SECS_ENV, SESSION_IDLE_ENV, SESSION_MAX_ENV,
+};
 
 /// The cause a setting refusal keeps.
 pub type Cause = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -182,6 +184,10 @@ pub enum IdentityError {
     TargetRefused(String),
     /// The request body or a field in it is malformed.
     BadRequest(String),
+    /// This replica has not read its signing keys from the database for
+    /// longer than `ORDO_IDENTITY_KEY_MAX_AGE_SECS`, so one it holds may be
+    /// retired: it publishes and signs nothing until it reads them.
+    KeysNotRead { age_secs: u64, limit_secs: u64 },
     /// Something that should not happen; the log has the detail.
     Internal(String),
 }
@@ -221,7 +227,7 @@ impl IdentityError {
         match self {
             IdentityError::Store(e) => e.class(),
             IdentityError::Passkey(AuthError::StoreUnavailable(e)) => e.class(),
-            IdentityError::Throttled { .. } => FaultClass::Busy,
+            IdentityError::Throttled { .. } | IdentityError::KeysNotRead { .. } => FaultClass::Busy,
             IdentityError::Internal(_) => FaultClass::Broken,
             _ => FaultClass::Refused,
         }
@@ -235,6 +241,7 @@ impl IdentityError {
             IdentityError::SessionEnded(SessionEnd::Absolute { .. }) => Some(SESSION_MAX_ENV),
             IdentityError::WrongAudience { .. } => Some(DEPLOYMENT_ENV),
             IdentityError::OriginRefused => Some(CLIENT_ORIGINS_ENV),
+            IdentityError::KeysNotRead { .. } => Some(KEY_MAX_AGE_SECS_ENV),
             _ => None,
         }
     }
@@ -296,6 +303,7 @@ impl IdentityError {
             IdentityError::SubjectRefused => "invalid_grant",
             IdentityError::TargetRefused(_) => "invalid_target",
             IdentityError::BadRequest(_) => "bad_request",
+            IdentityError::KeysNotRead { .. } => "signing_keys_not_read",
             IdentityError::Internal(_) => "internal",
         }
     }
@@ -334,6 +342,7 @@ impl IdentityError {
             IdentityError::UnknownDeployment(_) => StatusCode::NOT_FOUND,
             IdentityError::ReturnRefused => StatusCode::BAD_REQUEST,
             IdentityError::Throttled { .. } => StatusCode::TOO_MANY_REQUESTS,
+            IdentityError::KeysNotRead { .. } => StatusCode::SERVICE_UNAVAILABLE,
             IdentityError::LastAdmin | IdentityError::NameTaken(_) | IdentityError::LastPasskey => {
                 StatusCode::CONFLICT
             }
@@ -406,6 +415,16 @@ impl fmt::Display for IdentityError {
             IdentityError::Throttled { retry_after_secs } => {
                 write!(f, "too many tries; try again in {retry_after_secs} seconds")
             }
+            IdentityError::KeysNotRead {
+                age_secs,
+                limit_secs,
+            } => write!(
+                f,
+                "this replica last read its signing keys from the database {age_secs} seconds \
+                 ago, and {KEY_MAX_AGE_SECS_ENV} allows {limit_secs}. One it holds may be \
+                 retired, so it publishes and signs nothing until it reads them again. Check \
+                 that it reaches the identity database"
+            ),
             IdentityError::MustEnrolPasskey => f.write_str(
                 "a recovery code signed you in; enrol a new passkey before anything else",
             ),

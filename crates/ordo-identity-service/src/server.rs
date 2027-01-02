@@ -10,6 +10,7 @@
 //! secret in the body and no `Origin`. The console and machines call the
 //! admin routes with a deployment token as the bearer.
 
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -54,6 +55,27 @@ pub const FIRST_INVITE_FILE: &str = "first-invite";
 /// The API answers JSON and is never framed or scripted. The page sets
 /// its own, [`crate::page::PAGE_CSP`], on its own routes.
 const CSP: &str = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+/// Serve until `served` ends. `jobs` run beside it for as long as it does, so
+/// one that ends, by a panic above all, ends the serving too: the process
+/// exits with the reason, and what runs it starts it again. A service that
+/// went on without following its keys would sign with a retired one.
+async fn serve_with(
+    served: impl std::future::Future<Output = std::io::Result<()>>,
+    mut jobs: tokio::task::JoinSet<()>,
+) -> Result<(), IdentityError> {
+    tokio::select! {
+        served = served => {
+            served.map_err(|e| IdentityError::Internal(format!("the server stopped: {e}")))
+        }
+        Some(ended) = jobs.join_next() => {
+            let why = ended.map_or_else(|e| e.to_string(), |()| "it returned".to_string());
+            Err(IdentityError::Internal(format!(
+                "a job that runs as long as the service ended ({why}), so it stops serving"
+            )))
+        }
+    }
+}
 
 /// What a test may change about boot.
 #[derive(Clone)]
@@ -139,6 +161,7 @@ impl Service {
             loaded.key,
             cfg.key_rotate_days,
             cfg.token_secs,
+            (cfg.key_max_age_secs > 0).then(|| Duration::from_secs(cfg.key_max_age_secs)),
             now,
         )
         .await?;
@@ -362,6 +385,13 @@ impl Service {
         Ok(())
     }
 
+    /// Follow the signing keys in the database for as long as the service
+    /// runs ([`KeyRing::follow`]).
+    pub async fn follow_keys(&self) {
+        let every = Duration::from_secs(self.0.cfg.key_reread_secs);
+        self.0.keys.follow(self.0.store.pool(), every).await
+    }
+
     /// The routes, inside CORS and strict headers: at the root, and under
     /// the base path too when one is set (`ORDO_IDENTITY_BASE_PATH`), so
     /// the console can pass browsers through on its own origin while the
@@ -382,7 +412,7 @@ impl Service {
     }
 
     /// Run the first start, then listen and serve until interrupted,
-    /// ticking every minute.
+    /// ticking every minute and following the signing keys.
     pub async fn serve(self) -> Result<(), IdentityError> {
         self.first_start().await?;
         let addr = self.0.cfg.listen;
@@ -424,7 +454,8 @@ impl Service {
             }
         }
         let ticker = self.clone();
-        let tick = tokio::spawn(async move {
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn(async move {
             let mut every = tokio::time::interval(Duration::from_secs(TICK_SECS));
             loop {
                 every.tick().await;
@@ -433,16 +464,15 @@ impl Service {
                 }
             }
         });
+        let follower = self.clone();
+        jobs.spawn(async move { follower.follow_keys().await });
         let served = axum::serve(
             listener,
             self.router()
                 .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(stop_signal())
-        .await
-        .map_err(|e| IdentityError::Internal(format!("the server stopped: {e}")));
-        tick.abort();
-        served
+        .with_graceful_shutdown(stop_signal());
+        serve_with(served.into_future(), jobs).await
     }
 
     /// `__Host-` over https at the root. Under a base path the cookie is
@@ -711,5 +741,19 @@ async fn stop_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_job_that_ends_stops_the_serving() {
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn(std::future::pending());
+        jobs.spawn(async { panic!("the follower broke") });
+        let e = serve_with(std::future::pending(), jobs).await.unwrap_err();
+        assert!(e.to_string().contains("so it stops serving"), "{e}");
     }
 }

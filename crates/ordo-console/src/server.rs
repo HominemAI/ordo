@@ -942,7 +942,7 @@ async fn own_health(
     let keys = c.0.identity.key_set_health().without_address();
     Ok(Reply::json(json!({
         "identity_keys": keys.json(),
-        "warnings": keys.warning().into_iter().collect::<Vec<_>>(),
+        "warnings": keys.warnings(),
     })))
 }
 

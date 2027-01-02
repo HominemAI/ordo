@@ -8,6 +8,10 @@
 use ordo_fault::FaultClass;
 use serde_json::{json, Value};
 
+/// What to look at when the set cannot be stored. Only the door stores one, in
+/// its deployment's database.
+const STORE_SETTING: &str = "ORDO_PG_HOST";
+
 /// The set held, as [`crate::KeySetClient::health`] found it.
 #[derive(Debug, Clone)]
 pub struct KeySetHealth {
@@ -22,6 +26,7 @@ pub struct KeySetHealth {
     pub(crate) stored_at: Option<u64>,
     pub(crate) now: u64,
     pub(crate) failed: Option<(FaultClass, u64)>,
+    pub(crate) store_failed: Option<(FaultClass, u64)>,
     pub(crate) warn_after_secs: u64,
     pub(crate) setting: &'static str,
 }
@@ -46,6 +51,9 @@ impl KeySetHealth {
     }
 
     pub fn json(&self) -> Value {
+        let error = |failed: Option<(FaultClass, u64)>| {
+            failed.map(|(class, at)| json!({ "class": class.as_str(), "at": at }))
+        };
         let mut v = json!({
             "keys": self.keys,
             // The service's count of keys made and retired. `null` from a
@@ -54,10 +62,8 @@ impl KeySetHealth {
             "age_secs": self.age_secs(),
             "last_check_worked_at": self.confirmed_at,
             "stored_copy_from": self.stored_at,
-            "last_error": self.failed.map(|(class, at)| json!({
-                "class": class.as_str(),
-                "at": at,
-            })),
+            "last_error": error(self.failed),
+            "store_last_error": error(self.store_failed),
             "warn_after_secs": self.warn_after_secs,
             "setting": self.setting,
         });
@@ -67,10 +73,32 @@ impl KeySetHealth {
         v
     }
 
-    /// The entry for a health page's `warnings`, while the set is
+    /// The entries for a health page's `warnings`.
+    pub fn warnings(&self) -> Vec<Value> {
+        self.warning().into_iter().chain(self.unstored()).collect()
+    }
+
+    /// The set held is not in the store, so the next start would begin with
+    /// the one before, or with none.
+    fn unstored(&self) -> Option<Value> {
+        let (class, at) = self.store_failed?;
+        Some(json!({
+            "setting": STORE_SETTING,
+            "value": "",
+            "since": utc(at),
+            "message": format!(
+                "{} could not store the identity service's keys (last error: {class}). It goes \
+                 on with the ones it holds. If it starts while the service is down, it begins \
+                 with the older copy. Check its database, and its log for the reason",
+                self.who
+            ),
+        }))
+    }
+
+    /// The entry about its age, while the set is
     /// [`KeySetHealth::old`]. Its words stay the same while the cause does,
     /// so a page that reads it again has nothing new to announce.
-    pub fn warning(&self) -> Option<Value> {
+    pub(crate) fn warning(&self) -> Option<Value> {
         if !self.old() {
             return None;
         }

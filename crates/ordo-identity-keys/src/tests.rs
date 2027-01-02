@@ -385,12 +385,14 @@ async fn a_store_that_hangs_holds_up_no_check() {
     until("the retired key is gone", || !has(&c, 1)).await;
 }
 
-/// A store that panics at each write.
-struct Broken;
+/// A store that panics at each write, and how many there were.
+#[derive(Default)]
+struct Broken(AtomicU64);
 
 #[async_trait::async_trait]
 impl KeepSet for Broken {
     async fn keep(&self, _: &str, _: &str, _: u64) -> Result<(), StoreFault> {
+        self.0.fetch_add(1, Ordering::SeqCst);
         panic!("a broken store")
     }
 }
@@ -401,22 +403,29 @@ async fn a_store_that_always_panics_stops_no_check() {
     let c = s.client(NEVER);
     // To be stored, so the first write comes before the first check.
     c.refresh().await.unwrap();
-    let c = follow(c.keeping(Arc::new(Broken)));
+    let store = Arc::new(Broken::default());
+    let c = follow(c.keeping(store.clone()));
     s.state().answered.clear();
     // Many periods, each with a store that broke again.
     until("the checks", || s.state().answered.len() > 5).await;
     s.state().seeds = vec![2];
     until("the retired key is gone", || !has(&c, 1)).await;
-    assert_eq!(c.health().json()["last_error"], Value::Null);
+    until("it broke again", || store.0.load(Ordering::SeqCst) > 1).await;
+    let h = c.health();
+    assert_eq!(h.json()["last_error"], Value::Null);
+    assert_eq!(h.json()["store_last_error"]["class"], "broken");
+    let said = h.warnings();
+    assert_eq!(said.len(), 1);
+    let said = said[0]["message"].as_str().unwrap();
+    assert!(said.contains("could not store"), "{said}");
 }
 
-/// The service once says a time far ahead. That holds the set until the
-/// bound has passed and not for good.
+/// The times compared are the service's: a caller whose clock is 1000 s
+/// behind refuses an older set as any other does.
 #[tokio::test]
-async fn a_mark_from_the_far_future_does_not_pin_the_set() {
-    const MOST: &str = "18446744073709551615 18446744073709551615";
+async fn a_slow_clock_takes_no_older_set() {
     let s = Service::start(&[], Tags::Kept).await;
-    let now = Arc::new(AtomicU64::new(1000));
+    let now = Arc::new(AtomicU64::new(0));
     let clock = now.clone();
     let c = KeySetClient::new(
         "test",
@@ -424,14 +433,12 @@ async fn a_mark_from_the_far_future_does_not_pin_the_set() {
         limits(),
         Arc::new(move || clock.load(Ordering::SeqCst)),
     );
-    s.state().replicas = vec![(vec![1], MOST)];
+    s.state().replicas = vec![(vec![2], "3 1000")];
     c.refresh().await.unwrap();
-    s.state().replicas = vec![(vec![2], "3 1360")];
-    now.store(1360, Ordering::SeqCst);
-    c.refresh().await.expect_err("within the bound");
-    assert!(has(&c, 1));
-    s.state().replicas = vec![(vec![2], "3 1361")];
-    c.refresh().await.unwrap();
+    now.store(70, Ordering::SeqCst);
+    s.state().replicas = vec![(vec![1, 2], "2 990")];
+    let e = c.check().await.unwrap_err();
+    assert!(e.to_string().contains("older key set"), "{e}");
     assert!(has(&c, 2) && !has(&c, 1));
 }
 
@@ -521,9 +528,11 @@ async fn a_copy_that_was_not_stored_is_stored_at_the_next_check_and_then_left() 
     let e = c.refresh().await.unwrap_err();
     assert!(matches!(e, KeySetError::Store(_)), "{e}");
     assert!(has(&c, 1), "held all the same");
+    assert_eq!(c.health().warnings().len(), 1);
     for _ in 0..3 {
         c.check().await.unwrap();
     }
+    assert!(c.health().warnings().is_empty());
     assert_eq!(copy.0.lock().unwrap().len(), 2);
 }
 
@@ -679,7 +688,7 @@ async fn a_wait_past_the_clocks_range_is_an_error_and_the_checks_go_on() {
     }
     until("the retired key is gone", || !has(&c, 1)).await;
     // Nor do the largest numbers a mark can have.
-    let most = Mark::parse(&format!("{0} {0}", u64::MAX), u64::MAX).unwrap();
+    let most = Mark::parse(&format!("{0} {0}", u64::MAX)).unwrap();
     assert!(!most.behind(most, u64::MAX));
 }
 

@@ -119,11 +119,6 @@ const AGE_WARN_CHECKS: u32 = 3;
 /// [`PAUSE_MAX`].
 const PAUSE: Duration = Duration::from_millis(50);
 const PAUSE_MAX: Duration = Duration::from_secs(1);
-/// How far past the caller's own clock a mark's time counts. Without a bound a
-/// service that once said year 3000 would pin its set until then. A caller
-/// whose clock is this far behind refuses every new token anyway, as issued
-/// in the future.
-const MARK_AHEAD_MAX_SECS: u64 = 300;
 /// The longest a request that names an unknown key waits between tries, all
 /// of them together. Someone is signing in, and the next check is soon.
 const REQUEST_PAUSES_MAX: Duration = Duration::from_millis(250);
@@ -385,20 +380,19 @@ struct Failed {
 }
 
 impl Mark {
-    /// `now` is the caller's clock: see [`MARK_AHEAD_MAX_SECS`].
-    fn parse(text: &str, now: u64) -> Option<Mark> {
+    fn parse(text: &str) -> Option<Mark> {
         let (changes, as_of) = text.trim().split_once(' ')?;
         Some(Mark {
             changes: changes.parse().ok()?,
-            as_of: as_of
-                .parse::<u64>()
-                .ok()?
-                .min(now.saturating_add(MARK_AHEAD_MAX_SECS)),
+            as_of: as_of.parse().ok()?,
         })
     }
 
     /// Is a set with this mark from before the one with `held`? Not when it
-    /// was read more than `restored_after` seconds later.
+    /// was read more than `restored_after` seconds later. Both times are the
+    /// service's own and never the caller's clock. One far ahead holds its set
+    /// until then, which shows as the age warning: the service is trusted for
+    /// the keys themselves.
     fn behind(self, held: Mark, restored_after: u64) -> bool {
         self.changes < held.changes && self.as_of <= held.as_of.saturating_add(restored_after)
     }
@@ -447,6 +441,8 @@ struct Held {
     confirmed: bool,
     /// The last read that failed: its class, and when.
     failed: Option<(FaultClass, u64)>,
+    /// The same of the last write to the copy, `None` once one works.
+    store_failed: Option<(FaultClass, u64)>,
     /// When an unknown `kid` may cause a read again.
     kid_read_from: u64,
 }
@@ -513,7 +509,7 @@ impl KeySetClient {
         if let Ok((jwks, text)) = usable_set(copy.as_bytes()) {
             let mark = serde_json::from_str::<Value>(copy)
                 .ok()
-                .and_then(|v| Mark::parse(v.get(COPY_MARK)?.as_str()?, (self.now)()));
+                .and_then(|v| Mark::parse(v.get(COPY_MARK)?.as_str()?));
             let mut held = self.held_mut();
             held.jwks = Some(Arc::new(jwks));
             held.text = text;
@@ -626,8 +622,8 @@ impl KeySetClient {
                 .map(|(_, v)| v.clone())
         };
         let tag = header("etag");
-        let mark = header(KEY_SET_MARK_HEADER)
-            .and_then(|v| Mark::parse(std::str::from_utf8(&v).ok()?, at));
+        let mark =
+            header(KEY_SET_MARK_HEADER).and_then(|v| Mark::parse(std::str::from_utf8(&v).ok()?));
         // The same tag with a whole set comes from behind a proxy that does
         // not pass the condition on.
         if known.is_some() && (answer.status == 304 || answer.status == 200 && known == tag) {
@@ -696,6 +692,13 @@ impl KeySetClient {
     /// Store the set held, if the copy lacks it. One that fails is tried
     /// again with the next set or the next check.
     async fn store(&self) -> Result<(), KeySetError> {
+        let stored = self.store_held().await;
+        let failed = stored.as_ref().err().map(|e| (e.class(), (self.now)()));
+        self.held_mut().store_failed = failed;
+        stored
+    }
+
+    async fn store_held(&self) -> Result<(), KeySetError> {
         let Some(copy) = &self.copy else {
             return Ok(());
         };
@@ -786,6 +789,7 @@ impl KeySetClient {
             stored_at: (held.jwks.is_some() && !held.confirmed).then_some(held.confirmed_at),
             now: (self.now)(),
             failed: held.failed,
+            store_failed: held.store_failed,
             warn_after_secs: self.limits.warn_after_secs(),
             setting: self.limits.age_warn_setting,
         }
@@ -797,7 +801,7 @@ impl KeySetClient {
     ///
     /// Nothing ends the checks or the storing, a panic included: it is logged,
     /// and the one that ended begins again after one check period. Neither
-    /// stops the other. One that ended the checks shows as the last error.
+    /// stops the other. Each shows as the last error of its own.
     /// The caller does not exit instead, as the identity service does when
     /// its own following ends: what broke here may be an answer every caller
     /// gets, and all of them would go down together, again at each start.
@@ -817,9 +821,15 @@ impl KeySetClient {
                     client.follow_service().await
                 }
             }),
-            self.keep_going("storing", move |_| {
+            self.keep_going("storing", move |again| {
                 let client = stores.clone();
-                async move { client.follow_store().await }
+                async move {
+                    if again {
+                        let at = (client.now)();
+                        client.held_mut().store_failed = Some((FaultClass::Broken, at));
+                    }
+                    client.follow_store().await
+                }
             }),
         );
     }

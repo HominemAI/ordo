@@ -121,14 +121,7 @@ fn door_at(url: &str, check: Duration) -> KeySetClient {
             max_bytes: 64 * 1024,
             max_bytes_setting: "",
         },
-        // The marks are by the database's clock, and the door bounds how far
-        // ahead of its own they may be.
-        Arc::new(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        }),
+        Arc::new(|| START),
     )
 }
 

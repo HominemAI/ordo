@@ -1006,7 +1006,7 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
     // A door cut off from the identity service accepts a key retired since.
     // It serves on by design, so this too is nothing on `/health/ready`.
     let key_set = state.identity_keys.as_ref().and_then(|k| k.health());
-    let old_keys = key_set.as_ref().and_then(|k| k.warning());
+    let key_warnings = key_set.as_ref().map(|k| k.warnings());
     let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none() && jobs_ok;
     (
         StatusCode::OK,
@@ -1036,7 +1036,7 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
                 .warnings
                 .iter()
                 .map(|w| w.json())
-                .chain(old_keys)
+                .chain(key_warnings.into_iter().flatten())
                 .collect::<Vec<_>>(),
             // The set the door verifies deployment tokens with. `null` with
             // no identity service.

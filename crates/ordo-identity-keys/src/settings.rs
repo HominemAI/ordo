@@ -63,6 +63,34 @@ pub fn service_url(text: &str, plain_ok: bool, who: &str) -> Result<DoorUrl, Set
     Ok(url)
 }
 
+/// Where `who` reaches the identity service: [`URL_ENV`] and
+/// [`PLAIN_HTTP_ENV`], through `get`. `Ok(None)` when the first is unset.
+pub fn service_url_from(
+    get: &dyn Fn(&str) -> Option<String>,
+    who: &str,
+) -> Result<Option<DoorUrl>, SettingRefused> {
+    let Some(url_text) = set(get, URL_ENV) else {
+        return Ok(None);
+    };
+    // The one on/off reader (AGENTS.md rule 9).
+    let plain_ok =
+        ordo_env::switch_from(set(get, PLAIN_HTTP_ENV).as_deref(), false).map_err(|e| {
+            SettingRefused {
+                setting: PLAIN_HTTP_ENV,
+                problem: "is not on or off".into(),
+                fix: format!("{PLAIN_HTTP_ENV}: {e}"),
+            }
+        })?;
+    service_url(&url_text, plain_ok, who).map(Some)
+}
+
+/// A setting's value, when it says something.
+fn set(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    get(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// What it takes to verify the identity service's tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentitySettings {
@@ -81,25 +109,10 @@ impl IdentitySettings {
         who: &str,
         handle: &str,
     ) -> Result<Option<IdentitySettings>, SettingRefused> {
-        let set = |k: &str| {
-            get(k)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let Some(url_text) = set(URL_ENV) else {
+        let Some(url) = service_url_from(get, who)? else {
             return Ok(None);
         };
-        // The one on/off reader (AGENTS.md rule 9).
-        let plain_ok =
-            ordo_env::switch_from(set(PLAIN_HTTP_ENV).as_deref(), false).map_err(|e| {
-                SettingRefused {
-                    setting: PLAIN_HTTP_ENV,
-                    problem: "is not on or off".into(),
-                    fix: format!("{PLAIN_HTTP_ENV}: {e}"),
-                }
-            })?;
-        let url = service_url(&url_text, plain_ok, who)?;
-        let issuer_text = set(ISSUER_ENV).ok_or_else(|| SettingRefused {
+        let issuer_text = set(get, ISSUER_ENV).ok_or_else(|| SettingRefused {
             setting: ISSUER_ENV,
             problem: format!("is unset, and {URL_ENV} is set"),
             fix: format!(
@@ -116,7 +129,7 @@ impl IdentitySettings {
                  https://console.example.com:8082"
             ),
         })?;
-        let named = set(DEPLOYMENT_ENV).unwrap_or_else(|| handle.to_string());
+        let named = set(get, DEPLOYMENT_ENV).unwrap_or_else(|| handle.to_string());
         if !valid_handle(&named) {
             return Err(SettingRefused {
                 setting: DEPLOYMENT_ENV,

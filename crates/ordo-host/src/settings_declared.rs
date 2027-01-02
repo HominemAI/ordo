@@ -359,6 +359,20 @@ pub const IDENTITY_UNKNOWN_KEY_GAP: Number = Number::new(
 )
 .at_least(10)
 .at_most(3_600);
+pub const IDENTITY_KEY_RESTORED: Number = Number::new(
+    "ORDO_IDENTITY_KEY_RESTORED_SECS",
+    Unit::Secs,
+    ordo_signin::identity_keys::RESTORED_AFTER_SECS,
+)
+.at_least(ordo_signin::identity_keys::RESTORED_AFTER_SECS_MIN)
+.at_most(ordo_signin::identity_keys::RESTORED_AFTER_SECS_MAX);
+pub const IDENTITY_KEY_TRIES: Number = Number::new(
+    "ORDO_IDENTITY_KEY_TRIES",
+    Unit::Count,
+    ordo_signin::identity_keys::TRIES,
+)
+.at_least(ordo_signin::identity_keys::TRIES_MIN)
+.at_most(ordo_signin::identity_keys::TRIES_MAX);
 pub const IDENTITY_FETCH_TIMEOUT: Number = Number::new(
     ordo_signin::identity_keys::FETCH_TIMEOUT_ENV,
     Unit::Secs,
@@ -471,6 +485,8 @@ pub static NUMBERS: &[Number] = &[
     IDENTITY_REFRESH,
     IDENTITY_KEY_CHECK,
     IDENTITY_UNKNOWN_KEY_GAP,
+    IDENTITY_KEY_RESTORED,
+    IDENTITY_KEY_TRIES,
     IDENTITY_FETCH_TIMEOUT,
     IDENTITY_KEY_SET_MAX,
     PROMOTION_MAX_ANSWER,

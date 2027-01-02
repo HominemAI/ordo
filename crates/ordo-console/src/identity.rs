@@ -55,6 +55,8 @@ use ordo_identity::jose::JoseError;
 use ordo_identity::origin::Origin;
 use ordo_identity_keys::{
     KeySetClient, KeySetLimits, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN,
+    RESTORED_AFTER_SECS, RESTORED_AFTER_SECS_MAX, RESTORED_AFTER_SECS_MIN, TRIES, TRIES_MAX,
+    TRIES_MIN,
 };
 pub use ordo_identity_keys::{DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV, URL_ENV};
 use serde_json::Value;
@@ -125,6 +127,25 @@ pub const UNKNOWN_KID_GAP_SECS: Bounds = Bounds {
     min: 10,
     max: 3600,
 };
+/// How much later than the set held a set that counts fewer changes must
+/// have been read, to be taken as a restored database's.
+pub const KEY_RESTORED_ENV: &str = "ORDO_CONSOLE_IDENTITY_KEY_RESTORED_SECS";
+/// [`KEY_RESTORED_ENV`]: 60 seconds, 10 to 3600. It must stay above any step
+/// back of the service's database's clock ([`RESTORED_AFTER_SECS`]).
+pub const KEY_RESTORED_SECS: Bounds = Bounds {
+    default: RESTORED_AFTER_SECS,
+    min: RESTORED_AFTER_SECS_MIN,
+    max: RESTORED_AFTER_SECS_MAX,
+};
+/// How many times one read of the key set asks when a replica that is behind
+/// or busy answered.
+pub const KEY_TRIES_ENV: &str = "ORDO_CONSOLE_IDENTITY_KEY_TRIES";
+/// [`KEY_TRIES_ENV`]: 4, 1 to 10.
+pub const KEY_TRIES: Bounds = Bounds {
+    default: TRIES,
+    min: TRIES_MIN,
+    max: TRIES_MAX,
+};
 /// How long one key fetch or one management call may take.
 pub const CALL_TIMEOUT_ENV: &str = "ORDO_CONSOLE_IDENTITY_CALL_TIMEOUT_SECS";
 /// [`CALL_TIMEOUT_ENV`]: 5 seconds, 1 to 60. A fetch blocks a sign-in, so
@@ -163,6 +184,8 @@ pub struct IdentityLimits {
     pub refresh: Duration,
     pub key_check: Duration,
     pub unknown_kid_gap_secs: u64,
+    pub key_restored_secs: u64,
+    pub key_tries: u64,
 }
 
 impl Default for IdentityLimits {
@@ -176,6 +199,8 @@ impl Default for IdentityLimits {
             refresh: Duration::from_secs(REFRESH_SECS.default),
             key_check: Duration::from_secs(KEY_CHECK_SECS.default),
             unknown_kid_gap_secs: UNKNOWN_KID_GAP_SECS.default,
+            key_restored_secs: KEY_RESTORED_SECS.default,
+            key_tries: KEY_TRIES.default,
         }
     }
 }
@@ -207,6 +232,8 @@ impl IdentityLimits {
                 UNKNOWN_KID_GAP_SECS,
                 "seconds",
             )?,
+            key_restored_secs: bounded(get, KEY_RESTORED_ENV, KEY_RESTORED_SECS, "seconds")?,
+            key_tries: bounded(get, KEY_TRIES_ENV, KEY_TRIES, "calls")?,
         })
     }
 }
@@ -218,6 +245,8 @@ impl IdentityLimits {
             refresh: self.refresh,
             check: self.key_check,
             unknown_kid_gap_secs: self.unknown_kid_gap_secs,
+            restored_after_secs: self.key_restored_secs,
+            tries: self.key_tries,
             timeout: self.call_timeout,
             timeout_setting: CALL_TIMEOUT_ENV,
             max_bytes: self.key_set_max_bytes,
@@ -722,6 +751,7 @@ mod tests {
         assert_eq!(l.refresh, Duration::from_secs(600));
         assert_eq!(l.key_check, Duration::from_secs(10));
         assert_eq!(l.unknown_kid_gap_secs, 60);
+        assert_eq!((l.key_restored_secs, l.key_tries), (60, 4));
         let l = IdentitySettings::from_vars(
             &identity_vars(&[
                 (CALL_TIMEOUT_ENV, "9"),
@@ -732,6 +762,8 @@ mod tests {
                 (REFRESH_ENV, "120"),
                 (KEY_CHECK_ENV, "3"),
                 (UNKNOWN_KID_GAP_ENV, "15"),
+                (KEY_RESTORED_ENV, "90"),
+                (KEY_TRIES_ENV, "2"),
             ]),
             "main",
         )
@@ -745,6 +777,7 @@ mod tests {
         assert_eq!(l.refresh, Duration::from_secs(120));
         assert_eq!(l.key_check, Duration::from_secs(3));
         assert_eq!(l.unknown_kid_gap_secs, 15);
+        assert_eq!((l.key_restored_secs, l.key_tries), (90, 2));
     }
 
     #[test]
@@ -773,6 +806,8 @@ mod tests {
             (REFRESH_ENV, "59", "86401", "from 60 to 86400"),
             (KEY_CHECK_ENV, "0", "601", "from 1 to 600"),
             (UNKNOWN_KID_GAP_ENV, "9", "3601", "from 10 to 3600"),
+            (KEY_RESTORED_ENV, "9", "3601", "from 10 to 3600"),
+            (KEY_TRIES_ENV, "0", "11", "from 1 to 10"),
         ] {
             for bad in [below, above, "soon"] {
                 let r = IdentitySettings::from_vars(&identity_vars(&[(name, bad)]), "main");

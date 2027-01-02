@@ -311,7 +311,12 @@ A replica that is behind cannot take a door back to a retired key. Each
 answer counts the changes the keys had (the header `ordo-key-set`). A door
 that gets a lower count than it holds keeps its set and asks again at once.
 After you restore the service's database from a backup, the count may be
-lower for good: doors take the restored keys within about 2 minutes.
+lower for good. A door takes the restored keys once the service read them
+more than 60 s after the set the door holds
+(`ORDO_IDENTITY_KEY_RESTORED_SECS` on the door,
+`ORDO_CONSOLE_IDENTITY_KEY_RESTORED_SECS` on the console). With the defaults
+that is 105 s after the restore at most: those 60, the 30 between two reads
+of the service (`ORDO_IDENTITY_KEY_REREAD_SECS`), and the door's 15.
 
 What adds to those times:
 

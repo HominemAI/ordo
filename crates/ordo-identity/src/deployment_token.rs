@@ -40,8 +40,8 @@ use crate::webauthn::b64url_encode;
 /// The path the service publishes its token keys at.
 pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 /// The header that says how old the key set is: `<changes> <as of>`, how many
-/// times a token key was made or retired, and when the replica read them, in
-/// seconds by the database's clock. Answers compare by the first, so a
+/// times a token key was made or retired, and when the replica last read them
+/// or committed its own change, in seconds by the database's clock. Answers compare by the first, so a
 /// verifier never goes back to a set from before a change.
 pub const KEY_SET_MARK_HEADER: &str = "ordo-key-set";
 /// How often a door or a console reads the key set whole, by default.

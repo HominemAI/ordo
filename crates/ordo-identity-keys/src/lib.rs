@@ -71,8 +71,8 @@ use tokio::time::MissedTickBehavior;
 
 mod settings;
 pub use settings::{
-    service_url, IdentitySettings, SettingRefused, DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV,
-    URL_ENV,
+    service_url, service_url_from, IdentitySettings, SettingRefused, DEPLOYMENT_ENV, ISSUER_ENV,
+    PLAIN_HTTP_ENV, URL_ENV,
 };
 
 /// The shortest `check` a setting may ask for: a call a second from each
@@ -83,6 +83,27 @@ pub const KEY_SET_CHECK_SECS_MIN: u64 = 1;
 pub const KEY_SET_CHECK_SECS_MAX: u64 = KEY_SET_REFRESH_SECS;
 /// The least time between two reads an unknown `kid` causes, by default.
 pub const UNKNOWN_KID_GAP_SECS: u64 = 60;
+/// How much later than the set held a set that counts fewer changes must
+/// have been read to be taken, by default: then the service's database was
+/// restored from a backup.
+///
+/// A replica that is behind never looks later than the change it missed
+/// ([`KEY_SET_MARK_HEADER`]), unless the database's clock was set back
+/// between the two. So this must stay above any such step. Without the
+/// exception every door would refuse the restored keys until a restart.
+pub const RESTORED_AFTER_SECS: u64 = 60;
+/// The least a setting may ask for: a step of the clock that a failover to a
+/// standby can make.
+pub const RESTORED_AFTER_SECS_MIN: u64 = 10;
+/// The most: a door refuses every restored key for this long.
+pub const RESTORED_AFTER_SECS_MAX: u64 = 3600;
+/// How many times one read asks, by default, when a replica that is behind
+/// or too busy answered.
+pub const TRIES: u64 = 4;
+/// The least a setting may ask for: the next check asks again.
+pub const TRIES_MIN: u64 = 1;
+/// The most: each is a connection, and all share one `timeout`.
+pub const TRIES_MAX: u64 = 10;
 /// The largest set read, by default. A real one is well under 2 KiB.
 pub const MAX_SET_BYTES: usize = 64 * 1024;
 
@@ -96,7 +117,11 @@ pub struct KeySetLimits {
     pub check: Duration,
     /// Between two reads that unknown `kid`s cause.
     pub unknown_kid_gap_secs: u64,
-    /// For one call.
+    /// See [`RESTORED_AFTER_SECS`].
+    pub restored_after_secs: u64,
+    /// Calls in one read, the first among them. See [`TRIES`].
+    pub tries: u64,
+    /// For one read, whatever it takes.
     pub timeout: Duration,
     /// The setting that holds `timeout`, named when a call hits it.
     pub timeout_setting: &'static str,
@@ -260,7 +285,8 @@ struct Mark {
     /// How many times a key was made or retired. It only grows, and every
     /// replica that read the same rows says the same.
     changes: u64,
-    /// When the replica read its keys, in seconds by the database's clock.
+    /// When the replica's keys were these, in seconds by the database's
+    /// clock: its last read, or just after its own change was committed.
     as_of: u64,
 }
 
@@ -271,12 +297,6 @@ struct Failed {
     again: bool,
 }
 
-/// A set that counts fewer changes is taken all the same when it was read
-/// this long after the one held. No replica that is behind can say that: it
-/// has not read since the change. A database restored from a backup can, and
-/// without this every door would refuse its keys until a restart.
-const RESTORED_AFTER_SECS: u64 = 60;
-
 impl Mark {
     fn parse(text: &str) -> Option<Mark> {
         let (changes, as_of) = text.trim().split_once(' ')?;
@@ -286,9 +306,22 @@ impl Mark {
         })
     }
 
-    /// Is a set with this mark from before the one with `held`?
-    fn behind(self, held: Mark) -> bool {
-        self.changes < held.changes && self.as_of <= held.as_of.saturating_add(RESTORED_AFTER_SECS)
+    /// Is a set with this mark from before the one with `held`? Not when it
+    /// was read more than `restored_after` seconds later.
+    fn behind(self, held: Mark, restored_after: u64) -> bool {
+        self.changes < held.changes && self.as_of <= held.as_of.saturating_add(restored_after)
+    }
+
+    /// The mark of a set held with `self`, when a replica that holds the same
+    /// set says `now`. One that is behind says nothing about it.
+    fn confirmed(self, now: Mark, restored_after: u64) -> Mark {
+        match now.behind(self, restored_after) {
+            true => self,
+            false => Mark {
+                changes: now.changes,
+                as_of: self.as_of.max(now.as_of),
+            },
+        }
     }
 }
 
@@ -323,10 +356,6 @@ struct Held {
 
 /// The clock a caller reads, in seconds since the epoch.
 pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-/// How many times one read asks when the answer is from a replica that is
-/// behind, or too busy to answer.
-const TRIES: u32 = 4;
 
 /// The client. Share it as an `Arc`.
 pub struct KeySetClient {
@@ -422,7 +451,7 @@ impl KeySetClient {
     }
 
     /// One read, in at most `timeout` whatever it takes: asked again at once,
-    /// up to [`TRIES`] times, when a replica that is behind or too busy
+    /// up to `tries` times, when a replica that is behind or too busy
     /// answered.
     async fn read(&self, whole: bool) -> Result<(), KeySetError> {
         let url = self.client.url().url(JWKS_PATH);
@@ -430,7 +459,7 @@ impl KeySetClient {
             let mut tried = 1;
             loop {
                 match self.ask(whole).await {
-                    Err(Failed { again: true, .. }) if tried < TRIES => tried += 1,
+                    Err(Failed { again: true, .. }) if tried < self.limits.tries => tried += 1,
                     Err(Failed { error, .. }) => return Err(error),
                     Ok(()) => return Ok(()),
                 }
@@ -460,6 +489,7 @@ impl KeySetClient {
             false => self.held.read().expect("identity keys").tag.clone(),
         };
         let url = self.client.url().url(JWKS_PATH);
+        let restored_after = self.limits.restored_after_secs;
         let failed = |error, again| Failed { error, again };
         let mut headers = vec![
             ("accept".to_string(), b"application/json".to_vec()),
@@ -492,8 +522,11 @@ impl KeySetClient {
             if held.tag == known {
                 held.confirmed_at = at;
                 if let Some(now) = mark {
-                    let was = held.mark.get_or_insert(now);
-                    was.as_of = was.as_of.max(now.as_of);
+                    let was = held.mark;
+                    let is = was.map_or(now, |w| w.confirmed(now, restored_after));
+                    // The copy goes back no further than what is held.
+                    held.unstored |= was.map(|w| w.changes) != Some(is.changes);
+                    held.mark = Some(is);
                 }
             }
             return Ok(());
@@ -513,7 +546,7 @@ impl KeySetClient {
         {
             let mut held = self.held.write().expect("identity keys");
             match (mark, held.mark) {
-                (Some(now), Some(was)) if now.behind(was) => {
+                (Some(now), Some(was)) if now.behind(was, restored_after) => {
                     let why = "an older key set than the one held, which stays in use: that \
                                replica has not read its keys since they changed";
                     return Err(failed(unusable(why), true));
@@ -522,7 +555,8 @@ impl KeySetClient {
                 _ if call < held.call => return Ok(()),
                 _ => {}
             }
-            held.unstored |= held.text != text;
+            held.unstored |=
+                held.text != text || mark.map(|m| m.changes) != held.mark.map(|m| m.changes);
             held.jwks = Some(Arc::new(jwks));
             held.text = text;
             held.mark = mark;
@@ -567,7 +601,7 @@ impl KeySetClient {
             .await
             .map_err(KeySetError::Store)?;
         let mut held = self.held.write().expect("identity keys");
-        if held.text == text {
+        if held.text == text && held.mark.map(|m| m.changes) == mark.map(|m| m.changes) {
             held.unstored = false;
         }
         Ok(())
@@ -577,7 +611,8 @@ impl KeySetClient {
     /// once, unless an unknown `kid` already caused a read within the gap. A
     /// read that failed could not have brought the key, so it keeps others
     /// back for one check only. Never fails the request: a read that fails
-    /// leaves the set as it was.
+    /// leaves the set as it was. The whole of it, the store included, takes at
+    /// most `timeout`.
     pub async fn prepare(&self, token: &str) {
         let Ok(header) = jose::peek_header(token, &[Alg::EdDSA]) else {
             return;
@@ -594,13 +629,23 @@ impl KeySetClient {
             }
             held.kid_read_from = now.saturating_add(gap);
         }
+        let end = tokio::time::Instant::now() + self.limits.timeout;
         let read = self.read(true).await;
         if read.is_err() {
             let soon = gap.min(self.check_every().as_secs().max(1));
             self.held.write().expect("identity keys").kid_read_from = now.saturating_add(soon);
         }
         let kept = match read {
-            Ok(()) => self.store().await,
+            // One given up is stored at the next check.
+            Ok(()) => tokio::time::timeout_at(end, self.store())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(KeySetError::Store(StoreFault::unavailable(format!(
+                        "no answer in the {} s one read may take ({})",
+                        self.limits.timeout.as_secs(),
+                        self.limits.timeout_setting
+                    ))))
+                }),
             e => e,
         };
         if let Err(e) = kept {

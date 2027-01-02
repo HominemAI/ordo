@@ -266,11 +266,8 @@ async fn ready(State(s): State<Service>) -> Response {
 /// must not live on in a cache. Asking is cheap: with the `ETag` it holds,
 /// it is answered 304 from memory.
 async fn jwks(State(s): State<Service>, headers: HeaderMap) -> Response {
-    // Before the keys: a change between the two then shows as newer keys under
-    // an older mark, which a door asks about again, and never the reverse.
-    let mark = s.keys().mark();
-    let keys = match s.keys().jwks() {
-        Ok(keys) => keys,
+    let (keys, mark) = match s.keys().published() {
+        Ok(published) => published,
         Err(e) => return e.into_response(),
     };
     let tag = KeyRing::revision(&keys);

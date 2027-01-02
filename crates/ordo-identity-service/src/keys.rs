@@ -118,7 +118,10 @@ struct Mark {
     /// removed and changes are made under one lock, so it only grows, and it
     /// is the same for every replica that read the same rows.
     changes: u64,
-    /// When they were read, in seconds by the database's clock.
+    /// A time at which the keys were these, in seconds by the database's
+    /// clock: of a read, when it began; of a change, just after its commit
+    /// ([`KeyRing::committed`]). So a read that missed a change is never
+    /// later than the change.
     as_of: u64,
 }
 
@@ -243,7 +246,7 @@ impl KeyRing {
             tx.notify(CHANGED_CHANNEL, &self.handle).await?;
         }
         tx.commit().await?;
-        self.hold(live);
+        self.committed(live);
         Ok(())
     }
 
@@ -259,18 +262,29 @@ impl KeyRing {
         *self.held.write().unwrap_or_else(|e| e.into_inner()) = held;
     }
 
+    /// Hold `live` after the change that made it was committed, and as of
+    /// then. As of its own read, a change whose transaction stayed open would
+    /// look older than another replica's read from before the commit.
+    fn committed(&self, mut live: Held) {
+        // Rounded up: the database's second was rounded down.
+        live.mark.as_of += live.read.elapsed().as_secs() + 1;
+        self.hold(live);
+    }
+
     /// Refuses once the last read that worked is older than
     /// `ORDO_IDENTITY_KEY_MAX_AGE_SECS`: a key held here may have been retired
     /// since, by `rotate-keys --now` after a breach, and publishing it would
     /// keep every verifier that asks this replica accepting it.
     pub fn fresh(&self) -> Result<(), IdentityError> {
+        let read = self.held.read().unwrap_or_else(|e| e.into_inner()).read;
+        self.fresh_since(read)
+    }
+
+    fn fresh_since(&self, read: Moment) -> Result<(), IdentityError> {
         let Some(limit) = self.max_age else {
             return Ok(());
         };
-        let age = {
-            let held = self.held.read().unwrap_or_else(|e| e.into_inner());
-            held.read.elapsed()
-        };
+        let age = read.elapsed();
         if age <= limit {
             return Ok(());
         }
@@ -280,12 +294,17 @@ impl KeyRing {
         })
     }
 
-    /// The live token keys, while they are [`KeyRing::fresh`].
-    fn tokens(&self) -> Result<Vec<Pair>, IdentityError> {
-        self.fresh()?;
-        let mut pairs = self.pairs();
+    /// The live token keys, while they are [`KeyRing::fresh`], and their
+    /// mark: of one moment, under one lock.
+    fn tokens(&self) -> Result<(Vec<Pair>, Mark), IdentityError> {
+        let Held {
+            mut pairs,
+            read,
+            mark,
+        } = self.held.read().unwrap_or_else(|e| e.into_inner()).clone();
+        self.fresh_since(read)?;
         pairs.retain(|p| p.purpose == Purpose::Token);
-        Ok(pairs)
+        Ok((pairs, mark))
     }
 
     /// Begin a change: the keys' lock, then the live keys as they are under
@@ -414,7 +433,7 @@ impl KeyRing {
     /// With none started, the first that will: after `rotate-keys --now` on a
     /// host whose clock is ahead, the one live key starts later than now here.
     pub fn token_signer(&self, now: u64) -> Result<(String, SigningKey), IdentityError> {
-        let tokens = self.tokens()?;
+        let (tokens, _) = self.tokens()?;
         let started = tokens
             .iter()
             .filter(|p| p.active_from <= now)
@@ -437,18 +456,19 @@ impl KeyRing {
 
     /// The JWKS: every live token key, oldest first.
     pub fn jwks(&self) -> Result<Value, IdentityError> {
-        let keys: Vec<Value> = self
-            .tokens()?
+        Ok(self.published()?.0)
+    }
+
+    /// The [`KeyRing::jwks`] and how old it is, `KEY_SET_MARK_HEADER`'s
+    /// value.
+    pub fn published(&self) -> Result<(Value, String), IdentityError> {
+        let (tokens, mark) = self.tokens()?;
+        let keys: Vec<Value> = tokens
             .iter()
             .map(|p| public_jwk(&p.kid, &p.signing.verifying_key()))
             .collect();
-        Ok(json!({ "keys": keys }))
-    }
-
-    /// How old the set published is: `KEY_SET_MARK_HEADER`'s value.
-    pub fn mark(&self) -> String {
-        let held = self.held.read().unwrap_or_else(|e| e.into_inner());
-        format!("{} {}", held.mark.changes, held.mark.as_of)
+        let mark = format!("{} {}", mark.changes, mark.as_of);
+        Ok((json!({ "keys": keys }), mark))
     }
 
     /// The `ETag` of a [`KeyRing::jwks`]: the same for the same keys on every
@@ -532,7 +552,7 @@ impl KeyRing {
         }
         tx.commit().await?;
         live.retire(&retired);
-        self.hold(live);
+        self.committed(live);
         Ok(())
     }
 
@@ -695,7 +715,7 @@ impl KeyRing {
         };
         live.retire(&rotated.retired);
         live.add(pair);
-        self.hold(live);
+        self.committed(live);
         Ok(rotated)
     }
 }

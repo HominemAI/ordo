@@ -49,7 +49,8 @@ use ordo_identity_keys::{usable_set, KeepSet, KeySetClient, Now};
 pub use ordo_identity_keys::{
     IdentitySettings, KeySetError, KeySetLimits, SettingRefused, DEPLOYMENT_ENV, ISSUER_ENV,
     JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES,
-    PLAIN_HTTP_ENV, UNKNOWN_KID_GAP_SECS, URL_ENV,
+    PLAIN_HTTP_ENV, RESTORED_AFTER_SECS, RESTORED_AFTER_SECS_MAX, RESTORED_AFTER_SECS_MIN, TRIES,
+    TRIES_MAX, TRIES_MIN, UNKNOWN_KID_GAP_SECS, URL_ENV,
 };
 
 /// Said wherever a deployment without the identity service refuses a
@@ -72,24 +73,30 @@ pub const MAX_SET_BYTES_ENV: &str = "ORDO_IDENTITY_KEY_SET_MAX_BYTES";
 static REFRESH: AtomicU64 = AtomicU64::new(REFRESH_SECS);
 static CHECK: AtomicU64 = AtomicU64::new(KEY_SET_CHECK_SECS);
 static KID_GAP: AtomicU64 = AtomicU64::new(UNKNOWN_KID_GAP_SECS);
+static RESTORED: AtomicU64 = AtomicU64::new(RESTORED_AFTER_SECS);
+static ASKS: AtomicU64 = AtomicU64::new(TRIES);
 static FETCH_SECS: AtomicU64 = AtomicU64::new(FETCH_TIMEOUT.as_secs());
 static SET_BYTES: AtomicU64 = AtomicU64::new(MAX_SET_BYTES as u64);
 
-/// Set the five limits from the deployment's settings: the time between two
-/// full reads, between two checks for a change and between two reads an
-/// unknown `kid` causes, the time one call may take and the largest set
-/// read. Called once at boot, like `federation::set_fetch_timeout_secs`; the
+/// Set the limits from the deployment's settings: the time between two full
+/// reads, between two checks for a change and between two reads an unknown
+/// `kid` causes, how much later a restored set was read, the calls in one
+/// read, the time one read may take and the largest set read. Called once at boot, like `federation::set_fetch_timeout_secs`; the
 /// host checks the ranges.
 pub fn set_limits(
     refresh_secs: u64,
     check_secs: u64,
     unknown_kid_gap_secs: u64,
+    restored_after_secs: u64,
+    tries: u64,
     fetch_secs: u64,
     max_bytes: u64,
 ) {
     REFRESH.store(refresh_secs, Ordering::Relaxed);
     CHECK.store(check_secs, Ordering::Relaxed);
     KID_GAP.store(unknown_kid_gap_secs, Ordering::Relaxed);
+    RESTORED.store(restored_after_secs, Ordering::Relaxed);
+    ASKS.store(tries, Ordering::Relaxed);
     FETCH_SECS.store(fetch_secs, Ordering::Relaxed);
     SET_BYTES.store(max_bytes, Ordering::Relaxed);
 }
@@ -100,6 +107,8 @@ pub fn limits() -> KeySetLimits {
         refresh: Duration::from_secs(REFRESH.load(Ordering::Relaxed)),
         check: Duration::from_secs(CHECK.load(Ordering::Relaxed)),
         unknown_kid_gap_secs: KID_GAP.load(Ordering::Relaxed),
+        restored_after_secs: RESTORED.load(Ordering::Relaxed),
+        tries: ASKS.load(Ordering::Relaxed),
         timeout: Duration::from_secs(FETCH_SECS.load(Ordering::Relaxed)),
         timeout_setting: FETCH_TIMEOUT_ENV,
         max_bytes: SET_BYTES.load(Ordering::Relaxed) as usize,
@@ -116,6 +125,14 @@ const WHO: &str = "the door";
 /// is `ORDO_IDENTITY_PLAIN_HTTP=on`.
 pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, SettingRefused> {
     ordo_identity_keys::service_url(text, plain_ok, WHO)
+}
+
+/// Where the door reaches the identity service, from the environment through
+/// `get` ([`ordo_identity_keys::service_url_from`]).
+pub fn service_url_from_vars(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<DoorUrl>, SettingRefused> {
+    ordo_identity_keys::service_url_from(get, WHO)
 }
 
 /// What the door needs to verify deployment tokens, from the environment

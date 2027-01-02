@@ -136,6 +136,8 @@ fn limits() -> KeySetLimits {
         refresh: NEVER,
         check: CHECK,
         unknown_kid_gap_secs: UNKNOWN_KID_GAP_SECS,
+        restored_after_secs: RESTORED_AFTER_SECS,
+        tries: TRIES,
         timeout: Duration::from_secs(5),
         timeout_setting: "TEST_TIMEOUT",
         max_bytes: 1024,
@@ -235,8 +237,62 @@ async fn a_replica_that_is_behind_never_takes_the_client_back() {
     assert!(has(&c, 2) && !has(&c, 1));
 
     // A database restored from a backup counts fewer changes, and was read
-    // well after the set held: it is the service's set now.
+    // well after the set held: it is the service's set now. Not at the 60 s.
+    s.state().replicas = vec![(vec![3], "2 190")];
+    c.check().await.unwrap_err();
+    assert!(has(&c, 2) && !has(&c, 3));
     s.state().replicas = vec![(vec![3], "2 191")];
+    c.check().await.unwrap();
+    assert!(has(&c, 3) && !has(&c, 2));
+}
+
+/// The same keys under a higher count: then a replica with the count held
+/// before is behind.
+#[tokio::test]
+async fn a_304_raises_the_count_held_and_the_copy_gets_it() {
+    let s = Service::start(&[], Tags::Kept).await;
+    let copy = Arc::new(Copy::default());
+    copy.0.lock().unwrap().push("the first write fails".into());
+    let c = s.client(NEVER).keeping(copy.clone());
+    s.state().replicas = vec![(vec![2], "1 100")];
+    c.refresh().await.unwrap();
+    s.state().replicas = vec![(vec![2], "3 130")];
+    c.check().await.unwrap();
+    assert_eq!(s.state().answered, [200, 304]);
+    assert!(copy.0.lock().unwrap().last().unwrap().contains("3 130"));
+    s.state().replicas = vec![(vec![1], "1 190")];
+    c.check().await.unwrap_err();
+    assert!(has(&c, 2) && !has(&c, 1));
+}
+
+/// The same keys under a lower count: a replica that is behind, until it is
+/// a restored database's.
+#[test]
+fn a_304_from_behind_moves_nothing() {
+    let held = Mark {
+        changes: 5,
+        as_of: 100,
+    };
+    let now = |changes, as_of| held.confirmed(Mark { changes, as_of }, 60).to_string();
+    assert_eq!(now(3, 160), "5 100");
+    assert_eq!(now(3, 161), "3 161");
+    assert_eq!(now(5, 90), "5 100");
+    assert_eq!(now(7, 90), "7 100");
+}
+
+/// The service is rolled back to a release that sends no count, and then
+/// upgraded again.
+#[tokio::test]
+async fn a_service_with_no_count_is_believed() {
+    let s = Service::start(&[], Tags::Kept).await;
+    let c = s.client(NEVER);
+    s.state().replicas = vec![(vec![1, 2], "3 130")];
+    c.refresh().await.unwrap();
+    s.state().replicas = vec![];
+    s.state().seeds = vec![2];
+    c.check().await.unwrap();
+    assert!(has(&c, 2) && !has(&c, 1));
+    s.state().replicas = vec![(vec![3], "4 140")];
     c.check().await.unwrap();
     assert!(has(&c, 3) && !has(&c, 2));
 }
@@ -258,6 +314,18 @@ async fn a_stored_copy_keeps_its_mark_across_a_restart() {
     assert!(has(&c, 2) && !has(&c, 1));
 }
 
+/// A token that names key `seed`, signed by nobody.
+fn token(seed: u8) -> String {
+    let header = serde_json::json!({"alg": "EdDSA", "kid": kid(seed)}).to_string();
+    let b64 = ordo_identity::webauthn::b64url_encode;
+    format!(
+        "{}.{}.{}",
+        b64(header.as_bytes()),
+        b64(b"{}"),
+        b64(&[0; 64])
+    )
+}
+
 #[tokio::test]
 async fn a_read_that_failed_does_not_spend_the_gap_of_a_new_key() {
     let s = Service::start(&[1], Tags::Kept).await;
@@ -271,16 +339,6 @@ async fn a_read_that_failed_does_not_spend_the_gap_of_a_new_key() {
     let read = Arc::new(move || clock.load(Ordering::SeqCst));
     let c = KeySetClient::new("test", url, limits, read);
     c.refresh().await.unwrap();
-    let token = |seed: u8| {
-        let header = serde_json::json!({"alg": "EdDSA", "kid": kid(seed)}).to_string();
-        let b64 = ordo_identity::webauthn::b64url_encode;
-        format!(
-            "{}.{}.{}",
-            b64(header.as_bytes()),
-            b64(b"{}"),
-            b64(&[0; 64])
-        )
-    };
     s.state().down = true;
     c.prepare(&token(2)).await;
     let asked = s.state().answered.len();
@@ -315,6 +373,21 @@ async fn a_store_that_hangs_holds_up_no_check() {
     until("the first set", || has(&c, 1)).await;
     s.state().seeds = vec![2];
     until("the retired key is gone", || !has(&c, 1)).await;
+}
+
+#[tokio::test]
+async fn a_store_that_hangs_holds_a_request_no_longer_than_one_read_may_take() {
+    let s = Service::start(&[1], Tags::Kept).await;
+    let limits = KeySetLimits {
+        timeout: Duration::from_secs(1),
+        ..limits()
+    };
+    let url = DoorUrl::parse(&s.1).unwrap();
+    let c = KeySetClient::new("test", url, limits, Arc::new(|| 1)).keeping(Arc::new(Stuck));
+    tokio::time::timeout(SOON, c.prepare(&token(1)))
+        .await
+        .expect("the request goes on");
+    assert!(has(&c, 1), "with the new key");
 }
 
 #[tokio::test]

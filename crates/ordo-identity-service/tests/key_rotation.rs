@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use ordo_door_client::DoorUrl;
 use ordo_identity::clock::Clock;
 use ordo_identity::deployment_token::{self, Expect, JWKS_PATH, KEY_SET_MARK_HEADER};
-use ordo_identity_keys::{KeySetClient, KeySetLimits};
+use ordo_identity_keys::{KeySetClient, KeySetLimits, TRIES};
 use ordo_identity_service::audit;
 use ordo_identity_service::commands;
 use ordo_identity_service::config::*;
@@ -92,6 +92,16 @@ fn follow(svc: &Service) -> Serving {
     Serving(tokio::spawn(async move { svc.follow_keys().await }))
 }
 
+/// The shortest a door of these tests takes a restored set after.
+const RESTORED_AFTER: u64 = 1;
+
+/// A service's mark: its count of changes, and as of when.
+fn mark(svc: &Service) -> (u64, u64) {
+    let (_, mark) = svc.keys().published().unwrap();
+    let (changes, as_of) = mark.split_once(' ').unwrap();
+    (changes.parse().unwrap(), as_of.parse().unwrap())
+}
+
 /// A door's client, which checks every `check`.
 fn door_at(url: &str, check: Duration) -> KeySetClient {
     KeySetClient::new(
@@ -101,6 +111,8 @@ fn door_at(url: &str, check: Duration) -> KeySetClient {
             refresh: Duration::from_secs(600),
             check,
             unknown_kid_gap_secs: 60,
+            restored_after_secs: RESTORED_AFTER,
+            tries: TRIES,
             timeout: Duration::from_secs(5),
             timeout_setting: "",
             max_bytes: 64 * 1024,
@@ -231,16 +243,75 @@ async fn a_door_settles_on_the_new_key_while_one_replica_is_behind() {
     }
 }
 
+/// What the exception for a restored database rests on: a replica that reads
+/// nothing says the same time for good, so it never looks restored.
+#[tokio::test]
+async fn a_cut_off_replica_never_looks_restored() {
+    let a = boot_with("rotate-frozen", &[RARELY]).await;
+    let cut_off = reboot(&a.vars, &a.clock).await.expect("a second replica");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // `a` answers until the door has its set, then the other alone.
+    let turned = Arc::new(AtomicUsize::new(0));
+    let (turn, both) = (turned.clone(), [a.svc.router(), cut_off.router()]);
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let to = both[turn.load(Ordering::SeqCst)].clone();
+        async move { tower::ServiceExt::oneshot(to, req).await.unwrap() }
+    });
+    let _serving = Serving(tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serves");
+    }));
+    let pool = a.svc.store().pool();
+    let stolen = published(&a.svc)[0].clone();
+    let said = mark(&cut_off);
+    a.svc.keys().rotate(pool, a.now(), true, "t").await.unwrap();
+    let door = door_at(&url, Duration::from_secs(600));
+    door.refresh().await.expect("the new set");
+    turned.store(1, Ordering::SeqCst);
+
+    tokio::time::sleep(Duration::from_secs(RESTORED_AFTER + 3)).await;
+    assert_eq!(mark(&cut_off), said);
+    door.check().await.expect_err("an older set");
+    door.refresh().await.expect_err("an older set");
+    assert!(!door.held().unwrap().has(&stolen));
+    // One that reads the same database says a time past the period.
+    a.svc.keys().reload(pool).await.unwrap();
+    assert!(mark(&a.svc).1 > said.1 + RESTORED_AFTER);
+}
+
+/// A replica that reads while another's change is not yet committed has the
+/// old keys, and must not look later than that change.
+#[tokio::test]
+async fn a_change_is_as_of_its_commit() {
+    let a = boot_with("rotate-slow-commit", &[RARELY]).await;
+    let b = reboot(&a.vars, &a.clock).await.expect("a second replica");
+    let pool = b.store().pool();
+    // Reads go on and the change waits.
+    let held = pool.begin().await.unwrap();
+    held.rows("LOCK TABLE signing_keys IN SHARE MODE")
+        .await
+        .unwrap();
+    let (svc, now) = (a.svc.clone(), a.now());
+    let change = tokio::spawn(async move {
+        let pool = svc.store().pool().clone();
+        svc.keys().rotate(&pool, now, true, "t").await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    b.keys().reload(pool).await.unwrap();
+    assert!(!change.is_finished(), "the change was held back");
+    held.commit().await.unwrap();
+    change.await.unwrap();
+    let (new, old) = (mark(&a.svc), mark(&b));
+    assert!(old.0 < new.0 && old.1 <= new.1, "{old:?} {new:?}");
+}
+
 /// The mark verifiers compare replicas by: one more for each key made or
 /// retired, whoever did it, and the same wherever the same rows were read.
 #[tokio::test]
 async fn the_mark_counts_every_change_and_agrees_across_replicas() {
     let a = boot_with("rotate-mark", &[]).await;
     let b = reboot(&a.vars, &a.clock).await.expect("a second replica");
-    let changes = |s: &Service| -> u64 {
-        let mark = s.keys().mark();
-        mark.split_once(' ').unwrap().0.parse().unwrap()
-    };
+    let changes = |s: &Service| mark(s).0;
     let pool = a.svc.store().pool();
     assert_eq!((changes(&a.svc), changes(&b)), (1, 1), "the first key");
     a.svc
@@ -255,7 +326,10 @@ async fn the_mark_counts_every_change_and_agrees_across_replicas() {
     a.svc.keys().reload(pool).await.unwrap();
     assert_eq!(changes(&a.svc), 5);
     let (_, _, headers) = a.call("GET", JWKS_PATH, &[], Value::Null).await;
-    assert_eq!(headers[KEY_SET_MARK_HEADER], a.svc.keys().mark().as_str());
+    assert_eq!(
+        headers[KEY_SET_MARK_HEADER],
+        a.svc.keys().published().unwrap().1.as_str()
+    );
 }
 
 #[tokio::test]

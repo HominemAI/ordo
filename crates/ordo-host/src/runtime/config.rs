@@ -441,13 +441,23 @@ fn install_limits(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BootRefusa
     let key_refresh = number(env, declared::IDENTITY_REFRESH)?;
     let key_check = number(env, declared::IDENTITY_KEY_CHECK)?;
     let key_gap = number(env, declared::IDENTITY_UNKNOWN_KEY_GAP)?;
+    let key_restored = number(env, declared::IDENTITY_KEY_RESTORED)?;
+    let key_tries = number(env, declared::IDENTITY_KEY_TRIES)?;
     let key_fetch = number(env, declared::IDENTITY_FETCH_TIMEOUT)?;
     let key_bytes = number(env, declared::IDENTITY_KEY_SET_MAX)?;
     let step_bytes = number(env, declared::PROMOTION_MAX_ANSWER)?;
     let step_read = number(env, declared::PROMOTION_READ_TIMEOUT)?;
     let step_clone = number(env, declared::PROMOTION_CLONE_TIMEOUT)?;
     ordo_identity::set_handoff_ttl_secs(handoff);
-    crate::identity_keys::set_limits(key_refresh, key_check, key_gap, key_fetch, key_bytes);
+    crate::identity_keys::set_limits(
+        key_refresh,
+        key_check,
+        key_gap,
+        key_restored,
+        key_tries,
+        key_fetch,
+        key_bytes,
+    );
     crate::step_door::set_limits(step_bytes, step_read, step_clone);
     crate::federation::set_fetch_timeout_secs(request);
     ordo_egress::smtp::set_caps(subject as usize, text as usize);
@@ -1787,6 +1797,8 @@ mod fetch_limit_tests {
                 "3600",
                 "3601",
             ),
+            ("ORDO_IDENTITY_KEY_RESTORED_SECS", "10", "9", "3600", "3601"),
+            ("ORDO_IDENTITY_KEY_TRIES", "1", "0", "10", "11"),
             ("ORDO_IDENTITY_FETCH_TIMEOUT_SECS", "1", "0", "60", "61"),
             (
                 "ORDO_IDENTITY_KEY_SET_MAX_BYTES",

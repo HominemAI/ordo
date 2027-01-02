@@ -43,8 +43,8 @@
 //! ops the program and platform serve. A route or op with no policy fails
 //! the suite, so a new one cannot ship untested.
 //!
-//! It boots one deployment and builds the world once (~20 s) and runs in
-//! about 40 s, so it is `#[ignore]` and CI runs it by name
+//! It boots one deployment and builds the world once (~35 s) and runs in
+//! about 2 minutes, so it is `#[ignore]` and CI runs it by name
 //! (`scripts/authz-matrix.sh`). Needs its own Postgres cluster
 //! (`ORDO_PGDATA=$HOME/.ordo-pg/authz-matrix`, see the script).
 
@@ -198,7 +198,7 @@ fn other_space_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verd
 /// last: some of these land and change the tenant.
 ///
 /// A cell is judged only for internals: another suite says what each op does. An op the owner may call and that no
-/// fill got past the door fails too, so the sweep cannot go quiet.
+/// fill got past the door and the parameter check fails too, so the sweep cannot go quiet.
 fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
     let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
     let mut answers = std::collections::BTreeMap::<String, usize>::new();
@@ -224,10 +224,19 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
             }
         }
         let (expect, _) = policy::expect_op_in(&op.name, op.kind, "owner", w.var("T1"));
-        let stopped = ["403/access_denied", "403/presence_required", "0/"];
+        // The door, or the parameter's own shape: the op's work never ran.
+        let stopped = [
+            "0/",
+            "400/bound_violation",
+            "400/invalid_param",
+            "400/param_type_mismatch",
+            "403/access_denied",
+            "403/presence_required",
+        ];
         if expect == Expect::Pass && saw.iter().all(|s| stopped.contains(&s.as_str())) {
             v.surprises.push(format!(
-                "driven {}: the owner never got past the door, saw {saw:?}",
+                "driven {}: no fill got past the door and the parameter check, saw {saw:?}. \
+                 Give its closed word in `internals::text`",
                 op.name
             ));
         }

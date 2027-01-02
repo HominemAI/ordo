@@ -199,6 +199,12 @@ pub fn params(op: &OpSpec, fill: Fill, w: &World) -> Value {
             ParamTy::Uri => json!("https://nobody.example"),
             ParamTy::Json => json!({}),
             ParamTy::Blob => json!("0".repeat(32)),
+            ParamTy::Text { max_len: Some(n) } => {
+                json!(text(&p.name, fill, w)
+                    .chars()
+                    .take(*n as usize)
+                    .collect::<String>())
+            }
             ParamTy::Id | ParamTy::Text { .. } => json!(text(&p.name, fill, w)),
             _ => json!("zz"),
         };
@@ -215,6 +221,11 @@ fn text(name: &str, fill: Fill, w: &World) -> String {
         "op" | "ops" => return "myNotes".into(),
         "entity" => return "notes".into(),
         "expires" => return "1d".into(),
+        "level" => return "read".into(),
+        "kind" => return "oidc".into(),
+        "grantee" => return "viewer".into(),
+        "situation" => return "membership".into(),
+        "touch" => return "on".into(),
         _ => {}
     }
     match fill {

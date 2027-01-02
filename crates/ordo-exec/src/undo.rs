@@ -1705,7 +1705,7 @@ pub(crate) async fn signable_head(
     db: Db<'_>,
     space: &SpaceId,
     verifier: &CheckpointVerifier,
-    checked: Option<&crate::cadence::Attestation>,
+    checked: Option<&Checkpoint>,
 ) -> Result<(u64, ChainHash), CheckpointFailure> {
     let (mut anchor, mut anchor_hash) = choose_anchor(db, space, Some(verifier))
         .await
@@ -1714,11 +1714,12 @@ pub(crate) async fn signable_head(
         Anchor::Genesis => 0,
         Anchor::Checkpoint { upto, .. } => *upto as u64,
     };
-    if let Some(a) = checked.filter(|a| a.upto > from && a.at != Checkpoint::PIN_TIME) {
+    if let Some(a) = checked.filter(|a| a.upto > from && key_change::Marker::verifies(*a, verifier))
+    {
         let stored = agreement(db, space, a.upto, a.head)
             .await
             .map_err(CheckpointFailure::Store)?;
-        if stored == Agreement::Current && a.verify(verifier) {
+        if stored == Agreement::Current {
             anchor_hash = a.head;
             anchor = Anchor::Checkpoint {
                 upto: a.upto as usize,

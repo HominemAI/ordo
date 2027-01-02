@@ -426,7 +426,16 @@ pub async fn attest_due(
     }
 
     let db = undo::Db::Pool(pool);
-    let signable = undo::signable_head(db, space, &signer.verifier(), last.as_ref()).await;
+    // The same bytes under the same key, so it is checked as a checkpoint.
+    let checked = last.map(|a| Checkpoint {
+        space: a.space,
+        upto: a.upto,
+        head: a.head,
+        at: a.at,
+        key_id: a.key_id,
+        signature: a.signature,
+    });
+    let signable = undo::signable_head(db, space, &signer.verifier(), checked.as_ref()).await;
     let (upto, head) = match signable {
         Ok(head) => head,
         Err(

@@ -2380,3 +2380,11 @@
 {"seq": 2383, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 3, "at": "2027-01-02T01:43:15Z", "status": "open", "text": "Yes", "source": "page", "read": true}
 {"seq": 2384, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 4, "at": "2027-01-02T01:43:57Z", "status": "open", "text": "yes, separate from the PQC work", "source": "page", "read": true}
 {"seq": 2385, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 0, "at": "2027-01-02T01:44:00Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2386, "item": "cmdlog-key-change-stops-checkpoints", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Yes - as long as our adverserial agent agrees and doesnt change the plan.", "source": "record", "read": true}
+{"seq": 2387, "item": "audit-logs-what-the-adversarial-check", "ask": 1, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2388, "item": "audit-logs-what-the-adversarial-check", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2389, "item": "audit-logs-what-the-adversarial-check", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "Roadmap.", "source": "record", "read": true}
+{"seq": 2390, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 1, "at": "2027-01-02", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
+{"seq": 2391, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
+{"seq": 2392, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2393, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "yes, separate from the PQC work", "source": "record", "read": true}

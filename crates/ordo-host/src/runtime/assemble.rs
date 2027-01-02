@@ -381,9 +381,9 @@ async fn assemble_program(
         within: crate::settings_declared::CHECKPOINT_KEYS.read_duration()?,
         command: signer_for_workers
             .as_deref()
-            .map(|s| ordo_commandlog::Signer::key_id(s).to_string())
-            .or_else(|| ordo_env::text("ORDO_CHECKPOINT_KEY_ID")),
-        security: secdrain.health().checkpoint_key().map(|(id, ..)| id),
+            .map(|s| s.verifier())
+            .or_else(prune_verifier),
+        security: secdrain.checkpoint_verifier(),
     };
 
     // **Reconciliation at boot** (17aa). Before the drain starts and before

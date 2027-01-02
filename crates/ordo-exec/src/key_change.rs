@@ -26,7 +26,6 @@
 //! How an entry names a checkpoint, and where a log keeps its entries, is
 //! each log's own ([`SignedLog`]). The rules are here.
 
-use ordo_commandlog::sign::bare_id;
 use ordo_commandlog::{ChainHash, CheckpointVerifier, Timestamp};
 
 use crate::PoolError;
@@ -88,7 +87,8 @@ pub(crate) fn unvouched_why(name: &str, setting: &str) -> String {
          checkpoint `{name}` (position, head, time), which is not stored or does not verify \
          under an accepted key. If this deployment wrote the entry, add the key that signed \
          that checkpoint to {setting}. If it did not, someone with write access to the \
-         database did"
+         database did: restore the database to before the entry, then record the restore with \
+         `ordo restore --record`"
     )
 }
 
@@ -142,17 +142,20 @@ pub(crate) async fn to_name<L: SignedLog>(
 
 /// The checkpoints that keep a key other than `current` needed for signing
 /// and pruning: the newest, and the one a pruned log begins at unless an
-/// entry the current key signed names it.
+/// entry the current key signed names it. By the signature and not the id:
+/// another key under the current one's id is not the current key. With no
+/// current key, every checkpoint counts.
 pub(crate) async fn needing<L: SignedLog>(
     log: &L,
     base: Option<L::Marker>,
     latest: Option<L::Marker>,
-    current: &str,
+    current: Option<&CheckpointVerifier>,
 ) -> Result<Vec<L::Marker>, PoolError> {
     let Some(latest) = latest else {
         return Ok(Vec::new());
     };
-    let is_current = |cp: &L::Marker| bare_id(cp.key_id()) == bare_id(current);
+    let current = current.map(CheckpointVerifier::alone);
+    let is_current = |cp: &L::Marker| current.as_ref().is_some_and(|key| cp.verifies(key));
     let signed = is_current(&latest);
     let mut out = Vec::new();
     if let Some(cp) = base.filter(|b| b.upto() != latest.upto() && !is_current(b)) {

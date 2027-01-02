@@ -85,7 +85,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ordo_commandlog::{Ed25519Signer, Timestamp};
+use ordo_commandlog::{CheckpointVerifier, Ed25519Signer, Timestamp};
 use ordo_exec::route::{PoolResolver, SinglePool};
 use ordo_exec::secevent::PgSecurityStore;
 use ordo_exec::{Pool, PoolError};
@@ -376,9 +376,17 @@ pub struct SecurityDrain {
     /// handed to the supervisor. **Not** gated on `retain`: see
     /// [`SecurityDrain::checkpointer`].
     checkpointer: Option<Checkpointer>,
+    /// What verifies the markers signed here, the earlier keys too.
+    verifier: Option<CheckpointVerifier>,
 }
 
 impl SecurityDrain {
+    /// What verifies the markers this process signs, with the earlier keys it
+    /// accepts. `None` when nothing signs them.
+    pub fn checkpoint_verifier(&self) -> Option<CheckpointVerifier> {
+        self.verifier.clone()
+    }
+
     /// Start draining `recorder` into `pool`'s `$secevents`.
     ///
     /// Retention is enabled only when the deployment has set
@@ -457,6 +465,7 @@ impl SecurityDrain {
                 source,
             ));
         }
+        let verifier = signing.as_ref().map(|s| s.verifier());
         let retain = cfg.retain && signing.is_some();
         if !retain {
             let why = match (&cfg.retain, &why_no_key) {
@@ -562,6 +571,7 @@ impl SecurityDrain {
             task: Some(task),
             retainer,
             checkpointer,
+            verifier,
         })
     }
 
@@ -825,36 +835,64 @@ impl Checkpointer {
     /// schedule says: while an earlier key is accepted it signs every stream
     /// that still needs it, so a changed key does not wait an hour. A stream
     /// that needs a key nobody listed is named in the log.
-    async fn key_pass(&self, at: u64) -> Result<Option<u64>, PoolError> {
-        let pools = self.router.pools.as_ref();
+    ///
+    /// `stopped` ends it part way and hands it back, for the next leader:
+    /// each log is signed in its own transaction, so none is left half done.
+    async fn key_pass(
+        &self,
+        at: u64,
+        stopped: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<u64>, PoolError> {
         let log = crate::key_needs::Log::Security;
         let signer = self.signer.as_ref();
         let held = signer.verifier();
-        let taken = self.key_change.take(&self.pool, log, &held, at).await?;
-        if taken.is_none() {
+        let Some(taken) = self.key_change.take(&self.pool, log, &held, at).await? else {
             return Ok(None);
+        };
+        tokio::select! {
+            signed = self.sign_needing(&held, at) => Ok(signed),
+            _ = stopped => {
+                crate::key_needs::KeyChange::give_back(&self.pool, taken, at).await?;
+                Ok(Some(0))
+            }
         }
+    }
+
+    /// The work of [`key_pass`](Self::key_pass).
+    async fn sign_needing(&self, held: &CheckpointVerifier, at: u64) -> Option<u64> {
+        let pools = self.router.pools.as_ref();
+        let log = crate::key_needs::Log::Security;
+        let signer = self.signer.as_ref();
         let walk = crate::key_needs::Walk {
             pause: self.key_change.pause,
             until: None,
         };
-        let current = Some(held.key_id());
-        let found = crate::key_needs::everywhere(&self.pool, pools, log, current, walk).await;
+        let found = crate::key_needs::everywhere(&self.pool, pools, log, Some(held), walk).await;
         if let Some(line) = crate::key_needs::unmet(log, &found, |id| held.holds(id)) {
             eprintln!("worker secevent.checkpoint: {line}");
         }
         if !found.needs.iter().any(|n| held.holds(&n.key_id)) {
-            return Ok(None);
+            return None;
         }
         let sweep = checkpoint_everywhere(&self.pool, pools, signer, Timestamp(at)).await;
-        Ok(Some(swept(&self.metrics, &self.health, sweep)))
+        Some(swept(&self.metrics, &self.health, sweep))
     }
 
     /// Claim the checkpoint tick and, if this replica won it, sign every
     /// scope's head. `None` is "not due, or another replica claimed it";
     /// `Some(n)` is markers signed.
     pub async fn pass(&self, at: u64) -> Result<Option<u64>, PoolError> {
-        if let Some(signed) = self.key_pass(at).await? {
+        self.pass_until(at, std::future::pending()).await
+    }
+
+    /// [`pass`](Self::pass), for a caller that may have to stop: see
+    /// [`key_pass`](Self::key_pass).
+    pub async fn pass_until(
+        &self,
+        at: u64,
+        stopped: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<u64>, PoolError> {
+        if let Some(signed) = self.key_pass(at, stopped).await? {
             return Ok(Some(signed));
         }
         checkpoint_once(

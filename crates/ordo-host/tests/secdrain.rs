@@ -674,8 +674,8 @@ async fn the_checkpoint_pass_signs_the_head_on_its_own_schedule_once_per_period(
     );
     assert_eq!(checkpoint_rows(&pool).await, vec![4]);
 
-    // Its own rows, and nothing else's: the other is the pass that looks for
-    // streams an earlier key signed.
+    // Its own row, and nothing else's. With no earlier key there is no other
+    // pass either.
     let names: Vec<String> = pool
         .rows("SELECT \"name\" FROM \"$schedules\" ORDER BY \"name\"")
         .await
@@ -685,10 +685,7 @@ async fn the_checkpoint_pass_signs_the_head_on_its_own_schedule_once_per_period(
         .collect();
     assert_eq!(
         names,
-        vec![
-            "secevent.checkpoint".to_string(),
-            "secevent.key-change:sec-checkpoint".to_string()
-        ],
+        vec!["secevent.checkpoint".to_string()],
         "the checkpoint pass must claim its own row and must not touch \
          `secevent.retention`: two cadences through one row is the bug \
          `cadence.rs` was written to prevent"
@@ -1194,6 +1191,18 @@ async fn a_pruned_stream_stops_needing_the_key_its_base_was_signed_with() {
         "once"
     );
     assert_eq!(failure(new.verifier()).await, None, "not needed any more");
+    // And once still, with its plain columns changed to hide it.
+    let named = |to: &str, from: &str| {
+        format!("UPDATE \"$secevents\" SET \"op\" = '{to}' WHERE \"op\" = '{from}' AND \"idx\" = 6")
+    };
+    let act = ordo_exec::secevent::KEY_CHANGED_ACT;
+    pool.rows(&named("openTasks", act)).await.unwrap();
+    assert_eq!(
+        checkpoint_scope(&sec, &scope(), &both, now).await.unwrap(),
+        StreamCheckpointed::AlreadyAt(7),
+        "found by its body"
+    );
+    pool.rows(&named(act, "openTasks")).await.unwrap();
 
     // Held, and wrong: another key under the base's id.
     let impostor = new
@@ -1337,6 +1346,11 @@ async fn replicas_that_start_together_write_one_key_change_entry() {
     ordo_exec::secevent::register_checkpoint_schedule(&pool, hour, now as i64)
         .await
         .expect("schedule");
+    // One that is stopped part way hands the pass back.
+    let stopped = replica().await;
+    let none = stopped.pass_until(now, std::future::ready(())).await;
+    assert_eq!(none.unwrap(), Some(0));
+    assert_eq!(checkpoint_rows(&pool).await, vec![3]);
     let (a, b) = (replica().await, replica().await);
     let (x, y) = tokio::join!(a.pass(now), b.pass(now));
     let mut done = [x.unwrap(), y.unwrap()];
@@ -1426,6 +1440,10 @@ async fn a_forged_security_key_change_entry_is_never_signed_over() {
     put_marker(&pool, &stranger, 2, head).await;
     refused().await;
     assert_eq!(checkpoint_rows(&pool).await, vec![2, 4], "nothing signed");
+    let why = ordo_exec::secevent::stream_refusing(&sec, &scope(), &ours.verifier())
+        .await
+        .unwrap();
+    assert!(why.is_some_and(|w| w.contains("ordo restore --record")));
 
     let accepted = key("sec-forge-a", 3).with_earlier(vec![stranger.verifier()]);
     assert!(matches!(

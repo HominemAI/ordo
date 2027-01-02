@@ -228,7 +228,7 @@ impl Attestation {
     }
 }
 
-/// What an attestation tick did. Three answers, because a cron job that
+/// What an attestation tick did. An answer for each, because a cron job that
 /// cannot tell "I signed nothing" from "I signed the head" cannot alarm on
 /// silence — and silence being the signal is the whole reason the cadence
 /// is fixed and published.
@@ -248,6 +248,9 @@ pub enum Attested {
     /// No history to attest to. Distinct from `NotDue`: a space that has
     /// never been written to is not a space whose attestations stopped.
     EmptyChain,
+    /// It is due, and the log is not one this deployment may sign. The reason
+    /// is the one a checkpoint is refused for.
+    Refused { why: String },
 }
 
 /// Register both schedules, each with its own period.
@@ -422,6 +425,19 @@ pub async fn attest_due(
         }
     }
 
+    let db = undo::Db::Pool(pool);
+    let signable = undo::signable_head(db, space, &signer.verifier(), last.as_ref()).await;
+    let (upto, head) = match signable {
+        Ok(head) => head,
+        Err(
+            undo::CheckpointFailure::Store(e)
+            | undo::CheckpointFailure::WouldAnchorTamperedHistory(undo::VerifyFailure::Store(e)),
+        ) => return Err(e),
+        Err(why) => {
+            let why = why.to_string();
+            return Ok(Attested::Refused { why });
+        }
+    };
     let signature = signer.sign(&Attestation::signed_bytes(space, upto, head, now));
     let record = Attestation {
         space: space.clone(),

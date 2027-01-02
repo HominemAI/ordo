@@ -1175,42 +1175,59 @@ impl Stream<'_> {
         cp: &StreamCheckpoint,
         before: u64,
     ) -> Result<bool, PoolError> {
-        // By the plain column. It can hide an entry and never make one: the
-        // body is what counts.
+        let name = key_change::spelling(cp);
+        let all = self.key_changes_stored(db, before).await?;
+        Ok(all.iter().any(|(_, named)| *named == name))
+    }
+
+    /// Every marker a key-change entry before `before` names, with the
+    /// entry's index. Found by the stored body: a plain column can be changed
+    /// by whoever writes to the database, and an entry hidden that way would
+    /// be written again on every signing.
+    async fn key_changes_stored(
+        &self,
+        db: Db<'_>,
+        before: u64,
+    ) -> Result<Vec<(u64, String)>, PoolError> {
         let rows = db
             .rows(&format!(
-                "SELECT \"body\" FROM \"$secevents\" \
-                 WHERE \"scope\" = {} AND \"op\" = {} AND \"idx\" < {before}",
+                "SELECT \"idx\", \"body\" FROM \"$secevents\" \
+                 WHERE \"scope\" = {} AND \"idx\" < {before} \
+                 AND position({}::bytea in \"body\") > 0 ORDER BY \"idx\"",
                 sql_lit(&self.scope.key().0),
-                sql_lit(KEY_CHANGED_ACT)
+                bytea_lit(KEY_CHANGED_ACT.as_bytes())
             ))
             .await?;
-        let name = key_change::spelling(cp);
-        Ok(rows
-            .iter()
-            .filter_map(|row| crate::commandlog::bytea_of(row.first()?.as_ref()))
-            .filter_map(|body| ordo_secevent::read_entry(&body).ok())
-            .any(|stored| match stored {
-                StoredEntry::Known(e) => markers_named(&e).any(|n| n == name),
-                _ => false,
-            }))
+        let mut out = Vec::new();
+        for row in &rows {
+            let idx = row.first().and_then(|c| c.as_ref()?.parse().ok());
+            let body = crate::commandlog::bytea_of(row.get(1).and_then(|c| c.as_ref()));
+            let (Some(idx), Some(body)) = (idx, body) else {
+                continue;
+            };
+            if let Ok(StoredEntry::Known(e)) = ordo_secevent::read_entry(&body) {
+                out.extend(markers_named(&e).map(|m| (idx, m.to_string())));
+            }
+        }
+        Ok(out)
     }
 
     /// The first marker named by a key-change entry no signature covers yet
     /// that may not be relied on. See `key_change::unvouched`.
     async fn unvouched(
         &self,
-        walk: &StreamWalk,
+        key_changes: &[(u64, String)],
+        end: u64,
         verifier: &ordo_commandlog::CheckpointVerifier,
     ) -> Result<Option<String>, PoolError> {
         use key_change::SignedLog;
-        let Some((oldest, _)) = walk.key_changes.first() else {
+        let Some((oldest, _)) = key_changes.first() else {
             return Ok(None);
         };
         // The newest marker that verifies and that the stream agrees with.
         // One older than every key-change entry covers none of them.
         let mut covered = 0;
-        let mut at = walk.head.map_or(0, |(upto, _)| upto);
+        let mut at = end;
         while let Some(cp) = self
             .store
             .try_checkpoint_at_or_below(self.scope, at)
@@ -1223,8 +1240,7 @@ impl Stream<'_> {
             }
             at = cp.upto - 1;
         }
-        let open: Vec<String> = walk
-            .key_changes
+        let open: Vec<String> = key_changes
             .iter()
             .filter(|(idx, _)| *idx >= covered)
             .map(|(_, name)| name.clone())
@@ -1303,11 +1319,25 @@ impl key_change::SignedLog for Stream<'_> {
     }
 }
 
+/// Why this stream may not be signed for what an unsigned key-change entry
+/// names, or `None`. For a report.
+pub async fn stream_refusing(
+    store: &PgSecurityStore,
+    scope: &Scope,
+    verifier: &ordo_commandlog::CheckpointVerifier,
+) -> Result<Option<String>, PoolError> {
+    let log = Stream { store, scope };
+    let end = i64::MAX as u64;
+    let named = log.key_changes_stored(Db::Pool(&store.pool), end).await?;
+    let marker = log.unvouched(&named, end, verifier).await?;
+    Ok(marker.map(|marker| CheckpointRefusal::WouldVouchForAnUnknownMarker { marker }.to_string()))
+}
+
 /// The markers of this stream that keep a key other than `current` needed.
 pub async fn markers_needing_another_key(
     store: &PgSecurityStore,
     scope: &Scope,
-    current: &str,
+    current: Option<&ordo_commandlog::CheckpointVerifier>,
 ) -> Result<Vec<StreamCheckpoint>, PoolError> {
     let latest = store.try_latest_checkpoint(scope).await?;
     let base = store.try_base_index(scope).await? as u64;
@@ -1691,7 +1721,7 @@ async fn checkpoint_step(
         signed = last.upto == upto && verifier.is_current(&last.key_id);
     }
 
-    if let Some(marker) = log.unvouched(&walk, &verifier).await? {
+    if let Some(marker) = log.unvouched(&walk.key_changes, upto, &verifier).await? {
         return Ok(Some(StreamCheckpointed::Refused(
             CheckpointRefusal::WouldVouchForAnUnknownMarker { marker },
         )));
@@ -1700,7 +1730,7 @@ async fn checkpoint_step(
     // The key was changed: say so on the stream, naming the markers the
     // earlier one signed, and sign the head that makes. Once for a change,
     // and again only when retention moves the base to another of them.
-    if may_name {
+    if may_name && verifier.has_earlier() {
         let unnamed = key_change::to_name(&log, at_base, latest, &verifier, upto).await?;
         if !unnamed.is_empty() {
             log.name_earlier(&unnamed, verifier.key_id(), at).await?;

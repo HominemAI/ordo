@@ -453,9 +453,8 @@ impl CommandlogCheckpoint {
             pause: self.key_change.pause,
             until: None,
         };
-        let current = Some(held.key_id());
         let found = tokio::select! {
-            found = everywhere(&ctx.pool, pools, Log::Command, current, walk) => found,
+            found = everywhere(&ctx.pool, pools, Log::Command, Some(&held), walk) => found,
             _ = ctx.cancel.sleep(Duration::MAX) => {
                 KeyChange::give_back(&ctx.pool, taken, now).await?;
                 return Ok(0);
@@ -605,13 +604,14 @@ impl CommandlogAttest {
         }
     }
 
-    /// Sign `space`'s head in `chain` if it is due. How many were signed.
+    /// Sign `space`'s head in `chain` if it is due. How many were signed, or
+    /// why this log may not be.
     async fn sign(
         &self,
         chain: &ordo_exec::Pool,
         space: &LogSpace,
         now: u64,
-    ) -> Result<u64, ordo_exec::PoolError> {
+    ) -> Result<Result<u64, String>, ordo_exec::PoolError> {
         let done = ordo_exec::cadence::attest_due(
             chain,
             space,
@@ -620,9 +620,17 @@ impl CommandlogAttest {
             Timestamp(now),
         );
         Ok(match done.await? {
-            ordo_exec::cadence::Attested::Signed(_) => 1,
-            _ => 0,
+            ordo_exec::cadence::Attested::Signed(_) => Ok(1),
+            ordo_exec::cadence::Attested::Refused { why } => Err(why),
+            _ => Ok(0),
         })
+    }
+
+    /// `space`'s log may not be signed. It is set aside and still owed, so it
+    /// is signed when the log is put right, and the others go on.
+    fn refuses(&self, space: &LogSpace, why: String, now: u64) {
+        let why = ordo_exec::PoolError::db(why);
+        self.aside.alone(&space.0, &why, now);
     }
 
     /// The tenant's database has the table its attestations go in. Asked of
@@ -647,7 +655,7 @@ impl CommandlogAttest {
         chain: &ordo_exec::Pool,
         space: &LogSpace,
         now: u64,
-    ) -> Result<u64, ordo_exec::PoolError> {
+    ) -> Result<Result<u64, String>, ordo_exec::PoolError> {
         self.prepare(chain).await?;
         ordo_exec::webhook::settle_start(&ctx.pool, chain, space).await?;
         let signed = self.sign(chain, space, now).await?;
@@ -669,7 +677,9 @@ impl CommandlogAttest {
             (ordo_exec::webhook::sink_spaces(&ctx.pool).await?)
                 .into_iter()
                 .collect();
-        self.aside.keep(sinks.iter().map(|s| s.0.as_str()));
+        let own = ctx.space.0.as_str();
+        self.aside
+            .keep(sinks.iter().map(|s| s.0.as_str()).chain([own]));
         let mut signed = 0;
         let mut fault = None;
         for space in owed {
@@ -716,7 +726,8 @@ impl CommandlogAttest {
                 }
             };
             match done {
-                Ok(n) => {
+                Ok(Err(why)) => self.refuses(space, why, now),
+                Ok(Ok(n)) => {
                     signed += n;
                     self.aside.works(&space.0);
                     if n > 0 {
@@ -768,12 +779,20 @@ impl Worker for CommandlogAttest {
             // it in the outbox. A fault of it stops no tenant's.
             let all = owed.len();
             owed.retain(|s| *s != space);
-            let own = if owed.len() < all {
+            let own = if owed.len() < all && !self.aside.rests(&space.0, now) {
                 let signed = self.sign(&ctx.pool, &space, now).await;
-                if signed.is_ok() {
-                    cadence::attest_settled(&ctx.pool, &space).await?;
+                match signed {
+                    Ok(Ok(n)) => {
+                        self.aside.works(&space.0);
+                        cadence::attest_settled(&ctx.pool, &space).await?;
+                        Ok(n)
+                    }
+                    Ok(Err(why)) => {
+                        self.refuses(&space, why, now);
+                        Ok(0)
+                    }
+                    Err(e) => Err(e),
                 }
-                signed
             } else {
                 Ok(0)
             };
@@ -839,14 +858,17 @@ impl Worker for SecEventCheckpoint {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            Ok(match self.checkpointer.pass(ctx.now()).await? {
-                // Zero is `Progress::idle()` and not `did(0)`: a claimed tick
-                // on which every stream's head was already signed is a quiet
-                // period, and a supervisor that counted it as work would
-                // report a deployment with no security traffic as busy.
-                Some(signed) if signed > 0 => Progress::did(signed),
-                _ => Progress::idle(),
-            })
+            let stopped = ctx.cancel.sleep(Duration::MAX);
+            Ok(
+                match self.checkpointer.pass_until(ctx.now(), stopped).await? {
+                    // Zero is `Progress::idle()` and not `did(0)`: a claimed tick
+                    // on which every stream's head was already signed is a quiet
+                    // period, and a supervisor that counted it as work would
+                    // report a deployment with no security traffic as busy.
+                    Some(signed) if signed > 0 => Progress::did(signed),
+                    _ => Progress::idle(),
+                },
+            )
         })
     }
 }

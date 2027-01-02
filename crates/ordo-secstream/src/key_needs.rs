@@ -69,6 +69,20 @@ pub struct KeyNeeds {
     pub needs: Vec<Need>,
     /// Each a database, or a log in one, with why it was not read.
     pub unread: Vec<String>,
+    /// Logs that are not signed for a key-change entry nobody vouches for,
+    /// whatever key they need: each space, and why.
+    pub refusing: Vec<(String, String)>,
+}
+
+/// One database's part of [`KeyNeeds`].
+type Found = (Vec<Need>, Vec<(String, String)>);
+
+/// A security stream's space, or `$deployment`.
+fn space_of(scope: &Scope) -> String {
+    match scope {
+        Scope::Deployment => ordo_secevent::DEPLOYMENT_KEY.to_string(),
+        Scope::Space(s) => s.0.clone(),
+    }
 }
 
 /// How a walk over every database goes.
@@ -119,9 +133,8 @@ impl KeyChange {
         KeyChange { pause, every }
     }
 
-    /// Take the pass over `log` if it is due. With no earlier key accepted it
-    /// is due once: there is nothing to sign, only spaces to name that need a
-    /// key nobody listed.
+    /// Take the pass over `log` if it is due. With no earlier key accepted
+    /// there is nothing to sign, so it never is, and nothing is read.
     pub async fn take(
         &self,
         control: &Pool,
@@ -129,12 +142,11 @@ impl KeyChange {
         keys: &CheckpointVerifier,
         now: u64,
     ) -> Result<Option<Taken>, PoolError> {
-        /// As good as never, and no overflow.
-        const ONCE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
-        let ids = keys.key_ids();
-        let every = if ids.len() > 1 { self.every } else { ONCE };
-        let (now, every) = (now as i64, every.as_secs() as i64);
-        let name = format!("{}{}", log.schedule(), ids.join(","));
+        if !keys.has_earlier() {
+            return Ok(None);
+        }
+        let (now, every) = (now as i64, self.every.as_secs() as i64);
+        let name = format!("{}{}", log.schedule(), keys.key_ids().join(","));
         let tx = control
             .begin_for(ordo_exec::OpClass::AddressedWrite)
             .await?;
@@ -154,7 +166,10 @@ impl KeyChange {
 }
 
 /// What the command logs in `pool` need besides `current`.
-pub async fn command_logs(pool: &Pool, current: &str) -> Result<Vec<Need>, PoolError> {
+async fn command_logs(
+    pool: &Pool,
+    current: Option<&CheckpointVerifier>,
+) -> Result<Found, PoolError> {
     let db = Db::Pool(pool);
     let mut needs = Vec::new();
     for SpaceId(space) in undo::checkpointed_spaces(db).await? {
@@ -168,42 +183,52 @@ pub async fn command_logs(pool: &Pool, current: &str) -> Result<Vec<Need>, PoolE
             });
         }
     }
-    Ok(needs)
+    let refusing = match current {
+        Some(keys) => undo::logs_refusing(db, keys).await?,
+        None => Vec::new(),
+    };
+    let refusing = refusing.into_iter().map(|(space, why)| (space.0, why));
+    Ok((needs, refusing.collect()))
 }
 
 /// What the security streams in `pool` need besides `current`.
-pub async fn security_streams(pool: &Pool, current: &str) -> Result<Vec<Need>, PoolError> {
+async fn security_streams(
+    pool: &Pool,
+    current: Option<&CheckpointVerifier>,
+) -> Result<Found, PoolError> {
     let store = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
-    let mut needs = Vec::new();
+    let (mut needs, mut refusing) = (Vec::new(), Vec::new());
     for scope in store.try_scopes().await? {
         for cp in secevent::markers_needing_another_key(&store, &scope, current).await? {
             needs.push(Need {
                 log: Log::Security,
-                space: match &scope {
-                    Scope::Deployment => ordo_secevent::DEPLOYMENT_KEY.to_string(),
-                    Scope::Space(s) => s.0.clone(),
-                },
+                space: space_of(&scope),
                 key_id: cp.key_id,
                 position: cp.upto,
             });
         }
+        if let Some(keys) = current {
+            let why = secevent::stream_refusing(&store, &scope, keys).await?;
+            refusing.extend(why.map(|why| (space_of(&scope), why)));
+        }
     }
-    Ok(needs)
+    Ok((needs, refusing))
 }
 
-/// `log`'s needs in every database of the deployment. `current` is the id of
-/// the key that signs it now; with none, every checkpoint's key is needed.
+/// `log`'s needs in every database of the deployment. `current` is the
+/// key that signs it now, with the earlier ones accepted; with none, every
+/// checkpoint's key is needed.
 ///
-/// One database at a time, and a few small reads for each log in it.
+/// One database at a time: a few small reads for each log in it, and one
+/// search of the stored entries for those a changed key wrote.
 pub async fn everywhere(
     control: &Pool,
     pools: &dyn PoolResolver,
     log: Log,
-    current: Option<&str>,
+    current: Option<&CheckpointVerifier>,
     walk: Walk,
 ) -> KeyNeeds {
     let mut out = KeyNeeds::default();
-    let current = current.unwrap_or_default();
     let mut unread = Vec::new();
     let listed = walk.within(crate::secdrain::databases(control, pools, &mut unread));
     let Some(databases) = listed.await else {
@@ -226,7 +251,10 @@ pub async fn everywhere(
             })
             .await;
         match found {
-            Some(Ok(needs)) => out.needs.extend(needs),
+            Some(Ok((needs, refusing))) => {
+                out.needs.extend(needs);
+                out.refusing.extend(refusing);
+            }
             Some(Err(e)) => out.unread.push(format!("{label}: {e}")),
             None => {
                 out.unread.push(format!(

@@ -2414,3 +2414,6 @@
 {"seq": 2417, "item": "built-in-op-answers-2-medium-and", "ask": 3, "at": "2027-01-02T05:13:16Z", "status": "open", "text": "Okay", "source": "page", "read": true}
 {"seq": 2418, "item": "built-in-op-answers-2-medium-and", "ask": 4, "at": "2027-01-02T05:13:27Z", "status": "open", "text": "Yes", "source": "page", "read": true}
 {"seq": 2419, "item": "built-in-op-answers-2-medium-and", "ask": 5, "at": "2027-01-02T05:13:42Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2420, "item": "built-in-op-answers-2-medium-and", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Okay", "source": "record", "read": true}
+{"seq": 2421, "item": "built-in-op-answers-2-medium-and", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2422, "item": "built-in-op-answers-2-medium-and", "ask": 5, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}

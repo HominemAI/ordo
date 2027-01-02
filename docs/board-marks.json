@@ -35,6 +35,22 @@
   "mark": "done",
   "at": "2027-01-02T00:43:39+00:00"
  },
+ "a-function-cannot-call-a-built-in-op:1": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:03+00:00"
+ },
+ "a-function-cannot-call-a-built-in-op:2": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:05+00:00"
+ },
+ "a-function-cannot-call-a-built-in-op:3": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:09+00:00"
+ },
+ "a-function-cannot-call-a-built-in-op:4": {
+  "mark": "done",
+  "at": "2027-01-02T02:02:25+00:00"
+ },
  "a-page-write-can-lose-to-a-run:1": {
   "mark": "done",
   "at": "2026-12-31T04:13:40+00:00"
@@ -387,6 +403,22 @@
   "mark": "done",
   "at": "2026-10-09T19:45:35+00:00"
  },
+ "audit-logs-what-the-adversarial-check:1": {
+  "mark": "done",
+  "at": "2027-01-02T01:42:41+00:00"
+ },
+ "audit-logs-what-the-adversarial-check:2": {
+  "mark": "done",
+  "at": "2027-01-02T01:42:26+00:00"
+ },
+ "audit-logs-what-the-adversarial-check:3": {
+  "mark": "questions",
+  "at": "2027-01-02T01:42:24+00:00"
+ },
+ "audit-logs-what-the-adversarial-check:4": {
+  "mark": "done",
+  "at": "2027-01-02T01:42:39+00:00"
+ },
  "audit-one-interface-and-one-typed:2": {
   "mark": "done",
   "at": "2026-10-23T08:10:19+00:00"
@@ -680,8 +712,8 @@
   "at": "2027-01-02T00:42:41+00:00"
  },
  "cmdlog-key-change-stops-checkpoints:2": {
-  "mark": "questions",
-  "at": "2027-01-02T00:42:40+00:00"
+  "mark": "done",
+  "at": "2027-01-02T01:40:46+00:00"
  },
  "command-log-compatibility:1": {
   "mark": "questions",
@@ -1954,6 +1986,22 @@
  "move-the-ci-runners-from-a:1": {
   "mark": "done",
   "at": "2026-10-23T21:01:00+00:00"
+ },
+ "moving-ordo-to-post-quantum-cryptography-what:1": {
+  "mark": "done",
+  "at": "2027-01-02T01:43:18+00:00"
+ },
+ "moving-ordo-to-post-quantum-cryptography-what:2": {
+  "mark": "done",
+  "at": "2027-01-02T01:43:17+00:00"
+ },
+ "moving-ordo-to-post-quantum-cryptography-what:3": {
+  "mark": "done",
+  "at": "2027-01-02T01:43:16+00:00"
+ },
+ "moving-ordo-to-post-quantum-cryptography-what:4": {
+  "mark": "done",
+  "at": "2027-01-02T01:43:58+00:00"
  },
  "nine-unit-coverage-floors-read-below:1": {
   "mark": "done",

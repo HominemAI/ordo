@@ -2369,3 +2369,32 @@
 {"seq": 2372, "item": "a-door-keeps-accepting-a-retired", "ask": 0, "at": "2027-01-02T00:43:41Z", "status": "decided", "text": "", "source": "page", "read": true}
 {"seq": 2373, "item": "cmdlog-key-change-stops-checkpoints", "ask": 1, "at": "2027-01-01", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
 {"seq": 2374, "item": "a-door-keeps-accepting-a-retired", "ask": 2, "at": "2027-01-01", "status": "decided", "text": "yes.", "source": "record", "read": true}
+{"seq": 2375, "item": "cmdlog-key-change-stops-checkpoints", "ask": 2, "at": "2027-01-02T01:40:34Z", "status": "open", "text": "Yes - as long as our adverserial agent agrees and doesnt change the plan.", "source": "page", "read": true}
+{"seq": 2376, "item": "cmdlog-key-change-stops-checkpoints", "ask": 0, "at": "2027-01-02T01:40:50Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2377, "item": "audit-logs-what-the-adversarial-check", "ask": 1, "at": "2027-01-02T01:41:09Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2378, "item": "audit-logs-what-the-adversarial-check", "ask": 2, "at": "2027-01-02T01:41:12Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2379, "item": "audit-logs-what-the-adversarial-check", "ask": 3, "at": "2027-01-02T01:42:23Z", "status": "open", "text": "isnt this a feature already? Like where are they supposed to go? In the case of a tenant with their own database (ByoDB) it is owned there as well? I just want to understand better.", "source": "page", "read": true}
+{"seq": 2380, "item": "audit-logs-what-the-adversarial-check", "ask": 4, "at": "2027-01-02T01:42:32Z", "status": "open", "text": "Roadmap.", "source": "page", "read": true}
+{"seq": 2381, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 1, "at": "2027-01-02T01:43:03Z", "status": "open", "text": "Agreed.", "source": "page", "read": true}
+{"seq": 2382, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 2, "at": "2027-01-02T01:43:08Z", "status": "open", "text": "Agreed.", "source": "page", "read": true}
+{"seq": 2383, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 3, "at": "2027-01-02T01:43:15Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2384, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 4, "at": "2027-01-02T01:43:57Z", "status": "open", "text": "yes, separate from the PQC work", "source": "page", "read": true}
+{"seq": 2385, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 0, "at": "2027-01-02T01:44:00Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2386, "item": "cmdlog-key-change-stops-checkpoints", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Yes - as long as our adverserial agent agrees and doesnt change the plan.", "source": "record", "read": true}
+{"seq": 2387, "item": "audit-logs-what-the-adversarial-check", "ask": 1, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2388, "item": "audit-logs-what-the-adversarial-check", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2389, "item": "audit-logs-what-the-adversarial-check", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "Roadmap.", "source": "record", "read": true}
+{"seq": 2390, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 1, "at": "2027-01-02", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
+{"seq": 2391, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
+{"seq": 2392, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2393, "item": "moving-ordo-to-post-quantum-cryptography-what", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "yes, separate from the PQC work", "source": "record", "read": true}
+{"seq": 2394, "item": "audit-logs-what-the-adversarial-check", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "alright. That works. We can add those as well.", "source": "record", "read": true}
+{"seq": 2395, "item": "audit-logs-what-the-adversarial-check", "ask": 0, "at": "2027-01-02", "status": "decided", "text": "Yeah okay. Lets implement these features. A deployment owned tenant also needs a way to get them to the user, so as long as we addthe functionality the app dev can deliver it however they choose.", "source": "record", "read": true}
+{"seq": 2396, "item": "a-function-cannot-call-a-built-in-op", "ask": 1, "at": "2027-01-02T02:02:03Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2397, "item": "a-function-cannot-call-a-built-in-op", "ask": 2, "at": "2027-01-02T02:02:05Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2398, "item": "a-function-cannot-call-a-built-in-op", "ask": 3, "at": "2027-01-02T02:02:08Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2399, "item": "a-function-cannot-call-a-built-in-op", "ask": 4, "at": "2027-01-02T02:02:23Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2400, "item": "a-function-cannot-call-a-built-in-op", "ask": 1, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2401, "item": "a-function-cannot-call-a-built-in-op", "ask": 2, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2402, "item": "a-function-cannot-call-a-built-in-op", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2403, "item": "a-function-cannot-call-a-built-in-op", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}

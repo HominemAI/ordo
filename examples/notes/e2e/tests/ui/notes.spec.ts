@@ -134,6 +134,27 @@ test('after the network returns, the page catches up by itself', async ({ browse
   await context.close();
 });
 
+test('the offer to add a passkey is on screen before the notes are, so nothing moves under a press', async ({ browser }) => {
+  // The offer sits above the notes. It once came after them, when the door
+  // had said the account holds no passkey, and pushed the list down: a press
+  // on a note that began before the move ended on something else, and the note
+  // did not open (2027-01-01, Firefox). What this page shows first is what
+  // the observer records, whatever the door's timing.
+  const kim = await joinByEmail(browser, 'Kim');
+  await kim.context.addInitScript(() => {
+    const seen = new MutationObserver(() => {
+      if (document.getElementById('new-title') === null) return;
+      seen.disconnect();
+      (window as { offeredFirst?: boolean }).offeredFirst = document.getElementById('add-passkey-title') !== null;
+    });
+    seen.observe(document, { childList: true, subtree: true });
+  });
+  const second = await kim.anotherTab();
+  await expect(second.getByRole('heading', { name: 'Add a passkey' })).toBeVisible();
+  expect(await second.evaluate(() => (window as { offeredFirst?: boolean }).offeredFirst)).toBe(true);
+  await kim.context.close();
+});
+
 test('two tabs edit the same note: the second save is refused, nothing is lost, and the person keeps their text', async ({
   browser,
 }) => {

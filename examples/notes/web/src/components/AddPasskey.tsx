@@ -1,5 +1,5 @@
 import type { EmailCodeSent } from '@hominemai/ordo-sdk/auth/email.js';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { returnUrl, type Connection } from '../config.js';
 import { friendly } from '../errors.js';
 import type { Session } from '../session.js';
@@ -21,27 +21,15 @@ interface Props {
  * emailed-code account it is a new code to the same address. For an account
  * that came in through an outside connection it is another trip to the
  * provider and back: the first press leaves, and on return a second press
- * adds the passkey. Shown only when the account holds no passkey.
+ * adds the passkey. The page renders this only for an account that held no
+ * passkey when it came in (`App.tsx`).
  */
 export function AddPasskey({ session, human, connections }: Props) {
-  const [needed, setNeeded] = useState(false);
   const [sent, setSent] = useState<EmailCodeSent | null>(null);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    session.hasPasskey().then(
-      (has) => alive && setNeeded(!has),
-      // Unknown: say nothing rather than nag.
-      () => undefined,
-    );
-    return () => {
-      alive = false;
-    };
-  }, [session]);
 
   if (done) {
     return (
@@ -50,7 +38,6 @@ export function AddPasskey({ session, human, connections }: Props) {
       </p>
     );
   }
-  if (!needed) return null;
 
   const run = async (act: () => Promise<void>) => {
     setBusy(true);

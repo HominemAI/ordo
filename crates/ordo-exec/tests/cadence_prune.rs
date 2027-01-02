@@ -1171,8 +1171,37 @@ async fn a_prune_by_age_stops_at_an_entry_a_newer_ordo_wrote() {
     );
 }
 
-/// Rows of `$commandlog` that `work` reads, on connections of its own: they
-/// give their counts when they close.
+async fn without_ddl(db: &str, size: usize) -> Pool {
+    Pool::connect_without_ddl(PoolConfig {
+        db: db.to_string(),
+        size,
+        ..PoolConfig::from_env()
+    })
+    .await
+    .unwrap()
+}
+
+/// Wait until `counting` has the one connection to its database. The others
+/// give their counts when they close, and an idle one seconds late.
+async fn alone(counting: &Pool) {
+    for _ in 0..300 {
+        let others = counting
+            .rows(
+                "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                 AND backend_type = 'client backend' AND pid <> pg_backend_pid()",
+            )
+            .await
+            .unwrap();
+        if others.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("a connection stayed open");
+}
+
+/// Rows of `$commandlog` that `work` reads, on connections of its own.
+/// `counting` has 1 connection.
 async fn log_rows_read<F: std::future::Future<Output = ()>>(
     db: &str,
     counting: &Pool,
@@ -1184,22 +1213,10 @@ async fn log_rows_read<F: std::future::Future<Output = ()>>(
         let rows = counting.rows(sql).await.unwrap();
         rows[0][0].as_ref().unwrap().parse::<i64>().unwrap()
     };
+    alone(counting).await;
     let before = count().await;
-    let pool = Pool::connect_without_ddl(PoolConfig {
-        db: db.to_string(),
-        size: 4,
-        ..PoolConfig::from_env()
-    })
-    .await
-    .unwrap();
-    work(pool).await;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if count().await > before {
-            break;
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    work(without_ddl(db, 4).await).await;
+    alone(counting).await;
     count().await - before
 }
 
@@ -1227,6 +1244,8 @@ async fn signing_reads_the_entries_since_the_last_signature_and_not_the_log() {
         tx.commit().await.unwrap();
     }
     pool.rows("VACUUM ANALYZE").await.unwrap();
+    drop((pool, witness));
+    let pool = without_ddl(DB, 1).await;
 
     let new = || Ed25519Signer::from_seed("chain-key-2027", &[12u8; 32]);
     let both = || new().with_earlier(vec![old.verifier()]);

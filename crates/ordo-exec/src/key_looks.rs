@@ -16,10 +16,10 @@ pub const PLACE: &str = "\"host\" || ':' || \"port\" || '/' || \"db\"";
 /// Nothing where no such pass was ever made.
 pub async fn look_again(control: &Pool, space: &SpaceId) -> Result<(), PoolError> {
     let made = control
-        .rows(&format!(
+        .rows(
             "SELECT to_regclass('\"$keylooks\"') IS NOT NULL \
-                AND to_regclass('\"$spacedb\"') IS NOT NULL"
-        ))
+                AND to_regclass('\"$spacedb\"') IS NOT NULL",
+        )
         .await?;
     if made.first().and_then(|row| row.first()?.as_deref()) != Some("t") {
         return Ok(());

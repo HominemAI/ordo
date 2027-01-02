@@ -29,7 +29,7 @@ interface DoorHealth {
   console?: { warnings?: Warning[] };
 }
 
-function Warnings(props: { label: string; warnings?: Warning[] }) {
+function Warnings(props: { label: string; warnings: Warning[] | undefined }) {
   if (!props.warnings || props.warnings.length === 0) return null;
   return (
     <div className="note" role="status" aria-label={props.label}>

@@ -19,7 +19,7 @@ use ordo_api::{OpSpec, ParamTy};
 use ordo_exec::PoolConfig;
 use serde_json::{json, Map, Value};
 
-use super::actors::{principal_of, World};
+use super::actors::{self, principal_of, Person, World};
 use super::identity::Issuer;
 use super::policy::{kind_of, Kind};
 use super::{Answer, Deployment, MASTER, PAGE_KEY, TOKEN_KEY};
@@ -78,6 +78,10 @@ impl Internals {
             }
             tenants.push((p.space.clone(), p.member.clone()));
             tenants.push((p.space.clone(), principal_of(&p.token)));
+        }
+        for key in ["MEMBER", "PRINCIPAL", "NAME", "IDENTIFIER"] {
+            let text = w.var(&format!("OUTSIDER_{key}")).to_string();
+            tenants.push((w.var("T2").to_string(), text));
         }
         Internals { everyone, tenants }
     }
@@ -179,9 +183,12 @@ pub enum Fill {
     Theirs,
     /// Every one, with text no store takes without quoting.
     Odd,
+    /// Every one, naming the caller's own tenant's people and rows, so the
+    /// op finds what it is asked about.
+    Own,
 }
 
-pub const FILLS: &[Fill] = &[Fill::Nobody, Fill::Theirs, Fill::Odd];
+pub const FILLS: &[Fill] = &[Fill::Nobody, Fill::Theirs, Fill::Odd, Fill::Own];
 
 pub fn params(op: &OpSpec, fill: Fill, w: &World) -> Value {
     let mut out = Map::new();
@@ -213,6 +220,108 @@ pub fn params(op: &OpSpec, fill: Fill, w: &World) -> Value {
     Value::Object(out)
 }
 
+/// Put ids of objects that exist in `params`, made now by the owner of T1:
+/// each op gets its own, so one that ends its object costs no other.
+pub fn name_real_ones(
+    d: &Deployment,
+    w: &World,
+    owner: &Person,
+    token: &str,
+    op: &OpSpec,
+    sent: &mut Value,
+) {
+    let run = |name: &str, sent: Value| {
+        let a = actors::op(d, &owner.space, token, "POST", name, &sent);
+        assert_eq!(a.status, 200, "{name} for {}: {}", op.name, a.text());
+        a.json()["rows"][0].clone()
+    };
+    let listed = |name: &str, field: &str| {
+        let a = actors::op(d, &owner.space, token, "GET", name, &json!({}));
+        let rows = a.json()["rows"].as_array().cloned().unwrap_or_default();
+        rows.iter()
+            .find_map(|r| r[field].as_str())
+            .unwrap_or_else(|| panic!("{name} lists no {field}: {}", a.text()))
+            .to_string()
+    };
+    let id_of = |row: &Value| {
+        ["created", "id"]
+            .iter()
+            .find_map(|k| row[*k].as_str())
+            .unwrap_or_else(|| panic!("no id in {row}"))
+            .to_string()
+    };
+    let note = || actors::note(d, owner, "driven");
+    let request = || {
+        let ask = json!({
+            "space": owner.space, "agent": super::AGENT, "person": owner.member,
+            "ops": ["myNotes"], "hours": 2,
+        });
+        let a = d.auth("/auth/delegation/request", &ask, None);
+        assert_eq!(a.status, 201, "a delegation request: {}", a.text());
+        a.json()["request"].as_str().expect("request").to_string()
+    };
+    for p in &op.params {
+        let real = match (op.name.as_str(), p.name.as_str()) {
+            ("deleteNote" | "editNote" | "noteById", "id") => note(),
+            (_, "note") if matches!(p.ty, ParamTy::Id) => note(),
+            (_, "request") => request(),
+            (_, "delegation") => {
+                let row = run("std.delegation.approve", json!({"request": request()}));
+                row["delegation"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no delegation in {row}"))
+                    .to_string()
+            }
+            (_, "group") => {
+                let row = run("std.space.createGroup", json!({"name": actors::stamp()}));
+                row["group"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no group in {row}"))
+                    .to_string()
+            }
+            (_, "link") => actors::link_with(d, owner, token, &note(), json!({})).1,
+            ("std.space.revokeInvitation", "id") => {
+                run(
+                    "std.space.invite",
+                    json!({"role": "viewer", "expires": "1d"}),
+                );
+                listed("std.space.invitations", "id")
+            }
+            // Gus took a share of Ann's when the world was built.
+            ("std.space.revokeShare", "seat") => listed("std.space.shares", "seat"),
+            (name, "id") if name.starts_with("std.") && name.matches('.').count() == 2 => {
+                let entity = name.split('.').nth(1).unwrap_or_default();
+                let create = format!("std.{entity}.create");
+                let program = ordo_conformance::Fixture::from_source(super::SOURCE, "").unwrap();
+                let Some(spec) = specs(&program).into_iter().find(|s| s.name == create) else {
+                    continue;
+                };
+                let mut row = params(&spec, Fill::Own, w);
+                for p in &spec.params {
+                    if p.name == "note" {
+                        row["note"] = json!(note());
+                    }
+                }
+                id_of(&run(&create, row))
+            }
+            _ => continue,
+        };
+        sent[&p.name] = json!(real);
+    }
+    // These two end a tie between two objects, so it is made first.
+    match op.name.as_str() {
+        "std.space.removeFromGroup" => {
+            run("std.space.addToGroup", sent.clone());
+        }
+        "revokeNotesAccess" => {
+            let mut grant = sent.clone();
+            grant["level"] = json!("read");
+            run("grantNotesAccess", grant);
+        }
+        _ => {}
+    }
+}
+
 fn text(name: &str, fill: Fill, w: &World) -> String {
     // A closed word or a list gets one the op takes, so the cell meets the
     // refusal behind the shape check.
@@ -231,9 +340,16 @@ fn text(name: &str, fill: Fill, w: &World) -> String {
     match fill {
         Fill::Nobody => "zz_nobody".into(),
         Fill::Odd => r#"zz'"\;%--"#.into(),
+        Fill::Own => match name {
+            "member" | "person" => w.var("MEMBER_RON").into(),
+            "principal" | "to" => principal_of(&w.people["ron"].token),
+            "space" | "tenant" | "from" => w.var("T1").into(),
+            _ => w.var("NOTE_A").into(),
+        },
         Fill::Theirs => match name {
-            "member" | "person" => w.var("MEMBER_CARL").into(),
-            "principal" | "to" => principal_of(&w.people["carl"].token),
+            "member" | "person" => w.var("OUTSIDER_MEMBER").into(),
+            "principal" | "to" => w.var("OUTSIDER_PRINCIPAL").into(),
+            "identifier" => w.var("OUTSIDER_IDENTIFIER").into(),
             "space" | "tenant" | "from" => w.var("T2").into(),
             _ => w.var("NOTE_T2").into(),
         },

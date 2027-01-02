@@ -194,22 +194,47 @@ fn other_space_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verd
     }
 }
 
+/// The tenant ops no fill gets past their first lookup, and why. Printed by
+/// every run. Their refusals are read all the same.
+const NOT_DRIVEN: &[(&str, &str)] = &[];
+
 /// Every op run for real, for what its answer and its refusals say. Run
 /// last: some of these land and change the tenant.
 ///
-/// A cell is judged only for internals: another suite says what each op does. An op the owner may call and that no
-/// fill got past the door and the parameter check fails too, so the sweep cannot go quiet.
+/// A cell is judged only for internals: other suites say what each op does.
+/// So the sweep cannot go quiet, each op must also be shown to have run:
+///
+/// - An op of the deployment's own refuses a tenant's owner in one sentence,
+///   the same whatever the parameters say, so it read none of them.
+/// - Any other op the owner may call must, for one fill, succeed or refuse
+///   with something other than the door's refusal, the parameter check's or
+///   `not_found`. One that does not is in [`NOT_DRIVEN`] with its reason.
 fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
     let program = ordo_conformance::Fixture::from_source(authz_support::SOURCE, "").unwrap();
     let mut answers = std::collections::BTreeMap::<String, usize>::new();
+    let shape = [
+        "400/bound_violation",
+        "400/invalid_param",
+        "400/param_type_mismatch",
+    ];
+    let olga = &w.people["olga"];
+    // A session kept since the world was built may be past its touch.
+    let owner = actors::step_up(d, &olga.device, &olga.token);
     for op in internals::specs(&program) {
         let (_, method) = ordo_api::router::method_for(op.kind);
         let mut saw = Vec::new();
+        let mut told = std::collections::BTreeSet::new();
         for actor in ["viewer", "manager", "owner"] {
             let a = w.actor(actor);
-            let token = a.token.clone().unwrap_or_default();
+            let token = match actor {
+                "owner" => owner.clone(),
+                _ => a.token.clone().unwrap_or_default(),
+            };
             for fill in internals::FILLS {
-                let params = internals::params(&op, *fill, w);
+                let mut params = internals::params(&op, *fill, w);
+                if actor == "owner" && matches!(fill, internals::Fill::Own) {
+                    internals::name_real_ones(d, w, olga, &owner, &op, &mut params);
+                }
                 let answer = actors::op(d, &a.space, &token, method, &op.name, &params);
                 let what = format!("driven {} [{actor}] {fill:?}", op.name);
                 let sent = params.to_string();
@@ -219,26 +244,48 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                     .or_default() += 1;
                 if actor == "owner" {
                     saw.push(format!("{}/{}", answer.status, answer.code()));
+                    if !shape.contains(&saw[saw.len() - 1].as_str()) {
+                        told.insert(format!("{} {}", answer.status, answer.text()));
+                    }
                 }
                 v.cells += 1;
             }
         }
+        let class = policy::op_class(&op.name).expect("the guard checked every op has a class");
         let (expect, _) = policy::expect_op_in(&op.name, op.kind, "owner", w.var("T1"));
-        // The door, or the parameter's own shape: the op's work never ran.
-        let stopped = [
+        if expect != Expect::Pass {
+            continue;
+        }
+        if policy::the_deployments_own(&op.name, class) {
+            if told.len() != 1 || saw.iter().any(|s| s.starts_with("200")) {
+                v.surprises.push(format!(
+                    "driven {}: the deployment's own op answers a tenant's owner more than one \
+                     refusal: {told:?}",
+                    op.name
+                ));
+            }
+            continue;
+        }
+        let door = [
             "0/",
-            "400/bound_violation",
-            "400/invalid_param",
-            "400/param_type_mismatch",
             "403/access_denied",
             "403/presence_required",
+            "404/not_found",
         ];
-        if expect == Expect::Pass && saw.iter().all(|s| stopped.contains(&s.as_str())) {
-            v.surprises.push(format!(
-                "driven {}: no fill got past the door and the parameter check, saw {saw:?}. \
-                 Give its closed word in `internals::text`",
+        let quiet = saw
+            .iter()
+            .all(|s| door.contains(&s.as_str()) || shape.contains(&s.as_str()));
+        match NOT_DRIVEN.iter().find(|(name, _)| *name == op.name) {
+            Some((name, why)) if quiet => eprintln!("not driven: {name}: {why}"),
+            Some((name, _)) => v.surprises.push(format!(
+                "driven {name}: it ran, saw {saw:?}; take it off `NOT_DRIVEN`"
+            )),
+            None if quiet => v.surprises.push(format!(
+                "driven {}: no fill reached its work, saw {saw:?}. Give it a real object in \
+                 `internals::name_real_ones`, or name it in `NOT_DRIVEN` with the reason",
                 op.name
-            ));
+            )),
+            None => {}
         }
     }
     eprintln!("driven cells by answer: {answers:#?}");

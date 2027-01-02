@@ -304,7 +304,7 @@ export function Tenants(props: { onSignedOut: () => void }) {
                             void act(async () => {
                               const r = await withTouch(() => exportTenant(t.id));
                               setDone(
-                                `Exported ${t.name} to bundle ${r.exported.bundle} on the deployment.`,
+                                `Exported ${t.name} to bundle ${r.exported.bundle} on the deployment. The deployment owner finds its folder with std.deployment.backups.`,
                               );
                             })
                           }

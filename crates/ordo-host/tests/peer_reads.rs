@@ -22,7 +22,7 @@
 //!   $caller` is decided by the granter for the person, and the call is
 //!   made for that person past their 10-minute ID token;
 //! - a granter that does not answer in `ORDO_PEER_TIMEOUT_SECS` refuses the
-//!   op with `peer_unavailable`, naming the setting;
+//!   op with `peer_unavailable`;
 //! - a read the granter does not grant is refused with `peer_refused`,
 //!   naming the grant line;
 //!
@@ -1412,9 +1412,10 @@ async fn a_granter_answering_empty_pages_with_a_next_is_refused() {
 
 /// **`ORDO_PEER_MAX_ANSWER_BYTES` bounds what one answer may carry.** A
 /// page of 50 memos is more than 2048 bytes, so with that set the read is
-/// refused as `peer_refused`, naming the setting.
+/// refused as `peer_refused`. The caller cannot change the setting, so the
+/// refusal says what they can do, and the log names it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_past_the_byte_cap_is_refused_naming_the_setting() {
+async fn an_answer_past_the_byte_cap_is_refused_and_says_what_to_do() {
     let (_ids, _granter, viewer) =
         stage_with("maxbytes", &[("ORDO_PEER_MAX_ANSWER_BYTES", "2048")]).await;
     let e = viewer
@@ -1422,9 +1423,9 @@ async fn an_answer_past_the_byte_cap_is_refused_naming_the_setting() {
         .await
         .expect_err("a page of 50 memos is past 2048 bytes");
     assert_eq!(e.code, ErrorCode::PeerRefused, "{e:?}");
-    assert!(e.message.contains("more than 2048 bytes"), "{}", e.message);
+    assert!(e.message.contains("Ask for less"), "{}", e.message);
     assert!(
-        e.message.contains("raise ORDO_PEER_MAX_ANSWER_BYTES"),
+        !e.message.contains("2048") && !e.message.contains("ORDO_PEER_MAX_ANSWER_BYTES"),
         "{}",
         e.message
     );
@@ -1520,7 +1521,7 @@ async fn a_granter_that_does_not_answer_refuses_the_op_after_the_timeout() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(e.code, ErrorCode::PeerUnavailable, "{e:?}");
     assert!(
-        e.message.contains("ORDO_PEER_TIMEOUT_SECS"),
+        e.message.contains("try again") && !e.message.contains("ORDO_PEER_TIMEOUT_SECS"),
         "{}",
         e.message
     );

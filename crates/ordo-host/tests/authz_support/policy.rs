@@ -438,7 +438,7 @@ fn role_reaches(class: OpClass, role: Role) -> bool {
 
 /// An act on the deployment, not on a space. `std.peer.setGrantee` is a
 /// space owner's own, and runs in the space the person is in.
-fn the_deployments_own(name: &str, class: OpClass) -> bool {
+pub fn the_deployments_own(name: &str, class: OpClass) -> bool {
     class == OpClass::Deployment && name != "std.peer.setGrantee"
         || [
             "std.space.create",

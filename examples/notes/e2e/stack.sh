@@ -384,6 +384,7 @@ cat >"$state/stack.json" <<EOF
   "pg": { "host": "$pg_host", "port": "$pg_port", "user": "$pg_user", "db": "$db" },
   "ordo": "$ordo",
   "previousRelease": "${E2E_PREVIOUS_RELEASE:-}",
+  "bundles": "$ORDO_EXIT_BUNDLE_DIR",
   "logs": "$state"
 }
 EOF

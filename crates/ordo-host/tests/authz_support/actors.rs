@@ -335,6 +335,36 @@ fn seat_of(d: &Deployment, p: &Person) -> String {
     panic!("{} holds no seat in {}", p.name, p.space)
 }
 
+/// Somebody T1 has never met: a person of T2 with a display name and a
+/// sign-in identifier of their own, which no answer in T1 may say.
+fn outsider(d: &Deployment, admin: &Person, vars: &mut BTreeMap<String, String>) {
+    const NAME: &str = "Zephyrine Quillfeather";
+    const IDENTIFIER: &str = "zephyrine@elsewhere.example";
+    let token = step_up(d, &admin.device, &admin.token);
+    let made = op(
+        d,
+        &admin.space,
+        &token,
+        "POST",
+        "std.space.createPerson",
+        &json!({"display": NAME, "role": "viewer"}),
+    );
+    assert_eq!(made.status, 200, "the outsider: {}", made.text());
+    let row = made.json()["rows"][0].clone();
+    let body = json!({
+        "ticket": row["ticket"],
+        "identifier": IDENTIFIER,
+        "password": "a password nobody else has",
+    });
+    let set = d.auth("/auth/password/redeem", &body, None);
+    assert_eq!(set.status, 204, "the outsider's password: {}", set.text());
+    let mut put = |key: &str, v: &str| vars.insert(format!("OUTSIDER_{key}"), v.to_string());
+    put("NAME", NAME);
+    put("IDENTIFIER", IDENTIFIER);
+    put("MEMBER", row["member"].as_str().expect("a member"));
+    put("PRINCIPAL", row["principal"].as_str().expect("a principal"));
+}
+
 pub fn principal_of(token: &str) -> String {
     ordo_identity::verify(&token_key(), token, ordo_identity::Timestamp(now_secs()))
         .map(|c| c.principal.0)
@@ -510,7 +540,7 @@ pub fn stamp() -> String {
     format!("2026-10-01T09:{:02}:{:02}Z", (n / 60) % 60, n % 60)
 }
 
-fn note(d: &Deployment, p: &Person, title: &str) -> String {
+pub fn note(d: &Deployment, p: &Person, title: &str) -> String {
     let rows = must(
         d,
         p,
@@ -736,6 +766,7 @@ pub fn build(d: &mut Deployment, issuer: &super::identity::Issuer) -> World {
     let max = join(d, &olga, 8, "Max", "manager");
     let ron = join(d, &olga, 9, "Ron", "editor");
     let gus = found(d, 10, "Gus"); // a guest, from a tenant of his own
+    outsider(d, &carl, &mut vars);
 
     // ── objects ──
     let note_a = note(d, &ann, "Ann's note");

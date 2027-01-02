@@ -341,18 +341,21 @@ impl fmt::Display for Party {
 /// Why a party was not reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
-    /// A sentence written for whoever reads it: a time limit and its
-    /// setting, or what the other door answered.
+    /// A sentence written for whoever reads it, such as what the other door
+    /// answered.
     Said(String),
     /// A client's own error text: the connection's or the database's. It
     /// can name hosts, so only the deployment's log has it.
     Beneath(String),
+    /// A limit this deployment set, naming the setting: for the deployment
+    /// owner and the log. Who called cannot change it.
+    Limit(String),
 }
 
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Cause::Said(text) | Cause::Beneath(text) => f.write_str(text),
+            Cause::Said(text) | Cause::Beneath(text) | Cause::Limit(text) => f.write_str(text),
         }
     }
 }
@@ -407,6 +410,9 @@ pub enum PeerClientError {
     },
     /// An answer that is not what the protocol promises.
     Answer { what: Party, why: String },
+    /// An answer longer than this deployment reads ([`MAX_ANSWER_BYTES_ENV`]).
+    /// `why` names the setting, for the deployment owner and the log.
+    TooLarge { what: Party, why: String },
     /// The key could not be derived from custody.
     Custody(String),
 }
@@ -424,7 +430,8 @@ impl PeerClientError {
             PeerClientError::TokenRefused { .. }
             | PeerClientError::GranterRefused { .. }
             | PeerClientError::RegistrationRefused { .. }
-            | PeerClientError::Answer { .. } => Action::Refuse,
+            | PeerClientError::Answer { .. }
+            | PeerClientError::TooLarge { .. } => Action::Refuse,
         }
     }
 
@@ -465,7 +472,7 @@ impl PeerClientError {
             } => {
                 let why = match cause {
                     Cause::Said(text) => format!(" ({text})"),
-                    Cause::Beneath(_) => String::new(),
+                    Cause::Beneath(_) | Cause::Limit(_) => String::new(),
                 };
                 let wait = match retry_after {
                     Some(secs) => format!(" in {secs} s"),
@@ -474,6 +481,11 @@ impl PeerClientError {
                 format!("{} could not be reached{why}; try again{wait}", what.who)
             }
             PeerClientError::Answer { what, why } => format!("{} answered {why}", what.who),
+            PeerClientError::TooLarge { what, .. } => format!(
+                "{} answered with more than this deployment reads at once. Ask for less, or \
+                 tell the deployment owner, whose log has the limit",
+                what.who
+            ),
             PeerClientError::Setting { setting, .. } => format!(
                 "{setting} is unset or cannot be used on this deployment. Fix: the deployment \
                  owner sets it; the deployment's log says what is wrong with it"
@@ -587,7 +599,9 @@ impl fmt::Display for PeerClientError {
                  command that rotates the index key signs the new key with the old one, so \
                  this is not needed after it"
             ),
-            PeerClientError::Answer { what, why } => write!(f, "{what} answered {why}"),
+            PeerClientError::Answer { what, why } | PeerClientError::TooLarge { what, why } => {
+                write!(f, "{what} answered {why}")
+            }
             PeerClientError::Custody(why) => write!(
                 f,
                 "the grantee key could not be derived from this deployment's custody: {why}"
@@ -1393,7 +1407,7 @@ impl PeerClient {
         )
         .await
         .map_err(|_| {
-            unreachable(Cause::Said(format!(
+            unreachable(Cause::Limit(format!(
                 "no answer in {} seconds, the setting {TIMEOUT_ENV}",
                 limits.timeout.as_secs()
             )))
@@ -1441,7 +1455,7 @@ impl PeerClient {
             };
             buf.extend_from_slice(&chunk);
             if buf.len() > limits.max_answer_bytes {
-                return Err(PeerClientError::Answer {
+                return Err(PeerClientError::TooLarge {
                     what,
                     why: format!(
                         "a live frame of more than {} bytes. Fix: raise \
@@ -1789,14 +1803,14 @@ fn granter_error(
             what: what.clone(),
             why: format!("{status} with something that is not JSON"),
         },
-        DoorError::TooLarge { .. } => PeerClientError::Answer {
+        DoorError::TooLarge { .. } => PeerClientError::TooLarge {
             what: what.clone(),
             why: format!(
                 "more than {} bytes. Fix: raise {MAX_ANSWER_BYTES_ENV} on this deployment",
                 limits.max_answer_bytes
             ),
         },
-        DoorError::TimedOut { .. } => unreachable(Cause::Said(format!(
+        DoorError::TimedOut { .. } => unreachable(Cause::Limit(format!(
             "no answer in {} seconds, the setting {TIMEOUT_ENV}",
             limits.timeout.as_secs()
         ))),
@@ -1910,7 +1924,7 @@ async fn send(
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| unreachable(Cause::Beneath(e.to_string())))?;
             if out.len() + chunk.len() > limits.max_answer_bytes {
-                return Err(PeerClientError::Answer {
+                return Err(PeerClientError::TooLarge {
                     what: shown.clone(),
                     why: format!(
                         "more than {} bytes. Fix: raise {MAX_ANSWER_BYTES_ENV} on this \
@@ -1925,7 +1939,7 @@ async fn send(
     };
     match tokio::time::timeout(timeout, exchange).await {
         Ok(r) => r,
-        Err(_) => Err(unreachable(Cause::Said(format!(
+        Err(_) => Err(unreachable(Cause::Limit(format!(
             "no answer in {} seconds, the setting {TIMEOUT_ENV}",
             timeout.as_secs()
         )))),
@@ -2186,8 +2200,19 @@ mod tests {
             (said.code, said.retry_after),
             (ErrorCode::ServerBusy, Some(7))
         );
-        let own = down(Cause::Said(format!("no answer, the setting {TIMEOUT_ENV}")));
-        assert!(own.caller_words().contains(TIMEOUT_ENV));
+        // A limit of this deployment is the owner's to change.
+        let slow = down(Cause::Limit(format!(
+            "no answer in 3 seconds, the setting {TIMEOUT_ENV}"
+        )));
+        assert!(slow.to_string().contains(TIMEOUT_ENV));
+        assert_eq!(slow.caller_words(), beneath.caller_words());
+        let long = PeerClientError::TooLarge {
+            what: Party::at("peer `notes`", "http://10.0.0.7:4900".into()),
+            why: format!("more than 2048 bytes. Fix: raise {MAX_ANSWER_BYTES_ENV}"),
+        };
+        assert!(long.to_string().contains(MAX_ANSWER_BYTES_ENV));
+        let words = long.caller_words();
+        assert!(!words.contains(MAX_ANSWER_BYTES_ENV) && !words.contains("2048"));
         let setting = PeerClientError::Setting {
             setting: "ORDO_PEER_NOTES_URL".into(),
             why: "is `ftp://10.0.0.7`, which is not scheme://host".into(),

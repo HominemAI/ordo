@@ -651,7 +651,10 @@ impl ReleaseOps {
             (out, db.tx)
         })
         .await
-        .map_err(|_| ExecError::internal("the release could not be read; send it again"))?;
+        .map_err(|e| {
+            eprintln!("release: the read did not come back: {e}");
+            ExecError::internal("the release could not be read; send it again")
+        })?;
         let _ = tx.rollback().await;
         // A store error's class decides, from its type; the words stay.
         out.map_err(|e| unavailable(ordo_exec::ExecFail::of_write(&e)))

@@ -161,23 +161,27 @@ impl BundleSource for DirectorySource {
         match std::fs::read(self.root.join(name)) {
             Ok(b) => Ok(Some(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(ImportError::Bundle(format!("reading `{name}`: {e}"))),
+            Err(e) => {
+                eprintln!("import: reading `{}`: {e}", self.root.join(name).display());
+                Err(ImportError::Bundle(format!("`{name}` could not be read")))
+            }
         }
     }
     fn names(&self) -> Result<Vec<String>, ImportError> {
+        // The caller reads the refusal, so the path and the system's words
+        // stay in the log.
+        fn unlisted(dir: &std::path::Path, e: std::io::Error) -> ImportError {
+            eprintln!("import: listing `{}`: {e}", dir.display());
+            ImportError::Bundle("a directory of the bundle could not be listed".into())
+        }
         fn walk(
             root: &std::path::Path,
             dir: &std::path::Path,
             out: &mut Vec<String>,
         ) -> Result<(), ImportError> {
-            let entries = std::fs::read_dir(dir).map_err(|e| {
-                // The caller reads this, so the path stays in the log.
-                eprintln!("import: listing `{}`: {e}", dir.display());
-                ImportError::Bundle("a directory of the bundle could not be listed".into())
-            })?;
+            let entries = std::fs::read_dir(dir).map_err(|e| unlisted(dir, e))?;
             for entry in entries {
-                let entry =
-                    entry.map_err(|e| ImportError::Bundle(format!("listing a member: {e}")))?;
+                let entry = entry.map_err(|e| unlisted(dir, e))?;
                 let path = entry.path();
                 if path.is_dir() {
                     walk(root, &path, out)?;

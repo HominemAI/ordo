@@ -2417,3 +2417,8 @@
 {"seq": 2420, "item": "built-in-op-answers-2-medium-and", "ask": 3, "at": "2027-01-02", "status": "decided", "text": "Okay", "source": "record", "read": true}
 {"seq": 2421, "item": "built-in-op-answers-2-medium-and", "ask": 4, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
 {"seq": 2422, "item": "built-in-op-answers-2-medium-and", "ask": 5, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2423, "item": "built-in-op-answers-2-medium-and", "ask": 6, "at": "2027-01-02T08:32:48Z", "status": "open", "text": "Yes", "source": "page", "read": true}
+{"seq": 2424, "item": "built-in-op-answers-2-medium-and", "ask": 7, "at": "2027-01-02", "status": "decided", "text": "Okay make that ruling and finish it up", "source": "record", "read": true}
+{"seq": 2425, "item": "built-in-op-answers-2-medium-and", "ask": 6, "at": "2027-01-02", "status": "decided", "text": "Yes", "source": "record", "read": true}
+{"seq": 2426, "item": "a-door-keeps-accepting-a-retired", "ask": 1, "at": "2027-01-02", "status": "decided", "text": "yes", "source": "record", "read": true}
+{"seq": 2427, "item": "what-the-first-release-still-holds", "ask": 0, "at": "2027-01-02", "status": "decided", "text": "Release 5.2 won't be until fed, evo, and 1 are completed so we can knowck that down", "source": "record", "read": true}

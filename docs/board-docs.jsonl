@@ -92,6 +92,7 @@
 {"file": "plan-usability-testing.md", "kind": "plan", "what": "Testing whether a developer can walk the quickstart, automated and with people."}
 {"file": "plan-versions.md", "kind": "plan", "what": "One build plan joining program versions, schema evolution and environments: the shared core, build order, open decisions, conflicts"}
 {"file": "review-plan-versions.md", "kind": "plan", "what": "Two rounds of adversarial review of plan-versions.md: 54 findings, owner decisions, round comparison, plan changes"}
+{"file": "syntax-decided-not-built.md", "kind": "plan", "what": "Refresher, 2027-01-02: the 11 pieces of the language that are decided and not built, each with an example, what a developer does without it, its size, and before or after the release"}
 {"file": "tooling-and-embedding-plan.md", "kind": "plan", "what": "Tooling and embedding, in three tracks."}
 {"file": "usability-script-console.md", "kind": "plan", "what": "Script for a console usability session with a less technical tester: tasks, what to watch, what fails"}
 {"file": "ai-guide.md", "kind": "guide", "what": "The one-page Ordo guide an AI agent reads, generated from skills/ordo/*.md by the ai_guide_check test; edit the skill files, never this"}

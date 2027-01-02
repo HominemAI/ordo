@@ -264,6 +264,9 @@ pub struct LogKeys {
     /// The command log's earlier keys, which a caller's own key is joined
     /// with (`ORDO_CHECKPOINT_EARLIER_PUBKEYS`).
     pub earlier: Vec<CheckpointVerifier>,
+    /// Whether the security log has earlier keys listed, also where no current
+    /// one is named (`ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS`).
+    pub security_earlier: bool,
     /// How long [`CHECKPOINT_KEYS`] may take with `$fresh` (`ORDO_CHECKPOINT_KEYS_SECS`).
     pub within: Duration,
     /// The key that signs the command logs now, with the earlier ones.
@@ -278,6 +281,7 @@ impl Default for LogKeys {
         let keys = crate::settings_declared::CHECKPOINT_KEYS;
         LogKeys {
             earlier: Vec::new(),
+            security_earlier: false,
             within: keys.duration(keys.default()),
             command: None,
             security: None,
@@ -477,6 +481,10 @@ impl CommandLogOps {
         }
         let (mut states, mut rows) = (Vec::new(), Vec::new());
         for (log, keys) in logs {
+            let listed = match log {
+                Log::Command => !self.log_keys.earlier.is_empty(),
+                Log::Security => self.log_keys.security_earlier,
+            };
             let page = Page {
                 after,
                 limit: KEYS_PAGE,
@@ -485,13 +493,17 @@ impl CommandLogOps {
             let (reach, found) = kept(&self.control, log, keys, page)
                 .await
                 .map_err(crate::op_store_unavailable)?;
-            let (state, looked) = match reach {
-                Reach::Never => ("never", None),
-                Reach::Underway => ("underway", None),
-                Reach::Complete { since } => ("complete", Some(since)),
+            let (state, looked, left) = match reach {
+                Reach::NothingListed if !listed => ("nothingListed", None, None),
+                // No current key is named, so nobody looks.
+                Reach::NothingListed | Reach::Never => ("never", None, None),
+                Reach::Underway { left } => ("underway", None, Some(left)),
+                Reach::Stopped { left } => ("stopped", None, Some(left)),
+                Reach::Complete { since } => ("complete", Some(since), None),
             };
             states.push(json!({
-                "log": log.word(), "state": state, "lookedAt": looked, "setting": log.setting(),
+                "log": log.word(), "state": state, "lookedAt": looked, "left": left,
+                "setting": log.setting(),
             }));
             rows.extend(found);
         }

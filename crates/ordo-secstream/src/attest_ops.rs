@@ -72,9 +72,12 @@ use ordo_api::{
 use ordo_commandlog::{ChainHash, Checkpoint, SpaceId as LogSpaceId};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::route::PoolResolver;
+use ordo_exec::undo::KeyStanding;
 use ordo_exec::webhook::{self, SinkRefusal};
 use ordo_exec::Pool;
 use serde_json::json;
+
+use crate::key_needs::{kept, Log, Page, Reach};
 
 /// `std.space.attestTo` — nominate the owner-signed destination for layer 2.
 pub const ATTEST_TO: &str = "std.space.attestTo";
@@ -447,28 +450,36 @@ impl AttestOps {
     /// `signedBy`, `signedUpto` and `signedAt` of the newest signature, checked
     /// here, and `keyChange`:
     ///
-    /// - `none`: no earlier key signed this log.
-    /// - `waiting`: `earlierKeyIds` are still needed. Nothing waits for it.
-    /// - `linked`: the log has the entry that names what the earlier key
-    ///   signed, and the current key signed it at `linkedUpto`, `linkedAt`.
-    /// - `unknown`: the space's database did not answer. The rest of the row
-    ///   is from the control database and is still true.
+    /// - `noKey`: this server has no key for the command log, so nothing is
+    ///   signed here and nothing can be said of it.
+    /// - `none`: nothing the log still needs was signed by an earlier key.
+    /// - `linked`: the log has the entry that says the key was changed to this
+    ///   one, and the current key signed it at `linkedUpto`, `linkedAt`. Read
+    ///   and checked now, not remembered.
+    /// - `waiting`: `earlierKeyIds` are still needed, and the pass that links
+    ///   the log has not come to it. Nothing waits for it.
+    /// - `retrying`: the pass looked at the log at `keyChangeLookedAt` and it
+    ///   is not linked. It looks again within `ORDO_CHECKPOINT_KEY_CHANGE_SECS`.
+    /// - `keyNotListed`: `earlierKeyIds` signed the log and the deployment
+    ///   owner does not list one of them, so no pass can link it.
+    /// - `unavailable`: a database did not answer just now. Ask again. The
+    ///   rest of the row is from the control database and is still true.
     async fn say_key(&self, space: &LogSpaceId, row: &mut serde_json::Value) {
-        let read = async {
-            let pool = self.chain_pool(&space.0).await.ok()?;
-            let key = self.log_key.as_ref()?;
-            let db = ordo_exec::undo::Db::Pool(&pool);
-            ordo_exec::undo::key_standing(db, space, key).await.ok()
+        let standing = match &self.log_key {
+            None => Ok(None),
+            Some(key) => self.key_standing(space, key).await.map(Some),
         };
-        let standing = read.await;
+        let (word, looked, s) = match standing {
+            Ok(Some((word, looked, s))) => (word, looked, s),
+            Ok(None) => ("noKey", None, Default::default()),
+            Err(e) => {
+                eprintln!("std.space.attestation: the log of {space} was not read: {e}");
+                ("unavailable", None, Default::default())
+            }
+        };
         row["signingKeyId"] = json!(self.log_key.as_ref().map(|key| key.key_id()));
-        row["keyChange"] = json!(match &standing {
-            None => "unknown",
-            Some(s) if !s.needs.is_empty() => "waiting",
-            Some(s) if s.linked.is_some() => "linked",
-            Some(_) => "none",
-        });
-        let s = standing.unwrap_or_default();
+        row["keyChange"] = json!(word);
+        row["keyChangeLookedAt"] = json!(looked);
         let (signed, linked) = (s.signed.as_ref(), s.linked.as_ref());
         row["signedBy"] = json!(signed.map(|cp| &cp.key_id));
         row["signedUpto"] = json!(signed.map(|cp| cp.upto));
@@ -476,6 +487,42 @@ impl AttestOps {
         row["earlierKeyIds"] = json!(s.needs);
         row["linkedUpto"] = json!(linked.map(|cp| cp.upto));
         row["linkedAt"] = json!(linked.map(|cp| cp.at.0));
+    }
+
+    /// The word for `keyChange`, when the pass looked at the log if it matters,
+    /// and how the log stands.
+    async fn key_standing(
+        &self,
+        space: &LogSpaceId,
+        key: &ordo_commandlog::CheckpointVerifier,
+    ) -> Result<(&'static str, Option<u64>, KeyStanding), String> {
+        let pool = self.chain_pool(&space.0).await.map_err(|e| e.message)?;
+        let db = ordo_exec::undo::Db::Pool(&pool);
+        let s = ordo_exec::undo::key_standing(db, space, key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if s.needs.is_empty() {
+            let word = if s.linked.is_some() { "linked" } else { "none" };
+            return Ok((word, None, s));
+        }
+        if !s.accepted {
+            return Ok(("keyNotListed", None, s));
+        }
+        let page = Page {
+            space: Some(&space.0),
+            limit: 1,
+            ..Page::default()
+        };
+        let (reach, _) = kept(&self.pool, Log::Command, Some(key), page)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(match reach {
+            Reach::Complete { since } => ("retrying", Some(since), s),
+            Reach::NothingListed
+            | Reach::Never
+            | Reach::Underway { .. }
+            | Reach::Stopped { .. } => ("waiting", None, s),
+        })
     }
 
     /// `std.space.attestationDeadLetters`: one row per delivery that ran out
@@ -933,6 +980,7 @@ pub fn specs() -> Vec<OpSpec> {
                 "signedUpto",
                 "signedAt",
                 "keyChange",
+                "keyChangeLookedAt",
                 "earlierKeyIds",
                 "linkedUpto",
                 "linkedAt",

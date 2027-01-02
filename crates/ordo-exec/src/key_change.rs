@@ -46,23 +46,18 @@ pub(crate) trait SignedLog {
     async fn holds_head(&self, cp: &Self::Marker) -> Result<bool, PoolError>;
     /// Whether a key-change entry before index `before` names `cp`.
     ///
-    /// **Not the whole log is searched**, which may hold millions of entries.
-    /// The head an entry makes is signed right after it, so one that is signed
-    /// is among the last [`NEAR`] below some checkpoint after `cp`, and one
-    /// that is not signed yet is at `unsigned` or after. An entry that others
-    /// pushed further down counts as missing: the log is given another.
-    async fn names(&self, cp: &Self::Marker, unsigned: u64, before: u64)
-        -> Result<bool, PoolError>;
+    /// The entries are found by an index, however much was written between one
+    /// and its signature, and counted only for what their hashed bodies say. A
+    /// plain column is what the index holds, so whoever can write to the
+    /// database can hide an entry: the log is then given one more, which is
+    /// found.
+    async fn names(&self, cp: &Self::Marker, before: u64) -> Result<bool, PoolError>;
     /// The checkpoints stored at position `upto`.
     async fn stored_at(&self, upto: u64) -> Result<Vec<Self::Marker>, PoolError>;
 }
 
-/// How many entries below a checkpoint [`SignedLog::names`] reads: room for
-/// what others append between a key-change entry and its signature.
-pub(crate) const NEAR: u64 = 16;
-
 /// How many entries one statement searches, so that no search of a long log
-/// reaches the statement timeout.
+/// reaches the statement timeout. The size of a batch, and no limit.
 pub(crate) const SEARCHED_AT_ONCE: u64 = 50_000;
 
 /// How an entry spells a checkpoint: all that its signature covers, which is
@@ -123,7 +118,7 @@ pub(crate) async fn vouched<L: SignedLog>(
     else {
         return Ok(false);
     };
-    Ok(log.holds_head(last).await? && log.names(cp, last.upto(), last.upto()).await?)
+    Ok(log.holds_head(last).await? && log.names(cp, last.upto()).await?)
 }
 
 /// The checkpoints among `base` and `latest` that a key-change entry has to
@@ -136,7 +131,6 @@ pub(crate) async fn to_name<L: SignedLog>(
     end: u64,
 ) -> Result<Vec<L::Marker>, PoolError> {
     let mut out: Vec<L::Marker> = Vec::new();
-    let unsigned = latest.as_ref().map_or(0, Marker::upto);
     // The base's own entry is gone, so its head is the first link's to
     // confirm, and the caller has.
     for (cp, is_base) in base
@@ -148,7 +142,7 @@ pub(crate) async fn to_name<L: SignedLog>(
             && cp.verifies(verifier)
             && out.last().is_none_or(|seen| seen.upto() != cp.upto())
             && (is_base || log.holds_head(&cp).await?)
-            && !log.names(&cp, unsigned, end).await?
+            && !log.names(&cp, end).await?
         {
             out.push(cp);
         }
@@ -175,7 +169,7 @@ pub(crate) async fn needing<L: SignedLog>(
     let signed = is_current(&latest);
     let mut out = Vec::new();
     if let Some(cp) = base.filter(|b| b.upto() != latest.upto() && !is_current(b)) {
-        if !signed || !log.names(&cp, latest.upto(), latest.upto()).await? {
+        if !signed || !log.names(&cp, latest.upto()).await? {
             out.push(cp);
         }
     }

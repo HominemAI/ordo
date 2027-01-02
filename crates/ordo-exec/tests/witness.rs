@@ -669,6 +669,104 @@ async fn a_hidden_key_change_entry_is_not_written_again() {
     }
 }
 
+/// A busy space: 300 entries land between the key-change entry and its
+/// signature, in either log. The entry is found, so no signing writes another,
+/// and the earlier key is not needed any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_change_entry_is_found_whatever_was_written_before_its_signature() {
+    use ordo_exec::secevent::{self, PgSecurityStore, SecurityLogTx};
+    let pool = fresh("ordo_witness_busy_key_change").await;
+    for table in ["$secevents", "$seccheckpoints"] {
+        pool.rows(&format!("TRUNCATE \"{table}\"")).await.unwrap();
+    }
+    let w = Witness::new(pool.clone());
+    let both = || {
+        Ed25519Signer::from_seed("witness-key-2", &[72u8; 32])
+            .with_earlier(vec![signer().verifier()])
+    };
+    let store = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    let scope = ordo_secevent::Scope::Space(space());
+    let denied = |n: usize| {
+        let (pool, scope) = (pool.clone(), scope.clone());
+        async move {
+            let entries: Vec<_> = (0..n)
+                .map(|n| {
+                    ordo_secevent::StreamEntry::single(
+                        scope.clone(),
+                        ordo_secevent::Subject::platform("busy"),
+                        "board.card.move",
+                        ordo_secevent::EventKind::CustodyAction {
+                            action: format!("act-{n}"),
+                        },
+                        Timestamp(600),
+                        ordo_secevent::correlation::mint(),
+                    )
+                })
+                .collect();
+            let tx = pool.begin().await.unwrap();
+            tx.append_security_entries(&entries).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let sign = |signer: Ed25519Signer, at: u64| {
+        let (pool, w, store, scope) = (&pool, &w, &store, &scope);
+        async move {
+            let at = Timestamp(at);
+            let one = undo::sign_checkpoint(pool, &space(), &signer, at, w).await;
+            let two = secevent::checkpoint_scope(store, scope, &signer, at).await;
+            (one.is_ok(), two.is_ok())
+        }
+    };
+    append_n(&pool, 0..3).await;
+    denied(3).await;
+    assert_eq!(sign(signer(), 600).await, (true, true));
+    append_n(&pool, 3..5).await;
+    denied(2).await;
+    // Both logs begin at the earlier key's checkpoint.
+    for table in ["$commandlog", "$secevents"] {
+        let cut = format!("DELETE FROM \"{table}\" WHERE \"idx\" < 3");
+        pool.rows(&cut).await.unwrap();
+    }
+
+    pool.rows(
+        "CREATE OR REPLACE FUNCTION no_checkpoint() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'the disk is full'; END $$",
+    )
+    .await
+    .unwrap();
+    for table in ["$checkpoints", "$seccheckpoints"] {
+        pool.rows(&format!(
+            "CREATE OR REPLACE TRIGGER no_checkpoint BEFORE INSERT ON \"{table}\" \
+             FOR EACH ROW EXECUTE FUNCTION no_checkpoint()"
+        ))
+        .await
+        .unwrap();
+    }
+    assert_eq!(sign(both(), 700).await, (false, false));
+    for table in ["$checkpoints", "$seccheckpoints"] {
+        pool.rows(&format!("DROP TRIGGER no_checkpoint ON \"{table}\""))
+            .await
+            .unwrap();
+    }
+    for n in 0..3 {
+        append_n(&pool, 1_000 * (n + 1)..1_000 * (n + 1) + 300).await;
+        denied(300).await;
+        assert_eq!(sign(both(), 701 + n as u64).await, (true, true));
+    }
+    for sql in [
+        "SELECT \"idx\" FROM \"$commandlog\" WHERE \"actor\" = 'system:checkpoint'",
+        "SELECT \"idx\" FROM \"$secevents\" WHERE \"op\" = 'security-checkpoint-key-changed'",
+    ] {
+        let entries = pool.rows(sql).await.unwrap();
+        assert_eq!(entries, [[Some("5".to_string())]], "{sql}");
+    }
+    let keys = both().verifier();
+    let needs = undo::checkpoints_needing_another_key(Db::Pool(&pool), &space(), Some(&keys)).await;
+    assert!(needs.unwrap().is_empty());
+    let needs = secevent::markers_needing_another_key(&store, &scope, Some(&keys)).await;
+    assert!(needs.unwrap().is_empty());
+}
+
 /// Time 0 is a head pin's. A checkpoint or an attestation signed by a clock
 /// that stands there is refused, before anything is stored.
 #[tokio::test(flavor = "multi_thread")]

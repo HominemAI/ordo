@@ -130,6 +130,7 @@ fn key_report(rows: &[serde_json::Value]) -> Outcome {
     let (states, found): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r["state"].is_string());
     let mut out = String::new();
     let mut known = !states.is_empty();
+    let all_unlisted = known && states.iter().all(|row| row["state"] == "nothingListed");
     for row in states {
         let (log, setting) = (text(&row["log"]), text(&row["setting"]));
         let when = || {
@@ -146,10 +147,24 @@ fn key_report(rows: &[serde_json::Value]) -> Outcome {
             Some("underway") => {
                 known = false;
                 format!(
-                    "WAITING {log} logs: the server is still looking. What it found so far is \
-                     below. Ask again later\n"
+                    "WAITING {log} logs: the server has {} database(s) still to look at. What it \
+                     found so far is below. Ask again later\n",
+                    row["left"]
                 )
             }
+            Some("stopped") => {
+                known = false;
+                format!(
+                    "STOPPED {log} logs: {} database(s) were not looked at, and {setting} lists \
+                     no earlier key, so none is. List the earlier key there again, or look at \
+                     one space with `--space <id> --fresh`\n",
+                    row["left"]
+                )
+            }
+            Some("nothingListed") => format!(
+                "NOTHING {log} logs: no earlier key is listed, so there is nothing to do. If the \
+                 signing key was changed, list the one before it in {setting}\n"
+            ),
             _ => {
                 known = false;
                 format!(
@@ -190,6 +205,9 @@ fn key_report(rows: &[serde_json::Value]) -> Outcome {
     }
     if !known || !found.is_empty() {
         return Outcome::failed(out);
+    }
+    if all_unlisted {
+        return Outcome::ok(out);
     }
     out.push_str(
         "CLEAN   the server needs no earlier key to sign on: it can leave the settings. Keep its \
@@ -351,11 +369,17 @@ mod tests {
             (vec![state("complete"), state("fresh")], 0),
             (vec![state("complete"), state("underway")], 1),
             (vec![state("never")], 1),
+            (vec![state("complete"), state("stopped")], 1),
+            (vec![state("nothingListed"), state("complete")], 0),
             (vec![], 1),
         ] {
             let said = key_report(&rows);
             assert_eq!(said.code, code, "{}", said.report);
             assert_eq!(said.report.contains("CLEAN"), code == 0, "{}", said.report);
         }
+        let said = key_report(&[state("nothingListed"), state("nothingListed")]);
+        assert_eq!(said.code, 0, "{}", said.report);
+        assert!(said.report.contains("no earlier key is listed"));
+        assert!(!said.report.contains("CLEAN"), "{}", said.report);
     }
 }

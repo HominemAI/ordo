@@ -438,6 +438,11 @@ pub fn key_change_from_env() -> KeyChange {
         settings_declared::KEY_CHANGE.checked_duration(),
         settings_declared::KEY_CHANGE_AT_ONCE.checked() as usize,
     )
+    .timed(crate::key_needs::Times {
+        round: settings_declared::KEY_CHANGE_ROUND.checked_duration(),
+        taken: settings_declared::KEY_CHANGE_TAKEN.checked_duration(),
+        again: settings_declared::KEY_CHANGE_AGAIN.checked_duration(),
+    })
 }
 
 /// One [`KeyChange`] round over the command logs.

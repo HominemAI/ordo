@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use ordo_api::{BoundParams, ErrorCode};
 use ordo_commandlog::{
-    Actor, Command, CommandGroup, CommandId, CommandKind, CorrelationId, Ed25519Signer, Image,
-    SpaceId, Timestamp,
+    Actor, CheckpointVerifier, Command, CommandGroup, CommandId, CommandKind, CorrelationId,
+    Ed25519Signer, Image, SpaceId, Timestamp,
 };
 use ordo_conformance::Pg;
 use ordo_exec::undo;
@@ -326,6 +326,7 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
     let new_sec = Ed25519Signer::from_seed("sec-new", &[19u8; 32]);
     ops.log_keys = LogKeys {
         earlier: vec![signer().verifier()],
+        security_earlier: true,
         within: Duration::from_secs(30),
         command: Some(joined(&new, &signer())),
         security: Some(joined(&new_sec, &old_sec)),
@@ -560,6 +561,12 @@ async fn the_key_report_names_a_refusing_log_and_a_reused_id() {
     assert_eq!(pool.rows(kept).await.unwrap()[0][0].as_deref(), Some("t"));
 
     ops.log_keys.command = Some(signer().verifier());
+    let unlisted = ops
+        .execute(CHECKPOINT_KEYS, HOME, &params(json!({})), OWNER)
+        .await;
+    let unlisted = unlisted.expect("a report").rows;
+    let unlisted = states(&unlisted);
+    assert_eq!(unlisted, ["nothingListed", "nothingListed"]);
     let (mut ops, rows) = report(ops).await;
     assert!(rows.is_empty(), "{rows:?}");
 
@@ -630,7 +637,7 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
         "{first:?}"
     );
     let (reach, _) = kept(&pool, Log::Command, Some(&keys), all).await.unwrap();
-    assert_eq!(reach, Reach::Underway);
+    assert!(matches!(reach, Reach::Underway { left: 1.. }), "{reach:?}");
 
     let rest = round(0, NOW + 5, 60_000).await;
     assert!(!rest.stopped && !rest.more, "{rest:?}");
@@ -657,8 +664,66 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
     assert!(matches!(reach, Reach::Complete { .. }), "{reach:?}");
     assert!(found.is_empty(), "its own log needs none: {found:?}");
 
+    // A tenant attached since has no row yet, and is one left to look at.
+    pool.rows(
+        "INSERT INTO \"$spacedb\" VALUES ('spc_new', 'h', 1, 'u', 'new', 'c', 'platform', 0, 'x')",
+    )
+    .await
+    .unwrap();
+    let reached = |space: Option<&'static str>, keys: CheckpointVerifier| {
+        let pool = pool.clone();
+        async move {
+            let page = Page {
+                limit: 50,
+                space,
+                ..Page::default()
+            };
+            kept(&pool, Log::Command, Some(&keys), page)
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    let left = |left: u64| Reach::Underway { left };
+    assert_eq!(reached(None, keys.clone()).await, left(1));
+    assert_eq!(reached(Some("spc_new"), keys.clone()).await, left(1));
+    let seven = reached(Some("spc_7"), keys.clone()).await;
+    assert!(matches!(seven, Reach::Complete { .. }), "{seven:?}");
+    assert_eq!(round(0, NOW + 70, 60_000).await.looked, 1);
+    let all_done = reached(None, keys.clone()).await;
+    assert!(matches!(all_done, Reach::Complete { .. }), "{all_done:?}");
+
+    // A recorded restore has the tenant's database looked at at once, and the
+    // report is not clean until it was.
+    let spc_7 = ordo_crypto::SpaceId("spc_7".into());
+    ordo_exec::key_looks::look_again(&pool, &spc_7)
+        .await
+        .unwrap();
+    assert_eq!(reached(Some("spc_7"), keys.clone()).await, left(1));
+    let recorded = undo::record_restore(
+        &pool,
+        &Witness::new(pool.clone()),
+        &SpaceId(TENANT.into()),
+        undo::RestoreRecord {
+            operator: "ada".into(),
+            source: ordo_commandlog::RestoreSource::Pitr { at: Timestamp(1) },
+            pre_restore_head: None,
+            again: false,
+            restored_from: None,
+        },
+    )
+    .await
+    .expect("recorded");
+    assert!(recorded.looked_again);
+    assert_eq!(reached(None, keys.clone()).await, left(2));
+    let stopped = reached(None, new.verifier()).await;
+    assert_eq!(stopped, Reach::Stopped { left: 2 }, "no earlier key listed");
+    assert_eq!(round(0, NOW + 71, 60_000).await.looked, 2);
+    let all_done = reached(None, new.verifier()).await;
+    assert!(matches!(all_done, Reach::Complete { .. }), "{all_done:?}");
+
     // What still needs a key is tried again after the setting's hour.
-    assert_eq!(round(0, NOW + 3_700, 60_000).await.looked, 61);
+    assert_eq!(round(0, NOW + 3_800, 60_000).await.looked, 62);
     // Another list of keys starts a pass of its own.
     let more = keys.clone().with_earlier(vec![
         signer().verifier(),

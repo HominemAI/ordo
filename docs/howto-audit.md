@@ -106,8 +106,10 @@ Then, straight away:
    command log and security stream the server still needs an earlier key for,
    every one it refuses to sign because of an entry nobody vouches for, and every
    database it could not read. It exits 0 when there is none and every database
-   was looked at since the keys changed. It answers with what the server found
-   in step 4, and says when that was. To look at one space now, add
+   was looked at since the keys changed, tenants added since and databases put
+   back with `ordo restore --record` included. It answers with what the server
+   found in step 4, and says when that was. With no old key listed, and none
+   before, it says that there is nothing to do and exits 0. To look at one space now, add
    `--space <id> --fresh`.
 6. Remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
 
@@ -156,6 +158,9 @@ record.
   that checkpoint. If not, someone wrote to your database: restore it to before
   that entry, then run `ordo restore --record`. Attestations of that log stop
   too, for the same reason. Step 5 lists it as `REFUSED`, whatever its keys.
+- **That check begins with the first checkpoint this version signs.** A
+  checkpoint that an earlier version signed stands as it is: nobody looked for
+  such an entry below it.
 - **If you remove the old key too early**, the server starts. Each space that
   still needs the key is refused its next checkpoint until you list it again.
   Step 5 names those spaces.
@@ -568,11 +573,21 @@ Owner ruling 2026-10-05. All three ops are the tenant owner's, step-up gated.
   the secret. With no destination, those fields but `deadLetters` are null.
 - It also shows which key signs the space's log: `signingKeyId` now, and
   `signedBy`, `signedUpto` and `signedAt` of the newest signature, which is
-  checked for the answer. `keyChange` is `none`, `waiting` (`earlierKeyIds` are
-  still needed), `linked` (the new key signed the entry that names what the old
-  one signed, at `linkedUpto` and `linkedAt`), or `unknown` when the space's
-  database does not answer. So a tenant sees for itself that a new key is in
-  place and works.
+  checked for the answer. So a tenant sees for itself that a new key is in place
+  and works. `keyChange` is one of:
+  - `linked`: the new key signed the entry that names what the old one signed, at
+    `linkedUpto` and `linkedAt`. The entry and the signature are checked for the
+    answer.
+  - `none`: no old key signed anything the log still needs, so there is nothing
+    to link.
+  - `waiting`: `earlierKeyIds` are still needed, and the server has not come to
+    this space. Nothing waits for it.
+  - `retrying`: the server looked at `keyChangeLookedAt` and could not link the
+    log. It tries again within the hour.
+  - `keyNotListed`: `earlierKeyIds` signed the log and the deployment owner has
+    not listed one of them, so the server cannot link it.
+  - `noKey`: this server has no key for the command log, so it signs nothing.
+  - `unavailable`: a database did not answer just now. Ask again.
 - `std.space.attestTo` with no `destination` removes it. Deliveries still
   waiting for it are dropped, and the removal is recorded in the tenant's
   security stream as `attestation_destination_removed`. With nothing set, the

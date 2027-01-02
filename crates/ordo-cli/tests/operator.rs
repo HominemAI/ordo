@@ -4643,8 +4643,8 @@ async fn a_changed_security_key_goes_on_from_the_last_ones_markers() {
 }
 
 /// `ordo checkpoint --keys`: exit 1 and the logs that still need a key other
-/// than the current one, exit 0 when none does, and the door alone. A server
-/// that never looked is not one that found none.
+/// than the current one, exit 0 when none does, and the door alone. Where no
+/// earlier key is listed there is nothing to do, which is exit 0 too.
 #[test]
 fn checkpoint_keys_lists_the_logs_an_earlier_key_signed() {
     use support::door::{serve, tenant_door, token, DEP_MANAGER, DEP_OWNER};
@@ -4667,10 +4667,9 @@ fn checkpoint_keys_lists_the_logs_an_earlier_key_signed() {
         ordo(&args.iter().map(String::as_str).collect::<Vec<_>>())
     };
     let (out, err, code) = ask(DEP_OWNER, &[]);
-    assert_eq!(code, 1, "{out}{err}");
-    let said = format!("{out}{err}");
-    assert!(said.contains("UNKNOWN command logs"), "{said}");
-    assert!(!said.contains("CLEAN"), "{said}");
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("no earlier key is listed"), "{out}");
+    assert!(!out.contains("CLEAN"), "{out}");
     let (_, err, code) = ask(DEP_OWNER, &["--fresh"]);
     assert_eq!(code, 2, "{err}");
     let fresh = ["--space", "conformance", "--fresh"];

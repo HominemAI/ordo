@@ -1163,6 +1163,11 @@ impl key_change::Marker for StreamCheckpoint {
     }
 }
 
+/// Who a [`KEY_CHANGED_ACT`] entry is attributed to, and no other entry.
+fn key_change_subject() -> ordo_secevent::Subject {
+    ordo_secevent::Subject::platform("checkpoint")
+}
+
 /// How a [`KEY_CHANGED_ACT`] entry names a marker, before its spelling.
 const MARKER_WORD: &str = "marker=";
 
@@ -1182,9 +1187,9 @@ fn markers_named(entry: &StreamEntry) -> impl Iterator<Item = &str> {
 /// The SQL that finds what may be a key-change entry, by its stored body. A
 /// plain column can be changed by whoever writes to the database, and an entry
 /// hidden that way would be written again on every signing.
-fn names_a_marker(body: &str) -> String {
+fn names_a_marker() -> String {
     let word = bytea_lit(KEY_CHANGED_ACT.as_bytes());
-    format!("position({word}::bytea in {body}) > 0")
+    format!("position({word}::bytea in \"body\") > 0")
 }
 
 /// What each of `rows`, an index and a stored body, names as a key-change
@@ -1205,34 +1210,26 @@ fn named_in(rows: &[crate::TextRow]) -> Vec<(u64, String)> {
 }
 
 impl Stream<'_> {
-    /// `SignedLog::names`, read through `db`.
+    /// `SignedLog::names`, read through `db`. `$secevents_subject` finds the
+    /// entries, which alone have this subject.
     async fn names_in(
         &self,
         db: Db<'_>,
         cp: &StreamCheckpoint,
-        unsigned: u64,
         before: u64,
     ) -> Result<bool, PoolError> {
         let name = key_change::spelling(cp);
-        // `LIMIT` keeps this 1 index range for each marker, whatever the
-        // planner thinks of the table.
-        let (scope, near) = (sql_lit(&self.scope.key().0), key_change::NEAR);
-        let signed = format!(
-            "SELECT l.\"idx\", l.\"body\" FROM \"$seccheckpoints\" c CROSS JOIN LATERAL ( \
-               SELECT \"idx\", \"body\" FROM \"$secevents\" \
-               WHERE \"scope\" = {scope} AND \"idx\" < c.\"upto\" AND \"idx\" >= c.\"upto\" - {near} \
-               ORDER BY \"idx\" DESC LIMIT {near}) l \
-             WHERE c.\"scope\" = {scope} AND c.\"upto\" > {} AND c.\"upto\" <= {before} \
-             AND {}",
-            cp.upto,
-            names_a_marker("l.\"body\"")
-        );
-        let signed = named_in(&db.rows(&signed).await?);
-        if signed.iter().any(|(_, named)| *named == name) {
-            return Ok(true);
-        }
-        let open = self.key_changes_stored(db, unsigned, before).await?;
-        Ok(open.iter().any(|(_, named)| *named == name))
+        let rows = db
+            .rows(&format!(
+                "SELECT \"idx\", \"body\" FROM \"$secevents\" \
+                 WHERE \"scope\" = {} AND \"subject\" = {} AND \"idx\" < {before} \
+                 AND position({}::bytea in \"body\") > 0",
+                sql_lit(&self.scope.key().0),
+                sql_lit(&key_change_subject().render()),
+                bytea_lit(name.as_bytes())
+            ))
+            .await?;
+        Ok(named_in(&rows).iter().any(|(_, named)| *named == name))
     }
 
     /// Every marker the key-change entries in `from..before` name, with the
@@ -1263,7 +1260,7 @@ impl Stream<'_> {
                     "SELECT \"idx\", \"body\" FROM \"$secevents\" \
                      WHERE \"scope\" = {scope} AND \"idx\" >= {at} AND \"idx\" < {to} \
                      AND {} ORDER BY \"idx\"",
-                    names_a_marker("\"body\"")
+                    names_a_marker()
                 ))
                 .await?;
             out.extend(named_in(&rows));
@@ -1311,12 +1308,10 @@ impl Stream<'_> {
     /// Append the entry that says the key changed to `to` and names `earlier`,
     /// unless the stream has one: another replica may have written it since
     /// this one looked. Looked at again under the stream's append lock, so
-    /// every entry written before this one is there to be read, and only what
-    /// came after the caller's walk, from `unsigned` on, is searched.
+    /// every entry written before this one is there to be read.
     async fn name_earlier(
         &self,
         earlier: &[StreamCheckpoint],
-        unsigned: u64,
         to: &str,
         at: Timestamp,
     ) -> Result<(), PoolError> {
@@ -1333,10 +1328,7 @@ impl Stream<'_> {
         let mut action = format!("{KEY_CHANGED_ACT} to={to}");
         let mut unnamed = false;
         for cp in earlier {
-            if !self
-                .names_in(Db::Tx(&tx), cp, unsigned, i64::MAX as u64)
-                .await?
-            {
+            if !self.names_in(Db::Tx(&tx), cp, i64::MAX as u64).await? {
                 unnamed = true;
                 action.push_str(&format!(" {MARKER_WORD}{}", key_change::spelling(cp)));
             }
@@ -1346,7 +1338,7 @@ impl Stream<'_> {
         }
         let entry = StreamEntry::single(
             self.scope.clone(),
-            ordo_secevent::Subject::platform("checkpoint"),
+            key_change_subject(),
             KEY_CHANGED_ACT,
             ordo_secevent::EventKind::CustodyAction { action },
             at,
@@ -1378,14 +1370,8 @@ impl key_change::SignedLog for Stream<'_> {
         Ok(crate::commandlog::chain_hash_of(hash) == Some(cp.head))
     }
 
-    async fn names(
-        &self,
-        cp: &StreamCheckpoint,
-        unsigned: u64,
-        before: u64,
-    ) -> Result<bool, PoolError> {
-        self.names_in(Db::Pool(&self.store.pool), cp, unsigned, before)
-            .await
+    async fn names(&self, cp: &StreamCheckpoint, before: u64) -> Result<bool, PoolError> {
+        self.names_in(Db::Pool(&self.store.pool), cp, before).await
     }
 
     async fn stored_at(&self, upto: u64) -> Result<Vec<StreamCheckpoint>, PoolError> {
@@ -1844,8 +1830,7 @@ async fn checkpoint_step(
     if may_name && verifier.has_earlier() {
         let unnamed = key_change::to_name(&log, at_base, latest, &verifier, upto).await?;
         if !unnamed.is_empty() {
-            log.name_earlier(&unnamed, upto, verifier.key_id(), at)
-                .await?;
+            log.name_earlier(&unnamed, verifier.key_id(), at).await?;
             return Ok(Step::Named(Walked { base, upto, head }));
         }
     }

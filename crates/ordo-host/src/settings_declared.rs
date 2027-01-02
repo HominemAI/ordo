@@ -110,6 +110,26 @@ pub const KEY_CHANGE_AT_ONCE: Number =
     Number::new("ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE", Unit::Count, 8)
         .at_least(1)
         .at_most(64);
+/// How long one round over the databases goes on before its worker does its
+/// other work. The least is 5 s, the most 10 minutes: a checkpoint that is due
+/// waits for it.
+pub const KEY_CHANGE_ROUND: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_ROUND_SECS", Unit::Secs, 30)
+        .at_least(5)
+        .at_most(600);
+/// After this, a database a killed server was looking at is free for another.
+/// The least is 2 minutes: below the time 1 look may take, two servers look at
+/// one database. The most is a day.
+pub const KEY_CHANGE_TAKEN: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_TAKEN_SECS", Unit::Secs, 900)
+        .at_least(120)
+        .at_most(DAY);
+/// Within this, a database that needed nothing is looked at again. The least
+/// is an hour, the most 30 days.
+pub const KEY_CHANGE_AGAIN: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_AGAIN_SECS", Unit::Secs, DAY)
+        .at_least(3_600)
+        .at_most(30 * DAY);
 /// How often a log still on an earlier signing key is tried again. The most
 /// is a day.
 pub const KEY_CHANGE: Number = Number::new("ORDO_CHECKPOINT_KEY_CHANGE_SECS", Unit::Secs, 3_600)
@@ -452,6 +472,9 @@ pub static NUMBERS: &[Number] = &[
     RESEAL_PAUSE,
     KEY_CHANGE_PAUSE,
     KEY_CHANGE_AT_ONCE,
+    KEY_CHANGE_ROUND,
+    KEY_CHANGE_TAKEN,
+    KEY_CHANGE_AGAIN,
     KEY_CHANGE,
     CHECKPOINT_KEYS,
     ordo_exec::replay_cache::WINDOW,

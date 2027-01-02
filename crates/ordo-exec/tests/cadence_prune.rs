@@ -1255,6 +1255,8 @@ async fn signing_reads_the_entries_since_the_last_signature_and_not_the_log() {
     for (what, rows) in [("attest", attested), ("sign", signed), ("look", looked)] {
         assert!(0 < rows && rows < 200, "{what} read {rows} rows of {LONG}");
     }
+    // Each of the 10 entries once, and a few for the heads.
+    assert!(attested < 20, "the attestation read {attested} rows for 10");
     let entries = pool
         .rows("SELECT \"idx\" FROM \"$commandlog\" WHERE \"actor\" = 'system:checkpoint'")
         .await

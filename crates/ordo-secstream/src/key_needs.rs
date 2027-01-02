@@ -27,6 +27,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ordo_commandlog::{CheckpointVerifier, Ed25519Signer, SpaceId, Timestamp};
+use ordo_exec::key_looks::PLACE;
 use ordo_exec::route::PoolResolver;
 use ordo_exec::secevent::{self, PgSecurityStore, StreamCheckpointed};
 use ordo_exec::undo::{self, Db};
@@ -214,22 +215,40 @@ pub struct KeyChange {
     /// next one is taken in its place.
     pub pause: Duration,
     /// `ORDO_CHECKPOINT_KEY_CHANGE_SECS`: how often a log that still needs an
-    /// earlier key is tried again, and tenants added since are looked for.
+    /// earlier key is tried again.
     pub every: Duration,
     /// `ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE`: databases under way together.
     pub at_once: usize,
+    pub times: Times,
 }
 
-/// How long one round goes on before it gives its worker back.
-const ROUND: Duration = Duration::from_secs(30);
+/// The pause aside, how the work is timed. Each has a setting.
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    /// `ORDO_CHECKPOINT_KEY_CHANGE_ROUND_SECS`: how long one round goes on
+    /// before it gives its worker back.
+    pub round: Duration,
+    /// `ORDO_CHECKPOINT_KEY_CHANGE_TAKEN_SECS`: a database that is taken and
+    /// not answered for, by a server that was killed, is free again after
+    /// this.
+    pub taken: Duration,
+    /// `ORDO_CHECKPOINT_KEY_CHANGE_AGAIN_SECS`: within this, a database with
+    /// nothing left to sign is looked at again. It may have been put back from
+    /// a backup nobody recorded.
+    pub again: Duration,
+}
 
-/// A database that is taken and not answered for, by a server that was killed,
-/// is free again after this.
-const TAKEN_SECS: i64 = 900;
+impl Times {
+    pub const DEFAULT: Times = Times {
+        round: Duration::from_secs(30),
+        taken: Duration::from_secs(900),
+        again: Duration::from_secs(86_400),
+    };
+}
 
-/// When a database with nothing left to sign is looked at again: it may have
-/// been put back from a backup.
-const AGAIN_SECS: i64 = 86_400;
+/// How often the list of databases is compared with the tenants there are, at
+/// most. It is 1 statement.
+const LISTED_SECS: u64 = 60;
 
 /// The most logs one line names.
 const NAMED: usize = 10;
@@ -264,9 +283,6 @@ CREATE INDEX IF NOT EXISTS \"$keyfindings_scope\" ON \"$keyfindings\" (\"scope\"
 /// own where that is another.
 const CONTROL: &str = "control";
 const DEFAULT: &str = "default";
-
-/// A tenant's own database, as `$keylooks` names it.
-const PLACE: &str = "\"host\" || ':' || \"port\" || '/' || \"db\"";
 
 /// The keys accepted for a log, as `$keychange` keeps them: the current one
 /// first, each with its public key, so that another key under an old id is
@@ -304,8 +320,10 @@ struct Work<'a> {
     spelled: String,
     now: u64,
     began: Instant,
-    /// Taken and not answered for.
-    open: Mutex<BTreeSet<String>>,
+    /// Until when databases were taken in this round. One that is still due at
+    /// such a time was not answered for, also where the round was stopped
+    /// before it heard which one it took.
+    taken: Mutex<BTreeSet<i64>>,
     /// The logs that need a key nobody listed.
     unmet: Mutex<BTreeSet<String>>,
     done: Mutex<Round>,
@@ -317,7 +335,12 @@ impl KeyChange {
             pause,
             every,
             at_once,
+            times: Times::DEFAULT,
         }
+    }
+
+    pub fn timed(self, times: Times) -> KeyChange {
+        KeyChange { times, ..self }
     }
 
     /// Look at the databases that are due, and sign what needs it. With no
@@ -347,7 +370,7 @@ impl KeyChange {
             keys,
             now,
             began: Instant::now(),
-            open: Mutex::default(),
+            taken: Mutex::default(),
             unmet: Mutex::default(),
             done: Mutex::default(),
         };
@@ -385,7 +408,7 @@ impl Work<'_> {
     async fn list(&self) -> Result<(), PoolError> {
         let (log, now) = (self.log(), self.now as i64);
         let sql = format!("SELECT \"keys\", \"listed\" FROM \"$keychange\" WHERE \"log\" = {log}");
-        let fresh = now - self.change.every.as_secs() as i64;
+        let fresh = now - self.change.every.as_secs().min(LISTED_SECS) as i64;
         let same = |row: &TextRow| cell(row, 0) == Some(&self.spelled);
         let listed = |rows: &[TextRow]| {
             let at = |row: &TextRow| cell(row, 1).and_then(|s| s.parse::<i64>().ok());
@@ -454,16 +477,20 @@ impl Work<'_> {
     /// Databases one after the other, until none is due or the time is up.
     async fn lane(&self) -> Result<(), PoolError> {
         loop {
-            if self.began.elapsed() >= ROUND {
+            if self.began.elapsed() >= self.change.times.round {
                 self.done.lock().expect("a round").more = true;
                 return Ok(());
             }
-            let Some((place, tenant)) = self.take().await? else {
+            let Some(Taken {
+                place,
+                tenant,
+                until,
+            }) = self.take().await?
+            else {
                 return Ok(());
             };
             let found = self.look(&place, tenant).await;
-            self.settle(&place, &found).await?;
-            self.open.lock().expect("a round").remove(&place);
+            self.settle(&place, until, &found).await?;
             self.done.lock().expect("a round").looked += 1;
             if !self.change.pause.is_zero() {
                 tokio::time::sleep(self.change.pause).await;
@@ -472,24 +499,28 @@ impl Work<'_> {
     }
 
     /// The database that is due the longest, for this server alone.
-    async fn take(&self) -> Result<Option<(String, Option<String>)>, PoolError> {
+    async fn take(&self) -> Result<Option<Taken>, PoolError> {
         let (log, now) = (self.log(), self.at() as i64);
+        let until = now + self.change.times.taken.as_secs() as i64;
+        self.taken.lock().expect("a round").insert(until);
         let rows = self
             .control
             .rows(&format!(
-                "UPDATE \"$keylooks\" SET \"next\" = {} WHERE \"log\" = {log} AND \"place\" = \
+                "UPDATE \"$keylooks\" SET \"next\" = {until} WHERE \"log\" = {log} AND \"place\" = \
                    (SELECT \"place\" FROM \"$keylooks\" WHERE \"log\" = {log} AND \"next\" <= {now} \
                     ORDER BY \"next\" LIMIT 1 FOR UPDATE SKIP LOCKED) \
-                 RETURNING \"place\", \"tenant\"",
-                now + TAKEN_SECS
+                 RETURNING \"place\", \"tenant\""
             ))
             .await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         let place = cell(row, 0).unwrap_or_default().to_string();
-        self.open.lock().expect("a round").insert(place.clone());
-        Ok(Some((place, cell(row, 1).map(String::from))))
+        Ok(Some(Taken {
+            place,
+            tenant: cell(row, 1).map(String::from),
+            until,
+        }))
     }
 
     /// What is left in one database once its logs are signed.
@@ -538,23 +569,22 @@ impl Work<'_> {
         })
     }
 
-    /// Keep what was found in `place`, unless the keys were changed meanwhile.
-    async fn settle(&self, place: &str, found: &[Finding]) -> Result<(), PoolError> {
+    /// Keep what was found in `place`, unless the keys were changed meanwhile,
+    /// or the database is due again at another time than `until`: a restore
+    /// was recorded (`key_looks::look_again`) and the look may have been before.
+    async fn settle(&self, place: &str, until: i64, found: &[Finding]) -> Result<(), PoolError> {
         self.say(found);
+        let again = next_look(place, self.at(), self.change.times.again.as_secs());
         let (log, at, place) = (self.log(), self.at() as i64, sql_lit(place));
         // Spaces without a database of their own are checkpointed on schedule,
         // by whichever key the server that leads has.
         let own = place == sql_lit(CONTROL) || place == sql_lit(DEFAULT);
-        let wait = match found.is_empty() && !own {
-            true => AGAIN_SECS,
-            false => self.change.every.as_secs() as i64,
+        let next = match found.is_empty() && !own {
+            true => again as i64,
+            false => at + self.change.every.as_secs() as i64,
         };
-        let mut sql = format!(
-            "DELETE FROM \"$keyfindings\" WHERE \"log\" = {log} AND \"place\" = {place}; \
-             UPDATE \"$keylooks\" SET \"looked\" = {at}, \"next\" = {} \
-             WHERE \"log\" = {log} AND \"place\" = {place}",
-            at + wait
-        );
+        let mut sql =
+            format!("DELETE FROM \"$keyfindings\" WHERE \"log\" = {log} AND \"place\" = {place}");
         for f in found {
             let text = |t: Option<&String>| t.map_or("NULL".to_string(), |t| sql_lit(t));
             let rest = match &f.why {
@@ -584,7 +614,17 @@ impl Work<'_> {
                 sql_lit(&self.spelled)
             ))
             .await?;
-        if !current.is_empty() {
+        if current.is_empty() {
+            return tx.commit().await;
+        }
+        let ours = tx
+            .rows(&format!(
+                "UPDATE \"$keylooks\" SET \"looked\" = {at}, \"next\" = {next} \
+                 WHERE \"log\" = {log} AND \"place\" = {place} AND \"next\" = {until} \
+                 RETURNING 1"
+            ))
+            .await?;
+        if !ours.is_empty() {
             tx.rows(&sql).await?;
         }
         tx.commit().await
@@ -612,18 +652,18 @@ impl Work<'_> {
 
     /// Databases under way when the round was stopped are due now.
     async fn let_go(&self) -> Result<(), PoolError> {
-        let open: Vec<String> = {
-            let open = self.open.lock().expect("a round");
-            open.iter().map(|p| sql_lit(p)).collect()
+        let taken: Vec<String> = {
+            let taken = self.taken.lock().expect("a round");
+            taken.iter().map(i64::to_string).collect()
         };
-        if open.is_empty() {
+        if taken.is_empty() {
             return Ok(());
         }
         let sql = format!(
-            "UPDATE \"$keylooks\" SET \"next\" = {} WHERE \"log\" = {} AND \"place\" IN ({})",
+            "UPDATE \"$keylooks\" SET \"next\" = {} WHERE \"log\" = {} AND \"next\" IN ({})",
             self.now,
             self.log(),
-            open.join(", ")
+            taken.join(", ")
         );
         self.control.rows(&sql).await.map(|_| ())
     }
@@ -661,6 +701,24 @@ impl Work<'_> {
     }
 }
 
+/// A database this server alone looks at, `until` then.
+struct Taken {
+    place: String,
+    tenant: Option<String>,
+    until: i64,
+}
+
+/// When `place`, which needs nothing at `at`, is looked at again: at a second
+/// of its own in every `again`. The databases one pass went over in minutes
+/// come back spread over the whole of it.
+fn next_look(place: &str, at: u64, again: u64) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut own = std::collections::hash_map::DefaultHasher::new();
+    place.hash(&mut own);
+    let own = own.finish() % again;
+    at + again - (at + again - own) % again
+}
+
 /// `found`, each need with why its log was not signed.
 fn with_failures(mut found: Vec<Finding>, failures: &BTreeMap<String, String>) -> Vec<Finding> {
     for f in &mut found {
@@ -674,10 +732,17 @@ fn with_failures(mut found: Vec<Finding>, failures: &BTreeMap<String, String>) -
 /// How far the looks for one log's keys are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
-    /// No server looked with these keys.
+    /// No earlier key is listed and none was before, so nothing is looked for.
+    NothingListed,
+    /// No server looked with these keys yet, or the current one is not the
+    /// one the last looks were made with and no earlier one is listed.
     Never,
-    /// Databases are left that were not looked at since the keys changed.
-    Underway,
+    /// This many databases were not looked at since the keys changed, since
+    /// they were attached, or since they were restored.
+    Underway { left: u64 },
+    /// As [`Underway`](Reach::Underway), and no earlier key is listed any
+    /// more, so nobody looks at them.
+    Stopped { left: u64 },
     /// Every database was looked at, the longest ago at this time.
     Complete { since: u64 },
 }
@@ -700,10 +765,13 @@ pub async fn kept(
     keys: Option<&CheckpointVerifier>,
     page: Page<'_>,
 ) -> Result<(Reach, Vec<(i64, Finding)>), PoolError> {
-    let none = Ok((Reach::Never, Vec::new()));
     let Some(keys) = keys else {
-        return none;
+        return Ok((Reach::NothingListed, Vec::new()));
     };
+    let none = Ok(match keys.has_earlier() {
+        true => (Reach::Never, Vec::new()),
+        false => (Reach::NothingListed, Vec::new()),
+    });
     let (word, now) = (sql_lit(log.word()), spelled(keys));
     let rows = control
         .rows(&format!(
@@ -724,9 +792,12 @@ pub async fn kept(
         false => looked_with.split('\n').next() == Some(&now),
     };
     if !stands {
-        return none;
+        return Ok((Reach::Never, Vec::new()));
     }
-    let (mut places, mut scopes) = (String::new(), String::new());
+    // Which databases count, and of the tenants those attached since the last
+    // listing. Without an earlier key listed nobody looks at a new one, and
+    // what it holds was signed by the current key.
+    let (mut places, mut scopes, mut tenants) = (String::new(), String::new(), String::new());
     if let Some(space) = page.space {
         let space = sql_lit(space);
         let own = format!("SELECT {PLACE} FROM \"$spacedb\" WHERE \"$space\" = {space}");
@@ -735,19 +806,36 @@ pub async fn kept(
              AND \"place\" IN ('{CONTROL}', '{DEFAULT}')))"
         );
         scopes = format!("AND (\"scope\" = {space} OR (\"kind\" = 'unread' {places}))");
+        tenants = format!("WHERE \"$space\" = {space}");
     }
+    let unlisted = match keys.has_earlier() {
+        true => format!(
+            "(SELECT count(*) FROM (SELECT DISTINCT {PLACE} AS \"place\" FROM \"$spacedb\" {tenants}) s \
+              WHERE NOT EXISTS (SELECT 1 FROM \"$keylooks\" l \
+                                WHERE l.\"log\" = {word} AND l.\"place\" = s.\"place\"))"
+        ),
+        false => "0".to_string(),
+    };
     let rows = control
         .rows(&format!(
-            "SELECT EXISTS (SELECT 1 FROM \"$keylooks\" WHERE \"log\" = {word} {places} \
-                            AND \"looked\" IS NULL), \
+            "SELECT (SELECT count(*) FROM \"$keylooks\" WHERE \"log\" = {word} {places} \
+                     AND \"looked\" IS NULL) + {unlisted}, \
                     (SELECT min(\"looked\") FROM \"$keylooks\" WHERE \"log\" = {word} {places})"
         ))
         .await?;
-    let first = rows.first();
-    let since = first.and_then(|row| cell(row, 1)?.parse().ok());
-    let standing = match (first.and_then(|row| cell(row, 0)), since) {
-        (Some("f"), Some(since)) => Reach::Complete { since },
-        _ => Reach::Underway,
+    let number = |n: usize| {
+        rows.first()
+            .and_then(|row| cell(row, n)?.parse::<u64>().ok())
+    };
+    let standing = match (number(0), number(1)) {
+        (Some(0), Some(since)) => Reach::Complete { since },
+        (left, _) => {
+            let left = left.unwrap_or_default();
+            match keys.has_earlier() {
+                true => Reach::Underway { left },
+                false => Reach::Stopped { left },
+            }
+        }
     };
     let rows = control
         .rows(&format!(
@@ -775,4 +863,25 @@ pub async fn kept(
         )
     });
     Ok((standing, found.collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 10,000 databases looked at within minutes come back spread over the
+    /// day, each within it.
+    #[test]
+    fn databases_come_back_spread_over_the_day() {
+        const DAY: u64 = 86_400;
+        let mut hours = [0u32; 24];
+        for n in 0..10_000u64 {
+            let at = 1_800_000_000 + n / 20;
+            let next = next_look(&format!("host:5432/tenant_{n}"), at, DAY);
+            assert!(at < next && next <= at + DAY, "{n}: {at} {next}");
+            hours[(next % DAY / 3_600) as usize] += 1;
+        }
+        // 417 an hour, give or take.
+        assert!(hours.iter().all(|n| (300..550).contains(n)), "{hours:?}");
+    }
 }

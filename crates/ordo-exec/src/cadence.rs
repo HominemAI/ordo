@@ -422,13 +422,15 @@ pub async fn attest_due(
         // position. A receiver would then never hear the post-restore
         // history there. The stored record is classified against the chain,
         // and one the chain contradicts is not a statement about this head.
-        let covered = a.head == head
-            || undo::agreement(undo::Db::Pool(pool), space, a.upto, a.head).await?
-                == undo::Agreement::Current;
+        // A head that is due is not asked about here: signing it settles that.
         let moved = upto > a.upto;
         let by_volume = since >= policy.attest_every;
         let by_time = now.0.saturating_sub(a.at.0) >= policy.attest_or.as_secs();
-        if covered && (!moved || !(by_volume || by_time)) {
+        if !(moved && (by_volume || by_time))
+            && (a.head == head
+                || undo::agreement(undo::Db::Pool(pool), space, a.upto, a.head).await?
+                    == undo::Agreement::Current)
+        {
             return Ok(Attested::NotDue { since, elapsed });
         }
     }

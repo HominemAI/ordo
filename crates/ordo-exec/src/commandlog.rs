@@ -111,13 +111,13 @@ pub(crate) fn bytea_lit(bytes: &[u8]) -> String {
 
 /// Decode Postgres's text rendering of `bytea` (`\x0a1b…`).
 pub fn bytea_of(cell: Option<&String>) -> Option<Vec<u8>> {
-    let text = cell?.strip_prefix("\\x")?;
+    let text = cell?.strip_prefix("\\x")?.as_bytes();
     if text.len() % 2 != 0 {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+    let digit = |c: u8| (c as char).to_digit(16);
+    text.chunks_exact(2)
+        .map(|pair| Some((digit(pair[0])? << 4 | digit(pair[1])?) as u8))
         .collect()
 }
 

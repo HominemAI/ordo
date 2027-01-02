@@ -19,6 +19,7 @@ pub mod erase;
 pub mod export;
 pub mod import;
 mod key_change;
+pub mod key_looks;
 pub mod migrate;
 pub mod orphans;
 pub mod overlay;

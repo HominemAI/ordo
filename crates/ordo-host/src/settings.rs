@@ -1075,6 +1075,12 @@ pub static REGISTRY: &[Setting] = &[
         r#"1 to 1000"#,
     ),
     s(
+        "ORDO_TLS_KEY_EXCHANGE",
+        "Custody and keys",
+        r#"hybrid-768"#,
+        r#"`hybrid-768`, `hybrid-1024` or `classical`"#,
+    ),
+    s(
         "ORDO_KEY_PROVIDER",
         "Custody and keys",
         r#"none, required"#,
@@ -1149,6 +1155,12 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s(
+        "ORDO_CHECKPOINT_EARLIER_PUBKEYS",
+        "Custody and keys",
+        r#"none"#,
+        r#""#,
+    ),
+    s(
         "ORDO_SECURITY_CHECKPOINT_KEY",
         "Custody and keys",
         r#"none"#,
@@ -1164,6 +1176,54 @@ pub static REGISTRY: &[Setting] = &[
         "ORDO_SECURITY_CHECKPOINT_PUBKEY",
         "Custody and keys",
         r#"none"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS",
+        "Custody and keys",
+        r#"none"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS",
+        "Custody and keys",
+        r#"25 ms"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE",
+        "Custody and keys",
+        r#"8"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_ROUND_SECS",
+        "Custody and keys",
+        r#"30 s"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_TAKEN_SECS",
+        "Custody and keys",
+        r#"900 s"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_AGAIN_SECS",
+        "Custody and keys",
+        r#"86400 s"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEY_CHANGE_SECS",
+        "Custody and keys",
+        r#"3600 s"#,
+        r#""#,
+    ),
+    s(
+        "ORDO_CHECKPOINT_KEYS_SECS",
+        "Custody and keys",
+        r#"30 s"#,
         r#""#,
     ),
     s("ORDO_RESEAL_CHUNK", "Custody and keys", r#"256"#, r#""#),
@@ -1442,6 +1502,18 @@ pub static REGISTRY: &[Setting] = &[
         r#""#,
     ),
     s("ORDO_PG_SCHEMA", "Databases and pools", r#"public"#, r#""#),
+    s(
+        "ORDO_PG_SSLMODE",
+        "Databases and pools",
+        r#"require"#,
+        r#"`disable`, `prefer`, `require`, `verify-ca` or `verify-full`"#,
+    ),
+    s(
+        "ORDO_PG_SSLROOTCERT",
+        "Databases and pools",
+        r#"none"#,
+        r#""#,
+    ),
     s(
         "ORDO_PEER_<NAME>_URL",
         "Databases and pools",
@@ -1944,6 +2016,12 @@ pub static REGISTRY: &[Setting] = &[
         "Sign-in and sessions",
         r#"4"#,
         r#"1 to 10"#,
+    ),
+    s(
+        "ORDO_IDENTITY_KEY_AGE_WARN_SECS",
+        "Sign-in and sessions",
+        r#"60 s"#,
+        r#"10 to 86400"#,
     ),
     s(
         "ORDO_IDENTITY_FETCH_TIMEOUT_SECS",

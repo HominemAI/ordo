@@ -21,6 +21,8 @@ getrandom = "0.2"
 ordo-commandlog = { path = "../ordo-commandlog" }
 ordo-crypto = { path = "../ordo-crypto" }
 ordo-env = { path = "../ordo-env" }
+# `tls`: the client configuration every outgoing connection is built from.
+ordo-egress = { path = "../ordo-egress" }
 # `FaultClass`, the class `PoolError::class` answers, shared with the
 # identity stores' `StoreFault` without a dependency between the two.
 ordo-fault = { path = "../ordo-fault" }
@@ -30,12 +32,18 @@ ordo-plan = { path = "../ordo-plan" }
 # `ddl::q` (the identifier quoter) and `Schema`, which `shape` reads.
 ordo-schema = { path = "../ordo-schema" }
 ordo-syntax = { path = "../ordo-syntax" }
+# The verifier of the modes below `verify-full` (`tls.rs`).
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7"
+# The driver's TLS seam over rustls, with SCRAM channel binding.
+tokio-postgres-rustls = "0.14"
 
 [dev-dependencies]
+# `test-pin`: a TLS server on loopback (`tls::acceptor_for_tests`).
+ordo-egress = { path = "../ordo-egress", features = ["test-pin"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]

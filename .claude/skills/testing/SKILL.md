@@ -315,6 +315,7 @@ three are easy to reintroduce:
    pg_ctl -D $D -o "-p 55463 -c listen_addresses=localhost -k $D" -l $D/log start
    PGPASSWORD=ordo createdb -h localhost -p 55463 -U ordo ordo_conformance
    export ORDO_PG_HOST=localhost ORDO_PG_PORT=55463 ORDO_PG_USER=ordo \
+     ORDO_PG_SSLMODE=prefer \
      ORDO_PG_DB=ordo_conformance ORDO_PG_PASSWORD=ordo PGPASSWORD=ordo ORDO_PSQL=psql
    ```
 

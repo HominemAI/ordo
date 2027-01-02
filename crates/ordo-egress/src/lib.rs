@@ -120,6 +120,8 @@ pub use ordo_hostpattern as host;
 pub mod refusal;
 pub mod sign;
 pub mod smtp;
+/// The client TLS configuration every outgoing connection is built from.
+pub mod tls;
 
 pub use client::{
     deliver, fetch, post, Accepted, Delivery, FetchMethod, FetchRequest, Fetched, TlsRoots,

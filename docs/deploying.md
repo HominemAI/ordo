@@ -88,6 +88,7 @@ connection slot from a healthy one.
 | `ORDO_PG_USER` | **refuse** | |
 | `ORDO_PG_DB` | **refuse** | `ordo_conformance` is a test database's name |
 | `ORDO_PG_PORT` | default `5432` | |
+| `ORDO_PG_SSLMODE` | default `require` | a Postgres without TLS is **refused** until you set `prefer` or `disable` (§"TLS to Postgres") |
 | `ORDO_PG_PASSWORD`, `ORDO_PG_PASSWORD_FILE` | optional | **the pool does not read `PGPASSWORD`**: `tokio-postgres` reads no environment at all. Prefer the `_FILE` form: a changed password is then picked up with no restart (§2e). Unset is legitimate (peer auth, a socket, an IAM sidecar). |
 | `ORDO_PG_POOL_SIZE` | computed | `available_parallelism().clamp(2, 8)` |
 | `ORDO_PG_QUEUE_POOL_SIZE` | default `2`, `1` to `32` | connections each replica keeps apart to claim, renew and settle routine runs. They are on top of `ORDO_PG_POOL_SIZE`, so count them against the server's `max_connections`. Dialled when needed and closed when idle |
@@ -462,11 +463,188 @@ serve side by side during the rollout.
   another. Those it has not finished by then are run by a new replica too.
 - Such a run executes twice. None is lost.
 
-**No TLS, in either direction.** The binary serves plain HTTP and expects a
-proxy or an ingress to terminate; `ORDO_HOST_ADDR=0.0.0.0:8080` on a public
-interface with no proxy is serving bearer tokens in the clear. The pool
-dials Postgres with `NoTls`, so a managed Postgres that requires TLS is one
-this deployment cannot reach yet. Both are named limits, not oversights.
+**No TLS for incoming traffic.** The binary serves plain HTTP and expects a
+proxy or an ingress to terminate TLS; `ORDO_HOST_ADDR=0.0.0.0:8080` on a
+public interface with no proxy is serving bearer tokens in the clear.
+
+**TLS to Postgres** (owner, 2027-01-02). `ORDO_PG_SSLMODE` decides it, with
+libpq's words and meanings. By default Ordo reaches Postgres over TLS only. A
+server without TLS is refused, and you choose whether to allow it.
+
+| Value | TLS | The server's certificate |
+|---|---|---|
+| `disable` | never | |
+| `prefer` | when the server has it, and without it when that fails | not checked |
+| `require` (default) | always | checked only if `ORDO_PG_SSLROOTCERT` names a file, as `verify-ca` |
+| `verify-ca` | always | a CA in `ORDO_PG_SSLROOTCERT` issued it. Without that file the boot is refused |
+| `verify-full` | always | a trusted root issued it, and it names the host |
+
+- **Use `verify-full` across any network you do not control.** `require` hides
+  the traffic from someone who only listens. It does not check who the server
+  is, so someone who can change the traffic can show a certificate of their
+  own. Under `prefer` they can also answer "no TLS".
+- `ORDO_PG_SSLROOTCERT` is a PEM file of the CA certificates to trust. A
+  managed Postgres gives one to download. The file may hold several, for
+  tenants' databases on other servers. Make it readable by every user the
+  image runs as; it is not a secret.
+- Name the CA that issued the server's certificate, not the server's own
+  certificate. The certificate must list the host under "subject
+  alternative name".
+- Unset, `verify-full` trusts the public root program. `verify-ca` does not
+  check the name, and anyone can get a certificate from a public authority,
+  so it needs the file.
+- `prefer` and `disable` check no certificate. A file set with them is not
+  used, and the start says so once.
+- The two settings reach every connection: the deployment's database, each
+  tenant's, the console's and the identity service's. `sslmode` and
+  `sslrootcert` in `ORDO_CONSOLE_DATABASE_URL` or
+  `ORDO_IDENTITY_DATABASE_URL` win for that database. They are checked at
+  boot, and a refusal names the setting the value came from.
+- In the one image, set them on the container, and `ORDO_TLS_KEY_EXCHANGE`
+  too. The deployment, the console and the identity service all take the
+  container's value at each start. Change or remove the line and all 3
+  change. They cannot be set on the deployment from the console.
+- `docker/compose.one.yml` sets neither. Its two Postgres make themselves a
+  certificate and serve TLS, so the default works there. Each certificate
+  names its service and stays in a volume of its own. To have Ordo check them,
+  put both `server.crt` files (in `/var/lib/postgresql/tls` of each) in one
+  PEM file, mount it, and set `verify-full` with that file.
+- A tenant's database has no mode of its own. It takes the deployment's.
+- A Unix socket never uses TLS.
+- `prefer` tries once more without TLS when the handshake fails or the server
+  refuses the login over TLS, as libpq does. This is for a `pg_hba.conf` with
+  different lines for `hostssl` and `hostnossl`. One connection is at most 2
+  dials, or 4 when the password is read again from its file. `require` and
+  above never log in without TLS.
+
+**What the refusal looks like.** When the server says it has no TLS, the mode
+is `require` and no root certificate is set, Ordo asks it once whether it
+would take the connection without, and says what it answered:
+
+```
+TLS to the database at db.internal:5432: the server offers no TLS, and the
+mode is require (ORDO_PG_SSLMODE is unset). Turn TLS on at the server.
+Someone between Ordo and the server can also cause this answer. To be sure
+who the server is, set ORDO_PG_SSLMODE=verify-full, and ORDO_PG_SSLROOTCERT
+to the PEM file of the certificate authority it uses. The server accepts
+connections without TLS. To allow that, set ORDO_PG_SSLMODE=prefer. These
+are set in the environment Ordo starts with: in a container, the container's
+```
+
+- When the mode came from a connection string, it names that setting:
+  `set sslmode=prefer in ORDO_CONSOLE_DATABASE_URL`.
+- When plain would not work either, it says
+  `The server did not answer without TLS either:` and the cause.
+- The question names the user and the database in plain text, because
+  `pg_hba.conf` decides by both. It sends no password and runs nothing. A
+  definite answer is kept, and when there was none Ordo asks again after 60
+  seconds. It asks about at most 64 databases in 60 seconds. Another is
+  refused without the question, and the refusal says so.
+- **Ordo sends nothing in plain text in any other case**: after a handshake
+  that failed, after a certificate that did not verify, and wherever a
+  certificate is checked (`verify-ca`, `verify-full`, and `require` with
+  `ORDO_PG_SSLROOTCERT`). The refusal then says what to check: the
+  certificate, the file in `ORDO_PG_SSLROOTCERT`, or the host's name.
+- If this server had TLS before, find out why it stopped before you allow
+  `prefer`. Someone between Ordo and the server can cause the same refusal.
+
+**What a connection string may hold** (`ORDO_CONSOLE_DATABASE_URL`,
+`ORDO_IDENTITY_DATABASE_URL`):
+
+- Used: the host, port, user, password and database, `sslmode`,
+  `sslrootcert` and `channel_binding`. Of several hosts, the first.
+- `channel_binding=require` needs TLS and a SCRAM password. Without them the
+  connection is refused.
+- Read and not used: `connect_timeout`, `options`, `application_name`,
+  `hostaddr`, `target_session_attrs`, `load_balance_hosts`, `sslnegotiation`,
+  `tcp_user_timeout` and the `keepalives` parameters.
+- Any other parameter refuses the boot, `sslcert` and `sslkey` among them.
+
+Example:
+
+```
+ORDO_PG_SSLMODE=verify-full
+ORDO_PG_SSLROOTCERT=/etc/ordo/db-ca.pem
+```
+
+**How to see it.** `/health/deep` answers `database.encrypted` and
+`database.sslmode` for the deployment's own database, and the startup block
+prints `tls=on` or `tls=off`. `database.not_encrypted` lists every server the
+replica last reached without encryption, tenants' own servers among them:
+
+```
+"not_encrypted": [
+  { "server": "db.internal:5432", "databases": 12, "on_this_machine": false }
+]
+```
+
+It holds no credential and no database name. It is empty when everything is
+encrypted. The first connection to another machine that is not encrypted is
+logged once for each server, with the setting to change. A socket is not
+logged, nor a host whose every address is loopback.
+
+**When you upgrade to this version:**
+
+- **A Postgres without TLS is refused.** Earlier versions never used TLS and
+  did not say so. Before you upgrade, do one of these:
+  - turn TLS on at your Postgres (`ssl = on`, with a certificate and key). A
+    managed Postgres has it on already, and then nothing needs setting.
+  - set `ORDO_PG_SSLMODE=prefer`, where the network between is your own.
+- **You keep an older `docker/compose.one.yml`**: the new image refuses its two
+  Postgres. Take the new file (your data volumes stay as they are), or set
+  `ORDO_PG_SSLMODE: prefer` under `environment` of the `ordo` service.
+- This holds for the deployment's database, each tenant's server, the
+  console's and the identity service's. A tenant's own server takes the
+  deployment's mode too: one server without TLS needs `prefer` for all.
+- A Unix socket needs nothing.
+- `sslmode` in the console's or the identity service's connection string was
+  read and ignored. It is now kept. `require` refuses a server without TLS
+  and names the setting; change it to `sslmode=prefer` to allow it.
+- `channel_binding=require` there was ignored too, and is now kept.
+
+**Post-quantum key exchange to Postgres.** Ordo offers X25519MLKEM768 here
+too. The server takes it when it is Postgres 18 or later, built with OpenSSL
+3.5 or later, with the group listed first in `postgresql.conf`:
+
+```
+ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
+```
+
+Postgres 17 and earlier cannot list it, and use a classical group.
+
+**What outgoing TLS offers** (owner, 2027-01-02). Sign-in providers,
+webhooks, mail, file storage, functions and other deployments are reached
+over TLS 1.2 or 1.3.
+
+- Ordo offers post-quantum hybrid key exchange first: X25519 with
+  ML-KEM-768 (X25519MLKEM768). Traffic recorded today then stays private from
+  a later quantum computer.
+- The classical groups are still offered, so a server without the hybrid
+  connects as before.
+- The hybrid needs TLS 1.3. A TLS 1.2 server gets a classical group.
+- `ORDO_TLS_KEY_EXCHANGE=hybrid-1024` prefers the larger set.
+- `ORDO_TLS_KEY_EXCHANGE=classical` turns the hybrid off. Use it if
+  connections to one server start to time out or reset in the handshake. The
+  hybrid's first message is about 1,200 bytes larger, and some old network
+  devices drop it.
+
+**What your proxy should offer for incoming traffic.** Ordo does not see the
+browser's TLS, so post-quantum protection for visitors is a setting on the
+proxy, ingress or load balancer in front of it.
+
+- Turn on TLS 1.3, and keep TLS 1.2 for older clients.
+- Prefer the group X25519MLKEM768, then X25519 and P-256. Current browsers
+  offer it.
+- A proxy built on OpenSSL needs OpenSSL 3.5 or later for this group. With
+  nginx the setting is
+  `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;`.
+- A managed load balancer or CDN has its own policy: choose the one that
+  names X25519MLKEM768.
+- Check it from outside with OpenSSL 3.5 or later:
+  `openssl s_client -connect app.example.com:443 -groups X25519MLKEM768`.
+  The handshake completes only when the proxy has the group.
+- The hop from the proxy to Ordo is plain HTTP. Keep it on the same machine
+  or a private network.
 
 **Serve the door over HTTP/2 at the proxy** (owner, 2026-10-21). Over
 HTTP/1.1 a browser opens at most 6 connections to one host, shared by every
@@ -1781,6 +1959,8 @@ docker run --rm -e ORDO_PG_HOST=... -e ORDO_PG_USER=... -e ORDO_PG_PASSWORD=... 
   -e ORDO_PG_DB=... <new image> release-check --direct
 ```
 
+Add `-e ORDO_PG_SSLMODE=prefer` when your Postgres has no TLS.
+
 - It checks every version a tenant is pinned to or may move to: it still
   compiles, its `auth` block is inside the new ranges, its ops register,
   its shape gate passes, its functions' code is stored, and its stored
@@ -2066,6 +2246,10 @@ them takes on the regulatory and financial obligations that come with it.
 - Point `ORDO_PG_*` at the database; the pool dials at boot and fails loud.
 - Set the page key, the token key, and the `KeyProvider` from real secret
   material, not defaults.
+- With 2 or more replicas of the identity service, route them on its
+  `GET /health/ready`. A door kept on a replica that is cut off from its
+  database goes on accepting a key that `rotate-keys --now` retired
+  (`howto-identity.md`, section 8).
 - If a browser page on another origin will call the deployment, set
   `ORDO_CORS_ORIGINS` (§5b). Unset, that page cannot read any answer.
 - Watch for `Saturated`: it means the deployment is at its declared

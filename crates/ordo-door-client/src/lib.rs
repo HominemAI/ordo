@@ -721,24 +721,9 @@ impl fmt::Debug for DoorClient {
     }
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    use std::sync::OnceLock;
-    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CFG.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    })
-    .clone()
-}
-
 impl DoorClient {
     pub fn new(url: DoorUrl) -> DoorClient {
-        let tls = url.https.then(tls_config);
+        let tls = url.https.then(ordo_egress::tls::web_pki_client);
         DoorClient {
             url,
             tls,
@@ -965,9 +950,7 @@ impl DoorClient {
             .await?;
         let retry_after = headers
             .get(hyper::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .and_then(|v| retry_after(v.as_bytes()));
         read_answer(&shown, status, retry_after, &raw, r.lines)
     }
 
@@ -1144,6 +1127,12 @@ where
 fn shown_text(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(&raw[..raw.len().min(SHOWN_BYTES)]);
     text.trim().to_string()
+}
+
+/// A `Retry-After` header's wait, when it is in seconds.
+pub fn retry_after(value: &[u8]) -> Option<Duration> {
+    let secs = std::str::from_utf8(value).ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(secs))
 }
 
 /// A door's answer that was read some other way (a live stream that

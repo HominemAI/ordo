@@ -136,6 +136,7 @@ async fn harness(db: &str) -> Harness {
         spaces: spaces.clone(),
         pipeline: None,
         verifier: None,
+        log_keys: Default::default(),
         stream: Some(stream.clone()),
         now: Arc::new(|| NOW),
     };
@@ -743,4 +744,30 @@ async fn a_tenant_that_must_stand_still_is_not_reverted() {
     );
     assert_eq!(h.title().await, "wrong");
     assert_eq!(h.entries().await, "1");
+}
+
+/// The entry a changed signing key writes is the log's own record. Undoing it
+/// would leave the log saying the change never happened, so it is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_change_entry_is_not_reverted() {
+    use ordo_commandlog::Ed25519Signer;
+    let h = harness("ordo_rvd_key_change").await;
+    h.rename("signed").await;
+    let tenant = SpaceId(h.tenant.clone());
+    let witness = ordo_exec::witness::Witness::new(h.pool.clone());
+    let old = Ed25519Signer::from_seed("rvd-old", &[1u8; 32]);
+    let new = Ed25519Signer::from_seed("rvd-new", &[2u8; 32]).with_earlier(vec![old.verifier()]);
+    for signer in [&old, &new] {
+        undo::sign_checkpoint(&h.pool, &tenant, signer, Timestamp(NOW), &witness)
+            .await
+            .expect("signed");
+    }
+    let group = h
+        .one(
+            "SELECT \"correlation\" FROM \"$commandlog\" \
+             WHERE \"actor\" = 'system:checkpoint'",
+        )
+        .await;
+    h.both_refused(&group, WRITER, "tenant_refused", "unknown_entity")
+        .await;
 }

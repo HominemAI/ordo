@@ -438,26 +438,23 @@ fn install_limits(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BootRefusa
     let text = number(env, declared::MAIL_TEXT_MAX)?;
     // The door's identity key fetch (ORDO_IDENTITY_*) and the step door
     // (ORDO_PROMOTION_*): owner, 2026-12-24, a fixed number is a setting.
-    let key_refresh = number(env, declared::IDENTITY_REFRESH)?;
-    let key_check = number(env, declared::IDENTITY_KEY_CHECK)?;
-    let key_gap = number(env, declared::IDENTITY_UNKNOWN_KEY_GAP)?;
-    let key_restored = number(env, declared::IDENTITY_KEY_RESTORED)?;
-    let key_tries = number(env, declared::IDENTITY_KEY_TRIES)?;
-    let key_fetch = number(env, declared::IDENTITY_FETCH_TIMEOUT)?;
-    let key_bytes = number(env, declared::IDENTITY_KEY_SET_MAX)?;
+    let secs = std::time::Duration::from_secs;
+    let keys = crate::identity_keys::KeySetLimits {
+        refresh: secs(number(env, declared::IDENTITY_REFRESH)?),
+        check: secs(number(env, declared::IDENTITY_KEY_CHECK)?),
+        unknown_kid_gap_secs: number(env, declared::IDENTITY_UNKNOWN_KEY_GAP)?,
+        restored_after_secs: number(env, declared::IDENTITY_KEY_RESTORED)?,
+        tries: number(env, declared::IDENTITY_KEY_TRIES)?,
+        age_warn_secs: number(env, declared::IDENTITY_KEY_AGE_WARN)?,
+        timeout: secs(number(env, declared::IDENTITY_FETCH_TIMEOUT)?),
+        max_bytes: number(env, declared::IDENTITY_KEY_SET_MAX)? as usize,
+        ..crate::identity_keys::DEFAULT_LIMITS
+    };
     let step_bytes = number(env, declared::PROMOTION_MAX_ANSWER)?;
     let step_read = number(env, declared::PROMOTION_READ_TIMEOUT)?;
     let step_clone = number(env, declared::PROMOTION_CLONE_TIMEOUT)?;
     ordo_identity::set_handoff_ttl_secs(handoff);
-    crate::identity_keys::set_limits(
-        key_refresh,
-        key_check,
-        key_gap,
-        key_restored,
-        key_tries,
-        key_fetch,
-        key_bytes,
-    );
+    crate::identity_keys::set_limits(keys);
     crate::step_door::set_limits(step_bytes, step_read, step_clone);
     crate::federation::set_fetch_timeout_secs(request);
     ordo_egress::smtp::set_caps(subject as usize, text as usize);
@@ -1047,6 +1044,7 @@ impl RuntimeConfig {
         // reads them later: a value that cannot be used refuses here.
         declared::check(&|k: &str| std::env::var(k).ok())?;
         declared::install_language_settings();
+        declared::install_tls_settings()?;
         let pg = database_from_env()?;
         let (addr, shutdown_grace) = socket_from_env()?;
 
@@ -1205,6 +1203,7 @@ fn database_from_env() -> Result<PoolConfig, BootRefusal> {
         acquire_timeout: Duration::from_millis(acquire_ms),
         password: PoolConfig::from_env().password,
         schema,
+        tls: Default::default(),
     };
     Ok(pg)
 }
@@ -1432,10 +1431,35 @@ struct Features {
     import_bundles: Option<std::path::PathBuf>,
 }
 
+/// The earlier public keys the setting `var` names, beside the current key's
+/// id. One that does not read
+/// refuses the boot: left out, it would stop the signing in every space the
+/// key signed.
+pub(super) fn earlier_keys(
+    var: &'static str,
+    current: Option<&str>,
+) -> Result<Vec<ordo_commandlog::CheckpointVerifier>, BootRefusal> {
+    ordo_commandlog::CheckpointVerifier::earlier_from_env(var, current).map_err(|e| {
+        BootRefusal::Invalid {
+            var,
+            detail: e.to_string(),
+        }
+    })
+}
+
 /// The signing keys, the apex domain, CORS, the blob store and the exit
 /// ops.
 fn features_from_env() -> Result<Features, BootRefusal> {
     // ── the signing keys: refuse the FEATURE, not the boot ──
+    // An earlier public key that does not read does refuse it.
+    earlier_keys(
+        ordo_commandlog::sign::EARLIER_PUBKEYS_ENV,
+        ordo_env::text("ORDO_CHECKPOINT_KEY_ID").as_deref(),
+    )?;
+    earlier_keys(
+        ordo_secevent::SECURITY_EARLIER_PUBKEYS_ENV,
+        ordo_env::text(ordo_secevent::SECURITY_KEY_ID_ENV).as_deref(),
+    )?;
     let checkpoint = ordo_commandlog::sign::Ed25519Signer::from_env().ok();
     let security_checkpoint = ordo_secevent::security_signer_from_env().is_ok();
 
@@ -1799,6 +1823,13 @@ mod fetch_limit_tests {
             ),
             ("ORDO_IDENTITY_KEY_RESTORED_SECS", "10", "9", "3600", "3601"),
             ("ORDO_IDENTITY_KEY_TRIES", "1", "0", "10", "11"),
+            (
+                "ORDO_IDENTITY_KEY_AGE_WARN_SECS",
+                "10",
+                "9",
+                "86400",
+                "86401",
+            ),
             ("ORDO_IDENTITY_FETCH_TIMEOUT_SECS", "1", "0", "60", "61"),
             (
                 "ORDO_IDENTITY_KEY_SET_MAX_BYTES",

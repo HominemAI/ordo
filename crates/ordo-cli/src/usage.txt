@@ -406,7 +406,11 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       stream is signed under its OWN key, so it takes its own flags —
       --security-key-id/--security-public-key, or
       ORDO_SECURITY_CHECKPOINT_KEY_ID/ORDO_SECURITY_CHECKPOINT_PUBKEY.
-      Without them the entries are still recomputed against each other,
+      After a signing key was changed, give the old key too: each pair of
+      key flags repeats, in order, for either log. With no flags the old
+      keys are read from ORDO_CHECKPOINT_EARLIER_PUBKEYS and
+      ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS (<id>:<hex>, by commas).
+      Without a security key the entries are still recomputed against each other,
       but nothing proves none was removed from the END of the stream, and
       the output says so rather than printing a bare green line.
       Entries a newer Ordo wrote are checked and not read. The report
@@ -433,7 +437,9 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       exits 3 on the first one the chain and the object disagree about.
   ordo checkpoint --direct --space <spc> [--db <name>] [--control-db <name>]
       verify the suffix and sign a marker at the current head, under
-      ORDO_CHECKPOINT_KEY / ORDO_CHECKPOINT_KEY_ID. Prints the verifying
+      ORDO_CHECKPOINT_KEY / ORDO_CHECKPOINT_KEY_ID. After that key was
+      changed, the old one's public key goes in
+      ORDO_CHECKPOINT_EARLIER_PUBKEYS. Prints the verifying
       key to publish; receivers need nothing else. Every signed head is
       also recorded in the control database's $chainwitness, which a
       restore of the space cannot roll back; --control-db names that
@@ -442,6 +448,14 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       because its signing key is kept apart from the server on purpose.
       The use is recorded in the control database, and on the security
       log at the next boot.
+  ordo checkpoint --keys [--space <spc> [--fresh]] --host <h> --home <s>
+      after a signing key was changed: every command log and security
+      stream, across the deployment, that the server still needs an
+      earlier key to sign on, as it last found them. Exits 0 when there is
+      none and every database was looked at since the change, and then the
+      earlier keys can leave the server's settings; 1 otherwise. --space
+      asks about one space, and --fresh looks at it now.
+      Keep their public keys: old checkpoints are never signed again.
   ordo checkpoint --direct --security (--space <spc> | --deployment)
       the same act for the SECURITY stream, under its own key
       (ORDO_SECURITY_CHECKPOINT_KEY / _KEY_ID). --security selects the

@@ -16,7 +16,7 @@ repeat them.
 |---|---|---|---|---|
 | [A database](#a-database) | the deployment owner, for a tenant | at creation, on `std.space.create` | refused; a move is 18e, after the first deployment | refused; deleting the tenant is the only end |
 | [A bucket](#a-bucket) | the tenant owner | `std.space.attachBucket` | `attachBucket` again; files already written stay put | `std.space.detachBucket`; files already written stay put |
-| [The master key](#the-master-key) | the deployment owner, for the whole deployment | `ordo keys seal-master` | `ordo keys rotate` per tenant | not offered |
+| [The master key](#the-master-key) | the deployment owner, for the whole deployment | `ordo keys seal-master` | `ordo keys rewrap-master`, with every replica stopped | not offered |
 | [Credentials](#credentials) | the deployment owner | a file in `ORDO_TENANT_CREDENTIALS_DIR` | replace the file; a bucket's needs a restart | remove the file, restart |
 
 Two choices are made at every attach of a database or a bucket, and both are
@@ -50,7 +50,7 @@ Bring-your-own storage does nothing until the deployment is set up for it.
 
 **Every tenant has a database of its own.** What can be brought is the
 cluster it lives on. The four levels and their defaults are in
-[deploying.md §2d](deploying.md#2d).
+[deploying.md §2d](deploying.md#2d--ordo_pg_tenant_-and-the-four-clusters).
 
 **Attach.** At creation, on `std.space.create`, by the deployment owner or the
 app developer's backend acting as the deployment:
@@ -232,8 +232,12 @@ each tenant's space master key, and those wrap the per-epoch data keys.
 
 - **Attach.** `ordo keys seal-master`, then `ORDO_KEY_PROVIDER=sealed-master`
   with its key and passphrase files. See [deploying.md](deploying.md) §4.
-- **Change.** Per tenant, `ordo keys rotate`, then the re-seal pass. See
-  [howto-custody.md](howto-custody.md#rotate).
+- **Change.** `ordo keys rewrap-master` wraps every space master key again
+  under a new master key. Run it with every replica stopped, or restart every
+  replica straight after. A tenant made by a replica that still holds the old
+  key will not open afterwards. Steps are in
+  [Rotating credentials](howto-rotating-credentials.md#master-key).
+  `ordo keys rotate` is a different act: it rotates a tenant's data keys.
 - **Detach.** Not offered. A deployment without its master key cannot read
   any tenant.
 

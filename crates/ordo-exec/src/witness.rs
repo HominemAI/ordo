@@ -265,9 +265,19 @@ impl Witness {
     /// the same fact as a table that has not been created yet. It is the
     /// state every reader here already has to handle.
     pub async fn rows(&self, space: &SpaceId) -> Result<Vec<Witnessed>, PoolError> {
+        self.rows_where(space, "ORDER BY \"seq\"").await
+    }
+
+    /// The newest row for a space, of either kind.
+    pub async fn newest(&self, space: &SpaceId) -> Result<Option<Witnessed>, PoolError> {
+        let rows = self.rows_where(space, "ORDER BY \"seq\" DESC LIMIT 1");
+        Ok(rows.await?.into_iter().next())
+    }
+
+    async fn rows_where(&self, space: &SpaceId, tail: &str) -> Result<Vec<Witnessed>, PoolError> {
         let sql = format!(
             "SELECT \"seq\", \"kind\", \"upto\", \"head\", \"at\", \"key_id\", \"signature\" \
-             FROM \"$chainwitness\" WHERE \"space\" = {} ORDER BY \"seq\"",
+             FROM \"$chainwitness\" WHERE \"space\" = {} {tail}",
             sql_lit(&space.0)
         );
         let rows = match self.control.rows(&sql).await {

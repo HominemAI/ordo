@@ -441,6 +441,7 @@ async fn a_leave_is_not_undone_by_a_revert() {
         spaces: h.spaces.clone(),
         pipeline: None,
         verifier: None,
+        log_keys: Default::default(),
         stream: None,
         now: Arc::new(|| NOW),
     };

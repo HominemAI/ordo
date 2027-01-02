@@ -110,9 +110,12 @@ fn door_at(url: &str, check: Duration) -> KeySetClient {
         KeySetLimits {
             refresh: Duration::from_secs(600),
             check,
+            check_setting: "",
             unknown_kid_gap_secs: 60,
             restored_after_secs: RESTORED_AFTER,
             tries: TRIES,
+            age_warn_secs: 60,
+            age_warn_setting: "",
             timeout: Duration::from_secs(5),
             timeout_setting: "",
             max_bytes: 64 * 1024,
@@ -139,6 +142,7 @@ async fn rotate_now_from_a_host_command_reaches_the_running_service() {
     // What it says is what the settings make true: a limit of 3 times 300,
     // the 10 between 2 checks of a door, and the 5 one may take.
     assert!(out.contains("again within 600 seconds"), "{out}");
+    assert!(out.contains("routed on GET /health/ready"), "{out}");
     assert!(out.contains("publishing within 900 seconds"), "{out}");
     assert!(out.contains("accepted 915 seconds from now"), "{out}");
     assert!(out.contains("With every replica told, it is 17."), "{out}");

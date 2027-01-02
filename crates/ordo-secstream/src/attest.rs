@@ -187,7 +187,7 @@ impl AttestationSource for PgAttestation {
             // "this head is at this position", which is timeless. Zero keeps
             // the bytes a function of the chain alone, so two replicas
             // signing the same head produce the same signature.
-            ordo_commandlog::Timestamp(0),
+            Checkpoint::PIN_TIME,
         );
         let signature = hex(&self.signer.sign(&bytes));
         let key_id = self.signer.key_id().to_string();
@@ -262,7 +262,7 @@ impl PgAttestation {
             &SpaceId(space.to_string()),
             upto,
             parse_hash(&head)?,
-            ordo_commandlog::Timestamp(0),
+            Checkpoint::PIN_TIME,
         );
         Some(HeadPin {
             upto,

@@ -432,6 +432,42 @@ fn check_config_refuses_as_boot_would_and_never_dials() {
     );
 }
 
+/// One id names one key: an earlier key under the current one's id, or listed
+/// twice, is refused at start, for both logs.
+#[test]
+fn an_earlier_checkpoint_key_needs_an_id_of_its_own() {
+    let hex = ordo_commandlog::Ed25519Signer::from_seed("any", &[3u8; 32])
+        .verifier()
+        .public_hex();
+    for (earlier, id) in [
+        ("ORDO_CHECKPOINT_EARLIER_PUBKEYS", "ORDO_CHECKPOINT_KEY_ID"),
+        (
+            "ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS",
+            "ORDO_SECURITY_CHECKPOINT_KEY_ID",
+        ),
+    ] {
+        let check = |list: String| {
+            let mut c = host("ordo_rt_host_never_dialled", free_port());
+            c.arg("check-config").env(id, "now").env(earlier, list);
+            run_to_completion(c)
+        };
+        let ran = check(format!("before:{hex}"));
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        for (list, named) in [
+            (format!("now:{hex}"), "`now`"),
+            (format!("before:{hex}, before:{hex}"), "`before` twice"),
+        ] {
+            let ran = check(list);
+            assert_ne!(ran.code, 0, "{}", ran.stdout);
+            assert!(
+                ran.stderr.contains(earlier) && ran.stderr.contains(named),
+                "{}",
+                ran.stderr
+            );
+        }
+    }
+}
+
 /// Console step 2b: the console's supervisor gives every secret setting as
 /// `<NAME>_FILE`, never as a value. `check-config` reads the same settings
 /// as boot, so a set given wholly in file form passes it, and an
@@ -570,6 +606,50 @@ fn the_local_provider_is_refused_for_a_new_deployment() {
         "expected the dial to be the next failure: {}",
         ran.stderr
     );
+}
+
+/// A boot against a Postgres without TLS, with `ORDO_PG_SSLMODE` unset,
+/// exits with what happened, the setting, and both ways on. The server is a
+/// stand-in: it answers "no TLS", and asks a login without TLS for a password.
+#[test]
+fn a_boot_against_a_postgres_without_tls_exits_and_names_both_fixes() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let pg = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for socket in listener.incoming() {
+            let Ok(mut s) = socket else { continue };
+            // A driver goes on to hang up; each message is answered once.
+            let mut len = [0; 4];
+            if s.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let mut body = vec![0; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            if s.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let _ = match body == 80_877_103_u32.to_be_bytes() {
+                true => s.write_all(b"N"),
+                false => s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]),
+            };
+            let _ = s.read(&mut [0; 1]);
+        }
+    });
+    let mut c = host("ordo_rt_host_never_dialled", free_port());
+    c.env("ORDO_PG_HOST", "127.0.0.1")
+        .env("ORDO_PG_PORT", pg.to_string())
+        .env_remove("ORDO_PG_SSLMODE")
+        .env_remove("ORDO_PG_SSLROOTCERT");
+    let ran = run_to_completion(c);
+    assert_ne!(ran.code, 0, "it booted: {}", ran.stderr);
+    for part in [
+        "the server offers no TLS, and the mode is require (ORDO_PG_SSLMODE is unset)",
+        "Turn TLS on at the server",
+        "To allow that, set ORDO_PG_SSLMODE=prefer",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {}", ran.stderr);
+    }
+    assert!(!ran.stderr.contains("firewall"), "{}", ran.stderr);
 }
 
 /// Owner ruling 2026-11-02: "Upgrade should affect nothing." A deployment

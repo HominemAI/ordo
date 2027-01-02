@@ -1,0 +1,113 @@
+# Rehearse the credential rotation runbooks: the commands of
+# docs/howto-rotating-credentials.md, run as the page gives them on a
+# throwaway compose stack (scripts/rehearse/rotate.sh, which says what it
+# checks; scripts/rehearse/README.md says how to read its output).
+#
+# It runs by hand, and when the page, the stack or the rehearsal changes
+# (owner, 2027-01-01). Not a required check. A change to Ordo's code alone
+# does not start it, so run it by hand after work on keys or sign-in.
+
+name: Rehearse rotation
+
+on:
+  push:
+    branches: [bleeding]
+    paths:
+      - 'docs/howto-rotating-credentials.md'
+      - 'docker/compose.one.yml'
+      - 'docker/Dockerfile'
+      - 'scripts/rehearse/**'
+      - 'scripts/make-secrets.sh'
+      - '.github/workflows/rehearse-rotation.yml'
+  # The same list.
+  pull_request:
+    branches: [main, bleeding]
+    paths:
+      - 'docs/howto-rotating-credentials.md'
+      - 'docker/compose.one.yml'
+      - 'docker/Dockerfile'
+      - 'scripts/rehearse/**'
+      - 'scripts/make-secrets.sh'
+      - '.github/workflows/rehearse-rotation.yml'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'One runbook, such as token-key (empty = every one in scope)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  ORDO_MIN_FREE_GB: '50'
+
+concurrency:
+  group: rehearse-rotation-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  rotate:
+    name: The rotation runbooks on a running stack
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    # GitHub-hosted whatever ORDO_RUNNERS says: on the cluster runners the
+    # Docker daemon does not see the job's files, and this stack's secrets
+    # are files mounted from the job's folder.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/free-disk
+        with:
+          min-free-gb: ${{ env.ORDO_MIN_FREE_GB }}
+
+      # The image, whole, under a hash of everything that goes into it. The
+      # Dockerfile copies the whole repository, so a change to the page or to
+      # the rehearsal would otherwise build Ordo again.
+      - name: The image, if this source was built before
+        id: image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ordo-image.tar.gz
+          key: rehearse-image-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain*', '.cargo/**', 'crates/**', 'clients/ordo-console-web/**', 'docker/Dockerfile', 'docker/setcap.rs') }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.image.outputs.cache-hit != 'true'
+      # The layers images.yml keeps are read, and not written: the image
+      # above is what the next run here needs.
+      - name: Build the image
+        if: steps.image.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: runtime
+          load: true
+          tags: ordo:dev
+          cache-from: type=gha,scope=image-ordo
+      - name: Keep the image
+        if: steps.image.outputs.cache-hit != 'true'
+        run: docker save ordo:dev | gzip -1 > "$RUNNER_TEMP/ordo-image.tar.gz"
+      - name: Load the image
+        if: steps.image.outputs.cache-hit == 'true'
+        run: docker load < "$RUNNER_TEMP/ordo-image.tar.gz"
+
+      - name: Rehearse
+        env:
+          ONLY: ${{ inputs.only }}
+          ORDO_IMAGE: ordo:dev
+          REHEARSE_LOGS: ${{ runner.temp }}/rehearse-logs
+        run: |
+          python3 -c 'import cryptography' 2>/dev/null || sudo apt-get install -y python3-cryptography
+          args=()
+          [ -n "$ONLY" ] && args=(--only "$ONLY")
+          bash scripts/rehearse/rotate.sh "${args[@]}"
+
+      - name: Keep the stack's logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rehearse-rotation-logs
+          path: ${{ runner.temp }}/rehearse-logs
+          if-no-files-found: ignore
+          retention-days: 7

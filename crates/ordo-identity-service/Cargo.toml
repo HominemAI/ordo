@@ -24,6 +24,8 @@ axum = "0.8"
 ordo-pool = { path = "../ordo-pool" }
 ordo-fault = { path = "../ordo-fault" }
 ordo-env = { path = "../ordo-env" }
+# The key exchange its database connections offer (`ordo_egress::tls`).
+ordo-egress = { path = "../ordo-egress" }
 # How `If-None-Match` is read, as the door reads it.
 ordo-api = { path = "../ordo-api" }
 # The deployment token's claims, signer and verifier, the sealing key file,

@@ -220,15 +220,23 @@ impl Attestation {
     /// not accept a record signed by `A` merely because it was handed `A`'s
     /// public half.
     pub fn verify(&self, v: &CheckpointVerifier) -> bool {
-        self.key_id == v.key_id()
-            && v.verify(
-                &Attestation::signed_bytes(&self.space, self.upto, self.head, self.at),
-                &self.signature,
-            )
+        v.verify_checkpoint(&self.as_checkpoint())
+    }
+
+    /// The same bytes under the same key, so it is checked as a checkpoint.
+    fn as_checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            space: self.space.clone(),
+            upto: self.upto,
+            head: self.head,
+            at: self.at,
+            key_id: self.key_id.clone(),
+            signature: self.signature.clone(),
+        }
     }
 }
 
-/// What an attestation tick did. Three answers, because a cron job that
+/// What an attestation tick did. An answer for each, because a cron job that
 /// cannot tell "I signed nothing" from "I signed the head" cannot alarm on
 /// silence — and silence being the signal is the whole reason the cadence
 /// is fixed and published.
@@ -248,6 +256,9 @@ pub enum Attested {
     /// No history to attest to. Distinct from `NotDue`: a space that has
     /// never been written to is not a space whose attestations stopped.
     EmptyChain,
+    /// It is due, and the log is not one this deployment may sign. The reason
+    /// is the one a checkpoint is refused for.
+    Refused { why: String },
 }
 
 /// Register both schedules, each with its own period.
@@ -411,17 +422,34 @@ pub async fn attest_due(
         // position. A receiver would then never hear the post-restore
         // history there. The stored record is classified against the chain,
         // and one the chain contradicts is not a statement about this head.
-        let covered = a.head == head
-            || undo::agreement(undo::Db::Pool(pool), space, a.upto, a.head).await?
-                == undo::Agreement::Current;
+        // A head that is due is not asked about here: signing it settles that.
         let moved = upto > a.upto;
         let by_volume = since >= policy.attest_every;
         let by_time = now.0.saturating_sub(a.at.0) >= policy.attest_or.as_secs();
-        if covered && (!moved || !(by_volume || by_time)) {
+        if !(moved && (by_volume || by_time))
+            && (a.head == head
+                || undo::agreement(undo::Db::Pool(pool), space, a.upto, a.head).await?
+                    == undo::Agreement::Current)
+        {
             return Ok(Attested::NotDue { since, elapsed });
         }
     }
 
+    let db = undo::Db::Pool(pool);
+    let (keys, checked) = (signer.verifier(), last.map(|a| a.as_checkpoint()));
+    let checked = checked.as_ref().map(undo::Checked::Signed);
+    let signable = undo::signable_head(db, space, &keys, checked, now).await;
+    let (upto, head) = match signable {
+        Ok(head) => head,
+        Err(
+            undo::CheckpointFailure::Store(e)
+            | undo::CheckpointFailure::WouldAnchorTamperedHistory(undo::VerifyFailure::Store(e)),
+        ) => return Err(e),
+        Err(why) => {
+            let why = why.to_string();
+            return Ok(Attested::Refused { why });
+        }
+    };
     let signature = signer.sign(&Attestation::signed_bytes(space, upto, head, now));
     let record = Attestation {
         space: space.clone(),
@@ -498,19 +526,23 @@ pub async fn verifiable_from(pool: &Pool, space: &SpaceId) -> Result<u64, PoolEr
 /// Store one attestation. `DO NOTHING` on a repeated position, so two
 /// replicas that both decided the same head was due leave one record rather
 /// than a conflict — the bytes they signed are identical only if their
-/// clocks agree, and the first one to land is as good as the second.
+/// clocks agree, and the first one to land is as good as the second. A head
+/// pin somebody stored in its place gives way.
 pub async fn put_attestation(pool: &Pool, a: &Attestation) -> Result<(), PoolError> {
     pool.rows(&format!(
         "INSERT INTO \"$attestations\" \
          (\"space\", \"upto\", \"head\", \"at\", \"key_id\", \"signature\") \
          VALUES ({}, {}, {}, {}, {}, {}) \
-         ON CONFLICT (\"space\", \"upto\", \"head\") DO NOTHING",
+         ON CONFLICT (\"space\", \"upto\", \"head\") DO UPDATE SET \"at\" = EXCLUDED.\"at\", \
+         \"key_id\" = EXCLUDED.\"key_id\", \"signature\" = EXCLUDED.\"signature\" \
+         WHERE \"$attestations\".\"at\" = {}",
         sql_lit(&a.space.0),
         a.upto,
         ordo_crypto::sealed::bytea_lit(&a.head.0),
         a.at.0,
         sql_lit(&a.key_id),
         ordo_crypto::sealed::bytea_lit(&a.signature),
+        Checkpoint::PIN_TIME.0,
     ))
     .await
     .map(|_| ())
@@ -568,12 +600,15 @@ pub async fn attestations_after(
     read(pool, space, &tail).await
 }
 
+/// What is dated [`Checkpoint::PIN_TIME`] is a head pin and no attestation, so
+/// nothing that reads the series sees it.
 async fn read(pool: &Pool, space: &SpaceId, tail: &str) -> Result<Vec<Attestation>, PoolError> {
     let rows = pool
         .rows(&format!(
             "SELECT \"upto\", \"head\", \"at\", \"key_id\", \"signature\" FROM \"$attestations\" \
-             WHERE \"space\" = {} {tail}",
-            sql_lit(&space.0)
+             WHERE \"space\" = {} AND \"at\" <> {} {tail}",
+            sql_lit(&space.0),
+            Checkpoint::PIN_TIME.0
         ))
         .await?;
     let mut out = Vec::with_capacity(rows.len());

@@ -12,9 +12,10 @@
 //! | [`PLAN_REVERT`] | shows what undoing one group would write | `ordo revert --dry-run` |
 //! | [`REVERT_GROUP`] | undoes one group, as new history | `ordo revert` |
 //! | [`REPLAY_DEAD_LETTERS`] | queues runs that gave up again | `ordo triggers replay` |
+//! | [`CHECKPOINT_KEYS`] | lists the logs that still need an earlier signing key | `ordo checkpoint --keys` |
 //!
-//! All eight answer in the deployment's own space alone and name the tenant
-//! in `$tenant`. The rules about the log are `ordo_exec`'s (`prune`,
+//! All nine answer in the deployment's own space alone. All but
+//! [`CHECKPOINT_KEYS`], which is about every one, name the tenant in `$tenant`. The rules about the log are `ordo_exec`'s (`prune`,
 //! `triggers`, `undo`), which the workers call too.
 //!
 //! A prune destroys audit evidence for good, so it asks a reauth where
@@ -42,7 +43,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::key_needs::{kept, look, Finding, Log, Page, Reach, Why};
 use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability,
@@ -77,6 +80,8 @@ pub const REVERT_GROUP: &str = "std.deployment.revertGroup";
 
 /// `std.deployment.replayDeadLetters($tenant, $run?, $routine?)`.
 pub const REPLAY_DEAD_LETTERS: &str = "std.deployment.replayDeadLetters";
+/// `std.deployment.checkpointKeys()`.
+pub const CHECKPOINT_KEYS: &str = "std.deployment.checkpointKeys";
 
 /// The op name on the record of a listener a person retired. Alerting keys
 /// off it, so it stays what it was when `ordo triggers` wrote it.
@@ -104,7 +109,7 @@ const FLOOR_FIELDS: [&str; 9] = [
 ];
 
 ordo_api::op_enum! {
-    /// The eight ops. [`LogOp::spec`] and `execute` match on it with no
+    /// The nine ops. [`LogOp::spec`] and `execute` match on it with no
     /// catch-all, and a test holds [`LogOp::ALL`] equal to the family's rows
     /// (`platform_ops::families`), so an op with no spec or no arm is caught.
     enum LogOp {
@@ -116,6 +121,7 @@ ordo_api::op_enum! {
         PlanRevert => PLAN_REVERT,
         RevertGroup => REVERT_GROUP,
         ReplayDeadLetters => REPLAY_DEAD_LETTERS,
+        CheckpointKeys => CHECKPOINT_KEYS,
     }
 }
 
@@ -189,6 +195,16 @@ impl LogOp {
                 fields.extend(["tenant", "replayed", "left", "otherTrigger", "by"]);
                 OpKind::Write
             }
+            LogOp::CheckpointKeys => {
+                params.clear();
+                params.push(param("tenant", text(128), false));
+                params.push(param("fresh", ParamTy::Bool, false));
+                params.push(param("after", text(20), false));
+                fields.extend(["log", "state", "lookedAt", "setting"]);
+                fields.extend(["space", "keyId", "position", "failed", "unread", "refused"]);
+                fields.push("after");
+                OpKind::Read
+            }
         };
         OpSpec {
             name: self.name().to_string(),
@@ -213,7 +229,7 @@ impl LogOp {
     }
 }
 
-/// The eight ops' specs.
+/// The nine ops' specs.
 pub fn specs() -> Vec<OpSpec> {
     LogOp::ALL.into_iter().map(LogOp::spec).collect()
 }
@@ -242,7 +258,62 @@ impl Standing {
     }
 }
 
-/// What the eight ops need.
+/// The checkpoint keys besides the one a prune is checked with.
+#[derive(Debug, Clone)]
+pub struct LogKeys {
+    /// The command log's earlier keys, which a caller's own key is joined
+    /// with (`ORDO_CHECKPOINT_EARLIER_PUBKEYS`).
+    pub earlier: Vec<CheckpointVerifier>,
+    /// Whether the security log has earlier keys listed, also where no current
+    /// one is named (`ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS`).
+    pub security_earlier: bool,
+    /// How long [`CHECKPOINT_KEYS`] may take with `$fresh` (`ORDO_CHECKPOINT_KEYS_SECS`).
+    pub within: Duration,
+    /// The key that signs the command logs now, with the earlier ones.
+    pub command: Option<CheckpointVerifier>,
+    /// The key that signs the security streams now, with the earlier ones.
+    pub security: Option<CheckpointVerifier>,
+}
+
+impl Default for LogKeys {
+    /// No keys, and the setting's own default.
+    fn default() -> LogKeys {
+        let keys = crate::settings_declared::CHECKPOINT_KEYS;
+        LogKeys {
+            earlier: Vec::new(),
+            security_earlier: false,
+            within: keys.duration(keys.default()),
+            command: None,
+            security: None,
+        }
+    }
+}
+
+/// The most findings one answer of [`CHECKPOINT_KEYS`] holds.
+const KEYS_PAGE: u32 = 500;
+
+/// One finding, as [`CHECKPOINT_KEYS`] answers it.
+fn finding(f: Finding) -> Value {
+    let mut row = json!({ "log": f.log.word(), "space": f.space });
+    match f.why {
+        Why::Needs {
+            key_id,
+            position,
+            failed,
+        } => {
+            row["keyId"] = json!(key_id);
+            row["position"] = json!(position);
+            if let Some(why) = failed {
+                row["failed"] = json!(why);
+            }
+        }
+        Why::Refused(why) => row["refused"] = json!(why),
+        Why::Unread(why) => row["unread"] = json!(why),
+    }
+    row
+}
+
+/// What the nine ops need.
 pub struct CommandLogOps {
     /// The deployment's own database: the tenants, and the queued runs.
     pub control: Pool,
@@ -260,6 +331,7 @@ pub struct CommandLogOps {
     /// The deployment's published checkpoint key, when its settings name one
     /// (`ORDO_CHECKPOINT_KEY_ID`, `ORDO_CHECKPOINT_PUBKEY`).
     pub verifier: Option<CheckpointVerifier>,
+    pub log_keys: LogKeys,
     pub stream: Option<Arc<ordo_secevent::Recorder>>,
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -282,7 +354,7 @@ fn invalid(message: impl Into<String>) -> ExecError {
 }
 
 impl CommandLogOps {
-    /// Run one of the eight for `caller`, the principal the door proved.
+    /// Run one of the nine for `caller`, the principal the door proved.
     pub async fn execute(
         &self,
         name: &str,
@@ -300,6 +372,13 @@ impl CommandLogOps {
         }
         let op = LogOp::named(name)
             .ok_or_else(|| ExecError::internal(format!("`{name}` is not a command log op")))?;
+        if let LogOp::CheckpointKeys = op {
+            return Ok(ExecResult {
+                position: None,
+                rows: self.checkpoint_keys(bound).await?,
+                next_cursor: None,
+            });
+        }
         let tenant = SpaceId(given(bound, "tenant").to_string());
         let pool = match self.log_of(&tenant).await {
             Ok(pool) => pool,
@@ -329,6 +408,7 @@ impl CommandLogOps {
             LogOp::PlanRevert => vec![self.plan_revert(&pool, &tenant, bound, caller).await?],
             LogOp::RevertGroup => vec![self.revert(&tenant, bound, caller).await?],
             LogOp::ReplayDeadLetters => vec![self.replay(&tenant, bound, caller).await?],
+            LogOp::CheckpointKeys => unreachable!("answered above"),
         };
         Ok(ExecResult {
             position: None,
@@ -373,7 +453,115 @@ impl CommandLogOps {
         Ok(floor_json(&floor, &policy))
     }
 
+    /// What the server still needs an earlier key for: on the first page 1 row
+    /// with `state` for each log, then a page of what was found, each row with the `after` that
+    /// asks for the next page.
+    ///
+    /// It answers with what the looks kept ([`key_needs`](crate::key_needs)),
+    /// and opens no tenant's database. The first page counts the databases
+    /// that were not looked at, which reads the list of them. A later page
+    /// costs its rows, and has a `state` only where the keys changed since.
+    /// `$fresh` looks now, at 1 tenant.
+    async fn checkpoint_keys(&self, bound: &BoundParams) -> Result<Vec<Value>, ExecError> {
+        let tenant = Some(given(bound, "tenant")).filter(|t| !t.is_empty());
+        let fresh = bound.0.get("fresh").and_then(Value::as_bool) == Some(true);
+        let after = match given(bound, "after") {
+            "" => 0,
+            n => n
+                .parse::<i64>()
+                .map_err(|_| invalid("`$after` is the `after` of a row of the last answer"))?,
+        };
+        let logs = [
+            (Log::Command, self.log_keys.command.as_ref()),
+            (Log::Security, self.log_keys.security.as_ref()),
+        ];
+        if fresh {
+            let tenant = tenant.ok_or_else(|| {
+                invalid("`$fresh` looks at 1 tenant's database now: name it in `$tenant`")
+            })?;
+            return self.fresh_keys(tenant, logs).await;
+        }
+        let (mut states, mut rows) = (Vec::new(), Vec::new());
+        for (log, keys) in logs {
+            let listed = match log {
+                Log::Command => !self.log_keys.earlier.is_empty(),
+                Log::Security => self.log_keys.security_earlier,
+            };
+            let page = Page {
+                after,
+                limit: KEYS_PAGE,
+                space: tenant,
+            };
+            let (reach, found) = kept(&self.control, log, keys, page)
+                .await
+                .map_err(crate::op_store_unavailable)?;
+            rows.extend(found);
+            let Some(reach) = reach else {
+                continue;
+            };
+            let (state, looked, left) = match reach {
+                Reach::NothingListed if !listed => ("nothingListed", None, None),
+                // No current key is named, so nobody looks.
+                Reach::NothingListed | Reach::Never => ("never", None, None),
+                Reach::Underway { left } => ("underway", None, Some(left)),
+                Reach::Stopped { left } => ("stopped", None, Some(left)),
+                Reach::Complete { since } => ("complete", Some(since), None),
+            };
+            states.push(json!({
+                "log": log.word(), "state": state, "lookedAt": looked, "left": left,
+                "setting": log.setting(),
+            }));
+        }
+        // Both logs in one order, so that one `after` stands for the page.
+        rows.sort_by_key(|(seq, _)| *seq);
+        rows.truncate(KEYS_PAGE as usize);
+        let found = rows.into_iter().map(|(seq, f)| {
+            let mut row = finding(f);
+            row["after"] = json!(seq.to_string());
+            row
+        });
+        Ok(states.into_iter().chain(found).collect())
+    }
+
+    /// [`checkpoint_keys`](Self::checkpoint_keys) of `tenant`, from its own
+    /// database and now.
+    async fn fresh_keys(
+        &self,
+        tenant: &str,
+        logs: [(Log, Option<&CheckpointVerifier>); 2],
+    ) -> Result<Vec<Value>, ExecError> {
+        let pool = self.log_of(&SpaceId(tenant.to_string())).await?;
+        let (mut states, mut rows) = (Vec::new(), Vec::new());
+        let until = tokio::time::Instant::now() + self.log_keys.within;
+        for (log, keys) in logs {
+            states.push(json!({
+                "log": log.word(), "state": "fresh", "lookedAt": (self.now)(),
+                "setting": log.setting(),
+            }));
+            let unread = |why: String| Finding {
+                log,
+                space: tenant.to_string(),
+                why: Why::Unread(why),
+            };
+            let found = match tokio::time::timeout_at(until, look(&pool, log, keys)).await {
+                Ok(Ok(found)) => found,
+                Ok(Err(e)) => vec![unread(e.to_string())],
+                Err(_) => vec![unread(format!(
+                    "it was not read within {} s. Give it longer with {}",
+                    self.log_keys.within.as_secs(),
+                    crate::settings_declared::CHECKPOINT_KEYS.name
+                ))],
+            };
+            rows.extend(found.into_iter().filter(|f| f.space == tenant).map(finding));
+        }
+        states.extend(rows);
+        Ok(states)
+    }
+
     /// The key the cut is checked with: the caller's, or the deployment's.
+    /// Either accepts the deployment's earlier keys, and the caller's accepts
+    /// the deployment's: a log can begin at one key's checkpoint and be cut at
+    /// another's.
     fn key(&self, bound: &BoundParams) -> Result<CheckpointVerifier, ExecError> {
         match (given(bound, "keyId"), given(bound, "publicKey")) {
             ("", "") => self.verifier.clone().ok_or_else(|| {
@@ -385,7 +573,10 @@ impl CommandLogOps {
                 )
             }),
             (id, hex) if !id.is_empty() && !hex.is_empty() => {
-                CheckpointVerifier::from_public_hex(id, hex).map_err(|e| invalid(e.to_string()))
+                let deployment = self.verifier.iter().chain(&self.log_keys.earlier);
+                CheckpointVerifier::from_public_hex(id, hex)
+                    .and_then(|v| v.joined(deployment.cloned().collect()))
+                    .map_err(|e| invalid(format!("`$keyId` and `$publicKey`: {e}")))
             }
             _ => Err(invalid(
                 "`$keyId` and `$publicKey` are given together, or neither is",

@@ -432,6 +432,7 @@ async fn health_deep(State(d): State<Arc<Door>>, headers: HeaderMap) -> Response
         AccessDecision::Allow { .. } => {
             let mut health = d.jobs.health(&d.node.node()).await;
             health["boot"] = json!({"revision": "1", "applied_by": "e2e"});
+            health["identity_keys"] = json!(d.identity.health().map(|k| k.json()));
             Json(health).into_response()
         }
         _ => door_error(StatusCode::FORBIDDEN, "access_denied", "not permitted"),

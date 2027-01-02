@@ -66,6 +66,8 @@ enum Source {
         live: Mutex<Revision>,
         good: Mutex<Option<Revision>>,
         wiring: BTreeMap<String, String>,
+        /// [`children::Split::shared_tls`].
+        shared_tls: BTreeMap<String, String>,
     },
 }
 
@@ -275,6 +277,7 @@ impl Supervisor {
                 live: Mutex::new(live.clone()),
                 good: Mutex::new(good),
                 wiring: split.wiring.clone(),
+                shared_tls: split.shared_tls.clone(),
             },
         );
 
@@ -550,13 +553,15 @@ fn live_or_fallback(
 }
 
 /// The deployment's environment from its revision's: every name a
-/// deployment setting may hold ([`spec::check_name`]), then the identity
-/// wiring and the revision label on top. The wiring always overwrites: a
+/// deployment setting may hold ([`spec::check_name`]), then the container's
+/// `shared_tls`, then the identity wiring and
+/// the revision label on top. The wiring always overwrites: a
 /// revision never chooses which identity service the door trusts. A
 /// revision saved before that rule may still hold such a name, so the
 /// names left out are returned for the log.
 fn deployment_env(
     env: BTreeMap<String, String>,
+    shared_tls: &BTreeMap<String, String>,
     wiring: &BTreeMap<String, String>,
     rev: &Revision,
 ) -> (BTreeMap<String, String>, Vec<String>) {
@@ -569,6 +574,9 @@ fn deployment_env(
         } else {
             dropped.push(k);
         }
+    }
+    for (k, v) in shared_tls {
+        out.insert(k.clone(), v.clone());
     }
     for (k, v) in wiring {
         out.insert(k.clone(), v.clone());
@@ -706,8 +714,13 @@ impl Core {
         };
         let env = children::write_env(spec, dir, self.user).map_err(refuse)?;
         let env = match (&self.source, rev) {
-            (Source::Deployment { wiring, .. }, Some(rev)) => {
-                let (env, dropped) = deployment_env(env, wiring, rev);
+            (
+                Source::Deployment {
+                    wiring, shared_tls, ..
+                },
+                Some(rev),
+            ) => {
+                let (env, dropped) = deployment_env(env, shared_tls, wiring, rev);
                 if !dropped.is_empty() {
                     self.note(format!(
                         "revision {} names {}, which are not deployment settings; they were \
@@ -1191,7 +1204,7 @@ mod tests {
             "http://127.0.0.1:8082".to_string(),
         )]
         .into();
-        let (out, dropped) = deployment_env(env, &wiring, &rev);
+        let (out, dropped) = deployment_env(env, &BTreeMap::new(), &wiring, &rev);
         assert_eq!(out["ORDO_IDENTITY_URL"], "http://127.0.0.1:8082");
         assert!(!out.contains_key("ORDO_IDENTITY_PLAIN_HTTP"));
         assert!(!out.contains_key("LD_PRELOAD"));
@@ -1207,6 +1220,37 @@ mod tests {
                 spec::REVISION_ENV.to_string()
             ]
         );
+    }
+
+    /// How databases are reached is the container's to say, for all 3
+    /// children alike: a revision keeps none of it, so removing the line
+    /// changes the deployment as it does the other two.
+    #[test]
+    fn removing_a_shared_tls_line_from_the_container_changes_all_3() {
+        let start = |line: Option<&str>, rev: Option<Revision>| {
+            let mut env = vec![("ORDO_PG_HOST".to_string(), "db".to_string())];
+            env.extend(line.map(|v| ("ORDO_PG_SSLMODE".to_string(), v.to_string())));
+            let rev = rev.unwrap_or_else(|| Revision::from_container(&env, 1));
+            let refused = |_: &Path| Err(std::io::Error::other("no file"));
+            let s = children::split(&env, &refused, 0);
+            let (out, _) = deployment_env(
+                rev.spec.settings.clone(),
+                &s.shared_tls,
+                &BTreeMap::new(),
+                &rev,
+            );
+            assert!(rev.spec.ignored_container_vars(&env[..1]).is_empty());
+            let of = |m: &BTreeMap<String, String>| m.get("ORDO_PG_SSLMODE").cloned();
+            let modes = [of(&s.console.settings), of(&s.identity.settings), of(&out)];
+            (modes, rev)
+        };
+        let (set, rev) = start(Some("prefer"), None);
+        assert_eq!(set, [(); 3].map(|()| Some("prefer".to_string())));
+        assert!(!rev.spec.settings.contains_key("ORDO_PG_SSLMODE"));
+        let (gone, _) = start(None, Some(rev));
+        assert_eq!(gone, [None, None, None]);
+        let e = spec::check_name("ORDO_PG_SSLMODE").unwrap_err().to_string();
+        assert!(e.contains("set it on the container"), "{e}");
     }
 
     #[test]

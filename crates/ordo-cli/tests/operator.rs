@@ -2819,7 +2819,10 @@ async fn a_dry_run_computes_the_inverse_and_touches_nothing() {
 
 fn ordo(args: &[&str]) -> (String, String, i32) {
     let mut args: Vec<&str> = args.to_vec();
-    if args.first().is_some_and(|c| needs_direct(c)) && !args.contains(&"--direct") {
+    if args.first().is_some_and(|c| needs_direct(c))
+        && !args.contains(&"--direct")
+        && !args.contains(&"--keys")
+    {
         args.push("--direct");
     }
     let out = support::ordo()
@@ -4389,6 +4392,322 @@ fn security_key_flags_pair_in_order_and_refuse_a_mismatched_count() {
         out.report
     );
     assert!(out.report.contains("pair up in order"), "{}", out.report);
+}
+
+// ── a changed command-log signing key (owner, 2027-01-01) ────────────────
+
+/// A command-log signer whose seed is `byte` 32 times.
+fn chain_signer(id: &str, byte: u8) -> Ed25519Signer {
+    Ed25519Signer::from_seed(id, &[byte; 32])
+}
+
+/// `id:public key`, as the earlier-key settings take it.
+fn earlier(signer: &Ed25519Signer) -> String {
+    use ordo_commandlog::Signer;
+    format!("{}:{}", signer.key_id(), signer.verifier().public_hex())
+}
+
+/// `ordo checkpoint` through the binary, signing with the key whose seed is
+/// `byte` 32 times. `prefix` is the log: `ORDO_` or `ORDO_SECURITY_`.
+fn checkpoint_with(
+    db: &str,
+    prefix: &str,
+    (id, byte): (&str, u8),
+    earlier: Option<&str>,
+) -> (String, i32) {
+    let mut c = support::ordo();
+    c.args([
+        "checkpoint",
+        "--direct",
+        "--space",
+        "conformance",
+        "--db",
+        db,
+    ])
+    .env("ORDO_PG_HOST", &Pg::default().host)
+    .env("ORDO_PG_PORT", &Pg::default().port)
+    .env("ORDO_PG_USER", &Pg::default().user)
+    .env(
+        format!("{prefix}CHECKPOINT_KEY"),
+        format!("{byte:02x}").repeat(32),
+    )
+    .env(format!("{prefix}CHECKPOINT_KEY_ID"), id);
+    if prefix == "ORDO_SECURITY_" {
+        c.arg("--security");
+    }
+    if let Some(keys) = earlier {
+        c.env(format!("{prefix}CHECKPOINT_EARLIER_PUBKEYS"), keys);
+    }
+    let out = c.output().expect("run ordo");
+    (
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn chain_key_flags(signers: &[&Ed25519Signer]) -> Vec<String> {
+    use ordo_commandlog::Signer;
+    signers
+        .iter()
+        .flat_map(|s| {
+            [
+                "--key-id".to_string(),
+                s.key_id().to_string(),
+                "--public-key".to_string(),
+                s.verifier().public_hex(),
+            ]
+        })
+        .collect()
+}
+
+/// A space checkpointed by key A goes on being checkpointed by key B, and
+/// `ordo verify` with both public keys passes on each side of the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_checkpoint_key_still_signs_and_verifies() {
+    const DB: &str = "ordo_op_chain_key_change";
+    let pool = fresh_with_stream(DB).await;
+    let (a, b) = (chain_signer("chk-a", 31), chain_signer("chk-b", 32));
+    for n in 0..3 {
+        append(&pool, &group(n)).await;
+    }
+    let w = Witness::new(pool.clone());
+    undo::sign_checkpoint(&pool, &space(), &a, Timestamp(600), &w)
+        .await
+        .expect("signed by A");
+    for n in 3..5 {
+        append(&pool, &group(n)).await;
+    }
+
+    // Between the change and B's first checkpoint.
+    let verify = |keys: &[&Ed25519Signer]| {
+        let flags = chain_key_flags(keys);
+        let mut args = vec!["--space", "conformance"];
+        args.extend(flags.iter().map(String::as_str));
+        verify_binary(DB, &args)
+    };
+    for keys in [&[&a, &b][..], &[&b, &a][..]] {
+        let (out, code) = verify(keys);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("checkpoint") && out.contains("chk-a"), "{out}");
+    }
+
+    let (out, code) = checkpoint_with(DB, "ORDO_", ("chk-b", 32), Some(&earlier(&a)));
+    assert_eq!(code, 0, "{out}");
+    // At 6: one entry names A's checkpoint, which stays as it was.
+    assert!(out.contains("SIGNED  checkpoint upto 6"), "{out}");
+
+    // After it. B alone is enough, and so is the pair.
+    for keys in [&[&b][..], &[&a, &b][..]] {
+        let (out, code) = verify(keys);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("chk-b"), "{out}");
+    }
+    // And B's next one needs no earlier key.
+    append(&pool, &group(5)).await;
+    let (out, code) = checkpoint_with(DB, "ORDO_", ("chk-b", 32), None);
+    assert_eq!(code, 0, "{out}");
+}
+
+/// A key nobody named is refused on both sides, and the refusal names the
+/// setting. An older checkpoint by a known key is never used instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_by_a_key_that_is_not_accepted_is_still_refused() {
+    const DB: &str = "ordo_op_chain_key_unknown";
+    let pool = fresh_with_stream(DB).await;
+    let w = Witness::new(pool.clone());
+    let (a, x) = (chain_signer("chk-a", 31), chain_signer("chk-x", 99));
+    for (n, signer) in [(0, &a), (1, &x.with_earlier(vec![a.verifier()]))] {
+        append(&pool, &group(n)).await;
+        undo::sign_checkpoint(&pool, &space(), signer, Timestamp(600 + n as u64), &w)
+            .await
+            .expect("signed");
+    }
+    append(&pool, &group(2)).await;
+
+    for keys in [None, Some(earlier(&a))] {
+        let (out, code) = checkpoint_with(DB, "ORDO_", ("chk-b", 32), keys.as_deref());
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("position 3 does not verify under key `chk-x`")
+                && out.contains("ORDO_CHECKPOINT_EARLIER_PUBKEYS"),
+            "{out}"
+        );
+    }
+    let flags = chain_key_flags(&[&chain_signer("chk-b", 32), &a]);
+    let mut args = vec!["--space", "conformance"];
+    args.extend(flags.iter().map(String::as_str));
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("does not verify under key `chk-x`"), "{out}");
+
+    // A setting that does not read is refused, not dropped.
+    let (out, code) = checkpoint_with(DB, "ORDO_", ("chk-b", 32), Some("chk-x=beef"));
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("ORDO_CHECKPOINT_EARLIER_PUBKEYS takes"),
+        "{out}"
+    );
+}
+
+/// Accepting an earlier key is not accepting what merely names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tampered_checkpoint_under_an_earlier_key_is_still_refused() {
+    const DB: &str = "ordo_op_chain_key_tampered";
+    let pool = fresh_with_stream(DB).await;
+    let w = Witness::new(pool.clone());
+    let a = chain_signer("chk-a", 31);
+    append(&pool, &group(0)).await;
+    undo::sign_checkpoint(&pool, &space(), &a, Timestamp(600), &w)
+        .await
+        .expect("signed");
+    append(&pool, &group(1)).await;
+    pool.rows("UPDATE \"$checkpoints\" SET \"at\" = \"at\" + 1")
+        .await
+        .unwrap();
+
+    let (out, code) = checkpoint_with(DB, "ORDO_", ("chk-b", 32), Some(&earlier(&a)));
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("position 1 does not verify under key `chk-a`")
+            && !out.contains("No public key was supplied"),
+        "{out}"
+    );
+    let flags = chain_key_flags(&[&chain_signer("chk-b", 32), &a]);
+    let mut args = vec!["--space", "conformance"];
+    args.extend(flags.iter().map(String::as_str));
+    let (out, code) = verify_binary(DB, &args);
+    assert_eq!(code, 3, "{out}");
+}
+
+/// The security stream's signing takes its earlier keys the same way. Without
+/// them a quiet stream and a pruned one are refused after a key change, and a
+/// stream cut at the end is signed as if whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_security_key_goes_on_from_the_last_ones_markers() {
+    const DB: &str = "ordo_op_sec_key_change";
+    let pool = fresh_with_stream(DB).await;
+    append_denials(&pool, &sec_scope(), 3).await;
+    sign_stream_checkpoint(&pool, &sec_scope()).await;
+    let old = earlier(&sec_signer());
+    let sign = |keys: Option<&str>| checkpoint_with(DB, "ORDO_SECURITY_", ("sec-b", 23), keys);
+
+    // Quiet: nothing was recorded since the old key's marker.
+    let (out, code) = sign(None);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS"),
+        "{out}"
+    );
+    // One entry says the key changed, and the new key signs it, once.
+    for said in ["checkpoint upto 4", "already checkpointed at 4"] {
+        let (out, code) = sign(Some(&old));
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(said), "{out}");
+    }
+    let (out, code) = sign(None);
+    assert_eq!(code, 0, "the old key is not needed any more: {out}");
+
+    // Pruned to the old key's marker.
+    let pool = fresh_with_stream(DB).await;
+    let store = PgSecurityStore::new(pool.clone(), tokio::runtime::Handle::current());
+    append_denials(&pool, &sec_scope(), 3).await;
+    sign_stream_checkpoint(&pool, &sec_scope()).await;
+    append_denials(&pool, &sec_scope(), 2).await;
+    store.try_prune_before(&sec_scope(), 3).await.unwrap();
+    let (out, code) = sign(None);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("ORDO_SECURITY_CHECKPOINT_EARLIER_PUBKEYS"),
+        "{out}"
+    );
+    let (out, code) = sign(Some(&old));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("checkpoint upto 6"), "{out}");
+    let (out, code) = sign(None);
+    assert_eq!(code, 0, "nor by where a pruned stream begins: {out}");
+
+    // Cut at the end, below a marker of the old key.
+    let pool = fresh_with_stream(DB).await;
+    append_denials(&pool, &sec_scope(), 3).await;
+    sign_stream_checkpoint(&pool, &sec_scope()).await;
+    pool.rows("DELETE FROM \"$secevents\" WHERE \"idx\" >= 2")
+        .await
+        .unwrap();
+    let (out, code) = sign(Some(&old));
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("removed from the end"), "{out}");
+}
+
+/// `ordo checkpoint --keys`: exit 1 and the logs that still need a key other
+/// than the current one, exit 0 when none does, and the door alone. Where no
+/// earlier key is listed there is nothing to do, which is exit 0 too.
+#[test]
+fn checkpoint_keys_lists_the_logs_an_earlier_key_signed() {
+    use support::door::{serve, tenant_door, token, DEP_MANAGER, DEP_OWNER};
+    let db = "ordo_op_checkpoint_keys";
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pool = rt.block_on(fresh_with_stream(db));
+    let addr = rt.block_on(serve(db));
+    rt.block_on(async {
+        use ordo_host::tenants;
+        tenants::ensure_table(&pool).await.unwrap();
+        let (id, by) = ("conformance", "usr_ada");
+        tenants::reserve(&pool, id, "Keys", by, 1, None)
+            .await
+            .unwrap();
+    });
+    let ask = |who: &str, more: &[&str]| {
+        let mut args = vec!["checkpoint".to_string(), "--keys".into()];
+        args.extend(more.iter().map(|a| a.to_string()));
+        args.extend(tenant_door(addr, &token(who)));
+        ordo(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let (out, err, code) = ask(DEP_OWNER, &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("no earlier key is listed"), "{out}");
+    assert!(!out.contains("CLEAN"), "{out}");
+    let (_, err, code) = ask(DEP_OWNER, &["--fresh"]);
+    assert_eq!(code, 2, "{err}");
+    let fresh = ["--space", "conformance", "--fresh"];
+    let (out, err, code) = ask(DEP_OWNER, &fresh);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("CLEAN"), "{out}");
+    // Clean is about the server's setting, not about old history.
+    assert!(out.contains("Keep its public key"), "{out}");
+
+    rt.block_on(async {
+        append(&pool, &group(0)).await;
+        let witness = Witness::new(pool.clone());
+        witness.ensure_table().await.unwrap();
+        pool.rows("DELETE FROM \"$chainwitness\"").await.unwrap();
+        undo::sign_checkpoint(
+            &pool,
+            &space(),
+            &chain_signer("chk-a", 31),
+            Timestamp(2_000_000_000),
+            &witness,
+        )
+        .await
+        .expect("signed");
+    });
+    let (out, err, code) = ask(DEP_OWNER, &fresh);
+    assert_eq!(code, 1, "{out}{err}");
+    let said = format!("{out}{err}");
+    assert!(
+        said.contains("key `chk-a` · command log of") && said.contains("checkpoint at 1"),
+        "{said}"
+    );
+    let (_, err, code) = ask(DEP_MANAGER, &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("[access_denied]"), "{err}");
+
+    let (_, err, code) = ordo(&["checkpoint", "--keys", "--direct"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--host"), "{err}");
 }
 
 // ── entries a newer Ordo wrote ───────────────────────────────────────────

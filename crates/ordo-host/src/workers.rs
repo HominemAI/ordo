@@ -18,6 +18,8 @@ use ordo_exec::triggers;
 use ordo_exec::usage;
 
 use crate::auth::store_failure::auth_fault;
+pub use crate::key_needs::KeyChange;
+use crate::key_needs::Signing;
 use crate::metrics::{Metrics, UsageCounters};
 use crate::quotas::PgQuotas;
 use crate::set_aside::{is_the_rows, SetAside};
@@ -424,6 +426,73 @@ pub struct CommandlogCheckpoint {
     /// control pool; not optional, because an unwitnessed checkpoint is
     /// what the ruling removes.
     pub witness: ordo_exec::witness::Witness,
+    /// Which database each tenant is in, for [`KeyChange`].
+    pub pools: Arc<dyn route::PoolResolver>,
+    pub key_change: KeyChange,
+}
+
+/// [`KeyChange`] from the settings, checked at boot.
+pub fn key_change_from_env() -> KeyChange {
+    KeyChange::new(
+        settings_declared::KEY_CHANGE_PAUSE.checked_duration(),
+        settings_declared::KEY_CHANGE.checked_duration(),
+        settings_declared::KEY_CHANGE_AT_ONCE.checked() as usize,
+    )
+    .timed(crate::key_needs::Times {
+        round: settings_declared::KEY_CHANGE_ROUND.checked_duration(),
+        taken: settings_declared::KEY_CHANGE_TAKEN.checked_duration(),
+        again: settings_declared::KEY_CHANGE_AGAIN.checked_duration(),
+    })
+}
+
+/// One [`KeyChange`] round over the command logs.
+async fn change_key(
+    ctx: &WorkerCtx,
+    change: &KeyChange,
+    pools: &dyn route::PoolResolver,
+    signing: Signing<'_>,
+) -> Result<crate::key_needs::Round, WorkerError> {
+    let stopped = ctx.cancel.sleep(Duration::MAX);
+    let round = change.round(&ctx.pool, pools, signing, ctx.now(), stopped);
+    let round = round.await?;
+    for line in &round.said {
+        eprintln!("worker commandlog: {line}");
+    }
+    Ok(round)
+}
+
+/// Looks for what still needs an earlier key where the server holds no key to
+/// sign with, so that `ordo checkpoint --keys` can say which logs to sign by
+/// hand.
+pub struct CommandlogKeys {
+    pub keys: ordo_commandlog::CheckpointVerifier,
+    pub pools: Arc<dyn route::PoolResolver>,
+    pub key_change: KeyChange,
+}
+
+impl Worker for CommandlogKeys {
+    fn name(&self) -> &'static str {
+        "commandlog.keys"
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Tick(Duration::from_secs(5))
+    }
+    fn requires_leadership(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
+        Box::pin(async move {
+            let signing = Signing::Nothing {
+                log: crate::key_needs::Log::Command,
+                keys: &self.keys,
+            };
+            let round = change_key(ctx, &self.key_change, self.pools.as_ref(), signing).await?;
+            Ok(Progress {
+                units: round.looked,
+                more: round.more,
+            })
+        })
+    }
 }
 
 impl Worker for CommandlogCheckpoint {
@@ -444,10 +513,22 @@ impl Worker for CommandlogCheckpoint {
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
             let now = ctx.now();
+            let signing = Signing::Command {
+                signer: &self.signer,
+                witness: &self.witness,
+            };
+            let round = change_key(ctx, &self.key_change, self.pools.as_ref(), signing).await?;
+            let did = |signed: u64| Progress {
+                units: round.signed + signed,
+                more: round.more,
+            };
+            if round.stopped {
+                return Ok(did(0));
+            }
             if !ordo_exec::cadence::claim_checkpoint_tick(&ctx.pool, &self.policy, now as i64)
                 .await?
             {
-                return Ok(Progress::idle());
+                return Ok(did(0));
             }
             let space = LogSpace(ctx.space.0.clone());
             match ordo_exec::cadence::checkpoint_due(
@@ -459,8 +540,8 @@ impl Worker for CommandlogCheckpoint {
             )
             .await
             {
-                Ok(ordo_exec::undo::Checkpointed::AlreadyAt(_)) => Ok(Progress::idle()),
-                Ok(_) => Ok(Progress::did(1)),
+                Ok(ordo_exec::undo::Checkpointed::AlreadyAt(_)) => Ok(did(0)),
+                Ok(_) => Ok(did(1)),
                 Err(e) => {
                     let claimed = now + self.policy.checkpoint.as_secs();
                     ctx.give_back(CHECKPOINT_SCHEDULE, claimed as i64).await;
@@ -527,13 +608,14 @@ impl CommandlogAttest {
         }
     }
 
-    /// Sign `space`'s head in `chain` if it is due. How many were signed.
+    /// Sign `space`'s head in `chain` if it is due. How many were signed, or
+    /// why this log may not be.
     async fn sign(
         &self,
         chain: &ordo_exec::Pool,
         space: &LogSpace,
         now: u64,
-    ) -> Result<u64, ordo_exec::PoolError> {
+    ) -> Result<Result<u64, String>, ordo_exec::PoolError> {
         let done = ordo_exec::cadence::attest_due(
             chain,
             space,
@@ -542,9 +624,17 @@ impl CommandlogAttest {
             Timestamp(now),
         );
         Ok(match done.await? {
-            ordo_exec::cadence::Attested::Signed(_) => 1,
-            _ => 0,
+            ordo_exec::cadence::Attested::Signed(_) => Ok(1),
+            ordo_exec::cadence::Attested::Refused { why } => Err(why),
+            _ => Ok(0),
         })
+    }
+
+    /// `space`'s log may not be signed. It is set aside and still owed, so it
+    /// is signed when the log is put right, and the others go on.
+    fn refuses(&self, space: &LogSpace, why: String, now: u64) {
+        let why = ordo_exec::PoolError::db(why);
+        self.aside.alone(&space.0, &why, now);
     }
 
     /// The tenant's database has the table its attestations go in. Asked of
@@ -569,7 +659,7 @@ impl CommandlogAttest {
         chain: &ordo_exec::Pool,
         space: &LogSpace,
         now: u64,
-    ) -> Result<u64, ordo_exec::PoolError> {
+    ) -> Result<Result<u64, String>, ordo_exec::PoolError> {
         self.prepare(chain).await?;
         ordo_exec::webhook::settle_start(&ctx.pool, chain, space).await?;
         let signed = self.sign(chain, space, now).await?;
@@ -591,7 +681,9 @@ impl CommandlogAttest {
             (ordo_exec::webhook::sink_spaces(&ctx.pool).await?)
                 .into_iter()
                 .collect();
-        self.aside.keep(sinks.iter().map(|s| s.0.as_str()));
+        let own = ctx.space.0.as_str();
+        self.aside
+            .keep(sinks.iter().map(|s| s.0.as_str()).chain([own]));
         let mut signed = 0;
         let mut fault = None;
         for space in owed {
@@ -620,8 +712,18 @@ impl CommandlogAttest {
                     if ctx.cancel.is_cancelled() {
                         break;
                     }
-                    let secs = self.wait.as_secs();
-                    Err(ordo_exec::PoolError::db(format!("no answer within {secs} s")))
+                    Err(ordo_exec::PoolError::db(format!(
+                        "not signed within {} s ({}). The entries since this log's last \
+                         signature are read first, which a long log that was never signed can \
+                         take longer over. Sign it once with `ordo checkpoint --direct --space \
+                         {}`, which has no such limit, and the next try goes on from there. \
+                         Writes to the log wait while that runs. Or set {} higher ({})",
+                        self.wait.as_secs(),
+                        crate::attestdrain::DATABASE_WAIT.name,
+                        space.0,
+                        crate::attestdrain::DATABASE_WAIT.name,
+                        crate::attestdrain::DATABASE_WAIT.range().unwrap_or_default()
+                    )))
                 }
             };
             let (chain, done) = match visited {
@@ -638,7 +740,8 @@ impl CommandlogAttest {
                 }
             };
             match done {
-                Ok(n) => {
+                Ok(Err(why)) => self.refuses(space, why, now),
+                Ok(Ok(n)) => {
                     signed += n;
                     self.aside.works(&space.0);
                     if n > 0 {
@@ -690,12 +793,20 @@ impl Worker for CommandlogAttest {
             // it in the outbox. A fault of it stops no tenant's.
             let all = owed.len();
             owed.retain(|s| *s != space);
-            let own = if owed.len() < all {
+            let own = if owed.len() < all && !self.aside.rests(&space.0, now) {
                 let signed = self.sign(&ctx.pool, &space, now).await;
-                if signed.is_ok() {
-                    cadence::attest_settled(&ctx.pool, &space).await?;
+                match signed {
+                    Ok(Ok(n)) => {
+                        self.aside.works(&space.0);
+                        cadence::attest_settled(&ctx.pool, &space).await?;
+                        Ok(n)
+                    }
+                    Ok(Err(why)) => {
+                        self.refuses(&space, why, now);
+                        Ok(0)
+                    }
+                    Err(e) => Err(e),
                 }
-                signed
             } else {
                 Ok(0)
             };
@@ -761,14 +872,14 @@ impl Worker for SecEventCheckpoint {
     }
     fn run<'a>(&'a self, ctx: &'a WorkerCtx) -> BoxFut<'a, Result<Progress, WorkerError>> {
         Box::pin(async move {
-            Ok(match self.checkpointer.pass(ctx.now()).await? {
-                // Zero is `Progress::idle()` and not `did(0)`: a claimed tick
-                // on which every stream's head was already signed is a quiet
-                // period, and a supervisor that counted it as work would
-                // report a deployment with no security traffic as busy.
-                Some(signed) if signed > 0 => Progress::did(signed),
-                _ => Progress::idle(),
-            })
+            let stopped = ctx.cancel.sleep(Duration::MAX);
+            let (signed, more) = self.checkpointer.pass_until(ctx.now(), stopped).await?;
+            // No unit for a claimed tick on which every stream's head was
+            // already signed: that is a quiet period, and a supervisor that
+            // counted it as work would report a deployment with no security
+            // traffic as busy.
+            let units = signed.unwrap_or(0);
+            Ok(Progress { units, more })
         })
     }
 }

@@ -13,7 +13,7 @@
 //!
 //! | Route | Commands | Without a flag |
 //! |---|---|---|
-//! | [`Route::Door`] | `versions`, `deploys`, `windows`, `fleet`, `quota`, `usage`, `triggers`, `prune`, `revert`, `touches`, `plan` | refused; names `--host` |
+//! | [`Route::Door`] | `versions`, `deploys`, `windows`, `fleet`, `quota`, `usage`, `triggers`, `prune`, `revert`, `touches`, `plan`, `checkpoint --keys` | refused; names `--host` |
 //! | [`Route::Either`] | `apply`, `rollback`, `peers key` | refused; names `--host` and `--direct` |
 //! | [`Route::Direct`] | `keys`, `verify`, `checkpoint`, `restore`, `identity recover`, `release-check` | refused; names `--direct` and `--host` |
 //! | [`Route::Open`] | the rest | unchanged |
@@ -68,6 +68,8 @@ pub fn policy(cmd: &str, sub: Option<&str>, flags: &Flags) -> Route {
         // is up yet (ruled 2026-11-23, Q8).
         "release-check" => Route::Direct,
         "restore" => Route::Direct,
+        // The report on every tenant's log, which the server can reach.
+        "checkpoint" if flags.has("--keys") => Route::Door,
         // It signs with a key the server does not hold (module doc).
         "checkpoint" => Route::Direct,
         // `verify --proof <file>` reads a file and no database.

@@ -69,12 +69,15 @@ use ordo_api::{
     BoundParams, ErrorCode, ExecError, ExecResult, FieldSpec, NotSyncable, OpCost, OpKind, OpSpec,
     ParamSpec, ParamTy, RefineTier, Syncability, PLATFORM_VERSION,
 };
-use ordo_commandlog::{ChainHash, SpaceId as LogSpaceId};
+use ordo_commandlog::{ChainHash, Checkpoint, SpaceId as LogSpaceId};
 use ordo_exec::cadence::LogPolicy;
 use ordo_exec::route::PoolResolver;
+use ordo_exec::undo::KeyStanding;
 use ordo_exec::webhook::{self, SinkRefusal};
 use ordo_exec::Pool;
 use serde_json::json;
+
+use crate::key_needs::{kept, Log, Page, Reach};
 
 /// `std.space.attestTo` — nominate the owner-signed destination for layer 2.
 pub const ATTEST_TO: &str = "std.space.attestTo";
@@ -127,6 +130,8 @@ pub struct AttestOps {
     /// the chain and its attestations live with the space's rows.
     pub pools: Arc<dyn PoolResolver>,
     pub policy: LogPolicy,
+    /// The key that signs the command logs now, with the earlier ones.
+    pub log_key: Option<ordo_commandlog::CheckpointVerifier>,
     /// The security-event stream `attestTo` records into. `None` in an
     /// embedding with no stream — and then the record is the one thing
     /// missing, which is worth a deployment's attention.
@@ -415,7 +420,7 @@ impl AttestOps {
             .await
             .map_err(|e| ExecError::of_store(&e, ErrorCode::Internal, e.to_string()))?
             .len();
-        let row = match sink {
+        let mut row = match sink {
             Some(s) => json!({
                 "space": space,
                 "destination": s.destination,
@@ -433,10 +438,93 @@ impl AttestOps {
                 "deadLetters": dead,
             }),
         };
+        self.say_key(&sid, &mut row).await;
         Ok(ExecResult {
             position: None,
             rows: vec![row],
             next_cursor: None,
+        })
+    }
+
+    /// Which key signs this space's log, for its owner: `signingKeyId` now,
+    /// `signedBy`, `signedUpto` and `signedAt` of the newest signature, checked
+    /// here, and `keyChange`:
+    ///
+    /// - `noKey`: this server has no key for the command log, so nothing is
+    ///   signed here and nothing can be said of it.
+    /// - `none`: nothing the log still needs was signed by an earlier key.
+    /// - `linked`: the log has the entry that says the key was changed to this
+    ///   one, and the current key signed it at `linkedUpto`, `linkedAt`. Read
+    ///   and checked now, not remembered.
+    /// - `waiting`: `earlierKeyIds` are still needed, and the pass that links
+    ///   the log has not come to it. Nothing waits for it.
+    /// - `retrying`: the pass looked at the log at `keyChangeLookedAt` and it
+    ///   is not linked. It looks again within `ORDO_CHECKPOINT_KEY_CHANGE_SECS`.
+    /// - `keyNotListed`: `earlierKeyIds` signed the log and the deployment
+    ///   owner does not list one of them, so no pass can link it.
+    /// - `unavailable`: a database did not answer just now. Ask again. The
+    ///   rest of the row is from the control database and is still true.
+    async fn say_key(&self, space: &LogSpaceId, row: &mut serde_json::Value) {
+        let standing = match &self.log_key {
+            None => Ok(None),
+            Some(key) => self.key_standing(space, key).await.map(Some),
+        };
+        let (word, looked, s) = match standing {
+            Ok(Some((word, looked, s))) => (word, looked, s),
+            Ok(None) => ("noKey", None, Default::default()),
+            Err(e) => {
+                eprintln!("std.space.attestation: the log of {space} was not read: {e}");
+                ("unavailable", None, Default::default())
+            }
+        };
+        row["signingKeyId"] = json!(self.log_key.as_ref().map(|key| key.key_id()));
+        row["keyChange"] = json!(word);
+        row["keyChangeLookedAt"] = json!(looked);
+        let (signed, linked) = (s.signed.as_ref(), s.linked.as_ref());
+        row["signedBy"] = json!(signed.map(|cp| &cp.key_id));
+        row["signedUpto"] = json!(signed.map(|cp| cp.upto));
+        row["signedAt"] = json!(signed.map(|cp| cp.at.0));
+        row["earlierKeyIds"] = json!(s.needs);
+        row["linkedUpto"] = json!(linked.map(|cp| cp.upto));
+        row["linkedAt"] = json!(linked.map(|cp| cp.at.0));
+    }
+
+    /// The word for `keyChange`, when the pass looked at the log if it matters,
+    /// and how the log stands.
+    async fn key_standing(
+        &self,
+        space: &LogSpaceId,
+        key: &ordo_commandlog::CheckpointVerifier,
+    ) -> Result<(&'static str, Option<u64>, KeyStanding), String> {
+        let pool = self.chain_pool(&space.0).await.map_err(|e| e.message)?;
+        let db = ordo_exec::undo::Db::Pool(&pool);
+        let s = ordo_exec::undo::key_standing(db, space, key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if s.needs.is_empty() {
+            let word = if s.linked.is_some() { "linked" } else { "none" };
+            return Ok((word, None, s));
+        }
+        if !s.accepted {
+            return Ok(("keyNotListed", None, s));
+        }
+        let page = Page {
+            space: Some(&space.0),
+            limit: 0,
+            ..Page::default()
+        };
+        let (reach, _) = kept(&self.pool, Log::Command, Some(key), page)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(match reach {
+            Some(Reach::Complete { since }) => ("retrying", Some(since), s),
+            None
+            | Some(
+                Reach::NothingListed
+                | Reach::Never
+                | Reach::Underway { .. }
+                | Reach::Stopped { .. },
+            ) => ("waiting", None, s),
         })
     }
 
@@ -663,7 +751,7 @@ pub async fn build_proof(
     // is a cut point.
     let mut anchors = Vec::new();
     if let Ok(Some(cp)) = store.try_latest_checkpoint(space).await {
-        if cp.upto > from && cp.upto <= to + 1 {
+        if cp.at != Checkpoint::PIN_TIME && cp.upto > from && cp.upto <= to + 1 {
             anchors.push(json!({
                 "kind": "checkpoint",
                 "upto": cp.upto,
@@ -890,6 +978,15 @@ pub fn specs() -> Vec<OpSpec> {
                 "setAt",
                 "watchingFrom",
                 "deadLetters",
+                "signingKeyId",
+                "signedBy",
+                "signedUpto",
+                "signedAt",
+                "keyChange",
+                "keyChangeLookedAt",
+                "earlierKeyIds",
+                "linkedUpto",
+                "linkedAt",
             ]
             .iter()
             .map(|f| FieldSpec::new(*f))

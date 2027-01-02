@@ -37,7 +37,6 @@ use ordo_host::metrics::Metrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio_rustls::TlsAcceptor;
 
 const CA: &[u8] = include_bytes!("fixture/ca.der");
 /// A leaf for `localhost`, signed by the test CA above.
@@ -184,13 +183,7 @@ async fn listener_answering(
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let cert = rustls::pki_types::CertificateDer::from(LEAF.to_vec());
-    let key = rustls::pki_types::PrivateKeyDer::try_from(LEAF_KEY.to_vec()).expect("key");
-    let cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server config");
-    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let acceptor = ordo_egress::tls::acceptor_for_tests(LEAF, LEAF_KEY);
     // Bound where the delivery will connect. The sink names `localhost`,
     // which answers both loopbacks in an order the resolver does not promise,
     // and the egress client pins the first address it is given; binding
@@ -1002,6 +995,120 @@ fn head_of_payload(body: &[u8]) -> String {
     v["head"].as_str().expect("head").to_string()
 }
 
+/// A tenant's owner sees which key signs their log, and after a key change
+/// whether the log is linked to it, without asking the deployment owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_sees_that_its_log_is_on_the_new_key() {
+    use ordo_commandlog::Ed25519Signer;
+    let pool = fresh("ordo_attest_key_standing").await;
+    let witness = ordo_exec::witness::Witness::new(pool.clone());
+    witness.ensure_table().await.unwrap();
+    pool.rows("TRUNCATE \"$chainwitness\"").await.unwrap();
+    pool.rows("DROP TABLE IF EXISTS \"$keychange\", \"$keylooks\", \"$keyfindings\"")
+        .await
+        .unwrap();
+    append_n(&pool, 3, 1_000).await;
+    let old = || Ed25519Signer::from_seed("log-old", &[41u8; 32]);
+    let new =
+        || Ed25519Signer::from_seed("log-new", &[42u8; 32]).with_earlier(vec![old().verifier()]);
+    let mut ops = attest_ops(&pool, Arc::new(ordo_secevent::Recorder::default()));
+    let sp = space().0;
+    macro_rules! standing {
+        () => {
+            ops.attestation(&sp).await.expect("read").rows[0].clone()
+        };
+    }
+    assert_eq!(
+        standing!()["keyChange"],
+        "noKey",
+        "this server names no key"
+    );
+
+    ops.log_key = Some(old().verifier());
+    let sign = |signer: Ed25519Signer, at: u64| {
+        let (pool, witness) = (pool.clone(), witness.clone());
+        async move {
+            let at = Timestamp(at);
+            ordo_exec::undo::sign_checkpoint(&pool, &space(), &signer, at, &witness)
+                .await
+                .expect("signed");
+        }
+    };
+    sign(old(), 5_000).await;
+    let row = standing!();
+    assert_eq!(row["keyChange"], "none", "{row}");
+    assert_eq!(
+        (&row["signedBy"], &row["signedUpto"]),
+        (&"log-old".into(), &3.into())
+    );
+
+    ops.log_key = Some(new().verifier());
+    let row = standing!();
+    assert_eq!(row["keyChange"], "waiting", "{row}");
+    assert_eq!(row["signingKeyId"], "log-new");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!(["log-old"]));
+    assert_eq!(row["linkedAt"], serde_json::Value::Null);
+    assert_eq!(row["keyChangeLookedAt"], serde_json::Value::Null);
+
+    // The pass looked, and did not link it: this one holds no signing key.
+    use ordo_host::key_needs::{KeyChange, Log, Signing};
+    let hour = Duration::from_secs(3_600);
+    let keys = new().verifier();
+    let signing = Signing::Nothing {
+        log: Log::Command,
+        keys: &keys,
+    };
+    KeyChange::new(Duration::ZERO, hour, 1)
+        .round(
+            &pool,
+            ops.pools.as_ref(),
+            signing,
+            5_500,
+            std::future::pending(),
+        )
+        .await
+        .expect("looked");
+    let row = standing!();
+    assert_eq!(row["keyChange"], "retrying", "{row}");
+    assert!(row["keyChangeLookedAt"].as_u64() >= Some(5_500), "{row}");
+
+    // The key was changed and the one before it is not listed.
+    ops.log_key = Some(new().verifier().alone());
+    let row = standing!();
+    assert_eq!(row["keyChange"], "keyNotListed", "{row}");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!(["log-old"]));
+    ops.log_key = Some(new().verifier());
+
+    sign(new(), 6_000).await;
+    let row = standing!();
+    assert_eq!(row["keyChange"], "linked", "{row}");
+    assert_eq!(row["signedBy"], "log-new");
+    assert_eq!(row["earlierKeyIds"], serde_json::json!([]));
+    assert_eq!(
+        (&row["linkedUpto"], &row["linkedAt"]),
+        (&4.into(), &6_000.into())
+    );
+    // It stands once the earlier key left the setting, and it is read from the
+    // log each time: with the entry gone there is nothing to show.
+    ops.log_key = Some(new().verifier().alone());
+    assert_eq!(standing!()["keyChange"], "linked");
+    pool.rows("UPDATE \"$commandlog\" SET \"hash\" = \"prev\" WHERE \"idx\" = 3")
+        .await
+        .unwrap();
+    let row = standing!();
+    assert_ne!(row["keyChange"], "linked", "the head is not the signed one");
+
+    pool.rows("ALTER TABLE \"$checkpoints\" RENAME TO \"$checkpoints_away\"")
+        .await
+        .unwrap();
+    let row = standing!();
+    pool.rows("ALTER TABLE \"$checkpoints_away\" RENAME TO \"$checkpoints\"")
+        .await
+        .unwrap();
+    assert_eq!(row["keyChange"], "unavailable", "{row}");
+    assert_eq!(row["signingKeyId"], "log-new", "{row}");
+}
+
 // ── the off switch and the read-backs (owner ruling 2026-10-05) ──────────
 
 fn attest_ops(
@@ -1012,6 +1119,7 @@ fn attest_ops(
         pool: pool.clone(),
         pools: Arc::new(ordo_exec::route::SinglePool::new(pool.clone())),
         policy: LogPolicy::DEFAULT,
+        log_key: None,
         stream: Some(stream),
         mint_secret: Arc::new(|| vec![7u8; 32]),
         now: Arc::new(|| 1_757_000_000),
@@ -1431,6 +1539,102 @@ async fn each_tenants_destination_receives_its_own_attestations_and_no_others() 
         "the tenant that was not reached is named: {health}"
     );
     sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// **A log that may not be signed stops nobody else's.** One tenant's log has
+/// an entry somebody forged: it is set aside, named with the reason, and
+/// signed once the entry is gone. The other tenant's is delivered meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_is_refused_is_set_aside_and_signed_once_put_right() {
+    const CONTROL: &str = "ordo_att_refused_control";
+    let control = fresh(CONTROL).await;
+    ordo_exec::spacedb::ensure_table(&control)
+        .await
+        .expect("$spacedb");
+    let (ada, bea) = (tenant_space("spc_b_ada"), tenant_space("spc_c_bea"));
+    let ada_db = tenant_with_history(&control, &ada, "ordo_att_refused_ada").await;
+    let bea_db = tenant_with_history(&control, &bea, "ordo_att_refused_bea").await;
+    let mut forged = group_of(&ada, 4, 1_757_000_004);
+    forged.actor = Actor::System("checkpoint".into());
+    forged.commands[0].entity = "$checkpoints".into();
+    forged.commands[0].row_id = format!("2:{}:1", ordo_commandlog::ChainHash::GENESIS);
+    let tx = ada_db.begin().await.unwrap();
+    tx.append_group(&forged).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let (ada_at, mut ada_rx) = listener(OK).await;
+    let (bea_at, mut bea_rx) = listener(OK).await;
+    let url = |at: SocketAddr| format!("https://localhost:{}/attest", at.port());
+    register_for(&control, &ada_db, &ada, &url(ada_at)).await;
+    register_for(&control, &bea_db, &bea, &url(bea_at)).await;
+    let pools = attached(&control);
+    let cfg = DeliveryConfig {
+        pools: pools.clone(),
+        ..config(space())
+    };
+    let sup = attestation_workers(&control, CONTROL, pools, cfg).await;
+    assert_attests(&receives(&mut bea_rx, "bea").await, &bea);
+    let health = sup.health()["commandlog.attest"].clone();
+    assert_eq!(health["failures"], serde_json::json!(0), "{health}");
+    assert_eq!(health["not_done"][0]["space"], serde_json::json!(ada.0));
+    assert!(
+        health.to_string().contains("ordo restore --record"),
+        "the way out is named: {health}"
+    );
+    assert!(ada_rx.try_recv().is_err(), "nothing was signed for it");
+
+    ada_db
+        .rows("DELETE FROM \"$commandlog\" WHERE \"idx\" = 4")
+        .await
+        .unwrap();
+    assert_attests(&receives(&mut ada_rx, "ada").await, &ada);
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+/// **A door's head pin is no evidence.** It is signed over the same bytes
+/// with the same key, so one planted among the attestations would read as
+/// one. It is not exported, and the offline verifier refuses it at time 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planted_pin_is_not_exported_and_does_not_verify_offline() {
+    let pool = fresh("ordo_att_planted_pin").await;
+    attest(&pool, 1_757_003_600).await;
+    let real = cadence::attestations(&pool, &space()).await.unwrap();
+    let real = &real[0];
+    let proof = proof_of(&pool, 0, 3).await;
+    let pin_time = ordo_commandlog::Checkpoint::PIN_TIME;
+    let signer = chain_signer();
+    let bytes = ordo_commandlog::Checkpoint::signed_bytes(&space(), real.upto, real.head, pin_time);
+    let hex: String = signer
+        .sign(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    pool.rows(&format!(
+        "UPDATE \"$attestations\" SET \"at\" = 0, \"signature\" = '\\x{hex}'::bytea"
+    ))
+    .await
+    .unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&proof_of(&pool, 0, 3).await).unwrap();
+    assert_eq!(exported["anchors"], serde_json::json!([]));
+
+    // Put in a proof by hand, its signature is good and it is refused.
+    let mut doc: serde_json::Value = serde_json::from_str(&proof).unwrap();
+    doc["anchors"][0]["at"] = serde_json::json!(0);
+    doc["anchors"][0]["signature"] = serde_json::json!(hex);
+    let doc = doc.to_string();
+    let v = ordo_verify_proof::verify_proof(&doc, Some(&signer.verifier()), None).unwrap();
+    assert_eq!((v.ok(), v.verified_markers), (false, 0), "{:?}", v.findings);
+    assert!(v.findings[0].detail.contains("time 0"), "{:?}", v.findings);
+
+    // And as a delivery.
+    let doc = serde_json::json!({
+        "schema": "ordo.attestation/1", "space": space().0, "upto": real.upto,
+        "head": real.head.to_string(), "at": 0, "keyId": real.key_id, "signature": hex,
+    });
+    let v =
+        ordo_verify_proof::verify_attestation(&doc.to_string(), Some(&signer.verifier())).unwrap();
+    assert_eq!(v.findings.len(), 1, "{:?}", v.findings);
+    assert!(v.findings[0].detail.contains("time 0"), "{:?}", v.findings);
 }
 
 /// **A pause does not hold back what was written before it**

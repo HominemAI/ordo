@@ -142,6 +142,7 @@
     "crates/ordo-egress/src/refusal.rs",
     "crates/ordo-egress/src/sign.rs",
     "crates/ordo-egress/src/smtp.rs",
+    "crates/ordo-egress/src/tls.rs",
     "crates/ordo-env/src/lib.rs",
     "crates/ordo-env/src/number.rs",
     "crates/ordo-evolution/src/apply_refused.rs",
@@ -239,6 +240,8 @@
     "crates/ordo-exec/src/export.rs",
     "crates/ordo-exec/src/faulty.rs",
     "crates/ordo-exec/src/import.rs",
+    "crates/ordo-exec/src/key_change.rs",
+    "crates/ordo-exec/src/key_looks.rs",
     "crates/ordo-exec/src/lib.rs",
     "crates/ordo-exec/src/migrate.rs",
     "crates/ordo-exec/src/orphans.rs",
@@ -438,6 +441,7 @@
     "crates/ordo-host/src/worker.rs",
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-hostpattern/src/lib.rs",
+    "crates/ordo-identity-keys/src/health.rs",
     "crates/ordo-identity-keys/src/lib.rs",
     "crates/ordo-identity-keys/src/settings.rs",
     "crates/ordo-identity-keys/src/tests.rs",
@@ -555,6 +559,7 @@
     "crates/ordo-pool/src/shape.rs",
     "crates/ordo-pool/src/stored_key.rs",
     "crates/ordo-pool/src/sync_pg.rs",
+    "crates/ordo-pool/src/tls.rs",
     "crates/ordo-pool/src/usage.rs",
     "crates/ordo-schema/src/auth.rs",
     "crates/ordo-schema/src/check.rs",
@@ -584,6 +589,7 @@
     "crates/ordo-secstream/src/attest_ops.rs",
     "crates/ordo-secstream/src/attestdrain.rs",
     "crates/ordo-secstream/src/boot_record.rs",
+    "crates/ordo-secstream/src/key_needs.rs",
     "crates/ordo-secstream/src/lib.rs",
     "crates/ordo-secstream/src/secdrain.rs",
     "crates/ordo-secstream/src/security_record.rs",
@@ -910,6 +916,14 @@
       "path": "\"/d/{handle}/api/door/health\"",
       "handler": "get(door_health_route)",
       "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/door/health\", get(door_health_route)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-console/src/server.rs",
+      "expression": "\"/d/{handle}/api/health\", get(own_health_route)",
+      "path": "\"/d/{handle}/api/health\"",
+      "handler": "get(own_health_route)",
+      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/health\", get(own_health_route)"
     },
     {
       "kind": "route-candidate",
@@ -2761,6 +2775,13 @@
       "expression": "std.deployment.replayDeadLetters",
       "symbol": "REPLAY_DEAD_LETTERS",
       "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.replayDeadLetters"
+    },
+    {
+      "kind": "operation-candidate",
+      "file": "crates/ordo-host/src/command_log_ops.rs",
+      "expression": "std.deployment.checkpointKeys",
+      "symbol": "CHECKPOINT_KEYS",
+      "id": "crates/ordo-host/src/command_log_ops.rs:operation-candidate:std.deployment.checkpointKeys"
     },
     {
       "kind": "operation-candidate",

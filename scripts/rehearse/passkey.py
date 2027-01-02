@@ -67,43 +67,48 @@ def rp_of(begin):
     return pk["rpId"]
 
 
-def main():
-    cmd, keyfile, origin = sys.argv[1], sys.argv[2], sys.argv[3]
-    begin = json.load(sys.stdin)
+def register(begin, keyfile, origin):
+    """A new passkey, kept in `keyfile`, and the body that finishes its registration."""
+    rp = rp_of(begin)
     challenge = begin.get("publicKey", begin)["challenge"]
-    if cmd == "register":
-        rp = rp_of(begin)
-        key = ec.generate_private_key(ec.SECP256R1())
-        cred = os.urandom(16)
-        nums = key.public_key().public_numbers()
-        cose = cbor({1: 2, 3: -7, -1: 1, -2: nums.x.to_bytes(32, "big"), -3: nums.y.to_bytes(32, "big")})
-        auth = hashlib.sha256(rp.encode()).digest() + bytes([UP | UV | AT]) + (0).to_bytes(4, "big")
-        auth += bytes(16) + len(cred).to_bytes(2, "big") + cred + cose
-        client = json.dumps({"type": "webauthn.create", "challenge": challenge,
-                             "origin": origin, "crossOrigin": False}, separators=(",", ":")).encode()
-        att = cbor({"fmt": "none", "attStmt": {}, "authData": auth})
-        pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                serialization.NoEncryption()).decode()
-        with open(keyfile, "w") as f:
-            json.dump({"rp": rp, "cred": b64url(cred), "pem": pem, "count": 0}, f)
-        print(json.dumps({"challenge": challenge, "clientDataJSON": b64url(client),
-                          "attestationObject": b64url(att)}))
-    elif cmd == "assert":
-        with open(keyfile) as f:
-            k = json.load(f)
-        k["count"] += 1
-        key = serialization.load_pem_private_key(k["pem"].encode(), password=None)
-        auth = hashlib.sha256(k["rp"].encode()).digest() + bytes([UP | UV]) + k["count"].to_bytes(4, "big")
-        client = json.dumps({"type": "webauthn.get", "challenge": challenge,
-                             "origin": origin, "crossOrigin": False}, separators=(",", ":")).encode()
-        sig = key.sign(auth + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
-        with open(keyfile, "w") as f:
-            json.dump(k, f)
-        print(json.dumps({"challenge": challenge, "credentialId": k["cred"],
-                          "clientDataJSON": b64url(client), "authenticatorData": b64url(auth),
-                          "signature": b64url(sig)}))
-    else:
+    key = ec.generate_private_key(ec.SECP256R1())
+    cred = os.urandom(16)
+    nums = key.public_key().public_numbers()
+    cose = cbor({1: 2, 3: -7, -1: 1, -2: nums.x.to_bytes(32, "big"), -3: nums.y.to_bytes(32, "big")})
+    auth = hashlib.sha256(rp.encode()).digest() + bytes([UP | UV | AT]) + (0).to_bytes(4, "big")
+    auth += bytes(16) + len(cred).to_bytes(2, "big") + cred + cose
+    client = json.dumps({"type": "webauthn.create", "challenge": challenge,
+                         "origin": origin, "crossOrigin": False}, separators=(",", ":")).encode()
+    att = cbor({"fmt": "none", "attStmt": {}, "authData": auth})
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    with open(keyfile, "w") as f:
+        json.dump({"rp": rp, "cred": b64url(cred), "pem": pem, "count": 0}, f)
+    return {"challenge": challenge, "clientDataJSON": b64url(client), "attestationObject": b64url(att)}
+
+
+def sign(begin, keyfile, origin):
+    """The body that finishes a sign-in or a reauth with the passkey in `keyfile`."""
+    challenge = begin.get("publicKey", begin)["challenge"]
+    with open(keyfile) as f:
+        k = json.load(f)
+    k["count"] += 1
+    key = serialization.load_pem_private_key(k["pem"].encode(), password=None)
+    auth = hashlib.sha256(k["rp"].encode()).digest() + bytes([UP | UV]) + k["count"].to_bytes(4, "big")
+    client = json.dumps({"type": "webauthn.get", "challenge": challenge,
+                         "origin": origin, "crossOrigin": False}, separators=(",", ":")).encode()
+    sig = key.sign(auth + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
+    with open(keyfile, "w") as f:
+        json.dump(k, f)
+    return {"challenge": challenge, "credentialId": k["cred"], "clientDataJSON": b64url(client),
+            "authenticatorData": b64url(auth), "signature": b64url(sig)}
+
+
+def main():
+    acts = {"register": register, "assert": sign}
+    if len(sys.argv) != 4 or sys.argv[1] not in acts:
         sys.exit("passkey.py register|assert KEYFILE ORIGIN < begin.json")
+    print(json.dumps(acts[sys.argv[1]](json.load(sys.stdin), sys.argv[2], sys.argv[3])))
 
 
 if __name__ == "__main__":

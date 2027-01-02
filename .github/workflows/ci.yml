@@ -248,6 +248,16 @@ jobs:
         with:
           shared-key: rust-lint
           workspaces: '. -> target/lint'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.REACHED == 'true'
+        with:
+          node-version: '20'
+      # `aws-lc-rs` is the one cryptographic library. It runs here and not
+      # with the layer check: `cargo tree` needs the crates' sources, which
+      # this job has in its cache. Compiles nothing.
+      - name: ring is not compiled
+        if: env.REACHED == 'true'
+        run: node --test scripts/no-ring.test.mjs && node scripts/no-ring.mjs
       - name: Clippy
         if: env.REACHED == 'true'
         env:
@@ -555,6 +565,21 @@ jobs:
         run: |
           bash scripts/ci-test-shard.sh run --no-fail-fast --no-tests fail \
             -E 'binary_id(ordo-blob::contract)'
+
+      # TLS to Postgres, against a server started for it: the leased one has
+      # TLS off, which is what the rest of the suite proves `prefer` accepts.
+      # After the suite and in `rest 2`, as the S3 contract is.
+      - name: Start a Postgres with TLS
+        if: ${{ env.REACHED == 'true' && !cancelled() && matrix.shard == 'rest 2' && (env.ORDO_CI_CRATES == 'all' || contains(env.ORDO_CI_CRATES, ' ordo-pool ')) }}
+        run: bash scripts/ci-pg-tls.sh
+      - name: TLS to Postgres
+        if: ${{ env.REACHED == 'true' && !cancelled() && matrix.shard == 'rest 2' && (env.ORDO_CI_CRATES == 'all' || contains(env.ORDO_CI_CRATES, ' ordo-pool ')) }}
+        env:
+          ORDO_REQUIRE_PG_TLS_TESTS: '1'
+          NEXTEST_SUCCESS_OUTPUT: immediate
+        run: |
+          bash scripts/ci-test-shard.sh run --no-fail-fast --no-tests fail \
+            -E 'binary_id(ordo-pool::postgres_tls)'
 
       - name: Disk after the suite
         if: ${{ env.REACHED == 'true' && (always()) }}

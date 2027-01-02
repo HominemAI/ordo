@@ -47,6 +47,8 @@ jobs:
     # "no reachable Postgres" is the only variable under test.
     env:
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_DB: ordo_conformance
@@ -99,6 +101,8 @@ jobs:
           --health-retries 5
     env:
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_DB: ordo_conformance
@@ -166,6 +170,8 @@ jobs:
           --health-retries 5
     env:
       ORDO_PG_HOST: localhost
+      # This Postgres has no TLS, and the default refuses that.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: '5432'
       ORDO_PG_USER: ordo
       ORDO_PG_DB: ordo_conformance

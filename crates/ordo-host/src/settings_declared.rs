@@ -11,6 +11,7 @@
 //! [`NUMBERS`]. `node scripts/settings-reader.mjs` refuses one read from the
 //! environment any other way.
 
+use ordo_egress::tls;
 use ordo_env::{BadSetting, Number, Unit};
 use ordo_schema::json::JsonLimits;
 use ordo_schema::KeyTable;
@@ -99,6 +100,47 @@ pub const RESEAL_CHUNK: Number = Number::new("ORDO_RESEAL_CHUNK", Unit::Count, 2
 /// The most is 1 hour: past it a pass looks stuck.
 pub const RESEAL_PAUSE: Number =
     Number::new("ORDO_RESEAL_PAUSE_MS", Unit::Millis, 250).at_most(3_600_000);
+/// After each database that is looked at for an earlier signing key, before
+/// the next one in its place. The most is 5 s: past it 100,000 databases take
+/// most of a day.
+pub const KEY_CHANGE_PAUSE: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_PAUSE_MS", Unit::Millis, 25).at_most(5_000);
+/// How many databases are looked at together. The default and the most are
+/// those of the tenant dials, which hold it too.
+pub const KEY_CHANGE_AT_ONCE: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_AT_ONCE", Unit::Count, 8)
+        .at_least(1)
+        .at_most(64);
+/// How long one round over the databases goes on before its worker does its
+/// other work. The least is 5 s, the most 10 minutes: a checkpoint that is due
+/// waits for it.
+pub const KEY_CHANGE_ROUND: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_ROUND_SECS", Unit::Secs, 30)
+        .at_least(5)
+        .at_most(600);
+/// After this, a database a killed server was looking at is free for another.
+/// The least is 2 minutes: below the time 1 look may take, two servers look at
+/// one database. The most is a day.
+pub const KEY_CHANGE_TAKEN: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_TAKEN_SECS", Unit::Secs, 900)
+        .at_least(120)
+        .at_most(DAY);
+/// Within this, a database that needed nothing is looked at again. The least
+/// is an hour, the most 30 days.
+pub const KEY_CHANGE_AGAIN: Number =
+    Number::new("ORDO_CHECKPOINT_KEY_CHANGE_AGAIN_SECS", Unit::Secs, DAY)
+        .at_least(3_600)
+        .at_most(30 * DAY);
+/// How often a log still on an earlier signing key is tried again. The most
+/// is a day.
+pub const KEY_CHANGE: Number = Number::new("ORDO_CHECKPOINT_KEY_CHANGE_SECS", Unit::Secs, 3_600)
+    .at_least(60)
+    .at_most(DAY);
+/// How long `std.deployment.checkpointKeys` may take with `$fresh`, which
+/// reads 1 tenant's database while a person waits.
+pub const CHECKPOINT_KEYS: Number = Number::new("ORDO_CHECKPOINT_KEYS_SECS", Unit::Secs, 30)
+    .at_least(1)
+    .at_most(3_600);
 /// How often the answers past `ORDO_IDEMPOTENCY_WINDOW_SECS` are deleted. The
 /// least is a minute, because a pass visits every tenant's database. The most
 /// is a day, because an answer no key opens keeps its epoch until then.
@@ -346,7 +388,7 @@ pub const IDENTITY_REFRESH: Number = Number::new(
 .at_least(60)
 .at_most(DAY);
 pub const IDENTITY_KEY_CHECK: Number = Number::new(
-    "ORDO_IDENTITY_KEY_CHECK_SECS",
+    ordo_signin::identity_keys::CHECK_ENV,
     Unit::Secs,
     ordo_signin::identity_keys::KEY_SET_CHECK_SECS,
 )
@@ -390,6 +432,13 @@ pub const PASSWORD_TICKET_ISSUER_TRIES: Number = Number::new(
 )
 .at_least(ordo_signin::tickets::ISSUER_TRIES_MIN)
 .at_most(ordo_signin::tickets::ISSUER_TRIES_MAX);
+pub const IDENTITY_KEY_AGE_WARN: Number = Number::new(
+    ordo_signin::identity_keys::AGE_WARN_ENV,
+    Unit::Secs,
+    ordo_signin::identity_keys::AGE_WARN_SECS,
+)
+.at_least(ordo_signin::identity_keys::AGE_WARN_SECS_MIN)
+.at_most(ordo_signin::identity_keys::AGE_WARN_SECS_MAX);
 pub const IDENTITY_FETCH_TIMEOUT: Number = Number::new(
     ordo_signin::identity_keys::FETCH_TIMEOUT_ENV,
     Unit::Secs,
@@ -446,6 +495,13 @@ pub static NUMBERS: &[Number] = &[
     USAGE_GAPS_RETENTION,
     RESEAL_CHUNK,
     RESEAL_PAUSE,
+    KEY_CHANGE_PAUSE,
+    KEY_CHANGE_AT_ONCE,
+    KEY_CHANGE_ROUND,
+    KEY_CHANGE_TAKEN,
+    KEY_CHANGE_AGAIN,
+    KEY_CHANGE,
+    CHECKPOINT_KEYS,
     ordo_exec::replay_cache::WINDOW,
     ordo_exec::replay_cache::RESERVATION,
     ordo_api::idempotency::KEY_MAX,
@@ -506,6 +562,7 @@ pub static NUMBERS: &[Number] = &[
     IDENTITY_KEY_TRIES,
     PASSWORD_TICKET_TRIES,
     PASSWORD_TICKET_ISSUER_TRIES,
+    IDENTITY_KEY_AGE_WARN,
     IDENTITY_FETCH_TIMEOUT,
     IDENTITY_KEY_SET_MAX,
     PROMOTION_MAX_ANSWER,
@@ -583,6 +640,8 @@ pub fn check(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BadSetting> {
         name: KEY_ABBREVIATIONS_ENV,
         detail,
     })?;
+    ordo_exec::tls::check(env)?;
+    key_exchange(env(tls::KEY_EXCHANGE_ENV), tls::KeyExchange::parse)?;
     ordo_evolution::branches::idle_from(env(ordo_evolution::branches::IDLE_ENV).as_deref())
         .map(|_| ())
         .map_err(|detail| BadSetting {
@@ -612,6 +671,24 @@ pub fn install_language_settings() {
         max_depth: JSON_MAX_DEPTH.checked() as usize,
     });
     ordo_schema::list_limit::install(LIST_MAX_ELEMENTS.checked() as usize);
+}
+
+/// Give outgoing TLS the key exchange it offers (`ORDO_TLS_KEY_EXCHANGE`).
+/// A server, `ordo` and the playground call it before they dial anything.
+pub fn install_tls_settings() -> Result<(), BadSetting> {
+    key_exchange(ordo_env::text(tls::KEY_EXCHANGE_ENV), tls::install)
+}
+
+fn key_exchange(
+    raw: Option<String>,
+    read: impl FnOnce(Option<&str>) -> Result<tls::KeyExchange, String>,
+) -> Result<(), BadSetting> {
+    read(raw.as_deref())
+        .map(|_| ())
+        .map_err(|detail| BadSetting {
+            name: tls::KEY_EXCHANGE_ENV,
+            detail,
+        })
 }
 
 #[cfg(test)]

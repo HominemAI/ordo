@@ -246,6 +246,8 @@ export function developerKit<Browser>(
       env: {
         ...clean,
         ORDO_IDENTITY_DATABASE_URL: s.identityDb,
+        // How that database is reached is the run's to say: CI's has no TLS.
+        ...(process.env['ORDO_PG_SSLMODE'] ? { ORDO_PG_SSLMODE: process.env['ORDO_PG_SSLMODE'] } : {}),
         ORDO_IDENTITY_ORIGIN: s.identityOrigin,
         ORDO_IDENTITY_LISTEN: '127.0.0.1:0',
         ORDO_IDENTITY_DATA_DIR: s.identityData,

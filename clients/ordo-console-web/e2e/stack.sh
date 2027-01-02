@@ -169,7 +169,8 @@ pids="$pids $!"
 # cleared (CI sets ORDO_PG_PASSWORD, ORDO_PSQL and more), and only the fake
 # host's own go in. Clearing the deployment's database settings also leaves
 # the console's same-database refusal nothing to compare against.
-for v in $(compgen -e | grep '^ORDO_' || true); do unset "$v"; done
+# How this run's Postgres is reached stays: CI's has no TLS.
+for v in $(compgen -e | grep '^ORDO_' | grep -vx ORDO_PG_SSLMODE || true); do unset "$v"; done
 spare_console=$((port + 10))
 (
   export ORDO_SUPERVISOR_CONSOLE_BIN="$host_bin"

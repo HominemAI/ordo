@@ -995,8 +995,11 @@ impl std::fmt::Display for PruneRefusal {
             PruneRefusal::UnverifiedAnchor { upto, key_id } => write!(
                 f,
                 "refusing to prune to the checkpoint at position {upto}: it does not verify \
-                 under key `{key_id}`. Supply the key that signed it, or find out why the \
-                 deployment is holding a marker nobody can check — do not prune to it."
+                 under key `{key_id}`. Supply the key that signed it: `ordo prune --key-id \
+                 {key_id} --public-key <hex>`, or `{key_id}:<hex>` in {} for an earlier \
+                 signing key of this deployment. If nobody knows that key, find out why the deployment is holding a \
+                 marker nobody can check — do not prune to it.",
+                ordo_commandlog::sign::EARLIER_PUBKEYS_ENV
             ),
             PruneRefusal::UnanchoredBase { first_stored } => write!(
                 f,
@@ -1088,8 +1091,12 @@ pub async fn prune_recorded(
         });
     }
 
-    // 2. The cut point must be vouched for.
-    if !verifier.verify_checkpoint(&anchor) {
+    // 2. The cut point must be vouched for: by its own signature, or by the
+    //    log's record of a key change (`undo::vouched`).
+    if !undo::vouched(Db::Tx(&tx), space, &anchor, verifier)
+        .await
+        .map_err(PruneRefusal::Store)?
+    {
         return Err(PruneRefusal::UnverifiedAnchor {
             upto: anchor.upto,
             key_id: anchor.key_id,
@@ -1111,7 +1118,10 @@ pub async fn prune_recorded(
                 first_stored: floor.first_stored,
             });
         };
-        if !verifier.verify_checkpoint(&base) {
+        if !undo::vouched(Db::Tx(&tx), space, &base, verifier)
+            .await
+            .map_err(PruneRefusal::Store)?
+        {
             return Err(PruneRefusal::UnverifiedAnchor {
                 upto: base.upto,
                 key_id: base.key_id,

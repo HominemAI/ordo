@@ -495,6 +495,33 @@ async fn a_machine_session_gets_a_machine_token_with_no_touch() {
     );
 }
 
+/// The row that says the audit key was made may be the one that is due a
+/// checkpoint. The key signs it in the same transaction, before any replica
+/// holds the key.
+#[tokio::test]
+async fn the_audit_key_signs_the_checkpoint_its_own_row_is_due() {
+    let h = boot_with("first-checkpoint", &[]).await;
+    let pool = h.svc.store().pool();
+    let entry = audit::Entry {
+        actor: "service",
+        action: "test",
+        outcome: "ok",
+        ..Default::default()
+    };
+    while audit::record(pool, "main", h.svc.keys(), &entry, h.now())
+        .await
+        .unwrap()
+        < audit::CHECKPOINT_EVERY - 1
+    {}
+    pool.rows("DELETE FROM signing_keys").await.unwrap();
+    let again = reboot(&h.vars, &h.clock).await.expect("boots");
+    let verifiers = audit::verifiers(pool, "main").await.unwrap();
+    assert_eq!(verifiers.len(), 1, "the new key alone");
+    let checked = audit::verify(pool, "main", &verifiers).await.unwrap();
+    assert_eq!((checked.rows, checked.checkpoints), (101, 1));
+    assert!(again.keys().audit_signer().is_ok());
+}
+
 #[tokio::test]
 async fn the_audit_chain_checkpoints_every_hundred_rows_and_names_a_tampered_row() {
     let h = boot_with("audit", &[]).await;

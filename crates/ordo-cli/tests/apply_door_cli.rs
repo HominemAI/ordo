@@ -209,3 +209,44 @@ fn branch_refuses_the_flags_it_cannot_take_and_a_missing_door() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A running door that tells this caller only whether it has settled, as it
+/// tells an anonymous one: the apply must not read that as 0 nodes. One
+/// that takes the caller's token names them, and the apply counts them.
+#[test]
+fn a_health_answer_with_no_nodes_is_not_read_as_no_node_running() {
+    let dir = temp("served");
+    let file = dir.join("notes.ordo");
+    std::fs::write(&file, SOURCE).unwrap();
+    for knows_the_caller in [false, true] {
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let door = serve(move |c| {
+            if !c.path.starts_with("/health/deploy") {
+                return row(report(&[]));
+            }
+            // Pending for the first 3 looks, so the wait reads again.
+            let settled = looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3;
+            let mut body = json!({ "status": "x", "settled": settled });
+            if knows_the_caller && c.bearer.as_deref() == Some("t") {
+                body["nodes"] = json!([{ "node": "a" }, { "node": "b" }]);
+            }
+            (200, body)
+        });
+        let out = apply(&door, &file, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        assert!(!out.report.contains("no node is running"), "{}", out.report);
+        let said = if knows_the_caller {
+            "on 2 node(s)"
+        } else {
+            "did not say how many nodes run"
+        };
+        assert!(out.report.contains(said), "{}", out.report);
+        // A token the door does not take is not sent on every look.
+        let signed = door
+            .seen()
+            .iter()
+            .filter(|c| c.path.starts_with("/health/deploy") && c.bearer.is_some())
+            .count();
+        assert_eq!(signed > 1, knows_the_caller, "{signed} signed looks");
+    }
+}

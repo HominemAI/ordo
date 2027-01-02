@@ -35,6 +35,12 @@ use crate::server::Service;
 /// their defaults: the time to its next check, and the call itself.
 const VERIFIER_SECS: u64 = KEY_SET_CHECK_SECS + KEY_SET_FETCH_SECS;
 
+/// What the time `rotate-keys --now` prints rests on.
+const ROUTED: &str = "This holds only where the service is routed on GET /health/ready. A door or \
+                      a console that is kept on a replica that cannot read its database (sticky \
+                      sessions, no readiness check) goes on accepting the retired keys until it \
+                      reaches another.";
+
 /// How long a replica that is told of a change takes to publish it.
 const TOLD_SECS: u64 = 2;
 
@@ -459,7 +465,7 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                     format!(
                         "So no retired key is accepted {} seconds from now, if every replica runs \
                          with the settings this command has, and every door and console asks with \
-                         those defaults and reaches the service. With every replica told, it is {}.",
+                         those defaults and reaches a replica that reads its database. With every replica told, it is {}.",
                         limit + VERIFIER_SECS,
                         TOLD_SECS + VERIFIER_SECS
                     ),
@@ -478,6 +484,7 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                      ORDO_CONSOLE_IDENTITY_KEY_CHECK_SECS on the console), and a call may take \
                      {KEY_SET_FETCH_SECS}. One from an older release does not ask: it reads the \
                      set every {KEY_SET_REFRESH_SECS}.\n\
+                     {ROUTED}\n\
                      {end}\n",
                     r.kid,
                     if r.retired.is_empty() {

@@ -608,6 +608,12 @@ console.log('ok   testFilter');
     const text = readFileSync(join(dir, name), 'utf8');
     const push = text.match(/^on:\n {2}push:\n((?: {4}.*\n|\s*#.*\n)+)/m);
     if (!push || !/branches: \[bleeding\]/.test(push[1])) continue;
+    // One that names the files it runs for (rehearse-rotation.yml) ignores
+    // every other push already.
+    if (/^ {4}paths:$/m.test(push[1])) {
+      assert.ok(!/docs\/(board|\*)/.test(push[1]), `${name}: a board push must not start it`);
+      continue;
+    }
     seen++;
     const block = push[1].match(/ {4}paths-ignore:\n((?: {6}- .*\n)+)/);
     const got = block ? [...block[1].matchAll(/- '([^']+)'/g)].map((m) => m[1]) : [];

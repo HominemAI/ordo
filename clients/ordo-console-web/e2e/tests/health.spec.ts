@@ -37,7 +37,9 @@ test.afterAll(async () => {
   await ctx.close();
 });
 
-test.afterEach(() => {
+test.afterEach(async () => {
+  // A test that failed part way leaves none of its answers to the next.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
   expect(problems, 'CSP refusals or page errors').toEqual([]);
 });
 
@@ -93,4 +95,63 @@ test('a job that works again is no longer listed, and its last failure stays', a
   // The row closes by itself once nothing fails in it.
   await page.getByText('node-2: 4 jobs, none keeps failing').click();
   await expect(on('node-2').getByRole('row', { name: /Sends mail/ })).toContainText(WHY);
+});
+
+test('the keys of the identity service show for the door and for the console', async () => {
+  for (const who of ["The deployment's door", 'The console']) {
+    const facts = page.getByLabel(who, { exact: true });
+    await expect(facts).toContainText(/Identity service's keys\s*\d+ held, \d+ made or retired so far/);
+    await expect(facts).toContainText(/Keys last confirmed.*\(\d+ s ago\)/);
+  }
+  await expect(page.getByRole('status', { name: 'Warnings from the console' })).toHaveCount(0);
+  await fits(page);
+});
+
+test("the console's own keys show while its call to the door fails", async () => {
+  await page.route('**/api/door/health', (route) =>
+    route.fulfill({
+      status: 502,
+      json: { error: 'deployment_not_answering', message: 'The deployment does not answer.' },
+    }),
+  );
+  await page.route('**/api/health', (route) =>
+    route.fulfill({ status: 500, json: { error: 'internal', message: 'It broke.' } }),
+  );
+  const unread = page.getByText("The console could not say how its identity service's keys stand.");
+  await expect(unread).toBeVisible({ timeout: 20_000 });
+  await page.unroute('**/api/health');
+  // A service that has been down for an hour (ordo-identity-keys, health.rs).
+  await page.route('**/api/health', (route) =>
+    route.fulfill({
+      json: {
+        identity_keys: {
+          keys: 2,
+          changes: 3,
+          age_secs: 3600,
+          last_check_worked_at: 1_700_000_000,
+          stored_copy_from: null,
+          last_error: { class: 'retryable', at: 1_700_003_590 },
+        },
+        warnings: [
+          {
+            setting: 'ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS',
+            value: '60',
+            since: '2023-11-14 22:13 UTC',
+            message: 'ordo-console last confirmed its keys with the identity service at 2023-11-14 22:13 UTC.',
+          },
+        ],
+      },
+    }),
+  );
+  const facts = page.getByLabel('The console', { exact: true });
+  await expect(facts).toContainText('(3600 s ago)', { timeout: 20_000 });
+  await expect(unread).toHaveCount(0);
+  await expect(facts).toContainText('2 held, 3 made or retired so far');
+  await expect(facts).toContainText('Failed (retryable)');
+  await expect(page.getByLabel("The deployment's door", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('status', { name: 'Warnings from the console' })).toContainText(
+    'last confirmed its keys',
+  );
+  await page.unrouteAll();
+  await expect(facts).not.toContainText('Failed (retryable)', { timeout: 20_000 });
 });

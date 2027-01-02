@@ -1937,3 +1937,117 @@ async fn two_imports_into_two_spaces_of_one_database_each_land_every_row() {
         }
     }
 }
+
+/// A log that says its signing key was changed is exported like any other:
+/// its line links to the one before it, and carries what the entry names.
+/// An import starts a log of its own, which the entry is no part of, and that
+/// log verifies and is signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_with_a_key_change_entry_exports_and_its_import_verifies() {
+    use ordo_commandlog::{Ed25519Signer, SpaceId as LogSpace, Timestamp};
+    use ordo_exec::undo::{self, Anchor, Db};
+    const SRC: &str = "ordo_imp_keychg_src";
+    let art = artifact_of("v1", PROGRAM);
+    let src_keys = TestProvider::with_space(SRC_SPACE);
+    bundle_of(SRC, &art, &src_keys).await;
+    let pool = pool_for(SRC).await;
+    pool.ensure_platform_tables().await.expect("platform");
+    let from = LogSpace(SRC_SPACE.into());
+    let witness = ordo_exec::witness::Witness::new(pool.clone());
+    witness.ensure_table().await.expect("witness");
+
+    let store =
+        ordo_exec::commandlog::PgStore::new(pool.clone(), tokio::runtime::Handle::current());
+    store
+        .try_append(&ordo_commandlog::CommandGroup {
+            correlation: ordo_commandlog::CorrelationId("cg_1".into()),
+            actor: ordo_commandlog::Actor::User("usr_1".into()),
+            commands: vec![ordo_commandlog::Command {
+                id: ordo_commandlog::CommandId("cmd_1".into()),
+                space: from.clone(),
+                entity: "vendors".into(),
+                row_id: "ven_1".into(),
+                kind: ordo_commandlog::CommandKind::Create,
+                before: None,
+                after: Some(ordo_commandlog::Image::new()),
+                at: Timestamp(1),
+            }],
+            owner_administration: false,
+            restored_unverified: false,
+            restore: None,
+            backfill: None,
+        })
+        .await
+        .expect("append");
+    let old = Ed25519Signer::from_seed("chk-old", &[1u8; 32]);
+    let new = Ed25519Signer::from_seed("chk-new", &[2u8; 32]).with_earlier(vec![old.verifier()]);
+    for signer in [&old, &new] {
+        undo::sign_checkpoint(&pool, &from, signer, Timestamp(2), &witness)
+            .await
+            .expect("signed");
+    }
+
+    let space = SpaceId(SRC_SPACE.to_string());
+    let schema = schema_of(&art.source);
+    let mut bundle = MemoryBundle::new();
+    export_space(
+        &pool,
+        &ExportRequest {
+            space: &space,
+            schema: &schema,
+            artifact: &art,
+            keys: &src_keys,
+            blobs: None,
+            sealed: SealedMode::Open,
+            correlation: "cg_key_change_export",
+        },
+        &mut bundle,
+    )
+    .await
+    .expect("exports");
+    let text = bundle.get("commandlog.jsonl").expect("a log");
+    let log: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1]["prev"], log[0]["hash"]);
+    assert_eq!(log[1]["actor"], "system:checkpoint");
+    let named = &log[1]["commands"][0];
+    assert_eq!(named["entity"], "$checkpoints", "{named}");
+    assert_eq!(named["after"]["signedBy"], "chk-old", "{named}");
+    let head = log[0]["hash"].as_str().unwrap();
+    assert!(
+        named.to_string().contains(&format!("1:{head}:2")),
+        "{named}"
+    );
+
+    let d = dest(
+        "ordo_imp_keychg_dst",
+        &art,
+        PROGRAM,
+        Arc::new(TestProvider::with_space(DST_SPACE)),
+    )
+    .await;
+    import_space(
+        &d.exec,
+        &d.request("moved", &art, 100),
+        &MemorySource::from(&bundle),
+    )
+    .await
+    .expect("imports");
+    let to = LogSpace(DST_SPACE.into());
+    let genesis = ordo_commandlog::ChainHash::GENESIS;
+    undo::verify(Db::Pool(&d.pool), &to, Anchor::Genesis, genesis)
+        .await
+        .expect("the imported log verifies");
+    assert!(d
+        .chain()
+        .await
+        .iter()
+        .all(|g| g.commands.iter().all(|c| c.entity != "$checkpoints")));
+    let witness = ordo_exec::witness::Witness::new(d.pool.clone());
+    undo::sign_checkpoint(&d.pool, &to, &new, Timestamp(3), &witness)
+        .await
+        .expect("and is signed");
+}

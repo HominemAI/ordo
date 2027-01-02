@@ -73,7 +73,8 @@ new_image=${NEW_IMAGE:?set NEW_IMAGE to the image to upgrade to}
 project=ordo-rehearse-live-copy
 cport=${COPY_PORT:-18381}
 dport=${DOOR_PORT:-18380}
-say() { printf '\n== %s\n' "$*"; }
+# shellcheck source=scripts/rehearse/lib.sh
+. "$(dirname "$0")/lib.sh"
 die() { echo "live-copy: $*" >&2; exit 1; }
 
 # ── the inputs ───────────────────────────────────────────────────────────
@@ -109,7 +110,6 @@ if [ "$rp_id" = localhost ]; then
   mode=localhost
   origin="http://localhost:$cport"
   door="http://127.0.0.1:$dport"
-  curl_to() { curl -s "$@"; }
 else
   mode=domain
   origin="$live_origin"
@@ -135,8 +135,7 @@ chmod 0444 "$work/secrets"/*
 dc() { docker compose -p "$project" --project-directory "$work" -f "$work/compose.yml" -f "$work/copy.yml" "$@"; }
 cleanup() {
   if [ "${KEEP:-0}" = 1 ]; then echo "kept: docker compose -p $project, files in $work"; return; fi
-  dc down -v --remove-orphans >/dev/null 2>&1 || true
-  rm -rf "$work"
+  remove_stack "$work"
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; dc logs --no-color ordo 2>&1 | tail -60 >&2; exit 1; }
@@ -180,6 +179,10 @@ EOF
   publish="[\"127.0.0.1:$cport:$cport\", \"127.0.0.1:$dport:$dport\"]"
 fi
 
+# ORDO_PG_SSLMODE is not set here, on purpose. Ordo refuses a Postgres without
+# TLS unless the deployment owner said so, and a live compose file that does
+# not say it is refused here as it would be live. Add it to the live file.
+#
 # The override: the image of the stage, no published ports but the
 # proxy's, every service on the internal network, and the database URL
 # files on a volume with the owner and mode the image expects.
@@ -248,23 +251,13 @@ restore() { # service dump
 restore deployment-db "$copy/deployment-db.sql"
 restore console-db "$copy/console-db.sql"
 
-sql() { # service database query -> one value
-  dc exec -T "$1" sh -c "psql -X -q -t -A -U \"\$POSTGRES_USER\" -d $2" <<<"$3" 2>/dev/null | head -1
-}
 deployment_db=$(dc exec -T deployment-db sh -c 'echo "$POSTGRES_DB"' | tr -d '\r')
 active() { sql deployment-db "$deployment_db" 'SELECT version FROM "$activations" ORDER BY seq DESC LIMIT 1'; }
 owners=$(sql console-db ordo_console 'SELECT count(*) FROM owner WHERE removed_at IS NULL')
 echo "the copy holds $owners live console owners; active program: $(active || echo none)"
 
 serves() { # what
-  for _ in $(seq 1 180); do
-    if curl_to -f "$origin/health/ready" 2>/dev/null | grep -q '"deployment":"ready"' \
-      && curl_to -f -o /dev/null "$door/health/ready" 2>/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  fail "$1: the console or the door did not answer ready"
+  stack_ready "$origin" "$door" || fail "$1: the console or the door did not answer ready"
 }
 
 ask_signin() { # where

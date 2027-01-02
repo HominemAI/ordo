@@ -259,9 +259,6 @@ jobs:
       - name: The Postgres service serves TLS
         run: bash scripts/ci-pg-service-tls.sh "${{ job.services.postgres.id }}"
 
-      - name: The compose file's Postgres servers serve TLS
-        run: bash scripts/ci-compose-pg-tls.sh
-
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GHCR
@@ -485,6 +482,9 @@ jobs:
           if grep -Eq "^(ordo-host|ordo-console|ordo-identity-service):" refuse.log; then
             echo "FAIL: a child started although the supervisor could not switch users"; exit 1
           fi
+
+      - name: "Smoke: the compose file, over data from a Postgres without TLS"
+        run: bash scripts/ci-compose-pg-tls.sh ordo:smoke
 
       - name: Build and push
         id: push

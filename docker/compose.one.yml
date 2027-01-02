@@ -39,38 +39,46 @@
 
 name: ordo-one
 
-# Each Postgres makes itself a certificate when its container is made, and
-# serves TLS with it, so Ordo's default (ORDO_PG_SSLMODE=require) holds here
-# with nothing to set. Nobody vouches for that certificate: for a Postgres
-# across a network, use one of your own and `verify-full`
-# (docs/deploying.md, "TLS to Postgres"). The image starts as root, and its
-# own entrypoint then switches to `postgres`, which must own the key.
+# Each Postgres makes itself a certificate at its first start, and serves TLS
+# with it, so Ordo's default (ORDO_PG_SSLMODE=require) holds here with nothing
+# to set. The certificate names the service (`hostname` below) and has a
+# volume of its own, so it stays when the container is made again, and a data
+# volume from before this block needs nothing. No authority issued it. To have
+# Ordo check it, or for a Postgres across a network: docs/deploying.md, "TLS
+# to Postgres". The image starts as root, and its own entrypoint then switches
+# to `postgres`, which must own the key.
 x-postgres-with-tls: &postgres-with-tls
   image: postgres:17
   entrypoint:
     - bash
     - -euc
     - |
-      tls=/var/lib/postgresql/tls
-      if [ ! -s "$$tls/server.crt" ]; then
-        install -d -o postgres -g postgres -m 0700 "$$tls"
-        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-          -subj "/CN=$$(hostname)" -keyout "$$tls/server.key" -out "$$tls/server.crt"
-        chown postgres:postgres "$$tls/server.key" "$$tls/server.crt"
-        chmod 0600 "$$tls/server.key"
+      cd /var/lib/postgresql/tls
+      if [ ! -s server.crt ]; then
+        install -d -o postgres -g postgres -m 0700 .
+        printf '%s\n' '[req]' distinguished_name=dn x509_extensions=ext '[dn]' '[ext]' \
+          basicConstraints=critical,CA:FALSE "subjectAltName=DNS:$$(hostname)" >cert.cnf
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config cert.cnf \
+          -subj "/CN=$$(hostname)" -keyout server.key -out new.crt
+        chown postgres:postgres server.key new.crt
+        chmod 0600 server.key
+        mv new.crt server.crt
       fi
       exec docker-entrypoint.sh postgres -c ssl=on \
-        -c ssl_cert_file="$$tls/server.crt" -c ssl_key_file="$$tls/server.key"
+        -c ssl_cert_file="$$PWD/server.crt" -c ssl_key_file="$$PWD/server.key"
 
 services:
   deployment-db:
     <<: *postgres-with-tls
+    hostname: deployment-db
     environment:
       POSTGRES_USER: ordo
       POSTGRES_DB: ordo
       POSTGRES_PASSWORD_FILE: /run/secrets/deployment-db-password
     secrets: [deployment-db-password]
-    volumes: [deployment-db:/var/lib/postgresql/data]
+    volumes:
+      - deployment-db:/var/lib/postgresql/data
+      - deployment-db-tls:/var/lib/postgresql/tls
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "ordo", "-d", "ordo"]
       interval: 5s
@@ -78,12 +86,15 @@ services:
 
   console-db:
     <<: *postgres-with-tls
+    hostname: console-db
     environment:
       POSTGRES_USER: console
       POSTGRES_DB: ordo_console
       POSTGRES_PASSWORD_FILE: /run/secrets/console-db-password
     secrets: [console-db-password]
-    volumes: [console-db:/var/lib/postgresql/data]
+    volumes:
+      - console-db:/var/lib/postgresql/data
+      - console-db-tls:/var/lib/postgresql/tls
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "console", "-d", "ordo_console"]
       interval: 5s
@@ -215,7 +226,9 @@ secrets:
 
 volumes:
   deployment-db:
+  deployment-db-tls:
   console-db:
+  console-db-tls:
   console-data:
   identity-data:
   supervisor-data:

@@ -505,7 +505,10 @@ server without TLS is refused, and you choose whether to allow it.
   container's value at each start. Change or remove the line and all 3
   change. They cannot be set on the deployment from the console.
 - `docker/compose.one.yml` sets neither. Its two Postgres make themselves a
-  certificate and serve TLS, so the default works there.
+  certificate and serve TLS, so the default works there. Each certificate
+  names its service and stays in a volume of its own. To have Ordo check them,
+  put both `server.crt` files (in `/var/lib/postgresql/tls` of each) in one
+  PEM file, mount it, and set `verify-full` with that file.
 - A tenant's database has no mode of its own. It takes the deployment's.
 - A Unix socket never uses TLS.
 - `prefer` tries once more without TLS when the handshake fails or the server
@@ -514,15 +517,18 @@ server without TLS is refused, and you choose whether to allow it.
   dials, or 4 when the password is read again from its file. `require` and
   above never log in without TLS.
 
-**What the refusal looks like.** When the server says it has no TLS, and the
-mode is `require`, Ordo asks it once whether it would take the connection
-without, and says what it answered:
+**What the refusal looks like.** When the server says it has no TLS, the mode
+is `require` and no root certificate is set, Ordo asks it once whether it
+would take the connection without, and says what it answered:
 
 ```
 TLS to the database at db.internal:5432: the server offers no TLS, and the
-mode is require (ORDO_PG_SSLMODE is unset). Turn TLS on at the server. The
-server accepts connections without TLS. To allow that, set
-ORDO_PG_SSLMODE=prefer
+mode is require (ORDO_PG_SSLMODE is unset). Turn TLS on at the server.
+Someone between Ordo and the server can also cause this answer. To be sure
+who the server is, set ORDO_PG_SSLMODE=verify-full, and ORDO_PG_SSLROOTCERT
+to the PEM file of the certificate authority it uses. The server accepts
+connections without TLS. To allow that, set ORDO_PG_SSLMODE=prefer. These
+are set in the environment Ordo starts with: in a container, the container's
 ```
 
 - When the mode came from a connection string, it names that setting:
@@ -531,12 +537,14 @@ ORDO_PG_SSLMODE=prefer
   `The server did not answer without TLS either:` and the cause.
 - The question names the user and the database in plain text, because
   `pg_hba.conf` decides by both. It sends no password and runs nothing. A
-  definite answer is kept until Ordo restarts. When there was none, Ordo asks
-  again after 60 seconds.
+  definite answer is kept, and when there was none Ordo asks again after 60
+  seconds. It asks about at most 64 databases in 60 seconds. Another is
+  refused without the question, and the refusal says so.
 - **Ordo sends nothing in plain text in any other case**: after a handshake
-  that failed, after a certificate that did not verify, and under `verify-ca`
-  and `verify-full`. The refusal then says what to check: the certificate,
-  the file in `ORDO_PG_SSLROOTCERT`, or the host's name.
+  that failed, after a certificate that did not verify, and wherever a
+  certificate is checked (`verify-ca`, `verify-full`, and `require` with
+  `ORDO_PG_SSLROOTCERT`). The refusal then says what to check: the
+  certificate, the file in `ORDO_PG_SSLROOTCERT`, or the host's name.
 - If this server had TLS before, find out why it stopped before you allow
   `prefer`. Someone between Ordo and the server can cause the same refusal.
 
@@ -582,9 +590,9 @@ logged, nor a host whose every address is loopback.
   - turn TLS on at your Postgres (`ssl = on`, with a certificate and key). A
     managed Postgres has it on already, and then nothing needs setting.
   - set `ORDO_PG_SSLMODE=prefer`, where the network between is your own.
-- **You run `docker/compose.one.yml`, or a copy of it**: take the new file's
-  `x-postgres-with-tls` block and the two services that use it. The data
-  volumes are not touched.
+- **You keep an older `docker/compose.one.yml`**: the new image refuses its two
+  Postgres. Take the new file (your data volumes stay as they are), or set
+  `ORDO_PG_SSLMODE: prefer` under `environment` of the `ordo` service.
 - This holds for the deployment's database, each tenant's server, the
   console's and the identity service's. A tenant's own server takes the
   deployment's mode too: one server without TLS needs `prefer` for all.

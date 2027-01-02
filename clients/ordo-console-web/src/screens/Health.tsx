@@ -1,13 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
 import { ConsoleCallError, explain, get, ready, SIGNED_OUT, type DoorOnly, type Ready, type Runtime } from '../api';
 import { Jobs, type JobsHealth } from './Jobs';
-import { LogLines, StatusFacts } from './runtimeParts';
+import { LogLines, StatusFacts, when } from './runtimeParts';
 
 interface Warning {
   setting: string;
   value: string;
   since: string;
   message: string;
+}
+
+/** The identity service's keys that the door or the console checks tokens with (ordo-identity-keys, health.rs). */
+interface KeySet {
+  keys: number;
+  /** How many times the service made or retired a key. Null from an older release of it. */
+  changes: number | null;
+  /** Null until the service confirmed the keys since the process started. */
+  age_secs: number | null;
+  last_check_worked_at: number | null;
+  /** When the copy in use until then was stored. */
+  stored_copy_from: number | null;
+  last_error: { class: string; at: number } | null;
+}
+
+/** What the console says of itself. */
+interface OwnHealth {
+  identity_keys: KeySet;
+  warnings: Warning[];
 }
 
 /** Health from the deployment's door (docs/plan-console.md 4.1). */
@@ -21,12 +40,43 @@ interface DoorHealth {
      * service's keys when the door has not had them confirmed for too long.
      */
     warnings?: Warning[];
+    identity_keys?: KeySet | null;
     error?: string;
     message?: string;
   };
   deploy: { nodes?: unknown[]; error?: string; message?: string };
-  /** What the console says of itself: the keys it checks tokens with. */
-  console?: { warnings?: Warning[] };
+}
+
+function KeyFacts(props: { set: KeySet }) {
+  const k = props.set;
+  const error = k.last_error;
+  return (
+    <>
+      <dt>Identity service's keys</dt>
+      <dd>
+        {k.keys} held
+        {k.changes !== null && `, ${k.changes} made or retired so far`}
+      </dd>
+      <dt>Keys last confirmed</dt>
+      <dd>
+        {k.last_check_worked_at !== null
+          ? `${when(k.last_check_worked_at)} (${k.age_secs ?? 0} s ago)`
+          : k.stored_copy_from !== null
+            ? `Not since it started. The stored copy is from ${when(k.stored_copy_from)}`
+            : 'Never'}
+      </dd>
+      {error && (k.last_check_worked_at === null || error.at > k.last_check_worked_at) && (
+        <>
+          <dt>Last check of the keys</dt>
+          <dd>
+            <span className="error">
+              Failed ({error.class}), {when(error.at)}
+            </span>
+          </dd>
+        </>
+      )}
+    </>
+  );
 }
 
 function Warnings(props: { label: string; warnings: Warning[] | undefined }) {
@@ -65,6 +115,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
   const [door, setDoor] = useState<DoorHealth | null>(null);
   const [doorNote, setDoorNote] = useState<string | null>(null);
   const [console_, setConsole] = useState<Ready | null>(null);
+  const [own, setOwn] = useState<OwnHealth | null>(null);
   const [error, setError] = useState<string | null>(null);
   const signedOut = useRef(props.onSignedOut);
   signedOut.current = props.onSignedOut;
@@ -74,14 +125,16 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
     let timer: number | undefined;
     const tick = async () => {
       try {
-        const [r, h, d] = await Promise.all([
+        const [r, h, d, o] = await Promise.all([
           get<Runtime | DoorOnly>('runtime'),
           ready().catch(() => null),
           get<DoorHealth>('door/health').catch((e: unknown) => e),
+          get<OwnHealth>('health').catch(() => null),
         ]);
         if (!live) return;
         setRuntime(r);
         setConsole(h);
+        setOwn(o);
         if (d instanceof ConsoleCallError) {
           if (SIGNED_OUT.has(d.code)) throw d;
           setDoor(null);
@@ -165,6 +218,7 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
                 </dd>
               </>
             )}
+            {door.deep.identity_keys && <KeyFacts set={door.deep.identity_keys} />}
             <dt>Nodes</dt>
             <dd>{door.deploy.error ? <span className="error">{door.deploy.message}</span> : (door.deploy.nodes?.length ?? 0)}</dd>
           </dl>
@@ -172,14 +226,19 @@ export function Health(props: { onSignedOut: () => void; onRuntime: () => void; 
         </>
       )}
       {door && <Jobs health={door.deep} />}
+      {(console_ || own) && <h2>The console</h2>}
       {console_ && (
+        <p>
+          Its database is {console_.consoleDatabase === 'ok' ? 'reachable' : 'unreachable'}. The console keeps
+          answering while the deployment is down.
+        </p>
+      )}
+      {own && (
         <>
-          <h2>The console</h2>
-          <p>
-            Its database is {console_.consoleDatabase === 'ok' ? 'reachable' : 'unreachable'}. The console keeps
-            answering while the deployment is down.
-          </p>
-          <Warnings label="Warnings from the console" warnings={door?.console?.warnings} />
+          <dl className="facts" aria-label="The console">
+            <KeyFacts set={own.identity_keys} />
+          </dl>
+          <Warnings label="Warnings from the console" warnings={own.warnings} />
         </>
       )}
     </section>

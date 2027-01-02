@@ -151,21 +151,30 @@ async fn an_old_key_set_is_on_deep_health_and_not_on_readiness() {
     keys.boot().await.expect_err("the service is down");
 
     let (platform, _) = platform_over("ordo_health_old_keys", FIXTURE).await;
+    let no_service = platform_router(platform.clone());
     let app = platform_router(platform.with_identity_keys(Some(keys.clone())));
     let deep = || get_path(app.clone(), "/health/deep", Some("owner"));
     let (_, body) = deep().await;
-    assert_eq!(body["identity_keys"]["age_secs"], 30, "{body}");
+    // Not checked since the door started: the copy's time is no age.
+    assert_eq!(body["identity_keys"]["age_secs"], Value::Null, "{body}");
+    assert_eq!(body["identity_keys"]["stored_copy_from"], READ);
     assert_eq!(body["identity_keys"]["keys"], 1);
+    assert_eq!(body["identity_keys"]["service"], "http://127.0.0.1:9");
     assert_eq!(body["identity_keys"]["last_error"]["class"], "retryable");
-    assert_eq!(body["warnings"], json!([]));
+    let (_, without) = get_path(no_service, "/health/deep", Some("owner")).await;
+    assert_eq!(without["warnings"], json!([]));
 
     now.store(READ + 86_400, Ordering::SeqCst);
     let (status, body) = deep().await;
-    assert_eq!((status, &body["status"]), (200, &json!("degraded")));
+    // A warning colours no status: it is what it is with no identity service.
+    assert_eq!((status, &body["status"]), (200, &without["status"]));
     let warning = &body["warnings"][0];
     assert_eq!(warning["setting"], "ORDO_IDENTITY_KEY_AGE_WARN_SECS");
     let said = warning["message"].as_str().unwrap();
-    assert!(said.contains("86400 s ago"), "{said}");
+    assert!(
+        said.contains("since it started") && said.contains("from 1970-01-12 13:46 UTC"),
+        "{said}"
+    );
     assert_eq!(keys.held_keys(), 1, "and it verifies on");
 
     let (status, body) = get_ready(app.clone()).await;

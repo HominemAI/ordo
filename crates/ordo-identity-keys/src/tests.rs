@@ -594,12 +594,105 @@ async fn health_says_how_old_the_set_is_and_warns_past_the_setting() {
     let w = c.health().warning().expect("past it");
     assert_eq!(w["setting"], "TEST_AGE_WARN");
     let said = w["message"].as_str().unwrap();
-    assert!(said.contains("61 s ago") && said.contains("busy"), "{said}");
+    assert!(
+        said.contains("at 1970-01-01 00:16 UTC (last error: busy)"),
+        "{said}"
+    );
     assert!(has(&c, 1), "and it goes on with the set");
 
     s.state().down = false;
     c.check().await.unwrap();
     assert!(c.health().warning().is_none());
+}
+
+/// Any number may come in the header. One past the clock's range once
+/// panicked, and a follower that is gone never learns of a retired key.
+#[tokio::test]
+async fn a_wait_past_the_clocks_range_is_an_error_and_the_checks_go_on() {
+    let s = Service::start(&[1, 2], Tags::Kept).await;
+    let c = s.client(NEVER);
+    c.refresh().await.unwrap();
+    {
+        let mut state = s.state();
+        state.down = true;
+        state.retry_after = Some(u64::MAX);
+        state.answered.clear();
+    }
+    c.check().await.unwrap_err();
+    assert_eq!(s.state().answered, [503]);
+    let c = follow(c);
+    until("more checks", || s.state().answered.len() > 3).await;
+    {
+        let mut state = s.state();
+        state.down = false;
+        state.seeds = vec![2];
+    }
+    until("the retired key is gone", || !has(&c, 1)).await;
+    // Nor do the largest numbers a mark can have.
+    let most = Mark::parse(&format!("{0} {0}", u64::MAX)).unwrap();
+    assert!(!most.behind(most, u64::MAX));
+}
+
+/// Whatever breaks the following, it begins again.
+#[tokio::test]
+async fn a_panic_does_not_end_the_following() {
+    let s = Service::start(&[1, 2], Tags::Kept).await;
+    let broken = Arc::new(AtomicBool::new(false));
+    let breaks = broken.clone();
+    let now: Now = Arc::new(move || {
+        assert!(!breaks.swap(false, Ordering::SeqCst), "a broken clock");
+        1
+    });
+    let c = KeySetClient::new("test", DoorUrl::parse(&s.1).unwrap(), limits(), now);
+    c.refresh().await.unwrap();
+    let c = follow(c);
+    broken.store(true, Ordering::SeqCst);
+    // Asking for the health reads the clock too.
+    until("the panic", || !broken.load(Ordering::SeqCst)).await;
+    until("it shows", || {
+        c.health().json()["last_error"]["class"] == "broken"
+    })
+    .await;
+    s.state().seeds = vec![2];
+    until("the retired key is gone", || !has(&c, 1)).await;
+}
+
+#[tokio::test]
+async fn a_request_does_not_wait_out_a_long_retry_after() {
+    let s = Service::start(&[1], Tags::Kept).await;
+    let c = s.client(NEVER);
+    {
+        let mut state = s.state();
+        state.down = true;
+        state.retry_after = Some(1);
+    }
+    let begun = tokio::time::Instant::now();
+    c.prepare(&token(1)).await;
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert_eq!(s.state().answered, [503]);
+}
+
+#[tokio::test]
+async fn a_stored_copy_has_no_age_until_the_service_confirms_it() {
+    let s = Service::start(&[1], Tags::Kept).await;
+    let c = s.client(NEVER);
+    c.hold_copy(&set_of(&[1]), 86_400);
+    let h = c.health();
+    assert_eq!(h.json()["age_secs"], Value::Null);
+    assert_eq!(h.json()["stored_copy_from"], 86_400);
+    let said = h.warning().unwrap()["message"].to_string();
+    assert!(
+        said.contains("since it started; the stored copy is from 1970-01-02 00:00 UTC"),
+        "{said}"
+    );
+    assert!(said.contains(&s.1));
+    let h = h.without_address();
+    assert!(!h.json().to_string().contains(&s.1));
+    assert!(!h.warning().unwrap().to_string().contains(&s.1));
+    c.refresh().await.unwrap();
+    let h = c.health();
+    assert!(h.warning().is_none());
+    assert_eq!(h.json()["stored_copy_from"], Value::Null);
 }
 
 #[test]

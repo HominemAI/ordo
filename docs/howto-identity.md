@@ -312,9 +312,10 @@ accepting a retired key with no limit.
 **To see a door that is cut off**, look at `identity_keys` on its
 `/health/deep`: `age_secs` is how long ago the service last confirmed the keys,
 and `last_error` the class of the last failure. Past 60 s
-(`ORDO_IDENTITY_KEY_AGE_WARN_SECS`) the status is `degraded` and `warnings`
-says so. Each replica of the door answers for itself. The console says the same
-of its own keys on its Health screen
+(`ORDO_IDENTITY_KEY_AGE_WARN_SECS`) `warnings` says so; `status` stays as it
+was. A door that has not reached the service since it started has no age:
+`stored_copy_from` is when the copy it uses was written. Each replica of the
+door answers for itself. The console shows its own keys on its Health screen
 (`ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS`). Neither leaves traffic for it:
 they serve on with the keys they hold.
 
@@ -328,8 +329,11 @@ A replica that is behind cannot take a door back to a retired key. Each answer
 counts the changes the keys had (the header `ordo-key-set`). A door that gets a
 lower count than it holds keeps its set and asks again after a moment (50 ms,
 then twice as long each time), or after the `Retry-After` of a busy service,
-within the 5 s. After you restore the service's database from a backup, the
-count may be lower for good. A door takes the restored keys once the service
+within the 5 s. A sign-in that names an unknown key waits 250 ms between tries
+at most, all together, and leaves a longer wait to the next check.
+
+After you restore the service's database from a backup, the count may be lower
+for good. A door takes the restored keys once the service
 read them more than 60 s after the set the door holds
 (`ORDO_IDENTITY_KEY_RESTORED_SECS` on the door,
 `ORDO_CONSOLE_IDENTITY_KEY_RESTORED_SECS` on the console). With the defaults

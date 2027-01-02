@@ -1689,6 +1689,7 @@ dependencies = [
  "ordo-env",
  "ordo-fault",
  "ordo-identity",
+ "ordo-schema",
  "serde_json",
  "tokio",
 ]

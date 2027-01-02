@@ -94,3 +94,56 @@ test('a job that works again is no longer listed, and its last failure stays', a
   await page.getByText('node-2: 4 jobs, none keeps failing').click();
   await expect(on('node-2').getByRole('row', { name: /Sends mail/ })).toContainText(WHY);
 });
+
+test('the keys of the identity service show for the door and for the console', async () => {
+  for (const who of ["The deployment's door", 'The console']) {
+    const facts = page.getByLabel(who, { exact: true });
+    await expect(facts).toContainText(/Identity service's keys\s*\d+ held, \d+ made or retired so far/);
+    await expect(facts).toContainText(/Keys last confirmed.*\(\d+ s ago\)/);
+  }
+  await expect(page.getByRole('status', { name: 'Warnings from the console' })).toHaveCount(0);
+  await fits(page);
+});
+
+test("the console's own keys show while its call to the door fails", async () => {
+  await page.route('**/api/door/health', (route) =>
+    route.fulfill({
+      status: 502,
+      json: { error: 'deployment_not_answering', message: 'The deployment does not answer.' },
+    }),
+  );
+  // A service that has been down since the console started (ordo-identity-keys, health.rs).
+  await page.route('**/api/health', (route) =>
+    route.fulfill({
+      json: {
+        identity_keys: {
+          keys: 2,
+          changes: 3,
+          age_secs: null,
+          last_check_worked_at: null,
+          stored_copy_from: 1_700_000_000,
+          last_error: { class: 'retryable', at: 1_700_000_100 },
+        },
+        warnings: [
+          {
+            setting: 'ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS',
+            value: '60',
+            since: '2023-11-14 22:13 UTC',
+            message: 'ordo-console has not confirmed its keys with the identity service since it started.',
+          },
+        ],
+      },
+    }),
+  );
+  const facts = page.getByLabel('The console', { exact: true });
+  await expect(facts).toContainText('Not since it started. The stored copy is from', { timeout: 20_000 });
+  await expect(facts).toContainText('2 held, 3 made or retired so far');
+  await expect(facts).toContainText('Failed (retryable)');
+  await expect(page.getByLabel("The deployment's door", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('status', { name: 'Warnings from the console' })).toContainText(
+    'has not confirmed its keys',
+  );
+  await page.unroute('**/api/door/health');
+  await page.unroute('**/api/health');
+  await expect(facts).toContainText(/Keys last confirmed.*\(\d+ s ago\)/, { timeout: 20_000 });
+});

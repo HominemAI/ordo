@@ -1007,13 +1007,7 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
     // It serves on by design, so this too is nothing on `/health/ready`.
     let key_set = state.identity_keys.as_ref().and_then(|k| k.health());
     let old_keys = key_set.as_ref().and_then(|k| k.warning());
-    let healthy = db_ok
-        && epoch.is_some()
-        && audit_ok
-        && setup_ok
-        && busy.is_none()
-        && jobs_ok
-        && old_keys.is_none();
+    let healthy = db_ok && epoch.is_some() && audit_ok && setup_ok && busy.is_none() && jobs_ok;
     (
         StatusCode::OK,
         Json(json!({
@@ -1036,7 +1030,8 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
             // running deployment still sets, each naming the setting and
             // the fix. It does not colour the status: the deployment
             // serves correctly, and the ruling is that it keeps serving.
-            // And the identity service's keys past their age, which does.
+            // So do the identity service's keys past their age: an outage
+            // of it would turn every replica at once.
             "warnings": state
                 .warnings
                 .iter()

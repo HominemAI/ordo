@@ -475,19 +475,24 @@ async fn a_retired_key_is_refused_within_the_consoles_check() {
 async fn the_health_screen_warns_of_an_old_key_set() {
     let h = boot("old_keys").await;
     let t = h.person(Some(0));
-    let a = h.get("door/health", Some(&t)).await;
+    let a = h.get("health", Some(&t)).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
-    assert_eq!(a.body["console"]["identity_keys"]["keys"], 1);
-    assert_eq!(a.body["console"]["warnings"], json!([]));
+    assert_eq!(a.body["identity_keys"]["keys"], 1);
+    assert_eq!(a.body["warnings"], json!([]));
 
     h.clock.advance(61);
-    let a = h.get("door/health", Some(&t)).await;
+    let a = h.get("health", Some(&t)).await;
     assert_eq!(a.status, StatusCode::OK, "still signed in: {}", a.body);
-    assert_eq!(a.body["console"]["identity_keys"]["age_secs"], 61);
+    assert_eq!(a.body["identity_keys"]["age_secs"], 61);
     assert_eq!(
-        a.body["console"]["warnings"][0]["setting"],
+        a.body["warnings"][0]["setting"],
         "ORDO_CONSOLE_IDENTITY_KEY_AGE_WARN_SECS"
     );
+    // Anyone signed in reads it, so it does not say where the service is.
+    let said = a.body.to_string();
+    assert!(!said.contains("http"), "{said}");
+    let a = h.get("health", None).await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test(flavor = "multi_thread")]

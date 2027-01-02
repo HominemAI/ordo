@@ -915,6 +915,14 @@
     {
       "kind": "route-candidate",
       "file": "crates/ordo-console/src/server.rs",
+      "expression": "\"/d/{handle}/api/health\", get(own_health_route)",
+      "path": "\"/d/{handle}/api/health\"",
+      "handler": "get(own_health_route)",
+      "id": "crates/ordo-console/src/server.rs:route-candidate:\"/d/{handle}/api/health\", get(own_health_route)"
+    },
+    {
+      "kind": "route-candidate",
+      "file": "crates/ordo-console/src/server.rs",
       "expression": "&base, axum::routing::any(identity_passthrough)",
       "path": "&base",
       "handler": "axum::routing::any(identity_passthrough)",

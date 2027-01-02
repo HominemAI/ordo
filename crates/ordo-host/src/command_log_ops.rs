@@ -453,13 +453,15 @@ impl CommandLogOps {
         Ok(floor_json(&floor, &policy))
     }
 
-    /// What the server still needs an earlier key for: for each log 1 row with
-    /// `state`, then a page of what was found, each row with the `after` that
+    /// What the server still needs an earlier key for: on the first page 1 row
+    /// with `state` for each log, then a page of what was found, each row with the `after` that
     /// asks for the next page.
     ///
     /// It answers with what the looks kept ([`key_needs`](crate::key_needs)),
-    /// so its cost is that of a page whatever the number of tenants. `$fresh`
-    /// looks now, at 1 tenant.
+    /// and opens no tenant's database. The first page counts the databases
+    /// that were not looked at, which reads the list of them. A later page
+    /// costs its rows, and has a `state` only where the keys changed since.
+    /// `$fresh` looks now, at 1 tenant.
     async fn checkpoint_keys(&self, bound: &BoundParams) -> Result<Vec<Value>, ExecError> {
         let tenant = Some(given(bound, "tenant")).filter(|t| !t.is_empty());
         let fresh = bound.0.get("fresh").and_then(Value::as_bool) == Some(true);
@@ -493,6 +495,10 @@ impl CommandLogOps {
             let (reach, found) = kept(&self.control, log, keys, page)
                 .await
                 .map_err(crate::op_store_unavailable)?;
+            rows.extend(found);
+            let Some(reach) = reach else {
+                continue;
+            };
             let (state, looked, left) = match reach {
                 Reach::NothingListed if !listed => ("nothingListed", None, None),
                 // No current key is named, so nobody looks.
@@ -505,7 +511,6 @@ impl CommandLogOps {
                 "log": log.word(), "state": state, "lookedAt": looked, "left": left,
                 "setting": log.setting(),
             }));
-            rows.extend(found);
         }
         // Both logs in one order, so that one `after` stands for the page.
         rows.sort_by_key(|(seq, _)| *seq);

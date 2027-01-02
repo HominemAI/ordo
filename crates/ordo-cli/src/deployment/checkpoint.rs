@@ -113,8 +113,12 @@ async fn checkpoint_keys(flags: Flags) -> Outcome {
         };
         let last = page.iter().rev().find_map(|row| row["after"].as_str());
         let last = last.map(String::from);
-        // What each page says of the logs' state is the same: the last stands.
-        rows.retain(|row| row["state"].is_null());
+        // The first page says how each log stands, and a later one only where
+        // that changed: the last word stands.
+        rows.retain(|row| {
+            let same = |p: &serde_json::Value| p["state"].is_string() && p["log"] == row["log"];
+            row["state"].is_null() || !page.iter().any(same)
+        });
         rows.extend(page);
         match last {
             Some(after) => params["after"] = after.into(),

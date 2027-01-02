@@ -2391,17 +2391,17 @@ pub struct Recorded {
     /// history resumed at. `false` when there is no sink, which is most
     /// deployments.
     pub cursor_reset: bool,
-    /// Whether the control database could be told to have the log looked at
-    /// again for an earlier signing key (`key_looks::look_again`). If not, that
-    /// waits for the next look.
-    pub looked_again: bool,
+    /// Whether the log's database was marked to be looked at again for an
+    /// earlier signing key (`key_looks::look_again`): `false` when no look at
+    /// it was kept, `None` when the control database did not answer.
+    pub looked_again: Option<bool>,
 }
 
-async fn look_again(witness: &crate::witness::Witness, space: &SpaceId) -> bool {
+async fn look_again(witness: &crate::witness::Witness, space: &SpaceId) -> Option<bool> {
     let space = ordo_crypto::SpaceId(space.0.clone());
     crate::key_looks::look_again(witness.pool(), &space)
         .await
-        .is_ok()
+        .ok()
 }
 
 /// Where a defaulted `pre_restore_head` came from. Printed, because "the

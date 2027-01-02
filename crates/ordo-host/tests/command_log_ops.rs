@@ -637,7 +637,10 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
         "{first:?}"
     );
     let (reach, _) = kept(&pool, Log::Command, Some(&keys), all).await.unwrap();
-    assert!(matches!(reach, Reach::Underway { left: 1.. }), "{reach:?}");
+    assert!(
+        matches!(reach, Some(Reach::Underway { left: 1.. })),
+        "{reach:?}"
+    );
 
     let rest = round(0, NOW + 5, 60_000).await;
     assert!(!rest.stopped && !rest.more, "{rest:?}");
@@ -648,20 +651,20 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
     assert_eq!(round(0, NOW + 6, 60_000).await.looked, 0);
 
     let (reach, found) = kept(&pool, Log::Command, Some(&keys), all).await.unwrap();
-    assert!(matches!(reach, Reach::Complete { .. }), "{reach:?}");
+    assert!(matches!(reach, Some(Reach::Complete { .. })), "{reach:?}");
     assert_eq!(found.len(), 50);
     let next = Page {
         after: found[49].0,
         ..all
     };
-    let (_, found) = kept(&pool, Log::Command, Some(&keys), next).await.unwrap();
-    assert_eq!(found.len(), 11);
+    let (reach, found) = kept(&pool, Log::Command, Some(&keys), next).await.unwrap();
+    assert_eq!((reach, found.len()), (None, 11), "the first page said it");
     let one = Page {
         space: Some("spc_7"),
         ..all
     };
     let (reach, found) = kept(&pool, Log::Command, Some(&keys), one).await.unwrap();
-    assert!(matches!(reach, Reach::Complete { .. }), "{reach:?}");
+    assert!(matches!(reach, Some(Reach::Complete { .. })), "{reach:?}");
     assert!(found.is_empty(), "its own log needs none: {found:?}");
 
     // A tenant attached since has no row yet, and is one left to look at.
@@ -682,6 +685,7 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
                 .await
                 .unwrap()
                 .0
+                .expect("a first page")
         }
     };
     let left = |left: u64| Reach::Underway { left };
@@ -696,9 +700,8 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
     // A recorded restore has the tenant's database looked at at once, and the
     // report is not clean until it was.
     let spc_7 = ordo_crypto::SpaceId("spc_7".into());
-    ordo_exec::key_looks::look_again(&pool, &spc_7)
-        .await
-        .unwrap();
+    let marked = ordo_exec::key_looks::look_again(&pool, &spc_7).await;
+    assert!(marked.unwrap());
     assert_eq!(reached(Some("spc_7"), keys.clone()).await, left(1));
     let recorded = undo::record_restore(
         &pool,
@@ -714,7 +717,7 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
     )
     .await
     .expect("recorded");
-    assert!(recorded.looked_again);
+    assert_eq!(recorded.looked_again, Some(true));
     assert_eq!(reached(None, keys.clone()).await, left(2));
     let stopped = reached(None, new.verifier()).await;
     assert_eq!(stopped, Reach::Stopped { left: 2 }, "no earlier key listed");
@@ -730,5 +733,5 @@ async fn the_looks_go_on_where_they_stopped_and_the_report_says_how_far_they_are
         Ed25519Signer::from_seed("chk-older", &[3u8; 32]).verifier(),
     ]);
     let (reach, found) = kept(&pool, Log::Command, Some(&more), all).await.unwrap();
-    assert_eq!((reach, found.len()), (Reach::Never, 0));
+    assert_eq!((reach, found.len()), (Some(Reach::Never), 0));
 }

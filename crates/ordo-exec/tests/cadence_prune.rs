@@ -1201,23 +1201,33 @@ async fn alone(counting: &Pool) {
 }
 
 /// Rows of `$commandlog` that `work` reads, on connections of its own.
-/// `counting` has 1 connection.
+/// `counting` has 1 connection. What it reads of the checkpoints, here and in
+/// the witness, is printed: it grows with their number.
 async fn log_rows_read<F: std::future::Future<Output = ()>>(
-    db: &str,
+    (db, what): (&str, &str),
     counting: &Pool,
     work: impl FnOnce(Pool) -> F,
 ) -> i64 {
     let count = || async {
         let sql = "SELECT seq_tup_read + coalesce(idx_tup_fetch, 0) FROM pg_stat_user_tables \
-                   WHERE relname = '$commandlog'";
+                   WHERE relname IN ('$commandlog', '$checkpoints', '$chainwitness') \
+                   ORDER BY relname COLLATE \"C\" DESC";
         let rows = counting.rows(sql).await.unwrap();
-        rows[0][0].as_ref().unwrap().parse::<i64>().unwrap()
+        let n = |i: usize| rows[i][0].as_ref().unwrap().parse::<i64>().unwrap();
+        [n(0), n(1), n(2)]
     };
     alone(counting).await;
     let before = count().await;
     work(without_ddl(db, 4).await).await;
     alone(counting).await;
-    count().await - before
+    let after = count().await;
+    let read = |i: usize| after[i] - before[i];
+    println!(
+        "{what}: {} $checkpoints, {} $chainwitness",
+        read(1),
+        read(2)
+    );
+    read(0)
 }
 
 /// What a signature reads depends on the entries since the last one, and not
@@ -1225,19 +1235,36 @@ async fn log_rows_read<F: std::future::Future<Output = ()>>(
 /// changed, and the look for what still needs the earlier key.
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_reads_the_entries_since_the_last_signature_and_not_the_log() {
-    const DB: &str = "ordo_5f_signing_reads";
+    signing_reads("ordo_5f_signing_reads", 1).await;
+}
+
+/// The same with 300 checkpoints stored. What a checkpoint reads grows with
+/// them today (`undo::continuity`), so that is printed and not asserted:
+/// 624 entries, 304 checkpoints and 301 witness rows on 2027-01-01.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attestation_reads_no_more_where_many_checkpoints_are_stored() {
+    signing_reads("ordo_5f_signing_reads_many", 300).await;
+}
+
+async fn signing_reads(db: &str, checkpoints: usize) {
     const LONG: usize = 4_000;
-    let pool = fresh(DB).await;
+    let pool = fresh(db).await;
     let old = signer();
     let witness = Witness::new(pool.clone());
     let tx = pool.begin().await.unwrap();
-    for n in 0..LONG {
+    for n in 0..LONG - checkpoints {
         tx.append_group(&group_at(n, 1_000)).await.unwrap();
     }
     tx.commit().await.unwrap();
-    undo::sign_checkpoint(&pool, &space(), &old, Timestamp(1_000), &witness)
-        .await
-        .unwrap();
+    // The last checkpoint is at the end.
+    for n in LONG - checkpoints..LONG {
+        let tx = pool.begin().await.unwrap();
+        tx.append_group(&group_at(n, 1_000)).await.unwrap();
+        tx.commit().await.unwrap();
+        undo::sign_checkpoint(&pool, &space(), &old, Timestamp(1_000), &witness)
+            .await
+            .unwrap();
+    }
     for n in LONG..LONG + 10 {
         let tx = pool.begin().await.unwrap();
         tx.append_group(&group_at(n, 1_001)).await.unwrap();
@@ -1245,25 +1272,25 @@ async fn signing_reads_the_entries_since_the_last_signature_and_not_the_log() {
     }
     pool.rows("VACUUM ANALYZE").await.unwrap();
     drop((pool, witness));
-    let pool = without_ddl(DB, 1).await;
+    let pool = without_ddl(db, 1).await;
 
     let new = || Ed25519Signer::from_seed("chain-key-2027", &[12u8; 32]);
     let both = || new().with_earlier(vec![old.verifier()]);
-    let attested = log_rows_read(DB, &pool, |pool| async move {
+    let attested = log_rows_read((db, "attest"), &pool, |pool| async move {
         let policy = LogPolicy::DEFAULT;
         let now = Timestamp(2_000_000);
         let done = cadence::attest_due(&pool, &space(), &both(), &policy, now).await;
         assert!(matches!(done.unwrap(), Attested::Signed(_)));
     });
     let attested = attested.await;
-    let signed = log_rows_read(DB, &pool, |pool| async move {
+    let signed = log_rows_read((db, "sign"), &pool, |pool| async move {
         let witness = Witness::new(pool.clone());
         undo::sign_checkpoint(&pool, &space(), &both(), Timestamp(2_000_001), &witness)
             .await
             .unwrap();
     });
     let signed = signed.await;
-    let looked = log_rows_read(DB, &pool, |pool| async move {
+    let looked = log_rows_read((db, "look"), &pool, |pool| async move {
         let (db, keys) = (Db::Pool(&pool), both().verifier());
         assert_eq!(undo::signed_spaces(db).await.unwrap(), [space()]);
         let needs = undo::checkpoints_needing_another_key(db, &space(), Some(&keys)).await;
@@ -1272,7 +1299,12 @@ async fn signing_reads_the_entries_since_the_last_signature_and_not_the_log() {
     });
     let looked = looked.await;
     for (what, rows) in [("attest", attested), ("sign", signed), ("look", looked)] {
-        assert!(0 < rows && rows < 200, "{what} read {rows} rows of {LONG}");
+        println!("{what}: {rows} $commandlog");
+        let grows = what == "sign" && checkpoints > 1;
+        assert!(
+            0 < rows && (rows < 200 || grows),
+            "{what} read {rows} rows of {LONG}"
+        );
     }
     // Each of the 10 entries once, and a few for the heads.
     assert!(attested < 20, "the attestation read {attested} rows for 10");

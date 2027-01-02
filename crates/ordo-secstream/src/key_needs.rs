@@ -752,25 +752,71 @@ pub enum Reach {
 pub struct Page<'a> {
     /// The findings after this one.
     pub after: i64,
+    /// 0 is for how far the looks are, without a finding.
     pub limit: u32,
     /// One space's, and how far the look at its database is.
     pub space: Option<&'a str>,
 }
 
+/// How far the looks at the databases in `places` are, of the log `word`, and
+/// of the `tenants` those attached since the last listing. Without an earlier
+/// key listed nobody looks at a new one, and what it holds was signed by the
+/// current key.
+async fn reach(
+    control: &Pool,
+    word: &str,
+    keys: &CheckpointVerifier,
+    places: &str,
+    tenants: &str,
+) -> Result<Reach, PoolError> {
+    let unlisted = match keys.has_earlier() {
+        true => format!(
+            "(SELECT count(*) FROM (SELECT DISTINCT {PLACE} AS \"place\" FROM \"$spacedb\" {tenants}) s \
+              WHERE NOT EXISTS (SELECT 1 FROM \"$keylooks\" l \
+                                WHERE l.\"log\" = {word} AND l.\"place\" = s.\"place\"))"
+        ),
+        false => "0".to_string(),
+    };
+    let rows = control
+        .rows(&format!(
+            "SELECT (SELECT count(*) FROM \"$keylooks\" WHERE \"log\" = {word} {places} \
+                     AND \"looked\" IS NULL) + {unlisted}, \
+                    (SELECT min(\"looked\") FROM \"$keylooks\" WHERE \"log\" = {word} {places})"
+        ))
+        .await?;
+    let number = |n: usize| {
+        rows.first()
+            .and_then(|row| cell(row, n)?.parse::<u64>().ok())
+    };
+    Ok(match (number(0), number(1)) {
+        (Some(0), Some(since)) => Reach::Complete { since },
+        (left, _) => {
+            let left = left.unwrap_or_default();
+            match keys.has_earlier() {
+                true => Reach::Underway { left },
+                false => Reach::Stopped { left },
+            }
+        }
+    })
+}
+
 /// What the looks found and kept: how far they are, and a page of findings,
 /// each with its place in the order. It opens no tenant's database.
+///
+/// How far they are is counted over every database, so the first page alone
+/// says it: a later one has `None`, or what changed the answer since.
 pub async fn kept(
     control: &Pool,
     log: Log,
     keys: Option<&CheckpointVerifier>,
     page: Page<'_>,
-) -> Result<(Reach, Vec<(i64, Finding)>), PoolError> {
+) -> Result<(Option<Reach>, Vec<(i64, Finding)>), PoolError> {
     let Some(keys) = keys else {
-        return Ok((Reach::NothingListed, Vec::new()));
+        return Ok((Some(Reach::NothingListed), Vec::new()));
     };
     let none = Ok(match keys.has_earlier() {
-        true => (Reach::Never, Vec::new()),
-        false => (Reach::NothingListed, Vec::new()),
+        true => (Some(Reach::Never), Vec::new()),
+        false => (Some(Reach::NothingListed), Vec::new()),
     });
     let (word, now) = (sql_lit(log.word()), spelled(keys));
     let rows = control
@@ -792,11 +838,8 @@ pub async fn kept(
         false => looked_with.split('\n').next() == Some(&now),
     };
     if !stands {
-        return Ok((Reach::Never, Vec::new()));
+        return Ok((Some(Reach::Never), Vec::new()));
     }
-    // Which databases count, and of the tenants those attached since the last
-    // listing. Without an earlier key listed nobody looks at a new one, and
-    // what it holds was signed by the current key.
     let (mut places, mut scopes, mut tenants) = (String::new(), String::new(), String::new());
     if let Some(space) = page.space {
         let space = sql_lit(space);
@@ -808,35 +851,13 @@ pub async fn kept(
         scopes = format!("AND (\"scope\" = {space} OR (\"kind\" = 'unread' {places}))");
         tenants = format!("WHERE \"$space\" = {space}");
     }
-    let unlisted = match keys.has_earlier() {
-        true => format!(
-            "(SELECT count(*) FROM (SELECT DISTINCT {PLACE} AS \"place\" FROM \"$spacedb\" {tenants}) s \
-              WHERE NOT EXISTS (SELECT 1 FROM \"$keylooks\" l \
-                                WHERE l.\"log\" = {word} AND l.\"place\" = s.\"place\"))"
-        ),
-        false => "0".to_string(),
+    let standing = match page.after {
+        0 => Some(reach(control, &word, keys, &places, &tenants).await?),
+        _ => None,
     };
-    let rows = control
-        .rows(&format!(
-            "SELECT (SELECT count(*) FROM \"$keylooks\" WHERE \"log\" = {word} {places} \
-                     AND \"looked\" IS NULL) + {unlisted}, \
-                    (SELECT min(\"looked\") FROM \"$keylooks\" WHERE \"log\" = {word} {places})"
-        ))
-        .await?;
-    let number = |n: usize| {
-        rows.first()
-            .and_then(|row| cell(row, n)?.parse::<u64>().ok())
-    };
-    let standing = match (number(0), number(1)) {
-        (Some(0), Some(since)) => Reach::Complete { since },
-        (left, _) => {
-            let left = left.unwrap_or_default();
-            match keys.has_earlier() {
-                true => Reach::Underway { left },
-                false => Reach::Stopped { left },
-            }
-        }
-    };
+    if page.limit == 0 {
+        return Ok((standing, Vec::new()));
+    }
     let rows = control
         .rows(&format!(
             "SELECT \"seq\", \"scope\", \"kind\", \"key_id\", \"position\", \"why\" \

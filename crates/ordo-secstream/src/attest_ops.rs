@@ -510,18 +510,21 @@ impl AttestOps {
         }
         let page = Page {
             space: Some(&space.0),
-            limit: 1,
+            limit: 0,
             ..Page::default()
         };
         let (reach, _) = kept(&self.pool, Log::Command, Some(key), page)
             .await
             .map_err(|e| e.to_string())?;
         Ok(match reach {
-            Reach::Complete { since } => ("retrying", Some(since), s),
-            Reach::NothingListed
-            | Reach::Never
-            | Reach::Underway { .. }
-            | Reach::Stopped { .. } => ("waiting", None, s),
+            Some(Reach::Complete { since }) => ("retrying", Some(since), s),
+            None
+            | Some(
+                Reach::NothingListed
+                | Reach::Never
+                | Reach::Underway { .. }
+                | Reach::Stopped { .. },
+            ) => ("waiting", None, s),
         })
     }
 

@@ -13,8 +13,8 @@ pub const PLACE: &str = "\"host\" || ':' || \"port\" || '/' || \"db\"";
 /// The data of `space` was put back from a backup, so what was found when its
 /// database was last looked at for an earlier signing key is no longer known.
 /// The next pass looks at it first, and until then no report calls it clean.
-/// Nothing where no such pass was ever made.
-pub async fn look_again(control: &Pool, space: &SpaceId) -> Result<(), PoolError> {
+/// Answers whether there was such a look to forget.
+pub async fn look_again(control: &Pool, space: &SpaceId) -> Result<bool, PoolError> {
     let made = control
         .rows(
             "SELECT to_regclass('\"$keylooks\"') IS NOT NULL \
@@ -22,18 +22,19 @@ pub async fn look_again(control: &Pool, space: &SpaceId) -> Result<(), PoolError
         )
         .await?;
     if made.first().and_then(|row| row.first()?.as_deref()) != Some("t") {
-        return Ok(());
+        return Ok(false);
     }
     let own = format!(
         "SELECT {PLACE} FROM \"$spacedb\" WHERE \"$space\" = {}",
         sql_lit(&space.0)
     );
-    control
+    let marked = control
         .rows(&format!(
             "UPDATE \"$keylooks\" SET \"next\" = 0, \"looked\" = NULL \
              WHERE \"place\" IN ({own}) \
-                OR (NOT EXISTS ({own}) AND \"place\" IN ('control', 'default'))"
+                OR (NOT EXISTS ({own}) AND \"place\" IN ('control', 'default')) \
+             RETURNING 1"
         ))
-        .await
-        .map(|_| ())
+        .await?;
+    Ok(!marked.is_empty())
 }

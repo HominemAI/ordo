@@ -204,13 +204,22 @@ pub(super) async fn restore(flags: Flags) -> Outcome {
                     "no attestation sink for this space, so nothing to re-point"
                 }
             ));
-            if !r.looked_again {
-                out.push_str(
-                    "keys    the server was not told to look at this log again for an earlier \
-                     signing key. It does within a day; `ordo checkpoint --keys --space <id> \
-                     --fresh` looks now\n",
-                );
-            }
+            out.push_str(match r.looked_again {
+                Some(true) => {
+                    "keys    marked: the server looks at this database again for an earlier \
+                     signing key, while one is listed\n"
+                }
+                Some(false) => {
+                    "keys    nothing to mark: the server kept no look at this database for an \
+                     earlier signing key\n"
+                }
+                None => {
+                    "keys    not marked: the control database did not answer. While an earlier \
+                     signing key is listed the server looks at this database again within \
+                     ORDO_CHECKPOINT_KEY_CHANGE_AGAIN_SECS; `ordo checkpoint --keys --space <id> \
+                     --fresh` looks now\n"
+                }
+            });
             out.push_str(&format!("continuity after   {after}\n"));
             // **What the restore came from** (§2.9): the record Ordo made
             // when it took the bundle, by digest.

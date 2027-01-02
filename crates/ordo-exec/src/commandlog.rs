@@ -223,10 +223,6 @@ pub trait CommandLogTx {
     async fn append_group(&self, group: &CommandGroup) -> Result<ChainedGroup, AppendError>;
     /// Record a signed checkpoint in this transaction.
     async fn put_checkpoint(&self, cp: &Checkpoint) -> Result<(), PoolError>;
-
-    /// Put `cp`'s signature in the place of the one stored over the same
-    /// head. The caller has verified that one.
-    async fn replace_checkpoint(&self, cp: &Checkpoint) -> Result<(), PoolError>;
 }
 
 impl CommandLogTx for TxConn {
@@ -304,21 +300,6 @@ impl CommandLogTx for TxConn {
             cp.at.0,
             sql_lit(&cp.key_id),
             bytea_lit(&cp.signature),
-        ))
-        .await
-        .map(|_| ())
-    }
-
-    async fn replace_checkpoint(&self, cp: &Checkpoint) -> Result<(), PoolError> {
-        self.rows(&format!(
-            "UPDATE \"$checkpoints\" SET \"at\" = {}, \"key_id\" = {}, \"signature\" = {} \
-             WHERE \"space\" = {} AND \"upto\" = {} AND \"head\" = {}",
-            cp.at.0,
-            sql_lit(&cp.key_id),
-            bytea_lit(&cp.signature),
-            sql_lit(&cp.space.0),
-            cp.upto,
-            bytea_lit(&cp.head.0),
         ))
         .await
         .map(|_| ())

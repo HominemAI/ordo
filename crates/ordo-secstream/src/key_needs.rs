@@ -1,12 +1,13 @@
 //! Which checkpoint keys a deployment's signed logs still need.
 //!
-//! A log needs the key that signed its newest checkpoint, the one a
-//! verification starts from and the next signing goes on from. A pruned log
-//! also needs the one that signed the checkpoint it begins at. After the
-//! signing key is changed, the next pass over each log signs under the new
-//! key what both stood for (`undo::sign_checkpoint`,
-//! `secevent::checkpoint_scope`), and the earlier key can be removed when no
-//! log is left in this report.
+//! Signing goes on from a log's newest checkpoint, and a pruned log is pruned
+//! further from the one it begins at. After the signing key is changed, the
+//! next pass over each log writes one entry that names both and signs it
+//! under the new key. When no log is left in this report, the server needs the
+//! earlier key for nothing and it can leave the setting.
+//!
+//! **It says nothing about old history.** Nothing is signed again, so checking
+//! a checkpoint the earlier key signed still takes its public key.
 //!
 //! The two checkpoint workers and `std.deployment.checkpointKeys` read it.
 
@@ -66,16 +67,7 @@ pub async fn command_logs(pool: &Pool, current: &str) -> Result<Vec<Need>, PoolE
     let mut needs = Vec::new();
     for SpaceId(space) in undo::checkpointed_spaces(db).await? {
         let id = SpaceId(space.clone());
-        let newest = undo::newest_agreeing(db, &id).await?;
-        let at = newest.as_ref().map(|cp| cp.upto);
-        let base = undo::base_checkpoint(db, &id)
-            .await?
-            .filter(|cp| Some(cp.upto) != at);
-        for cp in base
-            .into_iter()
-            .chain(newest)
-            .filter(|cp| cp.key_id != current)
-        {
+        for cp in undo::checkpoints_needing_another_key(db, &id, current).await? {
             needs.push(Need {
                 log: Log::Command,
                 space: space.clone(),

@@ -450,9 +450,10 @@ call on any command that takes `--host`. An answer is read up to 4 MiB;
       log at the next boot.
   ordo checkpoint --keys --host <h> --home <s>
       after a signing key was changed: every command log and security
-      stream, across the deployment, whose newest checkpoint is still by
-      an earlier key. Exits 0 when there is none, and then the earlier
-      keys can be removed from the settings; 1 when there is one.
+      stream, across the deployment, that the server still needs an
+      earlier key to sign on. Exits 0 when there is none, and then the
+      earlier keys can leave the server's settings; 1 when there is one.
+      Keep their public keys: old checkpoints are never signed again.
   ordo checkpoint --direct --security (--space <spc> | --deployment)
       the same act for the SECURITY stream, under its own key
       (ORDO_SECURITY_CHECKPOINT_KEY / _KEY_ID). --security selects the

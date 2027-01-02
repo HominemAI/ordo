@@ -443,9 +443,9 @@ async fn a_leaked_earlier_key_can_forge_only_while_it_is_listed() {
             .await
             .expect("nothing stored contradicts it")
     else {
-        panic!("the earlier key's checkpoint is signed again")
+        panic!("one entry names it, and the new key signs that")
     };
-    assert_eq!((cp.upto, cp.key_id.as_str()), (4, "witness-key-2"));
+    assert_eq!((cp.upto, cp.key_id.as_str()), (5, "witness-key-2"));
     undo::choose_anchor(Db::Pool(&pool), &space(), Some(&new.verifier()))
         .await
         .expect("not prevented: this is why the key is removed at once");

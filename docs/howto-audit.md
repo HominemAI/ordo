@@ -97,16 +97,26 @@ refusal names the key and the setting.
 
 Then, straight away:
 
-4. Let the server sign every space under the new key. It starts within a minute
-   of the restart when it holds the signing key: quiet spaces are signed too,
-   and so is the checkpoint a pruned log begins at. Where the server holds no
-   key, run `ordo checkpoint --direct --space <id>` with the new key for each
-   space step 5 lists.
+4. Let the server go over every space. It starts within a minute of the restart
+   when it holds the signing key. Each log an earlier key signed gets one new
+   entry that says the key changed, signed by the new key. Quiet spaces get it
+   too. Where the server holds no key, run `ordo checkpoint --direct --space
+   <id>` with the new key for each space step 5 lists.
 5. Run `ordo checkpoint --keys --host <url> --home <space>`. It lists every
-   command log and security stream that still needs an earlier key. It exits 0
-   when there is none.
+   command log and security stream the server still needs an earlier key for. It
+   exits 0 when there is none.
 6. Remove the old key from `ORDO_CHECKPOINT_EARLIER_PUBKEYS` and restart.
 
+**Nothing the old key signed is signed again.** The new entry names the old
+key's last checkpoint, and the one a pruned log begins at. Both stay as they
+were. A new key that could restate the past would have authority over the old
+record.
+
+- **Keep the old public key in your own records, for good.** A clean step 5
+  means the server can sign on without it. Checking an old checkpoint or
+  a proof exported before the change still needs it. Pass both keys to
+  `ordo verify`, as below, or to `ordo-verify-proof`, as `--key` and `--key-id`
+  repeated in order.
 - **Do steps 4 to 6 at once if the old seed leaked.** While that key is listed,
   whoever has the seed and can write to the databases can cut or rewrite a log
   and make a checkpoint this deployment accepts. The new key then signs on from
@@ -117,12 +127,14 @@ Then, straight away:
   each space that still needs the key. Those spaces are refused their next
   checkpoint until you list it again.
 - **The old public key only verifies.** The old seed is not needed again. Destroy it.
-- **Keep the old public key in your own records.** Proofs exported before the
-  change need it: pass both keys to `ordo-verify-proof`, as `--key` and
-  `--key-id` repeated in order.
-- **Pruning can wait after the old key is removed.** A cut at a checkpoint the
-  old key signed is refused until a newer one is old enough to cut at. To cut
-  sooner, give the old key to `ordo prune` with `--key-id` and `--public-key`.
+- **Pruning at an old key's checkpoint.** While the old key is listed, pruning
+  works as before. After it is removed, a cut still works at the checkpoint the
+  new entry names. A cut at any older checkpoint of that key is refused, and the
+  refusal names the key. Wait, and the cut moves on to a named or newer
+  checkpoint as the log ages. To cut sooner, pass the key with
+  `ordo prune --key-id <old id> --public-key <old hex>`. The log then begins at
+  that checkpoint, so pass the key again on the next prune. A refused prune
+  deletes nothing.
 - **With several replicas**, one that has not restarted yet refuses to sign over
   the new key's checkpoint. It works again when it restarts. Nothing is lost.
 - **Give each key an id of its own.** An id listed twice, or equal to the

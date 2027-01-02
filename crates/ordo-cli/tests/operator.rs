@@ -4497,7 +4497,8 @@ async fn a_changed_checkpoint_key_still_signs_and_verifies() {
 
     let (out, code) = checkpoint_with(DB, "ORDO_", ("chk-b", 32), Some(&earlier(&a)));
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("SIGNED  checkpoint upto 5"), "{out}");
+    // At 6: one entry names A's checkpoint, which stays as it was.
+    assert!(out.contains("SIGNED  checkpoint upto 6"), "{out}");
 
     // After it. B alone is enough, and so is the pair.
     for keys in [&[&b][..], &[&a, &b][..]] {
@@ -4531,7 +4532,7 @@ async fn a_checkpoint_by_a_key_that_is_not_accepted_is_still_refused() {
         let (out, code) = checkpoint_with(DB, "ORDO_", ("chk-b", 32), keys.as_deref());
         assert_eq!(code, 1, "{out}");
         assert!(
-            out.contains("position 2 does not verify under key `chk-x`")
+            out.contains("position 3 does not verify under key `chk-x`")
                 && out.contains("ORDO_CHECKPOINT_EARLIER_PUBKEYS"),
             "{out}"
         );
@@ -4658,6 +4659,8 @@ fn checkpoint_keys_lists_the_logs_an_earlier_key_signed() {
     let (out, err, code) = ask(DEP_OWNER);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("CLEAN"), "{out}");
+    // Clean is about the server's setting, not about old history.
+    assert!(out.contains("Keep its public key"), "{out}");
 
     rt.block_on(async {
         append(&pool, &group(0)).await;

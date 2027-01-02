@@ -70,8 +70,10 @@ pub(super) async fn checkpoint(flags: Flags) -> Outcome {
 }
 
 /// `ordo checkpoint --keys`: the logs, across the deployment, that still need
-/// an earlier signing key, through `std.deployment.checkpointKeys`. Exit 0 is
-/// the answer that lets every earlier key be removed; 1 is not yet.
+/// an earlier signing key to be signed or pruned on, through
+/// `std.deployment.checkpointKeys`. Exit 0 is the answer that lets every
+/// earlier key leave the server's settings; 1 is not yet. Checking what an
+/// earlier key signed takes its public key for good.
 async fn checkpoint_keys(flags: Flags) -> Outcome {
     if let Err(e) = flags.only(&["--keys", "--host", "--token", "--home"]) {
         return Outcome::usage(e);
@@ -87,7 +89,9 @@ async fn checkpoint_keys(flags: Flags) -> Outcome {
     };
     if rows.is_empty() {
         return Outcome::ok(
-            "CLEAN   every signed log is signed by the current key: no earlier key is needed\n"
+            "CLEAN   the server needs no earlier key to sign on: it can leave the \
+             settings. Keep its public key: nothing it signed is signed again, so `ordo verify` \
+             and `ordo prune` still take it for old checkpoints\n"
                 .into(),
         );
     }

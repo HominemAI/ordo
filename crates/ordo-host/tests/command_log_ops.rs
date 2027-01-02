@@ -338,6 +338,27 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
         .expect_err("the deployment's own space alone");
     assert_eq!(e.code, ErrorCode::NotFound);
 
+    // Every checkpoint and entry of the earlier key's time, as stored.
+    let old_rows = || {
+        let pool = pool.clone();
+        async move {
+            let mut all = Vec::new();
+            for sql in [
+                "SELECT c::text FROM \"$checkpoints\" c WHERE \"key_id\" = 'chk-log-ops' ORDER BY \"upto\"",
+                "SELECT c::text FROM \"$chainwitness\" c WHERE \"key_id\" = 'chk-log-ops' ORDER BY \"upto\"",
+                "SELECT c::text FROM \"$commandlog\" c WHERE \"idx\" < 6 ORDER BY \"idx\"",
+                "SELECT c::text FROM \"$seccheckpoints\" c WHERE \"key_id\" = 'sec-old' ORDER BY \"upto\"",
+                "SELECT c::text FROM \"$secevents\" c WHERE \"idx\" < 1 ORDER BY \"idx\"",
+            ] {
+                all.push(pool.rows(sql).await.unwrap());
+            }
+            all
+        }
+    };
+    let before = old_rows().await;
+    let counts: Vec<usize> = before.iter().map(Vec::len).collect();
+    assert_eq!(counts, [2, 2, 2, 1, 1]);
+
     // The workers, with neither schedule due.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -412,6 +433,17 @@ async fn an_earlier_key_can_be_removed_once_the_workers_signed_every_log() {
     let health = sup.health();
     sup.shutdown(Duration::from_secs(5)).await;
     assert!(left.is_empty(), "{left:?}: {health}");
+
+    assert_eq!(old_rows().await, before, "nothing old is signed again");
+    // 1 entry, which names both checkpoints, and 1 signature over it.
+    let after = pool
+        .rows("SELECT \"idx\", \"actor\" FROM \"$commandlog\" WHERE \"idx\" >= 6")
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        [[Some("6".to_string()), Some("system:checkpoint".to_string())]]
+    );
 
     // The earlier keys are gone. The security stream says when, once.
     undo::choose_anchor(undo::Db::Pool(&pool), &space, Some(&new.verifier()))

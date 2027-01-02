@@ -608,9 +608,10 @@ async fn a_prune_refuses_an_anchor_that_does_not_verify() {
     assert_eq!(count(&pool, "$commandlog").await, 6, "nothing was deleted");
 }
 
-/// A log pruned to the earlier key's checkpoint needs that key until the next
-/// one signs, which signs the checkpoint the log begins at too. The new key
-/// alone then cuts at its own checkpoints, and still not at the earlier key's.
+/// Across a changed signing key. A log pruned to the earlier key's checkpoint
+/// gets one entry naming it and the last one. The new key alone then cuts at
+/// the named one, from the named one. A cut at a checkpoint no entry names is
+/// refused with the key and the ways to pass it, and is done with that key.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prune_crosses_a_changed_signing_key() {
     let pool = fresh("ordo_5f_prune_key_change").await;
@@ -621,44 +622,106 @@ async fn a_prune_crosses_a_changed_signing_key() {
     let next = Ed25519Signer::from_seed("chain-key-2027", &[12u8; 32]);
     let new = next.verifier();
     let next = next.with_earlier(vec![signer().verifier()]);
-    let sign = |at: u64| {
-        let (pool, next) = (&pool, &next);
-        async move {
-            cadence::checkpoint_due(
-                pool,
-                &space(),
-                next,
-                Timestamp(at),
-                &Witness::new(pool.clone()),
-            )
-            .await
-            .expect("the new key signs on")
-        }
+    let cut = |v: ordo_commandlog::CheckpointVerifier, now: u64| {
+        let (pool, policy) = (&pool, &policy);
+        async move { prune::prune(pool, &space(), &v, policy, now).await }
     };
     append_n(&pool, 3, 1_000).await;
     checkpoint(&pool, 1_100).await;
     append_n2(&pool, 3..5, 1_200).await;
-    prune::prune(&pool, &space(), &next.verifier(), &policy, 9_999_999)
+    cut(next.verifier(), 9_999_999)
         .await
-        .expect("cut to the earlier key's checkpoint");
+        .expect("to the earlier key's checkpoint at 3");
     checkpoint(&pool, 1_250).await;
     append_n2(&pool, 5..6, 1_260).await;
-    sign(1_300).await;
+    checkpoint(&pool, 1_270).await;
+    append_n2(&pool, 6..7, 1_280).await;
+    cadence::checkpoint_due(
+        &pool,
+        &space(),
+        &next,
+        Timestamp(1_300),
+        &Witness::new(pool.clone()),
+    )
+    .await
+    .expect("the new key signs on");
 
-    let cut = |v: ordo_commandlog::CheckpointVerifier| {
-        let (pool, policy) = (&pool, &policy);
-        async move { prune::prune(pool, &space(), &v, policy, 9_999_999).await }
-    };
-    let e = cut(new.clone())
-        .await
-        .expect_err("the cut would be at the earlier key's checkpoint");
+    // At 5: the earlier key signed it, and neither last nor at the base.
+    // Entry 5, written at 1260, is inside the horizon, so the cut is there.
+    let e = cut(new.clone(), 1_220).await.expect_err("not named");
     assert!(
         matches!(e, PruneRefusal::UnverifiedAnchor { upto: 5, .. }),
         "{e}"
     );
-    append_n2(&pool, 6..7, 1_400).await;
-    cut(new).await.expect("the new key alone, at its own");
+    let said = e.to_string();
+    for part in [
+        "`chain-key-2026`",
+        "--key-id chain-key-2026 --public-key",
+        "ORDO_CHECKPOINT_EARLIER_PUBKEYS",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+
+    // At 6: the entry names it, and names where the log begins.
+    cut(new.clone(), 1_280).await.expect("named");
+    assert_eq!(count(&pool, "$commandlog").await, 2);
+    // And from there on at its own.
+    append_n2(&pool, 8..9, 1_400).await;
+    cut(new, 9_999_999).await.expect("its own");
     assert_eq!(count(&pool, "$commandlog").await, 1);
+}
+
+/// The earlier key given to one prune cuts at a checkpoint no entry names.
+/// The log then begins there, so the next prune needs that key as well, and
+/// the one after it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_key_given_to_a_prune_cuts_at_its_old_checkpoint() {
+    let pool = fresh("ordo_5f_prune_given_key").await;
+    let policy = LogPolicy {
+        undo_horizon: Duration::from_secs(10),
+        ..LogPolicy::DEFAULT
+    };
+    let next = Ed25519Signer::from_seed("chain-key-2027", &[12u8; 32]);
+    let new = next.verifier();
+    let given = signer().verifier().with_earlier(vec![new.clone()]);
+    let cut = |v: &ordo_commandlog::CheckpointVerifier, now: u64| {
+        let (pool, policy, v) = (&pool, &policy, v.clone());
+        async move { prune::prune(pool, &space(), &v, policy, now).await }
+    };
+    append_n(&pool, 3, 1_000).await;
+    checkpoint(&pool, 1_100).await;
+    append_n2(&pool, 3..4, 1_200).await;
+    checkpoint(&pool, 1_210).await;
+    append_n2(&pool, 4..5, 1_220).await;
+    cadence::checkpoint_due(
+        &pool,
+        &space(),
+        &next.with_earlier(vec![signer().verifier()]),
+        Timestamp(1_300),
+        &Witness::new(pool.clone()),
+    )
+    .await
+    .expect("signed");
+
+    cut(&new, 1_205).await.expect_err("at 3, not named");
+    cut(&given, 1_205).await.expect("at 3, with its key");
+    assert_eq!(count(&pool, "$commandlog").await, 3);
+    let needs = ordo_exec::undo::checkpoints_needing_another_key(
+        ordo_exec::undo::Db::Pool(&pool),
+        &space(),
+        "chain-key-2027",
+    )
+    .await
+    .unwrap();
+    assert_eq!(needs.iter().map(|cp| cp.upto).collect::<Vec<_>>(), [3]);
+    let e = cut(&new, 1_225).await.expect_err("the log begins at 3");
+    assert!(
+        matches!(e, PruneRefusal::UnverifiedAnchor { upto: 3, .. }),
+        "{e}"
+    );
+    cut(&given, 1_225).await.expect("to 4, which is named");
+    append_n2(&pool, 6..7, 1_400).await;
+    cut(&new, 9_999_999).await.expect("the new key alone");
 }
 
 /// Deleting a tampered prefix destroys the only evidence it was tampered

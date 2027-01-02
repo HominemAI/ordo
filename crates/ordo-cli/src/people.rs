@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::deployment::Outcome;
 use crate::signin::{
-    credential, touch_if_interactive, when, Args, Ctx, IdentityClient, SignInError,
+    credential, renewed_token, touch_if_interactive, when, Args, Ctx, IdentityClient, SignInError,
     IDENTITY_URL_ENV,
 };
 
@@ -88,8 +88,31 @@ async fn act(ctx: &Ctx, a: &Args) -> Result<Outcome, SignInError> {
         crate::signin::identity_url(&origin, true)?,
         crate::signin::identity_limits(ctx)?,
     );
-    let t = Some(cred.token.as_str());
     let now = ctx.clock.now();
+    let out = match send(&client, a, &origin, &call, &cred.token, now).await {
+        // The key that signed the stored token is retired: one more try
+        // with a new one from the session.
+        Err(e) if e.code() == Some("token_refused") => {
+            match renewed_token(ctx, a.get("--token"), a.get("--identity"), &cred.token).await {
+                Some(new) => send(&client, a, &origin, &call, &new, now).await,
+                None => Err(e),
+            }
+        }
+        other => other,
+    };
+    out
+}
+
+/// One call to the identity service with `token`, and what it prints.
+async fn send(
+    client: &IdentityClient,
+    a: &Args,
+    origin: &str,
+    call: &Call,
+    token: &str,
+    now: u64,
+) -> Result<Outcome, SignInError> {
+    let t = Some(token);
     let out = match call {
         Call::List => {
             let v = client.get("/people", t).await?;
@@ -130,7 +153,7 @@ async fn act(ctx: &Ctx, a: &Args) -> Result<Outcome, SignInError> {
         }
         Call::End(id) => {
             let v = client
-                .post(&format!("/people/{}/end", path_part(&id)), json!({}), t)
+                .post(&format!("/people/{}/end", path_part(id)), json!({}), t)
                 .await?;
             format!(
                 "Ended {id}. {} session(s) ended, {} recovery code(s) and {} invite(s) voided.\n\
@@ -219,7 +242,7 @@ async fn act(ctx: &Ctx, a: &Args) -> Result<Outcome, SignInError> {
         Call::KeyEnd(id) => {
             let v = client
                 .post(
-                    &format!("/machine-keys/{}/end", path_part(&id)),
+                    &format!("/machine-keys/{}/end", path_part(id)),
                     json!({}),
                     t,
                 )

@@ -43,7 +43,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -79,6 +79,12 @@ pub const TOKEN_ENV: &str = crate::wire::TOKEN_ENV;
 pub const SESSIONS_FILE: &str = "sessions.json";
 /// A token with less than this left is asked for again.
 pub const REFRESH_MARGIN_SECS: u64 = 60;
+/// How long an ask for a token may hold up an answer that is already here:
+/// a refusal to show, or a wait that reads the same without a token.
+pub const RENEW_WAIT: Duration = Duration::from_secs(5);
+/// The machine-key tokens this process was given, by identity service and
+/// key id: a command signs in once, as the service limits sign-ins.
+static MACHINE_TOKENS: Mutex<BTreeMap<(String, String), String>> = Mutex::new(BTreeMap::new());
 /// How long `ordo login` waits for the browser by default.
 pub const DEFAULT_WAIT_SECS: u64 = 300;
 /// How long one call to the identity service may take, in whole seconds.
@@ -1579,7 +1585,7 @@ pub async fn credential(
             fix: format!("set {IDENTITY_URL_ENV} to the identity service's address"),
         })?;
         let client = IdentityClient::new(identity_url(&origin, true)?, identity_limits(ctx)?);
-        let token = machine_token(&client, &secret).await?;
+        let token = machine_token_once(&client, &secret, ctx.clock.now()).await?;
         return Ok(Credential {
             token,
             source: Source::MachineKey,
@@ -1593,9 +1599,7 @@ pub async fn credential(
     let now = ctx.clock.now();
     let fresh = s.token.is_some() && s.token_exp > now + REFRESH_MARGIN_SECS;
     if !fresh {
-        refresh(&client, &mut s, &ctx.clock).await?;
-        file.sessions.insert(s.origin.clone(), s.clone());
-        file.save()?;
+        refresh_stored(&client, &mut file, &mut s, &ctx.clock).await?;
     }
     Ok(Credential {
         token: s.token.clone().unwrap_or_default(),
@@ -1603,6 +1607,38 @@ pub async fn credential(
         origin: Some(s.origin.clone()),
         session_ends_at: Some(s.ends_at),
     })
+}
+
+/// **The session's token, after a call that sent `refused` was turned
+/// away**: the stored one when it already differs, else a new one from the
+/// session, stored. A key retired by `rotate-keys --now` refuses a token
+/// long before it expires, while the session goes on.
+///
+/// `None` when there is nothing else to send: the token did not come from
+/// `ordo login` (`--token`, `ORDO_TOKEN`, a machine key), or the service
+/// gives no new one (the session ended, say). The caller then answers with
+/// the refusal it has. It is asked once for a call, and the call is sent
+/// again at most once.
+pub async fn renewed_token(
+    ctx: &Ctx,
+    flag: Option<&str>,
+    identity: Option<&str>,
+    refused: &str,
+) -> Option<String> {
+    let given = flag.is_some_and(|t| !t.trim().is_empty()) || ctx.var(TOKEN_ENV).is_some();
+    if given || machine_secret(ctx).ok()?.is_some() {
+        return None;
+    }
+    let named = named_origin(ctx, identity).ok()?;
+    let mut file = SessionFile::load(&ctx.dir().ok()?).ok()?;
+    let mut s = file.pick(named.as_deref()).ok()?.clone();
+    if s.token.as_deref().is_none_or(|t| t == refused) {
+        let url = identity_url(&s.origin, true).ok()?;
+        let client = IdentityClient::new(url, identity_limits(ctx).ok()?);
+        let ask = refresh_stored(&client, &mut file, &mut s, &ctx.clock);
+        tokio::time::timeout(RENEW_WAIT, ask).await.ok()?.ok()?;
+    }
+    s.token.filter(|t| t != refused)
 }
 
 /// **A token for another deployment, from the same sign-in**: the session
@@ -1627,6 +1663,18 @@ pub async fn token_for_deployment(ctx: &Ctx, handle: &str) -> Result<String, Sig
         )
         .await?;
     Ok(field(&answer, "token", &client)?.to_string())
+}
+
+/// [`refresh`] the session `s` and keep the result in the session file.
+async fn refresh_stored(
+    client: &IdentityClient,
+    file: &mut SessionFile,
+    s: &mut Stored,
+    clock: &Clock,
+) -> Result<(), SignInError> {
+    refresh(client, s, clock).await?;
+    file.sessions.insert(s.origin.clone(), s.clone());
+    file.save()
 }
 
 /// Ask the service for a token from the session.
@@ -1685,6 +1733,27 @@ pub fn parse_machine_key(secret: &str) -> Option<(String, SigningKey)> {
     Some((id.to_string(), SigningKey::from_bytes(&seed)))
 }
 
+/// [`machine_token`], or the one this process already holds while it has
+/// [`REFRESH_MARGIN_SECS`] left.
+async fn machine_token_once(
+    client: &IdentityClient,
+    secret: &(String, SigningKey),
+    now: u64,
+) -> Result<String, SignInError> {
+    let at = (client.origin().to_string(), secret.0.clone());
+    // A poisoned lock holds only whole tokens.
+    let held = || MACHINE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = held().get(&at).cloned();
+    if let Some(t) = kept {
+        if claims_of(&t)["exp"].as_u64().unwrap_or(0) > now + REFRESH_MARGIN_SECS {
+            return Ok(t);
+        }
+    }
+    let token = machine_token(client, secret).await?;
+    held().insert(at, token.clone());
+    Ok(token)
+}
+
 /// Sign in with a machine key: a challenge, signed, for a token.
 async fn machine_token(
     client: &IdentityClient,
@@ -1715,6 +1784,13 @@ pub fn claims_of(token: &str) -> Value {
         .and_then(|p| b64url_decode(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null)
+}
+
+/// The id of the key a token says signed it, read as [`claims_of`] reads.
+pub fn key_id_of(token: &str) -> Option<String> {
+    let header = b64url_decode(token.split('.').next()?).ok()?;
+    let header: Value = serde_json::from_slice(&header).ok()?;
+    header["kid"].as_str().map(str::to_string)
 }
 
 /// `at` as a date, and how far off it is.

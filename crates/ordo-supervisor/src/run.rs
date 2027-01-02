@@ -66,6 +66,8 @@ enum Source {
         live: Mutex<Revision>,
         good: Mutex<Option<Revision>>,
         wiring: BTreeMap<String, String>,
+        /// [`children::Split::shared_tls`].
+        shared_tls: BTreeMap<String, String>,
     },
 }
 
@@ -220,6 +222,10 @@ impl Supervisor {
                     &cfg.container_env
                         .iter()
                         .filter(|(k, _)| spec::is_deployment_var(k))
+                        // Taken where the revision sets none.
+                        .filter(|(k, _)| {
+                            !split.shared_tls.contains_key(k) || r.spec.settings.contains_key(k)
+                        })
                         .cloned()
                         .collect::<Vec<_>>(),
                 );
@@ -275,6 +281,7 @@ impl Supervisor {
                 live: Mutex::new(live.clone()),
                 good: Mutex::new(good),
                 wiring: split.wiring.clone(),
+                shared_tls: split.shared_tls.clone(),
             },
         );
 
@@ -550,13 +557,15 @@ fn live_or_fallback(
 }
 
 /// The deployment's environment from its revision's: every name a
-/// deployment setting may hold ([`spec::check_name`]), then the identity
-/// wiring and the revision label on top. The wiring always overwrites: a
+/// deployment setting may hold ([`spec::check_name`]), then the container's
+/// `shared_tls` where the revision sets none, then the identity wiring and
+/// the revision label on top. The wiring always overwrites: a
 /// revision never chooses which identity service the door trusts. A
 /// revision saved before that rule may still hold such a name, so the
 /// names left out are returned for the log.
 fn deployment_env(
     env: BTreeMap<String, String>,
+    shared_tls: &BTreeMap<String, String>,
     wiring: &BTreeMap<String, String>,
     rev: &Revision,
 ) -> (BTreeMap<String, String>, Vec<String>) {
@@ -569,6 +578,9 @@ fn deployment_env(
         } else {
             dropped.push(k);
         }
+    }
+    for (k, v) in shared_tls {
+        out.entry(k.clone()).or_insert_with(|| v.clone());
     }
     for (k, v) in wiring {
         out.insert(k.clone(), v.clone());
@@ -706,8 +718,13 @@ impl Core {
         };
         let env = children::write_env(spec, dir, self.user).map_err(refuse)?;
         let env = match (&self.source, rev) {
-            (Source::Deployment { wiring, .. }, Some(rev)) => {
-                let (env, dropped) = deployment_env(env, wiring, rev);
+            (
+                Source::Deployment {
+                    wiring, shared_tls, ..
+                },
+                Some(rev),
+            ) => {
+                let (env, dropped) = deployment_env(env, shared_tls, wiring, rev);
                 if !dropped.is_empty() {
                     self.note(format!(
                         "revision {} names {}, which are not deployment settings; they were \
@@ -1191,7 +1208,7 @@ mod tests {
             "http://127.0.0.1:8082".to_string(),
         )]
         .into();
-        let (out, dropped) = deployment_env(env, &wiring, &rev);
+        let (out, dropped) = deployment_env(env, &BTreeMap::new(), &wiring, &rev);
         assert_eq!(out["ORDO_IDENTITY_URL"], "http://127.0.0.1:8082");
         assert!(!out.contains_key("ORDO_IDENTITY_PLAIN_HTTP"));
         assert!(!out.contains_key("LD_PRELOAD"));
@@ -1207,6 +1224,24 @@ mod tests {
                 spec::REVISION_ENV.to_string()
             ]
         );
+    }
+
+    /// A revision saved before this setting existed has no value for it. The
+    /// container's is what lets a deployment whose Postgres has no TLS start.
+    #[test]
+    fn the_containers_tls_settings_reach_a_revision_that_sets_none() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let own = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            own.collect()
+        };
+        let rev = Revision::from_container(&[], 1);
+        let shared = map(&[("ORDO_PG_SSLMODE", "prefer")]);
+        let none = BTreeMap::new();
+        let (out, _) = deployment_env(map(&[("ORDO_PG_HOST", "db")]), &shared, &none, &rev);
+        assert_eq!(out["ORDO_PG_SSLMODE"], "prefer");
+        let set = map(&[("ORDO_PG_SSLMODE", "verify-full")]);
+        let (out, _) = deployment_env(set, &shared, &none, &rev);
+        assert_eq!(out["ORDO_PG_SSLMODE"], "verify-full", "the revision wins");
     }
 
     #[test]

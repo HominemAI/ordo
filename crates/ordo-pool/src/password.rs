@@ -433,7 +433,7 @@ mod tests {
                 size: 2,
                 acquire_timeout: std::time::Duration::from_secs(10),
                 schema: crate::DEFAULT_SCHEMA.into(),
-                tls: Default::default(),
+                tls: crate::tls::PgTls::mode(crate::tls::SslMode::Disable),
             }
         }
     }
@@ -579,7 +579,12 @@ mod tests {
     #[tokio::test]
     async fn a_password_in_a_connection_strings_file_is_followed() {
         let server = Server::start("new", 1).await;
-        let url = |p: &str| format!("postgres://ordo:{p}@127.0.0.1:{}/ordo", server.port);
+        let url = |p: &str| {
+            format!(
+                "postgres://ordo:{p}@127.0.0.1:{}/ordo?sslmode=disable",
+                server.port
+            )
+        };
         let file = File::holding("url", &url("old"));
         let path = file.0.display().to_string();
         let cfg = crate::dburl::parse_database_url(&url("old"), 1).expect("parses");

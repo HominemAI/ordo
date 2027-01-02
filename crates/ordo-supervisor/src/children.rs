@@ -99,9 +99,11 @@ const CONSOLE_RUNTIME: [&str; 6] = [
 const DEPLOYMENT_DB: [&str; 3] = ["ORDO_PG_HOST", "ORDO_PG_PORT", "ORDO_PG_DB"];
 
 /// What outgoing TLS offers, and how Postgres is reached with it. Every child
-/// dials, so every child is given them; the deployment gets them with the
-/// rest of its `ORDO_*`.
-const SHARED_TLS: [&str; 3] = [
+/// dials, so every child is given them. The deployment takes the container's
+/// where its revision sets none ([`Split::shared_tls`]): a deployment owner
+/// whose Postgres has no TLS can then say so on the container, beside the
+/// image that asks for it.
+pub(crate) const SHARED_TLS: [&str; 3] = [
     "ORDO_TLS_KEY_EXCHANGE",
     "ORDO_PG_SSLMODE",
     "ORDO_PG_SSLROOTCERT",
@@ -123,6 +125,9 @@ pub struct Split {
     pub console: Spec,
     /// The identity wiring the door and the console read.
     pub wiring: BTreeMap<String, String>,
+    /// The container's values of the settings every child shares, for a
+    /// deployment whose revision sets none.
+    pub shared_tls: BTreeMap<String, String>,
     pub filled: Vec<Filled>,
     /// What the deployment owner should know: a file the supervisor could
     /// not read, a setting it overrode.
@@ -365,6 +370,10 @@ pub fn split(
         })
     };
 
+    let shared_tls: BTreeMap<String, String> = SHARED_TLS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), get(k)?)))
+        .collect();
     let mut wiring = BTreeMap::new();
     wiring.insert(
         IDENTITY_URL.to_string(),
@@ -465,6 +474,7 @@ pub fn split(
             identity,
             console,
             wiring,
+            shared_tls,
             filled,
             notes,
             identity_enabled: false,
@@ -484,6 +494,7 @@ pub fn split(
         identity,
         console,
         wiring,
+        shared_tls,
         filled,
         notes,
         identity_enabled,
@@ -620,6 +631,7 @@ mod tests {
         for name in SHARED_TLS {
             assert_eq!(s.console.settings[name], "as set");
             assert_eq!(s.identity.settings[name], "as set");
+            assert_eq!(s.shared_tls[name], "as set");
         }
         assert!(s.notes.iter().any(|n| n.contains("not started here")));
         assert!(

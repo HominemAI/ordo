@@ -88,6 +88,7 @@ connection slot from a healthy one.
 | `ORDO_PG_USER` | **refuse** | |
 | `ORDO_PG_DB` | **refuse** | `ordo_conformance` is a test database's name |
 | `ORDO_PG_PORT` | default `5432` | |
+| `ORDO_PG_SSLMODE` | default `require` | a Postgres without TLS is **refused** until you set `prefer` or `disable` (§"TLS to Postgres") |
 | `ORDO_PG_PASSWORD`, `ORDO_PG_PASSWORD_FILE` | optional | **the pool does not read `PGPASSWORD`**: `tokio-postgres` reads no environment at all. Prefer the `_FILE` form: a changed password is then picked up with no restart (§2e). Unset is legitimate (peer auth, a socket, an IAM sidecar). |
 | `ORDO_PG_POOL_SIZE` | computed | `available_parallelism().clamp(2, 8)` |
 | `ORDO_PG_QUEUE_POOL_SIZE` | default `2`, `1` to `32` | connections each replica keeps apart to claim, renew and settle routine runs. They are on top of `ORDO_PG_POOL_SIZE`, so count them against the server's `max_connections`. Dialled when needed and closed when idle |
@@ -467,20 +468,21 @@ proxy or an ingress to terminate TLS; `ORDO_HOST_ADDR=0.0.0.0:8080` on a
 public interface with no proxy is serving bearer tokens in the clear.
 
 **TLS to Postgres** (owner, 2027-01-02). `ORDO_PG_SSLMODE` decides it, with
-libpq's words and meanings.
+libpq's words and meanings. By default Ordo reaches Postgres over TLS only. A
+server without TLS is refused, and you choose whether to allow it.
 
 | Value | TLS | The server's certificate |
 |---|---|---|
 | `disable` | never | |
-| `prefer` (default) | when the server has it | not checked |
-| `require` | always | checked only if `ORDO_PG_SSLROOTCERT` names a file, as `verify-ca` |
+| `prefer` | when the server has it, and without it when that fails | not checked |
+| `require` (default) | always | checked only if `ORDO_PG_SSLROOTCERT` names a file, as `verify-ca` |
 | `verify-ca` | always | a CA in `ORDO_PG_SSLROOTCERT` issued it. Without that file the boot is refused |
 | `verify-full` | always | a trusted root issued it, and it names the host |
 
-- **Use `verify-full` across any network you do not control.** `prefer` hides
-  the traffic from someone who only listens. It does not stop someone who can
-  change the traffic: they can answer "no TLS", or show a certificate of
-  their own.
+- **Use `verify-full` across any network you do not control.** `require` hides
+  the traffic from someone who only listens. It does not check who the server
+  is, so someone who can change the traffic can show a certificate of their
+  own. Under `prefer` they can also answer "no TLS".
 - `ORDO_PG_SSLROOTCERT` is a PEM file of the CA certificates to trust. A
   managed Postgres gives one to download. The file may hold several, for
   tenants' databases on other servers. Make it readable by every user the
@@ -498,15 +500,39 @@ libpq's words and meanings.
   `sslrootcert` in `ORDO_CONSOLE_DATABASE_URL` or
   `ORDO_IDENTITY_DATABASE_URL` win for that database. They are checked at
   boot, and a refusal names the setting the value came from.
-- In the one image, set them on the container. A value applied to the
-  deployment from the console changes the deployment alone.
+- In the one image, set them on the container. The deployment takes the
+  container's value unless its own settings have one, and a value applied
+  from the console is such a value. It changes the deployment alone.
+- `docker/compose.one.yml` sets `prefer`: its two Postgres have no TLS and are
+  on its own network. Delete the line when you use a Postgres elsewhere.
 - A tenant's database has no mode of its own. It takes the deployment's.
 - A Unix socket never uses TLS.
 - `prefer` tries once more without TLS when the handshake fails or the server
   refuses the login over TLS, as libpq does. This is for a `pg_hba.conf` with
   different lines for `hostssl` and `hostnossl`. One connection is at most 2
   dials, or 4 when the password is read again from its file. `require` and
-  above never connect without TLS.
+  above never log in without TLS.
+
+**What the refusal looks like.** When the server has no TLS, or the handshake
+fails, Ordo asks it once whether it would take the connection without TLS,
+and says what it answered:
+
+```
+TLS to the database at db.internal:5432: the server offers no TLS, and the
+mode is require (ORDO_PG_SSLMODE is unset). Turn TLS on at the server. The
+server accepts connections without TLS. To allow that, set
+ORDO_PG_SSLMODE=prefer
+```
+
+- When the mode came from a connection string, it names that setting:
+  `set sslmode=prefer in ORDO_CONSOLE_DATABASE_URL`.
+- When plain would not work either, it says
+  `The server did not answer without TLS either:` and the cause.
+- The question names the user and the database, as every login does. It sends
+  no password and runs nothing. It is asked once for each server until Ordo
+  restarts.
+- If this server had TLS before, find out why it stopped before you allow
+  `prefer`. Someone between Ordo and the server can cause the same refusal.
 
 **What a connection string may hold** (`ORDO_CONSOLE_DATABASE_URL`,
 `ORDO_IDENTITY_DATABASE_URL`):
@@ -545,12 +571,18 @@ logged, nor a host whose every address is loopback.
 
 **When you upgrade to this version:**
 
-- Nothing needs setting. A server without TLS is reached as before, and one
-  with TLS is now reached over it.
-- `sslmode=require` in the console's or the identity service's connection
-  string was read and ignored. It is now kept, so a server without TLS is
-  refused, and the refusal names the setting. Change it to `sslmode=prefer`
-  if that is what you have.
+- **A Postgres without TLS is refused.** Earlier versions never used TLS and
+  did not say so. Before you upgrade, do one of these:
+  - turn TLS on at your Postgres (`ssl = on`, with a certificate and key). A
+    managed Postgres has it on already, and then nothing needs setting.
+  - set `ORDO_PG_SSLMODE=prefer`, where the network between is your own.
+- This holds for the deployment's database, each tenant's server, the
+  console's and the identity service's. A tenant's own server takes the
+  deployment's mode too: one server without TLS needs `prefer` for all.
+- A Unix socket needs nothing.
+- `sslmode` in the console's or the identity service's connection string was
+  read and ignored. It is now kept. `require` refuses a server without TLS
+  and names the setting; change it to `sslmode=prefer` to allow it.
 - `channel_binding=require` there was ignored too, and is now kept.
 
 **Post-quantum key exchange to Postgres.** Ordo offers X25519MLKEM768 here
@@ -1909,6 +1941,8 @@ the tag (`plan-versions.md` §2.8):
 docker run --rm -e ORDO_PG_HOST=... -e ORDO_PG_USER=... -e ORDO_PG_PASSWORD=... \
   -e ORDO_PG_DB=... <new image> release-check --direct
 ```
+
+Add `-e ORDO_PG_SSLMODE=prefer` when your Postgres has no TLS.
 
 - It checks every version a tenant is pinned to or may move to: it still
   compiles, its `auth` block is inside the new ranges, its ops register,

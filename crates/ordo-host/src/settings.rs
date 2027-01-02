@@ -1439,7 +1439,7 @@ pub static REGISTRY: &[Setting] = &[
     s(
         "ORDO_PG_SSLMODE",
         "Databases and pools",
-        r#"prefer"#,
+        r#"require"#,
         r#"`disable`, `prefer`, `require`, `verify-ca` or `verify-full`"#,
     ),
     s(

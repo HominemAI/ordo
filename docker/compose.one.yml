@@ -132,6 +132,11 @@ services:
       ORDO_IDENTITY_DATABASE_URL_FILE: /run/secrets/identity-database-url
       # The deployment, revision 1. Every setting is in docs/deploying.md.
       ORDO_PG_HOST: deployment-db
+      # The two Postgres here have no TLS, and are reached on this file's own
+      # network, on this machine. Ordo refuses that unless it is said. For a
+      # Postgres anywhere else, delete this line and turn TLS on there
+      # (docs/deploying.md, "TLS to Postgres"). It is for all 3 children.
+      ORDO_PG_SSLMODE: prefer
       ORDO_PG_PORT: "5432"
       ORDO_PG_USER: ordo
       ORDO_PG_DB: ordo

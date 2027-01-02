@@ -118,6 +118,10 @@ Point the settings at them:
 - Console: put the whole URL in `docker/secrets/console-database-url`, for
   example `postgres://console:PASSWORD@console-host:5432/ordo_console`.
 - Identity: put its URL in `docker/secrets/identity-database-url`.
+- TLS: delete the `ORDO_PG_SSLMODE: prefer` line from the compose file. Ordo
+  then uses TLS only, and refuses a server without it
+  (`docs/deploying.md`, "TLS to Postgres"). Keep the line only where the
+  network between is your own.
 - Delete the `deployment-db`, `console-db` and `identity-db-setup`
   services from the compose file, and their `depends_on` lines.
 - The password files the script wrote for the bundled databases

@@ -11,9 +11,19 @@
 //! [`SslMode`] has libpq's names and meanings. A connection string's own
 //! `sslmode` and `sslrootcert` win. A connection that names none takes the
 //! deployment's, [`SSLMODE_ENV`] and [`SSLROOTCERT_ENV`]. Unset, the mode is
-//! `prefer`. A Unix socket never uses TLS, whatever the mode, as in libpq.
+//! `require`: a server without TLS is refused until the deployment owner says
+//! otherwise (owner, 2027-01-02). A Unix socket never uses TLS, whatever the
+//! mode, as in libpq.
 //!
-//! # `prefer` never refuses what plain text would reach
+//! # The refusal says whether plain text would work
+//!
+//! When TLS is what failed, the server is asked once, without TLS, whether it
+//! would take this login ([`would_take_plain`]): the startup message, and its
+//! first answer. That names the user and the database, sends no password and
+//! runs no statement. Once for each server in a process; later refusals
+//! repeat the answer.
+//!
+//! # `prefer`, set on purpose, goes on without TLS
 //!
 //! When the server has no TLS, the connection goes on without it. When the
 //! handshake fails, or the server refuses the login over TLS, the connection
@@ -69,10 +79,10 @@ pub enum SslMode {
     /// Never.
     Disable,
     /// When the server has it. Nothing is checked.
-    #[default]
     Prefer,
     /// Always. The certificate is checked only when a root file is given, as
     /// `verify-ca` does.
+    #[default]
     Require,
     /// Always, and a trusted root must have issued the certificate.
     VerifyCa,
@@ -253,8 +263,20 @@ pub struct Refused {
     pub mode: SslMode,
     pub mode_by: SetBy,
     pub why: Why,
+    /// Whether the server would take the connection without TLS, when TLS is
+    /// what failed and the server was asked.
+    pub plain: Option<Plain>,
     root_by: Option<SetBy>,
     source: Option<tokio_postgres::Error>,
+}
+
+/// A server's answer to a login without TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plain {
+    /// It asked for a password, or for nothing.
+    Accepted,
+    /// It refused, or nothing came back. In these words.
+    Refused(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,12 +315,10 @@ impl std::fmt::Display for Refused {
         match &self.why {
             Why::NoTlsOffered => write!(
                 f,
-                "the server offers no TLS, and {mode}. Turn TLS on at the server, or set {} to \
-                 connect without it",
-                set(SslMode::Prefer)
+                "the server offers no TLS, and {mode}. Turn TLS on at the server"
             ),
             Why::Handshake(said) => {
-                write!(f, "the handshake failed: {said}. {}", capital(&mode))?;
+                write!(f, "TLS failed: {said}. {}", capital(&mode))?;
                 match self.root_by {
                     Some(_) => write!(f, ", and the trusted certificates are from {root}"),
                     None if self.mode == SslMode::VerifyFull => write!(
@@ -333,6 +353,17 @@ impl std::fmt::Display for Refused {
                  use it. It needs TLS and a SCRAM password ({mode}). Remove channel_binding to \
                  connect without it"
             ),
+        }?;
+        match &self.plain {
+            None => Ok(()),
+            Some(Plain::Accepted) => write!(
+                f,
+                ". The server accepts connections without TLS. To allow that, set {}",
+                set(SslMode::Prefer)
+            ),
+            Some(Plain::Refused(cause)) => {
+                write!(f, ". The server did not answer without TLS either: {cause}")
+            }
         }
     }
 }
@@ -361,6 +392,7 @@ impl InForce {
             mode: self.mode,
             mode_by: self.mode_by,
             why,
+            plain: None,
             root_by: self.root.as_ref().map(|_| self.root_by),
             source: None,
         }
@@ -638,6 +670,8 @@ pub(crate) struct Dialling {
     inner: MakeRustlsConnect,
     within: Duration,
     host: String,
+    port: u16,
+    user: String,
     /// `host:port`, for the log and for what was seen.
     server: String,
 }
@@ -659,6 +693,8 @@ impl Dialling {
             inner,
             within: cfg.acquire_timeout,
             host: cfg.host.clone(),
+            port: cfg.port,
+            user: cfg.user.clone(),
             server: server(cfg),
         })
     }
@@ -703,7 +739,7 @@ impl Dialling {
             Err(e) => e,
         };
         if self.tls.mode != SslMode::Prefer || !plain_may_work(&first, &seen) {
-            return Err(self.explained(first, &seen));
+            return Err(self.explained(first, &seen, &db).await);
         }
         dial.ssl_mode(Driver::Disable);
         match Box::pin(dial.connect(self.noting(&Seen::default()))).await {
@@ -714,13 +750,13 @@ impl Dialling {
             }
             // With TLS the server had already answered, and that answer is
             // the better one.
-            Err(_) if seen.finished() => Err(self.explained(first, &seen)),
+            Err(_) if seen.finished() => Err(self.explained(first, &seen, &db).await),
             Err(second) => Err(driver_error(second)),
         }
     }
 
     /// A driver error, as a [`Refused`] when a TLS setting explains it.
-    fn explained(&self, e: tokio_postgres::Error, seen: &Seen) -> PoolError {
+    async fn explained(&self, e: tokio_postgres::Error, seen: &Seen, db: &str) -> PoolError {
         let why = if cause_reads(&e, "server does not support TLS") {
             Why::NoTlsOffered
         } else if cause_reads(&e, "server did not use channel binding") {
@@ -730,11 +766,35 @@ impl Dialling {
         } else {
             return driver_error(e);
         };
+        let plain = match why {
+            Why::NoTlsOffered | Why::Handshake(_) => Some(self.plain(db).await),
+            _ => None,
+        };
         PoolError::from(Refused {
             server: Some(self.server.clone()),
             source: Some(e),
+            plain,
             ..self.tls.refused(why)
         })
+    }
+
+    /// Whether the server would take this login without TLS: asked once for
+    /// each server in this process, and the answer kept.
+    async fn plain(&self, db: &str) -> Plain {
+        type Asked = Arc<tokio::sync::OnceCell<Plain>>;
+        static ASKED: LazyLock<Mutex<HashMap<String, Asked>>> = LazyLock::new(Mutex::default);
+        let cell = lock(&ASKED).entry(self.server.clone()).or_default().clone();
+        let ask = || async {
+            let asked = would_take_plain(&self.host, self.port, &self.user, db);
+            match tokio::time::timeout(self.within, asked).await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(e)) => Plain::Refused(e.to_string()),
+                Err(_) => {
+                    Plain::Refused(format!("no answer within {} ms", self.within.as_millis()))
+                }
+            }
+        };
+        cell.get_or_init(ask).await.clone()
     }
 
     /// Keep how this connection went, and log the first unencrypted one to
@@ -769,6 +829,53 @@ impl Dialling {
             self.tls.mode_by.with_mode(SslMode::VerifyFull)
         );
     }
+}
+
+/// Ask a server, without TLS, whether it would take this login: the startup
+/// message, and the first answer to it. On a socket of its own, because the
+/// driver goes on to log in, and to open a session when no password is asked
+/// for. There is no password here to send.
+async fn would_take_plain(host: &str, port: u16, user: &str, db: &str) -> io::Result<Plain> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    /// No answer worth reading is longer. What sends one is not Postgres.
+    const MOST: usize = 4096;
+
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let mut socket = tokio::net::TcpStream::connect((host, port)).await?;
+    // Protocol 3.0.
+    let mut body = 196_608_i32.to_be_bytes().to_vec();
+    for part in ["user", user, "database", db, ""] {
+        body.extend_from_slice(part.as_bytes());
+        body.push(0);
+    }
+    socket.write_i32(body.len() as i32 + 4).await?;
+    socket.write_all(&body).await?;
+    let kind = socket.read_u8().await?;
+    let len = socket.read_i32().await?;
+    Ok(match kind {
+        b'R' => Plain::Accepted,
+        b'E' => {
+            let len = usize::try_from(len).unwrap_or(0).saturating_sub(4);
+            let mut fields = vec![0; len.min(MOST)];
+            socket.read_exact(&mut fields).await?;
+            Plain::Refused(server_said(&fields))
+        }
+        _ => Plain::Refused("what answered does not speak Postgres".to_string()),
+    })
+}
+
+/// The message and the code of a server's error, from its fields.
+fn server_said(fields: &[u8]) -> String {
+    let field = |kind: u8| {
+        let found = fields.split(|b| *b == 0).find(|f| f.first() == Some(&kind));
+        let text = String::from_utf8_lossy(found.map_or(&[][..], |f| &f[1..]));
+        // From a server nothing has identified, on its way to a log.
+        text.chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect::<String>()
+    };
+    format!("{} ({})", field(b'M'), field(b'C'))
 }
 
 /// Whether the driver's error has this cause. It has no type for these.
@@ -904,7 +1011,7 @@ mod tests {
     use crate::dburl::{follow_password, parse_database_url};
     use crate::Password;
     use rustls::NamedGroup;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -951,6 +1058,11 @@ mod tests {
         port: u16,
         logins: Arc<Mutex<Vec<Login>>>,
         dials: Arc<AtomicUsize>,
+        /// The startup messages that came without TLS and after which
+        /// nothing did, without the protocol number.
+        startups: Arc<Mutex<Vec<String>>>,
+        /// Refuse a login without TLS with 28000, as `hostssl` lines alone.
+        only_tls: Arc<AtomicBool>,
     }
 
     impl Server {
@@ -964,6 +1076,9 @@ mod tests {
             let seen = logins.clone();
             let dials = Arc::new(AtomicUsize::new(0));
             let dialled = dials.clone();
+            let startups = Arc::new(Mutex::new(Vec::new()));
+            let only_tls = Arc::new(AtomicBool::new(false));
+            let (left, tls_alone) = (startups.clone(), only_tls.clone());
             let acceptor = client_tls::acceptor_for_tests(LEAF, LEAF_KEY);
             let plain = match takes {
                 "" => Hba::Trust,
@@ -973,6 +1088,11 @@ mod tests {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     dialled.fetch_add(1, Ordering::SeqCst);
                     let (seen, acceptor) = (seen.clone(), acceptor.clone());
+                    let left = left.clone();
+                    let plain = match tls_alone.load(Ordering::SeqCst) {
+                        true => Hba::NoLine,
+                        false => plain,
+                    };
                     tokio::spawn(async move {
                         let mut first = body(&mut socket).await?;
                         if first == SSL_REQUEST {
@@ -989,7 +1109,12 @@ mod tests {
                                 Offers::No => first = body(&mut socket).await?,
                             }
                         }
-                        login(socket, Some(first), None, &seen, plain).await
+                        let said = String::from_utf8_lossy(&first[4..]).into_owned();
+                        let out = login(socket, Some(first), None, &seen, plain).await;
+                        if out.is_err() {
+                            lock(&left).push(said);
+                        }
+                        out
                     });
                 }
             });
@@ -997,6 +1122,8 @@ mod tests {
                 port,
                 logins,
                 dials,
+                startups,
+                only_tls,
             }
         }
 
@@ -1098,7 +1225,7 @@ mod tests {
         let unset = PgTls::from_vars(&env(&[])).unwrap();
         assert_eq!(unset, none);
         let default = none.over(&unset);
-        assert_eq!(default.mode, SslMode::Prefer);
+        assert_eq!(default.mode, SslMode::Require);
         assert_eq!(default.mode_by, SetBy::Default);
         assert_eq!(Checks::of(&default).unwrap(), Checks::Nothing);
 
@@ -1217,14 +1344,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefer_uses_tls_when_the_server_has_it_and_gets_the_hybrid() {
-        let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
-        let cfg = s.config(PgTls::default());
-        assert_eq!(cfg.encrypted(), None);
-        open(&cfg).await.expect("opens");
-        assert_eq!(cfg.encrypted(), Some(true));
-        let group = Some(NamedGroup::X25519MLKEM768);
-        assert_eq!(s.logins()[0].group, group);
+    async fn a_server_with_tls_is_reached_over_it_and_gets_the_hybrid() {
+        for tls in [PgTls::default(), PgTls::mode(SslMode::Prefer)] {
+            let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
+            let cfg = s.config(tls);
+            assert_eq!(cfg.encrypted(), None);
+            open(&cfg).await.expect("opens");
+            assert_eq!(cfg.encrypted(), Some(true));
+            let group = Some(NamedGroup::X25519MLKEM768);
+            assert_eq!(s.logins()[0].group, group);
+            assert_eq!(s.dials(), 1);
+        }
+    }
+
+    /// The default refuses a server without TLS, and says what would let it
+    /// in. The one question it asks without TLS carries no password.
+    #[tokio::test]
+    async fn the_default_refuses_a_server_without_tls_and_says_plain_would_work() {
+        for (offers, says) in [
+            (
+                Offers::No,
+                "the server offers no TLS, and the mode is require",
+            ),
+            (Offers::Broken, "TLS failed: "),
+        ] {
+            let s = Server::start(offers, "right", Hba::NoLine).await;
+            let cfg = s.config(PgTls::default());
+            let first = open(&cfg).await.expect_err("refused");
+            let why = first.tls_refused().expect("a TLS refusal");
+            assert_eq!(why.mode_by, SetBy::Default);
+            assert_eq!(why.plain, Some(Plain::Accepted));
+            let text = first.to_string();
+            for part in [
+                says,
+                "(ORDO_PG_SSLMODE is unset)",
+                "The server accepts connections without TLS. To allow that, set \
+                 ORDO_PG_SSLMODE=prefer",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            assert_eq!(s.dials(), 2, "the connection and one question");
+            // Said again, and not asked again.
+            let again = open(&cfg).await.expect_err("refused");
+            let again = again.tls_refused().expect("a TLS refusal");
+            assert_eq!(again.plain, Some(Plain::Accepted));
+            assert_eq!(s.dials(), 3);
+            assert_eq!(s.logins(), [], "no password was sent");
+            // The stand-in notes it once it sees the socket closed.
+            for _ in 0..200 {
+                if !lock(&s.startups).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(*lock(&s.startups), ["user\0ordo\0database\0ordo\0\0"]);
+            assert_eq!(cfg.encrypted(), None);
+        }
+    }
+
+    /// `hostssl` lines alone, and a handshake this side refuses.
+    #[tokio::test]
+    async fn a_server_that_takes_no_plain_login_either_is_said() {
+        let s = Server::start(Offers::Yes, "", Hba::Password("right")).await;
+        s.only_tls.store(true, Ordering::SeqCst);
+        let e = open(&s.config(PgTls {
+            root: Some(ca()),
+            ..PgTls::mode(SslMode::VerifyFull)
+        }))
+        .await
+        .expect_err("the name is not the certificate's");
+        let text = e.to_string();
+        assert!(text.contains("not valid for"), "{text}");
+        assert!(
+            text.contains("The server did not answer without TLS either: refused (28000)"),
+            "{text}"
+        );
+        assert!(!text.contains("prefer"), "{text}");
+        assert_eq!(s.logins(), []);
     }
 
     #[tokio::test]
@@ -1235,7 +1431,7 @@ mod tests {
             (Offers::Yes, Hba::NoLine),
         ] {
             let s = Server::start(offers, "right", over_tls).await;
-            let cfg = s.config(PgTls::default());
+            let cfg = s.config(PgTls::mode(SslMode::Prefer));
             open(&cfg).await.expect("opens");
             assert_eq!(s.logins(), plain("right"));
             assert_eq!(cfg.encrypted(), Some(false));
@@ -1247,7 +1443,7 @@ mod tests {
     #[tokio::test]
     async fn prefer_goes_on_without_tls_when_the_login_over_tls_is_refused() {
         let s = Server::start(Offers::Yes, "right", Hba::Password("other")).await;
-        let cfg = s.config(PgTls::default());
+        let cfg = s.config(PgTls::mode(SslMode::Prefer));
         open(&cfg).await.expect("opens");
         let logins = s.logins();
         assert_eq!(logins.len(), 2, "{logins:?}");
@@ -1258,7 +1454,7 @@ mod tests {
         // `hostssl` asks for a password, `hostnossl` is `trust`, and no
         // password is configured.
         let s = Server::start(Offers::Yes, "", Hba::Password("x")).await;
-        let mut cfg = s.config(PgTls::default());
+        let mut cfg = s.config(PgTls::mode(SslMode::Prefer));
         cfg.password = None;
         open(&cfg).await.expect("opens without a password");
         assert_eq!(s.logins(), plain(""));
@@ -1273,7 +1469,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_read_again_is_at_most_4_dials() {
         let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
-        let mut cfg = s.config(PgTls::default());
+        let mut cfg = s.config(PgTls::mode(SslMode::Prefer));
         cfg.password = Some(Password::kept_in("a test", "old", || Ok("new".to_string())));
         let e = open(&cfg).await.expect_err("neither password");
         assert!(e.is_auth_failure(), "{e}");
@@ -1310,7 +1506,7 @@ mod tests {
             let s = Server::start(offers, "right", Hba::Password("right")).await;
             let cfg = s.config(PgTls {
                 channel_binding: Some(ChannelBinding::Require),
-                ..PgTls::default()
+                ..PgTls::mode(SslMode::Prefer)
             });
             let e = open(&cfg).await.expect_err("refused");
             let why = &e.tls_refused().expect("a TLS refusal").why;
@@ -1322,7 +1518,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_reached_without_encryption_is_listed_with_its_databases() {
         let s = Server::start(Offers::No, "right", Hba::NoLine).await;
-        let mut cfg = s.config(PgTls::default());
+        let mut cfg = s.config(PgTls::mode(SslMode::Prefer));
         let listed = || {
             let server = format!("127.0.0.1:{}", s.port);
             not_encrypted().into_iter().find(|n| n.server == server)
@@ -1336,7 +1532,9 @@ mod tests {
         }
         // An encrypted server is not.
         let s = Server::start(Offers::Yes, "right", Hba::Password("right")).await;
-        open(&s.config(PgTls::default())).await.expect("opens");
+        open(&s.config(PgTls::mode(SslMode::Prefer)))
+            .await
+            .expect("opens");
         let server = format!("127.0.0.1:{}", s.port);
         assert!(not_encrypted().iter().all(|n| n.server != server));
     }
@@ -1384,13 +1582,10 @@ mod tests {
                 e.contains("mode is require (sslmode in ORDO_CONSOLE_DATABASE_URL)"),
                 "{e}"
             );
-            if offers == Offers::No {
-                assert!(e.contains("the server offers no TLS"), "{e}");
-                assert!(
-                    e.contains("set sslmode=prefer in ORDO_CONSOLE_DATABASE_URL"),
-                    "{e}"
-                );
-            }
+            assert!(
+                e.contains("set sslmode=prefer in ORDO_CONSOLE_DATABASE_URL"),
+                "{e}"
+            );
             assert_eq!(s.logins(), []);
         }
     }

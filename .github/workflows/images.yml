@@ -354,6 +354,7 @@ jobs:
             -e ORDO_CONSOLE_ORIGIN=http://localhost:8081 \
             -e ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true \
             -e ORDO_PG_HOST=localhost \
+            -e ORDO_PG_SSLMODE=prefer \
             -e ORDO_PG_PORT=5432 \
             -e ORDO_PG_USER=ordo \
             -e ORDO_PG_DB=postgres \
@@ -466,6 +467,7 @@ jobs:
             -e ORDO_CONSOLE_DATABASE_URL=postgres://ordo:ordo@localhost:5432/ordo_console \
             -e ORDO_CONSOLE_ORIGIN=http://localhost:8081 \
             -e ORDO_PG_HOST=localhost \
+            -e ORDO_PG_SSLMODE=prefer \
             -e ORDO_PG_USER=ordo \
             -e ORDO_PG_DB=postgres \
             ordo:smoke > refuse.log 2>&1
@@ -611,6 +613,7 @@ jobs:
             --network host \
             -e ORDO_PSQL=/usr/bin/psql \
             -e ORDO_PG_HOST=localhost \
+            -e ORDO_PG_SSLMODE=prefer \
             -e ORDO_PG_PORT=5432 \
             -e ORDO_PG_USER=ordo \
             -e PGPASSWORD=ordo \

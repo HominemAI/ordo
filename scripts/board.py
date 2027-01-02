@@ -6,6 +6,7 @@
     python3 scripts/board.py ls --needs       tasks waiting on the owner
     python3 scripts/board.py marks            the owner's per-ask marks since the last read (--all, --mark questions)
     python3 scripts/board.py ls --blocked     tasks that are blocked (status=stop:Blocked)
+    python3 scripts/board.py ls --recent [N]  the N tasks touched last, newest first (default 20)
     python3 scripts/board.py summary "two or three sentences" --look id:why id:why --tile "Tests green=1,914"
     python3 scripts/board.py ls --future      tasks for after the first deployment (set <id> --future | --now)
     python3 scripts/board.py docs [text]      the documents and what each is for
@@ -86,7 +87,8 @@ create table if not exists items(
   ref text, name text, sub text, decided text,
   status_cls text, status text, explain text, ask text, suggest text,
   asked_after integer not null default 0, asks text not null default '[]',
-  future integer not null default 0, work text not null default '', where_ text not null default '');
+  future integer not null default 0, work text not null default '', where_ text not null default '',
+  touched text not null default '');
 create table if not exists answers(
   seq integer primary key, item text not null, at text not null,
   status text not null, text text not null, source text not null,
@@ -126,6 +128,7 @@ def connect():
                              ("items", "future", "integer not null default 0"),
                              ("items", "work", "text not null default ''"),
                              ("items", "where_", "text not null default ''"),
+                             ("items", "touched", "text not null default ''"),
                              ("answers", "ask", "integer not null default 0")):
         if col not in [c[1] for c in con.execute(f"pragma table_info({table})")]:
             con.execute(f"alter table {table} add column {col} {kind}")
@@ -150,11 +153,11 @@ def load(con):
         asks = r.get("asks") or ([{"text": r["ask"]}] if (r.get("ask") or "").strip() else [])
         con.execute(
             "insert into items(pos,id,ref,name,sub,decided,status_cls,status,explain,ask,suggest,"
-            "asked_after,asks,future,work,where_) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "asked_after,asks,future,work,where_,touched) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pos, r["id"], *(str(r.get(k) or "") for k in ("ref", "name", "sub", "decided")),
              st[0], st[1], r.get("explain") or "", joined(asks), r.get("suggest") or "",
              r.get("asked_after", 0), json.dumps(asks, ensure_ascii=False), int(bool(r.get("future"))),
-             r.get("work") or "", r.get("where") or ""))
+             r.get("work") or "", r.get("where") or "", r.get("touched") or ""))
     if ANSWERS.exists():
         for line in ANSWERS.read_text().splitlines():
             a = json.loads(line)
@@ -180,6 +183,9 @@ def item_json(r):
     if r["future"]:
         out["future"] = True
     out["work"], out["where"] = r["work"], r["where_"]
+    # Absent until the task is next written, so a new stamp rewrites one line.
+    if r["touched"]:
+        out["touched"] = r["touched"]
     return out
 
 
@@ -210,11 +216,42 @@ def export(con):
     con.execute("insert or replace into meta values('snapshot', ?)", (digest(),))
 
 
+def contents(con):
+    """What each task says, by id. A change here counts as touching the task.
+    Where it sits on the board, and whether Claude has read an answer, do not."""
+    out = {}
+    for r in con.execute("select * from items where id is not null"):
+        out[r["id"]] = [{k: r[k] for k in r.keys() if k not in ("pos", "touched")}]
+    for a in con.execute("select item, seq, ask, status, text from answers order by seq"):
+        if a["item"] in out:
+            out[a["item"]].append(tuple(a))
+    return out
+
+
+def touched(con):
+    """When each task was last touched, by id: the latest of its own stamp, its
+    answers and its marks. A task written before there were stamps has only the
+    last two, and '' when it has neither. ISO text, so it sorts as it is."""
+    out = {r["id"]: r["touched"] for r in con.execute("select id, touched from items where id is not null")}
+    heard = [(a["item"], a["at"]) for a in con.execute("select item, max(at) at from answers group by item")]
+    marked = [(k.rpartition(":")[0], v["at"][:19] + "Z") for k, v in marks().items() if v.get("at")]
+    for item, at in heard + marked:
+        if item in out:
+            out[item] = max(out[item], at)
+    return out
+
+
 @contextmanager
-def write(con):
+def write(con, touching=None):
+    """One change to the board: every task it altered is stamped, and the files
+    are exported. `touching` names a task whose change is kept elsewhere (a mark)."""
     con.execute("begin immediate")
     try:
+        before = contents(con)
         yield
+        con.executemany("update items set touched=? where id=?",
+                        [(now(), item) for item, said in contents(con).items()
+                         if item == touching or said != before.get(item)])
         export(con)
         con.execute("commit")
     except BaseException:
@@ -323,6 +360,14 @@ def cmd_ls(con, a):
         rows = con.execute("select * from items where status_cls=? order by pos", (BLOCKED,)).fetchall()
     else:
         rows = con.execute("select * from items order by pos").fetchall()
+    at = {}
+    if a.recent is not None:
+        if a.recent < 1:
+            sys.exit("--recent takes a number of tasks, 1 or more")
+        at = touched(con)
+        # The sort is stable, so tasks with no date stay last in board order.
+        rows = sorted((r for r in rows if r["grp"] is None), key=lambda r: at[r["id"]], reverse=True)
+    shown = 0
     for r in rows:
         if r["grp"] is not None:
             if not a.grep and not a.future and a.work is None:
@@ -334,14 +379,17 @@ def cmd_ls(con, a):
             continue
         line = f"{r['id']}  [{r['ref']}]  {r['status']}{' / ' + r['work'] if r['work'] else ''}  {r['name']}"
         if not a.grep or a.grep.lower() in (line + " " + r["sub"]).lower():
-            print(line)
+            print(f"{at[r['id']][:10] or 'no date':10}  {line}" if a.recent else line)
+            shown += 1
+            if shown == a.recent:
+                break
 
 
 def cmd_get(con, a):
     r = con.execute("select * from items where id=?", (a.id,)).fetchone()
     if not r:
         sys.exit(f"no task with id {a.id}")
-    row = item_json(r)
+    row = {**item_json(r), "touched": touched(con)[a.id]}
     if a.fields:
         for f in a.fields:
             if f == "asks":
@@ -1023,10 +1071,11 @@ def board(con):
     by = {}
     for x in con.execute("select * from answers order by seq"):
         by.setdefault(x["item"], []).append(answer_json(x))
-    items = []
+    items, at = [], touched(con)
     for r in con.execute("select * from items order by pos"):
         row = item_json(r)
         if "id" in row:
+            row["touched"] = at[row["id"]]
             row["answers"] = by.get(row["id"], [])
         items.append(row)
     return {"items": items, "summary": summary(), "docs": documents()}
@@ -1158,22 +1207,24 @@ def mark_save(item, ask, mark):
     con = connect()
     try:
         row = con.execute("select asks from items where id=?", (item,)).fetchone()
+        # Clearing is allowed past the last ask, so a mark left behind when a
+        # rewrite dropped asks can still be taken off.
+        if not row or not 0 <= ask <= len(json.loads(row["asks"])) and mark:
+            raise ValueError(item)
+        at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        # The stamp is what remembers a cleared mark, which leaves no date.
+        with write(con, touching=item):
+            m, key = marks(), f"{item}:{ask}"
+            if mark:
+                m[key] = {"mark": mark, "at": at}
+            else:
+                m.pop(key, None)
+            tmp = MARKS.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(sorted(m.items())), ensure_ascii=False, indent=1) + "\n")
+            tmp.replace(MARKS)
+        return at
     finally:
         con.close()
-    # Clearing is allowed past the last ask, so a mark left behind when a
-    # rewrite dropped asks can still be taken off.
-    if not row or not 0 <= ask <= len(json.loads(row["asks"])) and mark:
-        raise ValueError(item)
-    m, key = marks(), f"{item}:{ask}"
-    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    if mark:
-        m[key] = {"mark": mark, "at": at}
-    else:
-        m.pop(key, None)
-    tmp = MARKS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(dict(sorted(m.items())), ensure_ascii=False, indent=1) + "\n")
-    tmp.replace(MARKS)
-    return at
 
 
 def asking_on(item, asks=None):
@@ -1359,6 +1410,8 @@ def main():
     c = s.add_parser("ls"); c.add_argument("--needs", action="store_true")
     c.add_argument("--future", action="store_true", help="only tasks for after the first deployment")
     c.add_argument("--blocked", action="store_true"); c.add_argument("--grep")
+    c.add_argument("--recent", nargs="?", type=int, const=20, metavar="N",
+                   help="the N tasks touched last, newest first (default 20); combines with the others")
     c.add_argument("--work", metavar="STATE", help="only tasks whose work is in this state; '' for unaudited")
     c = s.add_parser("get"); c.add_argument("id"); c.add_argument("fields", nargs="*")
     c = s.add_parser("set"); c.add_argument("id"); c.add_argument("pairs", nargs="*"); where(c)

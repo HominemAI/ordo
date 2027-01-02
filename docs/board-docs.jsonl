@@ -117,6 +117,7 @@
 {"file": "howto-pause.md", "kind": "guide", "what": "How an app developer and a deployment owner pause and resume a tenant: nopause ops, who may pause, what still answers"}
 {"file": "howto-public.md", "kind": "guide", "what": "How an app developer makes data readable by visitors who are not signed in: the public qualifier, the anonymous door, the cache, its settings, and what is not built yet"}
 {"file": "howto-roles.md", "kind": "guide", "what": "How to set who may call each op: the app's template, a tenant's own profile, groups and overrides"}
+{"file": "howto-rotating-credentials.md", "kind": "guide", "what": "How to rotate every credential in a deployment: one runbook per credential, what keeps working during it, and how to check it took"}
 {"file": "howto-routines.md", "kind": "guide", "what": "How to write a routine: triggers, the body, the change bound, paused tenants, failures"}
 {"file": "howto-sharing.md", "kind": "guide", "what": "For app developers: share links and guests, how to grant, revoke and set a link's lifetime"}
 {"file": "howto-sign-in.md", "kind": "guide", "what": "For app developers: passkey sign-in, a React page with live data, first sign-up, guards and the errors a page handles"}

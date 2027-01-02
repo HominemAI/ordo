@@ -1686,6 +1686,7 @@ dependencies = [
  "async-trait",
  "ed25519-dalek",
  "ordo-door-client",
+ "ordo-env",
  "ordo-fault",
  "ordo-identity",
  "serde_json",
@@ -1698,6 +1699,7 @@ version = "0.5.2"
 dependencies = [
  "axum",
  "ed25519-dalek",
+ "ordo-api",
  "ordo-commandlog",
  "ordo-crypto",
  "ordo-door-client",

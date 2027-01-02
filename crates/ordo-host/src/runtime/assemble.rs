@@ -1897,7 +1897,7 @@ async fn wire_identity_service(
     // The door for other deployments, kept for the ops that answer them.
     let peer_door: Arc<crate::peer_door::PeerDoor>;
     let var: crate::peer_settings::Settings = Arc::new(|k: &str| std::env::var(k).ok());
-    match crate::identity_keys::IdentitySettings::from_env()
+    match crate::identity_keys::settings_from_env()
         .map_err(|(var, detail)| BootRefusal::Invalid { var, detail })?
     {
         None => {
@@ -3414,10 +3414,7 @@ impl Runtime {
             None => {
                 // Without the identity service nobody can sign in to apply
                 // the first program through the door.
-                let how = if matches!(
-                    crate::identity_keys::IdentitySettings::from_env(),
-                    Ok(Some(_))
-                ) {
+                let how = if matches!(crate::identity_keys::settings_from_env(), Ok(Some(_))) {
                     "Run `ordo apply <dir> --host <this deployment>` and this node will swap \
                      it in"
                         .to_string()

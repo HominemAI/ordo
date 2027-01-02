@@ -40,6 +40,9 @@ struct State {
     seeds: Vec<u8>,
     tags: Tags,
     down: bool,
+    /// The sets other replicas behind the address hold, each with its mark:
+    /// request N is answered by replica N. Empty, `seeds` is the one.
+    replicas: Vec<(Vec<u8>, &'static str)>,
     /// The status each request got, in order.
     answered: Vec<u16>,
     requests: Vec<String>,
@@ -56,6 +59,7 @@ impl Service {
             seeds: seeds.to_vec(),
             tags,
             down: false,
+            replicas: Vec::new(),
             answered: Vec::new(),
             requests: Vec::new(),
         }));
@@ -97,6 +101,14 @@ impl Service {
 
 impl State {
     fn answer(&mut self, request: String) -> String {
+        let turn = self.answered.len() % self.replicas.len().max(1);
+        let mark = match self.replicas.get(turn).cloned() {
+            Some((seeds, mark)) => {
+                self.seeds = seeds;
+                format!("{KEY_SET_MARK_HEADER}: {mark}\r\n")
+            }
+            None => String::new(),
+        };
         let tag = format!("\"{:?}\"", self.seeds).replace(", ", "-");
         let named = request.contains(&format!("if-none-match: {tag}"));
         self.requests.push(request);
@@ -113,7 +125,7 @@ impl State {
             _ => format!("etag: {tag}\r\n"),
         };
         format!(
-            "HTTP/1.1 {status} X\r\n{etag}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} X\r\n{etag}{mark}content-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
     }
@@ -171,25 +183,138 @@ async fn a_retired_key_is_gone_at_the_next_check_and_an_unchanged_set_is_not_rea
 }
 
 #[tokio::test]
-async fn without_an_etag_it_reads_on_the_long_period_alone_and_says_so() {
+async fn without_an_etag_each_check_reads_the_set_whole_and_says_so() {
     let s = Service::start(&[1, 2], Tags::None).await;
     let c = s.client(NEVER);
     c.refresh().await.unwrap();
-    assert!(c.told_no_revision.load(Ordering::SeqCst));
-    let c = follow(c);
-    tokio::time::sleep(CHECK * 6).await;
-    assert_eq!(s.state().answered.len(), 1, "no check has anything to ask");
-    assert!(has(&c, 1));
-
-    let c = s.client(CHECK * 4);
-    c.refresh().await.unwrap();
+    assert!(c.told_no_tag.load(Ordering::SeqCst));
     let c = follow(c);
     s.state().seeds = vec![2];
-    until("the full read", || !has(&c, 1)).await;
-
-    // The service is upgraded: the next full read turns the checks on.
+    until("the retired key is gone", || !has(&c, 1)).await;
+    // The service is upgraded: the checks ask with a tag again.
     s.state().tags = Tags::Kept;
     until("a 304", || s.state().answered.contains(&304)).await;
+}
+
+/// A replica of an older release, in the middle of an upgrade.
+#[tokio::test]
+async fn one_answer_without_an_etag_does_not_stop_the_checks() {
+    let s = Service::start(&[1, 2], Tags::Kept).await;
+    let c = s.client(NEVER);
+    c.refresh().await.unwrap();
+    s.state().tags = Tags::None;
+    s.state().seeds = vec![1, 2, 3];
+    c.check().await.unwrap();
+    assert!(has(&c, 3));
+    s.state().tags = Tags::Kept;
+    s.state().seeds = vec![2];
+    c.check().await.unwrap();
+    assert!(!has(&c, 1));
+}
+
+/// Two replicas behind one address, one of which has not heard.
+#[tokio::test]
+async fn a_replica_that_is_behind_never_takes_the_client_back() {
+    let s = Service::start(&[], Tags::Kept).await;
+    let old = (vec![1], "1 100");
+    let new = (vec![2], "3 130");
+    s.state().replicas = vec![old.clone(), new.clone()];
+    let c = s.client(NEVER);
+    c.refresh().await.unwrap();
+    assert!(has(&c, 1), "all that replica knows");
+    for _ in 0..9 {
+        c.check().await.unwrap();
+        assert!(has(&c, 2) && !has(&c, 1));
+        c.refresh().await.unwrap();
+        assert!(has(&c, 2) && !has(&c, 1));
+    }
+    // With that replica alone answering, it is said and the set stays.
+    s.state().replicas = vec![old];
+    let e = c.check().await.unwrap_err();
+    assert!(e.to_string().contains("older key set"), "{e}");
+    assert!(has(&c, 2) && !has(&c, 1));
+
+    // A database restored from a backup counts fewer changes, and was read
+    // well after the set held: it is the service's set now.
+    s.state().replicas = vec![(vec![3], "2 191")];
+    c.check().await.unwrap();
+    assert!(has(&c, 3) && !has(&c, 2));
+}
+
+#[tokio::test]
+async fn a_stored_copy_keeps_its_mark_across_a_restart() {
+    let s = Service::start(&[], Tags::Kept).await;
+    s.state().replicas = vec![(vec![2], "3 130")];
+    let copy = Arc::new(Copy::default());
+    copy.0.lock().unwrap().push("the first write fails".into());
+    let c = s.client(NEVER).keeping(copy.clone());
+    c.refresh().await.unwrap();
+    let stored = copy.0.lock().unwrap().last().unwrap().clone();
+
+    s.state().replicas = vec![(vec![1], "1 100")];
+    let c = s.client(NEVER);
+    c.hold_copy(&stored, 7);
+    c.refresh().await.unwrap_err();
+    assert!(has(&c, 2) && !has(&c, 1));
+}
+
+#[tokio::test]
+async fn a_read_that_failed_does_not_spend_the_gap_of_a_new_key() {
+    let s = Service::start(&[1], Tags::Kept).await;
+    let now = Arc::new(AtomicU64::new(100));
+    let clock = now.clone();
+    let limits = KeySetLimits {
+        check: Duration::from_secs(10),
+        ..limits()
+    };
+    let url = DoorUrl::parse(&s.1).unwrap();
+    let read = Arc::new(move || clock.load(Ordering::SeqCst));
+    let c = KeySetClient::new("test", url, limits, read);
+    c.refresh().await.unwrap();
+    let token = |seed: u8| {
+        let header = serde_json::json!({"alg": "EdDSA", "kid": kid(seed)}).to_string();
+        let b64 = ordo_identity::webauthn::b64url_encode;
+        format!(
+            "{}.{}.{}",
+            b64(header.as_bytes()),
+            b64(b"{}"),
+            b64(&[0; 64])
+        )
+    };
+    s.state().down = true;
+    c.prepare(&token(2)).await;
+    let asked = s.state().answered.len();
+    c.prepare(&token(2)).await;
+    assert_eq!(s.state().answered.len(), asked, "not again at once");
+    s.state().down = false;
+    s.state().seeds = vec![1, 2];
+    now.store(110, Ordering::SeqCst);
+    c.prepare(&token(2)).await;
+    assert!(has(&c, 2));
+    // That one could bring a key, so the next waits out the whole gap.
+    let asked = s.state().answered.len();
+    now.store(130, Ordering::SeqCst);
+    c.prepare(&token(9)).await;
+    assert_eq!(s.state().answered.len(), asked);
+}
+
+/// A store that never ends.
+struct Stuck;
+
+#[async_trait::async_trait]
+impl KeepSet for Stuck {
+    async fn keep(&self, _: &str, _: &str, _: u64) -> Result<(), StoreFault> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_hangs_holds_up_no_check() {
+    let s = Service::start(&[1, 2], Tags::Kept).await;
+    let c = follow(s.client(NEVER).keeping(Arc::new(Stuck)));
+    until("the first set", || has(&c, 1)).await;
+    s.state().seeds = vec![2];
+    until("the retired key is gone", || !has(&c, 1)).await;
 }
 
 #[tokio::test]

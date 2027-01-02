@@ -13,7 +13,9 @@
 //!   `If-None-Match` ([`KeySetClient::check`]). Nothing changed is a 304
 //!   with no body. A change is the new set in the same answer. So a key
 //!   retired by `rotate-keys --now` is refused here within one `check` and
-//!   one call (owner, 2027-01-01).
+//!   one call (owner, 2027-01-01). With no `ETag` to send (an older service,
+//!   or a proxy that strips it) each check reads the set whole, and the log
+//!   says so once.
 //! - **When a token names a `kid` it does not hold**, at most once per
 //!   `unknown_kid_gap_secs`, so a stream of forged `kid`s cannot make it
 //!   hammer the service ([`KeySetClient::prepare`]).
@@ -21,26 +23,36 @@
 //! Every request says `Cache-Control: no-cache`, so a proxy on the way asks
 //! the service again and never answers from its own copy.
 //!
-//! An identity service from before the `ETag`, or a proxy that strips it,
-//! leaves nothing to compare. The checks then ask nothing, the full read
-//! every `refresh` does the work as it did before, and the log says so once.
+//! # It never goes back
+//!
+//! Replicas of the service behind one address do not all know of a change at
+//! the same moment. The service sends a [`Mark`] with the set, which counts
+//! the changes its keys had. An answer that counts fewer than the set held
+//! comes from a replica that is behind: it is passed over and the question
+//! asked again at once, on a new connection, which may reach another
+//! replica. A service from before the mark is taken at its word, in the
+//! order it was asked.
 //!
 //! # What it holds
 //!
 //! - Only Ed25519 keys whose `kid` is their RFC 7638 thumbprint
 //!   ([`usable_set`]).
-//! - A set read replaces the one held whole, so a retired key verifies
+//! - A set taken replaces the one held whole, so a retired key verifies
 //!   nothing after it.
 //! - A read that fails leaves the set as it was. [`KeySetClient::held`] is
 //!   the one place the set is given out.
 //! - A caller that must verify after a restart with the service down keeps
-//!   a copy of its own through [`KeepSet`].
+//!   a copy of its own through [`KeepSet`]. Storing it holds up no check.
 //!
 //! # One error
 //!
 //! [`KeySetError`]: the shared door client's [`DoorError`] kept whole, or
 //! the caller's own copy that could not be stored. [`describe`] says the
 //! first in words that name the identity service and its settings.
+//!
+//! # Where it reaches
+//!
+//! [`IdentitySettings`], read the same way by both.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,17 +63,21 @@ use ordo_door_client::{DoorClient, DoorError, DoorUrl};
 use ordo_fault::StoreFault;
 use ordo_identity::deployment_token;
 pub use ordo_identity::deployment_token::{
-    JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_FETCH_SECS, KEY_SET_REFRESH_SECS,
+    JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_FETCH_SECS, KEY_SET_MARK_HEADER, KEY_SET_REFRESH_SECS,
 };
 use ordo_identity::jose::{self, Alg, Jwks};
 use serde_json::Value;
 use tokio::time::MissedTickBehavior;
 
-/// Where a door and a console reach the identity service.
-pub const URL_ENV: &str = "ORDO_IDENTITY_URL";
+mod settings;
+pub use settings::{
+    service_url, IdentitySettings, SettingRefused, DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV,
+    URL_ENV,
+};
 
 /// The shortest `check` a setting may ask for: a call a second from each
-/// door, answered from memory.
+/// door, answered from memory, each on a new connection (and a new TLS
+/// handshake where the address is `https://`).
 pub const KEY_SET_CHECK_SECS_MIN: u64 = 1;
 /// The longest: the default full read, past which a check adds nothing.
 pub const KEY_SET_CHECK_SECS_MAX: u64 = KEY_SET_REFRESH_SECS;
@@ -75,7 +91,8 @@ pub const MAX_SET_BYTES: usize = 64 * 1024;
 pub struct KeySetLimits {
     /// Between two full reads.
     pub refresh: Duration,
-    /// Between two checks for a change.
+    /// Between two checks for a change. One longer than `refresh` counts as
+    /// `refresh`.
     pub check: Duration,
     /// Between two reads that unknown `kid`s cause.
     pub unknown_kid_gap_secs: u64,
@@ -236,30 +253,73 @@ pub trait KeepSet: Send + Sync {
     async fn keep(&self, source: &str, jwks: &str, at: u64) -> Result<(), StoreFault>;
 }
 
-/// What the service said the set held is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Revision {
-    /// Not known: nothing was read from the service yet, or the last set
-    /// read was not stored. The next check reads the set whole.
-    Unread,
-    /// The service, or a proxy before it, sends none.
-    NotOffered,
-    /// Its `ETag`, as it came.
-    Tag(Vec<u8>),
+/// How old a set is, as the service says in [`KEY_SET_MARK_HEADER`]:
+/// `<changes> <as of>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    /// How many times a key was made or retired. It only grows, and every
+    /// replica that read the same rows says the same.
+    changes: u64,
+    /// When the replica read its keys, in seconds by the database's clock.
+    as_of: u64,
 }
 
+/// A set that counts fewer changes is taken all the same when it was read
+/// this long after the one held. No replica that is behind can say that: it
+/// has not read since the change. A database restored from a backup can, and
+/// without this every door would refuse its keys until a restart.
+const RESTORED_AFTER_SECS: u64 = 60;
+
+impl Mark {
+    fn parse(text: &str) -> Option<Mark> {
+        let (changes, as_of) = text.trim().split_once(' ')?;
+        Some(Mark {
+            changes: changes.parse().ok()?,
+            as_of: as_of.parse().ok()?,
+        })
+    }
+
+    /// Is a set with this mark from before the one with `held`?
+    fn behind(self, held: Mark) -> bool {
+        self.changes < held.changes && self.as_of <= held.as_of.saturating_add(RESTORED_AFTER_SECS)
+    }
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.changes, self.as_of)
+    }
+}
+
+/// The member a stored copy carries its [`Mark`] in, beside `keys`.
+const COPY_MARK: &str = "ordoKeySet";
+
+#[derive(Default)]
 struct Held {
     jwks: Option<Arc<Jwks>>,
-    revision: Revision,
+    /// The set's text, for a copy.
+    text: String,
+    /// Its `ETag`, as it came.
+    tag: Option<Vec<u8>>,
+    mark: Option<Mark>,
+    /// Which call it came from. An unmarked answer to an earlier call never
+    /// replaces it.
+    call: u64,
+    /// The copy does not have it yet.
+    unstored: bool,
     /// When the service last said the set held is its set, by the caller's
     /// clock.
     confirmed_at: u64,
-    /// When an unknown `kid` last caused a read.
-    last_kid_read: Option<u64>,
+    /// When an unknown `kid` may cause a read again.
+    kid_read_from: u64,
 }
 
 /// The clock a caller reads, in seconds since the epoch.
 pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// How many times one read asks when the answer is from a replica that is
+/// behind, or too busy to answer.
+const TRIES: u32 = 4;
 
 /// The client. Share it as an `Arc`.
 pub struct KeySetClient {
@@ -269,12 +329,13 @@ pub struct KeySetClient {
     limits: KeySetLimits,
     copy: Option<Arc<dyn KeepSet>>,
     held: RwLock<Held>,
-    /// One call at a time, so an older answer never replaces a newer one.
-    asking: tokio::sync::Mutex<()>,
-    /// Calls made, so a [`KeySetClient::refresh`] that waited out another's
-    /// call does not make its own.
-    asked: AtomicU64,
-    told_no_revision: AtomicBool,
+    calls: AtomicU64,
+    /// One store at a time, each of the newest set, so the copy never goes
+    /// back either.
+    storing: tokio::sync::Mutex<()>,
+    /// A set was taken that the copy lacks.
+    taken: tokio::sync::Notify,
+    told_no_tag: AtomicBool,
     now: Now,
 }
 
@@ -282,18 +343,6 @@ impl fmt::Debug for KeySetClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "KeySetClient({})", self.client.url().display())
     }
-}
-
-/// What one call answered.
-enum Answer {
-    /// The set named is still the service's: a 304, or the same `ETag` from
-    /// behind a proxy that does not pass the condition on.
-    Same,
-    Set {
-        jwks: Jwks,
-        text: String,
-        revision: Revision,
-    },
 }
 
 impl KeySetClient {
@@ -305,20 +354,16 @@ impl KeySetClient {
                 .with_limit_settings(limits.timeout_setting, limits.max_bytes_setting),
             limits,
             copy: None,
-            held: RwLock::new(Held {
-                jwks: None,
-                revision: Revision::Unread,
-                confirmed_at: 0,
-                last_kid_read: None,
-            }),
-            asking: tokio::sync::Mutex::new(()),
-            asked: AtomicU64::new(0),
-            told_no_revision: AtomicBool::new(false),
+            held: RwLock::new(Held::default()),
+            calls: AtomicU64::new(0),
+            storing: tokio::sync::Mutex::new(()),
+            taken: tokio::sync::Notify::new(),
+            told_no_tag: AtomicBool::new(false),
             now,
         }
     }
 
-    /// Store each set read in `copy` too.
+    /// Store each set taken in `copy` too.
     pub fn keeping(mut self, copy: Arc<dyn KeepSet>) -> KeySetClient {
         self.copy = Some(copy);
         self
@@ -331,10 +376,15 @@ impl KeySetClient {
 
     /// Hold the caller's stored copy until the service answers. Text that is
     /// no usable set is passed over.
-    pub fn hold_copy(&self, text: &str, read_at: u64) {
-        if let Ok((jwks, _)) = usable_set(text.as_bytes()) {
+    pub fn hold_copy(&self, copy: &str, read_at: u64) {
+        if let Ok((jwks, text)) = usable_set(copy.as_bytes()) {
+            let mark = serde_json::from_str::<Value>(copy)
+                .ok()
+                .and_then(|v| Mark::parse(v.get(COPY_MARK)?.as_str()?));
             let mut held = self.held.write().expect("identity keys");
             held.jwks = Some(Arc::new(jwks));
+            held.text = text;
+            held.mark = mark;
             held.confirmed_at = read_at;
         }
     }
@@ -352,84 +402,61 @@ impl KeySetClient {
         self.held.read().expect("identity keys").confirmed_at
     }
 
-    /// Read the set whole and hold it. A caller that waited for another's
-    /// call does not make one.
+    /// Read the set whole, hold it, and store it.
     pub async fn refresh(&self) -> Result<(), KeySetError> {
-        let seen = self.asked.load(Ordering::SeqCst);
-        let _one = self.asking.lock().await;
-        if self.asked.load(Ordering::SeqCst) != seen {
-            return Ok(());
-        }
-        self.read(None).await
+        self.read(true).await?;
+        self.store().await
     }
 
-    /// Ask whether the set changed, and hold the new one if it did. With no
-    /// revision to compare it asks nothing ([`Revision::NotOffered`]); with
-    /// nothing read yet it reads the set whole.
-    ///
-    /// It never counts another's call as its own: that one may have begun
-    /// before the change this is here to find.
+    /// Ask whether the set changed, hold the new one if it did, and store it.
     pub async fn check(&self) -> Result<(), KeySetError> {
-        let _one = self.asking.lock().await;
-        let revision = self.held.read().expect("identity keys").revision.clone();
-        match revision {
-            Revision::NotOffered => Ok(()),
-            Revision::Unread => self.read(None).await,
-            Revision::Tag(tag) => self.read(Some(tag)).await,
-        }
+        self.read(false).await?;
+        self.store().await
     }
 
-    /// One call and what it changes. The caller holds `asking`.
-    async fn read(&self, known: Option<Vec<u8>>) -> Result<(), KeySetError> {
-        let at = (self.now)();
-        let answer = self.ask(known).await;
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        let (jwks, text, revision) = match answer? {
-            Answer::Same => {
-                self.held.write().expect("identity keys").confirmed_at = at;
-                return Ok(());
+    /// One read, in at most `timeout` whatever it takes: asked again at once,
+    /// up to [`TRIES`] times, when a replica that is behind or too busy
+    /// answered.
+    async fn read(&self, whole: bool) -> Result<(), KeySetError> {
+        let tries = async {
+            let mut tried = 1;
+            loop {
+                match self.ask(whole).await {
+                    Err((_, true)) if tried < TRIES => tried += 1,
+                    Err((e, _)) => return Err(e),
+                    Ok(()) => return Ok(()),
+                }
             }
-            Answer::Set {
-                jwks,
-                text,
-                revision,
-            } => (jwks, text, revision),
         };
-        {
-            let mut held = self.held.write().expect("identity keys");
-            held.jwks = Some(Arc::new(jwks));
-            held.confirmed_at = at;
-            // Until the copy is stored: a 304 would leave it behind, with a
-            // retired key in it.
-            held.revision = Revision::Unread;
+        match tokio::time::timeout(self.limits.timeout, tries).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                let url = self.client.url().url(JWKS_PATH);
+                Err(KeySetError::Service {
+                    url: url.clone(),
+                    error: DoorError::TimedOut {
+                        url,
+                        secs: self.limits.timeout.as_secs(),
+                        setting: Some(self.limits.timeout_setting.to_string()),
+                    },
+                })
+            }
         }
-        if revision == Revision::NotOffered && !self.told_no_revision.swap(true, Ordering::SeqCst) {
-            eprintln!(
-                "{}: the identity service at {} sends no ETag with its keys (an older release, \
-                 or a proxy that strips it). So they are not checked every {} s, only read \
-                 every {} s, and a key retired by `rotate-keys --now` is accepted here until \
-                 then",
-                self.who,
-                self.source(),
-                self.limits.check.as_secs(),
-                self.limits.refresh.as_secs(),
-            );
-        }
-        if let Some(copy) = &self.copy {
-            copy.keep(&self.source(), &text, at)
-                .await
-                .map_err(KeySetError::Store)?;
-        }
-        self.held.write().expect("identity keys").revision = revision;
-        Ok(())
     }
 
-    /// `GET` the set, unless it is still the one `known` names.
-    async fn ask(&self, known: Option<Vec<u8>>) -> Result<Answer, KeySetError> {
+    /// One call and what it changes: `GET` the set, unless it is still the
+    /// one held. A failure says whether another replica may do better.
+    async fn ask(&self, whole: bool) -> Result<(), (KeySetError, bool)> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let at = (self.now)();
+        let known = match whole {
+            true => None,
+            false => self.held.read().expect("identity keys").tag.clone(),
+        };
         let url = self.client.url().url(JWKS_PATH);
-        let failed = |error| KeySetError::Service {
-            url: url.clone(),
-            error,
+        let failed = |error, again| {
+            let url = url.clone();
+            (KeySetError::Service { url, error }, again)
         };
         let mut headers = vec![
             ("accept".to_string(), b"application/json".to_vec()),
@@ -440,46 +467,114 @@ impl KeySetClient {
             .client
             .pass("GET", JWKS_PATH, &headers, Vec::new(), self.limits.timeout)
             .await
-            .map_err(failed)?;
-        let unusable = |why: &str| {
-            failed(DoorError::Unreadable {
-                url: url.clone(),
-                status: answer.status,
-                why: why.to_string(),
-            })
+            .map_err(|e| failed(e, false))?;
+        let unusable = |why: &str| DoorError::Unreadable {
+            url: url.clone(),
+            status: answer.status,
+            why: why.to_string(),
         };
-        match answer.status {
-            200 => {}
-            304 if known.is_some() => return Ok(Answer::Same),
-            status => {
-                return Err(
-                    match ordo_door_client::answer(&url, status, None, &answer.body) {
-                        Err(e) => failed(e),
-                        Ok(_) => unusable("a success that is not a key set"),
-                    },
-                )
+        let header = |name: &str| {
+            let mut all = answer.headers.iter();
+            all.find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_empty())
+                .map(|(_, v)| v.clone())
+        };
+        let tag = header("etag");
+        let mark =
+            header(KEY_SET_MARK_HEADER).and_then(|v| Mark::parse(std::str::from_utf8(&v).ok()?));
+        // The same tag with a whole set comes from behind a proxy that does
+        // not pass the condition on.
+        if known.is_some() && (answer.status == 304 || answer.status == 200 && known == tag) {
+            let mut held = self.held.write().expect("identity keys");
+            // Unless another call took a newer set meanwhile.
+            if held.tag == known {
+                held.confirmed_at = at;
+                if let Some(now) = mark {
+                    let was = held.mark.get_or_insert(now);
+                    was.as_of = was.as_of.max(now.as_of);
+                }
             }
+            return Ok(());
         }
-        let tag = answer
-            .headers
-            .iter()
-            .find(|(k, v)| k.eq_ignore_ascii_case("etag") && !v.is_empty())
-            .map(|(_, v)| v.clone());
-        if known.is_some() && known == tag {
-            return Ok(Answer::Same);
+        if answer.status != 200 {
+            return Err(
+                match ordo_door_client::answer(&url, answer.status, None, &answer.body) {
+                    Err(e) => {
+                        let busy = matches!(e, DoorError::Busy { .. });
+                        failed(e, busy)
+                    }
+                    Ok(_) => failed(unusable("a success that is not a key set"), false),
+                },
+            );
         }
-        let (jwks, text) = usable_set(&answer.body).map_err(unusable)?;
-        let revision = tag.map_or(Revision::NotOffered, Revision::Tag);
-        Ok(Answer::Set {
-            jwks,
-            text,
-            revision,
-        })
+        let (jwks, text) = usable_set(&answer.body).map_err(|why| failed(unusable(why), false))?;
+        {
+            let mut held = self.held.write().expect("identity keys");
+            match (mark, held.mark) {
+                (Some(now), Some(was)) if now.behind(was) => {
+                    let why = "an older key set than the one held, which stays in use: that \
+                               replica has not read its keys since they changed";
+                    return Err(failed(unusable(why), true));
+                }
+                (Some(_), Some(_)) => {}
+                _ if call < held.call => return Ok(()),
+                _ => {}
+            }
+            held.unstored |= held.text != text;
+            held.jwks = Some(Arc::new(jwks));
+            held.text = text;
+            held.mark = mark;
+            held.call = call;
+            held.confirmed_at = at;
+            held.tag = tag.clone();
+        }
+        if tag.is_none() && !self.told_no_tag.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "{}: the identity service at {} sends no ETag with its keys (an older release, \
+                 or a proxy that strips it), so they are read whole every {} s",
+                self.who,
+                self.source(),
+                self.check_every().as_secs(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Store the set held, if the copy lacks it. One that fails is tried
+    /// again with the next set or the next check.
+    async fn store(&self) -> Result<(), KeySetError> {
+        let Some(copy) = &self.copy else {
+            return Ok(());
+        };
+        let _one = self.storing.lock().await;
+        let (text, mark, at) = {
+            let held = self.held.read().expect("identity keys");
+            if !held.unstored {
+                return Ok(());
+            }
+            (held.text.clone(), held.mark, held.confirmed_at)
+        };
+        let marked = match (mark, serde_json::from_str::<Value>(&text)) {
+            (Some(mark), Ok(mut v)) => {
+                v[COPY_MARK] = mark.to_string().into();
+                v.to_string()
+            }
+            _ => text.clone(),
+        };
+        copy.keep(&self.source(), &marked, at)
+            .await
+            .map_err(KeySetError::Store)?;
+        let mut held = self.held.write().expect("identity keys");
+        if held.text == text {
+            held.unstored = false;
+        }
+        Ok(())
     }
 
     /// Before a token is checked: if it names a `kid` not held, read the set
-    /// once, unless an unknown `kid` already caused a read within the gap.
-    /// Never fails the request: a read that fails leaves the set as it was.
+    /// once, unless an unknown `kid` already caused a read within the gap. A
+    /// read that failed could not have brought the key, so it keeps others
+    /// back for one check only. Never fails the request: a read that fails
+    /// leaves the set as it was.
     pub async fn prepare(&self, token: &str) {
         let Ok(header) = jose::peek_header(token, &[Alg::EdDSA]) else {
             return;
@@ -488,32 +583,41 @@ impl KeySetClient {
             return;
         };
         let now = (self.now)();
+        let gap = self.limits.unknown_kid_gap_secs;
         {
             let mut held = self.held.write().expect("identity keys");
-            if held.jwks.as_ref().is_some_and(|j| j.has(&kid)) {
+            if held.jwks.as_ref().is_some_and(|j| j.has(&kid)) || now < held.kid_read_from {
                 return;
             }
-            if held
-                .last_kid_read
-                .is_some_and(|t| now < t.saturating_add(self.limits.unknown_kid_gap_secs))
-            {
-                return;
-            }
-            held.last_kid_read = Some(now);
+            held.kid_read_from = now.saturating_add(gap);
         }
-        if let Err(e) = self.refresh().await {
-            eprintln!(
-                "{}: a token named an unknown key, and the identity service's keys were not \
-                 read: {e}",
-                self.who
-            );
+        let read = self.read(true).await;
+        if read.is_err() {
+            let soon = gap.min(self.check_every().as_secs().max(1));
+            self.held.write().expect("identity keys").kid_read_from = now.saturating_add(soon);
+        }
+        let kept = match read {
+            Ok(()) => self.store().await,
+            e => e,
+        };
+        if let Err(e) = kept {
+            eprintln!("{}: a token named an unknown key: {e}", self.who);
         }
     }
 
+    /// Between two checks: never longer than between two full reads.
+    fn check_every(&self) -> Duration {
+        self.limits.check.min(self.limits.refresh)
+    }
+
     /// Keep the set held the same as the service's for as long as the caller
-    /// runs: [`KeySetClient::check`] on the short period, a full read on the
-    /// long one. Never returns. Begin it after the boot's own read.
+    /// runs: a check on the short period, a full read on the long one. Never
+    /// returns. Begin it after the boot's own read.
     pub async fn follow(&self) {
+        tokio::join!(self.follow_service(), self.follow_store());
+    }
+
+    async fn follow_service(&self) {
         // A late tick moves the ones after it, so a slow service is not asked
         // twice in a row to catch up.
         let every = |period| {
@@ -521,39 +625,54 @@ impl KeySetClient {
             t.set_missed_tick_behavior(MissedTickBehavior::Delay);
             t
         };
-        let (mut full, mut check) = (every(self.limits.refresh), every(self.limits.check));
+        let (mut full, mut check) = (every(self.limits.refresh), every(self.check_every()));
         // The first tick of each is at once, and the boot has just read.
         full.tick().await;
         check.tick().await;
         let mut failing = false;
         loop {
-            let (read, whole) = tokio::select! {
+            let whole = tokio::select! {
                 biased;
                 _ = full.tick() => {
                     check.reset();
-                    let _one = self.asking.lock().await;
-                    (self.read(None).await, true)
+                    true
                 }
-                _ = check.tick() => (self.check().await, false),
+                _ = check.tick() => false,
             };
+            let read = self.read(whole).await;
+            self.taken.notify_one();
             self.say(&mut failing, read, whole);
+        }
+    }
+
+    /// Store what [`KeySetClient::follow_service`] took, beside it, so a slow
+    /// database holds up no check.
+    async fn follow_store(&self) {
+        let mut failing = false;
+        loop {
+            let stored = self.store().await;
+            self.say(&mut failing, stored, false);
+            self.taken.notified().await;
         }
     }
 
     /// Log a failure of [`KeySetClient::follow`] when it begins, again at
     /// each full read while it lasts, and its end.
-    fn say(&self, failing: &mut bool, read: Result<(), KeySetError>, whole: bool) {
-        match read {
+    fn say(&self, failing: &mut bool, done: Result<(), KeySetError>, whole: bool) {
+        match done {
             Ok(()) if *failing => {
-                eprintln!("{}: the identity service's keys are read again", self.who);
+                eprintln!(
+                    "{}: the identity service's keys are followed again",
+                    self.who
+                );
                 *failing = false;
             }
             Ok(()) => {}
             Err(e) => {
                 if whole || !*failing {
                     eprintln!(
-                        "{}: the identity service's keys were not read again, and the ones held \
-                         stay in use: {e}. Tried again on schedule",
+                        "{}: following the identity service's keys: {e}. The ones held stay in \
+                         use, and it is tried again on schedule",
                         self.who
                     );
                 }

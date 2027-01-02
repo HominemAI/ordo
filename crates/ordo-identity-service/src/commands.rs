@@ -476,8 +476,8 @@ async fn run_inner(svc: &Service, args: &[String], unix_user: &str) -> Result<St
                      key set changed: every {KEY_SET_CHECK_SECS} seconds by default \
                      (ORDO_IDENTITY_KEY_CHECK_SECS on the door, \
                      ORDO_CONSOLE_IDENTITY_KEY_CHECK_SECS on the console), and a call may take \
-                     {KEY_SET_FETCH_SECS}. One from an older release, or behind a proxy that \
-                     strips ETag, does not ask: it reads the set every {KEY_SET_REFRESH_SECS}.\n\
+                     {KEY_SET_FETCH_SECS}. One from an older release does not ask: it reads the \
+                     set every {KEY_SET_REFRESH_SECS}.\n\
                      {end}\n",
                     r.kid,
                     if r.retired.is_empty() {

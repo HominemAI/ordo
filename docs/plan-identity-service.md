@@ -274,7 +274,9 @@ space.
   `ORDO_IDENTITY_KEY_FILE` and stores them in `signing_keys`.
 - `GET /.well-known/jwks.json` publishes the public halves with `kid`,
   `use: sig`, `alg: EdDSA`, plus an `ETag` and `Cache-Control: no-cache`.
-  A request whose `If-None-Match` names that `ETag` gets a 304.
+  A request whose `If-None-Match` names that `ETag` gets a 304. The header
+  `ordo-key-set` counts the changes the keys had, so a door never goes back
+  to the set of a replica that is behind.
 - The door and the console read it with 1 shared client (the crate
   `ordo-identity-keys`, the one typed error `KeySetError`, per AGENTS.md rule
   9). It reads the JWKS at boot, asks every 10 seconds whether it changed

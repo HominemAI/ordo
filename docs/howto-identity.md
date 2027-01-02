@@ -304,16 +304,25 @@ How long `--now` takes to reach everything:
 
 What the checks cost: 6 small calls a minute from each door and console. The
 service answers 304 with no body and no query while nothing changed, so 100
-doors are 10 calls a second. Each call opens its own connection.
+doors are 10 calls a second. Each call opens its own connection, with a TLS
+handshake where `ORDO_IDENTITY_URL` is `https://`.
+
+A replica that is behind cannot take a door back to a retired key. Each
+answer counts the changes the keys had (the header `ordo-key-set`). A door
+that gets a lower count than it holds keeps its set and asks again at once.
+After you restore the service's database from a backup, the count may be
+lower for good: doors take the restored keys within about 2 minutes.
 
 What adds to those times:
 
-- **A door or a console from an older release**, or a proxy that strips
-  `ETag`. There is nothing to compare, so it reads the key set every 600 s
-  (`ORDO_IDENTITY_REFRESH_SECS`, `ORDO_CONSOLE_IDENTITY_REFRESH_SECS`). Its
-  log says so once. So does one that talks to an older identity service.
-- **A caching proxy in front of the service** adds nothing while it obeys
-  `Cache-Control`. The key set is served with `no-cache`: a proxy may keep it
+- **A door or a console from an older release.** It reads the key set every
+  600 s and does not check between.
+- **A replica of the service from an older release** sends no count, so while
+  one runs beside newer ones a door may go back to its older set until the
+  next check.
+- **A proxy in front of the service** adds nothing while it obeys
+  `Cache-Control`. One that strips `ETag` only makes each check read the
+  whole set, under 2 KiB, and the door's log says so once. The key set is served with `no-cache`: a proxy may keep it
   and must ask the service before each use. Do not override that for
   `/.well-known/jwks.json`.
 - **A door or a console that gets no key set** (the service is down, or

@@ -16,6 +16,7 @@ layer = "service"
 async-trait = "0.1.92"
 ed25519-dalek = "3"
 ordo-door-client = { path = "../ordo-door-client" }
+ordo-env = { path = "../ordo-env" }
 ordo-fault = { path = "../ordo-fault" }
 ordo-identity = { path = "../ordo-identity" }
 serde_json = "1"

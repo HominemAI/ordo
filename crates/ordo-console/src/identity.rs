@@ -53,26 +53,16 @@ use ordo_door_client::{DoorClient, DoorError, DoorRequest, DoorUrl};
 use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenError, Expect};
 use ordo_identity::jose::JoseError;
 use ordo_identity::origin::Origin;
-pub use ordo_identity_keys::URL_ENV;
 use ordo_identity_keys::{
     KeySetClient, KeySetLimits, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN,
 };
+pub use ordo_identity_keys::{DEPLOYMENT_ENV, ISSUER_ENV, PLAIN_HTTP_ENV, URL_ENV};
 use serde_json::Value;
 
 use crate::config::{bounded, Bounds};
 use crate::error::ConsoleError;
 use ordo_identity::clock::Clock;
 
-/// The service's public origin: the `iss` the console requires, and where
-/// the page sends the browser to sign in.
-pub const ISSUER_ENV: &str = "ORDO_IDENTITY_ORIGIN";
-/// The handle the service names in `aud`: the console's own handle,
-/// `ORDO_CONSOLE_DEPLOYMENT`, when unset. A shared identity service may
-/// know the deployment by another handle.
-pub const DEPLOYMENT_ENV: &str = "ORDO_IDENTITY_DEPLOYMENT";
-/// `on` lets `ORDO_IDENTITY_URL` be plain `http://` to a host that is not
-/// loopback.
-pub const PLAIN_HTTP_ENV: &str = "ORDO_IDENTITY_PLAIN_HTTP";
 /// Where browsers reach the service under its origin (step 7, board
 /// `upgrading-with-an-old-compose-file`, ask 1). Set, and the service's
 /// origin is the console's own, the console passes `<base>` and everything
@@ -238,36 +228,6 @@ impl IdentityLimits {
 
 // ── settings ─────────────────────────────────────────────────────────────
 
-/// Read `ORDO_IDENTITY_URL` into the shared door address
-/// ([`DoorUrl`], the one address type). `plain_ok` is
-/// `ORDO_IDENTITY_PLAIN_HTTP=on`.
-pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, ConsoleError> {
-    let url = DoorUrl::parse(text).map_err(|e| {
-        ConsoleError::setting(
-            URL_ENV,
-            format!("is `{text}`, which {}", e.why()),
-            format!(
-                "Set {URL_ENV} to where the console reaches the identity service, such \
-                 as http://127.0.0.1:8082 in the one image"
-            ),
-        )
-    })?;
-    if url.plain_to_remote() && !plain_ok {
-        return Err(ConsoleError::setting(
-            URL_ENV,
-            format!(
-                "is `{text}`: plain http:// to a host that is not loopback would let \
-                 anyone on the way swap the keys the console trusts"
-            ),
-            format!(
-                "Use https://, or set {PLAIN_HTTP_ENV}=on if the console and the identity \
-                 service share a private network you trust"
-            ),
-        ));
-    }
-    Ok(url)
-}
-
 /// What the console needs to send people to the service and verify the
 /// tokens they come back with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,64 +259,17 @@ impl IdentitySettings {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let Some(url_text) = set(URL_ENV) else {
+        // The handle the service names in `aud`. Unset, it is the console's
+        // own. A shared identity service knows this deployment by its own
+        // handle there (`hal`), which may differ from the console's (`main`).
+        let service = ordo_identity_keys::IdentitySettings::from_vars(get, "the console", handle)
+            .map_err(|e| ConsoleError::setting(e.setting, e.problem, e.fix))?;
+        let Some(service) = service else {
             return Err(ConsoleError::setting(
                 URL_ENV,
                 format!("is not set: {}", ordo_env::NO_IDENTITY_SERVICE),
                 format!("To turn it on, {}", ordo_env::HOW_TO_TURN_ON_IDENTITY),
             ));
-        };
-        // The one on/off reader (AGENTS.md rule 9).
-        let plain_ok =
-            ordo_env::switch_from(set(PLAIN_HTTP_ENV).as_deref(), false).map_err(|e| {
-                ConsoleError::setting(
-                    PLAIN_HTTP_ENV,
-                    "is not on or off".to_string(),
-                    format!("{PLAIN_HTTP_ENV}: {e}"),
-                )
-            })?;
-        let url = service_url(&url_text, plain_ok)?;
-        let Some(issuer_text) = set(ISSUER_ENV) else {
-            return Err(ConsoleError::setting(
-                ISSUER_ENV,
-                format!("is unset, and {URL_ENV} is set"),
-                format!(
-                    "Set {ISSUER_ENV} to the identity service's public origin, the same value \
-                     the service has, such as https://console.example.com:8082. The console \
-                     sends people there to sign in, and its tokens name it in `iss`"
-                ),
-            ));
-        };
-        let issuer = Origin::parse(&issuer_text).ok_or_else(|| {
-            ConsoleError::setting(
-                ISSUER_ENV,
-                format!("is `{issuer_text}`, which is not scheme://host[:port]"),
-                format!(
-                    "Set {ISSUER_ENV} to the identity service's public origin, such as \
-                     https://console.example.com:8082"
-                ),
-            )
-        })?;
-        // The handle the service names in `aud`. Unset, it is the console's
-        // own. A shared identity service knows this deployment by its own
-        // handle there (`hal`), which may differ from the console's
-        // (`main`), so the two are no longer required to match.
-        let audience_handle = match set(DEPLOYMENT_ENV) {
-            None => handle.to_string(),
-            Some(named) => {
-                if !crate::config::valid_handle(&named) {
-                    return Err(ConsoleError::setting(
-                        DEPLOYMENT_ENV,
-                        format!("is `{named}`, which is not a deployment handle"),
-                        format!(
-                            "Set {DEPLOYMENT_ENV} to the handle the identity service knows this \
-                             deployment by (lowercase letters, digits and dashes), or unset it \
-                             for `{handle}`"
-                        ),
-                    ));
-                }
-                named
-            }
         };
         let base_text = set(BASE_PATH_ENV).unwrap_or_default();
         let base_path = ordo_identity::origin::base_path(&base_text).map_err(|why| {
@@ -371,13 +284,14 @@ impl IdentitySettings {
         })?;
         let rp_id = set(RP_ID_ENV)
             .map(|r| r.to_ascii_lowercase())
-            .unwrap_or_else(|| issuer.host().to_string());
+            .or_else(|| Origin::parse(&service.issuer).map(|o| o.host().to_string()))
+            .unwrap_or_default();
         Ok(IdentitySettings {
-            url,
-            issuer: issuer.to_string(),
+            url: service.url,
+            issuer: service.issuer,
             rp_id,
             base_path,
-            audience: deployment_token::audience(&audience_handle),
+            audience: service.audience,
             limits: IdentityLimits::from_vars(get)?,
         })
     }

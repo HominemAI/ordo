@@ -439,6 +439,7 @@
     "crates/ordo-host/src/workers.rs",
     "crates/ordo-hostpattern/src/lib.rs",
     "crates/ordo-identity-keys/src/lib.rs",
+    "crates/ordo-identity-keys/src/settings.rs",
     "crates/ordo-identity-keys/src/tests.rs",
     "crates/ordo-identity-service/src/audit.rs",
     "crates/ordo-identity-service/src/cli.rs",

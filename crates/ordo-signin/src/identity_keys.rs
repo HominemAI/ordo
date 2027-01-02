@@ -44,21 +44,14 @@ pub use ordo_door_client::DoorUrl;
 use ordo_exec::{sql_lit, Pool};
 use ordo_identity::deployment_token::{self, DeploymentClaims, DeploymentTokenError, Expect};
 use ordo_identity::jose::{self, Alg, JoseError, Jwks};
-use ordo_identity::origin::Origin;
 use ordo_identity::StoreFault;
 use ordo_identity_keys::{usable_set, KeepSet, KeySetClient, Now};
 pub use ordo_identity_keys::{
-    KeySetError, KeySetLimits, JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX,
-    KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES, UNKNOWN_KID_GAP_SECS, URL_ENV,
+    IdentitySettings, KeySetError, KeySetLimits, DEPLOYMENT_ENV, ISSUER_ENV, JWKS_PATH,
+    KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES,
+    PLAIN_HTTP_ENV, UNKNOWN_KID_GAP_SECS, URL_ENV,
 };
 
-/// The `iss` the door expects: the service's public origin.
-pub const ISSUER_ENV: &str = "ORDO_IDENTITY_ORIGIN";
-/// The handle the door's tokens name in `aud`.
-pub const DEPLOYMENT_ENV: &str = "ORDO_IDENTITY_DEPLOYMENT";
-/// `on` lets `ORDO_IDENTITY_URL` be plain `http://` to a host that is not
-/// loopback.
-pub const PLAIN_HTTP_ENV: &str = "ORDO_IDENTITY_PLAIN_HTTP";
 /// Said wherever a deployment without the identity service refuses a
 /// deployment person.
 pub use ordo_env::HOW_TO_TURN_ON_IDENTITY as HOW_TO_TURN_ON;
@@ -116,107 +109,29 @@ pub fn limits() -> KeySetLimits {
 
 // ── settings ─────────────────────────────────────────────────────────────
 
-/// Read `ORDO_IDENTITY_URL` into the shared door address
-/// ([`ordo_door_client::DoorUrl`], the one address type). `plain_ok` is
-/// `ORDO_IDENTITY_PLAIN_HTTP=on`.
+/// Who reads the settings, in their refusals.
+const WHO: &str = "the door";
+
+/// Read `ORDO_IDENTITY_URL` ([`ordo_identity_keys::service_url`]). `plain_ok`
+/// is `ORDO_IDENTITY_PLAIN_HTTP=on`.
 pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, String> {
-    let url = DoorUrl::parse(text).map_err(|e| {
-        format!(
-            "is `{text}`, which {}. Set it to where the door reaches the identity \
-             service, such as http://127.0.0.1:8082 in the one image",
-            e.why()
-        )
-    })?;
-    if url.plain_to_remote() && !plain_ok {
-        return Err(format!(
-            "is `{text}`: plain http:// to a host that is not loopback would let anyone \
-             on the way swap the keys the door trusts. Use https://, or set \
-             {PLAIN_HTTP_ENV}=on if the door and the identity service share a private \
-             network you trust"
-        ));
-    }
-    Ok(url)
+    ordo_identity_keys::service_url(text, plain_ok, WHO).map_err(|e| e.to_string())
 }
 
-fn valid_handle(h: &str) -> bool {
-    !h.is_empty()
-        && h.len() <= 63
-        && h.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+/// What the door needs to verify deployment tokens, from the environment
+/// through `get`. `Ok(None)` when `ORDO_IDENTITY_URL` is unset: the door then
+/// accepts no deployment token, and says so at boot. A bad value is the
+/// setting's name and what to do, for the boot refusal.
+pub fn settings_from_vars(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<IdentitySettings>, (&'static str, String)> {
+    IdentitySettings::from_vars(get, WHO, DEFAULT_DEPLOYMENT)
+        .map_err(|e| (e.setting, e.to_string()))
 }
 
-/// What the door needs to verify deployment tokens.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdentitySettings {
-    pub url: DoorUrl,
-    /// The `iss` every token must carry: `ORDO_IDENTITY_ORIGIN`, as the
-    /// service writes it.
-    pub issuer: String,
-    /// `ordo-deployment:<handle>`.
-    pub audience: String,
-}
-
-impl IdentitySettings {
-    /// From the environment, through `get`. `Ok(None)` when
-    /// `ORDO_IDENTITY_URL` is unset: the door then accepts no deployment
-    /// token, and says so at boot. A bad value is the setting's name and
-    /// what to do, for the boot refusal.
-    pub fn from_vars(
-        get: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Option<IdentitySettings>, (&'static str, String)> {
-        let set = |k: &str| {
-            get(k)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let Some(url_text) = set(URL_ENV) else {
-            return Ok(None);
-        };
-        // The one on/off reader (AGENTS.md rule 9).
-        let plain_ok = ordo_env::switch_from(set(PLAIN_HTTP_ENV).as_deref(), false)
-            .map_err(|e| (PLAIN_HTTP_ENV, e))?;
-        let url = service_url(&url_text, plain_ok).map_err(|e| (URL_ENV, e))?;
-        let Some(issuer_text) = set(ISSUER_ENV) else {
-            return Err((
-                ISSUER_ENV,
-                format!(
-                    "is unset, and {URL_ENV} is set. Set {ISSUER_ENV} to the identity \
-                     service's public origin, the same value the service has, such as \
-                     https://console.example.com:8082. Its tokens name it in `iss`"
-                ),
-            ));
-        };
-        let issuer = Origin::parse(&issuer_text).ok_or_else(|| {
-            (
-                ISSUER_ENV,
-                format!(
-                    "is `{issuer_text}`, which is not scheme://host[:port]. Set it to the \
-                     identity service's public origin, such as https://console.example.com:8082"
-                ),
-            )
-        })?;
-        let handle = set(DEPLOYMENT_ENV).unwrap_or_else(|| DEFAULT_DEPLOYMENT.into());
-        if !valid_handle(&handle) {
-            return Err((
-                DEPLOYMENT_ENV,
-                format!(
-                    "is `{handle}`, which is not a deployment handle. Set it to lowercase \
-                     letters, digits and dashes, at most 63, the same value the identity \
-                     service has, or unset it for `{DEFAULT_DEPLOYMENT}`"
-                ),
-            ));
-        }
-        Ok(Some(IdentitySettings {
-            url,
-            issuer: issuer.to_string(),
-            audience: deployment_token::audience(&handle),
-        }))
-    }
-
-    /// [`IdentitySettings::from_vars`] over the process environment.
-    pub fn from_env() -> Result<Option<IdentitySettings>, (&'static str, String)> {
-        IdentitySettings::from_vars(&|k: &str| std::env::var(k).ok())
-    }
+/// [`settings_from_vars`] over the process environment.
+pub fn settings_from_env() -> Result<Option<IdentitySettings>, (&'static str, String)> {
+    settings_from_vars(&|k: &str| std::env::var(k).ok())
 }
 
 // ── the stored copy ──────────────────────────────────────────────────────
@@ -581,12 +496,12 @@ mod tests {
 
     #[test]
     fn unset_url_means_no_deployment_tokens() {
-        assert_eq!(IdentitySettings::from_vars(&vars(&[])), Ok(None));
+        assert_eq!(settings_from_vars(&vars(&[])), Ok(None));
     }
 
     #[test]
     fn the_settings_read_and_each_refusal_names_its_setting() {
-        let ok = IdentitySettings::from_vars(&vars(&[
+        let ok = settings_from_vars(&vars(&[
             (URL_ENV, "http://127.0.0.1:8082/"),
             (ISSUER_ENV, "https://console.example.com:8082"),
         ]))
@@ -596,41 +511,41 @@ mod tests {
         assert_eq!(ok.issuer, "https://console.example.com:8082");
         assert_eq!(ok.audience, "ordo-deployment:main");
 
-        let e = IdentitySettings::from_vars(&vars(&[(URL_ENV, "http://127.0.0.1:8082")]));
+        let e = settings_from_vars(&vars(&[(URL_ENV, "http://127.0.0.1:8082")]));
         assert_eq!(e.unwrap_err().0, ISSUER_ENV);
-        let e = IdentitySettings::from_vars(&vars(&[
+        let e = settings_from_vars(&vars(&[
             (URL_ENV, "http://identity:8082"),
             (ISSUER_ENV, "https://id.example.com"),
         ]))
         .unwrap_err();
         assert_eq!(e.0, URL_ENV);
         assert!(e.1.contains(PLAIN_HTTP_ENV), "{}", e.1);
-        assert!(IdentitySettings::from_vars(&vars(&[
+        assert!(settings_from_vars(&vars(&[
             (URL_ENV, "http://identity:8082"),
             (ISSUER_ENV, "https://id.example.com"),
             (PLAIN_HTTP_ENV, "on"),
         ]))
         .is_ok());
-        let e = IdentitySettings::from_vars(&vars(&[
+        let e = settings_from_vars(&vars(&[
             (URL_ENV, "https://id.example.com"),
             (ISSUER_ENV, "https://id.example.com"),
             (PLAIN_HTTP_ENV, "maybe"),
         ]))
         .unwrap_err();
         assert_eq!(e.0, PLAIN_HTTP_ENV);
-        let e = IdentitySettings::from_vars(&vars(&[
+        let e = settings_from_vars(&vars(&[
             (URL_ENV, "ftp://x"),
             (ISSUER_ENV, "https://id.example.com"),
         ]))
         .unwrap_err();
         assert_eq!(e.0, URL_ENV);
-        let e = IdentitySettings::from_vars(&vars(&[
+        let e = settings_from_vars(&vars(&[
             (URL_ENV, "https://id.example.com"),
             (ISSUER_ENV, "https://id.example.com/path"),
         ]))
         .unwrap_err();
         assert_eq!(e.0, ISSUER_ENV);
-        let e = IdentitySettings::from_vars(&vars(&[
+        let e = settings_from_vars(&vars(&[
             (URL_ENV, "https://id.example.com"),
             (ISSUER_ENV, "https://id.example.com"),
             (DEPLOYMENT_ENV, "Main!"),

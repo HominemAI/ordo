@@ -4,13 +4,14 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use ordo_door_client::DoorUrl;
 use ordo_identity::clock::Clock;
-use ordo_identity::deployment_token::{self, Expect, JWKS_PATH};
+use ordo_identity::deployment_token::{self, Expect, JWKS_PATH, KEY_SET_MARK_HEADER};
 use ordo_identity_keys::{KeySetClient, KeySetLimits};
 use ordo_identity_service::audit;
 use ordo_identity_service::commands;
@@ -91,6 +92,24 @@ fn follow(svc: &Service) -> Serving {
     Serving(tokio::spawn(async move { svc.follow_keys().await }))
 }
 
+/// A door's client, which checks every `check`.
+fn door_at(url: &str, check: Duration) -> KeySetClient {
+    KeySetClient::new(
+        "door",
+        DoorUrl::parse(url).unwrap(),
+        KeySetLimits {
+            refresh: Duration::from_secs(600),
+            check,
+            unknown_kid_gap_secs: 60,
+            timeout: Duration::from_secs(5),
+            timeout_setting: "",
+            max_bytes: 64 * 1024,
+            max_bytes_setting: "",
+        },
+        Arc::new(|| START),
+    )
+}
+
 fn args(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
@@ -139,20 +158,7 @@ async fn a_key_retired_by_rotate_now_is_refused_by_a_doors_client_at_its_next_ch
     let _serving = Serving(tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serves");
     }));
-    let door = Arc::new(KeySetClient::new(
-        "door",
-        DoorUrl::parse(&url).unwrap(),
-        KeySetLimits {
-            refresh: Duration::from_secs(600),
-            check: Duration::from_millis(200),
-            unknown_kid_gap_secs: 60,
-            timeout: Duration::from_secs(5),
-            timeout_setting: "",
-            max_bytes: 64 * 1024,
-            max_bytes_setting: "",
-        },
-        Arc::new(|| START),
-    ));
+    let door = Arc::new(door_at(&url, Duration::from_millis(200)));
     door.refresh().await.expect("the boot's read");
     let stolen = published(&h.svc);
     assert!(door.held().unwrap().has(&stolen[0]));
@@ -171,6 +177,85 @@ async fn a_key_retired_by_rotate_now_is_refused_by_a_doors_client_at_its_next_ch
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(door.held().unwrap().has(&published(&h.svc)[0]));
+}
+
+/// Two replicas behind one address, taking turns. One is cut off and goes on
+/// publishing the retired key. A door that saw the new set never goes back,
+/// and never refuses the new key after that.
+#[tokio::test]
+async fn a_door_settles_on_the_new_key_while_one_replica_is_behind() {
+    const CHECK: Duration = Duration::from_millis(200);
+    let a = boot_with("rotate-behind", &[RARELY]).await;
+    let behind = reboot(&a.vars, &a.clock).await.expect("a second replica");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (turn, both) = (
+        Arc::new(AtomicUsize::new(0)),
+        [behind.router(), a.svc.router()],
+    );
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let to = both[turn.fetch_add(1, Ordering::SeqCst) % 2].clone();
+        async move { tower::ServiceExt::oneshot(to, req).await.unwrap() }
+    });
+    let _serving = Serving(tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serves");
+    }));
+    let door = Arc::new(door_at(&url, CHECK));
+    door.refresh().await.expect("the boot's read");
+    let stolen = published(&a.svc)[0].clone();
+    let checks = door.clone();
+    let _checking = Serving(tokio::spawn(async move { checks.follow().await }));
+
+    let pool = a.svc.store().pool();
+    let new = a
+        .svc
+        .keys()
+        .rotate(pool, a.now(), true, "t")
+        .await
+        .unwrap()
+        .kid;
+    let begun = Instant::now();
+    let holds = |kid: &str| door.held().unwrap().has(kid);
+    while !holds(&new) {
+        assert!(begun.elapsed() < SOON, "it never learned of the new key");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // One check, whichever replica it reached first, and far under a second.
+    let settled = begun.elapsed();
+    eprintln!("settled in {settled:?} with a check every {CHECK:?}");
+    assert!(settled < CHECK + Duration::from_secs(1), "{settled:?}");
+    assert_eq!(published(&behind), vec![stolen.clone()], "still behind");
+    while begun.elapsed() < CHECK * 15 {
+        assert!(holds(&new) && !holds(&stolen), "it went back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The mark verifiers compare replicas by: one more for each key made or
+/// retired, whoever did it, and the same wherever the same rows were read.
+#[tokio::test]
+async fn the_mark_counts_every_change_and_agrees_across_replicas() {
+    let a = boot_with("rotate-mark", &[]).await;
+    let b = reboot(&a.vars, &a.clock).await.expect("a second replica");
+    let changes = |s: &Service| -> u64 {
+        let mark = s.keys().mark();
+        mark.split_once(' ').unwrap().0.parse().unwrap()
+    };
+    let pool = a.svc.store().pool();
+    assert_eq!((changes(&a.svc), changes(&b)), (1, 1), "the first key");
+    a.svc
+        .keys()
+        .rotate(pool, a.now(), false, "t")
+        .await
+        .unwrap();
+    assert_eq!((changes(&a.svc), changes(&b)), (2, 1));
+    // One made, two retired.
+    b.keys().rotate(pool, a.now(), true, "t").await.unwrap();
+    assert_eq!(changes(&b), 5);
+    a.svc.keys().reload(pool).await.unwrap();
+    assert_eq!(changes(&a.svc), 5);
+    let (_, _, headers) = a.call("GET", JWKS_PATH, &[], Value::Null).await;
+    assert_eq!(headers[KEY_SET_MARK_HEADER], a.svc.keys().mark().as_str());
 }
 
 #[tokio::test]

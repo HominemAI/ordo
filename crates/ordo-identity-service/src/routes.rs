@@ -54,7 +54,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ordo_identity::deployment_token::JWKS_PATH;
+use ordo_identity::deployment_token::{JWKS_PATH, KEY_SET_MARK_HEADER};
 use ordo_identity::origin::Origin;
 use ordo_identity::webauthn::b64url_decode;
 use ordo_identity::{ChallengeId, CompleteRequest};
@@ -266,12 +266,16 @@ async fn ready(State(s): State<Service>) -> Response {
 /// must not live on in a cache. Asking is cheap: with the `ETag` it holds,
 /// it is answered 304 from memory.
 async fn jwks(State(s): State<Service>, headers: HeaderMap) -> Response {
+    // Before the keys: a change between the two then shows as newer keys under
+    // an older mark, which a door asks about again, and never the reverse.
+    let mark = s.keys().mark();
     let keys = match s.keys().jwks() {
         Ok(keys) => keys,
         Err(e) => return e.into_response(),
     };
     let tag = KeyRing::revision(&keys);
-    let mut res = if names(&headers, &tag) {
+    let named = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    let mut res = if ordo_api::public::not_modified(named, &tag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
         Json(keys).into_response()
@@ -281,19 +285,11 @@ async fn jwks(State(s): State<Service>, headers: HeaderMap) -> Response {
     if let Ok(v) = HeaderValue::from_str(&tag) {
         h.insert(ETAG, v);
     }
+    // Which of two replicas is behind, so that no door goes back.
+    if let Ok(v) = HeaderValue::from_str(&mark) {
+        h.insert(KEY_SET_MARK_HEADER, v);
+    }
     res
-}
-
-/// Does `If-None-Match` name `tag` (RFC 9110, 13.1.2)? A weak form counts: a
-/// proxy that compresses makes an `ETag` weak.
-fn names(headers: &HeaderMap, tag: &str) -> bool {
-    headers
-        .get_all(IF_NONE_MATCH)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
 }
 
 async fn audit_keys(State(s): State<Service>) -> Response {

@@ -13066,3 +13066,9 @@ The lead's account, not the owner's words: the one plain attempt is a probe that
 Task `built-in-op-answers-2-medium-and`, ask 2: "Tenant owners can see the deployment's limits and the program's version (finding 9). Keep that?" After the lead described the data in chat (values in force, the range the tenant may choose within, which layer set each, the admission ceiling, the program version), the owner: "As long as the values are specific to that tenant, and the app dev exposes them - then yes"
 
 The lead's account, not the owner's words: two conditions. The value is about that tenant, and the op is reachable only where the app's access profile exposes it. Fields that describe the deployment and not the tenant (which layer set a value, the exact program version) are checked against the first condition before anything is trimmed.
+
+## The rotation runbooks are rehearsed in CI; the page merges before the rehearsal (2027-01-02)
+
+Task `rehearse-the-rotation-runbooks-on-a`. The owner asked in chat: "plan to run tests on the docker compose." The lead put 2 asks with recommendations: run the rehearsal in CI, started by hand and when the page or the compose file changes, and not on the owner's machine; and do not hold PR 330 for it, merge the page once its 7 wrong commands are fixed, with a line saying it is not yet rehearsed. The owner, in chat: "Okay continue with those reccomendations".
+
+The lead's account, not the owner's words: this settles how the page and the rehearsal are ordered. It is not a go to merge PR 330; that question is asked in chat when the page is ready.

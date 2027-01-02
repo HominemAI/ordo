@@ -373,6 +373,15 @@ pub const IDENTITY_KEY_TRIES: Number = Number::new(
 )
 .at_least(ordo_signin::identity_keys::TRIES_MIN)
 .at_most(ordo_signin::identity_keys::TRIES_MAX);
+/// Taken identifiers one first-password ticket may be told of before it is
+/// spent (owner, 2027-01-02).
+pub const PASSWORD_TICKET_TRIES: Number = Number::new(
+    "ORDO_PASSWORD_TICKET_TRIES",
+    Unit::Count,
+    ordo_signin::tickets::PASSWORD_TRIES,
+)
+.at_least(ordo_signin::tickets::PASSWORD_TRIES_MIN)
+.at_most(ordo_signin::tickets::PASSWORD_TRIES_MAX);
 pub const IDENTITY_FETCH_TIMEOUT: Number = Number::new(
     ordo_signin::identity_keys::FETCH_TIMEOUT_ENV,
     Unit::Secs,
@@ -487,6 +496,7 @@ pub static NUMBERS: &[Number] = &[
     IDENTITY_UNKNOWN_KEY_GAP,
     IDENTITY_KEY_RESTORED,
     IDENTITY_KEY_TRIES,
+    PASSWORD_TICKET_TRIES,
     IDENTITY_FETCH_TIMEOUT,
     IDENTITY_KEY_SET_MAX,
     PROMOTION_MAX_ANSWER,
@@ -621,6 +631,8 @@ mod tests {
             ("ORDO_LIST_MAX_ELEMENTS", "0", "from 1 to 10000"),
             ("ORDO_LIST_MAX_ELEMENTS", "10001", "from 1 to 10000"),
             ("ORDO_SHARE_MAX_SECS", "0", "no ceiling"),
+            ("ORDO_PASSWORD_TICKET_TRIES", "0", "from 1 to 20"),
+            ("ORDO_PASSWORD_TICKET_TRIES", "21", "from 1 to 20"),
             ("ORDO_PG_TENANT_PORT", "65536", "from 1 to 65535"),
             ("ORDO_BRANCH_IDLE_LIST_AFTER", "soon", "<n>d"),
             ("ORDO_KEY_ABBREVIATIONS", "/no/such/file", "cannot be read"),

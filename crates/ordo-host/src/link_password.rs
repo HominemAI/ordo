@@ -61,6 +61,21 @@ pub use crate::layered_limits::{
     answer_fields, check_app, check_tenant, range_change, resolve, value_change, OFF as TRIES_OFF,
 };
 
+/// The fields of an answer that say which layer a value or a range came
+/// from: the deployment owner's to read.
+pub const LAYER_FIELDS: &[&str] = &[
+    "triesFrom",
+    "triesRangeFrom",
+    "lockSecsFrom",
+    "lockSecsRangeFrom",
+    "minLengthFrom",
+    "minLengthRangeFrom",
+    "slowAfterFrom",
+    "slowAfterRangeFrom",
+    "slowCapSecsFrom",
+    "slowCapSecsRangeFrom",
+];
+
 /// One of the values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {

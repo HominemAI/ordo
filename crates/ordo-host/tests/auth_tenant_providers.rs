@@ -249,6 +249,7 @@ async fn build_with(
             revocations,
             session_max_secs: 12 * 3600,
             allow_temporary: false,
+            ticket_tries: ordo_signin::tickets::PASSWORD_TRIES,
             control: pool.clone(),
             after_redeem: Default::default(),
         });

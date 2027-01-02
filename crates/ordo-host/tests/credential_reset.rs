@@ -195,6 +195,7 @@ async fn harness(db: &str, allow_temporary: bool) -> Harness {
         revocations: revocations.clone(),
         session_max_secs: SESSION_MAX,
         allow_temporary,
+        ticket_tries: ordo_signin::tickets::PASSWORD_TRIES,
         control: pool.clone(),
         after_redeem: Default::default(),
     });
@@ -740,7 +741,7 @@ async fn the_give_hands_the_administrator_a_ticket_and_the_person_chooses_their_
         h.ops
             .redeem_password(&ticket, "taken@example.test", "pw")
             .await,
-        Err(RedeemError::IdentifierTaken)
+        taken_with(4, &h.space)
     );
     let got = h
         .ops
@@ -761,6 +762,78 @@ async fn the_give_hands_the_administrator_a_ticket_and_the_person_chooses_their_
             .redeem_password("tkt_nope", "x@example.test", "pw")
             .await,
         Err(RedeemError::Refused)
+    );
+}
+
+/// The answer to a taken identifier with `left` tries left on a ticket the
+/// fixture's owner issued.
+fn taken_with(left: u64, space: &str) -> Result<PrincipalId, RedeemError> {
+    Err(RedeemError::IdentifierTaken(
+        ordo_host::credential_ops::TakenTry {
+            left,
+            issued_by: OWNER.into(),
+            space: Some(space.into()),
+        },
+    ))
+}
+
+/// **One ticket answers "taken" 5 times.** Each answer counts down, the 5th
+/// spends the ticket, a free identifier is no use after it, and whoever
+/// holds no ticket is told nothing of an identifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_ticket_is_spent_by_its_last_taken_identifier() {
+    let h = harness("ordo_cred_tries", false).await;
+    let space = ordo_conformance::fixture_space().0;
+    h.ops
+        .credentials
+        .put("taken@example.test", "not-a-real-hash")
+        .unwrap();
+    for none in ["tkt_nope", &format!("tkt_{}", "a".repeat(64))] {
+        for identifier in ["taken@example.test", "free@example.test"] {
+            assert_eq!(
+                h.ops.redeem_password(none, identifier, "pw").await,
+                Err(RedeemError::Refused),
+                "no ticket, no answer about {identifier}"
+            );
+        }
+    }
+    let ticket = || {
+        h.ops
+            .tickets
+            .issue(ordo_host::tickets::TicketSpec {
+                purpose: ordo_host::tickets::Purpose::Password,
+                principal: Some(PrincipalId("usr_tries".into())),
+                display: "Tries".into(),
+                space: Some(space.clone()),
+                role: None,
+                issued_by: OWNER.into(),
+                ttl_secs: 0,
+            })
+            .expect("issued")
+            .ticket
+    };
+    let one = ticket();
+    for left in [4, 3, 2, 1, 0] {
+        assert_eq!(
+            h.ops
+                .redeem_password(&one, "taken@example.test", "pw")
+                .await,
+            taken_with(left, &space)
+        );
+    }
+    for identifier in ["taken@example.test", "free@example.test"] {
+        assert_eq!(
+            h.ops.redeem_password(&one, identifier, "pw").await,
+            Err(RedeemError::Refused),
+            "the ticket is spent"
+        );
+    }
+    // Another ticket has its own count.
+    assert_eq!(
+        h.ops
+            .redeem_password(&ticket(), "taken@example.test", "pw")
+            .await,
+        taken_with(4, &space)
     );
 }
 

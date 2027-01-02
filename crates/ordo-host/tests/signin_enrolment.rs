@@ -139,6 +139,7 @@ async fn harness(db: &str) -> H {
         revocations: revocations.clone(),
         session_max_secs: 12 * 3600,
         allow_temporary: true,
+        ticket_tries: ordo_signin::tickets::PASSWORD_TRIES,
         control: pool.clone(),
         after_redeem: Default::default(),
     });
@@ -538,6 +539,31 @@ async fn a_ticket_redeemed_at_the_door_sets_a_first_password() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(told["error"]["code"], "identifier_taken");
+    let message = told["error"]["message"].as_str().unwrap();
+    assert!(message.contains("has 4 tries left"), "{message}");
+    // A third ticket, used up: the last answer says what to do, and no
+    // answer names who issued it (the log does).
+    let spent = h.ticket(Purpose::Password, Some(&other), None);
+    let mut last = String::new();
+    for _ in 0..5 {
+        let (status, told) = post(
+            &h.app,
+            "/auth/password/redeem",
+            json!({"ticket": spent, "identifier": "newbie@example.test", "password": "pw"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{told}");
+        last = told["error"]["message"].as_str().unwrap().to_string();
+    }
+    assert!(last.contains("now spent"), "{last}");
+    assert!(last.contains("for a new one"), "{last}");
+    let (status, _) = post(
+        &h.app,
+        "/auth/password/redeem",
+        json!({"ticket": spent, "identifier": "free@example.test", "password": "pw"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = post(
         &h.app,
         "/auth/password/redeem",

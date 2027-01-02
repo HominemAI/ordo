@@ -783,6 +783,12 @@ pub struct ExecError {
     /// list whose statement was refused (`lines[7]`). The door's envelope
     /// carries it as `param`.
     pub param: Option<String>,
+    /// What only the deployment owner is told beside `message`: the setting
+    /// or the op of theirs that decided. A whole sentence, without its full
+    /// stop. It is never on the wire as it stands; the host adds it to
+    /// `message` for the deployment owner ([`ExecError::for_deployment`]),
+    /// and `Display`, which the log reads, has it.
+    pub deployment_note: Option<String>,
 }
 
 impl ExecError {
@@ -794,7 +800,23 @@ impl ExecError {
             retry_after: None,
             words: ordo_fault::Words::Unmarked,
             param: None,
+            deployment_note: None,
         }
+    }
+
+    /// The same refusal, with a sentence only the deployment owner is told.
+    pub fn with_deployment_note(mut self, note: impl Into<String>) -> Self {
+        self.deployment_note = Some(note.into());
+        self
+    }
+
+    /// The same refusal as the deployment owner reads it: the note is part
+    /// of the message.
+    pub fn for_deployment(mut self) -> Self {
+        if let Some(note) = self.deployment_note.take() {
+            self.message = format!("{}. {note}", self.message);
+        }
+        self
     }
 
     /// The same refusal, naming the parameter at fault.
@@ -824,7 +846,11 @@ impl ExecError {
 
 impl std::fmt::Display for ExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code.as_str(), self.message)
+        write!(f, "{}: {}", self.code.as_str(), self.message)?;
+        match &self.deployment_note {
+            Some(note) => write!(f, ". {note}"),
+            None => Ok(()),
+        }
     }
 }
 

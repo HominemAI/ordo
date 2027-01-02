@@ -160,6 +160,7 @@ fn op_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) {
                 let (expect, mark) = policy::expect_op_in(&op, kind, actor, space);
                 let what = format!("op {op} [{actor}] in {space}");
                 v.read(&what, hidden.leaks(actor, space, "", &answer));
+                v.read(&what, internals::layers_told(actor, &op, &answer));
                 v.judge(Cell {
                     what,
                     expect,
@@ -184,6 +185,7 @@ fn other_space_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verd
             let answer = actors::op(d, space, &token, method, &op, &json!({"zzAuthzProbe": "1"}));
             let what = format!("op {op} [{actor}] in another space");
             v.read(&what, hidden.leaks(actor, &a.space, space, &answer));
+            v.read(&what, internals::layers_told(actor, &op, &answer));
             v.judge(Cell {
                 what,
                 expect: Expect::Denied,
@@ -239,6 +241,7 @@ fn driven_cells(d: &Deployment, w: &World, hidden: &Internals, v: &mut Verdict) 
                 let what = format!("driven {} [{actor}] {fill:?}", op.name);
                 let sent = params.to_string();
                 v.read(&what, hidden.leaks(actor, &a.space, &sent, &answer));
+                v.read(&what, internals::layers_told(actor, &op.name, &answer));
                 *answers
                     .entry(format!("{} {}", answer.status, answer.code()))
                     .or_default() += 1;
@@ -432,6 +435,22 @@ async fn authorization_matrix() {
     other_space_cells(&d, &w, &hidden, &mut v);
     route_cells(&d, &w, &hidden, &mut v);
     header_cells(&d, &w, &mut v);
+
+    // The deployment owner still reads what the sweep finds nobody else
+    // told.
+    let told = actors::op(
+        &d,
+        w.var("T1"),
+        w.actor("deployment_admin")
+            .token
+            .as_deref()
+            .expect("a token"),
+        "GET",
+        "std.space.admission",
+        &json!({}),
+    );
+    assert_eq!(told.status, 200, "{}", told.text());
+    assert!(told.text().contains("\"ceiling\""), "{}", told.text());
 
     // Rows: the extension point for replayed catalog attacks. Each row's
     // request is filled from the world and judged by its own `Expect`.

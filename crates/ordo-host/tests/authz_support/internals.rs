@@ -137,6 +137,90 @@ impl Internals {
     }
 }
 
+/// The ops whose answers say which layer set a value, or name the program's
+/// version, and the fields that do: the deployment owner's to read and
+/// nobody else's (owner, 2027-01-02). Written out here and not read from
+/// the host's own table, so a row dropped there fails the sweep.
+const LAYERS: &[(&str, &[&str])] = &[
+    ("std.space.sessionPolicy", SOURCES),
+    ("std.space.setSessionPolicy", SOURCES),
+    ("std.space.touches", &["level", "levelAsks", "decidedBy"]),
+    ("std.space.setTouch", &["level", "levelAsks", "decidedBy"]),
+    ("std.space.admission", &["ceiling"]),
+    ("std.space.setAdmission", &["ceiling"]),
+    ("std.space.origins", &[]),
+    ("std.space.setOrigins", &[]),
+    (
+        "std.space.setShareLinkLifetime",
+        &["source", "deploymentDefaultSecs"],
+    ),
+    ("std.space.setPasswordSlowdown", LIMITS),
+    ("std.space.setLinkPasswordLimits", LIMITS),
+    ("std.space.version", &["version", "ordinal", "label"]),
+    (
+        "std.space.moveOffRevoked",
+        &["from", "to", "ordinal", "chosenBy"],
+    ),
+];
+const SOURCES: &[&str] = &[
+    "tokenSecsSource",
+    "maxSecsSource",
+    "rememberSource",
+    "rememberSecsSource",
+    "rememberMaxSecsSource",
+];
+const LIMITS: &[&str] = &[
+    "triesFrom",
+    "triesRangeFrom",
+    "lockSecsFrom",
+    "lockSecsRangeFrom",
+    "minLengthFrom",
+    "minLengthRangeFrom",
+    "slowAfterFrom",
+    "slowAfterRangeFrom",
+    "slowCapSecsFrom",
+    "slowCapSecsRangeFrom",
+];
+
+/// What `op` told `actor` of the layers above their tenant: a field of
+/// [`LAYERS`], or a refusal naming a setting or an op of the deployment
+/// owner's. Nothing for the deployment owner's own actors.
+pub fn layers_told(actor: &str, op: &str, answer: &Answer) -> Vec<String> {
+    if matches!(kind_of(actor), Kind::Deployment { .. } | Kind::Machine) {
+        return Vec::new();
+    }
+    let Some((_, fields)) = LAYERS.iter().find(|(name, _)| *name == op) else {
+        return Vec::new();
+    };
+    let json = answer.json();
+    let mut keys = Vec::new();
+    field_names(&json["rows"], &mut keys);
+    let mut out: Vec<String> = keys
+        .into_iter()
+        .filter(|k| fields.contains(&k.as_str()))
+        .map(|k| format!("the deployment owner's field `{k}`"))
+        .collect();
+    let message = json["error"]["message"].as_str().unwrap_or_default();
+    if ["ORDO_", "std.deployment.", "`ordo touches"]
+        .iter()
+        .any(|w| message.contains(w))
+    {
+        out.push(format!("the deployment owner's setting (`{message}`)"));
+    }
+    out
+}
+
+fn field_names(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|v| field_names(v, out)),
+        Value::Object(o) => o.iter().for_each(|(k, v)| {
+            out.push(k.clone());
+            field_names(v, out);
+        }),
+        _ => {}
+    }
+}
+
 fn strings(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) => out.push(s.clone()),

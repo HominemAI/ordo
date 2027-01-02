@@ -19,6 +19,9 @@ use ordo_signin::tickets::{
 
 const T0: u64 = 1_000_000;
 
+/// A well-formed ticket an older build stored.
+const OLD: &str = "tkt_abababababababababababababababababababababababababababababababab";
+
 fn spec(purpose: Purpose) -> TicketSpec {
     TicketSpec {
         purpose,
@@ -433,4 +436,82 @@ fn the_memory_store_keeps_a_decline_until_the_ticket_would_have_expired() {
         .list_declined("spc_a", Purpose::Invitation)
         .unwrap()
         .is_empty());
+}
+
+/// **Failed tries are counted in one step and the last spends the ticket**:
+/// 16 at once on 2 replicas get 5 answers between them, and a ticket that
+/// may not be redeemed (wrong purpose, spent, expired) is never counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn tries_made_at_once_never_exceed_what_the_ticket_allows() {
+    let db = "ordo_tickets_tries";
+    let pool = prepared(db).await;
+    // A table of an older build, with a ticket in it, gains the count.
+    pool.rows(r#"ALTER TABLE "$ticket" DROP COLUMN "misses""#)
+        .await
+        .expect("the older shape");
+    pool.rows(&format!(
+        r#"INSERT INTO "$ticket" ("hash","purpose","principal","issued_by","expires_at")
+           VALUES ('{}', 'password', 'usr_ana', 'usr_admin', {})"#,
+        ordo_signin::tickets::hash_of(OLD),
+        T0 + 60
+    ))
+    .await
+    .expect("an older ticket");
+    ordo_signin::tickets::ensure_table(&pool)
+        .await
+        .expect("upgraded");
+
+    let a: Arc<dyn TicketStore> = Arc::new(PgTicketStore::open(pool_config(db)).expect("a"));
+    let b: Arc<dyn TicketStore> = Arc::new(PgTicketStore::open(pool_config(db)).expect("b"));
+    let password = || Want {
+        purpose: Some(Purpose::Password),
+        ..Default::default()
+    };
+    let (t, clock) = tickets(a.clone());
+    let wrong = Want {
+        purpose: Some(Purpose::Invitation),
+        ..Default::default()
+    };
+    assert_eq!(
+        t.miss(OLD, &wrong, 5).map(|m| m.left),
+        Err(TicketError::Refused)
+    );
+
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let (t, _) = tickets(if i % 2 == 0 { a.clone() } else { b.clone() });
+        handles.push(std::thread::spawn(move || {
+            t.miss(OLD, &password(), 5).map(|m| m.left)
+        }));
+    }
+    let mut left: Vec<u64> = handles
+        .into_iter()
+        .filter_map(|h| h.join().expect("thread").ok())
+        .collect();
+    left.sort_unstable();
+    assert_eq!(left, [0, 1, 2, 3, 4], "5 answers, each its own count");
+    assert_eq!(t.redeem(OLD), Err(TicketError::Refused), "spent");
+
+    let fresh = t.issue(spec(Purpose::Password)).unwrap();
+    assert_eq!(t.miss(&fresh.ticket, &password(), 5).unwrap().left, 4);
+    assert!(t.peek(&fresh.ticket, &password()).is_ok(), "not spent");
+    clock.store(T0 + DEFAULT_TTL_SECS, Ordering::SeqCst);
+    assert_eq!(
+        t.miss(&fresh.ticket, &password(), 5).map(|m| m.left),
+        Err(TicketError::Refused),
+        "an expired ticket"
+    );
+}
+
+/// The memory store counts as the table does.
+#[test]
+fn the_memory_store_counts_tries_too() {
+    let (t, _) = tickets(Arc::new(MemoryTicketStore::new()));
+    let issued = t.issue(spec(Purpose::Password)).unwrap();
+    for left in [1, 0] {
+        let missed = t.miss(&issued.ticket, &Want::default(), 2).unwrap();
+        assert_eq!(missed.left, left);
+        assert_eq!(missed.ticket.issued_by, "usr_admin");
+    }
+    assert_eq!(t.redeem(&issued.ticket), Err(TicketError::Refused));
 }

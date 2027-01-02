@@ -206,10 +206,17 @@ pub fn decide(
 /// (`std.deployment.tenants`, `yourDeploymentOps`). `sub` is a verified
 /// token's. A machine key has none of these: its grants are its own.
 pub fn tenant_ops_of(sub: &str) -> &'static [&'static str] {
-    match Kind::of_sub(sub) {
-        Some(Kind::Person | Kind::Breakglass) => &TENANT_OPS_OPEN,
-        Some(Kind::Machine) | None => &[],
+    if is_person_sub(sub) {
+        &TENANT_OPS_OPEN
+    } else {
+        &[]
     }
+}
+
+/// Does a verified deployment token of `sub` stand for a person, and not a
+/// machine key?
+pub fn is_person_sub(sub: &str) -> bool {
+    matches!(Kind::of_sub(sub), Some(Kind::Person | Kind::Breakglass))
 }
 
 /// **A person opening a staging clone** (`plan-versions.md` §3.4, owner

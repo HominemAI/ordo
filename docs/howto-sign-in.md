@@ -320,11 +320,11 @@ session is for.
   `std.space.setSessionPolicy`. They may be longer or shorter than the app
   developer's default. They must sit inside the app developer's range, or the
   deployment's limit when there is no range. A value outside is refused, and
-  the refusal names the range and who sets it.
+  the refusal names the range.
 - The tenant's values also apply to sessions made through its own sign-in
   connections (`std.space.addConnection`).
-- `std.space.sessionPolicy` reads what is in force and where each value came
-  from.
+- `std.space.sessionPolicy` reads what is in force, the range of each value and
+  the tenant's own choice. Which layer set a value is not told to a tenant.
 - A token is never longer than its session. A tenant that turns `remember`
   off ends its renewals at the next reload.
 

@@ -33,7 +33,18 @@ impl PlatformOps {
             caller,
         };
         match found {
-            Ok((family, _)) => self.run_family(family, call),
+            Ok((family, decl)) => Box::pin(async move {
+                let answer = self.run_family(family, call).await;
+                if is_deployment_person(&self.engine(), space, caller) {
+                    return answer.map_err(ExecError::for_deployment);
+                }
+                answer.map(|mut told| {
+                    for row in &mut told.rows {
+                        leave_out(row, decl.deployment_only);
+                    }
+                    told
+                })
+            }),
             Err(e) => Box::pin(async move { Err(e) }),
         }
     }
@@ -244,6 +255,32 @@ impl PlatformOps {
     }
 }
 
+/// Did a deployment token's person make this call? By the `sub` the door
+/// hands over, which no member's id can stand in for: a member of `space` is
+/// a tenant's person whatever their id looks like. An app session is never
+/// one, whatever role it holds.
+fn is_deployment_person(engine: &AccessEngine, space: &str, caller: &str) -> bool {
+    crate::deployment_access::is_person_sub(caller)
+        && engine
+            .principal_of_member(&SpaceId(space.to_string()), caller)
+            .is_none()
+}
+
+/// Take `fields` out of an answer's row, at any depth.
+fn leave_out(row: &mut serde_json::Value, fields: &[&str]) {
+    if fields.is_empty() {
+        return;
+    }
+    match row {
+        serde_json::Value::Object(map) => {
+            map.retain(|k, _| !fields.contains(&k.as_str()));
+            map.values_mut().for_each(|v| leave_out(v, fields));
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| leave_out(v, fields)),
+        _ => {}
+    }
+}
+
 /// The person behind `caller`, the member id the door proved in `space`. A
 /// caller with no membership there (a capability token, or a person the
 /// own space's opening let in) is the person as it arrived.
@@ -252,4 +289,40 @@ pub(super) fn person(engine: &AccessEngine, space: &str, caller: &str) -> Princi
         .principal_of_member(&SpaceId(space.to_string()), caller)
         .cloned()
         .unwrap_or_else(|| PrincipalId(caller.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A member whose id is spelled like a deployment person's is a tenant's
+    /// person still; a deployment person is a member nowhere.
+    #[test]
+    fn a_members_id_never_makes_a_deployment_person() {
+        let program = ordo_conformance::Fixture::from_source(
+            "entity notes (key: nte) {\n  title: text\n}\n\nop listNotes =\n  notes[id, title]\n",
+            "",
+        )
+        .expect("compiles");
+        let member = ["spc_a", "p_1", "owner", "active", "usr_eve"];
+        let engine =
+            crate::engine_from_members(&program, &[member.map(|c| Some(c.to_string())).to_vec()])
+                .expect("the engine builds");
+        for (space, caller, is) in [
+            ("spc_a", "p_1", false),
+            ("spc_a", "p_2", true),
+            ("spc_a", "breakglass:ops", true),
+            ("spc_a", "m_1", false),
+            ("spc_a", "mem_1", false),
+        ] {
+            assert_eq!(is_deployment_person(&engine, space, caller), is, "{caller}");
+        }
+    }
+
+    #[test]
+    fn a_field_is_left_out_at_any_depth_and_nothing_else_is() {
+        let mut row = json!({"level": "high", "window": 5, "items": [{"level": 1, "op": "x"}]});
+        leave_out(&mut row, &["level"]);
+        assert_eq!(row, json!({"window": 5, "items": [{"op": "x"}]}));
+    }
 }

@@ -1073,8 +1073,9 @@ impl ShareLinks {
         if !self.settings.tenant_choice {
             return Err(refused(
                 "share_link_lifetime_not_exposed: the app developer has not given tenants a \
-                 choice of link lifetime. Set ORDO_SHARE_LINK_TENANT_LIFETIME=on to expose it",
-            ));
+                 choice of link lifetime",
+            )
+            .with_deployment_note(format!("Set {TENANT_LIFETIME_ENV}=on to expose it")));
         }
         let word = text(bound, "lifetime")
             .ok_or_else(|| ExecError::internal("`$lifetime` did not reach the op"))?;

@@ -131,6 +131,15 @@ pub fn delay(misses: u64, after: u64, cap: u64) -> u64 {
 
 // ── the password family ─────────────────────────────────────────────
 
+/// The fields of an answer that say which layer a value or a range came
+/// from: the deployment owner's to read.
+pub const LAYER_FIELDS: &[&str] = &[
+    "slowAfterFrom",
+    "slowAfterRangeFrom",
+    "slowCapSecsFrom",
+    "slowCapSecsRangeFrom",
+];
+
 /// One of the password slowdown's values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {

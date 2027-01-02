@@ -221,6 +221,7 @@ pub(super) struct CredentialWiring {
     pub(super) revocations: Arc<dyn ordo_identity::session::SessionRevocations>,
     pub(super) session_max_secs: u64,
     pub(super) allow_temporary: bool,
+    pub(super) ticket_tries: u64,
 }
 
 /// The platform ops' state, wired from the runtime's own pieces.
@@ -694,6 +695,7 @@ async fn with_credential_ops(
                 revocations: c.revocations.clone(),
                 session_max_secs: c.session_max_secs,
                 allow_temporary: c.allow_temporary,
+                ticket_tries: c.ticket_tries,
                 control: w.pool.clone(),
                 after_redeem: w.redeem_hook.clone(),
             }));

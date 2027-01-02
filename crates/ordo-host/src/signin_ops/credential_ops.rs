@@ -255,10 +255,22 @@ pub enum RedeemError {
     /// password ticket.
     Refused,
     /// The identifier is somebody else's. Told to a person who holds a
-    /// valid ticket, because they must choose another.
-    IdentifierTaken,
+    /// valid ticket, because they must choose another, and only as often as
+    /// the ticket allows.
+    IdentifierTaken(TakenTry),
     /// A store did not answer, with its typed class.
     Unavailable(ordo_identity::StoreFault),
+}
+
+/// One try of a ticket at a taken identifier, as the ticket counted it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TakenTry {
+    /// Tries left. 0: this one spent the ticket.
+    pub left: u64,
+    /// The member who issued the ticket and the tenant they did it in, for
+    /// the security log and never for the caller.
+    pub issued_by: String,
+    pub space: Option<String>,
 }
 
 /// A store error as a redemption's `Unavailable`, by its typed class.
@@ -288,6 +300,9 @@ pub struct CredentialOps {
     pub session_max_secs: u64,
     /// `ORDO_AUTH_TEMPORARY_PASSWORDS=on`.
     pub allow_temporary: bool,
+    /// `ORDO_PASSWORD_TICKET_TRIES`: taken identifiers one password ticket
+    /// may be told of before it is spent.
+    pub ticket_tries: u64,
     /// The control database, for the credential and link rows.
     pub control: Pool,
     /// Run when a person redeems a password ticket. A reset removes every
@@ -499,8 +514,9 @@ impl CredentialOps {
 
     /// The person redeems a password ticket and chooses their own password.
     ///
-    /// The identifier is checked **before** the ticket is spent, so a taken
-    /// identifier costs the person nothing.
+    /// The ticket is looked at first, so nothing is said of an identifier to
+    /// somebody who holds none. A taken identifier does not spend it until
+    /// the last of its tries ([`CredentialOps::ticket_tries`]).
     pub async fn redeem_password(
         &self,
         ticket: &str,
@@ -510,6 +526,15 @@ impl CredentialOps {
         if identifier.trim().is_empty() || password.is_empty() {
             return Err(RedeemError::Refused);
         }
+        let want = Want {
+            purpose: Some(Purpose::Password),
+            ..Default::default()
+        };
+        let ticket_error = |e| match e {
+            TicketError::Refused => RedeemError::Refused,
+            TicketError::Unavailable(w) => RedeemError::Unavailable(w),
+        };
+        self.tickets.peek(ticket, &want).map_err(ticket_error)?;
         let authenticator = AuthenticatorId(format!("password:{identifier}"));
         let taken = self
             .credentials
@@ -522,19 +547,20 @@ impl CredentialOps {
                 .map_err(redeem_unavailable)?
                 .is_some();
         if taken {
-            return Err(RedeemError::IdentifierTaken);
+            let missed = self
+                .tickets
+                .miss(ticket, &want, self.ticket_tries)
+                .map_err(ticket_error)?;
+            return Err(RedeemError::IdentifierTaken(TakenTry {
+                left: missed.left,
+                issued_by: missed.ticket.issued_by,
+                space: missed.ticket.space,
+            }));
         }
-        let want = Want {
-            purpose: Some(Purpose::Password),
-            ..Default::default()
-        };
         let redeemed = self
             .tickets
             .redeem_for(ticket, &want)
-            .map_err(|e| match e {
-                TicketError::Refused => RedeemError::Refused,
-                TicketError::Unavailable(w) => RedeemError::Unavailable(w),
-            })?;
+            .map_err(ticket_error)?;
         // A password ticket always names the person it is for.
         let Some(principal) = redeemed.principal else {
             return Err(RedeemError::Refused);

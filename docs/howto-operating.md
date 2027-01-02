@@ -824,16 +824,28 @@ Nothing is exposed by default.
 - **A tenant's owner sets it** with `std.space.setTouch {situation, touch}`,
   where `touch` is `on`, `off` or `default`. `std.space.touches` reads what
   is exposed, what the tenant chose and what is in force. A choice outside
-  what you exposed is refused, naming the exposure and the command that
+  what you exposed is refused, naming the exposure. `ordo touches expose`
   changes it.
 - **The order:** `ORDO_STEP_UP_EXEMPT_OPS` and `ORDO_STEP_UP_REQUIRED_OPS`
-  first, then the tenant's choice, then the level. `std.space.touches` names
-  each op a per-action setting decides.
+  first, then the tenant's choice, then the level. A tenant is not told which
+  of them decided.
 - **Taking an exposure back** leaves a tenant's choice stored and unused.
   Expose it again and the choice is back in force.
 - A system is never asked, whatever a tenant chooses.
 - A change reaches the node that made it at once, and every other node at
   its next door rebuild.
+
+### What a tenant is not told
+
+A tenant's owner reads the value in force, their own choice and the range they
+may choose within. Two things go to the deployment owner only (owner,
+2027-01-02):
+
+- **Which layer set a value**: the deployment, the app or the tenant. A refusal
+  gives a tenant the range. It does not name the setting or the
+  `std.deployment.*` op behind it; `docs/settings.md` does.
+- **The program's exact version**: `std.space.version` tells a tenant whether
+  its version is revoked, and `std.space.moveOffRevoked` that it moved.
 
 ## When a Person Loses Their Passkey
 

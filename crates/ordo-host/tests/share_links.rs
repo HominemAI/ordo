@@ -710,7 +710,9 @@ async fn a_tenant_choice_sets_and_bounds_its_links_only_when_the_app_developer_e
     assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
     let (st, body) = door_post(&state, SET_LINK_LIFETIME, OWNER, json!({"lifetime": "2d"})).await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    assert_eq!(body["rows"][0]["source"], "tenant");
+    for field in ["source", "deploymentDefaultSecs"] {
+        assert!(body["rows"][0].get(field).is_none(), "{field}: {body}");
+    }
     assert_eq!(body["rows"][0]["lifetimeSecs"], 2 * DAY);
 
     // It is the default for this tenant's links, and the longest one.
@@ -746,7 +748,7 @@ async fn a_tenant_choice_sets_and_bounds_its_links_only_when_the_app_developer_e
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    assert_eq!(body["rows"][0]["source"], "deployment");
+    assert_eq!(body["rows"][0]["lifetimeSecs"], 7 * DAY);
     let back = h
         .mint(ANA, &[("ops", "boardList"), ("rows", ROWS)])
         .await
@@ -1843,9 +1845,9 @@ async fn password_limits_are_layered_like_session_settings() {
     let (st, b) = door_post(&state, SET_PASSWORD_LIMITS, OWNER, json!({"tries": "9"})).await;
     assert_eq!(st, StatusCode::OK, "{b}");
     assert_eq!(b["rows"][0]["tries"], 9);
-    assert_eq!(b["rows"][0]["triesFrom"], "tenant");
+    assert!(b["rows"][0].get("triesFrom").is_none(), "{b}");
     assert_eq!(b["rows"][0]["triesRange"], json!([0, 100]));
-    assert_eq!(b["rows"][0]["triesRangeFrom"], "deployment");
+    assert!(b["rows"][0].get("triesRangeFrom").is_none(), "{b}");
 
     // Past the deployment's absolute limits names them.
     for (field, value, env) in [
@@ -1913,7 +1915,7 @@ async fn password_limits_are_layered_like_session_settings() {
     assert_eq!(st, StatusCode::OK, "{b}");
     assert_eq!(b["rows"][0]["tries"], 2);
     assert_eq!(b["rows"][0]["lockSecs"], 90);
-    assert_eq!(b["rows"][0]["lockSecsFrom"], "tenant");
+    assert!(b["rows"][0].get("lockSecsFrom").is_none(), "{b}");
 
     // And it is what the open applies.
     let minted = mint_with_password(&h, PASSWORD).await;
@@ -1991,7 +1993,8 @@ fn the_access_template_may_close_the_tenant_limits() {
         &closed,
         Some(ordo_identity::principal::Role::Owner),
     )
-    .expect("closed to the owner");
+    .expect("closed to the owner")
+    .to_string();
     assert!(
         why.contains(&format!(
             "ORDO_ACCESS_TEMPLATE=\"{SET_PASSWORD_LIMITS}=owner\""

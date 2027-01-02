@@ -574,7 +574,7 @@ fn closed_to_tenant(
         &crate::access_template::current(),
         role,
     ) {
-        Some(why) => Err(ExecError::new(ordo_api::ErrorCode::TenantRefused, why)),
+        Some(e) => Err(e),
         None => Ok(()),
     }
 }

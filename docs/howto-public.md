@@ -333,8 +333,8 @@ The rules:
 
 - Owner only. Like other platform ops, they ask for recent presence by default.
 - Off until the deployment owner sets `ORDO_CORS_TENANT_ORIGINS_MAX`. Until
-  then the refusal is `tenant_refused`, naming a setting such as
-  `ORDO_CORS_TENANT_ORIGINS_MAX=10`.
+  then the refusal is `tenant_refused`. Set `ORDO_CORS_TENANT_ORIGINS_MAX=10`,
+  for example, to allow 10 each.
 - Exact origins only. `*` and `https://*.x` are refused on a tenant list,
   whatever `ORDO_WILDCARD_ORIGINS` says.
 - The lists are stored in `$spaceorigins` in the control database. Other nodes

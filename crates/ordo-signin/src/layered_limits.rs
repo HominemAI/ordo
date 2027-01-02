@@ -458,7 +458,7 @@ pub fn check_tenant<F: Family>(
                 lo,
                 hi,
                 format!(
-                    "the app developer's range. The app developer changes it with {} {}",
+                    "That is the app developer's range. The app developer changes it with {} {}",
                     F::APP_OP,
                     def.range_word
                 ),
@@ -467,14 +467,15 @@ pub fn check_tenant<F: Family>(
                 let (lo, hi) = d.tenant_bounds(f);
                 let whose = if lo > d.bounds(f).0 {
                     format!(
-                        "the deployment's limits; off needs the app developer's range to start \
+                        "Those are the deployment's limits; off needs the app developer's range to start \
                          at 0 ({} {}=0-{hi})",
                         F::APP_OP,
                         def.range_word
                     )
                 } else {
                     format!(
-                        "the deployment's limits. The deployment owner changes them with {}",
+                        "Those are the deployment's limits. The deployment owner changes them with \
+                         {}",
                         def.limit_env
                     )
                 };
@@ -483,10 +484,11 @@ pub fn check_tenant<F: Family>(
         };
         if v < lo || v > hi {
             return Err(refused(format!(
-                "{}: `{}` {v} is outside {lo} to {hi}, {whose}",
+                "{}: `{}` {v} is outside {lo} to {hi}, the range a tenant may choose within",
                 F::OUT_OF_RANGE,
                 def.word
-            )));
+            ))
+            .with_deployment_note(whose));
         }
     }
     Ok(())

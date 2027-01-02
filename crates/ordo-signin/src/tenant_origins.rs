@@ -76,29 +76,33 @@ pub fn max_from_vars(
 }
 
 /// Parse a tenant's comma list: exact origins only, at most `max`.
-pub fn parse_list(text: &str, max: usize) -> Result<Vec<String>, String> {
+pub fn parse_list(text: &str, max: usize) -> Result<Vec<String>, ExecError> {
+    let refused = |why: String| ExecError::new(ErrorCode::TenantRefused, why);
     if text.contains('*') {
-        return Err(
-            "a tenant's list takes exact origins only, such as https://shop.example.com; a \
-             wildcard is the deployment's to set in ORDO_CORS_ORIGINS"
-                .into(),
-        );
+        return Err(refused(
+            "a tenant's list takes exact origins only, such as https://shop.example.com".into(),
+        )
+        .with_deployment_note(
+            "A wildcard is the deployment owner's to set, in ORDO_CORS_ORIGINS",
+        ));
     }
-    let origins = ordo_api::cors::CorsPolicy::parse(text)?
+    let origins = ordo_api::cors::CorsPolicy::parse(text)
+        .map_err(refused)?
         .map(|p| p.origins().to_vec())
         .unwrap_or_default();
     if origins.len() > max {
         return Err(if max == 0 {
-            format!(
-                "this deployment lets no tenant list its own origins. The deployment owner \
-                 allows it with {MAX_ENV}=<how many>, for example {MAX_ENV}=10"
-            )
+            refused("this deployment lets no tenant list its own origins".into())
+                .with_deployment_note(format!(
+                    "The deployment owner allows it with {MAX_ENV}=<how many>, for example \
+                     {MAX_ENV}=10"
+                ))
         } else {
-            format!(
-                "{} origins is more than this deployment allows a tenant, {max}. The \
-                 deployment owner can raise {MAX_ENV}",
+            refused(format!(
+                "{} origins is more than this deployment allows a tenant, {max}",
                 origins.len()
-            )
+            ))
+            .with_deployment_note(format!("The deployment owner can raise {MAX_ENV}"))
         });
     }
     Ok(origins)
@@ -188,8 +192,7 @@ impl TenantOriginMap {
         by: &str,
         at: u64,
     ) -> Result<Vec<String>, ExecError> {
-        let list =
-            parse_list(text, self.max).map_err(|e| ExecError::new(ErrorCode::TenantRefused, e))?;
+        let list = parse_list(text, self.max)?;
         let stored = list.join(",");
         self.pool
             .rows(&format!(
@@ -342,7 +345,11 @@ mod tests {
     #[test]
     fn a_list_at_zero_names_the_setting() {
         let e = parse_list("https://shop.example.com", 0).unwrap_err();
-        assert!(e.contains("ORDO_CORS_TENANT_ORIGINS_MAX=10"), "{e}");
+        assert!(
+            e.to_string().contains("ORDO_CORS_TENANT_ORIGINS_MAX=10"),
+            "{e}"
+        );
+        assert!(!e.message.contains("ORDO_"), "{}", e.message);
         assert_eq!(parse_list("", 0).unwrap(), Vec::<String>::new());
     }
 
@@ -353,7 +360,8 @@ mod tests {
             ["http://localhost:5173", "https://shop.example.com"]
         );
         let e = parse_list("https://a.example,https://b.example,https://c.example", 2).unwrap_err();
-        assert!(e.contains(MAX_ENV), "{e}");
+        assert!(e.to_string().contains(MAX_ENV), "{e}");
+        assert!(!e.message.contains("ORDO_"), "{}", e.message);
         for bad in [
             "*",
             "https://*.example.com",

@@ -727,13 +727,7 @@ const VALUE: &str = "sk-probe-0123456789abcdef";
 /// Answers `body` to every request, and sends each request it read.
 async fn far_end(body: String) -> (std::net::SocketAddr, tokio::sync::mpsc::Receiver<String>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let cert = rustls::pki_types::CertificateDer::from(LEAF.to_vec());
-    let key = rustls::pki_types::PrivateKeyDer::try_from(LEAF_KEY.to_vec()).expect("key");
-    let cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server config");
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let acceptor = ordo_egress::tls::acceptor_for_tests(LEAF, LEAF_KEY);
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");

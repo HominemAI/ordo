@@ -64,9 +64,6 @@ tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-webpki-roots = "0.26"
 
 [dev-dependencies]
 # `test-support`: the permissive base a test's access checker starts from.
@@ -100,8 +97,7 @@ ordo-identity-service = { path = "../ordo-identity-service" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
 # The server half of the same TLS stack the client uses, for a real listener.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 
 [lints]
 workspace = true

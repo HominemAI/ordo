@@ -8,12 +8,12 @@
 //!
 //! - The identity service: `ORDO_IDENTITY_*`, the proxy settings it shares
 //!   with the door, and the deployment's database address (it refuses to
-//!   share that database). Its database URL and the console's are
+//!   share that database), and what outgoing TLS offers. Its database URL and the console's are
 //!   secrets: it refuses to share the console's database, and makes its own
 //!   on that server when `ORDO_IDENTITY_SHARE_CONSOLE_DB_SERVER=true`.
 //! - The console: `ORDO_CONSOLE_*` without the runtime settings it no
 //!   longer reads, the identity wiring, and the deployment's database
-//!   address. Its database URL is a secret.
+//!   address, and what outgoing TLS offers. Its database URL is a secret.
 //! - The deployment: its live revision ([`crate::spec`]), plus the identity
 //!   wiring when the revision does not set it.
 //!
@@ -97,6 +97,10 @@ const CONSOLE_RUNTIME: [&str; 6] = [
 /// The deployment's database address. The console and the identity
 /// service read it only to refuse to share that database.
 const DEPLOYMENT_DB: [&str; 3] = ["ORDO_PG_HOST", "ORDO_PG_PORT", "ORDO_PG_DB"];
+
+/// What outgoing TLS offers. Every child dials, so every child is given it;
+/// the deployment gets it with the rest of its `ORDO_*`.
+const SHARED_TLS: [&str; 1] = ["ORDO_TLS_KEY_EXCHANGE"];
 
 /// One value the supervisor filled, and what it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,6 +383,7 @@ pub fn split(
             || k == "ORDO_PROXY_HEADER"
             || k == "ORDO_PROXY_TRUSTED"
             || DEPLOYMENT_DB.contains(&k.as_str())
+            || SHARED_TLS.contains(&k.as_str())
         {
             identity.settings.insert(k.clone(), v.clone());
         }
@@ -404,6 +409,7 @@ pub fn split(
         }
         if k.starts_with("ORDO_CONSOLE_")
             || DEPLOYMENT_DB.contains(&k.as_str())
+            || SHARED_TLS.contains(&k.as_str())
             || k == "ORDO_DEPLOYMENT_SPACE"
         {
             console.settings.insert(k.clone(), v.clone());
@@ -588,6 +594,7 @@ mod tests {
             (IDENTITY_URL, "https://auth.hominem.ai"),
             (IDENTITY_ORIGIN, "https://auth.hominem.ai"),
             (IDENTITY_DEPLOYMENT, "hal"),
+            (SHARED_TLS[0], "classical"),
             (
                 IDENTITY_DATABASE_URL,
                 "postgres://identity@db/ordo_identity",
@@ -603,6 +610,8 @@ mod tests {
         assert_eq!(s.console.settings[IDENTITY_URL], "https://auth.hominem.ai");
         assert_eq!(s.console.settings[IDENTITY_DEPLOYMENT], "hal");
         assert!(!s.console.settings.contains_key(IDENTITY_BASE_PATH));
+        assert_eq!(s.console.settings[SHARED_TLS[0]], "classical");
+        assert_eq!(s.identity.settings[SHARED_TLS[0]], "classical");
         assert!(s.notes.iter().any(|n| n.contains("not started here")));
         assert!(
             s.notes.iter().any(|n| n.contains("is not read")),

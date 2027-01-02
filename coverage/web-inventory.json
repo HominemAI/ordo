@@ -142,6 +142,7 @@
     "crates/ordo-egress/src/refusal.rs",
     "crates/ordo-egress/src/sign.rs",
     "crates/ordo-egress/src/smtp.rs",
+    "crates/ordo-egress/src/tls.rs",
     "crates/ordo-env/src/lib.rs",
     "crates/ordo-env/src/number.rs",
     "crates/ordo-evolution/src/apply_refused.rs",

@@ -14,12 +14,8 @@ license.workspace = true
 # unaffected by construction rather than by a feature flag someone has to
 # remember to leave off.
 #
-# `rustls` is taken with the `ring` provider rather than the default
-# `aws-lc-rs`: `ring` is pure Rust plus vendored assembly and needs no
-# cmake and no system OpenSSL, which is the same reason every other crypto
-# dependency in this workspace (`chacha20poly1305`, `sha2`, `p256`,
-# `ed25519-dalek`) is a RustCrypto crate. A self-host that has to install a
-# C toolchain to serve a file is a self-host nobody completes.
+# The client configuration, its provider and its roots come from
+# `ordo_egress::tls`, the one place outgoing TLS is configured.
 
 [package.metadata.ordo]
 layer = "service"
@@ -30,12 +26,12 @@ ordo-crypto = { path = "../ordo-crypto" }
 # (busy or broken) and its cause.
 ordo-fault = { path = "../ordo-fault" }
 ordo-env = { path = "../ordo-env" }
+ordo-egress = { path = "../ordo-egress" }
 async-trait = "0.1.92"
 futures = "0.3"
 sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-webpki-roots = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "net", "sync", "time"] }

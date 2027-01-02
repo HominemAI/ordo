@@ -1036,6 +1036,7 @@ impl RuntimeConfig {
         // reads them later: a value that cannot be used refuses here.
         declared::check(&|k: &str| std::env::var(k).ok())?;
         declared::install_language_settings();
+        declared::install_tls_settings()?;
         let pg = database_from_env()?;
         let (addr, shutdown_grace) = socket_from_env()?;
 

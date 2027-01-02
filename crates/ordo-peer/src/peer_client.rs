@@ -506,9 +506,9 @@ impl ServiceSettings {
                 .into(),
         })?;
         let plain_ok = set(IDS_PLAIN_ENV).as_deref() == Some("on");
-        let url = service_url(&url_text, plain_ok).map_err(|why| PeerClientError::Setting {
-            setting: IDS_URL_ENV.into(),
-            why,
+        let url = service_url(&url_text, plain_ok).map_err(|refused| PeerClientError::Setting {
+            setting: refused.setting.into(),
+            why: refused.to_string(),
         })?;
         // The issuer of the sign-in connection to the service, when there is
         // one; the service's origin otherwise.

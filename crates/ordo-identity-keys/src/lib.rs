@@ -264,6 +264,13 @@ struct Mark {
     as_of: u64,
 }
 
+/// Why one call gave no set.
+struct Failed {
+    error: DoorError,
+    /// Another replica may do better at once.
+    again: bool,
+}
+
 /// A set that counts fewer changes is taken all the same when it was read
 /// this long after the one held. No replica that is behind can say that: it
 /// has not read since the change. A database restored from a backup can, and
@@ -418,35 +425,34 @@ impl KeySetClient {
     /// up to [`TRIES`] times, when a replica that is behind or too busy
     /// answered.
     async fn read(&self, whole: bool) -> Result<(), KeySetError> {
+        let url = self.client.url().url(JWKS_PATH);
         let tries = async {
             let mut tried = 1;
             loop {
                 match self.ask(whole).await {
-                    Err((_, true)) if tried < TRIES => tried += 1,
-                    Err((e, _)) => return Err(e),
+                    Err(Failed { again: true, .. }) if tried < TRIES => tried += 1,
+                    Err(Failed { error, .. }) => return Err(error),
                     Ok(()) => return Ok(()),
                 }
             }
         };
-        match tokio::time::timeout(self.limits.timeout, tries).await {
-            Ok(answer) => answer,
-            Err(_) => {
-                let url = self.client.url().url(JWKS_PATH);
-                Err(KeySetError::Service {
-                    url: url.clone(),
-                    error: DoorError::TimedOut {
-                        url,
-                        secs: self.limits.timeout.as_secs(),
-                        setting: Some(self.limits.timeout_setting.to_string()),
-                    },
-                })
-            }
-        }
+        let answer = tokio::time::timeout(self.limits.timeout, tries).await;
+        let late = || DoorError::TimedOut {
+            url: url.clone(),
+            secs: self.limits.timeout.as_secs(),
+            setting: Some(self.limits.timeout_setting.to_string()),
+        };
+        answer
+            .unwrap_or_else(|_| Err(late()))
+            .map_err(|error| KeySetError::Service {
+                url: url.clone(),
+                error,
+            })
     }
 
     /// One call and what it changes: `GET` the set, unless it is still the
-    /// one held. A failure says whether another replica may do better.
-    async fn ask(&self, whole: bool) -> Result<(), (KeySetError, bool)> {
+    /// one held.
+    async fn ask(&self, whole: bool) -> Result<(), Failed> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let at = (self.now)();
         let known = match whole {
@@ -454,10 +460,7 @@ impl KeySetClient {
             false => self.held.read().expect("identity keys").tag.clone(),
         };
         let url = self.client.url().url(JWKS_PATH);
-        let failed = |error, again| {
-            let url = url.clone();
-            (KeySetError::Service { url, error }, again)
-        };
+        let failed = |error, again| Failed { error, again };
         let mut headers = vec![
             ("accept".to_string(), b"application/json".to_vec()),
             ("cache-control".to_string(), b"no-cache".to_vec()),

@@ -47,8 +47,8 @@ use ordo_identity::jose::{self, Alg, JoseError, Jwks};
 use ordo_identity::StoreFault;
 use ordo_identity_keys::{usable_set, KeepSet, KeySetClient, Now};
 pub use ordo_identity_keys::{
-    IdentitySettings, KeySetError, KeySetLimits, DEPLOYMENT_ENV, ISSUER_ENV, JWKS_PATH,
-    KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES,
+    IdentitySettings, KeySetError, KeySetLimits, SettingRefused, DEPLOYMENT_ENV, ISSUER_ENV,
+    JWKS_PATH, KEY_SET_CHECK_SECS, KEY_SET_CHECK_SECS_MAX, KEY_SET_CHECK_SECS_MIN, MAX_SET_BYTES,
     PLAIN_HTTP_ENV, UNKNOWN_KID_GAP_SECS, URL_ENV,
 };
 
@@ -114,8 +114,8 @@ const WHO: &str = "the door";
 
 /// Read `ORDO_IDENTITY_URL` ([`ordo_identity_keys::service_url`]). `plain_ok`
 /// is `ORDO_IDENTITY_PLAIN_HTTP=on`.
-pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, String> {
-    ordo_identity_keys::service_url(text, plain_ok, WHO).map_err(|e| e.to_string())
+pub fn service_url(text: &str, plain_ok: bool) -> Result<DoorUrl, SettingRefused> {
+    ordo_identity_keys::service_url(text, plain_ok, WHO)
 }
 
 /// What the door needs to verify deployment tokens, from the environment

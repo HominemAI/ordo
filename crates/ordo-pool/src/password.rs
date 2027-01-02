@@ -324,7 +324,10 @@ impl PoolConfig {
     /// The one opener: see the module doc for what it does when the server
     /// refuses the password, and [`crate::tls`] for how it uses TLS.
     pub(crate) async fn open(&self, dial: tokio_postgres::Config) -> Result<Opened, PoolError> {
-        self.open_reading(dial, || crate::settings::PASSWORD_READ.checked_duration())
+        // On the heap: a dial happens at the bottom of a request's deepest
+        // chain of futures, and a handshake's is large. Held inline it
+        // overflowed a worker thread's stack in a debug build.
+        Box::pin(self.open_reading(dial, || crate::settings::PASSWORD_READ.checked_duration()))
             .await
     }
 

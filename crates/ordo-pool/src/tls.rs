@@ -463,7 +463,7 @@ impl Dialling {
             _ => Driver::Require,
         });
         let seen = Seen::default();
-        let first = match dial.connect(self.noting(&seen)).await {
+        let first = match Box::pin(dial.connect(self.noting(&seen))).await {
             Ok(open) => {
                 self.note(seen.finished(), "the server offers no TLS");
                 return Ok(open);
@@ -474,7 +474,7 @@ impl Dialling {
             return Err(self.explained(first, &seen));
         }
         dial.ssl_mode(Driver::Disable);
-        match dial.connect(self.noting(&Seen::default())).await {
+        match Box::pin(dial.connect(self.noting(&Seen::default()))).await {
             Ok(open) => {
                 self.note(false, &format!("TLS did not work: {}", driver_error(first)));
                 Ok(open)

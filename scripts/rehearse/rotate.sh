@@ -226,6 +226,7 @@ PY
   person=$(python3 -c 'import base64, sys
 p = sys.stdin.read().split(".")[0]
 print(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)).decode().split("|")[1])' < "$work/people/app/token")
+  echo "$person" > "$work/app-person"
   op_works "$(token)" std.space.admit "the app person owns the space" \
     -H 'Content-Type: application/json' -d "{\"principal\": \"$person\", \"role\": \"owner\"}"
   op_works "$(cat "$work/people/app/token")" recentPatients "the app person reads"
@@ -253,19 +254,57 @@ rehearse_token_key() {
   op_works "$(cat "$work/people/app/token")" recentPatients "a new sign-in's token works"
 }
 
+# The token `ordo login` keeps for Ana, and the id of the key that signed one.
+stored_token() {
+  python3 -c 'import json, sys
+def found(v):
+    if isinstance(v, dict):
+        return [v["token"]] if isinstance(v.get("token"), str) else sum(map(found, v.values()), [])
+    return []
+print(found(json.load(open(sys.argv[1])))[0])' "$work/people/ana/cli/sessions.json"
+}
+key_of() {
+  python3 -c 'import base64, json, sys
+h = sys.argv[1].split(".")[0]
+print(json.loads(base64.urlsafe_b64decode(h + "=" * (-len(h) % 4)))["kid"])' "$1"
+}
+# Read from the database, so that counting is not a call to the door.
+tenant_count() { sql deployment-db ordo 'SELECT count(*) FROM "$spaces"'; }
+
 rehearse_identity_service_signing_key() {
-  local old old_console before after told latest start took=''
+  local old old_console before after told latest start took='' stored tenants
   owner_token || bad "no token"
   old=$(token)
   old_console=$(browser token ana)
   op_works "$old" std.deployment.tenants "the door takes a token of the old key"
   [ "$(code "$console/d/main/api/session" -H "Authorization: Bearer $old_console")" = 200 ] \
     || bad "the console does not take a token of the old key: $(redact < "$work/answer" | head -c 300)"
+  # The CLI's own sign-in, with a fresh reauth (making a tenant needs one)
+  # and a stored token of the old key that is far from its end.
+  reauth
+  as ana ordo people list > /dev/null 2>&1 || bad "the CLI is not signed in before the change"
+  stored=$(stored_token)
+  [ -n "$stored" ] || bad "the CLI stored no token"
+  op_works "$stored" std.deployment.tenants "the door takes the CLI's stored token"
+  tenants=$(tenant_count)
   before=$(curl_to "$console/identity/.well-known/jwks.json")
   page_runs line identity-service-signing-key 'rotate-keys --now' || bad "the page's command failed"
   start=$(date +%s)
   told=$(grep -oE 'every replica told, it is [0-9]+' "$out" | grep -oE '[0-9]+$') || bad "the command prints no time"
   latest=$(grep -oE 'is accepted [0-9]+ seconds from now' "$out" | grep -oE '[0-9]+') || bad "the command prints no latest time"
+  # The CLI's write is the first call the door gets after the change. It
+  # waits for the time the command prints, so the door refuses the old key.
+  sleep "$told"
+  as ana ordo space create --host "$door" --space system --name rehearsed --owner "$(cat "$work/app-person")" \
+    --idempotency-key rehearse-after-rotation > "$out" 2>&1 \
+    || bad "the CLI's write failed after the change: $(redact < "$out" | head -3)"
+  redact < "$out" | sed 's/^/  | /'
+  [ "$(op_code "$stored" std.deployment.tenants)" = 403 ] \
+    || bad "the door still took the CLI's old token after $told s, so its write proves nothing"
+  [ "$(key_of "$(stored_token)")" != "$(key_of "$stored")" ] || bad "the CLI still stores a token of the old key"
+  ok "ordo space create works with no new sign-in: the CLI's old token is refused, and it has one of the new key"
+  [ "$(tenant_count)" = $((tenants + 1)) ] || bad "there were $tenants tenants, and now $(tenant_count), not 1 more"
+  ok "exactly 1 tenant was made"
   while [ $(($(date +%s) - start)) -le "$latest" ]; do
     if [ "$(op_code "$old" std.deployment.tenants)" = 403 ] \
       && [ "$(code "$console/d/main/api/session" -H "Authorization: Bearer $old_console")" = 401 ]; then
@@ -274,7 +313,7 @@ rehearse_identity_service_signing_key() {
     sleep 1
   done
   [ -n "$took" ] || bad "after $latest s the old key's token still works: the door answers $(op_code "$old" std.deployment.tenants), the console $(code "$console/d/main/api/session" -H "Authorization: Bearer $old_console")"
-  ok "the door and the console refuse the old key's tokens after $took s (the command says $told s, $latest s at the latest)"
+  ok "the door and the console refuse the old key's tokens, asked after $took s (the command says $told s, $latest s at the latest)"
   owner_token || bad "no token"
   op_works "$(token)" std.deployment.tenants "a token of the new key works"
   after=$(curl_to "$console/identity/.well-known/jwks.json")
@@ -285,7 +324,7 @@ sys.exit(0 if len(new) == 1 and not new & old else 1)
 PY
   ok "the key set lists 1 key, a new one"
   as ana ordo people list > "$out" 2>&1 \
-    || bad "the CLI must sign in again, and the page says nobody must: $(redact < "$out" | head -1)"
+    || bad "the CLI must sign in again: $(redact < "$out" | head -1)"
   ok "the CLI goes on with no new sign-in"
 }
 
@@ -552,7 +591,7 @@ rehearse_command_log_checkpoint_key() {
   no_log_needs_the_old_key
   page_runs line command-log-checkpoint-key 'ordo checkpoint --direct --space' '<new id>=log-2' \
     "<old id>=log-1" "<old hex>=$old_hex" '<id>=system' || bad "the page's signing command failed"
-  echo "--key-id log-2 --public-key $hex --key-id log-1 --public-key $old_hex" > "$work/log-keys"
+  printf '%s\n' '<new id>=log-2' "<new hex>=$hex" '<old id>=log-1' "<old hex>=$old_hex" > "$work/log-keys"
   settings '{"unset": ["ORDO_CHECKPOINT_EARLIER_PUBKEYS"], "reason": "rehearsal: the earlier key leaves"}'
   no_log_needs_the_old_key
   page_runs line command-log-checkpoint-key 'ordo verify --direct' '<new id>=log-2' "<new hex>=$hex" \
@@ -584,10 +623,15 @@ change_security_key() {
   no_log_needs_the_old_key
   page_runs line security-log-key 'ordo verify --direct' "<new id>=$new_id" "<new hex>=$hex" \
     "<old id>=$old_id" "<old hex>=$old_hex" || bad "the page's verify failed for the deployment's log"
-  # `--space` checks the command log too. Its keys come from the container's
-  # variables, which do not show a key changed in the console, so after the
-  # command log's runbook they are given here.
-  AND_FLAGS=$(cat "$work/log-keys" 2>/dev/null || true) page_runs line security-log-key 'ordo verify --direct' \
+  # `--space` checks the command log too. When that key was changed, the page
+  # says which flags to add.
+  local flags='' given=()
+  if [ -f "$work/log-keys" ]; then
+    mapfile -t given < "$work/log-keys"
+    flags=$(python3 "$here/page.py" line "$page" security-log-key '--key-id <new id>' "${given[@]}") \
+      || bad "the page's flags for the command log could not be read"
+  fi
+  AND_FLAGS=$flags page_runs line security-log-key 'ordo verify --direct' \
     "<new id>=$new_id" "<new hex>=$hex" "<old id>=$old_id" "<old hex>=$old_hex" '--deployment=--space system' \
     || bad "the page's verify failed for the space's log"
   ok "verify passes with both keys, for the deployment's log and the space's"

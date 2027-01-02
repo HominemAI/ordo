@@ -462,11 +462,72 @@ serve side by side during the rollout.
   another. Those it has not finished by then are run by a new replica too.
 - Such a run executes twice. None is lost.
 
-**No TLS for incoming traffic, and none to Postgres.** The binary serves
-plain HTTP and expects a proxy or an ingress to terminate TLS;
-`ORDO_HOST_ADDR=0.0.0.0:8080` on a public interface with no proxy is serving
-bearer tokens in the clear. The pool dials Postgres with `NoTls`, so a managed
-Postgres that requires TLS is one this deployment cannot reach yet.
+**No TLS for incoming traffic.** The binary serves plain HTTP and expects a
+proxy or an ingress to terminate TLS; `ORDO_HOST_ADDR=0.0.0.0:8080` on a
+public interface with no proxy is serving bearer tokens in the clear.
+
+**TLS to Postgres** (owner, 2027-01-02). `ORDO_PG_SSLMODE` decides it, with
+libpq's words and meanings.
+
+| Value | TLS | The server's certificate |
+|---|---|---|
+| `disable` | never | |
+| `prefer` (default) | when the server has it | not checked |
+| `require` | always | checked only if `ORDO_PG_SSLROOTCERT` names a file, as `verify-ca` |
+| `verify-ca` | always | a trusted root issued it |
+| `verify-full` | always | a trusted root issued it, and it names the host |
+
+- **Use `verify-full` across any network you do not control.** `prefer` hides
+  the traffic from someone who only listens. It does not stop someone who can
+  change the traffic: they can answer "no TLS", or show a certificate of
+  their own.
+- `ORDO_PG_SSLROOTCERT` is a PEM file of the CA certificates to trust. A
+  managed Postgres gives one to download. The file may hold several, for
+  tenants' databases on other servers. Make it readable by every user the
+  image runs as; it is not a secret.
+- Name the CA that issued the server's certificate, not the server's own
+  certificate. The certificate must list the host under "subject
+  alternative name".
+- Unset, `verify-ca` and `verify-full` trust the public root program.
+- The two settings reach every connection: the deployment's database, each
+  tenant's, the console's and the identity service's. `sslmode` and
+  `sslrootcert` in `ORDO_CONSOLE_DATABASE_URL` or
+  `ORDO_IDENTITY_DATABASE_URL` win for that database.
+- In the one image, set them on the container. A value applied to the
+  deployment from the console changes the deployment alone.
+- A tenant's database has no mode of its own. It takes the deployment's.
+- A Unix socket never uses TLS.
+
+Example:
+
+```
+ORDO_PG_SSLMODE=verify-full
+ORDO_PG_SSLROOTCERT=/etc/ordo/db-ca.pem
+```
+
+**How to see it.** `/health/deep` answers `database.encrypted` and
+`database.sslmode` for the deployment's own database, and the startup block
+prints `tls=on` or `tls=off`. The first connection to another machine that is
+not encrypted is logged once for each server, with the setting to change. A
+socket or a loopback address is not logged.
+
+**When you upgrade to this version:**
+
+- Nothing needs setting. A server without TLS is reached as before, and one
+  with TLS is now reached over it.
+- `sslmode=require` in the console's or the identity service's connection
+  string was read and ignored. It is now kept, so a server without TLS is
+  refused. Change it to `prefer` if that is what you have.
+
+**Post-quantum key exchange to Postgres.** Ordo offers X25519MLKEM768 here
+too. The server takes it when it is Postgres 18 or later, built with OpenSSL
+3.5 or later, with the group listed first in `postgresql.conf`:
+
+```
+ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
+```
+
+Postgres 17 and earlier cannot list it, and use a classical group.
 
 **What outgoing TLS offers** (owner, 2027-01-02). Sign-in providers,
 webhooks, mail, file storage, functions and other deployments are reached

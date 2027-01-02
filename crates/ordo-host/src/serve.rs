@@ -1035,6 +1035,11 @@ async fn health_deep(State(state): State<PlatformState>, headers: HeaderMap) -> 
                 // Envelope-tier: what kind of dependency and where, never a
                 // credential.
                 "driver": "tokio-postgres (simple/text protocol)",
+                // Whether the last connection opened to the control
+                // database used TLS, and the mode it was dialled with
+                // (`ORDO_PG_SSLMODE`). A Unix socket is `disable`.
+                "encrypted": state.pool.config().encrypted(),
+                "sslmode": state.pool.config().sslmode().ok().map(|m| m.word()),
                 // `null` unless the database has turned a worker away as
                 // busy for longer than `ORDO_WORKER_BUSY_RAISE_SECS`.
                 "busy": busy,

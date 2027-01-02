@@ -30,7 +30,7 @@ use rustls::{ClientConfig, ConfigBuilder, RootCertStore, WantsVerifier};
 pub const KEY_EXCHANGE_ENV: &str = "ORDO_TLS_KEY_EXCHANGE";
 
 /// Which key exchange groups an outgoing connection offers, preferred first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KeyExchange {
     /// `hybrid-768`: X25519 with ML-KEM-768 first, then the classical groups.
     #[default]

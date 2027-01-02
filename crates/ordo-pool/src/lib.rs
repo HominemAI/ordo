@@ -58,6 +58,7 @@ pub mod settings;
 pub mod shape;
 pub mod stored_key;
 pub mod sync_pg;
+pub mod tls;
 pub mod usage;
 
 pub use password::Password;
@@ -72,7 +73,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
-use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 /// One row of a text-protocol result: column values in output order,
 /// `None` for SQL NULL.
@@ -116,6 +117,9 @@ pub struct PoolConfig {
     /// catalog asks [`Pool::schema`]; no call site reads the setting.
     /// Checked by [`check_schema_name`] when the pool opens.
     pub schema: String,
+    /// What these connections say about TLS for themselves. The default says
+    /// nothing, and takes the deployment's ([`tls::SSLMODE_ENV`]).
+    pub tls: tls::PgTls,
 }
 
 /// The schema a deployment's tables live in when the deployment owner names
@@ -215,6 +219,7 @@ impl std::fmt::Debug for PoolConfig {
             .field("size", &self.size)
             .field("acquire_timeout", &self.acquire_timeout)
             .field("schema", &self.schema)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -270,6 +275,7 @@ impl PoolConfig {
             ),
             acquire_timeout: Duration::from_secs(2),
             schema: schema_from_env(),
+            tls: tls::PgTls::default(),
         }
     }
 
@@ -2178,6 +2184,7 @@ pub struct TxConn {
 /// ([`TxConn::canceller`]).
 pub struct Canceller {
     token: tokio_postgres::CancelToken,
+    cfg: PoolConfig,
 }
 
 /// How long a cancel may take to reach the database.
@@ -2190,7 +2197,8 @@ impl Canceller {
     /// ends none, or the next one. So send it again until the statement has
     /// ended, and do not give the connection back to the pool afterwards.
     pub async fn cancel(&self) -> Result<(), PoolError> {
-        match tokio::time::timeout(CANCEL_WITHIN, self.token.cancel_query(NoTls)).await {
+        let tls = tls::Dialling::of(&self.cfg)?.connector();
+        match tokio::time::timeout(CANCEL_WITHIN, self.token.cancel_query(tls)).await {
             Ok(sent) => sent.map_err(driver_error),
             Err(_) => Err(PoolError::db(format!(
                 "a cancel did not reach the database within {} s",
@@ -2246,6 +2254,7 @@ impl TxConn {
                 .as_ref()
                 .expect("live until consumed")
                 .cancel_token(),
+            cfg: self.pool.config(),
         }
     }
 

@@ -33,10 +33,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use tokio_postgres::tls::NoTlsStream;
-use tokio_postgres::{Client, Connection, NoTls, Socket};
 
-use crate::{driver_error, PoolConfig, PoolError};
+use crate::tls::{Dialling, Opened};
+use crate::{PoolConfig, PoolError};
 
 /// Reads the password again, or says why it could not. The reason is
 /// logged, so it never holds the password.
@@ -78,9 +77,6 @@ struct Held {
     /// Whether the log already has the present trouble.
     told: bool,
 }
-
-/// An open connection, and the task that drives it.
-type Opened = (Client, Connection<Socket, NoTlsStream>);
 
 /// What one connection was tried with.
 struct Tried {
@@ -326,7 +322,7 @@ impl Eq for Password {}
 impl PoolConfig {
     /// Open a connection with `dial`'s options and this config's password.
     /// The one opener: see the module doc for what it does when the server
-    /// refuses the password.
+    /// refuses the password, and [`crate::tls`] for how it uses TLS.
     pub(crate) async fn open(&self, dial: tokio_postgres::Config) -> Result<Opened, PoolError> {
         self.open_reading(dial, || crate::settings::PASSWORD_READ.checked_duration())
             .await
@@ -339,15 +335,17 @@ impl PoolConfig {
         mut dial: tokio_postgres::Config,
         within: impl Fn() -> Duration,
     ) -> Result<Opened, PoolError> {
+        let how = Dialling::of(self)?;
         let Some(password) = &self.password else {
-            return dial.connect(NoTls).await.map_err(driver_error);
+            return how.connect(&dial).await;
         };
         let tried = password.tried();
         dial.password(&*tried.value);
-        let refused = match dial.connect(NoTls).await {
+        let refused = match how.connect(&dial).await {
             Ok(open) => return Ok(open),
-            Err(e) => driver_error(e),
+            Err(e) => e,
         };
+        // A failed handshake carries no SQLSTATE, so it is not one of these.
         if !refused.is_auth_failure() {
             return Err(refused);
         }
@@ -355,7 +353,7 @@ impl PoolConfig {
             return Err(refused);
         };
         dial.password(&*new);
-        let open = dial.connect(NoTls).await.map_err(driver_error)?;
+        let open = how.connect(&dial).await?;
         password.worked(&tried, new);
         Ok(open)
     }
@@ -432,6 +430,7 @@ mod tests {
                 size: 2,
                 acquire_timeout: std::time::Duration::from_secs(10),
                 schema: crate::DEFAULT_SCHEMA.into(),
+                tls: Default::default(),
             }
         }
     }
@@ -451,7 +450,11 @@ mod tests {
         gate: Arc<tokio::sync::Barrier>,
         together: usize,
     ) {
-        body(&mut socket).await;
+        // The driver asks for TLS first (`prefer`): this server has none.
+        if body(&mut socket).await == crate::tls::SSL_REQUEST {
+            socket.write_all(b"N").await.expect("no TLS");
+            body(&mut socket).await;
+        }
         // AuthenticationCleartextPassword.
         socket
             .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3])

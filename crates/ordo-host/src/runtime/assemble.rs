@@ -3349,13 +3349,17 @@ impl Runtime {
             self.space.0
         );
         println!(
-            "  database    {}@{}:{}/{}  pool={}  acquire={}ms  tls=off",
+            "  database    {}@{}:{}/{}  pool={}  acquire={}ms  tls={}",
             self.pg.user,
             self.pg.host,
             self.pg.port,
             self.pg.db,
             self.pg.size,
-            self.pg.acquire_timeout.as_millis()
+            self.pg.acquire_timeout.as_millis(),
+            match self.pg.encrypted() {
+                Some(true) => "on",
+                _ => "off",
+            }
         );
         let epoch = self
             .keys

@@ -10,6 +10,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::tls::{PgTls, RootCert, SslMode};
 use crate::{Password, PoolConfig};
 
 /// What is wrong with a connection string.
@@ -20,15 +21,20 @@ pub enum DatabaseUrlError {
     NoHost,
     NoDatabase,
     NoUser,
+    /// An `sslmode` that is not one of libpq's.
+    SslMode(String),
 }
 
 impl std::fmt::Display for DatabaseUrlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let DatabaseUrlError::SslMode(why) = self {
+            return write!(f, "has an sslmode Ordo does not know: {why}");
+        }
         f.write_str(match self {
             DatabaseUrlError::NotAConnectionString(_) => "is not a Postgres connection string",
             DatabaseUrlError::NoHost => "names no host",
             DatabaseUrlError::NoDatabase => "names no database",
-            DatabaseUrlError::NoUser => "names no user",
+            DatabaseUrlError::NoUser | DatabaseUrlError::SslMode(_) => "names no user",
         })
     }
 }
@@ -42,10 +48,105 @@ impl std::error::Error for DatabaseUrlError {
     }
 }
 
+/// Take `sslmode` and `sslrootcert` out of a connection string in either
+/// form: what they say, and the string without them. The driver knows 3 of
+/// the 5 modes and no root certificate, so these are read here. Anything this
+/// cannot follow is left in for the driver to refuse.
+fn take_tls(text: &str) -> Result<(PgTls, String), DatabaseUrlError> {
+    let mut tls = PgTls::default();
+    let mut take = |key: &str, value: &str| {
+        match key {
+            "sslmode" => tls.mode = Some(SslMode::parse(value).map_err(DatabaseUrlError::SslMode)?),
+            "sslrootcert" => tls.root = Some(RootCert::parse(value)),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    };
+    let url = ["postgres://", "postgresql://"]
+        .iter()
+        .any(|p| text.starts_with(p));
+    let rest = if url {
+        // As the driver reads it: the credentials end at the first `@`, and
+        // the parameters start at the first `?` after that.
+        let from = text.find('@').unwrap_or(0);
+        let Some(at) = text[from..].find('?').map(|i| from + i) else {
+            return Ok((tls, text.to_string()));
+        };
+        let mut kept = Vec::new();
+        for pair in text[at + 1..].split('&') {
+            let taken = match pair.split_once('=') {
+                Some((k, v)) => take(&percent_decoded(k), &percent_decoded(v))?,
+                None => false,
+            };
+            if !taken {
+                kept.push(pair);
+            }
+        }
+        match kept.is_empty() {
+            true => text[..at].to_string(),
+            false => format!("{}?{}", &text[..at], kept.join("&")),
+        }
+    } else {
+        let mut kept = String::new();
+        let mut left = text.trim_start();
+        while !left.is_empty() {
+            let Some((key, value, after)) = pair(left) else {
+                kept.push_str(left);
+                break;
+            };
+            if !take(key, &value)? {
+                kept.push_str(&left[..left.len() - after.len()]);
+                kept.push(' ');
+            }
+            left = after.trim_start();
+        }
+        kept
+    };
+    Ok((tls, rest))
+}
+
+/// The first `key = value` of `s`, and what follows it. A value may be in
+/// single quotes, and a backslash takes the next character as it is.
+fn pair(s: &str) -> Option<(&str, String, &str)> {
+    let (key, after) = s.split_once('=')?;
+    let after = after.trim_start();
+    let quoted = after.starts_with('\'');
+    let mut value = String::new();
+    let mut chars = after.char_indices().skip(usize::from(quoted));
+    let end = loop {
+        match chars.next() {
+            Some((_, '\\')) => value.extend(chars.next().map(|(_, c)| c)),
+            Some((i, '\'')) if quoted => break i + 1,
+            Some((i, c)) if !quoted && c.is_whitespace() => break i,
+            Some((_, c)) => value.push(c),
+            None if quoted => return None,
+            None => break after.len(),
+        }
+    };
+    Some((key.trim_end(), value, &after[end..]))
+}
+
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Read a connection string into a pool's settings, `size` connections.
+/// `sslmode` and `sslrootcert` in it win over the deployment's settings.
 pub fn parse_database_url(url: &str, size: usize) -> Result<PoolConfig, DatabaseUrlError> {
-    let parsed = tokio_postgres::Config::from_str(url.trim())
-        .map_err(DatabaseUrlError::NotAConnectionString)?;
+    let (tls, url) = take_tls(url.trim())?;
+    let parsed =
+        tokio_postgres::Config::from_str(&url).map_err(DatabaseUrlError::NotAConnectionString)?;
     let host = match parsed.get_hosts().first() {
         Some(tokio_postgres::config::Host::Tcp(h)) => h.clone(),
         #[cfg(unix)]
@@ -74,6 +175,7 @@ pub fn parse_database_url(url: &str, size: usize) -> Result<PoolConfig, Database
         // console's, the identity service's), not a deployment's, so the
         // deployment's schema setting does not reach it.
         schema: crate::DEFAULT_SCHEMA.to_string(),
+        tls,
     })
 }
 
@@ -109,12 +211,18 @@ pub fn same_database(a_db: &str, a_host: &str, a_port: u16, b: &PoolConfig) -> b
     a_db.trim() == b.db && same_host(a_host, &b.host) && a_port == b.port
 }
 
+/// Whether `host` is this machine's own loopback address.
+pub(crate) fn loopback(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('/');
+    h.eq_ignore_ascii_case("localhost") || matches!(h, "127.0.0.1" | "::1" | "[::1]")
+}
+
 fn same_host(a: &str, b: &str) -> bool {
     fn norm(h: &str) -> String {
         let h = h.trim().trim_end_matches('/').to_ascii_lowercase();
-        match h.as_str() {
-            "localhost" | "127.0.0.1" | "::1" | "[::1]" => "loopback".to_string(),
-            _ => h,
+        match loopback(&h) {
+            true => "loopback".to_string(),
+            false => h,
         }
     }
     norm(a) == norm(b)
@@ -123,6 +231,50 @@ fn same_host(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_string_says_its_own_sslmode_and_root() {
+        let tls = |mode, root: Option<&str>| PgTls {
+            mode: Some(mode),
+            root: root.map(RootCert::parse),
+        };
+        for (text, want) in [
+            ("postgres://u:p@db/x", PgTls::default()),
+            (
+                "postgres://u:p@db/x?sslmode=require",
+                tls(SslMode::Require, None),
+            ),
+            (
+                "postgresql://u:p%3F@db/x?sslrootcert=%2Fetc%2Fca.pem&connect_timeout=3&sslmode=verify-full",
+                tls(SslMode::VerifyFull, Some("/etc/ca.pem")),
+            ),
+            (
+                "host=db user=u dbname=x sslmode = 'verify-ca' sslrootcert='/a b/c\\'s.pem' password='p w'",
+                tls(SslMode::VerifyCa, Some("/a b/c's.pem")),
+            ),
+            (
+                "sslmode=disable host=db user=u dbname=x",
+                tls(SslMode::Disable, None),
+            ),
+            (
+                "postgres://u@db/x?sslmode=verify-full&sslrootcert=system",
+                tls(SslMode::VerifyFull, Some("system")),
+            ),
+        ] {
+            let c = parse_database_url(text, 1).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(c.tls, want, "{text}");
+            assert_eq!((c.host.as_str(), c.db.as_str()), ("db", "x"), "{text}");
+        }
+        let c = parse_database_url("sslmode=require host=db user=u dbname=x password='p w'", 1);
+        assert_eq!(c.unwrap().password, Some("p w".into()));
+        let e = parse_database_url("postgres://u@db/x?sslmode=on", 1).unwrap_err();
+        assert!(e.to_string().contains("verify-full"), "{e}");
+        // What the driver refused before, it still refuses.
+        assert!(matches!(
+            parse_database_url("postgres://u@db/x?sslcert=a", 1),
+            Err(DatabaseUrlError::NotAConnectionString(_))
+        ));
+    }
 
     #[test]
     fn both_forms_read_and_each_gap_is_named() {

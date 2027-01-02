@@ -304,6 +304,13 @@ pub struct IdentityConfig {
 impl IdentityConfig {
     /// From the process environment.
     pub fn from_env() -> Result<IdentityConfig, IdentityError> {
+        use ordo_egress::tls;
+        let bad = |name, problem: String| {
+            IdentityError::setting(name, problem, format!("Correct {name}, or unset it"))
+        };
+        tls::install(ordo_env::text(tls::KEY_EXCHANGE_ENV).as_deref())
+            .map_err(|e| bad(tls::KEY_EXCHANGE_ENV, e))?;
+        ordo_pool::tls::check(&ordo_env::text).map_err(|e| bad(e.name, e.detail))?;
         IdentityConfig::from_vars(&|k| std::env::var(k).ok())
     }
 
@@ -672,6 +679,9 @@ fn database_setting(
             DatabaseUrlError::NoHost => format!("Add the database host to {var}"),
             DatabaseUrlError::NoDatabase => format!("Add the database name to {var}"),
             DatabaseUrlError::NoUser => format!("Add the database role to {var}"),
+            DatabaseUrlError::SslMode(_) => format!(
+                "Set sslmode in {var} to disable, prefer, require, verify-ca or verify-full"
+            ),
         };
         IdentityError::setting_caused(var, e.to_string(), fix, e)
     })?;

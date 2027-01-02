@@ -98,9 +98,14 @@ const CONSOLE_RUNTIME: [&str; 6] = [
 /// service read it only to refuse to share that database.
 const DEPLOYMENT_DB: [&str; 3] = ["ORDO_PG_HOST", "ORDO_PG_PORT", "ORDO_PG_DB"];
 
-/// What outgoing TLS offers. Every child dials, so every child is given it;
-/// the deployment gets it with the rest of its `ORDO_*`.
-const SHARED_TLS: [&str; 1] = ["ORDO_TLS_KEY_EXCHANGE"];
+/// What outgoing TLS offers, and how Postgres is reached with it. Every child
+/// dials, so every child is given them; the deployment gets them with the
+/// rest of its `ORDO_*`.
+const SHARED_TLS: [&str; 3] = [
+    "ORDO_TLS_KEY_EXCHANGE",
+    "ORDO_PG_SSLMODE",
+    "ORDO_PG_SSLROOTCERT",
+];
 
 /// One value the supervisor filled, and what it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -594,7 +599,9 @@ mod tests {
             (IDENTITY_URL, "https://auth.hominem.ai"),
             (IDENTITY_ORIGIN, "https://auth.hominem.ai"),
             (IDENTITY_DEPLOYMENT, "hal"),
-            (SHARED_TLS[0], "classical"),
+            (SHARED_TLS[0], "as set"),
+            (SHARED_TLS[1], "as set"),
+            (SHARED_TLS[2], "as set"),
             (
                 IDENTITY_DATABASE_URL,
                 "postgres://identity@db/ordo_identity",
@@ -610,8 +617,10 @@ mod tests {
         assert_eq!(s.console.settings[IDENTITY_URL], "https://auth.hominem.ai");
         assert_eq!(s.console.settings[IDENTITY_DEPLOYMENT], "hal");
         assert!(!s.console.settings.contains_key(IDENTITY_BASE_PATH));
-        assert_eq!(s.console.settings[SHARED_TLS[0]], "classical");
-        assert_eq!(s.identity.settings[SHARED_TLS[0]], "classical");
+        for name in SHARED_TLS {
+            assert_eq!(s.console.settings[name], "as set");
+            assert_eq!(s.identity.settings[name], "as set");
+        }
         assert!(s.notes.iter().any(|n| n.contains("not started here")));
         assert!(
             s.notes.iter().any(|n| n.contains("is not read")),

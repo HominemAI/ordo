@@ -541,6 +541,7 @@ pub fn check(env: &dyn Fn(&str) -> Option<String>) -> Result<(), BadSetting> {
         name: KEY_ABBREVIATIONS_ENV,
         detail,
     })?;
+    ordo_exec::tls::check(env)?;
     key_exchange(env(tls::KEY_EXCHANGE_ENV), tls::KeyExchange::parse)?;
     ordo_evolution::branches::idle_from(env(ordo_evolution::branches::IDLE_ENV).as_deref())
         .map(|_| ())

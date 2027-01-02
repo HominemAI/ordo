@@ -2367,3 +2367,5 @@
 {"seq": 2370, "item": "a-door-keeps-accepting-a-retired", "ask": 1, "at": "2027-01-02T00:42:53Z", "status": "open", "text": "yes", "source": "page", "read": true}
 {"seq": 2371, "item": "a-door-keeps-accepting-a-retired", "ask": 2, "at": "2027-01-02T00:43:38Z", "status": "open", "text": "yes.", "source": "page", "read": true}
 {"seq": 2372, "item": "a-door-keeps-accepting-a-retired", "ask": 0, "at": "2027-01-02T00:43:41Z", "status": "decided", "text": "", "source": "page", "read": true}
+{"seq": 2373, "item": "cmdlog-key-change-stops-checkpoints", "ask": 1, "at": "2027-01-01", "status": "decided", "text": "Agreed.", "source": "record", "read": true}
+{"seq": 2374, "item": "a-door-keeps-accepting-a-retired", "ask": 2, "at": "2027-01-01", "status": "decided", "text": "yes.", "source": "record", "read": true}
